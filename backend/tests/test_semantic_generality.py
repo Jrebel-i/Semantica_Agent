@@ -1,0 +1,282 @@
+import json
+from hashlib import sha256
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from test_stage1_semantic_v2 import Gateway, run, second, upload
+from test_stage1_semantic_v2 import env as env
+
+from semantica_agent.modules.documents.batches import Piece
+from semantica_agent.modules.documents.checkpoints import EXECUTION_V3, Checkpoints, Superseded
+from semantica_agent.modules.documents.models import (
+    ZoneADocumentVersion,
+    ZoneAMigrationCall,
+    ZoneAMigrationTask,
+)
+from semantica_agent.modules.documents.semantic_migration import (
+    _KNOWLEDGE_PROMPTS,
+    PROMPTS,
+    _cross_units,
+)
+from semantica_agent.modules.documents.semantic_spans import group_spans, partition, source_payload
+from semantica_agent.modules.operations.model_policy import resolve_model_policy
+
+
+def plan(texts, limit=24576, **metadata):
+    lines = [
+        dict(line_no=i, text=text, section_id="s", **metadata) for i, text in enumerate(texts, 1)
+    ]
+    return partition(lines, [dict(section_id="s", title="ignored")], limit, lambda *_: None)
+
+
+def test_partition_depends_only_on_capacity_and_coordinates():
+    def boundaries(text):
+        return [
+            [(s.start_line, s.end_line) for s in group_spans(p, n)]
+            for n, p in enumerate(plan([text] * 3000, 4200), 1)
+        ]
+
+    assert boundaries("```") == boundaries("|a|") == boundaries("abc") == boundaries("# b")
+
+
+def test_no_format_dependent_row_caps():
+    for text in ["| x |", "- x", "```", "x"]:
+        (piece,) = plan([text] * 200)
+        (span,) = group_spans(piece, 1)
+        assert span.end_line == 200
+
+
+def test_no_format_dependent_context():
+    a, b, c = plan(["中" * 200, "x" * 600, "z" * 600], 600)
+    assert source_payload(b, group_spans(b, 2))["context"] == [[1, "中" * 170], [3, "z" * 512]]
+    assert a.context[0]["line_no"] == c.context[0]["line_no"] == 2
+
+
+def test_all_required_sources_receive_blind_inventory(env):
+    client, _, gateway = env
+    second(client)
+    task, _ = run(env, "# A\nfirst\n# B\nsecond")
+    assert task["stage"] == "staged_candidate"
+    inventories = [p for stage, _, p in gateway.calls if stage.startswith("inventory")]
+    assert len(inventories) == 2 and inventories[0] == inventories[1]
+    assert [s["id"] for s in inventories[0]["sources"]] == ["p1_s1", "p1_s2"]
+    assert all(set(s) == {"id", "rows"} for s in inventories[0]["sources"])
+
+
+def test_prompt_has_no_domain_or_format_directives():
+    expected = {
+        "extract": "6a87ae363106686c285638969af01a36696605cc9e2cd7bf4502c6a98e2ef32d",
+        "repair": "be7ec504db60c2b81f603e533c0025a73e8e1ba260cf8655da3306acc333f06c",
+        "inventory": "1b5920a8966487f60ae2e1af0f8c18fd2b2be57f2907f6cb8b4d20f38d326bb5",
+        "audit": "eef259bc949a9d64224eac2dae398e4e45b7d8bc1377a33be74d22fed7ba7429",
+        "cross_piece_audit": "412bc2c7de8afb88a468dc098883f00c111c10d54e416b1a6184cce81630a0b1",
+    }
+    for prompts in (PROMPTS, _KNOWLEDGE_PROMPTS):
+        assert {
+            k: sha256(v.split("{", 1)[0].encode()).hexdigest() for k, v in prompts.items()
+        } == expected
+    assert "proposed_column" not in _KNOWLEDGE_PROMPTS["extract"]
+
+
+def test_parser_metadata_cannot_change_semantic_routing():
+    def payload(**metadata):
+        (piece,) = plan(["same", "text"], **metadata)
+        return source_payload(piece, group_spans(piece, 1))
+
+    assert payload() == payload(page_number=3, paragraph_index=5, kind="other")
+
+
+def historical(env, complete):
+    client, settings, _ = env
+    url = upload(client, "one")
+    tid = url.split("/")[-1]
+    engine = client.app.state.engine
+    policy = resolve_model_policy(engine, settings, protocol_version="semantic_v2")
+    with Session(engine) as db:
+        task = db.get(ZoneAMigrationTask, tid)
+        version = db.get(ZoneADocumentVersion, task.version_id)
+        piece = Piece(json.loads(version.lines_json), [])
+        spans = group_spans(piece, 1)
+        digest = sha256(b"frozen historical v2").hexdigest()
+        cp = Checkpoints(sessionmaker(engine), tid, task.attempt_count, digest)
+    verifier = policy.verifiers[0]
+    cp.freeze_semantic_v2([piece], policy.primary.model, verifier.model)
+
+    def store(model, stage, response):
+        cp.invoke_call(
+            1,
+            stage,
+            model.role,
+            model.model,
+            sha256(stage.encode()).hexdigest(),
+            lambda: None,
+            lambda _: response,
+        )
+
+    store(policy.primary, "extract", Gateway().extract([spans[0].wire()], "extract"))
+    if complete:
+        store(
+            verifier,
+            "inventory_w1",
+            dict(
+                inventories=[
+                    dict(
+                        source_id="p1_s1",
+                        obligations=[
+                            dict(id="old", kind="FACT", polarity="REQUIRED", source_span="one")
+                        ],
+                    )
+                ]
+            ),
+        )
+        store(
+            verifier,
+            "audit_w1",
+            dict(
+                verdicts=[
+                    dict(
+                        source_id="p1_s1",
+                        verdict="PASS",
+                        dispositions=[
+                            dict(obligation_id="old", disposition="COVERED", claim_ids=["p1_s1"])
+                        ],
+                    )
+                ]
+            ),
+        )
+    return url
+
+
+def test_v2_checkpoint_never_reinterpreted_as_v3(env):
+    client, _, gateway = env
+    url = historical(env, True)
+    tid = url.split("/")[-1]
+    receipt = json.dumps({"semantic_audit": {"protocol": "stage1-semantic-v2"}})
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        row.stage = "staged_candidate"
+        row.verification_payload_json = receipt
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        assert row.verification_payload_json == receipt
+        row.stage = "planned"
+        row.verification_payload_json = None
+    task = client.post(url + "/run").json()["data"]
+    assert task["error_code"] == "BATCH_PLAN_CHANGED" and not gateway.calls
+    with Session(client.app.state.engine) as db:
+        assert db.get(ZoneAMigrationTask, tid).verification_payload_json is None
+
+
+@pytest.mark.parametrize("state", ["unknown", "sent"])
+def test_partial_v2_checkpoint_requires_explicit_replan(env, state):
+    client, _, gateway = env
+    url = historical(env, False)
+    tid = url.split("/")[-1]
+    with Session(client.app.state.engine) as db, db.begin():
+        call = db.scalar(select(ZoneAMigrationCall).filter_by(task_id=tid))
+        call.state = state
+        call.response_json = None
+        db.get(ZoneAMigrationTask, tid).outstanding_call_id = cid = call.call_id
+    task = client.post(url + "/run").json()["data"]
+    assert task["error_code"] == "MODEL_RESULT_UNKNOWN" and task["outstanding_call_id"] == cid
+    assert client.post(url + "/retry").status_code == 409 and not gateway.calls
+    assert (
+        client.post(url + "/retry", params={"reconciled_call_id": cid}).json()["data"]["task_id"]
+        == tid
+    )
+    task = client.post(url + "/run").json()["data"]
+    assert task["error_code"] == "BATCH_PLAN_CHANGED" and not gateway.calls
+    fresh = client.post(url + "/retry").json()["data"]
+    assert fresh["task_id"] != task["task_id"] and not gateway.calls
+    assert (
+        client.post(url.rsplit("/", 1)[0] + "/" + fresh["task_id"] + "/run").json()["data"]["stage"]
+        == "staged_candidate"
+    )
+    assert "sources" in gateway.calls[0][2]
+
+
+def test_explicit_legacy_requires_policy_migration(env):
+    from test_document_batches import Batches
+    from test_document_snapshots import stage
+    from test_stage1_semantic_v2 import MODELS
+
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings, gateway = env
+    settings.stage1_verification_protocol = "legacy"
+    response = client.post(upload(client, "fresh") + "/run")
+    assert response.status_code == 412 and response.json()["code"] == "MODEL_POLICY_INVALID"
+    assert not gateway.calls
+    settings.model_fields_set.discard("stage1_verification_protocol")
+    settings.platform_model_budgets[MODELS[1]] = ModelBudget(window=7000, output=1024, margin=512)
+
+    class Large(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            generated = super().generate_structured_candidates(**kwargs)
+            generated["candidates"][0]["summary"] = "订单" * 2000
+            return generated
+
+    client.app.state.zone_a_migration_client = Large()
+    failed = stage(client, "\n".join(f"规则 {i}" for i in range(1, 6)))
+    assert (
+        failed["error_code"] == "MODEL_WINDOW_EXCEEDED"
+        and failed["failure_stage"] == "verify"
+        and len(failed["batches"]) == 1
+    )
+    settings.stage1_verification_protocol = "legacy"
+    settings.zone_a_max_batch_bytes = 64
+    replan = client.post(
+        "/api/v1/knowledge/proj_kb/zone-a/migration-tasks/" + failed["task_id"] + "/retry"
+    )
+    assert replan.status_code == 412 and replan.json()["code"] == "MODEL_POLICY_INVALID"
+    settings.stage1_verification_protocol = "semantic_v2"
+    settings.platform_model_budgets[MODELS[1]] = ModelBudget(
+        window=64000, output=8000, margin=500, audit_output=4000
+    )
+    client.app.state.zone_a_migration_client = gateway
+    migrated = client.post(
+        "/api/v1/knowledge/proj_kb/zone-a/migration-tasks/" + failed["task_id"] + "/retry"
+    )
+    assert migrated.status_code == 200
+    fresh = migrated.json()["data"]
+    assert fresh["task_id"] != failed["task_id"] and not fresh["batches"]
+    done = client.post(
+        "/api/v1/knowledge/proj_kb/zone-a/migration-tasks/" + fresh["task_id"] + "/run"
+    ).json()["data"]
+    assert done["stage"] == "staged_candidate" and gateway.calls
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, fresh["task_id"])
+        assert json.loads(row.batches[0].anchor_json)["_execution"] == EXECUTION_V3
+
+
+def test_cross_units_cover_each_unshared_term():
+    def pairs(groups):
+        summaries = [
+            (n, [(None, dict(claims=[dict(term=t, type="definition") for t in terms]))])
+            for n, terms in enumerate(groups, 1)
+        ]
+        return set(_cross_units(summaries)[1])
+
+    assert (0, 3) in pairs(["AX", "A", "B", "BY"])
+    assert pairs(["A", "A", "B", "B"]) == {(0, 1), (1, 2), (2, 3)}
+
+
+def test_v3_frozen_before_first_call_resumes(env, monkeypatch):
+    client, settings, gateway = env
+    url = upload(client, "one") + "/run"
+
+    def crash(*args, **kwargs):
+        raise Superseded
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Checkpoints, "invoke_call", crash)
+        task = client.post(url).json()["data"]
+    assert "_execution" not in task["batches"][0] and not gateway.calls
+    with Session(client.app.state.engine) as db:
+        batch = db.get(ZoneAMigrationTask, task["task_id"]).batches[0]
+        assert json.loads(batch.anchor_json)["_execution"] == EXECUTION_V3
+    settings.stage1_verification_protocol = "legacy"
+    assert client.post(url).json()["data"]["stage"] == "staged_candidate"
+    assert gateway.calls[0][2]["sources"] == [dict(id="p1_s1", rows=[[1, "one"]])]

@@ -56,6 +56,34 @@ ROUTE_CONTRACT = (
 )
 
 
+def derive_statement_route(
+    statement_type: str,
+    *,
+    temporal_change: bool,
+    applicable_scope: str,
+    effective_from: str | None,
+) -> tuple[str, str]:
+    role = STATEMENT_ROLES[statement_type]
+
+    if role == "note":
+        if temporal_change:
+            raise ValueError("INVALID_TEMPORAL_ROUTE")
+        return role, "SKIP_DISTILL"
+
+    if role == "context":
+        if temporal_change:
+            raise ValueError("INVALID_TEMPORAL_ROUTE")
+        return role, "SCENARIO_CONTEXT"
+
+    if temporal_change:
+        if not (applicable_scope.strip() and (effective_from or "").strip()):
+            raise ValueError("INCOMPLETE_TEMPORAL_ROUTE")
+
+        return role, "DISCUSSION_OR_TEMPORAL"
+
+    return role, "DEFINITIONAL"
+
+
 def validate_statement_route(item, *, allow_defaults=True):
     triage = str(item.get("triage_category") or "").strip()
     statement = statement_type(item)

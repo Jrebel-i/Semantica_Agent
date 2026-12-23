@@ -16,7 +16,7 @@ from test_document_snapshots import kb as kb
 from test_evidence_sources import scope
 from test_semantic_pipeline import reply
 from test_semantic_reduce import claim
-from test_stage1_semantic_v2 import BUDGET, MODELS, second
+from test_stage1_semantic_v2 import BUDGET, MODELS, compact_extract, fixture_spans, second
 from test_stage1_semantic_v2 import env as env
 
 from semantica_agent.modules.distillation import semantic_pipeline
@@ -33,7 +33,7 @@ from semantica_agent.modules.documents.parser import PARSER_VERSION, parse_docum
 from semantica_agent.modules.documents.semantic_extraction import Stage1ExtractResponse
 from semantica_agent.modules.documents.semantic_migration import (
     prepare_plan,
-    run_stage1_semantic_v2,
+    run_stage1_semantic_v3,
 )
 from semantica_agent.modules.documents.semantic_spans import group_spans
 from semantica_agent.modules.documents.snapshots import candidate_bytes
@@ -310,7 +310,13 @@ def documents():
         details = [cond, exc] if i % 2 else [exc, cond]
         nested = f"{outer} {term}按{calc}\n    {inner} {details[0]}"
         nested += f"，但{details[1]}" if i % 3 == 0 else f"\n    {inner} {details[1]}"
-        yield doc("nested", nested, rule, scope, exclusion)
+        yield doc(
+            "nested",
+            nested,
+            Fact(calc, f"{outer} {calc}", "formula"),
+            Fact(cond, f"{inner} {cond}", "filter", (cond,)),
+            Fact(exc, f"{inner} {exc}", "exception", exceptions=(exc,)),
+        )
 
         headings = ("§1 定义", "§2 范围", "§3 登记", "§4 优先例外")
         action = ("经办人填报，主管复核。", "结账后归档。", "交接时附上明细。", "登记人签字留存。")[
@@ -320,7 +326,7 @@ def documents():
         override = f"本条优先于§1，{exc}"
         bodies = [definition + "。", cond, action, override + "。"]
         sections = [
-            f"{'#' * (1 + (i + j) % 3)} {h}\n{b}"
+            f"{'#' * (1 + (i + j) % 3)} {h}{'·' * 130}\n{b}"
             for j, (h, b) in enumerate(zip(headings, bodies, strict=True))
         ]
         yield doc(
@@ -531,52 +537,84 @@ class Replies:
             pieces = payload["pieces"]
             if self.doc.layout == "override":
                 assert len(pieces) > 1
-                assert any(m["statement_type"] == "definition" for m in pieces[0]["mentions"])
                 assert any(
-                    "优先于§1" in m["summary_claim"] and m.get("exceptions")
-                    for m in pieces[-1]["mentions"]
+                    m["type"] == "definition" for s in pieces[0]["sources"] for m in s["claims"]
+                )
+                assert any(
+                    "优先于§1" in m["claim"] and m.get("exceptions")
+                    for s in pieces[-1]["sources"]
+                    for m in s["claims"]
                 )
             self.cross.add(model)
-            return dict(verdicts=[dict(source_id="doc_cross_piece", verdict="PASS")])
-        spans = payload["spans"]
+            return dict(verdict="PASS")
+        spans = fixture_spans(payload)
         if stage in ("extract", "repair"):
-            return self.extract(spans)
+            return compact_extract(self.extract(spans))
         if stage.startswith("inventory"):
-            assert set(payload) == {"spans", "context"}
-            return dict(inventories=[self.inventory(s, model) for s in spans])
+            assert set(payload) == {"sources", "context"}
+            inventories = []
+            for span in spans:
+                row = self.inventory(span, model)
+                for item in row["obligations"]:
+                    item.pop("id")
+                    quote = item.pop("source_span")
+                    start = span["start_line"] + span["text"][: span["text"].index(quote)].count(
+                        "\n"
+                    )
+                    item["evidence"] = dict(lines=[start, start + quote.count("\n")])
+                    if quote != span["text"]:
+                        item["value_or_operator"] = quote
+                inventories.append(row)
+            return dict(inventories=inventories)
         verdicts = []
-        for row in payload["own_inventory"]:
+        for row, span in zip(payload["sources"], spans, strict=True):
+            ids = {mid: f"m{i}" for i, (mid, _) in enumerate(evidence(self.doc, span), 1)}
             dispositions = []
-            for item in row["obligations"]:
-                assert item["id"].startswith(model + ":")
+            for item, original in zip(
+                row["own_inventory"], self.inventory(span, model)["obligations"], strict=True
+            ):
                 dispositions.append(
                     dict(
                         obligation_id=item["id"],
                         disposition="COVERED",
-                        claim_ids=[item["id"].split(":")[-1]],
+                        claim_ids=[ids[original["id"].split(":")[-1]]],
                     )
                 )
             notes = ADVISORIES[::2] if model == MODELS[1] else ADVISORIES[1::2]
             paraphrase = "Same business limits" if model == MODELS[1] else "业务含义一致"
             verdicts.append(
                 dict(
-                    source_id=row["source_id"],
+                    source_id=row["id"],
                     verdict="PASS",
                     dispositions=dispositions,
-                    defects=[dict(code=c, severity="ADVISORY", quote=paraphrase) for c in notes],
+                    defects=[dict(code=c, detail=paraphrase) for c in notes],
                 )
             )
         return dict(verdicts=verdicts)
 
 
 class MemoryCalls:
-    def freeze_semantic_v2(self, pieces, primary, verifiers):
+    def freeze_semantic_v3(self, pieces, primary, verifiers):
         assert primary == MODELS[0] and verifiers.split(",") == list(MODELS[1:])
         self.stages = {}
 
-    def invoke_call(self, number, stage, role, model, digest, check, call, *, validate_fn):
+    def invoke_call(
+        self,
+        number,
+        stage,
+        role,
+        model,
+        digest,
+        check,
+        call,
+        *,
+        validate_fn,
+        diagnostics,
+        sanitize_fn=None,
+    ):
         check()
-        validate_fn(call(digest))
+        raw = call(digest)
+        validate_fn(sanitize_fn(raw) if sanitize_fn else raw)
 
     def mark_batch_stage(self, number, stage):
         self.stages[number] = stage
@@ -602,8 +640,8 @@ def execute(doc, replies=None):
     pieces, _, lines, _, warnings = prepared
     calls = MemoryCalls()
     replies = replies or Replies(doc)
-    generated, audit, _, _, _ = run_stage1_semantic_v2(
-        calls, replies, POLICY, pieces, "knowledge_only", lines, warnings
+    generated, audit, _, _, _ = run_stage1_semantic_v3(
+        calls, replies, POLICY, pieces, "knowledge_only", lines, warnings, version_id="fixture"
     )
     return prepared, generated, audit, calls.stages, replies.cross
 
@@ -637,7 +675,7 @@ def assert_receipt(doc, audit, spans=None):
     assert audit["final_status"] == "migrating", audit["verification_diffs"]
     assert not audit["verification_diffs"] and not audit["pending_verification_items"]
     receipt = audit["semantic_audit"]
-    assert receipt["protocol"] == "stage1-semantic-v2" and receipt["quorum_required"] == 2
+    assert receipt["protocol"] == "stage1-semantic-v3" and receipt["quorum_required"] == 2
     assert not receipt["repair_attempted"] and not receipt["defects_by_source"]
     assert set(receipt["verifier_verdicts"]) == set(ROLES)
     if spans is None:
@@ -655,9 +693,20 @@ def assert_receipt(doc, audit, spans=None):
             obligations = oracle.inventory(span.wire(), verifier.model)["obligations"]
             links = vote["dispositions"]
             assert obligations and all(d["disposition"] == "COVERED" for d in links)
-            assert Counter((d["obligation_id"], tuple(d["claim_ids"])) for d in links) == Counter(
-                (item["id"], (item["id"].rsplit(":", 1)[1],)) for item in obligations
+            coverage = next(
+                r for r in receipt["source_coverage"] if r["source_id"] == span.source_id
             )
+            mids = dict(
+                zip(
+                    (mid for mid, _ in evidence(doc, span.wire())),
+                    coverage["mention_ids"],
+                    strict=True,
+                )
+            )
+            assert len({d["obligation_id"] for d in links}) == len(obligations)
+            assert [d["claim_ids"] for d in links] == [
+                [mids[item["id"].split(":")[-1]]] for item in obligations
+            ]
     notes = receipt["advisory_notes"]
     assert all(n["severity"] == "ADVISORY" and n["quote"] is None for n in notes)
     assert Counter((n["source_id"], n["code"]) for n in notes) == Counter(
@@ -665,9 +714,9 @@ def assert_receipt(doc, audit, spans=None):
     )
     mentions = receipt["mentions_full"]
     assert len(mentions) == len(doc.facts)
-    assert {m["mention_id"] for m in mentions} == {f"m{i}" for i in range(len(doc.facts))}
-    for m in mentions:
-        fact = doc.facts[int(m["mention_id"][1:])]
+    assert len({m["mention_id"] for m in mentions}) == len(doc.facts)
+    ordered = [f for span in spans for _, f in evidence(doc, span.wire())]
+    for m, fact in zip(mentions, ordered, strict=True):
         assert m["summary_claim"] == fact.summary and m["normalized_term"] == doc.term
         assert (m["statement_type"], m["mention_role"]) == (fact.route, ROUTES[fact.route])
         assert m["conditions"] == list(fact.conditions) and m["exceptions"] == list(fact.exceptions)
@@ -769,7 +818,9 @@ def test_holdout(doc):
         assert len(pieces) > 1 and cross == set(MODELS[1:])
     spans = [s for n, p in enumerate(pieces, 1) for s in group_spans(p, n)]
     expected = [(n, t) for n, t in enumerate(doc.markdown.splitlines(), 1) if t.strip()]
-    assert [(r["line_no"], r["text"]) for s in spans for r in s.lines] == expected
+    assert [
+        (r["line_no"], r["text"]) for s in spans for r in s.lines if r["text"].strip()
+    ] == expected
     assert len({s.source_id for s in spans}) == len(spans)
     receipt = assert_receipt(doc, audit, spans)
     assert generated["mentions"] == receipt["mentions_full"]
@@ -849,6 +900,8 @@ def test_invalid_span_ownership_is_rejected(mutation):
         (Fact("仅限会员", "仅限会员"), Fact("排除退款", "排除退款")),
     )
     pieces, *_ = plan(doc)
+    spans = group_spans(pieces[0], 1)
+    pieces[0].lines[-1]["section_id"] = "other"
     spans = group_spans(pieces[0], 1)
     response = Stage1ExtractResponse.model_validate(Replies(doc).extract([s.wire() for s in spans]))
     response.validate_sources(spans)
@@ -958,11 +1011,47 @@ def test_two_pass_votes_cannot_mask_corruption(kind, source, rewrite, route, cod
     assert code in {d["code"] for d in audit["verification_diffs"]}
 
 
+@pytest.mark.parametrize(
+    "source,claim",
+    [
+        ("Only active customers qualify", "Customers qualify"),
+        ("仅限会员享受", "用户享受"),
+        ("仅统计有效记录", "仅统计记录"),
+    ],
+)
+def test_blind_verifier_blocks_omitted_condition_without_literal(source, claim):
+    class Blind(Replies):
+        def call_semantic_stage(self, *, stage, model, payload, **kwargs):
+            data = super().call_semantic_stage(stage=stage, model=model, payload=payload, **kwargs)
+            if stage.startswith("inventory"):
+                assert "claims" not in payload["sources"][0]
+                assert "value_or_operator" not in data["inventories"][0]["obligations"][0]
+            if stage.startswith("audit") and model == MODELS[2]:
+                data["verdicts"][0].update(
+                    verdict="FAIL_BLOCKING",
+                    dispositions=[
+                        dict(obligation_id="o1", disposition="DISTORTED", claim_ids=["m1"])
+                    ],
+                )
+            return data
+
+    doc = single(Fact(source, claim, kind="CONDITION"))
+    _, _, audit, _, _ = execute(doc, Blind(doc))
+    assert audit["final_status"] == "verify_warning" and not audit["verified_mentions"]
+    assert {d["code"] for d in audit["verification_diffs"]} == {OMISSION}
+
+
 @pytest.mark.parametrize("source", ["AVG(price)", "仅限会员"])
-def test_empty_blind_inventories_cannot_justify_skip(source):
+def test_blind_inventory_blocks_unjustified_skip(source):
     class Skip(Replies):
-        def inventory(self, span, model):
-            return dict(source_id=span["source_id"], obligations=[])
+        def call_semantic_stage(self, *, stage, **kwargs):
+            data = super().call_semantic_stage(stage=stage, **kwargs)
+            if stage.startswith("audit"):
+                data["verdicts"][0].update(
+                    verdict="FAIL_BLOCKING",
+                    dispositions=[dict(obligation_id="o1", disposition="MISSING")],
+                )
+            return data
 
         def extract(self, spans):
             data = super().extract(spans)
@@ -1046,11 +1135,14 @@ def test_block_mapping_and_question_without_echo(project, first, second_line, fi
         (Fact("Gross", "毛额"), Fact("Net", "净额")),
     )
     pieces, _, lines, _, warnings = plan(doc, project)
-    generated, audit, *_ = run_stage1_semantic_v2(
-        MemoryCalls(), Smuggle(doc), POLICY, pieces, project, lines, warnings
+    generated, audit, *_ = run_stage1_semantic_v3(
+        MemoryCalls(), Smuggle(doc), POLICY, pieces, project, lines, warnings, version_id="fixture"
     )
     assert audit["final_status"] == "verify_warning"
-    assert [d["code"] for d in audit["verification_diffs"]] == ["FABRICATED_MAPPING_BLOCKED"] * 2
+    expected = ["FABRICATED_MAPPING_BLOCKED"] * 2
+    if field == "proposed_predicate":
+        expected.append(MISSING)
+    assert [d["code"] for d in audit["verification_diffs"]] == expected
     assert not audit["business_questions"] and not generated["business_questions"]
     (candidate,) = audit["candidates"]
     assert candidate["physical_mapping_blocked"] and not any(

@@ -5,17 +5,18 @@ from hashlib import sha256
 from typing import Annotated, Literal, Self
 from unicodedata import normalize
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from semantica_agent.semantic_audit.contracts import AuditDefect, Key, Record, Text
 from semantica_agent.semantic_audit.coverage import index_sources
-from semantica_agent.semantic_audit.grounding import structured_defects
+from semantica_agent.semantic_audit.grounding import _extract_calls, structured_defects
 
 from .migrator import _normalize_anchor
 from .review import _PHYSICAL_CHECK
 from .statements import NARRATIVE_TYPES, STATEMENT_ROLES, TRIAGE_BY_ROLE, validate_statement_route
 
 Term = Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
+REDACTED_MAPPING = "[redacted mapping]"
 MAPPING_FIELDS = ("proposed_table_ref", "proposed_column", "proposed_predicate")
 
 
@@ -91,6 +92,7 @@ class Stage1Mention(Range):
 
 
 class Stage1Candidate(Range):
+    _blocked_fields: tuple[str, ...] = PrivateAttr(default=())
     candidate_id: Key
     term: Term
     summary: Text
@@ -271,13 +273,13 @@ class Stage1ExtractResponse(Record):
             ):
                 raise ValueError("业务问题缺少有效证据")
 
-    def sanitize(self, spans, project_type):
+    def sanitize(self, spans, project_type, *, tokens=()):
         candidates, blocked, private = [], [], set()
         for c in self.candidates:
             span = _owner(c, spans)
             text = _fold(_anchored(c, span))
             data = c.model_dump(exclude_none=True)
-            rejected = [
+            rejected = list(c._blocked_fields) or [
                 k
                 for k in MAPPING_FIELDS
                 if k in data
@@ -304,7 +306,7 @@ class Stage1ExtractResponse(Record):
             candidates.append(data)
         safe = []
         for q in self.business_questions:
-            if safe_question(q.model_dump(), private):
+            if safe_question(q.model_dump(), private, tokens=tokens):
                 safe.append(q)
                 continue
             span = next((s for s in spans if s.contains(q.left_line, q.left_line)), spans[0])
@@ -320,7 +322,6 @@ class Stage1ExtractResponse(Record):
 
     def deterministic(self, spans):
         result = {s.source_id: [] for s in spans}
-        by_id = {s.source_id: s for s in spans}
         mentions = {m.mention_id: m for m in self.mentions}
         for item in self.unresolved_items:
             result[item.source_id].append(defect("UNRESOLVED_REFERENCE", detail=item.reason))
@@ -328,11 +329,6 @@ class Stage1ExtractResponse(Record):
             errors = result[row.source_id]
             if row.disposition == "UNRESOLVED":
                 errors.append(defect("UNRESOLVED_REFERENCE"))
-            span = by_id[row.source_id]
-            if row.disposition == "SKIPPED_NON_SEMANTIC" and (
-                _has_restriction(span.text) or SKIP_RESTRICTION.search(span.text)
-            ):
-                errors.append(defect("MISSING_OBLIGATION"))
             claims = [mentions[mid] for mid in row.mention_ids]
             for m in claims:
                 if not validate_statement_route(m.model_dump(), allow_defaults=False)[1]:
@@ -350,23 +346,13 @@ class Stage1ExtractResponse(Record):
                         )
                     )
                 if m.statement_type in NARRATIVE_TYPES and (
-                    m.conditions
-                    or m.exceptions
-                    or m.effective_from
-                    or m.effective_to
-                    or (
-                        m.statement_type != "reference"
-                        and (
-                            _has_restriction(m.summary_claim)
-                            or _has_restriction(_anchored(m, span))
-                        )
-                    )
+                    m.conditions or m.exceptions or m.effective_from or m.effective_to
                 ):
                     errors.append(
                         defect(
                             "CLASSIFICATION_LOSS",
                             claim_id=m.mention_id,
-                            detail=_CLASSIFICATION_HINT,
+                            detail="Qualified statements require a substantive route",
                         )
                     )
                 if m.triage_category == "DISCUSSION_OR_TEMPORAL" and not (
@@ -375,13 +361,6 @@ class Stage1ExtractResponse(Record):
                     errors.append(defect("TEMPORAL_DRIFT", detail="TEMPORAL_OR_SCOPE_AMBIGUOUS"))
                 if m.unresolved_terms:
                     errors.append(defect("UNRESOLVED_REFERENCE"))
-            if claims:
-                intervals = {(m.effective_from, m.effective_to) for m in claims}
-                errors.extend(
-                    structured_defects(
-                        by_id[row.source_id].text, claims_text(claims), intervals=intervals
-                    )
-                )
         return result
 
 
@@ -416,17 +395,76 @@ def _matches(value, text, *, identifier=False):
     return re.search(prefix + re.escape(v) + suffix, text) is not None
 
 
-def disclosed(text, private):
+def _token_hash(salt: str, token: str) -> str:
+    return sha256(f"{salt}:{token}".encode()).hexdigest()[:32]
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "_"
+
+
+def redaction_tokens(salt: str, values: set[str]) -> list:
+    entries = set()
+    for raw in values:
+        folded = _fold(raw).strip()
+        if not folded:
+            continue
+        collapsed = " ".join(folded.split())
+        kind = -1 if re.fullmatch(r"[a-z0-9_]+", collapsed) else len(collapsed)
+        entries.add((kind, len(collapsed), _token_hash(salt, collapsed)))
+        if "." in collapsed:
+            for part in collapsed.split("."):
+                part = part.strip()
+                if len(part) >= 2:
+                    pk = -1 if re.fullmatch(r"[a-z0-9_]+", part) else len(part)
+                    entries.add((pk, len(part), _token_hash(salt, part)))
+    return [salt, sorted([kind, length, digest] for kind, length, digest in entries)]
+
+
+def _disclosed_by_tokens(folded: str, token_sets) -> bool:
+    if not token_sets:
+        return False
+    compact = " ".join(folded.split())
+    for salt, entries in token_sets:
+        ident_by_len: dict[int, set[str]] = {}
+        raw_by_len: dict[int, set[str]] = {}
+        for kind, length, digest in entries:
+            if length <= 0:
+                continue
+            (ident_by_len if kind < 0 else raw_by_len).setdefault(length, set()).add(digest)
+        for text in (folded, compact):
+            n = len(text)
+            for length, digests in ident_by_len.items():
+                if length > n:
+                    continue
+                for i in range(n - length + 1):
+                    if (i == 0 or not _is_ident_char(text[i - 1])) and (
+                        i + length == n or not _is_ident_char(text[i + length])
+                    ):
+                        if _token_hash(salt, text[i : i + length]) in digests:
+                            return True
+            for length, digests in raw_by_len.items():
+                if length > n:
+                    continue
+                for i in range(n - length + 1):
+                    if _token_hash(salt, text[i : i + length]) in digests:
+                        return True
+    return False
+
+
+def disclosed(text, private, *, tokens=()):
     folded = _fold(text)
     compact = " ".join(folded.split())
-    return bool(_PHYSICAL_CHECK.search(compact)) or any(
-        _matches(v, folded, identifier=True) or _matches(v, folded) for v in private
+    return (
+        bool(_PHYSICAL_CHECK.search(compact))
+        or any(_matches(v, folded, identifier=True) or _matches(v, folded) for v in private)
+        or _disclosed_by_tokens(folded, tokens)
     )
 
 
-def safe_question(question, private):
+def safe_question(question, private, *, tokens=()):
     return not any(
-        disclosed(question[k], private)
+        question[k] == REDACTED_MAPPING or disclosed(question[k], private, tokens=tokens)
         for k in ("question", "impact", "left_quote", "right_quote", "first", "second")
         if k in question
     )
@@ -477,42 +515,6 @@ def claims_text(claims):
     )
 
 
-_CLASSIFICATION_HINT = (
-    "Use non-narrative statement_type (definition/filter/formula/boundary/exception) "
-    "with triage_category=DEFINITIONAL (or DISCUSSION_OR_TEMPORAL for scoped dated changes), "
-    "not process/scenario/reference/skip"
-)
-_ISO_DATE = re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b")
-_FORMULA_EQ = re.compile(r"(?<![<>!=])=(?!=)[^=\n]*[*×/÷+\-]")
-_NON_EQ_RESTRICTION = re.compile(
-    r"(?:>=|<=|>|<|≥|≤)\s*[+-]?\d|\b(?:in|sum|count|avg|min|max)\s*\(|"
-    r"不得|禁止|除外|排除|剔除|不计入|不包括|不纳入|!=|<>|≠|\b(?:not|never|exclude\w*|except\w*|unless|without|forbidden|prohibited)\b|"
-    r"\d{4}[-年/]\d{1,2}(?:[-月/]\d{1,2}日?)?\s*(?:至|到|[-~—–,/]|and|to|through)\s*\d{4}",
-    re.I,
-)
-RESTRICTION = re.compile(
-    r"(?:>=|<=|>|<|≥|≤)\s*[+-]?\d|\b(?:in|sum|count|avg|min|max)\s*\(|(?<![<>!=])=(?!=)[^=\n]*[*×/÷+\-]|"
-    r"不得|禁止|除外|排除|剔除|不计入|不包括|不纳入|!=|<>|≠|\b(?:not|never|exclude\w*|except\w*|unless|without|forbidden|prohibited)\b|"
-    r"\d{4}[-年/]\d{1,2}(?:[-月/]\d{1,2}日?)?\s*(?:至|到|[-~—–,/]|and|to|through)\s*\d{4}",
-    re.I,
-)
-
-
-def _has_restriction(text):
-    return bool(_NON_EQ_RESTRICTION.search(text) or _FORMULA_EQ.search(_ISO_DATE.sub(" ", text)))
-
-
-SKIP_RESTRICTION = re.compile(
-    r"仅限|仅适用于|只有|仅当|必须|须满足|\b(?:only|must|mandatory|required)\b", re.I
-)
-CONDITION = re.compile(
-    r"仅|只|当|限|满足|前提|要求|\b(?:only|when|if|must|require\w*|eligible|active|valid)\b", re.I
-)
-_QUALIFIER = re.compile(
-    r"\b(?:only|must be|require\w*)\s+(?:the\s+)?([a-z][a-z0-9_]{2,})\b|"
-    r"(?:仅统计|仅适用于|仅限|只有|仅|限于|要求|满足)([\u4e00-\u9fff]{2})",
-    re.I,
-)
 _NEGATION = re.compile(
     r"不|未|无|非|禁止|除外|排除|剔除|以外|!=|<>|≠|"
     r"\b(?:no|not|never|exclude\w*|except\w*|unless|without|omit\w*|forbidden|prohibited)\b",
@@ -528,16 +530,40 @@ _LITERAL = re.compile(r"(\d{4}-\d\d-\d\d)|(-?\d+(?:\.\d+)?)\s*(%?)")
 
 
 def _literals(text):
-    text = re.sub(
-        r"^#{1,6}[^\S\n]+\d+(?:\.\d+)*\.[^\S\n]+|^[^\S\n]*\d+[.)][^\S\n]+",
-        "",
-        text,
-        flags=re.MULTILINE,
-    )
     return {date or (Decimal(value), unit) for date, value, unit in _LITERAL.findall(text)}
 
 
+_RESTRICTION_LOGIC = re.compile(
+    r"仅|只|限|若|当|如果|前提|满足|符合|须|必须|"
+    r"\b(?:only|if|when|where|provided|requires?|must|eligible|restricted)\b",
+    re.I,
+)
+_UNIT_TOKEN = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]")
+
+
+def _core_units(text: str) -> list[str]:
+    return _UNIT_TOKEN.findall(_RESTRICTION_LOGIC.sub(" ", _fold(text)))
+
+
+def _condition_omitted(original: str, local_text: str, related_text: str, linked) -> bool:
+    if any(m.conditions for m in linked):
+        return False
+    src_core = _core_units(original)
+    rel_core = _core_units(related_text)
+    if rel_core and len(rel_core) < len(src_core):
+        it = iter(src_core)
+        if all(unit in it for unit in rel_core):
+            return True
+    return bool(
+        _RESTRICTION_LOGIC.search(original)
+        and not any(m.applicable_scope for m in linked)
+        and not _RESTRICTION_LOGIC.search(local_text)
+        and not (set(src_core) <= set(_core_units(local_text)))
+    )
+
+
 def _normalize_bounds(text):
+    text = text.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
     text = re.sub(
         r"(?:不低于|不少于|至少|\b(?:at least|no less than))(?=\s*-?\d)", ">=", text, flags=re.I
     )
@@ -546,24 +572,37 @@ def _normalize_bounds(text):
     )
 
 
-_DATE_OR_CODE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\b(?:[A-Z][A-Z_0-9]+-\d+|[a-z_]+-0\d+)\b")
 _OPERAND = r"(?:\d+\.\d+|\w+)"
 _ORDERED_PAIR = re.compile(rf"\(?\b({_OPERAND})\b\)?\s*([/-])\s*(?=\(?\b({_OPERAND})\b\)?)")
 
 
+_ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d")
+
+
 def _ordered_pairs(text):
-    text = _fold(_DATE_OR_CODE.sub(" ", text))
-    text = text.replace("除以", "/").replace("÷", "/").replace("减", "-")
+    text = _ISO_DATE.sub(" ", _fold(text))
+    text = text.replace("除以", "/").replace("乘以", "*").replace("减去", "-").replace("加上", "+")
+    text = text.translate(str.maketrans("÷减乘加", "/-*+"))
     return set(_ORDERED_PAIR.findall(text))
 
 
-def _reversed_operands(src, text):
-    actual = _ordered_pairs(text)
-    return any((right, op, left) in actual for left, op, right in _ordered_pairs(src) - actual)
+def _operand_drift(src, text):
+    expected, actual = _ordered_pairs(src), _ordered_pairs(text)
+    if not expected or not actual:
+        return False
+    for left, op, right in expected - actual:
+        if (right, op, left) in actual:
+            return True
+        for a_l, a_op, a_r in actual:
+            if op == a_op and (
+                a_l == left or a_r == right or all(t.isascii() for t in (left, right, a_l, a_r))
+            ):
+                return True
+    return False
 
 
 def _operators(text):
-    text = _DATE_OR_CODE.sub("0", text)
+    text = _ISO_DATE.sub(" ", text)
     return {
         op
         for op, pattern in (
@@ -605,8 +644,12 @@ def _negation_preserved(src, linked):
     )
 
 
-def trace_defects(inventory, vote, claims):
+def trace_defects(inventory, vote, claims, *, evidence_by_id=None):
     obligations = {o.id: o for o in inventory.obligations}
+
+    def anchor(oid):
+        return evidence_by_id[oid] if evidence_by_id is not None else obligations[oid].source_span
+
     for d in vote.dispositions:
         if d.disposition != "COVERED":
             continue
@@ -623,30 +666,101 @@ def trace_defects(inventory, vote, claims):
             "FILTER",
             "BOUNDARY",
         } and all(m.statement_type in NARRATIVE_TYPES for m in linked):
-            yield defect("CLASSIFICATION_LOSS", quote=o.source_span, detail=_CLASSIFICATION_HINT)
+            yield defect(
+                "CLASSIFICATION_LOSS",
+                quote=o.source_span,
+                detail="Qualified statements require a substantive route",
+            )
         text = _normalize_bounds(claims_text(linked))
-        src = _normalize_bounds(o.source_span)
+        literal = getattr(o, "value_or_operator", None)
+        original = _normalize_bounds(o.source_span)
+        lit_norm = _normalize_bounds(literal) if literal else None
+        lit_vals = _literals(lit_norm) if lit_norm else set()
+        src = lit_norm if lit_vals else original
+        if literal and re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", literal):
+            literal_with_unit = literal
+            if not literal.endswith("%"):
+                value = Decimal(literal)
+                values = _literals(original)
+                if (value, "%") in values and (value, "") not in values:
+                    literal_with_unit += "%"
+            src = literal_with_unit
+            amount = re.escape(literal_with_unit.removesuffix("%"))
+            if literal_with_unit.endswith("%"):
+                amount += r"\s*%"
+            comparisons = set(
+                re.findall(r"(>=|<=|!=|<>|[><≥≤=])\s*" + amount + r"(?!\d|\.\d)", original)
+            )
+            if len(comparisons) == 1:
+                src = comparisons.pop() + " " + literal_with_unit
+        local_text = text
+        related_ids = list(
+            dict.fromkeys(
+                mid
+                for row in vote.dispositions
+                if row.disposition == "COVERED" and anchor(row.obligation_id) == anchor(o.id)
+                for mid in row.claim_ids
+            )
+        )
+        related_claims = [claims[mid] for mid in related_ids] if related_ids else linked
+        related_text = _normalize_bounds(claims_text(related_claims))
+        original_values = _literals(original)
+        shared_values = (
+            not lit_vals
+            and original_values
+            and any(
+                row.disposition == "COVERED"
+                and row.obligation_id != o.id
+                and anchor(row.obligation_id) == anchor(o.id)
+                and original_values
+                <= _literals(
+                    getattr(obligations[row.obligation_id], "value_or_operator", None) or ""
+                )
+                for row in vote.dispositions
+            )
+        )
+        if shared_values or (
+            not literal and (len(original_values) > 1 or len(_extract_calls(src)) > 1)
+        ):
+            text = related_text
+        expression = (
+            lit_norm
+            if lit_norm and _operators(lit_norm) and len(lit_norm.strip()) > 1
+            else original
+        )
         if o.kind == "FORMULA" and (
-            not _operators(src) <= _operators(text) or _reversed_operands(src, text)
+            not _operators(expression) <= _operators(text)
+            or (not _matches(expression, _fold(text)) and _operand_drift(expression, text))
         ):
             yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
-        if o.kind in {"CONDITION", "FILTER"}:
-            qualifiers = _QUALIFIER.findall(src)
-            folded = _fold(text)
-            if any(not _matches(a or b, folded) for a, b in qualifiers) or (
-                not qualifiers
-                and CONDITION.search(src)
-                and not any(m.conditions for m in linked)
-                and not CONDITION.search(text)
-            ):
-                yield defect("CONDITION_OMISSION", quote=o.source_span)
         if (
-            o.kind in {"NEGATION", "EXCEPTION"} or o.polarity == "EXCLUDED" or _NEGATION.search(src)
-        ) and not _negation_preserved(src, linked):
+            o.kind in {"NEGATION", "EXCEPTION"}
+            or o.polarity == "EXCLUDED"
+            or (o.kind == "FILTER" and _NEGATION.search(lit_norm or src))
+        ) and not _negation_preserved(lit_norm or src, linked):
             yield defect("NEGATION_INVERSION", quote=o.source_span)
+        if o.kind in {"CONDITION", "FILTER"} and not lit_vals:
+            if literal and not _matches(lit_norm, _fold(local_text)):
+                yield defect("CONDITION_OMISSION", quote=o.source_span)
+            elif not literal and _condition_omitted(original, local_text, related_text, linked):
+                yield defect("CONDITION_OMISSION", quote=o.source_span)
         if not _literals(src) <= _literals(text) or any(
-            re.search(op, src) and not re.search(pattern, text, re.I)
+            (
+                re.search(rf"(?:{op})(?=\s*[+-]?\d)", src)
+                or re.search(rf"[\w)]\s*(?:{op})\s*\w", src)
+            )
+            and not re.search(pattern, text, re.I)
             for op, pattern in _COMPARISONS
         ):
             yield defect("MISSING_OBLIGATION", quote=o.source_span)
-        yield from structured_defects(src, text)
+        intervals = {
+            (m.effective_from, m.effective_to)
+            for m in related_claims
+            if m.effective_from or m.effective_to
+        }
+        if lit_norm and _extract_calls(lit_norm):
+            yield from structured_defects(lit_norm, local_text)
+            yield from structured_defects(original, related_text, intervals=intervals or None)
+        else:
+            yield from structured_defects(src, text)
+            yield from structured_defects(original, related_text, intervals=intervals or None)

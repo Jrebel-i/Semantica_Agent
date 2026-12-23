@@ -22,6 +22,16 @@ from semantica_agent.semantic_audit.policy import evaluate_quorum
 @pytest.mark.parametrize(
     "message,reason",
     [
+        *[
+            (code, code.lower())
+            for code in """INVALID_LINE_ORDER INVALID_SOURCE INVALID_FRAGMENT
+        UNKNOWN_SOURCE UNKNOWN_REF INVALID_RANGE INVALID_EVIDENCE INVALID_QUESTION_LINE
+        UNGROUNDED_LITERAL MISSING_EVIDENCE UNKNOWN_ALIAS INVALID_ALIASES FOREIGN_EVIDENCE
+        EVIDENCE_TOO_LONG INVALID_SKIP MISSING_DISPOSITION SAME_QUESTION_LINE
+        INVALID_SOURCE_OWNERSHIP
+        INVALID_ROUTE FOREIGN_QUESTION_OWNER INVALID_TEMPORAL_ROUTE INCOMPLETE_TEMPORAL_ROUTE
+        DUPLICATE_JSON_FIELD INVALID_JSON_CONSTANT""".split()
+        ],
         ("引文不属于冻结来源", "quote_mismatch"),
         ("覆盖范围不符", "coverage_range_mismatch"),
         ("来源缺失、重复或越界", "coverage_incomplete"),
@@ -48,9 +58,57 @@ def test_classify_validation_error(message, reason):
     assert classify_validation_error(ValueError(message + " 'private document text'")) == reason
 
 
+def test_v3_wrapped_value_error_has_closed_tag():
+    from semantica_agent.semantic_audit.wire import EvidencePointer
+
+    with pytest.raises(ValidationError) as error:
+        EvidencePointer(lines=[3, 1])
+    assert classify_validation_error(error.value) == "invalid_line_order"
+
+
+def test_balanced_calls_and_scoped_negation():
+    from semantica_agent.semantic_audit.grounding import _extract_calls
+
+    assert _extract_calls("F(G(x,y), Z) / NOT H(y)") == {
+        (False, "g", ("x", "y")),
+        (False, "f", ("g(x,y)", "z")),
+        (True, "h", ("y",)),
+    }
+    assert {d.code for d in structured_defects("F(x) + NOT H(y)", "F(x) + H(y)")} == {
+        "NEGATION_INVERSION"
+    }
+    assert not structured_defects("F(x) + G(y)", "g(y) + f(X)")
+
+
+def test_reversed_interval_with_and_without_structured_dates():
+    a, b = "2025-01-01", "2025-05-01"
+    for candidate, intervals in [
+        (f"{b} to {a}", None),
+        (f"{b} to {a}", {(a, b)}),
+        (f"{b} then {a}", None),
+        (f"{a} to {b}", {(b, a)}),
+    ]:
+        assert {
+            d.code for d in structured_defects(f"{a} to {b}", candidate, intervals=intervals)
+        } == {"TEMPORAL_DRIFT"}
+    assert not structured_defects(f"{a} to {b}", f"{a} then {b}")
+
+
 def test_classify_unknown_exception_uses_closed_fallback():
     custom = type("UntrustedMarker", (Exception,), {})("private")
     assert classify_validation_error(custom) == "validation_error:Exception"
+
+
+def test_v3_pointer_diagnostics_hide_unknown_keys():
+    from semantica_agent.semantic_audit.wire import InventoryWireV3
+
+    item = dict(kind="FACT", polarity="REQUIRED", evidence={"lines": [True, 1]})
+    with pytest.raises(ValidationError) as error:
+        InventoryWireV3(inventories=[dict(source_id="s", obligations=[item])])
+    assert (
+        classify_validation_error(error.value)
+        == "schema:int_type:inventories.obligations.evidence.lines"
+    )
 
 
 def test_schema_diagnostics():
@@ -168,6 +226,10 @@ def test_pass_cannot_override_blind_obligations(status):
     [
         ("金额 > 100", "金额 >= 100"),
         ("x NOT IN (1)", "x IN (1)"),
+        ("combine(a,b)", "combine(b,a)"),
+        ("custom(x)", "different(x)"),
+        ("SUM(x) / COUNT(y)", "AVG(x) / COUNT(y)"),
+        ("ROUND(SUM(x), 2)", "ROUND(AVG(x), 2)"),
         ("SUM(x)", "AVG(x)"),
         ("比例 < 5%", "比例 < 5"),
         ("2026-01-01 至 2026-02-01", "2026-01-01"),

@@ -784,14 +784,28 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def _unique_fields(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("DUPLICATE_JSON_FIELD")
+    return data
+
+
+def _invalid_constant(value):
+    raise ValueError("INVALID_JSON_CONSTANT")
+
+
 def _extract_json_object(raw_text: str, *, stage: str, semantic: bool = False) -> dict[str, Any]:
     text = raw_text.strip()
-    fence_m = _JSON_FENCE_RE.fullmatch(text) if semantic else _JSON_FENCE_RE.search(text)
-    if fence_m:
+    if not semantic and (fence_m := _JSON_FENCE_RE.search(text)):
         text = fence_m.group(1).strip()
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+        parsed = (
+            json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+            if semantic
+            else json.loads(text)
+        )
+    except (ValueError, RecursionError) as exc:
         raise DualModelCallError(
             stage=stage,
             code="MIGRATION_MODEL_INVALID_JSON",

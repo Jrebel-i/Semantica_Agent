@@ -28,6 +28,75 @@ TABLE, COLUMN = (sha256(str(i).encode()).hexdigest()[:12] for i in range(2))
 BUDGET = ModelBudget(window=64000, output=8000, margin=500, audit_output=4000)
 
 
+def fixture_spans(payload):
+    return [
+        dict(
+            source_id=s["id"],
+            start_line=s["rows"][0][0],
+            end_line=s["rows"][-1][0],
+            text="\n".join(t for _, t in s["rows"]),
+            section_id="test",
+            start_offset=None,
+            end_offset=None,
+        )
+        for s in payload["sources"]
+    ]
+
+
+def compact_extract(data):
+    sources = []
+    names = {
+        "normalized_term": "term",
+        "summary_claim": "claim",
+        "statement_type": "type",
+        "business_domain": "domain",
+        "applicable_scope": "scope",
+        "unresolved_terms": "unresolved",
+    }
+    omit = {
+        "mention_id",
+        "candidate_id",
+        "section_id",
+        "mention_role",
+        "triage_category",
+        "start_line",
+        "end_line",
+        "start_offset",
+        "end_offset",
+    }
+
+    def compact(item):
+        return dict(
+            lines=[item["start_line"], item["end_line"]],
+            **{names.get(k, k): v for k, v in item.items() if k not in omit},
+        )
+
+    for row in data["source_coverage"]:
+        key = row["source_id"]
+        source = dict(
+            source_id=key,
+            claims=[compact(m) for m in data["mentions"] if m["mention_id"] in row["mention_ids"]],
+            candidates=[
+                compact(c)
+                for c in data["candidates"]
+                if row["start_line"] <= c["start_line"] <= row["end_line"]
+            ],
+        )
+        if row.get("skip_reason"):
+            source["skip_reason"] = row["skip_reason"]
+        for u in data.get("unresolved_items", []):
+            if u["source_id"] == key:
+                source["unresolved_reason"] = u["reason"]
+        sources.append(source)
+    return dict(
+        sources=sources,
+        questions=[
+            {k: v for k, v in q.items() if k not in ("question_id", "left_quote", "right_quote")}
+            for q in data.get("business_questions", [])
+        ],
+    )
+
+
 class Gateway:
     def __init__(self):
         self.calls = []
@@ -91,17 +160,14 @@ class Gateway:
     def call_semantic_stage(self, *, stage, payload, model, **kwargs):
         self.calls.append((stage, model, payload))
         if stage.startswith("cross_piece_audit"):
-            return dict(
-                verdicts=[
-                    dict(
-                        source_id="doc_cross_piece",
-                        verdict="FAIL_BLOCKING" if self.mode == "cross" else "PASS",
-                    )
-                ]
-            )
-        spans = payload["spans"]
+            return dict(verdict="FAIL_BLOCKING" if self.mode == "cross" else "PASS")
+        spans = fixture_spans(payload)
         if stage in ("extract", "repair"):
-            return self.extract(spans, stage)
+            data = compact_extract(self.extract(spans, stage))
+            for row in data["sources"]:
+                for c in row["candidates"]:
+                    c["lines"][1] = c["lines"][0]
+            return data
         if stage.startswith("inventory"):
             return dict(
                 inventories=[
@@ -109,7 +175,10 @@ class Gateway:
                         source_id=s["source_id"],
                         obligations=[
                             dict(
-                                id=model, kind=self.kind, polarity="REQUIRED", source_span=s["text"]
+                                kind=self.kind,
+                                applies_to=model,
+                                polarity="REQUIRED",
+                                evidence=dict(lines=[s["start_line"], s["end_line"]]),
                             )
                         ],
                     )
@@ -129,17 +198,23 @@ class Gateway:
             vote = dict(
                 source_id=key,
                 verdict="PASS",
-                dispositions=[dict(obligation_id=model, disposition="COVERED", claim_ids=[key])],
+                dispositions=[dict(obligation_id="o1", disposition="COVERED", claim_ids=["m1"])],
             )
             if self.mode == "skip":
-                vote["dispositions"][0]["claim_ids"] = []
+                vote.update(
+                    verdict="FAIL_BLOCKING",
+                    dispositions=[dict(obligation_id="o1", disposition="MISSING")],
+                )
             if self.mode == "advisory":
                 vote["defects"] = [
-                    dict(code=code, severity="ADVISORY", quote="paraphrased")
+                    dict(code=code)
                     for code in ("WORDING_VARIATION", "LABEL_VARIATION", "EQUIVALENT_DECOMPOSITION")
                 ]
             if self.mode == "disagree" and model == MODELS[2]:
-                vote.update(verdict="FAIL_BLOCKING", dispositions=[])
+                vote.update(
+                    verdict="FAIL_BLOCKING",
+                    dispositions=[dict(obligation_id="o1", disposition="MISSING")],
+                )
             if self.mode == "bad_quote":
                 vote.update(
                     verdict="FAIL_BLOCKING",
@@ -152,9 +227,7 @@ class Gateway:
             ):
                 vote.update(
                     verdict="FAIL_REPAIRABLE",
-                    defects=[
-                        dict(code="CONDITION_OMISSION", severity="SUBSTANTIVE", quote=span["text"])
-                    ],
+                    defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
                     repair_hints=["restore condition"],
                 )
             votes.append(vote)
@@ -229,7 +302,7 @@ def test_markdown_and_server_snapshot(env):
     assert audit["final_status"] == "migrating" and not audit["verification_diffs"]
     assert not audit["business_questions"] and not task["requires_human_review"]
     receipt = audit["semantic_audit"]
-    assert receipt["protocol"] == "stage1-semantic-v2" and receipt["quorum_required"] == 2
+    assert receipt["protocol"] == "stage1-semantic-v3" and receipt["quorum_required"] == 2
     assert receipt["mentions_full"][0]["conditions"] == ["active"]
     assert receipt["mentions_full"][0]["exceptions"] == ["refunds"]
     from semantica_agent.modules.documents.snapshots import candidate_bytes
@@ -257,10 +330,12 @@ def test_markdown_and_server_snapshot(env):
     assert mention["claim_sha256"] == expected and mention["source_authority"] is None
     for stage, model, payload in g.calls:
         if stage.startswith("inventory"):
-            assert set(payload) == {"spans", "context"} and len(payload["spans"]) <= 4
+            assert set(payload) == {"sources", "context"} and len(payload["sources"]) <= 4
         if stage.startswith("audit"):
-            assert len(payload["spans"]) <= 3
-            assert all(i["obligations"][0]["id"] == model for i in payload["own_inventory"])
+            assert len(payload["sources"]) <= 3
+            for item in payload["sources"]:
+                (obligation,) = item["own_inventory"]
+                assert (obligation["id"], obligation["applies_to"]) == ("o1", model)
     assert confirm(client, settings, task)["status"] == "synced"
 
 
@@ -339,18 +414,90 @@ def test_targeted_repair_once(env, mode, expected):
     second(env[0])
     g = env[2]
     g.mode = mode
-    task, audit = run(env, "accepted\n\nneeds correction")
+    task, audit = run(env, "# accepted\n# needs correction")
     assert task["stage"] == expected, task
     assert audit["semantic_audit"]["repair_attempted"]
     assert [m["summary_claim"] for m in audit["semantic_audit"]["mentions_full"]] == [
-        "accepted",
+        "# accepted",
         "corrected",
     ]
     counts = Counter(stage for stage, _, _ in g.calls)
     assert counts["repair"] == 1 and counts["inventory_w1"] == counts["audit_repair_w1"] == 2
     for stage, _, payload in g.calls:
         if "repair" in stage:
-            assert [s["source_id"] for s in payload["spans"]] == ["p1_s2"]
+            assert [s["id"] for s in payload["sources"]] == ["p1_s2"]
+
+
+@pytest.mark.parametrize("value", ["secret", None])
+def test_knowledge_receipt_replays_block_without_physical_keys(env, monkeypatch, value):
+    from semantica_agent.modules.documents.checkpoints import Checkpoints, Superseded
+    from semantica_agent.modules.documents.semantic_migration import Runner
+
+    client, _, g = env
+    g.mode = "mapping"
+    original = g.extract
+
+    def response(spans, stage):
+        data = original(spans, stage)
+        candidate = data["candidates"][0]
+        candidate.pop("proposed_table_ref")
+        candidate["proposed_column"] = value
+        return data
+
+    g.extract = response
+    observed = []
+    sanitize = Runner.sanitize
+
+    def capture(self, *args):
+        result = sanitize(self, *args)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(Runner, "sanitize", capture)
+    mark = Checkpoints.mark_batch_stage
+
+    def crash(self, number, stage):
+        if stage == "verify_warning":
+            raise Superseded
+        mark(self, number, stage)
+
+    url = upload(client, "one") + "/run"
+    with monkeypatch.context() as patch:
+        patch.setattr(Checkpoints, "mark_batch_stage", crash)
+        first = client.post(url).json()["data"]
+    count = len(g.calls)
+    assert len(observed) == 1 and observed[0][1][0]["code"] == "FABRICATED_MAPPING_BLOCKED"
+    with Session(client.app.state.engine) as db:
+        call = db.scalar(
+            select(ZoneAMigrationCall).filter_by(
+                task_id=first["task_id"], stage="extract", state="succeeded"
+            )
+        )
+        encoded = call.response_json
+        assert "proposed_column" not in encoded and "secret" not in encoded
+        assert json.loads(encoded)["_blocked_mappings"] == [["p1_s1", 0, ["column"]]]
+        cid = call.call_id
+    assert client.post(url).json()["data"]["stage"] == "verify_warning"
+    assert len(g.calls) == count and len(observed) == 2 and observed[0] == observed[1]
+    assert observed[1][0][0]["physical_mapping_blocked"] is True
+    with Session(client.app.state.engine) as db:
+        assert db.get(ZoneAMigrationCall, cid).response_json == encoded
+        audit = json.loads(db.get(ZoneAMigrationTask, first["task_id"]).verification_payload_json)
+        assert audit["verification_diffs"][0]["code"] == "FABRICATED_MAPPING_BLOCKED"
+        assert audit["candidates"][0]["physical_mapping_blocked"] is True
+
+
+def test_knowledge_null_sources_has_schema_diagnostic(env):
+    client, _, gateway = env
+    gateway.call_semantic_stage = lambda **kwargs: dict(sources=None)
+    task, _ = run(env)
+    assert task["error_code"] == "MODEL_RESPONSE_INVALID"
+    with Session(client.app.state.engine) as db:
+        calls = list(db.scalars(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"])))
+        assert len(calls) == 2 and all(
+            json.loads(c.response_json)["diagnostic"]["reason"] == "schema:list_type:sources"
+            for c in calls
+        )
 
 
 @pytest.mark.parametrize("warehouse", [True, False])
@@ -368,8 +515,13 @@ def test_local_physical_boundary(env, warehouse):
     assert candidate["physical_mapping_blocked"] and not any(
         k.startswith("proposed_") for k in candidate
     )
-    (diff,) = audit["verification_diffs"]
+    diff, *others = audit["verification_diffs"]
     assert diff["code"] == "FABRICATED_MAPPING_BLOCKED" and "proposed_column" in diff["message"]
+    if not warehouse:
+        assert TABLE not in str(audit) and COLUMN not in str(audit)
+        assert [item["code"] for item in others] == ["MISSING_OBLIGATION"]
+    else:
+        assert not others
     assert COLUMN not in diff["message"] + audit["pending_verification_items"][0]["reason"]
 
 
@@ -386,11 +538,12 @@ def test_cross_piece_audit_and_offsets(env, mode):
         s
         for stage, _, payload in g.calls
         if stage == "extract"
-        for s in payload["spans"]
-        if s["start_line"] == 2
+        for s in payload["sources"]
+        if s["rows"][0][0] == 2
     ]
-    assert "".join(s["text"] for s in fragments) == line
-    assert fragments[0]["start_offset"] == 0 and fragments[-1]["end_offset"] == len(line)
+    assert "".join(s["rows"][0][1] for s in fragments) == line
+    anchors = [r for r in task["batches"] if r["start_line"] == 2]
+    assert anchors[0]["start_offset"] == 0 and anchors[-1]["end_offset"] == len(line)
     assert task["stage"] == ("verify_warning" if mode else "staged_candidate")
     if mode:
         assert audit["verification_diffs"][0]["code"] == "CROSS_PIECE_SEMANTIC_DEFECT"
@@ -447,6 +600,7 @@ def test_frozen_legacy_plan_does_not_switch_protocol(env):
 
     client, settings, _ = env
     settings.stage1_verification_protocol = "legacy"
+    settings.model_fields_set.discard("stage1_verification_protocol")
     gateway = client.app.state.zone_a_migration_client = Batches()
     gateway.fail_verify = True
     task = stage(client, "订单已出票")
@@ -458,6 +612,132 @@ def test_frozen_legacy_plan_does_not_switch_protocol(env):
     done = client.post(url + "/run").json()["data"]
     assert done["stage"] == "staged_candidate", done
     assert len(gateway.generate_calls) == 1 and len(gateway.verify_calls) == 2
+
+
+def test_frozen_legacy_plan_before_first_call_does_not_switch_protocol(env, monkeypatch):
+    from test_document_batches import Batches
+
+    from semantica_agent.modules.documents.checkpoints import Checkpoints, Superseded
+
+    client, settings, _ = env
+    settings.stage1_verification_protocol = "legacy"
+    settings.model_fields_set.discard("stage1_verification_protocol")
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    url = upload(client, "订单已出票") + "/run"
+    with monkeypatch.context() as patch:
+
+        def stop(*args, **kwargs):
+            raise Superseded
+
+        patch.setattr(Checkpoints, "invoke", stop)
+        task = client.post(url).json()["data"]
+    with Session(client.app.state.engine) as db:
+        assert db.get(ZoneAMigrationTask, task["task_id"]).batch_plan_sha256
+        assert not db.scalar(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"]))
+    settings.stage1_verification_protocol = "semantic_v2"
+    done = client.post(url).json()["data"]
+    assert done["stage"] == "staged_candidate", done
+    assert len(gateway.generate_calls) == 1 and len(gateway.verify_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "secret,impact_tpl", [("sensitive_col_" + COLUMN[:6], "Check {s}"), ("敏感列", "请核对{s}。")]
+)
+@pytest.mark.parametrize("proposal_first", [True, False])
+def test_knowledge_only_cross_piece_replay_redacts_rejected_values(
+    env, monkeypatch, proposal_first, secret, impact_tpl
+):
+    from semantica_agent.modules.documents import semantic_migration
+    from semantica_agent.modules.documents.checkpoints import Superseded
+
+    client, settings, g = env
+    settings.zone_a_max_batch_bytes = 256
+    original = g.extract
+
+    def extract(spans, stage):
+        data = original(spans, stage)
+        is_first = spans[0]["start_line"] == 1
+        if is_first == proposal_first:
+            data["candidates"] = [
+                dict(
+                    candidate_id="c1",
+                    term="t",
+                    summary="first",
+                    section_id=spans[0]["section_id"],
+                    start_line=spans[0]["start_line"],
+                    end_line=spans[0]["start_line"],
+                    proposed_column=secret,
+                )
+            ]
+        else:
+            data["mentions"][0]["summary_claim"] = impact_tpl.format(s=secret)
+            data["candidates"] = [
+                dict(
+                    candidate_id="c2",
+                    term="t",
+                    summary=impact_tpl.format(s=secret),
+                    section_id=spans[0]["section_id"],
+                    start_line=spans[0]["start_line"],
+                    end_line=spans[0]["start_line"],
+                )
+            ]
+            data["business_questions"] = [
+                dict(
+                    question_id="q1",
+                    category="definition",
+                    question="Which rule?",
+                    impact=impact_tpl.format(s=secret),
+                    left_line=spans[0]["start_line"],
+                    left_quote=spans[0]["text"].splitlines()[0],
+                    right_line=spans[-1]["end_line"],
+                    right_quote=spans[-1]["text"].splitlines()[-1],
+                )
+            ]
+        return data
+
+    g.extract = extract
+    body = (
+        "First gross "
+        + ("a" * 100)
+        + "\nFirst net "
+        + ("c" * 100)
+        + "\nSecond gross "
+        + ("b" * 100)
+        + "\nSecond net"
+    )
+    url = upload(client, body)
+    tid = url.split("/")[-1]
+    real_cross = semantic_migration._cross_piece
+    interrupted = False
+
+    def stop_once(*args, **kwargs):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise Superseded
+        return real_cross(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(semantic_migration, "_cross_piece", stop_once)
+        mid = client.post(url + "/run").json()["data"]
+    assert mid["status"] == "migrating"
+    calls_before_resume = len(g.calls)
+    resumed = client.post(url + "/run").json()["data"]
+    assert resumed["stage"] == "verify_warning" and not resumed["requires_human_review"]
+    assert len(g.calls) == calls_before_resume + 1
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, tid)
+        audit = json.loads(row.verification_payload_json)
+        stored = [
+            c.response_json or ""
+            for c in db.scalars(select(ZoneAMigrationCall).filter_by(task_id=tid))
+        ]
+    assert not audit["business_questions"]
+    assert any(d["code"] == "FABRICATED_MAPPING_BLOCKED" for d in audit["verification_diffs"])
+    assert secret not in json.dumps(audit, ensure_ascii=False)
+    assert all(secret not in raw and "proposed_column" not in raw for raw in stored)
+    detail = client.get(ZONE + "/documents/" + resumed["doc_id"]).json()["data"]
+    assert not detail["business_questions"] and secret not in json.dumps(detail, ensure_ascii=False)
 
 
 def test_frozen_semantic_plan_before_first_call(env, monkeypatch):
@@ -512,7 +792,7 @@ def test_missing_budget_fails_before_network(env):
 def test_dense_wave_utf8_limit(env):
     run(env, "\n\n".join("字" * 500 for _ in range(4)))
     for prefix in ("inventory_", "audit_"):
-        groups = [p["spans"] for stage, _, p in env[2].calls if stage.startswith(prefix)]
+        groups = [p["sources"] for stage, _, p in env[2].calls if stage.startswith(prefix)]
         assert [len(group) for group in groups] == [2, 2]
 
 
@@ -521,20 +801,20 @@ def test_paraphrase_and_smaller_waves(env):
     settings.platform_model_budgets[MODELS[1]] = BUDGET.model_copy(
         update=dict(audit_target_input=5800)
     )
-    g.changes = dict(summary_claim="An amount of at least 100.0 qualifies.")
+    g.changes = dict(summary_claim="An amount of at least 100.0 qualifies. " * 15)
     task, audit = run(
-        env, "\n\n".join(["Qualified amount >= 100", "金额不低于100"] * 3 + ["金额至少100"])
+        env, "\n".join(["# Qualified amount >= 100", "# 金额不低于100"] * 3 + ["# 金额至少100"])
     )
     assert task["stage"] == "staged_candidate", task
     assert len(audit["verified_mentions"]) == 7
-    sizes = [len(p["spans"]) for stage, _, p in g.calls if stage.startswith("audit")]
+    sizes = [len(p["sources"]) for stage, _, p in g.calls if stage.startswith("audit")]
     assert max(sizes) < 3
 
 
 @pytest.mark.parametrize("count", [16, 17])
 def test_prepare_plan_span_limit(env, count):
-    run(env, "\n\n".join(f"Sales group {i}" for i in range(count)))
-    sizes = [len(p["spans"]) for stage, _, p in env[2].calls if stage == "extract"]
+    run(env, "\n".join(f"# Sales group {i}" for i in range(count)))
+    sizes = [len(p["sources"]) for stage, _, p in env[2].calls if stage == "extract"]
     assert sum(sizes) == count
     assert max(sizes) <= 16
     assert len(sizes) == (1 if count == 16 else 2)
@@ -551,19 +831,14 @@ def test_table_chunks_and_blank_gaps_have_unique_owners():
     ]
     piece = Piece(lines, [])
     spans = group_spans(piece, 1)
-    assert [r for s in spans for r in s.lines] == [r for r in lines if r["text"]]
+    assert [r for s in spans for r in s.lines] == lines
     assert all(len({r["section_id"] for r in s.lines}) == 1 for s in spans)
-    for s in spans[2:-1]:
-        context = source_payload(piece, [s], blind=True)["context"]
-        assert len(s.lines) <= 6 and context[0]["text"] == texts[2]
-        assert texts[2] not in s.text
+    assert len(spans) == 2 and source_payload(piece, spans)["context"] == []
 
 
 @pytest.mark.parametrize(
     "changes,code",
     [
-        (dict(triage_category="DISCUSSION_OR_TEMPORAL"), "TEMPORAL_DRIFT"),
-        (dict(mention_role="context"), "CLASSIFICATION_LOSS"),
         (
             dict(
                 statement_type="process",
@@ -696,12 +971,13 @@ def test_skip_and_narrative_cannot_hide_rules(text):
         "SCENARIO_CONTEXT",
     )
     mention.summary_claim = "description"
+    mention.conditions = [text]
     assert "CLASSIFICATION_LOSS" in {d.code for d in response.deterministic(spans)["p1_s1"]}
     row = response.source_coverage[0]
     row.disposition, row.skip_reason, row.mention_ids = "SKIPPED_NON_SEMANTIC", "layout", []
     response.mentions.clear()
     response.validate_sources(spans)
-    assert "MISSING_OBLIGATION" in {d.code for d in response.deterministic(spans)["p1_s1"]}
+    assert not response.deterministic(spans)["p1_s1"]
 
 
 @pytest.mark.parametrize(
@@ -741,12 +1017,12 @@ def test_unsafe_question_alone_blocks(env):
     assert audit["verification_diffs"][0]["code"] == "FABRICATED_MAPPING_BLOCKED"
 
 
-def test_skip_membership_without_inventory():
+def test_source_skip_has_no_lexical_override():
     spans, response = extraction("仅限会员")
     row = response.source_coverage[0]
     row.disposition, row.skip_reason, row.mention_ids = "SKIPPED_NON_SEMANTIC", "layout", []
     response.mentions.clear()
-    assert "MISSING_OBLIGATION" in {d.code for d in response.deterministic(spans)[row.source_id]}
+    assert not response.deterministic(spans)[row.source_id]
 
 
 def test_clean_reference_and_summary_restrictions():
@@ -758,10 +1034,10 @@ def test_clean_reference_and_summary_restrictions():
     m.exceptions = ["other"]
     issue = response.deterministic(spans)["p1_s1"][0]
     assert issue.code == "CLASSIFICATION_LOSS"
-    assert "non-narrative statement_type" in issue.detail
+    assert "substantive route" in issue.detail
     m.exceptions.clear()
     m.statement_type = "scenario"
-    m.summary_claim = "Never include late entries"
+    m.effective_to = "2026-01-01"
     assert response.deterministic(spans)["p1_s1"][0].code == "CLASSIFICATION_LOSS"
     m.statement_type, m.triage_category, m.mention_role = "boundary", "DEFINITIONAL", "boundary"
     route_issue = response.deterministic(spans)["p1_s1"][0]
@@ -778,7 +1054,7 @@ def test_repair_merge_rekeys_colliding_ids():
     lines = [
         dict(line_no=1, text="First rule.", section_id="s1"),
         dict(line_no=2, text="", section_id="s1"),
-        dict(line_no=3, text="Second rule.", section_id="s1"),
+        dict(line_no=3, text="Second rule.", section_id="s2"),
     ]
     spans = group_spans(Piece(lines, []), 1)
     g = Gateway()
@@ -803,7 +1079,7 @@ def test_repair_merge_rekeys_colliding_ids():
             candidate_id="c1",
             term="Second",
             summary="Second rule.",
-            section_id="s1",
+            section_id="s2",
             start_line=3,
             end_line=3,
         )
@@ -831,16 +1107,11 @@ def test_temporal_and_enum_routes():
 @pytest.mark.parametrize(
     "text,expected",
     [
-        ("## 3. 数据侧理解", set()),
-        ("## 3. Section", set()),
-        ("## 30 days retention", {(Decimal("30"), "")}),
-        ("1. Rule text", set()),
+        ("## 3. Section", {(Decimal("3"), "")}),
+        ("1. Rule text", {(Decimal("1"), "")}),
         ("10、20 为允许值", {(Decimal("10"), ""), (Decimal("20"), "")}),
         ("10、 20 为允许值", {(Decimal("10"), ""), (Decimal("20"), "")}),
         ("##\n100 units", {(Decimal("100"), "")}),
-        ("## 3.2. Section\n1. Rule text\n  2) Rule text", set()),
-        ("1. 每个模块必须独立计算", set()),
-        ("1. 金额 >= 100", {(Decimal("100"), "")}),
         ("2025-01-01 to 2025-05-01", {"2025-01-01", "2025-05-01"}),
     ],
 )
@@ -851,27 +1122,10 @@ def test_markdown_literals(text, expected):
 
 
 @pytest.mark.parametrize(
-    "text,expected",
-    [
-        ("day_num=2026-08-18", False),
-        ("Net=gross-5", True),
-        ("Sales = price * units", True),
-        ("Sales = price × units", True),
-        ("Net = gross - fee", True),
-        ("Margin = rev / cost", True),
-    ],
-)
-def test_restriction_arithmetic(text, expected):
-    from semantica_agent.modules.documents.semantic_extraction import _has_restriction
-
-    assert _has_restriction(text) is expected
-
-
-@pytest.mark.parametrize(
     "kind,src,claim,code",
     [
-        ("FILTER", "1. Amount >= 100", "Amount >= 100", None),
-        ("FILTER", "1. Amount >= 100", "Amount >= 1000", "MISSING_OBLIGATION"),
+        ("FILTER", "Amount >= 100", "Amount >= 100", None),
+        ("FILTER", "Amount >= 100", "Amount >= 1000", "MISSING_OBLIGATION"),
         ("NEGATION", "Except refunds", "All sales included", "NEGATION_INVERSION"),
         ("NEGATION", "Not eligible", "eligible", "NEGATION_INVERSION"),
         ("FORMULA", "price × quantity", "price + quantity", "FORMULA_OR_UNIT_DRIFT"),
@@ -905,7 +1159,18 @@ def test_obligation_preservation(kind, src, claim, code):
     m = response.mentions[0]
     m.exceptions = ["other"]
     inventory = SimpleNamespace(
-        obligations=[SimpleNamespace(id="o", kind=kind, source_span=src, polarity="REQUIRED")]
+        obligations=[
+            SimpleNamespace(
+                id="o",
+                kind=kind,
+                source_span=src,
+                polarity="REQUIRED",
+                value_or_operator={
+                    "仅统计有效记录": "有效",
+                    "Only active customers qualify": "active",
+                }.get(src),
+            )
+        ]
     )
     vote = SimpleNamespace(
         dispositions=[
@@ -916,8 +1181,9 @@ def test_obligation_preservation(kind, src, claim, code):
     assert code in codes if code else not codes
 
 
+@pytest.mark.parametrize("target", ["p1_s2", "p1_s4"])
 @pytest.mark.parametrize("repair", ["none", "drop", "replace"])
-def test_question_evidence_across_waves_and_repair(env, repair):
+def test_question_evidence_across_waves_and_repair(env, repair, target):
     g = env[2]
     original = g.extract
 
@@ -927,33 +1193,34 @@ def test_question_evidence_across_waves_and_repair(env, repair):
         q = data["business_questions"][0]
         q.update(left_line=3, right_line=7)
         if repair != "none":
-            g.mode = "repair"
+            g.mode = ""
             if stage == "repair":
                 if repair == "drop":
                     data["business_questions"] = []
                 else:
                     q.update(impact="new impact")
             else:
-                data["unresolved_items"] = [dict(source_id="p1_s2", reason="check")]
+                data["unresolved_items"] = [dict(source_id=target, reason="check")]
         return data
 
     g.extract = extract
-    task, audit = run(env, "one\n\nUse gross\n\nthree\n\nUse net")
+    task, audit = run(env, "# one\n\n# Use gross\n\n# three\n\n# Use net")
     assert task["stage"] in {"staged_candidate", "verify_warning"}, task
     requests = {stage: p for stage, _, p in g.calls}
-    assert not requests["audit_w1"]["business_questions"]
+    assert not requests["audit_w1"].get("questions")
     for stage in (
         ["audit_w2"]
         + (["repair"] if repair != "none" else [])
         + (["audit_repair_w1"] if repair == "replace" else [])
     ):
-        assert requests[stage]["business_questions"]
-        assert [r["text"] for r in requests[stage]["question_evidence_lines"]] == [
-            "Use gross",
-            "Use net",
-        ]
+        assert requests[stage]["questions"]
+        other = [3, "# Use gross"] if stage == "audit_w2" or target == "p1_s4" else [7, "# Use net"]
+        assert requests[stage]["question_evidence_lines"] == [other]
     if repair != "none":
-        assert requests["repair"]["unresolved_items"]
+        assert requests["repair"]["sources"][0]["id"] == target
+        assert bool(requests["audit_repair_w1"].get("questions")) == (repair == "replace")
+        assert requests["repair"]["sources"][0]["unresolved_reason"] == "check"
+    assert task["stage"] == ("staged_candidate" if repair == "drop" else "verify_warning")
     assert [q["impact"] for q in audit["business_questions"]] == {
         "none": ["Totals differ"],
         "drop": [],
@@ -977,17 +1244,20 @@ def test_fenced_piece_and_wide_header():
     def split(texts, limit):
         lines = [dict(line_no=i, text=t, section_id="s") for i, t in enumerate(texts, 1)]
         return partition(
-            lines, [dict(start_line=1, title="正文", level=1)], limit, lambda *args: None
+            lines,
+            [dict(section_id="s", start_line=1, title="正文", level=1)],
+            limit,
+            lambda *args: None,
         )
 
-    pieces = split(["```", "x" * 240, "# inside", "| a |", "|---|", "```"], 360)
+    pieces = split(["```", "x" * 240, "# inside", "| a |", "|---|", "```"], 250)
     assert len(pieces) == 2
     spans = group_spans(pieces[1], 2)
-    assert len(spans) == 1 and spans[0].header is None
+    assert len(spans) == 1 and spans[0].end_line == 6
     header = "|" + "x" * 600 + "|"
-    pieces = split([header, "|---|", *["| a |"] * 9], 900)
-    assert group_spans(pieces[0], 1)[0].header["text"] == header
-    assert group_spans(pieces[1], 2)[0].header["text"] == header
+    pieces = split([header, "|---|", *["| a |"] * 9], 603)
+    assert pieces[0].lines[0]["text"] == header
+    assert pieces[1].context[0]["text"] == header[-512:]
 
 
 def test_cross_piece_budget_and_shared_evidence(env):
@@ -1002,10 +1272,19 @@ def test_cross_piece_budget_and_shared_evidence(env):
     waves = [(stage, p) for stage, _, p in g.calls if stage.startswith("cross_piece_audit")]
     assert len(waves) > 1 and waves[0][0] == "cross_piece_audit_w1"
     assert {
-        s["text"] for _, p in waves for piece in p["pieces"] for s in piece["governing_spans"]
+        t
+        for _, p in waves
+        for piece in p["pieces"]
+        for s in piece["sources"]
+        for _, t in s["rows"]
+        if t
     } == set(texts)
     assert {
-        m["summary_claim"] for _, p in waves for piece in p["pieces"] for m in piece["mentions"]
+        m["claim"].strip()
+        for _, p in waves
+        for piece in p["pieces"]
+        for s in piece["sources"]
+        for m in s["claims"]
     } == set(texts)
 
 
@@ -1039,9 +1318,9 @@ def test_cross_piece_minimum_fails_at_runtime():
     from semantica_agent.modules.operations.model_policy import ModelSpec
 
     model = ModelSpec("verifier_1", MODELS[1], BUDGET, False, 65536)
-    units = [([], [dict(text="x" * BUDGET.audit_input_limit)])]
+    units = [(extraction("x")[0][0], dict(claims=["x" * BUDGET.audit_input_limit]))]
     with pytest.raises(DualModelCallError) as exc:
-        list(_cross_requests(model, [(1, units), (2, units)], [(0, 1)]))
+        list(_cross_requests(model, [(1, units), (2, [])], [(0, 1)]))
     assert (exc.value.stage, exc.value.code) == ("cross_piece_audit", "MODEL_WINDOW_EXCEEDED")
 
 
@@ -1100,6 +1379,10 @@ def test_wire(monkeypatch, audit, disable):
         (b"\xff", "INVALID_RESPONSE"),
         (b'{"choices":[{"finish_reason":"content_filter"}]}', "INVALID_RESPONSE"),
         (b'{"choices":[{"message":{"content":"{"}}]}', "INVALID_JSON"),
+        *[
+            (json.dumps({"choices": [{"message": {"content": raw}}]}).encode(), "INVALID_JSON")
+            for raw in ("```json\n{}\n```", '{"sources":[],"sources":[]}', '{"value":NaN}')
+        ],
         (b'{"choices":[{"finish_reason":"length"}]}', "OUTPUT_LIMIT"),
         (b'{"choices":[{}],"usage":{"completion_tokens":4001}}', "OUTPUT_LIMIT"),
     ],
@@ -1201,7 +1484,7 @@ def test_validation_diagnostics_survive_retry(env):
     assert task["error_detail"] == "模型响应不完整"
     with Session(client.app.state.engine) as db:
         first, last = db.scalars(select(ZoneAMigrationCall).order_by(ZoneAMigrationCall.created_at))
-        diagnostic = {"reason": "schema:literal_error:mentions.statement_type"}
+        diagnostic = {"reason": "schema:literal_error:sources.claims.type"}
         marker = {"invalid_response_retry_attempt": task["attempt_count"]}
         assert json.loads(first.response_json) == {**marker, "diagnostic": diagnostic}
         assert json.loads(last.response_json) == {"diagnostic": diagnostic}
@@ -1437,15 +1720,13 @@ def test_semantic_window_replan_preserves_receipts(env):
 
 def test_final_edge_guards(monkeypatch, env):
     from semantica_agent.modules.documents.semantic_extraction import (
-        RESTRICTION,
         _matches,
-        _reversed_operands,
+        _operand_drift,
         disclosed,
     )
 
     assert not _matches("x = 10", "x = 10e3")
-    assert _reversed_operands("a - b", "(b) - (a)")
-    assert RESTRICTION.search("AVG(price)")
+    assert _operand_drift("a - b", "(b) - (a)")
     assert disclosed("Check primary  key uniqueness", set())
 
     class ShortResp:
@@ -1527,6 +1808,7 @@ def test_legacy_output_limit_does_not_replan_to_semantic(env, generate_failed):
 
     client, settings, _ = env
     settings.stage1_verification_protocol = "legacy"
+    settings.model_fields_set.discard("stage1_verification_protocol")
     gateway = client.app.state.zone_a_migration_client = Batches()
     gateway.fail_verify = True
     task = stage(client, "订单已出票")

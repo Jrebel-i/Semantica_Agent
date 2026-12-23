@@ -8,7 +8,9 @@ from pydantic_core import ErrorType
 
 _SCHEMA_ERRORS = frozenset(get_args(ErrorType))
 _SCHEMA_FIELDS = frozenset(
-    """mentions mention_id section_id normalized_term summary_claim statement_type triage_category
+    """sources claims rows refs lines ref evidence domain scope unresolved temporal_change
+    unresolved_reason questions claim type
+    mentions mention_id section_id normalized_term summary_claim statement_type triage_category
     mention_role business_domain applicable_scope effective_from effective_to conditions exceptions
     unresolved_terms matched_entity_ref start_line end_line start_offset end_offset candidates
     candidate_id term summary proposed_table_ref proposed_column proposed_predicate source_coverage
@@ -21,7 +23,16 @@ _SCHEMA_FIELDS = frozenset(
     exceptions_and_boundaries intra_batch_conflicts unresolved_subterms rule rule_ids pending_reason
     exclusion_basis difference target object assertion unit precision grain metric_names""".split()
 )
+_V3_CODES = frozenset(
+    """INVALID_LINE_ORDER INVALID_SOURCE INVALID_FRAGMENT UNKNOWN_SOURCE UNKNOWN_REF
+INVALID_RANGE INVALID_EVIDENCE INVALID_QUESTION_LINE UNGROUNDED_LITERAL MISSING_EVIDENCE
+UNKNOWN_ALIAS INVALID_ALIASES FOREIGN_EVIDENCE EVIDENCE_TOO_LONG INVALID_SKIP MISSING_DISPOSITION
+SAME_QUESTION_LINE INVALID_SOURCE_OWNERSHIP INVALID_ROUTE FOREIGN_QUESTION_OWNER
+INVALID_TEMPORAL_ROUTE INCOMPLETE_TEMPORAL_ROUTE
+DUPLICATE_JSON_FIELD INVALID_JSON_CONSTANT""".split()
+)
 _MESSAGES = {
+    **{code: code.lower() for code in _V3_CODES},
     "引文不属于冻结来源": "quote_mismatch",
     "覆盖范围不符": "coverage_range_mismatch",
     "来源覆盖": "coverage_incomplete",
@@ -105,7 +116,11 @@ def format_diagnostic_fields(fields: dict[str, object]) -> str:
 
 def classify_validation_error(exc: Exception) -> str:
     if isinstance(exc, ValidationError):
-        errors = exc.errors(include_input=False, include_context=False, include_url=False)
+        errors = exc.errors(include_input=False, include_url=False)
+        if errors and errors[0]["type"] == "value_error":
+            code = str(errors[0].get("ctx", {}).get("error", ""))
+            if code in _V3_CODES:
+                return _MESSAGES[code]
         if errors and errors[0]["type"] in _SCHEMA_ERRORS:
             first = errors[0]
             loc = first["loc"]
@@ -129,8 +144,11 @@ def classify_validation_error(exc: Exception) -> str:
             return _LIMITS.get(str(exc), "budget_error")
     if isinstance(exc, ValueError):
         message = str(exc)
+        code = message.partition(" ")[0]
+        if code in _V3_CODES:
+            return _MESSAGES[code]
         for fragment, reason in _MESSAGES.items():
-            if fragment in message:
+            if fragment not in _V3_CODES and fragment in message:
                 return reason
     if name not in _EXC_NAMES:
         name = "Exception"

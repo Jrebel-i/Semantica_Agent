@@ -14,6 +14,7 @@ from semantica_agent.semantic_audit.diagnostics import (
     classify_validation_error,
     extract_usage_metrics,
 )
+from semantica_agent.semantic_audit.wire import GROUNDING_VERSION
 
 from .batches import EMPTY, Model, Piece, Record
 from .migrator import DualModelCallError, valid_mention
@@ -25,6 +26,18 @@ from .models import (
     ZoneAMigrationTask,
 )
 from .review import canonical_mention
+
+STAGE1_PROTOCOL_V2 = "stage1-semantic-v2"
+STAGE1_PROTOCOL_V3 = "stage1-semantic-v3"
+ROUTE_VERSION = "statement-route-v1"
+
+EXECUTION_V3 = dict(
+    protocol=STAGE1_PROTOCOL_V3,
+    grounding=GROUNDING_VERSION,
+    route=ROUTE_VERSION,
+    planner="fixed-v1",
+    repair="replacement-v1",
+)
 
 
 class Superseded(Exception):
@@ -124,6 +137,9 @@ class Checkpoints:
     ) -> None:
         self._freeze(pieces, generate_model, verify_model, semantic=True)
 
+    def freeze_semantic_v3(self, pieces, generate_model, verify_model):
+        self._freeze(pieces, generate_model, verify_model, semantic=True, execution=EXECUTION_V3)
+
     def mark_batch_stage(self, number: int, stage: str) -> None:
         with self.factory.begin() as session:
             self.lock(session)
@@ -134,7 +150,43 @@ class Checkpoints:
                 )
             batch.stage = stage
 
-    def _freeze(self, pieces, generate_model, verify_model, *, semantic):
+    def redact_prior_receipts(self, redact_fn: Callable[[Record], Record]) -> None:
+        with self.factory.begin() as session:
+            self.lock(session)
+            audited = set(
+                session.scalars(
+                    select(ZoneAMigrationCall.batch_number).where(
+                        ZoneAMigrationCall.task_id == self.task_id,
+                        ZoneAMigrationCall.state == "succeeded",
+                        ZoneAMigrationCall.stage.like("audit%"),
+                    )
+                )
+            )
+            rows = session.scalars(
+                select(ZoneAMigrationCall).where(
+                    ZoneAMigrationCall.task_id == self.task_id,
+                    ZoneAMigrationCall.state == "succeeded",
+                    ZoneAMigrationCall.stage == "extract",
+                )
+            )
+            for row in rows:
+                if row.batch_number in audited or not row.response_json:
+                    continue
+                decoded = json.loads(row.response_json)
+                if not isinstance(decoded, dict):
+                    continue
+                updated = redact_fn(decoded)
+                encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
+                if encoded != row.response_json:
+                    row.response_json = encoded
+
+    def _freeze(self, pieces, generate_model, verify_model, *, semantic, execution=None):
+        def anchor(piece):
+            data = piece.anchor()
+            if execution:
+                data["_execution"] = execution
+            return data
+
         with self.factory.begin() as session:
             task = self.lock(session)
             task.status = "migrating"
@@ -146,7 +198,7 @@ class Checkpoints:
             if task.batch_plan_sha256:
                 try:
                     matches = len(pieces) == len(task.batches) and all(
-                        row.number == n and json.loads(row.anchor_json) == pieces[n - 1].anchor()
+                        row.number == n and json.loads(row.anchor_json) == anchor(pieces[n - 1])
                         for n, row in enumerate(task.batches, 1)
                     )
                 except (TypeError, ValueError):
@@ -156,7 +208,9 @@ class Checkpoints:
                     and (task.generate_model, task.verify_model) != (generate_model, verify_model)
                 ):
                     raise DualModelCallError(
-                        stage="plan", code="CHECKPOINT_INCOMPLETE", message="已冻结的分片记录不完整"
+                        stage="plan",
+                        code="BATCH_PLAN_CHANGED" if execution else "CHECKPOINT_INCOMPLETE",
+                        message="已冻结的分片记录不完整",
                     )
                 return
             legacy = (
@@ -175,7 +229,7 @@ class Checkpoints:
             task.batches = [
                 ZoneAMigrationBatch(
                     number=n,
-                    anchor_json=json.dumps(piece.anchor()),
+                    anchor_json=json.dumps(anchor(piece)),
                     stage="generated" if legacy else "pending",
                     generated_json=legacy,
                 )
@@ -332,6 +386,7 @@ class Checkpoints:
         call_fn: Callable[[str], Record],
         *,
         validate_fn=None,
+        sanitize_fn: Callable[[Record], Record] | None = None,
         diagnostics=False,
     ) -> Record:
         with self.factory.begin() as session:
@@ -350,11 +405,22 @@ class Checkpoints:
                     if validate_fn:
                         validate_fn(reply)
                 except (TypeError, ValueError, KeyError, IndexError) as exc:
-                    raise DualModelCallError(
+                    error = DualModelCallError(
                         stage=stage, code="CHECKPOINT_INCOMPLETE", message="已保存的请求回执无效"
-                    ) from exc
+                    )
+                    if prior := latest_migration_call(session, self.task_id):
+                        error.call_id = prior.call_id
+                    raise error from exc
                 self.last_success_id = cached.call_id
                 return reply
+            if diagnostics and session.scalar(
+                calls.filter_by(stage=stage, role=role, state="succeeded")
+            ):
+                raise DualModelCallError(
+                    stage="plan",
+                    code="BATCH_PLAN_CHANGED",
+                    message="已冻结的请求摘要不符，请重新规划",
+                )
             if task.outstanding_call_id or session.scalar(calls.filter_by(state="sent")):
                 raise Superseded
             check_fn()
@@ -387,6 +453,8 @@ class Checkpoints:
                 try:
                     if not isinstance(reply, dict):
                         raise TypeError
+                    if sanitize_fn:
+                        reply = sanitize_fn(reply)
                     if validate_fn:
                         validate_fn(reply)
                     encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False)

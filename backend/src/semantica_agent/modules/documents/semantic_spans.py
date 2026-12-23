@@ -1,12 +1,14 @@
-from __future__ import annotations
-
-import json
-import re
 from dataclasses import dataclass
 
-from .batches import Piece, Record, _context, _largest_fit
+from semantica_agent.semantic_audit.wire import EvidenceIndex
+
+from .batches import Piece, Record, _largest_fit
 from .migrator import DualModelCallError
-from .parser import _MD_TABLE_SEP_RE
+
+MAX_PIECE_SPANS = 16
+TARGET_SPAN_BYTES = 2000
+DEFAULT_PIECE_BYTES = 24576
+CONTEXT_BYTES_PER_SIDE = 512
 
 
 @dataclass(frozen=True)
@@ -18,47 +20,45 @@ class SpanUnit:
     start_offset: int | None
     end_offset: int | None
     text: str
-    lines: list[Record]
-    header: Record | None
-
-    def wire(self, *, blind=False):
-        data = dict(
-            source_id=self.source_id,
-            section_id=self.section_id,
-            start_line=self.start_line,
-            end_line=self.end_line,
-            text=self.text,
-        )
-        if not blind:
-            data.update(start_offset=self.start_offset, end_offset=self.end_offset)
-        return data
+    lines: tuple[Record, ...]
 
     def contains(self, start, end):
         return self.start_line <= start <= end <= self.end_line
 
+    def wire(self):
+        return dict(
+            source_id=self.source_id,
+            section_id=self.section_id,
+            start_line=self.start_line,
+            end_line=self.end_line,
+            start_offset=self.start_offset,
+            end_offset=self.end_offset,
+            text=self.text,
+        )
 
-@dataclass(frozen=True)
-class SemanticPiece(Piece):
-    initial_fence: str | None = None
 
-
-def _next_fence(text, fence):
-    if fence:
-        return None if text.startswith(fence) and not text.strip(fence[0]) else fence
-    marker = re.match(r"(`{3,}|~{3,})", text)
-    return marker[1] if marker else None
-
-
-def group_spans(piece: Piece, number: int, *, initial_fence=None) -> list[SpanUnit]:
-    spans = []
+def _groups(lines):
     rows = []
     size = 0
-    kind = None
-    fence = initial_fence or getattr(piece, "initial_fence", None)
-    header = next((r for r in piece.context if r["kind"] == "table_header"), None)
+    for row in lines:
+        length = len(row["text"].encode())
+        if rows and (
+            rows[0]["section_id"] != row["section_id"] or size + 1 + length > TARGET_SPAN_BYTES
+        ):
+            yield rows
+            rows = []
+            size = 0
+        size += length + bool(rows)
+        rows.append(row)
+    if rows:
+        yield rows
 
-    def flush():
-        if rows:
+
+def group_spans(piece: Piece, number: int) -> list[SpanUnit]:
+    spans = []
+    for rows in _groups(piece.lines):
+        text = "\n".join(r["text"] for r in rows)
+        if text.strip():
             first, last = rows[0], rows[-1]
             spans.append(
                 SpanUnit(
@@ -68,154 +68,143 @@ def group_spans(piece: Piece, number: int, *, initial_fence=None) -> list[SpanUn
                     last["line_no"],
                     first.get("start_offset"),
                     last.get("end_offset"),
-                    "\n".join(r["text"] for r in rows),
-                    rows.copy(),
-                    header if kind == "table" else None,
+                    text,
+                    tuple(rows),
                 )
             )
-            rows.clear()
-
-    for i, row in enumerate(piece.lines):
-        text = row["text"].strip()
-        if not text:
-            flush()
-            header = None
-            continue
-        next_fence = _next_fence(text, fence)
-        if fence or next_fence:
-            if not fence:
-                flush()
-            fence = next_fence
-            current = "code"
-        elif re.match(r"#{1,6}\s", text):
-            current = "heading"
-        elif "|" in text:
-            current = "table"
-        elif re.match(r"(?:[-+*]|\d+[.)])\s", text):
-            current = "list"
-        else:
-            current = "paragraph"
-        length = len(row["text"].encode()) + 1
-        if rows and (
-            current != kind
-            or current == "heading"
-            or row["section_id"] != rows[0]["section_id"]
-            or size + length > 2000
-            or len(rows) >= (6 if current == "table" else 12)
-        ):
-            flush()
-        if current != "table":
-            header = None
-        elif i + 1 < len(piece.lines) and _MD_TABLE_SEP_RE.match(piece.lines[i + 1]["text"]):
-            flush()
-            header = dict(row, kind="table_header")
-        kind = current
-        size = (size if rows else 0) + length
-        rows.append(row)
-    flush()
     return spans
 
 
-def source_payload(piece, spans, *, blind=False):
-    context = {r["line_no"]: r for r in piece.context}
-    for span in spans:
-        if span.header and not any(
-            s.contains(span.header["line_no"], span.header["line_no"]) for s in spans
-        ):
-            context[span.header["line_no"]] = span.header
-    return dict(spans=[s.wire(blind=blind) for s in spans], context=list(context.values()))
+def source_payload(piece, spans, *, evidence=None):
+    index = evidence or EvidenceIndex(spans)
+    return dict(
+        sources=[index.payload(s.source_id) for s in spans],
+        context=[[r["line_no"], r["text"]] for r in piece.context],
+    )
+
+
+def _neighbors(lines, row, direction):
+    index = row["line_no"] - 1
+    offset = row.get("start_offset" if direction < 0 else "end_offset")
+    if offset is None:
+        index += direction
+    remaining = CONTEXT_BYTES_PER_SIDE
+    refs = []
+    while 0 <= index < len(lines) and remaining > 0:
+        text = lines[index]["text"]
+        if direction < 0:
+            end = len(text) if offset is None else offset
+            part = text[max(0, end - remaining) : end].encode()[-remaining:].decode(errors="ignore")
+            start = end - len(part)
+        else:
+            start = offset or 0
+            part = text[start : start + remaining].encode()[:remaining].decode(errors="ignore")
+            end = start + len(part)
+        if part or not text:
+            full = start == 0 and end == len(text)
+            refs.append(
+                dict(
+                    line_no=index + 1,
+                    start_offset=None if full else start,
+                    end_offset=None if full else end,
+                    text=part,
+                )
+            )
+            remaining -= len(part.encode()) + 1
+        if (direction < 0 and start) or (direction > 0 and end < len(text)):
+            break
+        index += direction
+        offset = None
+    return refs[::-1] if direction < 0 else refs
 
 
 def partition(lines, sections, limit, preflight):
+    valid = (
+        {
+            s.get("section_id")
+            for s in sections
+            if isinstance(s, dict) and isinstance(s.get("section_id"), str)
+        }
+        if isinstance(sections, list)
+        else set()
+    )
     if (
         not lines
         or not isinstance(lines, list)
-        or not isinstance(sections, list)
-        or not sections
-        or any(
-            not isinstance(s, dict) or not {"level", "start_line", "title"} <= s.keys()
-            for s in sections
-        )
+        or not valid
+        or len(valid) != len(sections)
         or any(
             not isinstance(r, dict)
-            or r.get("line_no") != n
-            or not r.get("section_id")
+            or type(r.get("line_no")) is not int
+            or r["line_no"] != n
             or not isinstance(r.get("text"), str)
+            or not isinstance(r.get("section_id"), str)
+            or not r["section_id"]
+            or r["section_id"] not in valid
             for n, r in enumerate(lines, 1)
         )
     ):
         raise DualModelCallError(
             stage="plan", code="SOURCE_INCOMPLETE", message="原文行号或章节不完整"
         )
-    headings = {s["start_line"]: s["level"] for s in sections if s["title"] != "正文"}
     pieces = []
-    crumbs = []
-    header = None
-    in_fence: str | None = None
-    start = 0
-    line_limit = min(8000, max(2000, limit // 2))
+
+    def make(rows):
+        return Piece(rows, _neighbors(lines, rows[0], -1) + _neighbors(lines, rows[-1], 1))
 
     def check(piece):
+        spans = group_spans(piece, len(pieces) + 1)
         if (
-            any(len(r["text"].encode()) > line_limit for r in piece.lines)
-            or len(json.dumps(piece.lines, ensure_ascii=False).encode()) > limit
+            len(spans) > MAX_PIECE_SPANS
+            or sum(len(r["text"].encode()) + 1 for r in piece.lines) - 1 > limit
         ):
             raise DualModelCallError(
                 stage="plan", code="MODEL_WINDOW_EXCEEDED", message="超过分片上限"
             )
-        preflight(piece, group_spans(piece, len(pieces) + 1, initial_fence=piece.initial_fence))
+        if not spans:
+            return
+        try:
+            preflight(piece, spans)
+        except DualModelCallError as exc:
+            if not piece.context or exc.code != "MODEL_WINDOW_EXCEEDED":
+                raise
+            piece.context.clear()
+            preflight(piece, spans)
 
-    def context(offset):
-        refs = _context(lines, headings, start, crumbs, header, offset)
-        for ref in refs:
-            original = lines[ref["line_no"] - 1]
-            if (
-                ref["kind"] == "premise"
-                and not offset
-                and len(original["text"].encode()) <= line_limit
-            ):
-                ref.update(text=original["text"], start_offset=0)
-        return refs
+    def append(piece):
+        check(piece)
+        pieces.append(piece)
 
-    while start < len(lines):
-        if (
-            start
-            and not in_fence
-            and _MD_TABLE_SEP_RE.match(lines[start]["text"])
-            and "|" in lines[start - 1]["text"]
-        ):
-            header = lines[start - 1]
-        refs = context(0)
+    groups = list(_groups(lines))
+    cursor = 0
+    while cursor < len(groups):
 
-        def whole(count, start=start, refs=refs, fence=in_fence):
-            return SemanticPiece(lines[start : start + count], refs, initial_fence=fence)
+        def whole(count, cursor=cursor):
+            return make([r for group in groups[cursor : cursor + count] for r in group])
 
-        count = _largest_fit(len(lines) - start, whole, check)
-        end = start + max(count, 1)
+        count = _largest_fit(min(MAX_PIECE_SPANS, len(groups) - cursor), whole, check)
         if count:
-            if end < len(lines):
-                end = next(
-                    (
-                        i
-                        for i in range(end, start, -1)
-                        if i + 1 in headings or not lines[i - 1]["text"].strip()
-                    ),
-                    end,
-                )
-            piece = whole(end - start)
-            check(piece)
-            pieces.append(piece)
-        else:
-            row = lines[start]
-            text = row["text"]
-            if not text:
-                check(whole(1))
-            offset = 0
-            while offset < len(text):
-                refs = context(offset)
+            append(whole(count))
+            cursor += count
+            continue
+        rows = groups[cursor]
 
-                def fragment(size, row=row, text=text, offset=offset, refs=refs, fence=in_fence):
-                    return SemanticPiece(
+        def partial(count, rows=rows):
+            return make(rows[:count])
+
+        count = _largest_fit(len(rows), partial, check)
+        if count:
+            append(partial(count))
+        else:
+            row = rows[0]
+            text = row["text"]
+            offset = 0
+            if not text:
+                check(partial(1))
+            while offset < len(text):
+
+                def fragment(size, row=row, text=text, offset=offset):
+                    return make(
                         [
                             dict(
                                 row,
@@ -223,30 +212,17 @@ def partition(lines, sections, limit, preflight):
                                 start_offset=offset,
                                 end_offset=offset + size,
                             )
-                        ],
-                        refs,
-                        initial_fence=fence,
+                        ]
                     )
 
-                size = _largest_fit(len(text) - offset, fragment, check)
+                size = _largest_fit(min(len(text) - offset, limit), fragment, check)
                 if not size:
                     check(fragment(1))
-                pieces.append(fragment(size))
+                append(fragment(size))
                 offset += size
-        for i in range(start, end):
-            row = lines[i]
-            previous = in_fence
-            in_fence = _next_fence(row["text"].strip(), in_fence)
-            if previous or in_fence:
-                header = None
-                continue
-            if i + 1 in headings:
-                while crumbs and headings[crumbs[-1]["line_no"]] >= headings[i + 1]:
-                    crumbs.pop()
-                crumbs.append(row)
-            if "|" not in row["text"]:
-                header = None
-            elif i and _MD_TABLE_SEP_RE.match(row["text"]) and "|" in lines[i - 1]["text"]:
-                header = lines[i - 1]
-        start = end
+            count = 1
+        if count < len(rows):
+            groups[cursor] = rows[count:]
+        else:
+            cursor += 1
     return pieces

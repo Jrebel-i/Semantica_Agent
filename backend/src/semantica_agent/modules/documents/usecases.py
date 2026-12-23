@@ -55,8 +55,22 @@ from semantica_agent.modules.operations.model_policy import resolve_model_policy
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
-from . import batches, notices, references, review, semantic_migration, snapshots
-from .checkpoints import Checkpoints, Superseded, latest_migration_call
+from . import (
+    batches,
+    notices,
+    references,
+    review,
+    semantic_migration,
+    semantic_v2_compat,
+    snapshots,
+)
+from .checkpoints import (
+    STAGE1_PROTOCOL_V2,
+    STAGE1_PROTOCOL_V3,
+    Checkpoints,
+    Superseded,
+    latest_migration_call,
+)
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
 
@@ -1200,7 +1214,11 @@ def _serialize_task(
         if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
         else row.outstanding_call_id,
         batches=[
-            BatchProgress(number=b.number, stage=b.stage, **json.loads(b.anchor_json))
+            BatchProgress(
+                number=b.number,
+                stage=b.stage,
+                **{k: v for k, v in json.loads(b.anchor_json).items() if k != "_execution"},
+            )
             for b in row.batches
         ],
         completed_stages=[str(x) for x in completed] if isinstance(completed, list) else [],
@@ -1372,6 +1390,38 @@ def _has_semantic_calls(session, task_id):
     )
 
 
+def _frozen_protocol(session, task, settings):
+    protocols = set()
+    for batch in task.batches:
+        anchor = _safe_json_obj(batch.anchor_json, None)
+        if not isinstance(anchor, dict):
+            return "invalid"
+        execution = anchor.get("_execution", {})
+        if not isinstance(execution, dict):
+            return "invalid"
+        protocol = execution.get("protocol")
+        if "_execution" in anchor and protocol not in (STAGE1_PROTOCOL_V2, STAGE1_PROTOCOL_V3):
+            return "invalid"
+        protocols.add(protocol)
+    if len(protocols) > 1:
+        return "invalid"
+    if protocols and None not in protocols:
+        return protocols.pop()
+    if _has_semantic_calls(session, task.task_id):
+        return STAGE1_PROTOCOL_V2
+    if any(b.generated_json or b.verified_json for b in task.batches) or session.scalar(
+        select(ZoneAMigrationCall.call_id).filter_by(task_id=task.task_id, role="").limit(1)
+    ):
+        return "legacy"
+    if task.batch_plan_sha256:
+        return "unmarked"
+    return (
+        STAGE1_PROTOCOL_V3
+        if settings and settings.stage1_verification_protocol == "semantic_v2"
+        else "legacy"
+    )
+
+
 def retry_zone_a_migration_task(
     engine: Engine,
     project_id: str,
@@ -1440,18 +1490,23 @@ def retry_zone_a_migration_task(
             raise AppError(
                 status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"
             )
-        has_legacy_work = bool(
-            any(b.generated_json or b.verified_json for b in task.batches)
-            or session.scalar(
-                select(ZoneAMigrationCall.call_id).filter_by(task_id=task_id, role="").limit(1)
+        frozen_protocol = _frozen_protocol(session, task, settings)
+        if (
+            semantic_replan_error
+            and frozen_protocol == STAGE1_PROTOCOL_V2
+            and (not settings or settings.stage1_verification_protocol != "semantic_v2")
+        ):
+            raise AppError(
+                status_code=409,
+                code="TASK_NOT_RETRYABLE",
+                message="历史语义任务须启用独立核验后重新规划",
             )
-        )
         semantic_window = semantic_replan_error and (
-            _has_semantic_calls(session, task_id)
+            frozen_protocol in (STAGE1_PROTOCOL_V2, STAGE1_PROTOCOL_V3, "invalid")
             or (
-                not has_legacy_work
-                and settings is not None
-                and settings.stage1_verification_protocol == "semantic_v2"
+                frozen_protocol == "unmarked"
+                and task.error_code == "BATCH_PLAN_CHANGED"
+                and bool(settings and settings.stage1_verification_protocol == "semantic_v2")
             )
         )
         window_failure = semantic_window or (
@@ -1500,7 +1555,24 @@ def retry_zone_a_migration_task(
                     created_at=ts,
                     updated_at=ts,
                 )
-                if window_failure and not semantic_window:
+                if (
+                    window_failure
+                    and not semantic_window
+                    and not (
+                        settings is not None
+                        and settings.stage1_verification_protocol == "semantic_v2"
+                    )
+                ):
+                    if (
+                        settings is not None
+                        and settings.stage1_verification_protocol == "legacy"
+                        and "stage1_verification_protocol" in settings.model_fields_set
+                    ):
+                        raise AppError(
+                            status_code=412,
+                            code="MODEL_POLICY_INVALID",
+                            message="新任务须启用独立语义核验",
+                        )
                     replacement = _window_replacement(
                         session, settings, task, doc, version, project.project_type
                     )
@@ -1763,21 +1835,22 @@ def execute_zone_a_migration_task(
         normalized_text = version.normalized_text
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
-        has_semantic_calls = bool(frozen_digest and _has_semantic_calls(session, task_id))
-        has_legacy_calls = bool(
-            session.scalar(
-                select(ZoneAMigrationCall.call_id).filter_by(task_id=task_id, role="").limit(1)
-            )
-        )
+        protocol = _frozen_protocol(session, task, settings)
         initial_call = latest_migration_call(session, task_id)
         initial_call_id = initial_call.call_id if initial_call else None
-        semantic = has_semantic_calls or (
-            not has_legacy_calls and settings.stage1_verification_protocol == "semantic_v2"
+        semantic = protocol not in ("legacy", "unmarked")
+        explicit_legacy = (
+            protocol == "legacy"
+            and not frozen_digest
+            and not task.batches
+            and settings.stage1_verification_protocol == "legacy"
+            and "stage1_verification_protocol" in settings.model_fields_set
+            and initial_call is None
+            and not task.generated_payload_json
         )
-        probe = frozen_digest and not has_semantic_calls and not has_legacy_calls
         source = (
             {}
-            if semantic or probe
+            if semantic or explicit_legacy
             else _migration_source(session, settings, doc, version, project_type, raw_lines)
         )
         parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
@@ -1787,41 +1860,18 @@ def execute_zone_a_migration_task(
         ver_model = ((model_cfg.default_verify_model if model_cfg else "") or gen_model).strip()
 
     # Resolve Platform SK exclusively (zero fallback to caller personal LiteLLM SK).
-    def semantic_plan():
-        policy = resolve_model_policy(
-            engine, settings, stage2=False, protocol_version="semantic_v2"
-        )
-        pieces, digest = semantic_migration.prepare_plan(
-            settings, policy, raw_lines, raw_sections, parser_version, content_sha256, project_type
-        )
-        return policy, pieces, digest
-
-    if probe:
-        try:
-            policy, pieces, digest = semantic_plan()
-            semantic = frozen_digest == digest
-        except (AppError, DualModelCallError):
-            semantic = False
-        if not semantic:
-            with session_factory() as session:
-                source = _migration_source(
-                    session,
-                    settings,
-                    session.get(ZoneADocument, doc_id),
-                    session.get(ZoneADocumentVersion, version_id),
-                    project_type,
-                    raw_lines,
-                )
-
     try:
-        if semantic:
-            if not probe:
-                policy = resolve_model_policy(
-                    engine, settings, stage2=False, protocol_version="semantic_v2"
-                )
+        if explicit_legacy:
+            raise AppError(
+                status_code=412, code="MODEL_POLICY_INVALID", message="新任务须启用独立语义核验"
+            )
+        if protocol == STAGE1_PROTOCOL_V3:
+            policy = resolve_model_policy(
+                engine, settings, stage2=False, protocol_version="semantic_v2"
+            )
             base_url = policy.base_url
             platform_sk = policy.key
-        else:
+        elif not semantic:
             platform_sk = resolve_credential_secret(
                 engine,
                 settings,
@@ -1850,7 +1900,8 @@ def execute_zone_a_migration_task(
                 t_fail.stage = "failed"
                 t_fail.failure_stage = (
                     "plan"
-                    if semantic and exc.code in {"MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"}
+                    if (semantic or explicit_legacy)
+                    and exc.code in {"MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"}
                     else "platform_sk"
                 )
                 t_fail.error_code = exc.code
@@ -1864,7 +1915,7 @@ def execute_zone_a_migration_task(
             session.commit()
         raise
 
-    if not base_url:
+    if not base_url and protocol not in (STAGE1_PROTOCOL_V2, "invalid"):
         with session_factory() as session:
             _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
@@ -2035,6 +2086,10 @@ def execute_zone_a_migration_task(
 
     number = None
     try:
+        if protocol == STAGE1_PROTOCOL_V2:
+            semantic_v2_compat.replay_v2(
+                Checkpoints(session_factory, task_id, attempt, frozen_digest)
+            )
         if not isinstance(parser_warnings, list) or not all(
             isinstance(w, dict) for w in parser_warnings
         ):
@@ -2046,7 +2101,7 @@ def execute_zone_a_migration_task(
                 stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
             )
         if semantic:
-            if not probe:
+            if protocol == STAGE1_PROTOCOL_V3:
                 pieces, digest = semantic_migration.prepare_plan(
                     settings,
                     policy,
@@ -2056,9 +2111,8 @@ def execute_zone_a_migration_task(
                     content_sha256,
                     project_type,
                 )
-            checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
-            generated_payload, audited, warning_batches, pieces, policy = (
-                semantic_migration.run_stage1_semantic_v2(
+                checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
+                outcome = semantic_migration.run_stage1_semantic_v3(
                     checkpoints,
                     migration_client,
                     policy,
@@ -2066,8 +2120,13 @@ def execute_zone_a_migration_task(
                     project_type,
                     raw_lines,
                     parser_warnings,
+                    version_id=version_id,
                 )
-            )
+            else:
+                raise DualModelCallError(
+                    stage="plan", code="BATCH_PLAN_CHANGED", message="冻结协议无效，请重新规划"
+                )
+            generated_payload, audited, warning_batches, pieces, policy = outcome
             ver_model = ",".join(v.model for v in policy.verifiers)[:128]
         else:
             source, pieces, generate, results, generated_payload, raw_verify, warning_batches = (
@@ -2080,9 +2139,20 @@ def execute_zone_a_migration_task(
             exc_call_id = getattr(exc, "call_id", None)
             latest_call = latest_migration_call(session, task_id)
             if (
+                isinstance(exc, DualModelCallError)
+                and exc.code == "BATCH_PLAN_CHANGED"
+                and not exc_call_id
+            ):
+                exc_call_id = initial_call_id
+            historical_unknown = (
+                protocol == STAGE1_PROTOCOL_V2
+                and getattr(exc, "code", None) == "MODEL_RESULT_UNKNOWN"
+            )
+            if (
                 isinstance(exc, Superseded)
                 or (
                     exc_call_id is not None
+                    and not historical_unknown
                     and (latest_call is None or latest_call.call_id != exc_call_id)
                 )
                 or (
@@ -2093,18 +2163,23 @@ def execute_zone_a_migration_task(
                 or _completed(row)
                 or row.attempt_count != attempt
                 or (row.outstanding_call_id is not None and row.outstanding_call_id != exc_call_id)
-                or session.scalar(
-                    select(ZoneAMigrationCall.call_id)
-                    .filter_by(task_id=task_id, state="sent")
-                    .limit(1)
+                or (
+                    not historical_unknown
+                    and session.scalar(
+                        select(ZoneAMigrationCall.call_id)
+                        .filter_by(task_id=task_id, state="sent")
+                        .limit(1)
+                    )
+                    is not None
                 )
-                is not None
             ):
                 return _serialize_task(row, timeout_seconds=timeout_seconds)
             row.status = row.stage = "failed"
             row.failure_stage = exc.stage[:32]
             row.error_code = exc.code
-            if exc.code != "MODEL_RESULT_UNKNOWN":
+            if historical_unknown:
+                row.outstanding_call_id = exc_call_id
+            elif exc.code != "MODEL_RESULT_UNKNOWN":
                 row.outstanding_call_id = None
             row.error_detail = exc.message
             row.updated_at = _utc_now(now)

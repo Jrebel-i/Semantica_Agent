@@ -40,6 +40,31 @@ def validate_coverage(sources, claims, coverage):
             raise ValueError("提及覆盖不完整")
 
 
+def validate_dispositions(
+    inventory, verdict, *, allowed_claim_ids: set[str], require_complete=True
+):
+    defects = inventory_defects(inventory, verdict)
+    if inventory and inventory.source_id != verdict.source_id:
+        raise ValueError("来源关联不完整")
+    if require_complete and len(verdict.dispositions) != (
+        len(inventory.obligations) if inventory else 0
+    ):
+        raise ValueError("义务关联不完整")
+    for row in verdict.dispositions:
+        ids = set(row.claim_ids)
+        if (
+            len(ids) != len(row.claim_ids)
+            or not ids <= allowed_claim_ids
+            or (row.disposition == "COVERED" and not ids)
+            or (row.disposition == "MISSING" and ids)
+        ):
+            raise ValueError("义务关联越界")
+    if verdict.verdict == "PASS" and (
+        defects or any(d.severity == "SUBSTANTIVE" for d in verdict.defects)
+    ):
+        raise ValueError("无效通过裁决")
+
+
 def inventory_defects(inventory, verdict):
     expected = [o.id for o in inventory.obligations] if inventory else []
     actual = {d.obligation_id: d.disposition for d in verdict.dispositions}

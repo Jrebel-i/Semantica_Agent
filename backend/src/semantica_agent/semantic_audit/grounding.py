@@ -12,7 +12,30 @@ _COMPARISON = re.compile(r"(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?)\s*(%?)")
 _INTERVAL = re.compile(
     r"(\d{4}-\d\d-\d\d)\s*(?:至|到|through|to|and|[-—–~,/])\s*(\d{4}-\d\d-\d\d)", re.I
 )
-_SQL = re.compile(r"(?<![a-z_])(not\s+in|in|sum|avg|count|min|max)\s*\(([^()]*)\)", re.I | re.ASCII)
+_CALL_TOKEN = re.compile(r"(?<![\w.])(?:(not)\s+)?([\w.]+)\s*\(|[(),]", re.I)
+
+
+def _canonical_arg(value):
+    return re.sub(r"\s*([(),])\s*", r"\1", " ".join(value.split())).casefold()
+
+
+def _extract_calls(text):
+    calls = set()
+    stack = []
+    for token in _CALL_TOKEN.finditer(text):
+        if token[0].endswith("("):
+            stack.append((token, [], token.end()))
+        elif stack:
+            start, args, offset = stack.pop()
+            argument = _canonical_arg(text[offset : token.start()])
+            if token[0] == ",":
+                args.append(argument)
+                stack.append((start, args, token.end()))
+            elif start[2]:
+                if argument or args:
+                    args.append(argument)
+                calls.add((bool(start[1]), start[2].casefold(), tuple(args)))
+    return calls
 
 
 def validate_quote(source, quote):
@@ -23,32 +46,36 @@ def validate_quote(source, quote):
 def _facts(text):
     text = unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
     comparisons = {(op, Decimal(value), unit) for op, value, unit in _COMPARISON.findall(text)}
-    sql = {
-        (" ".join(op.upper().split()), re.sub(r"\s*,\s*", ",", args.strip()))
-        for op, args in _SQL.findall(text)
-    }
-    return comparisons, sql
+    return comparisons, _extract_calls(text)
 
 
 def structured_defects(text, candidate, *, intervals=None):
     codes = []
-    before, sql = _facts(text)
+    before, calls = _facts(text)
     after, expressions = _facts(candidate)
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
-    for op, args in expressions - sql:
-        if any(
-            arg.casefold() == args.casefold()
-            and (other in ("IN", "NOT IN")) == (op in ("IN", "NOT IN"))
-            for other, arg in sql
-        ):
-            codes.append("NEGATION_INVERSION" if op.endswith("IN") else "FORMULA_OR_UNIT_DRIFT")
+    if calls and expressions:
+        if any((not neg, name, args) in expressions for neg, name, args in calls):
+            codes.append("NEGATION_INVERSION")
+        actual = {(name, args) for _, name, args in expressions}
+        if any((name, args) not in actual for _, name, args in calls):
+            codes.append("FORMULA_OR_UNIT_DRIFT")
     bounds = set(_INTERVAL.findall(text))
     if len(bounds) == 1:
         pair = next(iter(bounds))
-        if (intervals is not None and pair not in intervals) or (
-            intervals is None and not all(d in candidate for d in pair)
-        ):
+        start, end = pair
+        cand_bounds = set(_INTERVAL.findall(candidate))
+        if intervals is not None:
+            drift = pair not in intervals or (
+                (end, start) in cand_bounds and pair not in cand_bounds
+            )
+        elif cand_bounds:
+            drift = pair not in cand_bounds
+        else:
+            first = candidate.find(start)
+            drift = first == -1 or candidate.find(end, first + len(start)) == -1
+        if drift:
             codes.append("TEMPORAL_DRIFT")
     return [AuditDefect(code=code, severity="SUBSTANTIVE") for code in dict.fromkeys(codes)]
 
