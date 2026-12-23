@@ -142,3 +142,39 @@ class ModelBudget(BaseModel):
         if not request or len(request) > self.input_limit:
             raise BudgetError("本轮完整请求超出后台模型可用输入")
         return len(request)
+
+    def capacity_for(self, *, stage_family: str, wire_limit: int, disable_thinking: bool = False):
+        from semantica_agent.semantic_audit.planning import (
+            Capacity,
+            default_reasoning_reserve,
+        )
+
+        if stage_family in ("stage1_extract", "stage1_repair"):
+            input_bytes = max(0, self.window - self.output - self.margin)
+            output_tokens = self.output
+            content_bytes = self.response_byte_limit
+        elif stage_family in (
+            "stage1_inventory",
+            "stage1_audit",
+            "cross_piece_audit",
+            "stage2_inventory",
+            "stage2_audit",
+        ):
+            input_bytes = self.audit_input_limit
+            output_tokens = self.audit_output_reserve
+            content_bytes = self.audit_response_byte_limit
+        elif stage_family in ("stage2_extract", "stage2_repair"):
+            input_bytes = self.input_limit
+            output_tokens = self.output_reserve
+            content_bytes = self.response_byte_limit
+        else:
+            raise ValueError("UNKNOWN_STAGE_FAMILY")
+        return Capacity(
+            input_bytes=input_bytes,
+            output_tokens=output_tokens,
+            content_bytes=content_bytes,
+            wire_bytes=wire_limit,
+            reasoning_tokens=default_reasoning_reserve(
+                output_tokens, disable_thinking=disable_thinking
+            ),
+        )

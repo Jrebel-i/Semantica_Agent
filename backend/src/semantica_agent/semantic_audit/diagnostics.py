@@ -67,6 +67,11 @@ _LIMITS = {
 }
 
 
+_CAPACITY_REASONS = {
+    "finish_length": "output_limit:finish_reason_length",
+    "content_bytes": "output_limit:content_bytes",
+    "wire_bytes": "output_limit:wire_bytes",
+}
 _EXC_NAMES = frozenset(
     {
         "ValidationError",
@@ -75,6 +80,7 @@ _EXC_NAMES = frozenset(
         "KeyError",
         "IndexError",
         "InvalidResponse",
+        "OutputCapacityError",
         "BudgetError",
         "ResponseBudgetError",
         "DualModelCallError",
@@ -131,15 +137,26 @@ def classify_validation_error(exc: Exception) -> str:
             return f"schema:{first['type']}{path}"[:64]
         return "validation_error:ValidationError"
     name = type(exc).__name__
+    if name == "OutputCapacityError":
+        reason = getattr(exc, "reason", None)
+        if reason in _CAPACITY_REASONS:
+            return _CAPACITY_REASONS[reason]
+        return "output_limit:capacity"
     if name in ("BudgetError", "ResponseBudgetError", "DualModelCallError"):
         diagnostic = getattr(exc, "diagnostic", None)
-        if isinstance(diagnostic, dict) and diagnostic.get("reason") in _LIMITS.values():
+        if isinstance(diagnostic, dict) and diagnostic.get("reason") in (
+            set(_LIMITS.values()) | {"usage_overrun", "budget_exhausted"}
+        ):
             return diagnostic["reason"]
         code = getattr(exc, "code", None)
         if code == "MIGRATION_MODEL_INVALID_JSON":
             return "invalid_json"
         if code == "MIGRATION_MODEL_INVALID_RESPONSE":
             return "invalid_structure"
+        if code == "MODEL_USAGE_OVERRUN":
+            return "usage_overrun"
+        if code == "MIGRATION_BUDGET_EXHAUSTED":
+            return "budget_exhausted"
         if name != "DualModelCallError" or code == "MIGRATION_MODEL_OUTPUT_LIMIT":
             return _LIMITS.get(str(exc), "budget_error")
     if isinstance(exc, ValueError):
