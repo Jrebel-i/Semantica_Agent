@@ -105,8 +105,9 @@ class Attempt:
                 self.ledger.settle(key, input_tokens=0, output_tokens=0)
 
     @contextmanager
-    def model(self, n, inputs, outputs, timeout, *, batches=0):
+    def model(self, n, inputs, outputs, timeout, batches=0, *, fail_version=None, admit=None):
         key = f"{self.job_id}/model/{n}"
+        self._model_key = key
         self._actual = {}
         if self.ledger:
             timeout = min(
@@ -118,23 +119,62 @@ class Attempt:
                     input_tokens=inputs,
                     output_tokens=outputs,
                     timeout=timeout,
+                    fail_version=fail_version,
+                    admit=admit,
                 ),
             )
+        budget_failed = False
         try:
             yield timeout
+        except BudgetError:
+            budget_failed = True
+            raise
         finally:
             if self.ledger:
-                self.ledger.settle(key, **self._actual)
+                actual = self._actual.pop(key, {})
+                try:
+                    if fail_version is None:
+                        self.ledger.settle(key, **actual)
+                    else:
+                        self.ledger.settle(
+                            key, **actual, fail_version=fail_version if budget_failed else None
+                        )
+                except BudgetError:
+                    if actual:
+                        self._actual[key] = actual
+                    raise
 
     def account(self, response, inputs, outputs):
         if not isinstance(response, Answer):
             return
+        from .budget_ledger import _MAX_AMOUNT
+
         used = response.usage.get("prompt_tokens")
         generated = response.usage.get("completion_tokens")
-        if type(used) is int and type(generated) is int and used > 0 and generated > 0:
-            self._actual = dict(input_tokens=used, output_tokens=generated)
-            if used > inputs or generated > outputs:
-                raise BudgetError("网关用量超出核准的计数上界")
+        in_int = type(used) is int and used > 0
+        out_int = type(generated) is int and generated > 0
+        in_rep = in_int and used <= _MAX_AMOUNT
+        out_rep = out_int and generated <= _MAX_AMOUNT
+        in_over = in_int and used > inputs
+        out_over = out_int and generated > outputs
+        unbounded = (in_over and not in_rep) or (out_over and not out_rep)
+        if in_rep and out_rep:
+            self._actual[self._model_key] = dict(input_tokens=used, output_tokens=generated)
+        elif in_over or out_over:
+            known_in = used if in_over and in_rep else None
+            known_out = generated if out_over and out_rep else None
+            settlement: dict = {}
+            if known_in is not None:
+                settlement["input_tokens"] = known_in
+            if known_out is not None:
+                settlement["output_tokens"] = known_out
+            if known_in is not None or known_out is not None:
+                settlement["allow_partial_overrun"] = True
+            if unbounded:
+                settlement["force_overrun"] = True
+            self._actual[self._model_key] = settlement
+        if in_over or out_over:
+            raise BudgetError("网关用量超出核准的计数上界")
 
     def summary(self, model, window):
         if not self.ledger:

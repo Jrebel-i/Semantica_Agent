@@ -1,21 +1,36 @@
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier, Event
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from test_document_snapshots import kb as kb
 from test_native_plan import physical_item
 from test_phase2_checkpoints import Crash, jobs_for
-from test_semantic_pipeline import prepare, reply
+from test_semantic_pipeline import Local, prepare, reply
 from test_sql_variant_integration import TABLE, setup_release
 from test_sql_variant_integration import sources as sources
 from test_sql_variant_integration import warehouse as warehouse
 from test_synthesis_checkpoints import dispatch
 
-from semantica_agent.modules.distillation import semantic_pipeline
+from semantica_agent.core.errors import AppError
+from semantica_agent.modules.distillation import (
+    budget_ledger,
+    semantic_batches,
+    semantic_pipeline,
+    semantic_reduce,
+    synthesis,
+    synthesis_worker,
+)
 from semantica_agent.modules.distillation import synthesis_records as records
-from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run
+from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run, coverage
+from semantica_agent.modules.iam.usecases import _as_utc
+from semantica_agent.modules.jobs import usecases as jobs
+from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import claim_job
 from semantica_agent.modules.operations.models import PlatformModelConfig
 
@@ -31,6 +46,553 @@ def setup(kb, count=1, dual=True, tails=None):
                 config.default_verify_model
             ]
     return engine, settings, run
+
+
+class ScriptedGateway:
+    def __init__(self, *replies):
+        self.replies = iter(replies)
+        self.timeouts = []
+
+    def complete(self, *, timeout, **kwargs):
+        self.timeouts.append(timeout)
+        return next(self.replies)
+
+
+def stage2_request(calls):
+    model = calls.models[0]
+    request = synthesis.serialize(
+        model.window, model.model, "extract", {}, disable_thinking=model.disable_thinking
+    )
+    return dict(
+        stage="extract", request_bytes=request, inputs=[], model_spec=model, count_map_batch=True
+    )
+
+
+@pytest.mark.parametrize(
+    "configured,seconds,expected", [(300, 500, 300), (45, 120, 45), (300, 20, 20)]
+)
+def test_stage2_timeout_respects_configuration_and_remaining_budget(
+    kb, monkeypatch, configured, seconds, expected
+):
+    engine, settings, run = setup(kb)
+    settings.zone_a_migration_timeout_seconds = configured
+    now = budget_ledger._utc_now()
+    monkeypatch.setattr(budget_ledger, "_utc_now", lambda: now)
+    budget_ledger.Ledger(
+        engine,
+        run.project_id,
+        run.task_id,
+        run.run_id,
+        "seed",
+        concept=budget_ledger.Limits(seconds, 256_000, 32_000, 12, 1),
+    )
+    gateway = ScriptedGateway({})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    records.Journal(calls, None).run_call(**stage2_request(calls))
+    assert gateway.timeouts == [expected]
+
+
+@pytest.mark.parametrize("first", [None, {"private": "invalid reply"}])
+def test_stage2_validation_retry_bills_two_calls_and_one_map_batch(kb, first):
+    engine, settings, run = setup(kb)
+    gateway = ScriptedGateway(first, {"ok": True})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    journal = records.Journal(calls, None)
+
+    def validate(reply):
+        if reply != {"ok": True}:
+            raise ValueError("private validation detail")
+
+    spec = stage2_request(calls)
+    assert journal.run_call(**spec, validate=validate) == ({"ok": True}, False)
+    assert journal.run_call(**spec, validate=validate) == ({"ok": True}, True)
+    assert journal.remaining == settings.synthesis_map_batches_per_job - 1
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "verified" and row.result == {"ok": True}
+        assert [a["count_map_batch"] for a in row.attempts] == [True, False]
+        assert len({a["request"] for a in row.attempts}) == 2
+        assert row.usage["requests"] == 2 and row.usage["batches"] == 1
+
+
+def verifier_specs(calls):
+    return [
+        dict(
+            stage="verify",
+            request_bytes=synthesis.serialize(
+                model.window, model.model, "verify", {}, disable_thinking=model.disable_thinking
+            ),
+            inputs=[],
+            model_spec=model,
+            role=model.model,
+        )
+        for model in calls.models[1:]
+    ]
+
+
+def persist_parallel_rejections(kb):
+    engine, settings, run = setup(kb)
+    ready = Barrier(2, timeout=10)
+    recorded = Event()
+    dispatched = []
+
+    class Journal(records.Journal):
+        def run_call(self, **spec):
+            try:
+                return super().run_call(**spec)
+            except synthesis.ResponseBudgetError:
+                recorded.set()
+                raise
+
+    class Gateway:
+        def complete(self, *, model, **kwargs):
+            dispatched.append(model)
+            if len(dispatched) > 2:
+                return {}
+            ready.wait()
+            if model == "second":
+                assert recorded.wait(timeout=10)
+                return None
+            return {"text": "x" * calls.models[1].window.response_byte_limit}
+
+    calls = semantic_batches.Calls(engine, settings, run, Gateway())
+    with pytest.raises(synthesis.ResponseBudgetError):
+        Journal(calls, None).run_calls_parallel(verifier_specs(calls))
+    assert Counter(dispatched) == Counter(model.model for model in calls.models[1:])
+    with Session(engine) as db:
+        rows = {row.role: row for row in db.scalars(select(records.BatchRecord))}
+        for row in rows.values():
+            assert row.state == "rejected" and len(row.attempts) == 1
+            assert row.attempts[0]["version"] == run.version
+        assert rows[calls.models[1].model].attempts[0]["budget_error"] is True
+        assert not rows["second"].attempts[0].get("budget_error")
+    return engine, settings, run
+
+
+def test_parallel_budget_failure_prevents_sibling_validation_retry(kb):
+    persist_parallel_rejections(kb)
+
+
+def test_failed_reservation_blocks_smaller_retry_before_snapshot(kb, monkeypatch):
+    engine, settings, run = setup(kb)
+    retry_registered = Event()
+    snapshot_started = Event()
+    retry_finished = Event()
+    denied = []
+    snapshot = budget_ledger.Ledger.snapshot
+
+    def hold_failure(self):
+        if retry_registered.is_set() and not snapshot_started.is_set():
+            snapshot_started.set()
+            assert retry_finished.wait(timeout=10)
+        return snapshot(self)
+
+    monkeypatch.setattr(budget_ledger.Ledger, "snapshot", hold_failure)
+
+    class Journal(records.Journal):
+        def _begin(self, *args, **kwargs):
+            result = super()._begin(*args, **kwargs)
+            if kwargs["role"] != "second":
+                assert retry_registered.wait(timeout=10)
+            elif kwargs["retry_error"] is not None:
+                retry_registered.set()
+                assert snapshot_started.wait(timeout=10)
+            return result
+
+        def run_call(self, **spec):
+            try:
+                return super().run_call(**spec)
+            except synthesis.PreDispatchError:
+                denied.append(spec["role"])
+                raise
+            finally:
+                if spec["role"] == "second":
+                    retry_finished.set()
+
+    gateway = ScriptedGateway(None, {})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    large, small = verifier_specs(calls)
+    large["request_bytes"] = large["request_bytes"] + b" " * 500
+    limit = 2 * len(small["request_bytes"])
+    assert len(large["request_bytes"]) > limit
+    ledger = budget_ledger.Ledger(
+        engine,
+        run.project_id,
+        run.task_id,
+        run.run_id,
+        "seed",
+        concept=budget_ledger.Limits(120, limit, 128_000, 12, 2),
+    )
+    with pytest.raises(synthesis.PreDispatchError):
+        Journal(calls, None).run_calls_parallel([large, small])
+    assert snapshot_started.is_set() and retry_finished.is_set()
+    assert denied == ["second", large["role"]]
+    assert len(gateway.timeouts) == 1
+    usage = ledger.snapshot()
+    assert usage["task"]["requests"] == usage["concept"]["requests"] == 1
+    assert usage["concept"]["failed_version"] == run.version
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["oversized-reply", "gateway-error"])
+def test_registered_retry_skips_reservation_after_sibling_budget_failure(kb, direct):
+    engine, settings, run = setup(kb)
+    retry_registered = Event()
+    failure_committed = Event()
+    dispatched = []
+
+    class Journal(records.Journal):
+        def _begin(self, *args, **kwargs):
+            result = super()._begin(*args, **kwargs)
+            if kwargs["role"] == "second" and kwargs["retry_error"] is not None:
+                retry_registered.set()
+                assert failure_committed.wait(timeout=10)
+            return result
+
+        def run_call(self, **spec):
+            try:
+                return super().run_call(**spec)
+            except synthesis.ResponseBudgetError:
+                failure_committed.set()
+                raise
+
+    class Gateway:
+        def complete(self, *, model, **kwargs):
+            dispatched.append(model)
+            if model == "second":
+                return None
+            assert retry_registered.wait(timeout=10)
+            if direct:
+                raise synthesis.ResponseBudgetError("wire limit")
+            return {"text": "x" * calls.models[1].window.response_byte_limit}
+
+    calls = semantic_batches.Calls(engine, settings, run, Gateway())
+    spec_a, spec_b = verifier_specs(calls)
+    with pytest.raises(synthesis.ResponseBudgetError):
+        Journal(calls, None).run_calls_parallel([spec_b, spec_a])
+    assert retry_registered.is_set() and failure_committed.is_set()
+    assert Counter(dispatched) == Counter([calls.models[1].model, "second"])
+    with Session(engine) as db:
+        assert len(db.scalars(select(budget_ledger._Reservation)).all()) == 2
+        row = db.scalars(select(records.BatchRecord).filter_by(role="second")).one()
+        assert row.state == "rejected" and len(row.attempts) == 1
+        assert row.request_ids == []
+
+
+@pytest.mark.parametrize("failure", ["gateway", "preflight"])
+def test_registered_retry_denied_at_reservation_on_sibling_failure(kb, monkeypatch, failure):
+    engine, settings, run = setup(kb)
+    registered, resume = Event(), Event()
+    dispatched, denied = [], []
+    reserve = budget_ledger.Ledger.reserve
+    settle = budget_ledger.Ledger.settle
+
+    def hold_retry(self, key, **kwargs):
+        if dispatched != ["second"] or registered.is_set():
+            return reserve(self, key, **kwargs)
+        registered.set()
+        assert resume.wait(timeout=10)
+        try:
+            return reserve(self, key, **kwargs)
+        except synthesis.PreDispatchError:
+            denied.append(key)
+            raise
+
+    def release_at_settlement(self, key, **kwargs):
+        settle(self, key, **kwargs)
+        if registered.is_set() and not resume.is_set():
+            resume.set()
+            assert isinstance(retry.exception(timeout=10), synthesis.PreDispatchError)
+
+    class Gateway:
+        def complete(self, *, model, **kwargs):
+            dispatched.append(model)
+            if model == "second":
+                return None
+            raise synthesis.ResponseBudgetError("wire limit")
+
+    class Calls(semantic_batches.Calls):
+        def preflight_request(self, model, stage, request):
+            if failure == "preflight" and model.model != "second":
+                with Session(engine) as db:
+                    if db.scalar(select(records.BatchRecord).filter_by(role=model.model)):
+                        raise synthesis.BudgetError("input limit")
+            return super().preflight_request(model, stage, request)
+
+    monkeypatch.setattr(budget_ledger.Ledger, "reserve", hold_retry)
+    monkeypatch.setattr(budget_ledger.Ledger, "settle", release_at_settlement)
+    calls = Calls(engine, settings, run, Gateway())
+    journal = records.Journal(calls, None)
+    first, second = verifier_specs(calls)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retry = pool.submit(journal.run_call, **second)
+        try:
+            assert registered.wait(timeout=10)
+            if failure == "gateway":
+                with pytest.raises(synthesis.ResponseBudgetError):
+                    journal.run_call(**first)
+                assert resume.is_set()
+            else:
+                with pytest.raises(synthesis.PreDispatchError):
+                    journal.run_call(**first)
+                with Session(engine) as db:
+                    row = db.scalars(
+                        select(records.BatchRecord).filter_by(role=first["role"])
+                    ).one()
+                    assert row.usage["pre_dispatch_budget_version"] == run.version
+                    assert (
+                        budget_ledger.concept_failed_version(
+                            db, run.project_id, run.task_id, run.run_id
+                        )
+                        is None
+                    )
+        finally:
+            resume.set()
+        with pytest.raises(synthesis.PreDispatchError):
+            retry.result(timeout=10)
+    assert len(denied) == 1
+    assert dispatched == (["second", first["role"]] if failure == "gateway" else ["second"])
+    with Session(engine) as db:
+        reservations = set(db.scalars(select(budget_ledger._Reservation.request_id)))
+        assert denied[0] not in reservations and len(reservations) == len(dispatched)
+
+
+def test_parallel_budget_failure_blocks_both_orders_after_worker_restart(kb):
+    engine, settings, run = persist_parallel_rejections(kb)
+    gateway = ScriptedGateway({}, {})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    spec_a, spec_b = verifier_specs(calls)
+    for specs in ([spec_b, spec_a], [spec_a, spec_b]):
+        with pytest.raises(synthesis.ResponseBudgetError):
+            records.Journal(calls, None).run_calls_parallel(specs)
+        assert gateway.timeouts == []
+
+
+def test_parallel_pre_dispatch_error_prevents_sibling_validation_retry(kb):
+    engine, settings, run = setup(kb)
+    in_flight = Event()
+    denied = Event()
+    dispatched = []
+
+    class Calls(semantic_batches.Calls):
+        def invoke_request(self, model, *args, **kwargs):
+            if model.model != "second":
+                assert in_flight.wait(timeout=10)
+                raise synthesis.PreDispatchError("reservation denied")
+            return super().invoke_request(model, *args, **kwargs)
+
+    class Journal(records.Journal):
+        def run_call(self, **spec):
+            try:
+                return super().run_call(**spec)
+            except synthesis.PreDispatchError:
+                denied.set()
+                raise
+
+    class Gateway:
+        def complete(self, *, model, **kwargs):
+            dispatched.append(model)
+            in_flight.set()
+            assert denied.wait(timeout=10)
+            return None
+
+    calls = Calls(engine, settings, run, Gateway())
+    with pytest.raises(synthesis.PreDispatchError, match="reservation denied"):
+        Journal(calls, None).run_calls_parallel(verifier_specs(calls))
+    assert dispatched == ["second"]
+    with Session(engine) as db:
+        rows = {row.role: row for row in db.scalars(select(records.BatchRecord))}
+        unsent = rows[calls.models[1].model]
+        assert unsent.state == "retry" and unsent.attempts == [] and unsent.request_ids == []
+        assert rows["second"].state == "rejected" and len(rows["second"].attempts) == 1
+
+    gateway = ScriptedGateway({}, {})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    spec_a, spec_b = verifier_specs(calls)
+    for specs in ([spec_b, spec_a], [spec_a, spec_b]):
+        with pytest.raises(synthesis.PreDispatchError):
+            records.Journal(calls, None).run_calls_parallel(specs)
+        assert gateway.timeouts == []
+
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).version += 1
+    run.version += 1
+    results = records.Journal(calls, None).run_calls_parallel([spec_a, spec_b])
+    assert results == [({}, False), ({}, False)]
+    assert len(gateway.timeouts) == 2
+
+
+def run_parallel_with_pending_pause(kb, expected_error, *, dual=True):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb, dual=dual)
+    job = dispatch(kb[0], run, "start")
+    with Session(engine) as db:
+        run = db.get(Run, run.run_id)
+    ready = Barrier(2 if dual else 1, timeout=10)
+    dispatched = []
+
+    class Gateway:
+        def complete(self, *, model, **kwargs):
+            dispatched.append(model)
+            ready.wait()
+            if not dual or model == "second":
+                response = post(kb[0], run, "pause", command(run.version, "pause"))
+                assert response.json()["data"]["phase"] == "pausing"
+                if expected_error is TimeoutError:
+                    raise TimeoutError
+                if expected_error is synthesis.ResponseBudgetError:
+                    return {"text": "x" * calls.models[-1].window.response_byte_limit}
+                return None
+            return {"ok": True}
+
+    calls = semantic_batches.Calls(engine, settings, run, Gateway(), job)
+    journal = records.Journal(calls, job)
+    with pytest.raises(expected_error):
+        journal.run_calls_parallel(verifier_specs(calls))
+    assert Counter(dispatched) == Counter(model.model for model in calls.models[1:])
+    return engine, run
+
+
+def test_parallel_validation_failure_honors_pending_pause(kb):
+    from semantica_agent.modules.distillation.synthesis_worker import Paused
+
+    engine, run = run_parallel_with_pending_pause(kb, Paused)
+    with Session(engine) as db:
+        paused = db.get(Run, run.run_id)
+        assert paused.phase == "paused" and paused.version == run.version + 1
+        assert sorted(db.scalars(select(records.BatchRecord.state))) == ["rejected", "verified"]
+
+
+@pytest.mark.parametrize(
+    "error,state", [(TimeoutError, "sent"), (synthesis.ResponseBudgetError, "rejected")]
+)
+def test_parallel_worker_error_precedes_pending_pause(kb, error, state):
+    engine, run = run_parallel_with_pending_pause(kb, error)
+    with Session(engine) as db:
+        current = db.get(Run, run.run_id)
+        assert current.phase == "queued" and current.version == run.version
+        rows = db.scalars(select(records.BatchRecord)).all()
+        assert sorted(row.state for row in rows) == [state, "verified"]
+        if error is synthesis.ResponseBudgetError:
+            rejected = next(row for row in rows if row.state == "rejected")
+            assert rejected.attempts[-1]["budget_error"] is True
+
+
+def test_single_verifier_budget_error_precedes_pending_pause(kb):
+    engine, run = run_parallel_with_pending_pause(kb, synthesis.ResponseBudgetError, dual=False)
+    with Session(engine) as db:
+        current = db.get(Run, run.run_id)
+        assert current.phase == "queued" and current.version == run.version
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "rejected" and row.attempts[-1]["budget_error"] is True
+
+
+def test_response_budget_error_prevents_retry_after_journal_restart(kb):
+    engine, settings, run = setup(kb)
+    oversized = {}
+    gateway = ScriptedGateway(oversized, {"ok": True})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    oversized["text"] = "x" * calls.models[0].window.response_byte_limit
+    spec = stage2_request(calls)
+    for _ in range(2):
+        with pytest.raises(synthesis.ResponseBudgetError):
+            records.Journal(calls, None).run_call(**spec)
+        assert len(gateway.timeouts) == 1
+        with Session(engine) as db:
+            row = db.scalars(select(records.BatchRecord)).one()
+            assert row.state == "rejected" and len(row.attempts) == 1
+            assert row.attempts[0]["budget_error"] is True
+
+
+def test_stage2_validation_retry_limit_survives_journal_restart_per_version(kb):
+    engine, settings, run = setup(kb)
+    gateway = ScriptedGateway(None, None, {"ok": True})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    spec = stage2_request(calls)
+    for _ in range(2):
+        with pytest.raises(synthesis.InvalidResponse):
+            records.Journal(calls, None).run_call(**spec)
+        assert len(gateway.timeouts) == 2
+        with Session(engine) as db:
+            row = db.scalars(select(records.BatchRecord)).one()
+            assert row.state == "rejected" and row.result == {}
+            assert [a["version"] for a in row.attempts] == [run.version, run.version]
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).version += 1
+    run.version += 1
+    assert records.Journal(calls, None).run_call(**spec) == ({"ok": True}, False)
+    assert len(gateway.timeouts) == 3
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_interrupted_validation_retry_requires_receipt_to_be_uncertain(kb, monkeypatch, reserved):
+    from semantica_agent.core.errors import AppError
+
+    engine, settings, run = setup(kb)
+    gateway = ScriptedGateway(None, {"ok": True})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    spec = stage2_request(calls)
+    reserve = budget_ledger.Ledger.reserve
+
+    def interrupt_retry(self, key, **kwargs):
+        if gateway.timeouts:
+            if reserved:
+                reserve(self, key, **kwargs)
+            raise Crash
+        return reserve(self, key, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(budget_ledger.Ledger, "reserve", interrupt_retry)
+        with pytest.raises(Crash):
+            records.Journal(calls, None).run_call(**spec)
+    with Session(engine) as db, db.begin():
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "sent" and len(row.attempts) == 2
+        (req_id,) = row.request_ids
+        if reserved:
+            with pytest.raises(AppError) as error:
+                records.reconcile(db, run, ack=False)
+            assert error.value.code == "SYNTHESIS_USAGE_UNCERTAIN"
+            assert error.value.data["unconfirmed_request_ids"] == [req_id]
+            return
+        records.reconcile(db, run, ack=False)
+        assert row.state == "rejected" and len(row.attempts) == 1 and row.request_ids == []
+    assert records.Journal(calls, None).run_call(**spec) == ({"ok": True}, False)
+    assert len(gateway.timeouts) == 2
+
+
+def test_stage2_retry_reservation_denied_preserves_rejection(kb):
+    engine, settings, run = setup(kb)
+    budget_ledger.Ledger(
+        engine,
+        run.project_id,
+        run.task_id,
+        run.run_id,
+        "seed",
+        concept=budget_ledger.Limits(120, 256_000, 32_000, 12, 1, rounds=1),
+    )
+    gateway = ScriptedGateway(None)
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    with pytest.raises(synthesis.PreDispatchError):
+        records.Journal(calls, None).run_call(**stage2_request(calls))
+    assert len(gateway.timeouts) == 1
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "rejected" and row.request_ids == []
+        assert len(row.attempts) == 1 and row.attempts[0]["count_map_batch"]
+        assert row.usage["requests"] == 1
+
+
+def test_stage2_rejected_replies_keep_private_details_out_of_status(kb):
+    engine, settings, run = setup(kb, dual=False)
+    gateway = ScriptedGateway({"private": "raw reply"}, {"private": "raw reply"})
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
+    assert done.phase == "blocked" and len(gateway.timeouts) == 2
+    with Session(engine) as db:
+        reason = db.scalars(select(Evidence)).one().reason
+        assert done.blocker and reason
+        for detail in ("private", "raw reply", "validation error"):
+            assert detail not in done.blocker and detail not in reason
 
 
 class Gateway:
@@ -128,6 +690,1199 @@ class Gateway:
             if self.mutation == "date":
                 r.update(effective_from="2026-01-01")
         return data
+
+
+def test_analyze_pauses_between_parallel_verifier_registrations(kb, monkeypatch):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb)
+    job = dispatch(kb[0], run, "start")
+    pause_requested = Event()
+    second_checked = Event()
+    begin = records.Journal._begin
+
+    def wait_for_pause(self, key, *args, **kwargs):
+        if key[1] != "inv_2":
+            return begin(self, key, *args, **kwargs)
+        assert pause_requested.wait(timeout=10)
+        try:
+            return begin(self, key, *args, **kwargs)
+        finally:
+            second_checked.set()
+
+    monkeypatch.setattr(records.Journal, "_begin", wait_for_pause)
+
+    class PausingGateway(Gateway):
+        def complete(self, *, model, **kwargs):
+            result = super().complete(model=model, **kwargs)
+            if "inventories" in result and model != "second":
+                response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+                assert response.json()["data"]["phase"] == "pausing"
+                pause_requested.set()
+                assert second_checked.wait(timeout=10)
+            return result
+
+    gateway = PausingGateway()
+    with pytest.raises(synthesis_worker.Paused):
+        semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    assert second_checked.is_set()
+    assert all(model != "second" for model, _, _ in gateway.calls)
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).phase == "paused"
+        rows = db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id)).all()
+        assert all(row.state != "sent" for row in rows)
+        assert [row.state for row in rows if row.stage == "inv_1"] == ["verified"]
+        assert all(row.stage != "inv_2" for row in rows)
+
+
+@pytest.mark.parametrize("dual", [False, True], ids=["single_budget", "parallel_timeout"])
+def test_analyze_verifier_failure_precedes_pending_pause(kb, dual):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb, dual=dual)
+    job = dispatch(kb[0], run, "start")
+    ready = Barrier(2 if dual else 1, timeout=10)
+    pauses = []
+
+    class PausingGateway(Gateway):
+        def complete(self, *, request, model, **kwargs):
+            result = super().complete(request=request, model=model, **kwargs)
+            if "inventories" in result:
+                ready.wait()
+                if not dual or model == "second":
+                    response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+                    pauses.append(response.json()["data"]["phase"])
+                    if dual:
+                        raise TimeoutError
+                    return {
+                        "text": "x" * settings.platform_model_budgets[model].response_byte_limit
+                    }
+            return result
+
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=PausingGateway(), job=job)
+    assert pauses == ["pausing"]
+    assert done.phase == "blocked"
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).phase == "blocked"
+        rows = {row.stage: row for row in db.scalars(select(records.BatchRecord))}
+        if dual:
+            assert rows["inv_2"].state == "sent"
+            assert rows["inv_1"].state == "verified"
+        else:
+            assert "预算" in done.blocker
+            assert rows["inv_1"].state == "rejected"
+            assert rows["inv_1"].attempts[-1]["budget_error"] is True
+
+
+def replace_expired_job(engine, job):
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, job.job_id).lease_until = budget_ledger._utc_now() - timedelta(
+            seconds=1
+        )
+    replacement = claim_job(engine, job.job_id)
+    assert replacement.attempt == job.attempt + 1 and replacement.payload == job.payload
+    assert replacement.lease_token != job.lease_token
+    return replacement
+
+
+@pytest.mark.parametrize("stage", ["map", "verify"])
+def test_legacy_takeover_denies_reservation_before_dispatch(kb, monkeypatch, stage):
+    engine, settings, run = prepare(kb)
+    settings.stage2_verification_protocol = "legacy"
+    job = dispatch(kb[0], run, "start")
+    gateway = Local()
+    prior_calls = int(stage == "verify")
+    reserve = budget_ledger.Ledger.reserve
+    denied = []
+    replacement = None
+
+    def takeover_before_reservation(self, key, **kwargs):
+        nonlocal replacement
+        if len(gateway.requests) != prior_calls:
+            return reserve(self, key, **kwargs)
+        with Session(engine) as db:
+            row = db.scalars(select(records.BatchRecord)).one()
+            assert row.state == "sent" and key == f"{row.request_ids[prior_calls]}/model/1"
+        replacement = replace_expired_job(engine, job)
+        try:
+            return reserve(self, key, **kwargs)
+        except AppError as exc:
+            denied.append(exc.code)
+            raise
+
+    monkeypatch.setattr(budget_ledger.Ledger, "reserve", takeover_before_reservation)
+    with pytest.raises(AppError) as error:
+        semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    assert error.value.code == synthesis_worker.LEASE_LOST
+    assert denied == [synthesis_worker.LEASE_LOST]
+    assert len(gateway.requests) == prior_calls
+    with Session(engine) as db:
+        from semantica_agent.modules.distillation.synthesis_router import run_detail
+
+        live = db.get(Run, run.run_id)
+        detail = run_detail(db, live)
+        assert len(db.scalars(select(budget_ledger._Reservation)).all()) == prior_calls
+        assert (
+            budget_ledger.concept_failed_version(db, run.project_id, run.task_id, run.run_id)
+            is None
+        )
+        assert detail.uncertain_batches == prior_calls
+        assert len(detail.unconfirmed_request_ids) == prior_calls
+    monkeypatch.setattr(budget_ledger.Ledger, "reserve", reserve)
+    if stage == "map":
+        recovered = semantic_pipeline.analyze(
+            engine, settings, run.run_id, client=Local(), job=replacement
+        )
+        assert recovered.phase == "merged", recovered.blocker
+    else:
+        with pytest.raises(AppError) as uncertain_err:
+            semantic_pipeline.analyze(engine, settings, run.run_id, client=Local(), job=replacement)
+        assert uncertain_err.value.code == "SYNTHESIS_USAGE_UNCERTAIN"
+
+
+def test_suspended_validation_retry_loses_lease_before_reservation(kb, monkeypatch):
+    engine, settings, run = setup(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    stale = ScriptedGateway(None, {})
+    registered, resume = Event(), Event()
+    reserve = budget_ledger.Ledger.reserve
+
+    def suspend_retry(self, key, **kwargs):
+        if stale.timeouts and not registered.is_set():
+            registered.set()
+            assert resume.wait(timeout=30)
+        return reserve(self, key, **kwargs)
+
+    def snapshot():
+        with Session(engine) as db:
+            assert (
+                budget_ledger.concept_failed_version(db, run.project_id, run.task_id, run.run_id)
+                is None
+            )
+            return (
+                db.execute(select(Run.__table__).filter_by(run_id=run.run_id)).one(),
+                db.execute(
+                    select(records.BatchRecord.__table__).order_by(records.BatchRecord.digest)
+                ).all(),
+                set(db.scalars(select(budget_ledger._Reservation.request_id))),
+            )
+
+    monkeypatch.setattr(budget_ledger.Ledger, "reserve", suspend_retry)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(
+            semantic_pipeline.analyze, engine, settings, run.run_id, client=stale, job=job
+        )
+        try:
+            assert registered.wait(timeout=10)
+            with Session(engine) as db:
+                row = db.scalars(select(records.BatchRecord)).one()
+                assert row.state == "sent" and len(row.attempts) == 2
+                assert row.attempts[-1]["fenced_dispatch"]
+                first, abandoned = row.attempts
+                assert not list(records.pending_requests(db, db.get(Run, run.run_id)))
+            replacement = replace_expired_job(engine, job)
+            gateway = Gateway()
+            done = semantic_pipeline.analyze(
+                engine, settings, run.run_id, client=gateway, job=replacement
+            )
+            assert done.phase == "merged"
+            assert sum(name == "BatchSemanticExtractV2" for _, name, _ in gateway.calls) == 1
+            with Session(engine) as db:
+                row = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one()
+                assert row.state == "verified" and len(row.attempts) == 2
+                assert (
+                    row.attempts[0] == first
+                    and row.attempts[1]["generation"] == replacement.attempt
+                )
+                assert row.attempts[1]["request"] != abandoned["request"]
+            saved = snapshot()
+        finally:
+            resume.set()
+        with pytest.raises(AppError) as error:
+            worker.result(timeout=10)
+    assert error.value.code == synthesis_worker.LEASE_LOST
+    assert len(stale.timeouts) == 1
+    assert snapshot() == saved
+
+
+def test_unsent_first_extraction_takeover_preserves_batch_allowance(kb, monkeypatch):
+    engine, settings, run = setup(kb, dual=False)
+    settings.synthesis_map_batches_per_job = 1
+    job = dispatch(kb[0], run, "start")
+
+    def crash_before_reserve(*args, **kwargs):
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(budget_ledger.Ledger, "reserve", crash_before_reserve)
+        with pytest.raises(Crash):
+            semantic_pipeline.analyze(
+                engine, settings, run.run_id, client=ScriptedGateway(), job=job
+            )
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one()
+        assert row.state == "sent" and len(row.attempts) == 1
+        assert row.attempts[0]["count_map_batch"] is True
+        assert not list(records.pending_requests(db, db.get(Run, run.run_id)))
+    replacement = replace_expired_job(engine, job)
+    gateway = Gateway()
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=replacement)
+    assert done.phase == "merged", done.blocker
+    assert sum(name == "BatchSemanticExtractV2" for _, name, _ in gateway.calls) == 1
+
+
+def test_pending_pause_after_unsent_serial_retry_crash_commits_paused_on_takeover(kb, monkeypatch):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    original_reserve = budget_ledger.Ledger.reserve
+    calls = 0
+
+    def crash_second_reserve(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+            assert response.json()["data"]["phase"] == "pausing"
+            raise Crash
+        return original_reserve(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(budget_ledger.Ledger, "reserve", crash_second_reserve)
+        with pytest.raises(Crash):
+            semantic_pipeline.analyze(
+                engine, settings, run.run_id, client=ScriptedGateway(None), job=job
+            )
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one()
+        assert row.state == "sent" and len(row.attempts) == 2
+        assert not list(records.pending_requests(db, db.get(Run, run.run_id)))
+    replacement = replace_expired_job(engine, job)
+    gateway = ScriptedGateway()
+    with pytest.raises(synthesis_worker.Paused):
+        semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=replacement)
+    assert not gateway.timeouts
+    with Session(engine) as db:
+        paused = db.get(Run, run.run_id)
+        assert paused.phase == "paused" and paused.version == job.payload["version"] + 1
+        row = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one()
+        assert row.state == "rejected" and len(row.attempts) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["prompt", "completion", "prompt_overflow", "completion_overflow", "mixed_overflow"],
+)
+def test_partial_usage_overrun_prevents_validation_retry_and_keeps_upper_bound(kb, case):
+    from semantica_agent.modules.distillation import evidence_ledger as ledger_mod
+    from semantica_agent.modules.distillation import synthesis_control
+
+    engine, settings, run = setup(kb, dual=False)
+    calls = semantic_batches.Calls(engine, settings, run, None)
+    spec = stage2_request(calls)
+    req_len = len(spec["request_bytes"])
+    reserve = calls.models[0].window.output_reserve
+    huge = 2**63
+    usage_by_case = {
+        "prompt": (
+            {"prompt_tokens": req_len + 100, "completion_tokens": 0},
+            req_len + 100,
+            reserve,
+        ),
+        "completion": (
+            {"prompt_tokens": 0, "completion_tokens": reserve + 50},
+            req_len,
+            reserve + 50,
+        ),
+        "prompt_overflow": ({"prompt_tokens": huge, "completion_tokens": 0}, req_len, reserve),
+        "completion_overflow": ({"prompt_tokens": 0, "completion_tokens": huge}, req_len, reserve),
+        "mixed_overflow": (
+            {"prompt_tokens": huge, "completion_tokens": reserve + 50},
+            req_len,
+            reserve + 50,
+        ),
+    }
+    usage_reply, expected_in, expected_out = usage_by_case[case]
+    overrun_answer = synthesis.Answer({"invalid": True}, usage_reply)
+    gateway = ScriptedGateway(overrun_answer, {"ok": True})
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    with pytest.raises(synthesis.ResponseBudgetError):
+        records.Journal(calls, None).run_call(**spec, validate=lambda r: r["ok"])
+    assert len(gateway.timeouts) == 1
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "rejected" and len(row.attempts) == 1
+        assert row.attempts[0]["budget_error"] is True
+        assert row.usage["unknown"] == 1 and row.usage["overruns"] == 1
+        assert (row.usage["input_tokens"], row.usage["output_tokens"]) == (
+            expected_in,
+            expected_out,
+        )
+        assert (
+            budget_ledger.concept_failed_version(db, run.project_id, run.task_id, run.run_id)
+            == run.version
+        )
+        live = db.get(Run, run.run_id)
+        assert not synthesis_control.budget_available(db, live)
+        task_scope = db.get(budget_ledger._Scope, (run.project_id, run.task_id, "", ""))
+        assert task_scope.usage["overruns"] == 1 and task_scope.usage["unknown"] == 1
+        assert (task_scope.usage["input_tokens"], task_scope.usage["output_tokens"]) == (
+            expected_in,
+            expected_out,
+        )
+        reservation = db.scalars(select(budget_ledger._Reservation)).one()
+        assert reservation.status == "unknown"
+        assert all(not (type(v) is int and v >= huge) for v in (reservation.actual or {}).values())
+
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).version += 1
+        sibling = ledger_mod.create(
+            db,
+            user_id=run.user_id,
+            task_id=run.task_id,
+            target="兄弟指标",
+            source=run.source,
+            frozen=run.frozen,
+        )
+        sibling_id = sibling.run_id
+    run.version += 1
+    with pytest.raises(synthesis.PreDispatchError):
+        records.Journal(calls, None).run_call(**spec, validate=lambda r: r["ok"])
+    with Session(engine) as db:
+        sibling = db.get(Run, sibling_id)
+        assert not synthesis_control.budget_available(db, sibling)
+    sibling_calls = semantic_batches.Calls(engine, settings, sibling, gateway)
+    with pytest.raises(synthesis.PreDispatchError):
+        records.Journal(sibling_calls, None).run_call(**stage2_request(sibling_calls))
+    assert len(gateway.timeouts) == 1
+
+
+def test_admit_registered_call_preloads_evidence_before_row_locks(warehouse, monkeypatch):
+    from test_migration_delivery import baseline, scanned
+
+    from semantica_agent.modules.distillation import evidence_ledger as ledger_mod
+    from semantica_agent.modules.distillation import synthesis_locks
+    from semantica_agent.modules.documents import snapshots
+
+    client = warehouse[0]
+    engine = client.app.state.engine
+    settings = client.app.state.settings
+    baseline(warehouse, "coldstart")
+    prior = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    with Session(engine) as db, db.begin():
+        from semantica_agent.modules.distillation.feedback import Feedback
+        from semantica_agent.modules.iam.models import IamUser
+
+        feedback = db.scalars(select(Feedback).filter_by(channel="coldstart")).one()
+        user_id = db.scalars(select(IamUser.user_id).where(IamUser.status == "active")).first()
+        run = ledger_mod.create(
+            db,
+            user_id=user_id,
+            task_id="task-preload-linked",
+            target="工单指标",
+            source="coldstart",
+            frozen=feedback.details["frozen"],
+        )
+        run.proposal_id = prior["proposal_id"]
+        run.revision = prior["current_revision"]
+        run.phase = "queued"
+        submitted = jobs.submit_job_in_session(
+            db,
+            jobs.SubmitJobInput(
+                project_id=run.project_id,
+                kind="synthesis",
+                dedupe_key=f"{run.run_id}:1",
+                input_version="1",
+                payload=dict(run_id=run.run_id, version=1),
+            ),
+            user_id=user_id,
+        )
+        rid, jid = run.run_id, submitted.job_id
+    job = claim_job(engine, jid)
+    with Session(engine) as db:
+        live = db.get(Run, rid)
+
+    locked = False
+    reads_before_lock = 0
+    events: list[str] = []
+    orig_read = snapshots.read_snapshot
+    orig_lock_scope = synthesis_locks.lock_scope
+    orig_reauth = records.reauthorize
+
+    def guarded_read(*args, **kwargs):
+        nonlocal reads_before_lock
+        assert not locked, "snapshot read occurred while holding DB locks"
+        reads_before_lock += 1
+        events.append("read_snapshot")
+        return orig_read(*args, **kwargs)
+
+    def tracked_lock_scope(*args, **kwargs):
+        nonlocal locked
+        locked = True
+        events.append("lock_scope")
+        return orig_lock_scope(*args, **kwargs)
+
+    def tracked_reauth(*args, **kwargs):
+        events.append("reauthorize")
+        return orig_reauth(*args, **kwargs)
+
+    from sqlalchemy import event as sa_event
+
+    def on_sql(_conn, _cursor, statement, _params, _context, _executemany):
+        nonlocal locked
+        if "BEGIN IMMEDIATE" in statement.upper():
+            locked = True
+            events.append("begin_immediate")
+
+    def on_flush(session, _flush_context):
+        if any(isinstance(obj, budget_ledger._Reservation) for obj in session.new):
+            events.append("reservation_flushed")
+
+    monkeypatch.setattr(snapshots, "read_snapshot", guarded_read)
+    monkeypatch.setattr(synthesis_locks, "lock_scope", tracked_lock_scope)
+    monkeypatch.setattr(records, "reauthorize", tracked_reauth)
+
+    ledger = budget_ledger.Ledger(engine, live.project_id, live.task_id, rid, "attempt-preload")
+    sa_event.listen(engine, "before_cursor_execute", on_sql)
+    sa_event.listen(ledger._factory, "after_flush", on_flush)
+    try:
+        calls = semantic_batches.Calls(engine, settings, live, Gateway(), job)
+        records.Journal(calls, job)
+        assert locked and reads_before_lock >= 1
+        with Session(engine) as db, db.begin():
+            db.add(
+                records.BatchRecord(
+                    run_id=rid,
+                    stage="extract",
+                    digest="batch-preload",
+                    ordinal=1,
+                    inputs=[],
+                    state="sent",
+                    attempts=[{"request": "tok-preload"}],
+                    request_ids=["req-preload"],
+                )
+            )
+        locked = False
+        events.clear()
+        reads_before_lock = 0
+        ledger.reserve(
+            "req-preload/model/1",
+            calls=1,
+            fail_version=live.version,
+            admit=records.call_admitter(
+                run=live,
+                job=job,
+                key=(rid, "extract", "batch-preload"),
+                token="tok-preload",
+                req_id="req-preload",
+                settings=settings,
+            ),
+        )
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", on_sql)
+        sa_event.remove(ledger._factory, "after_flush", on_flush)
+    assert locked
+    assert reads_before_lock >= 1
+    first_lock_idx = min(events.index("begin_immediate"), events.index("lock_scope"))
+    last_read_idx = max(i for i, e in enumerate(events) if e == "read_snapshot")
+    assert last_read_idx < first_lock_idx
+    flush_idx = events.index("reservation_flushed")
+    reauth_indices = [i for i, e in enumerate(events) if e == "reauthorize"]
+    assert reauth_indices and reauth_indices[-1] > flush_idx
+
+
+def test_delayed_final_reauthorization_aborts_on_lease_expiry(kb, monkeypatch):
+    from sqlalchemy import event as sa_event
+
+    engine, settings, run = setup(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    with Session(engine) as db, db.begin():
+        live = db.get(Run, run.run_id)
+        db.add(
+            records.BatchRecord(
+                run_id=live.run_id,
+                stage="extract",
+                digest="batch-reauth-delay",
+                ordinal=1,
+                inputs=[],
+                state="sent",
+                attempts=[{"request": "tok-reauth-delay"}],
+                request_ids=["req-reauth-delay"],
+            )
+        )
+    with Session(engine) as db:
+        live = db.get(Run, run.run_id)
+
+    now = job.lease_until - timedelta(seconds=10)
+    monkeypatch.setattr(budget_ledger, "_utc_now", lambda: now)
+    monkeypatch.setattr(synthesis_worker, "_utc_now", lambda: now)
+    orig_reauth = records.reauthorize
+    events: list[str] = []
+
+    def on_flush(session, _flush_context):
+        if any(isinstance(obj, budget_ledger._Reservation) for obj in session.new):
+            events.append("reservation_flushed")
+
+    def slow_final_reauth(*args, **kwargs):
+        nonlocal now
+        events.append("reauthorize")
+        result = orig_reauth(*args, **kwargs)
+        if "reservation_flushed" in events:
+            now = job.lease_until + timedelta(seconds=1)
+        return result
+
+    monkeypatch.setattr(records, "reauthorize", slow_final_reauth)
+    ledger = budget_ledger.Ledger(engine, live.project_id, live.task_id, live.run_id, "att-delay")
+    sa_event.listen(ledger._factory, "after_flush", on_flush)
+    try:
+        with pytest.raises(AppError) as error:
+            ledger.reserve(
+                "req-reauth-delay/model/1",
+                calls=1,
+                fail_version=live.version,
+                admit=records.call_admitter(
+                    run=live,
+                    job=job,
+                    key=(live.run_id, "extract", "batch-reauth-delay"),
+                    token="tok-reauth-delay",
+                    req_id="req-reauth-delay",
+                    settings=settings,
+                ),
+            )
+    finally:
+        sa_event.remove(ledger._factory, "after_flush", on_flush)
+    assert error.value.code == synthesis_worker.LEASE_LOST
+    assert "reservation_flushed" in events
+    flush_idx = events.index("reservation_flushed")
+    assert max(i for i, e in enumerate(events) if e == "reauthorize") > flush_idx
+    with Session(engine) as db:
+        assert not db.scalars(select(budget_ledger._Reservation)).all()
+        assert (
+            budget_ledger.concept_failed_version(db, live.project_id, live.task_id, live.run_id)
+            is None
+        )
+
+
+def test_reduce_audit_input_limit_classified_as_window_limit(kb):
+    engine, settings, run = setup(kb, 6, dual=False)
+    primary, verifier = semantic_batches.platform(engine, settings)
+    settings.platform_model_budgets[primary.model] = settings.platform_model_budgets[
+        primary.model
+    ].model_copy(update={"output": 1400})
+    settings.platform_model_budgets[verifier.model] = settings.platform_model_budgets[
+        verifier.model
+    ].model_copy(
+        update={
+            "window": 200000,
+            "output": 32000,
+            "margin": 1000,
+            "audit_output": 4000,
+            "audit_response_bytes": 65536,
+            "audit_target_input": 9500,
+        }
+    )
+
+    class DistinctRulesGateway(Gateway):
+        def __init__(self):
+            super().__init__("EQUIVALENT")
+            self.seen = {}
+
+        def complete(self, *, model, **kwargs):
+            result = super().complete(model=model, **kwargs)
+            for entry in result.get("core_definitions", []):
+                idx = self.seen.setdefault(entry["source_id"], len(self.seen))
+                entry["rule"]["assertion"] = f"出票且非测试的有效订单口径{idx}：" + "业务说明" * 60
+            return result
+
+    gateway = DistinctRulesGateway()
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
+    assert done.phase == "blocked"
+    assert not any(name == "ReduceRelationResponse" for _, name, _ in gateway.calls)
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert [(row.status, row.reason) for row in rows] == [
+            ("VERIFIED", semantic_reduce._LIMIT)
+        ] * 6
+
+
+@pytest.mark.parametrize("oversized_count", [129, 130])
+def test_reduce_cardinality_limit_129_and_130_stop_subsequent_groups(kb, oversized_count):
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+
+    engine, settings, run = setup(kb, dual=False)
+    gateway = Gateway("EQUIVALENT")
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    journal = records.Journal(calls, None)
+
+    def make_rule(scope, idx):
+        return Rule(
+            target="有效订单",
+            business_domain="交易",
+            object="订单",
+            applicable_scope=scope,
+            effective_from=None,
+            effective_to=None,
+            statement_type="definition",
+            assertion=f"{scope}有效订单口径{idx}",
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=[],
+            exceptions=[],
+        )
+
+    by_source = {f"big-{i}": [make_rule("国内", i)] for i in range(oversized_count)}
+    by_source["small-0"] = [make_rule("国际", 0)]
+    by_source["small-1"] = [make_rule("国际", 1)]
+    by_source["conflict-0"] = [make_rule("联程", 0).model_copy(update={"unit": "元"})]
+    by_source["conflict-1"] = [make_rule("联程", 1).model_copy(update={"unit": "美元"})]
+    by_source["unresolved-0"] = [
+        Rule(
+            target="有效订单",
+            business_domain="交易",
+            object="订单",
+            applicable_scope="退改",
+            effective_from=None,
+            effective_to=None,
+            statement_type="formula",
+            assertion="按未定义指标汇总",
+            formula="${未定义子指标} + 1",
+            unit="元",
+            precision="两位小数",
+            grain="订单",
+            conditions=[],
+            exceptions=[],
+        )
+    ]
+    with pytest.raises(semantic_reduce.ReduceBudgetError) as err:
+        semantic_reduce.reduce_rules_v2(by_source, journal=journal)
+    assert not gateway.calls
+    expected = {f"big-{i}": semantic_reduce._LIMIT for i in range(oversized_count)}
+    expected["conflict-0"] = semantic_reduce._CONFLICT
+    expected["conflict-1"] = semantic_reduce._CONFLICT
+    expected["unresolved-0"] = "UNRESOLVED_REFERENCE"
+    assert err.value.blocked == expected
+
+
+def test_reduce_oversized_groups_still_report_conflicts_and_unresolved_formulas(kb):
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+
+    engine, settings, run = setup(kb, dual=False)
+    gateway = Gateway("EQUIVALENT")
+    calls = semantic_batches.Calls(engine, settings, run, gateway)
+    journal = records.Journal(calls, None)
+
+    def make_def(scope, idx, unit="元"):
+        return Rule(
+            target="有效订单",
+            business_domain="交易",
+            object="订单",
+            applicable_scope=scope,
+            effective_from=None,
+            effective_to=None,
+            statement_type="definition",
+            assertion=f"{scope}有效订单口径{idx}",
+            formula=None,
+            unit=unit,
+            precision="不适用",
+            grain="不适用",
+            conditions=[],
+            exceptions=[],
+        )
+
+    by_source = {f"g1-{i}": [make_def("国内", i, "元")] for i in range(129)}
+    by_source["g1-conflict"] = [make_def("国内", 129, "美元")]
+    for i in range(129):
+        by_source[f"g2-{i}"] = [make_def("国际", i, "元")]
+    by_source["g2-conflict"] = [make_def("国际", 129, "美元")]
+    for i in range(128):
+        by_source[f"g3-{i}"] = [make_def("中转", i, "元")]
+    by_source["g3-lo"] = [make_def("中转", 128, "元").model_copy(update={"assertion": "金额>=10"})]
+    by_source["g3-hi"] = [make_def("中转", 129, "元").model_copy(update={"assertion": "金额<=9"})]
+    for i in range(20):
+        by_source[f"f-{i}"] = [
+            Rule(
+                target="有效订单",
+                business_domain="交易",
+                object="订单",
+                applicable_scope="联程",
+                effective_from=None,
+                effective_to=None,
+                statement_type="formula",
+                assertion=f"按未定义子指标计算{i}",
+                formula=f"${{未定义子指标}} + {i + 1}",
+                unit="元",
+                precision="两位小数",
+                grain="订单",
+                conditions=[],
+                exceptions=[],
+            )
+        ]
+    with pytest.raises(semantic_reduce.ReduceBudgetError) as err:
+        semantic_reduce.reduce_rules_v2(by_source, journal=journal)
+    assert not gateway.calls
+    assert err.value.blocked["g1-0"] == semantic_reduce._CONFLICT
+    assert err.value.blocked["g1-conflict"] == semantic_reduce._CONFLICT
+    assert err.value.blocked["g2-0"] == semantic_reduce._CONFLICT
+    assert err.value.blocked["g2-conflict"] == semantic_reduce._CONFLICT
+    assert err.value.blocked["g3-lo"] == semantic_reduce._CONFLICT
+    assert err.value.blocked["g3-hi"] == semantic_reduce._CONFLICT
+    assert all(err.value.blocked[f"f-{i}"] == "UNRESOLVED_REFERENCE" for i in range(20))
+
+
+def test_post_response_deadline_expiry_classified_as_reduce_budget_not_uncertain(kb, monkeypatch):
+    engine, settings, run = setup(kb, 2, dual=False)
+    job = dispatch(kb[0], run, "start")
+    orig_left = budget_ledger.Ledger.left
+    expire_next_left = False
+
+    def expiring_left(self):
+        if expire_next_left:
+            raise TimeoutError("Investigation deadline exceeded")
+        return orig_left(self)
+
+    class PostResponseDeadlineGateway(Gateway):
+        def complete(self, *, model, **kwargs):
+            nonlocal expire_next_left
+            result = super().complete(model=model, **kwargs)
+            if "relations" in result:
+                expire_next_left = True
+            return result
+
+    monkeypatch.setattr(budget_ledger.Ledger, "left", expiring_left)
+    done = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=PostResponseDeadlineGateway(), job=job
+    )
+    assert done.phase == "blocked"
+    assert done.blocker == "窗口、输出或累计预算不足，请核对未完成的批次"
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert [(row.status, row.reason) for row in rows] == [
+            ("VERIFIED", semantic_reduce._BUDGET)
+        ] * 2
+        reduce_row = db.scalars(select(records.BatchRecord).filter_by(stage="reduce")).one()
+        assert reduce_row.state == "rejected" and reduce_row.attempts[-1]["budget_error"] is True
+        assert not records.has_sent_batches(db, run.run_id)
+        assert records.uncertain_summary(db, db.get(Run, run.run_id)) == (0, [])
+
+
+def test_dispatch_admission_revalidates_authorization_before_reservation(kb, monkeypatch):
+    from semantica_agent.modules.projects.models import Project
+
+    engine, settings, run = setup(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    gateway = Gateway()
+    reserve = budget_ledger.Ledger.reserve
+
+    def archive_before_reserve(self, key, **kwargs):
+        with Session(engine) as db, db.begin():
+            db.get(Project, run.project_id).status = "archived"
+        return reserve(self, key, **kwargs)
+
+    monkeypatch.setattr(budget_ledger.Ledger, "reserve", archive_before_reserve)
+    with pytest.raises(AppError):
+        semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    assert not gateway.calls
+    with Session(engine) as db:
+        assert not db.scalars(select(budget_ledger._Reservation)).all()
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_pause_after_budget_receipt_defers_to_worker_save(kb, monkeypatch, takeover):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    save = semantic_pipeline._save
+
+    def pause_before_save(*args, **kwargs):
+        with Session(engine) as db:
+            assert not records.has_sent_batches(db, run.run_id)
+            row = db.scalars(select(records.BatchRecord).filter_by(state="rejected")).one()
+            assert row.attempts[-1]["budget_error"] is True
+            assert row.attempts[-1]["version"] == job.payload["version"]
+        response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+        assert response.json()["data"]["phase"] == "pausing"
+        with Session(engine) as db:
+            active = db.get(BackgroundJob, job.job_id)
+            assert active.state == "running" and active.lease_token == job.lease_token
+        if takeover:
+            raise Crash
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(semantic_pipeline, "_save", pause_before_save)
+    primary = semantic_batches.platform(engine, settings)[0]
+    gateway = ScriptedGateway({"text": "x" * primary.window.response_byte_limit})
+    if takeover:
+        with pytest.raises(Crash):
+            semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+        monkeypatch.setattr(semantic_pipeline, "_save", save)
+        replacement = replace_expired_job(engine, job)
+        done = semantic_pipeline.analyze(
+            engine, settings, run.run_id, client=gateway, job=replacement
+        )
+    else:
+        done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    assert len(gateway.timeouts) == 1
+    assert done.phase == "blocked" and "预算" in done.blocker
+    with Session(engine) as db:
+        current = db.get(Run, run.run_id)
+        assert current.phase == "blocked" and current.blocker == done.blocker
+        assert db.get(BackgroundJob, job.job_id).state == "succeeded"
+
+
+@pytest.mark.parametrize("pause", [False, True])
+def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb, 6, dual=False)
+    job = dispatch(kb[0], run, "start")
+    groups = []
+    source_indices = {}
+
+    class GroupGateway(Gateway):
+        def complete(self, *, model, **kwargs):
+            result = super().complete(model=model, **kwargs)
+            for entry in result.get("core_definitions", []):
+                i = source_indices.setdefault(entry["source_id"], len(source_indices))
+                entry["rule"]["applicable_scope"] = ("国内", "国际", "联程")[i // 2]
+                entry["rule"]["assertion"] = (
+                    "出票且非测试的订单有效" if i % 2 == 0 else "有效订单指排除测试单后的出票订单"
+                )
+            if "relations" in result:
+                sources = self.calls[-1][2]["source_ids"]
+                groups.append({source for ids in sources.values() for source in ids})
+                if len(groups) == 3:
+                    if pause:
+                        response = post(
+                            kb[0], run, "pause", command(job.payload["version"], "pause")
+                        )
+                        assert response.json()["data"]["phase"] == "pausing"
+                    return {
+                        "text": "x" * settings.platform_model_budgets[model].response_byte_limit
+                    }
+            return result
+
+    gateway = GroupGateway("CONTRADICTORY")
+    stopped = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    first, audit, second = groups
+    assert first == audit and first.isdisjoint(second)
+    assert len(first) == len(second) == 2
+    with Session(engine) as db:
+        current = db.get(Run, run.run_id)
+        assert current.phase == "blocked"
+        assert current.blocker == "窗口、输出或累计预算不足，请核对未完成的批次"
+        for key in first:
+            item = db.get(Evidence, (run.run_id, key))
+            assert (item.status, item.reason) == ("CONFLICTED", semantic_reduce._CONFLICT)
+        for key in second:
+            item = db.get(Evidence, (run.run_id, key))
+            assert (item.status, item.reason) == ("VERIFIED", semantic_reduce._BUDGET)
+            assert item.rules and all(link["status"] == "VERIFIED" for link in item.rules)
+        assert coverage(db, run.run_id, before_routing=True)["blocked"]
+
+    gateway.calls.clear()
+    gateway.relation = "EQUIVALENT"
+    resumed = dispatch(kb[0], stopped, "resume")
+    semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=resumed)
+    assert gateway.calls and {name for _, name, _ in gateway.calls} == {"ReduceRelationResponse"}
+    assert second in groups[3:]
+    with Session(engine) as db:
+        for key in first:
+            item = db.get(Evidence, (run.run_id, key))
+            assert (item.status, item.reason) == ("CONFLICTED", semantic_reduce._CONFLICT)
+        for key in second:
+            assert db.get(Evidence, (run.run_id, key)).status == "MERGED"
+
+
+def test_reduce_verifier_budget_error_precedes_pending_pause(kb):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb, 2, dual=False)
+    job = dispatch(kb[0], run, "start")
+    verifier = semantic_batches.platform(engine, settings)[1]
+
+    class PausingGateway(Gateway):
+        def complete(self, *, model, **kwargs):
+            result = super().complete(model=model, **kwargs)
+            if "relations" in result and model == verifier.model:
+                response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+                assert response.json()["data"]["phase"] == "pausing"
+                return {"text": "x" * verifier.window.response_byte_limit}
+            return result
+
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=PausingGateway(), job=job)
+    assert done.phase == "blocked" and "预算" in done.blocker
+    with Session(engine) as db:
+        current = db.get(Run, run.run_id)
+        assert current.phase == "blocked" and current.blocker == done.blocker
+        audit = db.scalars(select(records.BatchRecord).filter_by(stage="red_audit_1")).one()
+        assert audit.state == "rejected" and audit.attempts[-1]["budget_error"] is True
+
+
+@pytest.mark.parametrize("dual", [False, True], ids=["earlier_sent", "parallel"])
+def test_pause_between_rejection_and_retry_preserves_checkpoint(kb, monkeypatch, dual):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup(kb) if dual else setup_two_batches(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    ready = Barrier(2 if dual else 1, timeout=10)
+    retry_checked = Event()
+    begin = records.Journal._begin
+    attempts = 0
+
+    def pause_before_retry(self, key, *args, **kwargs):
+        nonlocal attempts
+        if key[1] == "inv_1":
+            attempts += 1
+            if attempts == 2:
+                with Session(engine) as db:
+                    assert db.get(records.BatchRecord, key).state == "rejected"
+                    if dual:
+                        other = db.scalars(
+                            select(records.BatchRecord).filter_by(stage="inv_2")
+                        ).one()
+                        assert other.state == "sent"
+                response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+                assert response.json()["data"]["phase"] == "pausing"
+                try:
+                    return begin(self, key, *args, **kwargs)
+                finally:
+                    retry_checked.set()
+        return begin(self, key, *args, **kwargs)
+
+    monkeypatch.setattr(records.Journal, "_begin", pause_before_retry)
+
+    class PausingGateway(Gateway):
+        def complete(self, *, model, **kwargs):
+            result = super().complete(model=model, **kwargs)
+            if not dual and len(self.calls) == 1:
+                raise TimeoutError
+            if "inventories" in result:
+                ready.wait()
+                if model != "second":
+                    return None
+                assert retry_checked.wait(timeout=10)
+            return result
+
+    gateway = PausingGateway()
+    if dual:
+        with pytest.raises(synthesis_worker.Paused):
+            semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    else:
+        done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+        assert done.phase == "blocked"
+    assert retry_checked.is_set()
+    assert len(gateway.calls) == 3
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).phase == ("paused" if dual else "blocked")
+        rows = {row.stage: row for row in db.scalars(select(records.BatchRecord))}
+        assert rows["inv_1"].state == "rejected" and len(rows["inv_1"].attempts) == 1
+        if dual:
+            assert rows["inv_2"].state == "verified"
+
+
+def setup_two_batches(kb, *, dual):
+    engine, settings, run = setup(kb, 2, dual=dual)
+    primary = semantic_batches.platform(engine, settings)[0].model
+    settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
+        update={"output": 1400}
+    )
+    return engine, settings, run
+
+
+def test_cached_parallel_wave_cannot_pause_before_takeover_budget_blocker(kb, monkeypatch):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup_two_batches(kb, dual=True)
+    job = dispatch(kb[0], run, "start")
+    version = job.payload["version"]
+
+    class FailSecondBatch(Gateway):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "core_definitions" in result and len(self.calls) > 1:
+                raise synthesis.ResponseBudgetError("wire limit")
+            return result
+
+    def pause_then_crash(*args, **kwargs):
+        with Session(engine) as db:
+            rows = db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id)).all()
+            assert sorted(row.stage for row in rows if row.state == "verified") == [
+                "audit_1",
+                "audit_2",
+                "extract",
+                "inv_1",
+                "inv_2",
+            ]
+            (failed,) = [row for row in rows if row.state != "verified"]
+            assert failed.stage == "extract" and failed.state == "rejected"
+            assert failed.attempts[-1]["budget_error"] and failed.attempts[-1]["version"] == version
+        response = post(kb[0], run, "pause", command(version, "pause"))
+        assert response.json()["data"]["phase"] == "pausing"
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(semantic_pipeline, "_save", pause_then_crash)
+        with pytest.raises(Crash):
+            semantic_pipeline.analyze(
+                engine, settings, run.run_id, client=FailSecondBatch(), job=job
+            )
+    replacement = replace_expired_job(engine, job)
+    gateway = Gateway()
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=replacement)
+    assert gateway.calls == []
+    assert done.phase == "blocked" and "预算" in done.blocker
+    with Session(engine) as db:
+        current = db.get(Run, run.run_id)
+        assert current.phase == "blocked" and current.blocker == done.blocker
+        assert db.get(BackgroundJob, job.job_id).state == "succeeded"
+
+
+@pytest.mark.parametrize("budget_second", [True, False], ids=["timeout_first", "budget_first"])
+def test_parallel_budget_error_stops_before_next_batch(kb, budget_second):
+    engine, settings, run = setup_two_batches(kb, dual=True)
+    job = dispatch(kb[0], run, "start")
+    ready = Barrier(2, timeout=10)
+
+    class FailingGateway(Gateway):
+        def complete(self, *, model, **kwargs):
+            result = super().complete(model=model, **kwargs)
+            if "inventories" in result:
+                ready.wait()
+                if (model == "second") == budget_second:
+                    return {
+                        "text": "x" * settings.platform_model_budgets[model].response_byte_limit
+                    }
+                raise TimeoutError
+            return result
+
+    gateway = FailingGateway()
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
+    assert done.phase == "blocked" and "预算" in done.blocker
+    assert [name for _, name, _ in gateway.calls] == [
+        "BatchSemanticExtractV2",
+        "InventoryResponse",
+        "InventoryResponse",
+    ]
+    assert len(gateway.calls[0][2]["sources"]) == 1
+    with Session(engine) as db:
+        rows = {row.stage: row for row in db.scalars(select(records.BatchRecord))}
+        assert rows["inv_2" if budget_second else "inv_1"].attempts[0]["budget_error"]
+        assert rows["inv_1" if budget_second else "inv_2"].state == "sent"
+
+
+def test_earlier_sent_batch_blocks_pause_after_successful_batch(kb):
+    from test_synthesis_control import command, post
+
+    engine, settings, run = setup_two_batches(kb, dual=False)
+    job = dispatch(kb[0], run, "start")
+    batches = []
+
+    class PausingGateway(Gateway):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            _, name, payload = self.calls[-1]
+            if name == "BatchSemanticExtractV2":
+                (source,) = payload["sources"]
+                batches.append(source["id"])
+                if len(batches) == 1:
+                    raise TimeoutError
+            if name == "SemanticAuditResponse":
+                response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
+                assert response.json()["data"]["phase"] == "pausing"
+            return result
+
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=PausingGateway(), job=job)
+    assert done.phase == "blocked"
+    first, second = batches
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).phase == "blocked"
+        rows = db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id)).all()
+        assert {row.inputs[0]: row.state for row in rows if row.stage == "extract"} == {
+            first: "sent",
+            second: "verified",
+        }
+        assert any(row.stage == "audit_1" and row.state == "verified" for row in rows)
+
+
+def test_synthesis_claim_and_heartbeat_cover_model_timeout(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'heartbeat.db'}")
+    BackgroundJob.__table__.create(engine)
+    settings = SimpleNamespace(zone_a_migration_timeout_seconds=300)
+    submitted = jobs.submit_job(engine, jobs.SubmitJobInput(kind="synthesis", dedupe_key="lease"))
+    now = jobs._utc_now()
+    tick = Event()
+    renewed = Event()
+    intervals = []
+
+    class HeartbeatTimer(Event):
+        def wait(self, timeout=None):
+            nonlocal now
+            if not intervals:
+                intervals.append(timeout)
+                if not tick.wait(1):
+                    return True
+                now += timedelta(seconds=timeout)
+                return False
+            renewed.set()
+            return super().wait(timeout)
+
+    def lease_until():
+        with Session(engine) as db:
+            return _as_utc(db.get(BackgroundJob, submitted.job_id).lease_until)
+
+    def handler(job):
+        initial = lease_until()
+        assert initial == now + timedelta(seconds=360)
+        tick.set()
+        assert renewed.wait(1)
+        assert intervals and 0 < intervals[0] < 360
+        assert lease_until() == initial + timedelta(seconds=intervals[0])
+        return jobs.JobExecutionOutcome(status="succeeded")
+
+    monkeypatch.setattr(jobs, "Event", HeartbeatTimer)
+    monkeypatch.setattr(jobs, "_utc_now", lambda value=None: _as_utc(value) if value else now)
+    try:
+        assert (
+            jobs.run_claimed_job(
+                engine,
+                submitted.job_id,
+                handlers={"synthesis": handler},
+                settings=settings,
+                now_fn=lambda: now,
+            )
+            == "succeeded"
+        )
+    finally:
+        engine.dispose()
+
+
+def test_synthesis_guard_covers_slow_model_receipt(kb, monkeypatch):
+    engine, settings, run = setup(kb, dual=False)
+    settings.zone_a_migration_timeout_seconds = 300
+    job = dispatch(kb[0], run, "start")
+    now = synthesis_worker._utc_now()
+    monkeypatch.setattr(synthesis_worker, "_utc_now", lambda: now)
+    leases = []
+
+    class SlowGateway(Gateway):
+        def complete(self, **kwargs):
+            nonlocal now
+            with Session(engine) as db:
+                (row,) = jobs_for(db, run)
+                leases.append(_as_utc(row.lease_until) - now)
+            now += timedelta(seconds=130)
+            return super().complete(**kwargs)
+
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=SlowGateway(), job=job)
+    assert done.phase == "merged"
+    assert leases and all(lease >= timedelta(seconds=360) for lease in leases)
+    with Session(engine) as db:
+        assert set(db.scalars(select(records.BatchRecord.state))) == {"verified"}
+        assert jobs_for(db, run)[0].state == "succeeded"
 
 
 @pytest.mark.parametrize("dual", [False, True])
@@ -929,6 +2684,354 @@ def test_cross_batch_isolation_demotes_leaked_source_even_on_batch_limit(kb):
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
         assert any(r.status == "VERIFIED" for r in rows)
         assert any(r.status == "PENDING" and "PHYSICAL_LEAK" in (r.reason or "") for r in rows)
+
+
+@pytest.mark.parametrize("failure_mode", ["post_response_deadline", "pre_dispatch_budget"])
+def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypatch, failure_mode):
+    from semantica_agent.modules.distillation import synthesis_router
+
+    tail = f"来自 {TABLE}，SUM(Amount)"
+    engine, settings, run = setup(kb, 3, False, tails=[tail, tail, tail])
+    with Session(engine) as db:
+        primary = db.get(PlatformModelConfig, "default").default_distill_model
+    settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
+        update={"output": 1800}
+    )
+    orig_left = budget_ledger.Ledger.left
+    orig_reserve = budget_ledger.Ledger.reserve
+    expire_now = False
+
+    def failing_left(self):
+        if failure_mode == "post_response_deadline" and expire_now:
+            raise TimeoutError("Investigation deadline exceeded")
+        return orig_left(self)
+
+    def failing_reserve(self, *args, **kwargs):
+        if failure_mode == "pre_dispatch_budget" and expire_now:
+            raise synthesis.BudgetError("Budget exhausted")
+        return orig_reserve(self, *args, **kwargs)
+
+    class CrossBatchLeakBudgetExit(Gateway):
+        extract_calls = 0
+
+        def complete(self, **kwargs):
+            nonlocal expire_now
+            result = super().complete(**kwargs)
+            if "core_definitions" in result:
+                self.extract_calls += 1
+                c = result["core_definitions"][0]
+                if self.extract_calls == 2:
+                    c["rule"].update(
+                        statement_type="formula",
+                        assertion="按有效订单金额汇总",
+                        formula="SUM(Amount)",
+                        exceptions=["非测试单"],
+                    )
+                    result["formulas_and_grains"].append(result["core_definitions"].pop(0))
+                    result["physical_evidence"] = [
+                        dict(
+                            candidate_id=c["id"],
+                            formula="SUM(Amount)",
+                            formula_span="SUM(Amount)",
+                            source_tables=[TABLE],
+                            grain_columns=[],
+                            dimensions=[],
+                            filters=[],
+                        )
+                    ]
+                elif self.extract_calls == 1:
+                    c["rule"]["assertion"] = "有效订单按 Amount 统计且非测试"
+                else:
+                    expire_now = True
+            elif (
+                "verdicts" in result
+                and self.extract_calls == 2
+                and failure_mode == "pre_dispatch_budget"
+            ):
+                expire_now = True
+            return result
+
+    monkeypatch.setattr(budget_ledger.Ledger, "left", failing_left)
+    monkeypatch.setattr(budget_ledger.Ledger, "reserve", failing_reserve)
+    job = dispatch(kb[0], run, "start")
+    done = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=CrossBatchLeakBudgetExit(), job=job
+    )
+    assert done.phase == "blocked" and "预算" in (done.blocker or "")
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert any(r.status == "VERIFIED" for r in rows)
+        leaked = [r for r in rows if r.status == "PENDING" and "PHYSICAL_LEAK" in (r.reason or "")]
+        assert len(leaked) == 1 and leaked[0].rules == []
+        for r in rows:
+            item = synthesis_router._item(r, run.project_id)
+            for link in item.rules:
+                assert "Amount" not in (link.scope or "")
+
+
+def test_cross_batch_isolation_demotes_previously_conflicted_leak_on_resume(kb):
+    from semantica_agent.modules.distillation import synthesis_router
+
+    tail = f"来自 {TABLE}，SUM(Amount)"
+    engine, settings, run = setup(kb, 3, False, tails=[tail, tail, tail])
+    with Session(engine) as db:
+        primary = db.get(PlatformModelConfig, "default").default_distill_model
+    settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
+        update={"output": 1800}
+    )
+
+    class ResumeConflictedLeak(Gateway):
+        def __init__(self, phase):
+            super().__init__("CONTRADICTORY")
+            self.phase = phase
+            self.extract_calls = 0
+
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "core_definitions" in result:
+                self.extract_calls += 1
+                c = result["core_definitions"][0]
+                if self.phase == 1:
+                    if self.extract_calls == 1:
+                        c["rule"]["assertion"] = "出票且非测试的订单有效"
+                    elif self.extract_calls == 2:
+                        c["rule"]["assertion"] = "有效订单按 Amount 统计且非测试"
+                    else:
+                        return None
+                else:
+                    c["rule"].update(
+                        statement_type="formula",
+                        assertion="按有效订单金额汇总",
+                        formula="SUM(Amount)",
+                        exceptions=["非测试单"],
+                    )
+                    result["formulas_and_grains"].append(result["core_definitions"].pop(0))
+                    result["physical_evidence"] = [
+                        dict(
+                            candidate_id=c["id"],
+                            formula="SUM(Amount)",
+                            formula_span="SUM(Amount)",
+                            source_tables=[TABLE],
+                            grain_columns=[],
+                            dimensions=[],
+                            filters=[],
+                        )
+                    ]
+            return result
+
+    job1 = dispatch(kb[0], run, "run1")
+    blocked = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=ResumeConflictedLeak(1), job=job1
+    )
+    assert blocked.phase == "blocked"
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert sorted(r.status for r in rows) == ["CONFLICTED", "CONFLICTED", "PENDING"]
+
+    job2 = dispatch(kb[0], blocked, "run2")
+    resumed = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=ResumeConflictedLeak(2), job=job2
+    )
+    assert resumed.phase == "blocked"
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        leaked = [r for r in rows if r.status == "PENDING" and "PHYSICAL_LEAK" in (r.reason or "")]
+        assert len(leaked) == 1 and leaked[0].rules == []
+        for r in rows:
+            item = synthesis_router._item(r, run.project_id)
+            for link in item.rules:
+                assert "Amount" not in (link.scope or "")
+                assert "Amount" not in (link.conflict_quote or "")
+
+
+def test_formula_conflict_quote_redacts_physical_identifiers(kb):
+    from semantica_agent.modules.distillation import synthesis_router
+
+    tail = f"来自 {TABLE}，SUM(Amount) 与 AVG(Amount)"
+    engine, settings, run = setup(kb, 2, False, tails=[tail, tail])
+    with Session(engine) as db:
+        primary = db.get(PlatformModelConfig, "default").default_distill_model
+    settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
+        update={"output": 1800}
+    )
+
+    class ConflictingFormulas(Gateway):
+        extract_calls = 0
+
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "core_definitions" in result:
+                self.extract_calls += 1
+                c = result["core_definitions"][0]
+                expr = "SUM(Amount)" if self.extract_calls == 1 else "AVG(Amount)"
+                c["rule"].update(
+                    statement_type="formula",
+                    assertion=expr,
+                    formula=expr,
+                    exceptions=["非测试单"],
+                )
+                result["formulas_and_grains"].append(result["core_definitions"].pop(0))
+                result["physical_evidence"] = [
+                    dict(
+                        candidate_id=c["id"],
+                        formula=expr,
+                        formula_span=expr,
+                        source_tables=[TABLE],
+                        grain_columns=[],
+                        dimensions=[],
+                        filters=[],
+                    )
+                ]
+            return result
+
+    job = dispatch(kb[0], run, "formula-conflict")
+    blocked = semantic_pipeline.analyze(
+        engine, settings, run.run_id, client=ConflictingFormulas(), job=job
+    )
+    assert blocked.phase == "blocked"
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert [r.status for r in rows] == ["CONFLICTED", "CONFLICTED"]
+        for r in rows:
+            item = synthesis_router._item(r, run.project_id)
+            for link in item.rules:
+                assert link.conflict_quote
+                for forbidden in ("Amount", "SUM(", "AVG(", TABLE):
+                    assert forbidden not in link.conflict_quote
+
+    from test_synthesis_router import ROOT
+
+    with Session(engine) as db, db.begin():
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        rows[0].rules = [
+            dict(
+                rows[0].rules[0],
+                physical_evidence=[],
+                rule=dict(
+                    rows[0].rules[0]["rule"],
+                    assertion="按 NetAmount 汇总",
+                    formula="SUM(NetAmount)",
+                ),
+            )
+        ]
+        rows[1].rules = [
+            dict(
+                rows[1].rules[0],
+                physical_evidence=[
+                    dict(
+                        candidate_id="c2",
+                        formula="AVG(NetAmount)",
+                        formula_span="AVG(NetAmount)",
+                        source_tables=["`sales`.`factOrders`"],
+                        grain_columns=[],
+                        dimensions=[],
+                        filters=[],
+                    )
+                ],
+                rule=dict(
+                    rows[1].rules[0]["rule"],
+                    assertion="按 factOrders 汇总",
+                    formula="AVG(NetAmount)",
+                ),
+            )
+        ]
+    resp = kb[0].get(f"{ROOT}{run.run_id}/evidence?page=1&page_size=1")
+    assert resp.status_code == 200, resp.text
+    for item in resp.json()["data"]["items"]:
+        for link in item["rules"]:
+            assert link["conflict_quote"]
+            for forbidden in ("NetAmount", "factOrders"):
+                assert forbidden not in link["conflict_quote"]
+
+
+def test_conflict_only_resume_demotes_leaked_conflicted_evidence(kb):
+    from semantica_agent.modules.distillation import synthesis_router
+
+    tail = f"来自 {TABLE}，SUM(Amount)"
+    engine, settings, run = setup(kb, 2, False, tails=[tail, tail])
+    with Session(engine) as db, db.begin():
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        rows[0].status = "CONFLICTED"
+        rows[0].reason = semantic_reduce._CONFLICT
+        rows[0].rules = [
+            dict(
+                fingerprint="fp-leak",
+                status="CONFLICTED",
+                reason=semantic_reduce._CONFLICT,
+                mention_ids=[rows[0].mentions[0]["mention_id"]],
+                rule=dict(
+                    target=run.target,
+                    business_domain="交易",
+                    object="订单",
+                    applicable_scope="全量",
+                    effective_from=None,
+                    effective_to=None,
+                    statement_type="definition",
+                    assertion="有效订单按 Amount 统计且非测试",
+                    formula=None,
+                    unit="不适用",
+                    precision="不适用",
+                    grain="不适用",
+                    conditions=[],
+                    exceptions=["非测试单"],
+                ),
+            )
+        ]
+        rows[1].status = "CONFLICTED"
+        rows[1].reason = semantic_reduce._CONFLICT
+        rows[1].rules = [
+            dict(
+                fingerprint="fp-phys",
+                status="CONFLICTED",
+                reason=semantic_reduce._CONFLICT,
+                mention_ids=[rows[1].mentions[0]["mention_id"]],
+                physical_evidence=[
+                    dict(
+                        candidate_id="c1",
+                        formula="SUM(Amount)",
+                        formula_span="SUM(Amount)",
+                        source_tables=[TABLE],
+                        grain_columns=[],
+                        dimensions=[],
+                        filters=[],
+                    )
+                ],
+                rule=dict(
+                    target=run.target,
+                    business_domain="交易",
+                    object="订单",
+                    applicable_scope="全量",
+                    effective_from=None,
+                    effective_to=None,
+                    statement_type="formula",
+                    assertion="按有效订单金额汇总",
+                    formula="SUM(Amount)",
+                    unit="元",
+                    precision="两位小数",
+                    grain="订单",
+                    conditions=[],
+                    exceptions=["非测试单"],
+                ),
+            )
+        ]
+        live = db.get(Run, run.run_id)
+        live.phase = "blocked"
+        live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
+
+    with Session(engine) as db:
+        live = db.get(Run, run.run_id)
+    job = dispatch(kb[0], live, "conflict-only-resume")
+    resumed = semantic_pipeline.analyze(engine, settings, run.run_id, client=Gateway(), job=job)
+    assert resumed.phase == "blocked"
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        leaked = [r for r in rows if r.status == "PENDING" and "PHYSICAL_LEAK" in (r.reason or "")]
+        assert len(leaked) == 1 and leaked[0].rules == []
+        for r in rows:
+            item = synthesis_router._item(r, run.project_id)
+            for link in item.rules:
+                assert "Amount" not in (link.scope or "")
+                assert "Amount" not in (link.conflict_quote or "")
 
 
 def test_empty_source_tables_physical_evidence_and_reference_neutral_classification(kb):

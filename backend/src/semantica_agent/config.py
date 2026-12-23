@@ -26,6 +26,10 @@ def zone_a_active_horizon_seconds(timeout_seconds: int) -> int:
     return timeout_seconds + ZONE_A_ACTIVE_CALL_GRACE_SECONDS
 
 
+def synthesis_lease_seconds(timeout_seconds: int) -> int:
+    return max(120, zone_a_active_horizon_seconds(timeout_seconds))
+
+
 class RunnerImage(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     agent_id: str

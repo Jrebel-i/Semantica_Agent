@@ -334,9 +334,11 @@ def exclude(engine, settings, pid, user, rid, key, body):
     signature = digest([key, body.reason, body.expected_version])
 
     def check(db):
+        from semantica_agent.modules.documents.snapshots import has_preloaded_evidence
+
         from .synthesis_locks import lock_run
 
-        run = lock_run(db, rid, pid=pid)
+        run = lock_run(db, rid, pid=pid, preflight=not has_preloaded_evidence(db, pid))
         if not run:
             raise ledger.invalid()
         reauthorize(db, user_id=user, settings=settings, frozen=run.frozen)
@@ -376,9 +378,21 @@ def exclude(engine, settings, pid, user, rid, key, body):
     matched = [evidence_fingerprint(anchor, text) for _, anchor, text in sources]
     if not matched or matched != [key] * len(item.mentions):
         raise ledger.invalid()
+    preloaded = None
+    if engine.dialect.name == "sqlite":
+        from semantica_agent.modules.documents.snapshots import capture_preloaded_evidence
+
+        from .synthesis_records import preload_registered_call
+
+        with factory() as pre_db:
+            preload_registered_call(pre_db, run=run)
+            preloaded = capture_preloaded_evidence(pre_db)
     with factory.begin() as db:
         if db.get_bind().dialect.name == "sqlite":
+            from semantica_agent.modules.documents.snapshots import bind_preloaded_evidence
+
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            bind_preloaded_evidence(db, preloaded)
         run, item, replay = check(db)
         if replay:
             return replay

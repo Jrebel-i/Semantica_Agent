@@ -63,10 +63,27 @@ def _strings(values):
             yield from _strings(value)
 
 
+_ASCII_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def formula_identifiers(expression: str | None) -> set[str]:
+    if not expression:
+        return set()
+    try:
+        tree = sqlglot.parse_one(expression, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return set()
+    names = {c.name for c in tree.find_all(exp.Column) if c.name and _ASCII_IDENT.fullmatch(c.name)}
+    names.update(
+        t.name for t in tree.find_all(exp.Table) if t.name and _ASCII_IDENT.fullmatch(t.name)
+    )
+    return names
+
+
 def physical_identifiers(item):
-    names = set(item.grain_columns + item.dimensions)
+    names = {v.strip("`\"' ") for v in (*item.grain_columns, *item.dimensions)}
     for table in item.source_tables:
-        names.update(table.split("."))
+        names.update(part.strip("`\"' ") for part in table.split("."))
     for expression in [
         item.formula,
         *(f.expression for f in item.filters if f.kind != "EXPLANATORY"),
@@ -76,7 +93,8 @@ def physical_identifiers(item):
         except (sqlglot.errors.SqlglotError, RecursionError) as exc:
             raise ValueError("物理表达式无法解析") from exc
         names.update(c.name for c in tree.find_all(exp.Column))
-    return names
+        names.update(t.name for t in tree.find_all(exp.Table) if t.name)
+    return {n for n in names if n}
 
 
 def validate_public_content(

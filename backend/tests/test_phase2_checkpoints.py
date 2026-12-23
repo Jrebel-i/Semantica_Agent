@@ -233,9 +233,15 @@ def test_settled_without_checkpoint_requires_ack_and_invalid_response_is_rejecte
         records.reconcile(db, live, ack=True)
     with pytest.raises(KeyError):
         journal.run_call(**request, validate=lambda result: result["missing"])
+    assert gateway.requests == ["audit_1"] * 3
     with Session(engine) as db:
         assert db.scalar(select(records.BatchRecord)).state == "rejected"
         records.reconcile(db, run, ack=False)
+    with pytest.raises(synthesis.InvalidResponse):
+        journal.run_call(**request)
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).version += 1
+    run.version += 1
     assert journal.run_call(**request)[1] is False
 
 

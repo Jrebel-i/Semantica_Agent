@@ -171,7 +171,6 @@ def _save(
     from .synthesis_worker import finish, pause_requested
 
     with create_session_factory(engine).begin() as db:
-        # Publication and task controls also acquire the project before the run.
         from .synthesis_locks import lock_run
 
         live = lock_run(
@@ -181,6 +180,7 @@ def _save(
             raise ledger.invalid()
         user_id = records.authorize(db, live, settings, job)
         pausing = job is not None and pause_requested(db, live)
+        fatal_blocker = blocker
         if hit_batch_limit and not blocker:
             if (
                 settings.synthesis_auto_continue
@@ -225,10 +225,14 @@ def _save(
         live.version += 1
         for key, reason in issues.items():
             item = db.get(ledger.Evidence, (live.run_id, key))
-            if item.status == "CONFLICTED":
+            if item.status == "CONFLICTED" and "PHYSICAL_LEAK" not in reason:
                 continue
             item.reason = reason
-            if metadata is not None and reason != semantic_reduce._CONFLICT:
+            if metadata is not None and reason not in (
+                semantic_reduce._CONFLICT,
+                semantic_reduce._LIMIT,
+                semantic_reduce._BUDGET,
+            ):
                 item.status = "PENDING"
                 item.rules = []
             if item.rules and reason == semantic_reduce._CONFLICT:
@@ -244,10 +248,11 @@ def _save(
                 select(ledger.Evidence).filter_by(run_id=live.run_id, status="CONFLICTED")
             )
         )
-        if conflicted:
+        if conflicted and not fatal_blocker:
             live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
         live.phase = "blocked" if live.blocker else "merged"
         live.updated_at = _utc_now()
+        has_sent = records.has_sent_batches(db, live.run_id)
         can_auto_continue = (
             job is not None
             and hit_batch_limit
@@ -257,12 +262,7 @@ def _save(
             and (metadata is None or not issues)
             and not stats["by_status"]["CONFLICTED"]
             and not pausing
-            and db.scalar(
-                select(records.BatchRecord.digest)
-                .filter_by(run_id=live.run_id, state="sent")
-                .limit(1)
-            )
-            is None
+            and not has_sent
             and budget_available(db, live)
         )
         if can_auto_continue:
@@ -272,7 +272,7 @@ def _save(
             finish(db, job, live, continued=True)
             enqueue(db, live, user_id)
         elif job:
-            if pausing:
+            if pausing and not has_sent and not fatal_blocker:
                 live.phase = "paused"
             if live.phase == "merged":
                 from .synthesis_draft import materialize
@@ -297,27 +297,52 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         metadata = {} if v2 else None
         representatives = {}
         rules = {}
+        conflicted_rules = {}
         for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id)):
             if item.status in ("VERIFIED", "MERGED"):
                 rules[item.fingerprint] = [parse_statement(link["rule"]) for link in item.rules]
-                if v2:
-                    metadata[item.fingerprint] = {
-                        link["fingerprint"]: dict(
-                            mention_ids=link["mention_ids"],
-                            physical_evidence=link.get("physical_evidence", []),
-                        )
-                        for link in item.rules
-                    }
+            elif v2 and item.status == "CONFLICTED" and item.rules:
+                conflicted_rules[item.fingerprint] = [
+                    parse_statement(link["rule"]) for link in item.rules
+                ]
+            if v2 and item.status in ("VERIFIED", "MERGED", "CONFLICTED") and item.rules:
+                metadata[item.fingerprint] = {
+                    link["fingerprint"]: dict(
+                        mention_ids=link["mention_ids"],
+                        physical_evidence=link.get("physical_evidence", []),
+                    )
+                    for link in item.rules
+                }
     sources = _inputs(engine, settings, run, user_id)
     issues = {}
     calls = None
     blocker = None
     hit_batch_limit = False
     journal = None
+
+    def scrub_leaks():
+        if v2 and (rules or conflicted_rules):
+            combined = {**conflicted_rules, **rules}
+            for key, reason in semantic_verify.check_run_public_isolation(
+                combined, metadata
+            ).items():
+                rules.pop(key, None)
+                conflicted_rules.pop(key, None)
+                issues[key] = reason
+
     try:
         if not sources and not rules:
+            scrub_leaks()
             return _save(
-                engine, settings, run, None, {}, {}, run.blocker or "没有待提取的可用证据", job
+                engine,
+                settings,
+                run,
+                None,
+                {},
+                issues,
+                run.blocker or "没有待提取的可用证据",
+                job,
+                metadata=metadata,
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
         journal = records.Journal(calls, job)
@@ -338,12 +363,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             else:
                 rules.update(verified)
                 issues.update(pending)
-        if v2 and rules:
-            leaks = semantic_verify.check_run_public_isolation(rules, metadata)
-            if leaks:
-                for key, reason in leaks.items():
-                    rules.pop(key, None)
-                    issues[key] = reason
+        scrub_leaks()
         if rules and not hit_batch_limit:
             model = calls.models[0]
             structured = {
@@ -370,7 +390,9 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 if any(semantic_fingerprint(r) not in merged for r in values):
                     issues.setdefault(key, "归并未覆盖全部规则")
         calls.check()
-    except BudgetError:
+    except BudgetError as exc:
+        if isinstance(exc, semantic_reduce.ReduceBudgetError):
+            issues.update(exc.blocked)
         blocker = "窗口、输出或累计预算不足，请核对未完成的批次"
     except AppError as exc:
         if exc.code not in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"):
@@ -378,6 +400,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         blocker = "平台模型不可用或归并未完成"
     except _FAILURES:
         blocker = "平台模型不可用或归并未完成"
+    scrub_leaks()
     return _save(
         engine,
         settings,

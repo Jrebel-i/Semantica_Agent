@@ -1,11 +1,13 @@
 """Durable S11 budget fences. No transaction spans a model or tool call."""
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from math import isfinite
+from threading import Event
 
 from sqlalchemy import JSON, DateTime, ForeignKeyConstraint, Index, String, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -30,14 +32,21 @@ class Limits:
             raise BudgetError("Invalid budget limits")
 
 
+_MAX_AMOUNT = 2**63 - 1
+_ADMIT_LOCK_TIMEOUT_MS = 2000
+_ADMIT_MAX_ATTEMPTS = 5
+_ADMIT_RETRY_DELAY = 0.05
+
+
 def _amounts(values: dict) -> None:
-    if any(type(n) is not int or not 0 <= n < 2**63 for n in values.values()):
+    if any(type(n) is not int or not 0 <= n <= _MAX_AMOUNT for n in values.values()):
         raise BudgetError("Invalid budget amount")
 
 
 _TASK = Limits(86400, 64_000_000, 8_000_000, 10000, 4)
-_CONCEPT = Limits(3600, 2_000_000, 256_000, 512, 2)
+_CONCEPT = Limits(3600, 2_000_000, 1_024_000, 512, 2)
 _ATTEMPT = Limits(90, 256_000, 32_000, 12, 4, rounds=4, batches=6)
+_ATTEMPT_CEILING = replace(_ATTEMPT, seconds=900)
 _USAGE = ("input_tokens", "output_tokens", "rounds", "calls", "batches")
 _KEYS = ("project_id", "task_id", "concept_id", "attempt_id")
 
@@ -92,11 +101,19 @@ def _keys(project, task, concept, attempt):
 
 
 def _charge(scope: _Scope, **delta: int) -> None:
-    scope.usage = {**scope.usage, **{key: scope.usage[key] + value for key, value in delta.items()}}
+    updated = {key: scope.usage[key] + value for key, value in delta.items()}
+    if any(not 0 <= value <= _MAX_AMOUNT for value in updated.values()):
+        raise BudgetError("Invalid budget amount")
+    scope.usage = {**scope.usage, **updated}
+
+
+def _mark_failed_version(concept: _Scope, version: int) -> None:
+    prior = concept.usage.get("failed_version")
+    if prior is None or version > prior:
+        concept.usage = {**concept.usage, "failed_version": version}
 
 
 def _expire(db, task, now):
-    # Expiry frees concurrency only. Debits remain until usage is known.
     stmt = (
         select(_Reservation)
         .filter_by(project_id=task[0], task_id=task[1], status="reserved")
@@ -117,6 +134,22 @@ def _remaining(scopes: list[_Scope], now: datetime) -> float:
     return left
 
 
+def concept_failed_version(db, project_id: str, task_id: str, concept_id: str) -> int | None:
+    scope = db.get(_Scope, (project_id, task_id, concept_id, ""))
+    return scope.usage.get("failed_version") if scope else None
+
+
+def _budget_error(scopes, amounts) -> BudgetError | None:
+    for scope in scopes:
+        if scope.usage["overruns"]:
+            return BudgetError("Prior reservation exceeded")
+        if scope.usage["in_flight"] >= scope.limits["concurrency"]:
+            return BudgetError("Concurrency exhausted")
+        if any(scope.usage[k] + n > scope.limits[k] for k, n in amounts.items()):
+            return BudgetError("Budget exhausted")
+    return None
+
+
 class Ledger:
     """Callers supply stable server identities across job leases and retries."""
 
@@ -135,12 +168,12 @@ class Ledger:
         self._factory = create_session_factory(engine)
         self._keys = _keys(_id(project_id, 64), _id(task_id), _id(concept_id), _id(attempt_id))
         self._task = self._keys[0][:2]
-        with self._locked() as (db, now):
+        with self._locked() as (db, now, _):
             for key, configured, default in zip(
                 self._keys, (task, concept, attempt), (_TASK, _CONCEPT, _ATTEMPT), strict=True
             ):
                 if configured is not None and default is _ATTEMPT:
-                    ceiling = asdict(default)
+                    ceiling = asdict(_ATTEMPT_CEILING)
                     configured = Limits(
                         **{k: min(v, ceiling[k]) for k, v in asdict(configured).items()}
                     )
@@ -160,26 +193,102 @@ class Ledger:
                     raise BudgetError("Budget limits already frozen")
 
     @contextmanager
-    def _locked(self):
-        with self._factory.begin() as db:
-            # Lock the task even on first allocation, before any scope rows exist.
-            if db.get_bind().dialect.name == "sqlite":
-                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            else:
-                db.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
-                    {"key": repr(self._task)},
-                )
-            now = _utc_now()
-            _expire(db, self._task, now)
-            yield db, now
+    def _locked(self, *, before_lock=None, lock_scopes: bool = False):
+        from semantica_agent.modules.documents.snapshots import (
+            bind_preloaded_evidence,
+            capture_preloaded_evidence,
+        )
+
+        preloaded = None
+        preload = getattr(before_lock, "preload", None) if before_lock is not None else None
+        if preload is not None:
+            with self._factory() as pre_db:
+                if pre_db.get_bind().dialect.name == "sqlite":
+                    preload(pre_db)
+                    preloaded = capture_preloaded_evidence(pre_db)
+        attempts = _ADMIT_MAX_ATTEMPTS if before_lock is not None else 1
+        retry_wait = Event()
+        for attempt in range(attempts):
+            yielded = False
+            try:
+                with self._factory.begin() as db:
+                    sqlite = db.get_bind().dialect.name == "sqlite"
+                    if sqlite:
+                        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        bind_preloaded_evidence(db, preloaded)
+                    recheck = before_lock(db) if before_lock is not None else None
+                    if not sqlite:
+                        bounded = before_lock is not None and _ADMIT_LOCK_TIMEOUT_MS > 0
+                        if bounded:
+                            db.execute(
+                                text("SELECT set_config('lock_timeout', :timeout, true)"),
+                                {"timeout": f"{_ADMIT_LOCK_TIMEOUT_MS}ms"},
+                            )
+                        db.execute(
+                            text(
+                                "SELECT pg_advisory_xact_lock("
+                                "hashtext('s11-budget'), hashtext(:key))"
+                            ),
+                            {"key": repr(self._task)},
+                        )
+                        if lock_scopes:
+                            self._scopes(db, lock=True)
+                        if bounded:
+                            db.execute(text("SELECT set_config('lock_timeout', '0', true)"))
+                    elif lock_scopes:
+                        self._scopes(db, lock=True)
+                    now = _utc_now()
+                    if recheck is not None:
+                        recheck(now)
+                    _expire(db, self._task, now)
+                    yielded = True
+                    yield db, now, recheck
+                    return
+            except DBAPIError as exc:
+                if (
+                    not yielded
+                    and before_lock is not None
+                    and getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03"
+                ):
+                    if attempt + 1 < attempts:
+                        retry_wait.wait(_ADMIT_RETRY_DELAY)
+                        continue
+                    raise TimeoutError("Budget lock wait exceeded") from exc
+                raise
+
+    def _void_unsent(self, request_id: str, *, fail_version: int | None = None) -> None:
+        with self._locked(lock_scopes=True) as (db, _, _):
+            entry = db.get(_Reservation, (*self._task, _id(request_id)))
+            if (
+                entry is not None
+                and (entry.concept_id, entry.attempt_id) == self._keys[-1][2:]
+                and entry.status in ("reserved", "unknown")
+            ):
+                reverse = {k: -entry.reserved[k] for k in _USAGE}
+                for scope in self._scopes(db):
+                    _charge(
+                        scope,
+                        **reverse,
+                        requests=-1,
+                        in_flight=-int(entry.status == "reserved"),
+                        unknown=-int(entry.status == "unknown"),
+                    )
+                db.delete(entry)
+            if fail_version is not None:
+                _mark_failed_version(self._scopes(db)[1], fail_version)
 
     def left(self) -> float:
-        with self._locked() as (db, now):
+        with self._locked() as (db, now, _):
             return _remaining(self._scopes(db), now)
 
-    def _scopes(self, db) -> list[_Scope]:
-        return [db.get(_Scope, key) for key in self._keys]
+    def _scopes(self, db, *, lock: bool = False) -> list[_Scope]:
+        return [
+            db.get(_Scope, key, with_for_update=lock, populate_existing=lock) for key in self._keys
+        ]
+
+    def fail_version(self, version: int) -> None:
+        with self._locked() as (db, _, _):
+            _mark_failed_version(self._scopes(db)[1], version)
 
     def reserve(
         self,
@@ -191,6 +300,8 @@ class Ledger:
         calls: int = 0,
         batches: int = 0,
         timeout: float = 30,
+        fail_version: int | None = None,
+        admit=None,
     ) -> float:
         """Commit all three debits before dispatch and return the bounded call timeout."""
         amounts = dict(
@@ -205,70 +316,197 @@ class Ledger:
             raise BudgetError("Missing work unit")
         if type(timeout) not in (float, int) or not 0 < timeout <= 2**63 or not isfinite(timeout):
             raise BudgetError("Invalid timeout")
-        with self._locked() as (db, now):
+        failed_error: BudgetError | TimeoutError | None = None
+        expires_at: datetime | None = None
+        lease_until: datetime | None = None
+        on_lease_lost = None
+        with self._locked(before_lock=admit, lock_scopes=True) as (db, now, recheck):
+            lease_until = getattr(recheck, "lease_until", None)
+            on_lease_lost = getattr(recheck, "on_lease_lost", None)
             scopes = self._scopes(db)
-            timeout = min(timeout, _remaining(scopes, now))
-            if db.get(_Reservation, (*self._task, _id(request_id))):
-                raise BudgetError("Request already reserved")
-            for scope in scopes:
-                if scope.usage["overruns"]:
-                    raise BudgetError("Prior reservation exceeded")
-                if scope.usage["in_flight"] >= scope.limits["concurrency"]:
-                    raise BudgetError("Concurrency exhausted")
-                if any(scope.usage[k] + n > scope.limits[k] for k, n in amounts.items()):
-                    raise BudgetError("Budget exhausted")
-                _charge(scope, **amounts, in_flight=1, requests=1)
-            db.add(
-                _Reservation(
-                    **dict(zip(_KEYS, self._keys[-1], strict=True)),
-                    request_id=request_id,
-                    status="reserved",
-                    reserved=amounts,
-                    created_at=now,
-                    expires_at=now + timedelta(seconds=timeout),
+            concept = scopes[1]
+            if fail_version is not None and concept.usage.get("failed_version") == fail_version:
+                failed_error = BudgetError("Budget exhausted")
+            else:
+                try:
+                    timeout = min(timeout, _remaining(scopes, now))
+                except TimeoutError as exc:
+                    failed_error = exc
+                else:
+                    if db.get(_Reservation, (*self._task, _id(request_id))):
+                        raise BudgetError("Request already reserved")
+                    failed_error = _budget_error(scopes, amounts)
+            if failed_error is not None:
+                if fail_version is None:
+                    raise failed_error
+                _mark_failed_version(concept, fail_version)
+            else:
+                expires_at = now + timedelta(seconds=timeout)
+                sp = db.begin_nested()
+                for scope in scopes:
+                    _charge(scope, **amounts, in_flight=1, requests=1)
+                db.add(
+                    _Reservation(
+                        **dict(zip(_KEYS, self._keys[-1], strict=True)),
+                        request_id=request_id,
+                        status="reserved",
+                        reserved=amounts,
+                        created_at=now,
+                        expires_at=expires_at,
+                    )
                 )
-            )
+                db.flush()
+                if recheck is not None:
+                    recheck(_utc_now())
+                commit_now = _utc_now()
+                try:
+                    remaining_budget = _remaining(scopes, commit_now)
+                except TimeoutError as exc:
+                    failed_error = exc
+                else:
+                    remaining_res = (expires_at - commit_now).total_seconds()
+                    if remaining_res <= 0:
+                        failed_error = TimeoutError("Investigation deadline exceeded")
+                    else:
+                        timeout = min(timeout, remaining_budget, remaining_res)
+                if failed_error is not None:
+                    sp.rollback()
+                    if fail_version is None:
+                        raise failed_error
+                    concept = self._scopes(db, lock=True)[1]
+                    _mark_failed_version(concept, fail_version)
+                else:
+                    sp.commit()
+        if failed_error is not None:
+            raise failed_error
+        post_now = _utc_now()
+        if lease_until is not None and lease_until <= post_now:
+            self._void_unsent(request_id)
+            raise on_lease_lost()
+        remaining_post = (expires_at - post_now).total_seconds()
+        timeout = min(timeout, remaining_post)
+        if timeout <= 0:
+            self._void_unsent(request_id, fail_version=fail_version)
+            raise TimeoutError("Investigation deadline exceeded")
         return float(timeout)
 
     def settle(
-        self, request_id: str, *, input_tokens: int | None = None, output_tokens: int | None = None
+        self,
+        request_id: str,
+        *,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        fail_version: int | None = None,
+        allow_partial_overrun: bool = False,
+        force_overrun: bool = False,
     ) -> None:
         """Release concurrency. Missing usage keeps the full debit until reconciliation."""
         actual = None
+        partial = False
         if input_tokens is not None or output_tokens is not None:
-            actual = dict(input_tokens=input_tokens, output_tokens=output_tokens)
+            if (allow_partial_overrun or force_overrun) and (
+                input_tokens is None or output_tokens is None
+            ):
+                actual = {
+                    k: v
+                    for k, v in (
+                        ("input_tokens", input_tokens),
+                        ("output_tokens", output_tokens),
+                    )
+                    if v is not None
+                }
+                partial = True
+            else:
+                actual = dict(input_tokens=input_tokens, output_tokens=output_tokens)
             _amounts(actual)
-        with self._locked() as (db, now):
+        with self._locked() as (db, now, _):
             entry = db.get(_Reservation, (*self._task, _id(request_id)))
             if entry is None or (entry.concept_id, entry.attempt_id) != self._keys[-1][2:]:
                 raise BudgetError("Reservation unavailable")
-            overrun = any(value > entry.reserved[k] for k, value in (actual or {}).items())
-            if entry.status == "unknown" and actual is None:
+            scopes = self._scopes(db)
+            if fail_version is not None:
+                _mark_failed_version(scopes[1], fail_version)
+            prior_actual = entry.actual or {}
+            prior_tokens = {
+                k: v for k, v in prior_actual.items() if k in ("input_tokens", "output_tokens")
+            }
+            prior_overrun = bool(prior_actual.get("overrun")) or any(
+                value > entry.reserved[k] for k, value in prior_tokens.items()
+            )
+            effective_actual = dict(actual) if actual is not None else None
+            effective_force = force_overrun
+            if effective_actual and entry.status != "settled":
+                overflowed = False
+                for k in list(effective_actual):
+                    delta = effective_actual[k] - prior_tokens.get(k, entry.reserved[k])
+                    if any(scope.usage[k] + delta > _MAX_AMOUNT for scope in scopes):
+                        del effective_actual[k]
+                        effective_force = True
+                        overflowed = True
+                if overflowed:
+                    for k in list(effective_actual):
+                        if effective_actual[k] <= entry.reserved[k]:
+                            del effective_actual[k]
+                if not effective_actual:
+                    effective_actual = None
+            token_overrun = any(
+                value > entry.reserved[k] for k, value in (effective_actual or {}).items()
+            )
+            overrun = effective_force or token_overrun
+            if partial and not overrun:
+                raise BudgetError("Invalid budget amount")
+            if entry.status == "unknown" and effective_actual is None and not effective_force:
                 return
-            if entry.status == "settled":
-                if entry.actual != actual:
+            keep_unknown = effective_actual is None or partial or effective_force
+            preserve_marker = effective_force or bool(prior_actual.get("overrun"))
+            stored_actual = (
+                {**(effective_actual or {}), "overrun": True}
+                if preserve_marker
+                else effective_actual
+            )
+            if entry.status == "unknown" and (partial or effective_force) and prior_actual:
+                if prior_actual != stored_actual:
                     raise BudgetError("Conflicting settlement")
-                if overrun:
-                    raise BudgetError("Reservation exceeded")
-                return
-            for scope in self._scopes(db):
-                _charge(
-                    scope,
-                    overruns=int(overrun),
-                    in_flight=-int(entry.status == "reserved"),
-                    unknown=int(actual is None) - int(entry.status == "unknown"),
-                    **{k: n - entry.reserved[k] for k, n in (actual or {}).items()},
-                )
-            entry.status = "unknown" if actual is None else "settled"
-            entry.actual = actual
-            entry.settled_at = now
+                already_settled = True
+            elif entry.status == "settled":
+                if partial or effective_force:
+                    if any(prior_tokens.get(k) != v for k, v in (effective_actual or {}).items()):
+                        raise BudgetError("Conflicting settlement")
+                elif prior_tokens != effective_actual:
+                    raise BudgetError("Conflicting settlement")
+                already_settled = True
+            else:
+                already_settled = False
+            if not already_settled:
+                if (
+                    entry.status == "unknown"
+                    and effective_actual is not None
+                    and not partial
+                    and not effective_force
+                    and prior_actual
+                ):
+                    if any(effective_actual.get(k) != v for k, v in prior_tokens.items()):
+                        raise BudgetError("Conflicting settlement")
+                for scope in scopes:
+                    _charge(
+                        scope,
+                        overruns=int(overrun and not prior_overrun),
+                        in_flight=-int(entry.status == "reserved"),
+                        unknown=int(keep_unknown) - int(entry.status == "unknown"),
+                        **{
+                            k: n - prior_tokens.get(k, entry.reserved[k])
+                            for k, n in (effective_actual or {}).items()
+                        },
+                    )
+                entry.status = "unknown" if keep_unknown else "settled"
+                entry.actual = stored_actual
+                entry.settled_at = now
 
-        # Never roll back the actual debit when reporting a provider overrun.
-        if overrun:
+        if overrun or prior_overrun:
             raise BudgetError("Reservation exceeded")
 
     def snapshot(self) -> dict:
-        with self._locked() as (db, now):
+        with self._locked() as (db, now, _):
             return {
                 name: dict(
                     **scope.usage,

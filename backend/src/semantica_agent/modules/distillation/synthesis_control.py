@@ -102,10 +102,17 @@ def project_lock(db, pid, uid, *, locked=False):
 
 
 def _check(db, settings, pid, rid, uid, action, body):
+    from semantica_agent.modules.documents.snapshots import has_preloaded_evidence
+
     from .synthesis_locks import lock_run
     from .synthesis_records import Operation
 
-    run = lock_run(db, rid, pid=pid, preflight=action == "resume")
+    run = lock_run(
+        db,
+        rid,
+        pid=pid,
+        preflight=action == "resume" and not has_preloaded_evidence(db, pid),
+    )
     project_lock(db, pid, uid, locked=run is not None)
     if not run or run.frozen.get("project_id") != pid:
         raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
@@ -251,9 +258,21 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
             source = next(sources, None)
             if not source or evidence_fingerprint(source[1], source[2]) != first.fingerprint:
                 raise ledger.invalid()
+    preloaded = None
+    if action == "resume" and engine.dialect.name == "sqlite":
+        from semantica_agent.modules.documents.snapshots import capture_preloaded_evidence
+
+        from .synthesis_records import preload_registered_call
+
+        with factory() as pre_db:
+            preload_registered_call(pre_db, run=original)
+            preloaded = capture_preloaded_evidence(pre_db)
     with factory.begin() as db:
         if db.get_bind().dialect.name == "sqlite":
+            from semantica_agent.modules.documents.snapshots import bind_preloaded_evidence
+
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            bind_preloaded_evidence(db, preloaded)
         run, replay = _check(db, *args)
         if replay:
             return replay

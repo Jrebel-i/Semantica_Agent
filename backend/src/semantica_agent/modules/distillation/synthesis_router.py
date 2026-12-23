@@ -163,12 +163,10 @@ def get_synthesis_run_detail(
 
 def run_detail(db, run):
     from .budget_ledger import _Scope
-    from .synthesis_records import BatchRecord, pending_requests
+    from .synthesis_records import uncertain_summary
 
     scope = db.get(_Scope, (run.project_id, run.task_id, run.run_id, ""))
-    uncertain = db.scalar(
-        select(func.count()).select_from(BatchRecord).filter_by(run_id=run.run_id, state="sent")
-    )
+    uncertain, unconfirmed_ids = uncertain_summary(db, run)
     phase = visible_phase(db, run)
     from .budget_ledger import _CONCEPT
 
@@ -179,7 +177,7 @@ def run_detail(db, run):
     return SynthesisRunDetail(
         usage=usage,
         uncertain_batches=uncertain,
-        unconfirmed_request_ids=[key for key, _ in pending_requests(db, run)],
+        unconfirmed_request_ids=unconfirmed_ids,
         synthesis_run_id=run.run_id,
         task_id=run.task_id,
         project_id=run.project_id,
@@ -251,9 +249,45 @@ class SynthesisEvidencePage(PaginatedData[SynthesisEvidenceItem]):
     runs: list[SynthesisRunDetail] = []
 
 
-def _item(row, project_id):
+def _run_restricted(db, run_ids) -> set[str]:
+    from .semantic_verify import collect_restricted_from_links
+
+    restricted: set[str] = set()
+    if not run_ids:
+        return restricted
+    for rules in db.scalars(select(Evidence.rules).where(Evidence.run_id.in_(run_ids))):
+        restricted.update(collect_restricted_from_links(rules))
+    return restricted
+
+
+def _safe_conflict_quote(rule, restricted) -> str | None:
+    from semantica_agent.semantic_audit.grounding import validate_public_content
+
+    assertion = rule.get("assertion")
+    if not assertion:
+        return None
+    if validate_public_content(assertion, restricted_identifiers=restricted):
+        return (
+            "公式口径存在业务分歧，请回读原文核对"
+            if rule.get("statement_type") == "formula"
+            else "口径存在业务分歧，请回读原文核对"
+        )
+    return assertion
+
+
+def _item(row, project_id, *, restricted=None):
+    from .semantic_verify import collect_restricted_from_links
+
     if row.anchor.get("project_id") != project_id:
         raise AppError(status_code=409, code="A_EVIDENCE_STALE", message="请重新核对来源")
+    has_conflict = row.status == "CONFLICTED" and any(
+        link["status"] == "CONFLICTED" for link in row.rules
+    )
+    all_restricted = (
+        (set(restricted) if restricted is not None else collect_restricted_from_links(row.rules))
+        if has_conflict
+        else ()
+    )
     links = []
     for link in row.rules:
         rule = link["rule"]
@@ -262,7 +296,7 @@ def _item(row, project_id):
             SynthesisRuleLink.model_validate(
                 dict(
                     link,
-                    conflict_quote=rule["assertion"] if conflict else None,
+                    conflict_quote=_safe_conflict_quote(rule, all_restricted) if conflict else None,
                     scope=rule.get("applicable_scope"),
                     effective_from=rule.get("effective_from"),
                     effective_to=rule.get("effective_to"),
@@ -359,10 +393,15 @@ def review_statements(
         )
         entries = list(rows)
         page_ids = {row.run_id for row in entries}
+        restricted = (
+            _run_restricted(db, page_ids)
+            if any(row.status == "CONFLICTED" for row in entries)
+            else ()
+        )
         result = SynthesisEvidencePage(
             version=expected_revision,
             runs=[run_detail(db, r) for r in runs if r.run_id in page_ids or not total],
-            items=[_item(row, project_id) for row in entries],
+            items=[_item(row, project_id, restricted=restricted) for row in entries],
             page=page,
             page_size=page_size,
             total=total,
@@ -396,7 +435,13 @@ def list_synthesis_evidence(
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-        items = [_item(row, project_id) for row in rows]
+        entries = list(rows)
+        restricted = (
+            _run_restricted(db, {run.run_id})
+            if any(row.status == "CONFLICTED" for row in entries)
+            else ()
+        )
+        items = [_item(row, project_id, restricted=restricted) for row in entries]
         data = SynthesisEvidencePage(
             version=run.version,
             items=items,

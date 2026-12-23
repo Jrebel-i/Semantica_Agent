@@ -22,6 +22,7 @@ from semantica_agent.semantic_audit.coverage import (
     validate_coverage,
 )
 from semantica_agent.semantic_audit.grounding import (
+    formula_identifiers,
     physical_identifiers,
     structured_defects,
     validate_public_content,
@@ -224,12 +225,19 @@ def validate_primary_v2(target, sources, answer, *, extra_restricted=()):
             raise ValueError("物理公式不符")
         for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
             validate_quote(source, value)
-            restricted.update(value.split("."))
+            restricted.update(
+                part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
+            )
         restricted.update(physical_identifiers(item))
         for f in item.filters:
             validate_quote(source, f.source_span)
             if f.expression not in f.source_span:
                 raise ValueError("筛选依据不符")
+    for c in by_id.values():
+        if c.rule.statement_type == "formula":
+            from .evidence_identity import verified_aggregate_expression
+
+            restricted.update(formula_identifiers(verified_aggregate_expression(c.rule)))
     for c in by_id.values():
         source = indexed[c.source_id]
         validate_quote(source, c.quote)
@@ -751,20 +759,44 @@ def _audit(journal, sources, batch, inventories, repair_round):
     )
 
 
+def collect_restricted_from_links(links) -> set[str]:
+    from .evidence_identity import parse_statement, verified_aggregate_expression
+
+    restricted = set()
+    for link in links or ():
+        for raw in link.get("physical_evidence", ()):
+            item = PhysicalEvidenceItem.model_validate(raw)
+            for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
+                restricted.update(
+                    part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
+                )
+            restricted.update(physical_identifiers(item))
+        raw_rule = link.get("rule")
+        if isinstance(raw_rule, dict) and raw_rule.get("statement_type") == "formula":
+            try:
+                parsed = parse_statement(raw_rule)
+            except (TypeError, ValueError):
+                parsed = None
+            if parsed is not None:
+                restricted.update(formula_identifiers(verified_aggregate_expression(parsed)))
+    return restricted
+
+
 def collect_restricted_identifiers(metadata):
     restricted = set()
     for links in (metadata or {}).values():
-        for link in links.values():
-            for raw in link.get("physical_evidence", ()):
-                item = PhysicalEvidenceItem.model_validate(raw)
-                for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
-                    restricted.update(value.split("."))
-                restricted.update(physical_identifiers(item))
+        restricted.update(collect_restricted_from_links(links.values()))
     return restricted
 
 
 def check_run_public_isolation(rules, metadata):
+    from .evidence_identity import verified_aggregate_expression
+
     restricted = collect_restricted_identifiers(metadata)
+    for values in (rules or {}).values():
+        for rule in values:
+            if rule.statement_type == "formula":
+                restricted.update(formula_identifiers(verified_aggregate_expression(rule)))
     if not restricted:
         return {}
     leaks = {}

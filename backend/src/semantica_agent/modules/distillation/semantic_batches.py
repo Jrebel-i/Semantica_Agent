@@ -2,7 +2,7 @@
 
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from semantica_agent.db.engine import create_session_factory
@@ -13,7 +13,7 @@ from semantica_agent.modules.operations.model_policy import (
 from semantica_agent.request_budget import BudgetError
 
 from . import investigation, semantic_extract, synthesis
-from .budget_ledger import Ledger
+from .budget_ledger import _ATTEMPT, Ledger
 
 
 def encoded(data):
@@ -55,7 +55,6 @@ def _batch(target, sources, models, limit):
         payload["comparison_source_ids"] = comparison_ids
     if len(encoded(wire_sources)) > limit:
         raise BudgetError("证据超出本批上限")
-    # The response must at least reproduce the quotation and one rule per location.
     estimated_response_bytes = 200 + sum(
         max(1, len(s["mentions"])) * (550 + 2 * len(encoded(s["text"]))) for s in sources
     )
@@ -84,7 +83,6 @@ def _batch(target, sources, models, limit):
 
 def plan(target, sources, models):
     """Ordinary targets take one window. Split targets keep a stable ordering and no gaps."""
-    # Source order is fixed from the ledger before opening any document.
     ordered = iter(sources)
     buffered = []
     for source in ordered:
@@ -152,6 +150,7 @@ class Calls:
     def __init__(self, engine, settings, run, client, job=None):
         self.job = job
         self.token = ""
+        self.active_key = None
         self.engine = engine
         self.settings = settings
         self.run = run
@@ -211,29 +210,64 @@ class Calls:
         return length, reserve, byte_limit
 
     def __call__(self, stage, request):
+        from .synthesis_records import call_admitter
+
         self.received = False
         key = request_id(self.run.run_id, self.token, stage)
+        admit = (
+            call_admitter(
+                run=self.run,
+                job=self.job,
+                key=self.active_key,
+                token=self.token,
+                req_id=key,
+                settings=self.settings,
+            )
+            if self.active_key is not None or self.job is not None
+            else None
+        )
         try:
             result, self.received = self.invoke_request(
-                self.models[stage == "verify"], stage, request, key=key, batches=int(stage == "map")
+                self.models[stage == "verify"],
+                stage,
+                request,
+                key=key,
+                batches=int(stage == "map"),
+                admit=admit,
             )
         except InvalidResponse:
             self.received = True
             raise
         return result
 
-    def invoke_request(self, model, stage, request, *, key, batches=0):
+    def invoke_request(self, model, stage, request, *, key, batches=0, admit=None):
         try:
             length, reserve, byte_limit = self.preflight_request(model, stage, request)
         except BudgetError as exc:
             raise PreDispatchError(str(exc)) from exc
-        ledger = Ledger(self.engine, self.run.project_id, self.run.task_id, self.run.run_id, key)
+        timeout_seconds = self.settings.zone_a_migration_timeout_seconds
+        ledger = Ledger(
+            self.engine,
+            self.run.project_id,
+            self.run.task_id,
+            self.run.run_id,
+            key,
+            attempt=replace(_ATTEMPT, seconds=timeout_seconds),
+        )
         attempt = synthesis.Attempt(key, ledger)
         dispatched = False
         received = False
         try:
             try:
-                with attempt.model(1, length, reserve, 90, batches=batches) as timeout:
+                with attempt.model(
+                    1,
+                    length,
+                    reserve,
+                    timeout_seconds,
+                    batches=batches,
+                    fail_version=self.run.version,
+                    admit=admit,
+                ) as timeout:
                     dispatched = True
                     self.dispatched = True
                     response = (
@@ -254,12 +288,14 @@ class Calls:
                         if len(encoded(response)) > byte_limit:
                             raise BudgetError("模型响应超过配置的字节上限")
                         investigation._check_data(response, model.key)
-                    except BudgetError as exc:
+                        ledger.left()
+                    except (BudgetError, TimeoutError) as exc:
                         raise ResponseBudgetError(str(exc)) from exc
                     except (TypeError, ValueError, KeyError, IndexError) as exc:
                         raise InvalidResponse(str(exc)) from exc
-                    ledger.left()
-            except ResponseBudgetError:
+            except ResponseBudgetError as exc:
+                if not dispatched:
+                    raise PreDispatchError(str(exc)) from exc
                 raise
             except InvalidResponse:
                 raise
@@ -267,6 +303,7 @@ class Calls:
                 if not dispatched:
                     raise PreDispatchError(str(exc)) from exc
                 if received or attempt._actual:
+                    ledger.fail_version(self.run.version)
                     raise ResponseBudgetError(str(exc)) from exc
                 raise
             except TimeoutError as exc:
@@ -275,5 +312,11 @@ class Calls:
                 raise
             return response, True
         finally:
-            with self._usage_lock:
-                self.usage = ledger.snapshot()["concept"]
+            while True:
+                with self._usage_lock:
+                    previous = self.usage
+                usage = ledger.snapshot()["concept"]
+                with self._usage_lock:
+                    if self.usage is previous:
+                        self.usage = usage
+                        break

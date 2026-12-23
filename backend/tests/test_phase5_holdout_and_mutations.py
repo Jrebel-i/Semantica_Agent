@@ -1304,9 +1304,9 @@ def test_stage2_semantic_v2_holdout(kb):
     ):
         done, calls, rows = analyze("订单金额", f"leak-{i}", unsafe)
         row = rows[PHYSICAL.source]
-        assert calls == [(PHYSICAL.source, "extract", primary)]
+        assert calls == [(PHYSICAL.source, "extract", primary)] * 2
         assert done.phase == "blocked" and row.status == "PENDING" and not row.rules
-        assert unsafe not in row.reason
+        assert unsafe not in row.reason and unsafe not in (done.blocker or "")
 
 
 @pytest.mark.parametrize("relation", ["COMPLEMENTARY", "CONTRADICTORY"])

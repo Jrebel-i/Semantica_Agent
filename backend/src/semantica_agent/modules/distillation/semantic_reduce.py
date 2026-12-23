@@ -21,6 +21,7 @@ from .synthesis import serialize
 
 _CONFLICT = "规则存在冲突，需回读双方原文"
 _LIMIT = "规则组超出归并窗口，需人工核实"
+_BUDGET = "归并预算或额度不足，请核对后重试"
 _REVIEW = "归并结果待回读核实"
 _DIMENSIONS = {
     "definition": "core_definitions",
@@ -54,8 +55,6 @@ def _groups(keys, rules):
 
 
 def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thinking=False):
-    # A valid response can flag every member. Check that bound even if
-    # the gateway would usually return an empty list.
     review_bytes = len(json.dumps({"review": keys}).encode())
     if review_bytes > window.output_reserve or review_bytes > window.response_byte_limit:
         return dict.fromkeys(keys, _LIMIT)
@@ -100,8 +99,6 @@ def _overlap_pairs(group, rules):
             yield key, other
 
 
-# Only explicit references can be looked up. Arithmetic operands are not guessed
-# to be independently approved concepts.
 _DOTTED_NAME = r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b"
 _REF = re.compile(rf"\$\{{([^{{}}]+)\}}|({_DOTTED_NAME})")
 _QUOTED_SQL_LITERAL = re.compile(r"'(?:''|[^'])*'")
@@ -646,6 +643,17 @@ def _normalized_formula_ast(formula):
     return parse_one(formula, read="doris").transform(strip_qualifier)
 
 
+_UNIT_ALIASES = {"usd": "美元", "cny": "元", "kg": "千克", "百分比": "%"}
+_KNOWN_UNITS = frozenset(
+    {"元", "万元", "美元", "件", "人", "次", "单", "天", "小时", "秒", "%", "千克", "米"}
+)
+
+
+def _canonical_unit(unit: str) -> str | None:
+    norm = _UNIT_ALIASES.get(unit.strip().casefold(), unit.strip().casefold())
+    return norm if norm in _KNOWN_UNITS else None
+
+
 def _proven_conflict(left, right):
     if (
         left.conditions != right.conditions
@@ -656,29 +664,68 @@ def _proven_conflict(left, right):
         return False
     if _disjoint(_bounds(left) | _bounds(right)):
         return True
-    aliases = {"usd": "美元", "cny": "元", "kg": "千克", "百分比": "%"}
-    units = {u.strip().casefold() for u in (left.unit, right.unit)}
-    units = {aliases.get(u, u) for u in units}
-    if len(units) > 1 and units <= {
-        "元",
-        "万元",
-        "美元",
-        "件",
-        "人",
-        "次",
-        "单",
-        "天",
-        "小时",
-        "秒",
-        "%",
-        "千克",
-        "米",
-    }:
+    left_unit, right_unit = _canonical_unit(left.unit), _canonical_unit(right.unit)
+    if left_unit and right_unit and left_unit != right_unit:
         return True
     formulas = [verified_aggregate_expression(r) for r in (left, right)]
     if all(formulas):
         return _normalized_formula_ast(formulas[0]) != _normalized_formula_ast(formulas[1])
     return False
+
+
+def _bucket_proven_conflicts(part, rules) -> set[str]:
+    buckets = defaultdict(list)
+    for key in part:
+        rule = rules[key]
+        sig = (
+            tuple(rule.conditions),
+            tuple(rule.exceptions),
+            rule.effective_from,
+            rule.effective_to,
+        )
+        buckets[sig].append(key)
+    conflicted = set()
+    for keys in buckets.values():
+        if len(keys) < 2:
+            continue
+        by_unit = defaultdict(list)
+        by_formula = defaultdict(list)
+        by_lhs = defaultdict(list)
+        for key in keys:
+            rule = rules[key]
+            unit = _canonical_unit(rule.unit)
+            if unit is not None:
+                by_unit[unit].append(key)
+            expr = verified_aggregate_expression(rule)
+            if expr:
+                by_formula[_normalized_formula_ast(expr).sql(dialect="doris")].append(key)
+            for bound in _bounds(rule):
+                by_lhs[bound[0]].append((key, bound))
+        if len(by_unit) > 1:
+            for unit_keys in by_unit.values():
+                conflicted.update(unit_keys)
+        if len(by_formula) > 1:
+            for formula_keys in by_formula.values():
+                conflicted.update(formula_keys)
+        for items in by_lhs.values():
+            lowers = [(k, b) for k, b in items if b[1] in (">", ">=", "≥")]
+            uppers = [(k, b) for k, b in items if b[1] in ("<", "<=", "≤")]
+            if not lowers or not uppers:
+                continue
+            max_lower = max(lowers, key=lambda item: (item[1][2], item[1][1] == ">"))[1]
+            min_upper = min(uppers, key=lambda item: (item[1][2], item[1][1] != "<"))[1]
+            if _disjoint({max_lower, min_upper}):
+                for k, b in lowers:
+                    if _disjoint({b, min_upper}):
+                        conflicted.add(k)
+                for k, b in uppers:
+                    if _disjoint({max_lower, b}):
+                        conflicted.add(k)
+    return conflicted
+
+
+class _ReduceWindowError(BudgetError):
+    pass
 
 
 def _relations(journal, dimension, part, pairs, rules, origins):
@@ -695,7 +742,7 @@ def _relations(journal, dimension, part, pairs, rules, origins):
     )
     primary, *verifiers = journal.calls.models
     if len(pairs) > 128 or len(encoded(payload)) > primary.window.reduce_payload_limit:
-        raise BudgetError(_LIMIT)
+        raise _ReduceWindowError(_LIMIT)
 
     def validate(answer):
         rows = ReduceRelationResponse.model_validate(answer).relations
@@ -707,10 +754,14 @@ def _relations(journal, dimension, part, pairs, rules, origins):
         reserve = model.window.audit_output_reserve if i else model.window.output_reserve
         limit = model.window.audit_response_byte_limit if i else model.window.response_byte_limit
         if 32 + 220 * len(pairs) > min(reserve, limit):
-            raise BudgetError(_LIMIT)
+            raise _ReduceWindowError(_LIMIT)
+        try:
+            body = request(model, _RELATION, payload, ReduceRelationResponse, audit=bool(i))
+        except BudgetError as exc:
+            raise _ReduceWindowError(_LIMIT) from exc
         return dict(
             stage=f"red_audit_{i}" if i else "reduce",
-            request_bytes=request(model, _RELATION, payload, ReduceRelationResponse, audit=bool(i)),
+            request_bytes=body,
             inputs=part,
             model_spec=model,
             role=f"verifier_{i}" if i else "primary",
@@ -720,8 +771,9 @@ def _relations(journal, dimension, part, pairs, rules, origins):
             validate=validate,
         )
 
+    primary_spec = spec(0, primary)
     audits = [spec(i, m) for i, m in enumerate(verifiers, 1)]
-    responses = [journal.run_call(**spec(0, primary)), *journal.run_calls_parallel(audits)]
+    responses = [journal.run_call(**primary_spec), *journal.run_calls_parallel(audits)]
     votes = defaultdict(set)
     for response, _ in responses:
         for r in ReduceRelationResponse.model_validate(response).relations:
@@ -737,6 +789,12 @@ def _relations(journal, dimension, part, pairs, rules, origins):
         )
         for pair, kinds in votes.items()
     }
+
+
+class ReduceBudgetError(BudgetError):
+    def __init__(self, blocked: dict[str, str]) -> None:
+        super().__init__(_LIMIT)
+        self.blocked = blocked
 
 
 def reduce_rules_v2(by_source, *, journal):
@@ -757,23 +815,39 @@ def reduce_rules_v2(by_source, *, journal):
             definitions[_context(rule)].append(rule)
     representatives = dict(rules)
     review = {}
+    budget_exceeded = False
     for (dimension, _), group in groups.items():
         for part in _groups(group, rules):
             if len(part) < 2:
                 continue
-            if len(part) > 129:
-                review.update(dict.fromkeys(part, _LIMIT))
-                continue
             pairs = []
-            for a, b in _overlap_pairs(part, rules):
-                if _proven_conflict(rules[a], rules[b]):
-                    review[a] = review[b] = _CONFLICT
-                else:
-                    pairs.append((a, b))
-            if not pairs:
+            if len(part) > 129:
+                for key in _bucket_proven_conflicts(part, rules):
+                    review[key] = _CONFLICT
+            else:
+                for a, b in _overlap_pairs(part, rules):
+                    if _proven_conflict(rules[a], rules[b]):
+                        review[a] = review[b] = _CONFLICT
+                    else:
+                        pairs.append((a, b))
+                if not pairs:
+                    continue
+            if budget_exceeded:
                 continue
             try:
+                if len(part) > 129:
+                    raise _ReduceWindowError(_LIMIT)
                 relations = _relations(journal, dimension, part, pairs, rules, origins)
+            except _ReduceWindowError:
+                budget_exceeded = True
+                for key in part:
+                    review.setdefault(key, _LIMIT)
+                continue
+            except BudgetError:
+                budget_exceeded = True
+                for key in part:
+                    review.setdefault(key, _BUDGET)
+                continue
             except (ValueError, TypeError, KeyError):
                 for key in part:
                     review.setdefault(key, _REVIEW)
@@ -805,10 +879,18 @@ def reduce_rules_v2(by_source, *, journal):
                     representatives[key] = rules[min(cluster)]
     blocked = {}
     for key, rule in rules.items():
-        if key not in review and _unresolved(rule, definitions):
+        if review.get(key) != _CONFLICT and _unresolved(rule, definitions):
             review[key] = "UNRESOLVED_REFERENCE"
         if key in review:
+            reason = review[key]
             for source in origins[key]:
-                if source not in blocked or review[key] == _CONFLICT:
-                    blocked[source] = review[key]
+                current = blocked.get(source)
+                if (
+                    current is None
+                    or reason == _CONFLICT
+                    or (reason == "UNRESOLVED_REFERENCE" and current != _CONFLICT)
+                ):
+                    blocked[source] = reason
+    if budget_exceeded:
+        raise ReduceBudgetError(blocked)
     return representatives, blocked

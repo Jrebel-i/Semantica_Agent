@@ -5,6 +5,7 @@ from datetime import timedelta
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from semantica_agent.config import synthesis_lease_seconds
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
@@ -48,8 +49,9 @@ def ready(db, row, payload):
     return isinstance(rid, str) and _bound(row, payload, db.get(Run, rid))
 
 
-def _active(db, job, run):
+def require_active_lease(db, job, run):
     row = db.get(BackgroundJob, job.job_id, with_for_update=True, populate_existing=True)
+    now = _utc_now()
     if (
         not row
         or not _bound(row, _safe_json_loads(row.payload_json) or {}, run)
@@ -57,9 +59,11 @@ def _active(db, job, run):
         or row.state != "running"
         or row.attempt != job.attempt
         or row.lease_token != job.lease_token
+        or row.lease_until is None
+        or _as_utc(row.lease_until) <= now
     ):
         raise _lost()
-    return row
+    return row, now
 
 
 def _guard_identity(db, job):
@@ -73,7 +77,11 @@ def _guard_identity(db, job):
     )
 
 
-def guard(db, job: ClaimedJob, run: Run) -> None:
+def _lease_seconds(settings=None) -> int:
+    return synthesis_lease_seconds(settings.zone_a_migration_timeout_seconds if settings else 0)
+
+
+def guard(db, job: ClaimedJob, run: Run, *, lease_seconds: int = 120) -> None:
     """Always lock run before job. A detached caller's run is not a lease."""
     if not _bound(job, job.payload, run):
         raise _lost()
@@ -88,11 +96,9 @@ def guard(db, job: ClaimedJob, run: Run) -> None:
     live = db.scalar(stmt)
     if live is None:
         raise _lost()
-    row = _active(db, job, run)
-    now = _utc_now()
-    if not row.lease_until or _as_utc(row.lease_until) <= now:
-        raise _lost()
-    # SQLite ignores row locks. Compare the generation again on the actual write.
+    row, now = require_active_lease(db, job, run)
+    prior_until = _as_utc(row.lease_until)
+    new_until = max(prior_until, now + timedelta(seconds=max(120, lease_seconds)))
     renewed = db.execute(
         update(BackgroundJob)
         .where(
@@ -103,14 +109,27 @@ def guard(db, job: ClaimedJob, run: Run) -> None:
             BackgroundJob.lease_until > now,
         )
         .values(
-            lease_until=max(_as_utc(row.lease_until), now + timedelta(seconds=120)), updated_at=now
+            lease_until=new_until,
+            updated_at=now,
         )
         .execution_options(synchronize_session=False)
     )
-    if renewed.rowcount != 1:
+    if renewed.rowcount != 1 or _utc_now() >= prior_until:
         raise _lost()
     db.expire(row)
     db.info["synthesis_guard"] = _guard_identity(db, job)
+    db.info["synthesis_lease_until"] = (db.get_transaction(), job.job_id, new_until)
+
+
+def check_guard_lease(db, job: ClaimedJob) -> None:
+    entry = db.info.get("synthesis_lease_until")
+    if (
+        not entry
+        or entry[0] is not db.get_transaction()
+        or entry[1] != job.job_id
+        or _utc_now() >= entry[2]
+    ):
+        raise _lost()
 
 
 def finish(db, job: ClaimedJob, run: Run, *, continued: bool = False) -> None:
@@ -138,6 +157,7 @@ def finish(db, job: ClaimedJob, run: Run, *, continued: bool = False) -> None:
         _utc_now(),
     ):
         raise _lost()
+    check_guard_lease(db, job)
 
 
 def cancel(db, run: Run) -> None:
@@ -178,9 +198,9 @@ def exhausted(db, row, now):
             _block(run, "任务重试次数已用尽，请核对检查点后续扫", now)
 
 
-def _failed(db, job, code, message):
+def _failed(db, job, code, message, settings=None):
     run = lock_run(db, job.payload["run_id"], pid=job.project_id, preflight=False)
-    guard(db, job, run)
+    guard(db, job, run, lease_seconds=_lease_seconds(settings))
     now = _utc_now()
     row = db.get(BackgroundJob, job.job_id)
     _block(run, message, now)
@@ -229,7 +249,8 @@ def _classify_app_error(exc: AppError) -> tuple[str, str]:
 def _run(engine, settings, job, factory):
     rid = job.payload["run_id"]
     with factory.begin() as db:
-        guard(db, job, lock_run(db, rid, pid=job.project_id, preflight=False))
+        run = lock_run(db, rid, pid=job.project_id, preflight=False)
+        guard(db, job, run, lease_seconds=_lease_seconds(settings))
     try:
         run = semantic_pipeline.analyze(engine, settings, rid, job=job)
     except Paused:
@@ -239,7 +260,6 @@ def _run(engine, settings, job, factory):
     except AppError as exc:
         code, reason = _classify_app_error(exc)
     except Exception:
-        # The gateway can include source material in arbitrary exception text.
         code, reason = "SYNTHESIS_FAILED", "分析未完成，请核对已保存的进度后重试"
     else:
         if run.phase == "queued":
@@ -248,14 +268,13 @@ def _run(engine, settings, job, factory):
             )
         return JobExecutionOutcome(status="succeeded", result={"phase": run.phase})
     with factory.begin() as db:
-        return _failed(db, job, code, reason)
+        return _failed(db, job, code, reason, settings=settings)
 
 
 def execute(engine, settings, job: ClaimedJob) -> JobExecutionOutcome:
     try:
         return _run(engine, settings, job, create_session_factory(engine))
     except (AppError, SQLAlchemyError):
-        # No unguarded job-only error write if ownership cannot be established.
         return JobExecutionOutcome(status="failed", error_code=LEASE_LOST)
 
 
@@ -264,8 +283,8 @@ class Paused(Exception):
 
 
 def active_batch_job(db, run):
-    """Defer only while the current lease has a request to checkpoint."""
-    from .synthesis_records import BatchRecord
+    """Defer while the live worker owes a request checkpoint or a budget failure outcome."""
+    from .synthesis_records import BatchRecord, budget_failure_kind
 
     job = db.scalar(
         select(BackgroundJob)
@@ -288,6 +307,8 @@ def active_batch_job(db, run):
             run.version,
         ):
             return job.job_id
+    if budget_failure_kind(db, run) is not None:
+        return job.job_id
     return None
 
 
@@ -308,13 +329,17 @@ def check_next_batch(db, job, run):
     if job and pause_requested(db, run):
         from .synthesis_records import uncertain
 
-        # A failed previous batch has not reached complete().
         raise uncertain()
 
 
 def pause_at_checkpoint(db, job, run):
     """The same transaction publishes the verified checkpoint and stops this lease."""
+    from .synthesis_records import budget_failure_kind, has_sent_batches
+
     if not job or not pause_requested(db, run):
+        return False
+    db.flush()
+    if has_sent_batches(db, run.run_id) or budget_failure_kind(db, run) is not None:
         return False
     guard(db, job, run)
     run.phase = "paused"

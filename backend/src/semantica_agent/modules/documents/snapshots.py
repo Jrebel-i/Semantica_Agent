@@ -276,7 +276,7 @@ def _stale():
 
 
 def preload_evidence(session, project_id, doc_ids):
-    """Read immutable bytes before acquiring any row locks. Never reuse across transactions."""
+    """Read immutable bytes before locks; transfer only via bind_preloaded_evidence."""
     active = _active(session, project_id) if doc_ids else []
     cache = {}
     try:
@@ -288,6 +288,25 @@ def preload_evidence(session, project_id, doc_ids):
     except AppError as exc:
         raise _stale() from exc
     session.info["review_payloads"] = (session.get_transaction(), project_id, cache)
+
+
+def capture_preloaded_evidence(session):
+    proof = session.info.get("review_payloads")
+    if proof is None:
+        return None
+    return proof[1], dict(proof[2])
+
+
+def bind_preloaded_evidence(session, preloaded) -> None:
+    if preloaded is None:
+        return
+    project_id, cache = preloaded
+    session.info["review_payloads"] = (session.get_transaction(), project_id, dict(cache))
+
+
+def has_preloaded_evidence(session, project_id: str) -> bool:
+    proof = session.info.get("review_payloads")
+    return bool(proof and proof[0] is session.get_transaction() and proof[1] == project_id)
 
 
 def prepared_payload(session, project_id, doc_id, version_id, digest):
