@@ -1,13 +1,15 @@
 """Stage 2 verification over authorized, immutable evidence spans."""
 
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from functools import cache, partial
+from hashlib import sha256
 from itertools import zip_longest
 
 from pydantic import Field
 
 from semantica_agent.request_budget import BudgetError
+from semantica_agent.semantic_audit import planning
 from semantica_agent.semantic_audit.binding import (
     SemanticClaimView,
     claim_intervals,
@@ -54,7 +56,7 @@ from semantica_agent.semantic_audit.wire import (
 from . import semantic_extract as legacy
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .formula_syntax import looks_like_aggregate, split_top_level_assignment
-from .semantic_batches import Batch, encoded
+from .semantic_batches import Batch
 from .semantic_wire import (
     Stage2EvidenceIndex,
     Stage2ExtractWireV3,
@@ -63,7 +65,7 @@ from .semantic_wire import (
     repair_payload,
 )
 from .synthesis import serialize
-from .synthesis_records import digest
+from .synthesis_records import CallOutcome, NodeCallSpec, digest
 
 PROTOCOL_V3 = "verify-v3"
 RULES_V3 = "semantic-v11"
@@ -452,26 +454,97 @@ def _wire(sources, *, blind=False):
     return [index.source_payload(s, blind=blind) for s in sources]
 
 
-def _partition(sources, build):
-    current = []
-    last = None
-    for source in sources:
+def _partition(sources, build, max_units=None):
+    def try_group(group):
         try:
-            packed = build([*current, source])
-        except BudgetError:
-            if not current:
+            return build(group)
+        except BudgetError as exc:
+            if len(group) == 1:
                 raise
-            yield last
-            current = []
-            packed = build([source])
-        current.append(source)
-        last = packed
-    if current:
-        yield last
+            raise planning.CapacityExceeded from exc
+
+    return planning.pack_units(
+        sources, max_units=max_units or max(1, len(sources)), build_group=try_group
+    )
+
+
+def calibration(model, stage):
+    output = (
+        model.window.output_reserve
+        if stage in ("extract", "repair")
+        else model.window.audit_output_reserve
+    )
+    return planning.cold_calibration(output_tokens=output, disable_thinking=model.disable_thinking)
+
+
+def _check_prediction(model, stage, group, *, candidate=None, inventory=(), decision=None):
+    if len(group) == 1:
+        return
+    family = "stage2_" + stage
+    capacity = model.window.capacity_for(
+        stage_family=family, wire_limit=model.wire_limit, disable_thinking=model.disable_thinking
+    )
+    profile = calibration(model, stage)
+    estimate = planning.estimate_stage(
+        family,
+        calibration=profile,
+        sources=len(group),
+        source_bytes=sum(len(s["text"].encode()) for s in group),
+        mentions=sum(len(s["mentions"]) for s in group),
+        claims=sum(len((candidate or {}).get(g, ())) for g in legacy._GROUPS),
+        obligations=sum(len(r.obligations) for r in inventory),
+        defects=sum(
+            d.severity == "SUBSTANTIVE" for s in group for d in decision.defects_by_source[s["id"]]
+        )
+        if decision
+        else 0,
+        reasoning_reserve=capacity.reasoning_tokens,
+    )
+    if not planning.prediction_fits(estimate, capacity, calibration=profile):
+        raise BudgetError("预计输出超过模型容量")
+
+
+def _spec(journal, group, call, *, parent=None, path="", harvest=None):
+    request_hash = sha256(call["request_bytes"]).hexdigest()
+    root = parent.node.root_id if parent else digest([call["inputs"], request_hash])
+    owned = tuple(
+        planning.SourceInterval(
+            s["id"],
+            s["anchor"]["start_line"],
+            s["anchor"]["end_line"],
+            s["anchor"].get("start_offset"),
+            s["anchor"].get("end_offset"),
+        )
+        for s in group
+    )
+    node = planning.RequestNode(
+        call["stage"],
+        call["role"],
+        root,
+        path,
+        call.get("repair_round", 0),
+        owned,
+        digest([request_hash, call.get("candidate_digest", "")]),
+        len(path),
+    )
+    return NodeCallSpec(call, node, digest(getattr(journal, "config", {})), harvest)
 
 
 LEGACY_PARTITION_CAPS = {"extract": 6, "inventory": 3, "audit": 2}
-DEFAULT_PARTITION_CAPS = {"extract": 12, "inventory": 8, "audit": 6}
+DEFAULT_PARTITION_CAPS = planning.STAGE2_INITIAL_CEILINGS
+
+
+def extract_batch(target, group, primary):
+    packet = request(
+        primary, _EXTRACT, dict(target=target, sources=_wire(group)), Stage2ExtractWireV3
+    )
+    return Batch(group, packet, b"")
+
+
+def root_manifest(batch):
+    keys = [s["id"] for s in batch.sources]
+    checksum = sha256(batch.generate).hexdigest()
+    return dict(root_id=digest([keys, checksum]), inputs=keys, request_sha256=checksum)
 
 
 def plan(target, sources, models, *, caps=None):
@@ -480,25 +553,13 @@ def plan(target, sources, models, *, caps=None):
     max_extract = limits["extract"]
 
     def build(group):
-        estimate = 200 + sum(
-            850 * max(1, len(s["mentions"])) + 2 * len(encoded(s["text"])) for s in group
-        )
-        cap = (
-            min(primary.window.response_byte_limit, max(16_000, primary.window.output_reserve))
-            if primary.window.configured_synthesis
-            else min(primary.window.response_byte_limit, primary.window.output_reserve)
-        )
-        if estimate > cap or len(group) > max_extract:
-            raise BudgetError("提取输出预留不足")
+        _check_prediction(primary, "extract", group)
         for verifier in verifiers:
             _verifier_request(verifier, target, [group[-1]], None, [], caps=limits)
             _verifier_request(verifier, target, [group[-1]], {}, [], caps=limits)
-        packet = request(
-            primary, _EXTRACT, dict(target=target, sources=_wire(group)), Stage2ExtractWireV3
-        )
-        return Batch(group, packet, b"")
+        return extract_batch(target, group, primary)
 
-    return _partition(sources, build)
+    return _partition(sources, build, max_extract)
 
 
 def _verifier_request(model, target, sources, candidate, inventory, *, caps=None, rows=None):
@@ -507,23 +568,18 @@ def _verifier_request(model, target, sources, candidate, inventory, *, caps=None
     if len(sources) > (limits["inventory"] if blind else limits["audit"]):
         raise BudgetError("核验批次源数超过上限")
     payload = dict(target=target, sources=rows if rows is not None else _wire(sources, blind=blind))
-    if blind:
-        estimate = 40 + sum(len(s["id"]) + 160 + len(encoded(s["text"])) for s in sources)
-    else:
-        estimate = (
-            40
-            + sum(len(s["id"]) + 140 for s in sources)
-            + sum(110 * len(r.obligations) for r in inventory)
-        )
-    if estimate > min(model.window.audit_output_reserve, model.window.audit_response_byte_limit):
-        raise BudgetError("核验输出预留不足")
-    return request(
+    _check_prediction(
+        model, "inventory" if blind else "audit", sources, candidate=candidate, inventory=inventory
+    )
+    packet = request(
         model,
         _INVENTORY if blind else _AUDIT,
         payload,
         InventoryWireV3 if blind else AuditWireV3,
         audit=True,
     )
+    model.window.check_audit(packet)
+    return packet
 
 
 def _validate_inventory(answer, *, role, index, keys):
@@ -561,16 +617,54 @@ def _cached_audit(answer, *, keys, own, aliases, sources):
                 raise ValueError("MISSING_EVIDENCE")
 
 
+def _interleave(groups):
+    return (spec for wave in zip_longest(*groups) for spec in wave if spec)
+
+
+def execute_verifier_waves(journal, roots, builders, sources, blind):
+    ready = deque(_interleave(roots))
+    indexed = {s["id"]: s for s in sources}
+    completed = defaultdict(dict)
+    while ready:
+        width = min(len(ready), getattr(journal, "max_parallel", 2))
+        wave = [ready.popleft() for _ in range(width)]
+        if hasattr(journal, "run_nodes_parallel"):
+            outcomes = journal.run_nodes_parallel(wave)
+        else:
+            outcomes = [
+                CallOutcome("verified", answer, cached)
+                for answer, cached in journal.run_calls_parallel([s.call for s in wave])
+            ]
+        children = defaultdict(list)
+        for spec, outcome in zip(wave, outcomes, strict=True):
+            role = spec.node.role
+            if outcome.kind == "split":
+                for child in outcome.children:
+                    group = [indexed[k] for k in child["inputs"]]
+                    children[role].append(builders[role](group, parent=spec, path=child["path"]))
+            elif outcome.kind == "verified":
+                rows = (
+                    InventoryResponse.model_validate(outcome.result).inventories
+                    if blind
+                    else SemanticAuditResponse.model_validate(outcome.result).verdicts
+                )
+                completed[role].update((row.source_id, row) for row in rows)
+        ready.extend(_interleave(children.values()))
+    return {role: [rows[k] for k in indexed if k in rows] for role, rows in completed.items()}
+
+
 def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0, *, index):
     target = journal.calls.run.target
     blind = candidate is None
     caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
 
+    builders = {}
+
     def partitions(number, model):
         role = f"verifier_{number}"
         own = {r.source_id: r for r in (inventories or {}).get(role, [])}
 
-        def build(group):
+        def build(group, *, parent=None, path=""):
             keys = [s["id"] for s in group]
             part = None if blind else candidate.subset(keys)
             rows = None
@@ -594,7 +688,7 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
             packet = _verifier_request(
                 model, target, group, part, [own[k] for k in keys if k in own], caps=caps, rows=rows
             )
-            return dict(
+            call = dict(
                 stage=f"inv_{number}" if blind else f"audit_{number}",
                 request_bytes=packet,
                 inputs=keys,
@@ -608,27 +702,23 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
                 validate_cached=cached,
             )
 
-        return _partition(sources, build)
+            return _spec(journal, group, call, parent=parent, path=path)
 
-    results = defaultdict(list)
+        builders[role] = build
+        eligible = sources if blind else [s for s in sources if s["id"] in own]
+        return _partition(eligible, build, caps["inventory" if blind else "audit"])
+
     plans = [partitions(i, m) for i, m in enumerate(journal.calls.models[1:], 1)]
-    ordered = [spec for wave in zip_longest(*plans) for spec in wave if spec]
-    width = max(1, getattr(journal, "max_parallel", 2))
-    for start in range(0, len(ordered), width):
-        specs = ordered[start : start + width]
-        for spec, (answer, _) in zip(specs, journal.run_calls_parallel(specs), strict=True):
-            rows = (
-                InventoryResponse.model_validate(answer).inventories
-                if blind
-                else SemanticAuditResponse.model_validate(answer).verdicts
-            )
-            results[spec["role"]].extend(rows)
-    return results
+    return execute_verifier_waves(journal, plans, builders, sources, blind)
 
 
-def _audit(journal, sources, batch, inventories, repair_round, index):
+def _audit(journal, sources, batch, inventories, repair_round, index, *, issues=None):
     votes = _parallel(journal, sources, batch, inventories, repair_round, index=index)
     claims = batch.grouped()
+    if issues is not None:
+        for verifier in journal.calls.policy.verifiers:
+            missing = claims.keys() - {row.source_id for row in votes.get(verifier.role, ())}
+            issues.update(dict.fromkeys(missing, "核验未通过 · INCOMPLETE"))
     physical = {item.candidate_id: item for item in batch.physical_evidence}
     defects = defaultdict(list)
     for role, rows in votes.items():
@@ -819,14 +909,123 @@ def _batch_restricted(
     return restricted
 
 
-def extract(journal, packed, metadata, *, extra_restricted=None):
+def _primary_tree(
+    journal,
+    sources,
+    restricted,
+    record,
+    issues,
+    *,
+    packed=None,
+    candidate=None,
+    decision=None,
+    index=None,
+):
     target = journal.calls.run.target
-    sources = packed.sources
-    keys = [s["id"] for s in sources]
     primary = journal.calls.models[0]
-    prior_restricted = collect_restricted_identifiers(metadata) | set(extra_restricted or ())
-    batch_restricted = set(prior_restricted)
+    repair = candidate is not None
+    stage = "repair" if repair else "extract"
+    failure = "修复未通过 · UNSUPPORTED_CLAIM" if repair else "提取未通过 · INCOMPLETE"
+    indexed = {s["id"]: s for s in sources}
+
+    def build(group, *, parent=None, path=""):
+        keys = [s["id"] for s in group]
+        if repair:
+            _check_prediction(primary, stage, group, decision=decision)
+            prior = candidate.subset(keys)
+            payload = dict(target=target, **repair_payload(index, group, prior, decision))
+            packet = request(primary, _REPAIR, payload, Stage2ExtractWireV3)
+        else:
+            packet = (
+                packed.generate
+                if parent is None
+                else extract_batch(target, group, primary).generate
+            )
+
+        def validate(answer, grounded):
+            return materialize_stage2_extract_v3(
+                target, group, answer, extra_restricted=restricted, discovered=grounded
+            ).model_dump()
+
+        call = dict(
+            stage=stage,
+            request_bytes=packet,
+            inputs=keys,
+            model_spec=primary,
+            role="primary",
+            protocol_version=PROTOCOL_V3,
+            group_digest=digest(keys),
+            count_map_batch=not repair,
+            repair_round=int(repair),
+            candidate_digest=digest(prior) if repair else "",
+            validate=validate,
+            validate_cached=partial(validate_primary_v2, target, group),
+            grounded_collector=record,
+        )
+        return _spec(
+            journal,
+            group,
+            call,
+            parent=parent,
+            path=path,
+            harvest=partial(harvest_wire_physical, sources=Stage2EvidenceIndex(group)),
+        )
+
     caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
+    ready = deque(_partition(sources, build, caps["extract"]) if repair else [build(sources)])
+    parts = []
+    while ready:
+        spec = ready.popleft()
+        if hasattr(journal, "run_node"):
+            outcome = journal.run_node(spec)
+        else:
+            args = spec.call.copy()
+            result, cached = journal.run_call(
+                args.pop("stage"), args.pop("request_bytes"), args.pop("inputs"), **args
+            )
+            outcome = CallOutcome("verified", result, cached)
+        if outcome.kind == "split":
+            for child in reversed(outcome.children):
+                ready.appendleft(
+                    build([indexed[k] for k in child["inputs"]], parent=spec, path=child["path"])
+                )
+        elif outcome.kind == "terminal_invalid":
+            issues.update(dict.fromkeys(spec.call["inputs"], failure))
+        else:
+            part = BatchSemanticExtractV2.model_validate(outcome.result)
+            record(
+                _batch_restricted(
+                    part, source_texts={k: indexed[k]["text"] for k in spec.call["inputs"]}
+                )
+            )
+            parts.append((spec.call["inputs"], part))
+
+    clean, successful = [], []
+    for keys, part in parts:
+        group = [indexed[k] for k in keys]
+        try:
+            validate_primary_v2(target, group, part.model_dump(), extra_restricted=restricted)
+        except ValueError:
+            issues.update(dict.fromkeys(keys, failure if repair else "核验未通过 · PHYSICAL_LEAK"))
+            continue
+        clean.append(part)
+        successful.extend(group)
+    if not clean:
+        return [], None
+    try:
+        merged = _merge_extract_batches(clean)
+        return successful, validate_primary_v2(
+            target, successful, merged.model_dump(), extra_restricted=restricted
+        )
+    except ValueError:
+        issues.update(dict.fromkeys((s["id"] for s in successful), failure))
+        return [], None
+
+
+def extract(journal, packed, metadata, *, extra_restricted=None, needed_keys=None):
+    sources = packed.sources
+    issues = {}
+    batch_restricted = collect_restricted_identifiers(metadata) | set(extra_restricted or ())
 
     def record_restricted(items):
         if not items:
@@ -835,37 +1034,23 @@ def extract(journal, packed, metadata, *, extra_restricted=None):
         if extra_restricted is not None:
             extra_restricted.update(items)
 
-    def validate(answer, grounded):
-        return materialize_stage2_extract_v3(
-            target, sources, answer, extra_restricted=batch_restricted, discovered=grounded
-        ).model_dump()
-
-    def validate_cached(answer):
-        return validate_primary_v2(target, sources, answer, extra_restricted=())
-
-    result, _ = journal.run_call(
-        "extract",
-        packed.generate,
-        keys,
-        model_spec=primary,
-        role="primary",
-        protocol_version=PROTOCOL_V3,
-        group_digest=digest(keys),
-        count_map_batch=True,
-        validate=validate,
-        validate_cached=validate_cached,
-        grounded_collector=record_restricted,
+    sources, batch = _primary_tree(
+        journal, sources, batch_restricted, record_restricted, issues, packed=packed
     )
-    batch = BatchSemanticExtractV2.model_validate(result)
-    source_texts = {s["id"]: s["text"] for s in sources}
-    record_restricted(_batch_restricted(batch, source_texts=source_texts))
+    verify_sources = [s for s in sources if needed_keys is None or s["id"] in needed_keys]
+    if not verify_sources:
+        return {}, issues
+    keys = [s["id"] for s in verify_sources]
+    if len(verify_sources) != len(sources):
+        batch = BatchSemanticExtractV2.model_validate(batch.subset(keys))
+    sources = verify_sources
     claims = batch.grouped()
     index = Stage2EvidenceIndex(sources)
     inventories = _parallel(journal, sources, index=index)
-    verified, issues = {}, {}
-    for turn in range(2):
+    verified = {}
+    for turn in range(planning.MAX_SEMANTIC_REPAIR_ROUNDS + 1):
         try:
-            decision = _audit(journal, sources, batch, inventories, turn, index)
+            decision = _audit(journal, sources, batch, inventories, turn, index, issues=issues)
         except BudgetError:
             raise
         except (ValueError, TypeError, KeyError, IndexError):
@@ -886,6 +1071,8 @@ def extract(journal, packed, metadata, *, extra_restricted=None):
             verified[key] = list(unique.values())
         repair = decision.repairable_source_ids
         for key in decision.blocking_source_ids | (repair if turn else set()):
+            if key in issues:
+                continue
             codes = sorted(
                 {d.code for d in decision.defects_by_source[key] if d.severity == "SUBSTANTIVE"}
             )
@@ -895,104 +1082,20 @@ def extract(journal, packed, metadata, *, extra_restricted=None):
         if turn or not repair:
             break
         repair_sources = [s for s in sources if s["id"] in repair]
-        repair_cap = (
-            min(primary.window.response_byte_limit, max(16_000, primary.window.output_reserve))
-            if primary.window.configured_synthesis
-            else min(primary.window.response_byte_limit, primary.window.output_reserve)
+        record_restricted(collect_restricted_identifiers(metadata))
+        sources, batch = _primary_tree(
+            journal,
+            repair_sources,
+            batch_restricted,
+            record_restricted,
+            issues,
+            candidate=batch,
+            decision=decision,
+            index=index,
         )
-        max_repair = caps["extract"]
-
-        def build_repair(
-            group,
-            *,
-            _repair_cap=repair_cap,
-            _max_repair=max_repair,
-            _batch=batch,
-            _decision=decision,
-        ):
-            gkeys = [s["id"] for s in group]
-            estimate = 200 + sum(
-                850 * max(1, len(s["mentions"])) + 2 * len(encoded(s["text"])) for s in group
-            )
-            if estimate > _repair_cap or len(group) > _max_repair:
-                raise BudgetError("修复输出预留不足")
-            gprior = _batch.subset(gkeys)
-            gpayload = dict(target=target, **repair_payload(index, group, gprior, _decision))
-            gpacket = request(primary, _REPAIR, gpayload, Stage2ExtractWireV3)
-            primary.window.check_synthesis(gpacket)
-            return group, gkeys, gprior, gpacket
-
-        repair_restricted = batch_restricted | collect_restricted_identifiers(metadata)
-        repaired_groups = []
-        for group, gkeys, gprior, gpacket in _partition(repair_sources, build_repair):
-            group_restricted = frozenset(repair_restricted)
-
-            def validate_group(answer, grounded, *, _group=group, _restricted=group_restricted):
-                return materialize_stage2_extract_v3(
-                    target,
-                    _group,
-                    answer,
-                    extra_restricted=set(_restricted) | batch_restricted,
-                    discovered=grounded,
-                ).model_dump()
-
-            def validate_group_cached(answer, *, _group=group):
-                return validate_primary_v2(target, _group, answer, extra_restricted=())
-
-            def collect_repair(items, *, _repair_restricted=repair_restricted):
-                _repair_restricted.update(items)
-                record_restricted(items)
-
-            try:
-                result, _ = journal.run_call(
-                    "repair",
-                    gpacket,
-                    gkeys,
-                    model_spec=primary,
-                    role="primary",
-                    protocol_version=PROTOCOL_V3,
-                    group_digest=digest(gkeys),
-                    candidate_digest=digest(gprior),
-                    repair_round=1,
-                    validate=validate_group,
-                    validate_cached=validate_group_cached,
-                    grounded_collector=collect_repair,
-                )
-            except BudgetError:
-                raise
-            except (ValueError, TypeError, KeyError, IndexError):
-                issues.update(dict.fromkeys(gkeys, "修复未通过 · UNSUPPORTED_CLAIM"))
-                continue
-            part_batch = BatchSemanticExtractV2.model_validate(result)
-            collect_repair(
-                _batch_restricted(part_batch, source_texts={s["id"]: s["text"] for s in group})
-            )
-            repaired_groups.append((group, gkeys, part_batch))
-        record_restricted(repair_restricted)
-        clean_parts = []
-        repaired_sources = []
-        for group, gkeys, part_batch in repaired_groups:
-            try:
-                validate_primary_v2(
-                    target, group, part_batch.model_dump(), extra_restricted=repair_restricted
-                )
-            except (ValueError, TypeError, KeyError, IndexError):
-                issues.update(dict.fromkeys(gkeys, "修复未通过 · UNSUPPORTED_CLAIM"))
-                continue
-            clean_parts.append(part_batch)
-            repaired_sources.extend(group)
-        if not clean_parts:
+        if not sources:
             break
-        sources = repaired_sources
         keys = [s["id"] for s in sources]
-        merged_batch = _merge_extract_batches(clean_parts)
-        try:
-            batch = validate_primary_v2(
-                target, sources, merged_batch.model_dump(), extra_restricted=repair_restricted
-            )
-        except (ValueError, TypeError, KeyError, IndexError):
-            issues.update(dict.fromkeys(keys, "修复未通过 · UNSUPPORTED_CLAIM"))
-            break
         claims = batch.grouped()
         inventories = {
             role: [r for r in rows if r.source_id in keys] for role, rows in inventories.items()

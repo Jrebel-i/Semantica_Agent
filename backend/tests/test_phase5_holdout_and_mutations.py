@@ -1346,7 +1346,7 @@ def test_stage2_semantic_v2_holdout(kb):
             # Force separate extractions. Only the later formula identifies the private column.
             settings.platform_model_budgets[primary] = settings.platform_model_budgets[
                 primary
-            ].model_copy(update={"output": 1800})
+            ].model_copy(update={"output": 1800, "synthesis_response_bytes": 2000})
         done, calls, rows = analyze(target, f"holdout-{i}")
         blocked = any(c.error and not c.repaired for c in cases)
         assert done.phase == ("blocked" if blocked else "merged"), (

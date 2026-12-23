@@ -11,6 +11,14 @@ class InvalidResponse(ValueError):
     """The gateway returned a payload that failed validation."""
 
 
+class OutputCapacityError(InvalidResponse):
+    def __init__(self, reason: str):
+        if reason not in ("finish_length", "content_bytes", "wire_bytes"):
+            raise ValueError("INVALID_CAPACITY_REASON")
+        self.reason = reason
+        super().__init__("MODEL_OUTPUT_CAPACITY")
+
+
 class ResponseBudgetError(BudgetError, InvalidResponse):
     """A received response exceeded its reserved budget."""
 
@@ -138,6 +146,14 @@ class Attempt:
         budget_failed = False
         try:
             yield timeout
+        except OutputCapacityError:
+            if self.ledger:
+                try:
+                    self.ledger.left()
+                except (BudgetError, TimeoutError) as deadline:
+                    budget_failed = True
+                    raise ResponseBudgetError(str(deadline)) from deadline
+            raise
         except BudgetError:
             budget_failed = True
             raise

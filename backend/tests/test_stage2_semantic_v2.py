@@ -887,9 +887,7 @@ def test_analyze_verifier_failure_precedes_pending_pause(kb, dual):
                     pauses.append(response.json()["data"]["phase"])
                     if dual:
                         raise TimeoutError
-                    return {
-                        "text": "x" * settings.platform_model_budgets[model].response_byte_limit
-                    }
+                    raise synthesis.ResponseBudgetError("usage overrun")
             return result
 
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=PausingGateway(), job=job)
@@ -1008,7 +1006,7 @@ def test_suspended_validation_retry_loses_lease_before_reservation(kb, monkeypat
         try:
             assert registered.wait(timeout=10)
             with Session(engine) as db:
-                row = db.scalars(select(records.BatchRecord)).one()
+                row = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one()
                 assert row.state == "sent" and len(row.attempts) == 2
                 assert row.attempts[-1]["fenced_dispatch"]
                 first, abandoned = row.attempts
@@ -1647,7 +1645,9 @@ def test_pause_after_budget_receipt_defers_to_worker_save(kb, monkeypatch, takeo
 
     monkeypatch.setattr(semantic_pipeline, "_save", pause_before_save)
     primary = semantic_batches.platform(engine, settings)[0]
-    gateway = ScriptedGateway({"text": "x" * primary.window.response_byte_limit})
+    gateway = ScriptedGateway(
+        synthesis.Answer({}, {"completion_tokens": primary.window.output_reserve + 1})
+    )
     if takeover:
         with pytest.raises(Crash):
             semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
@@ -1821,7 +1821,7 @@ def setup_two_batches(kb, *, dual):
     engine, settings, run = setup(kb, 2, dual=dual)
     primary = semantic_batches.platform(engine, settings)[0].model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
-        update={"output": 1400}
+        update={"output": 1400, "synthesis_response_bytes": 2000}
     )
     return engine, settings, run
 
@@ -1843,7 +1843,9 @@ def test_cached_parallel_wave_cannot_pause_before_takeover_budget_blocker(kb, mo
     def pause_then_crash(*args, **kwargs):
         with Session(engine) as db:
             rows = db.scalars(select(records.BatchRecord).filter_by(run_id=run.run_id)).all()
-            assert sorted(row.stage for row in rows if row.state == "verified") == [
+            assert sorted(
+                row.stage for row in rows if row.state == "verified" and row.stage != "map_plan"
+            ) == [
                 "audit_1",
                 "audit_2",
                 "extract",
@@ -1886,9 +1888,7 @@ def test_parallel_budget_error_stops_before_next_batch(kb, budget_second):
             if "inventories" in result:
                 ready.wait()
                 if (model == "second") == budget_second:
-                    return {
-                        "text": "x" * settings.platform_model_budgets[model].response_byte_limit
-                    }
+                    raise synthesis.ResponseBudgetError("usage overrun")
                 raise TimeoutError
             return result
 
@@ -2061,7 +2061,9 @@ def test_false_pass_only_gets_one_repair(kb, mutation):
         row = db.scalar(select(Evidence))
         assert row.status == "PENDING" and "核验未通过" in row.reason
         counts = Counter(db.scalars(select(records.BatchRecord.stage)))
-        assert counts == dict(extract=1, inv_1=1, inv_2=1, audit_1=2, audit_2=2, repair=1)
+        assert counts == dict(
+            map_plan=1, extract=1, inv_1=1, inv_2=1, audit_1=2, audit_2=2, repair=1
+        )
 
 
 def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
@@ -2272,7 +2274,7 @@ def test_partitioned_audits_preserve_primary_batch_and_targeted_repair(kb, inval
     engine, settings, run = setup(kb, 2)
     settings.platform_model_budgets["second"] = settings.platform_model_budgets[
         "second"
-    ].model_copy(update={"audit_output": 450})
+    ].model_copy(update={"audit_output": 230})
 
     class RepairOnce(Gateway):
         rejected = None
@@ -2281,10 +2283,12 @@ def test_partitioned_audits_preserve_primary_batch_and_targeted_repair(kb, inval
             result = super().respond(**kwargs)
             if invalid_repair and "repair_hints" in self.calls[-1][2]:
                 return {}
+            if "core_definitions" in result and len(result["core_definitions"]) == 2:
+                self.repair_target = result["core_definitions"][1]["source_id"]
             if kwargs["model"] == "second" and "verdicts" in result:
-                assert json.loads(kwargs["request"])["max_tokens"] == 450
+                assert json.loads(kwargs["request"])["max_tokens"] == 230
                 (vote,) = result["verdicts"]
-                if self.rejected is None:
+                if self.rejected is None and vote["source_id"] == self.repair_target:
                     self.rejected = vote["source_id"]
                     vote.update(
                         verdict="FAIL_REPAIRABLE",
@@ -2371,7 +2375,7 @@ def test_auto_continue_counts_extractions_only(kb):
     with Session(engine) as db:
         primary = db.get(PlatformModelConfig, "default").default_distill_model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
-        update={"output": 1400}
+        update={"output": 1400, "synthesis_response_bytes": 2000}
     )
     gateway = Gateway()
     job = dispatch(kb[0], run, "start")
@@ -2813,7 +2817,7 @@ def test_cross_batch_isolation_demotes_leaked_source_even_on_batch_limit(kb):
     with Session(engine) as db:
         primary = db.get(PlatformModelConfig, "default").default_distill_model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
-        update={"output": 1800}
+        update={"output": 1800, "synthesis_response_bytes": 2000}
     )
 
     class CrossBatchLeak(Gateway):
@@ -2865,7 +2869,7 @@ def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypa
     with Session(engine) as db:
         primary = db.get(PlatformModelConfig, "default").default_distill_model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
-        update={"output": 1800}
+        update={"output": 1800, "synthesis_response_bytes": 2000}
     )
     orig_left = budget_ledger.Ledger.left
     orig_reserve = budget_ledger.Ledger.reserve
@@ -2947,7 +2951,7 @@ def test_cross_batch_isolation_demotes_previously_conflicted_leak_on_resume(kb):
     with Session(engine) as db:
         primary = db.get(PlatformModelConfig, "default").default_distill_model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
-        update={"output": 1800}
+        update={"output": 1800, "synthesis_response_bytes": 2000}
     )
 
     class ResumeConflictedLeak(Gateway):
@@ -2967,7 +2971,7 @@ def test_cross_batch_isolation_demotes_previously_conflicted_leak_on_resume(kb):
                     elif self.extract_calls == 2:
                         c["rule"]["assertion"] = "有效订单按 Amount 统计且非测试"
                     else:
-                        return None
+                        raise TimeoutError
                 else:
                     c["rule"].update(
                         statement_type="formula",
@@ -2998,7 +3002,11 @@ def test_cross_batch_isolation_demotes_previously_conflicted_leak_on_resume(kb):
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
         assert sorted(r.status for r in rows) == ["CONFLICTED", "CONFLICTED", "PENDING"]
 
-    job2 = dispatch(kb[0], blocked, "run2")
+    from test_synthesis_control import command, post
+
+    retry = post(kb[0], blocked, body=dict(command(blocked.version, "run2"), retry_uncertain=True))
+    assert retry.status_code == 200, retry.text
+    job2 = claim_job(engine, retry.json()["data"]["job_id"])
     resumed = semantic_pipeline.analyze(
         engine, settings, run.run_id, client=ResumeConflictedLeak(2), job=job2
     )
@@ -3022,7 +3030,7 @@ def test_formula_conflict_quote_redacts_physical_identifiers(kb):
     with Session(engine) as db:
         primary = db.get(PlatformModelConfig, "default").default_distill_model
     settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
-        update={"output": 1800}
+        update={"output": 1800, "synthesis_response_bytes": 2000}
     )
 
     class ConflictingFormulas(Gateway):
@@ -4599,7 +4607,7 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
     gw = RejectedRepairWithGroundedFormulaGateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gw)
     assert done.phase == "blocked"
-    assert gw.turn0_accepted and gw.repair_calls == 2
+    assert gw.turn0_accepted and gw.repair_calls == 10
     with Session(engine) as db:
         ev = db.get(Evidence, (run.run_id, gw.turn0_accepted))
         assert ev.status == "PENDING"
@@ -4743,7 +4751,7 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
     gw1 = MixedValidityPhysicalGateway()
     blocked = semantic_pipeline.analyze(engine, settings, run.run_id, client=gw1, job=job1)
     assert blocked.phase == "blocked"
-    assert gw1.turn0_accepted and gw1.repair_calls == 2
+    assert gw1.turn0_accepted and gw1.repair_calls == 10
     with Session(engine) as db:
         ev = db.get(Evidence, (run.run_id, gw1.turn0_accepted))
         assert ev.status == "PENDING" and "PHYSICAL_LEAK" in (ev.reason or "")
@@ -5344,7 +5352,7 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
     gw1 = ParentRejectedThenRetryCleanGateway()
     parent_done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gw1, job=job1)
     assert parent_done.phase == "blocked"
-    assert gw1.extract_calls == 2
+    assert gw1.extract_calls == 12
     with Session(engine) as db:
         parent_ver = db.get(Run, run.run_id).version
 
@@ -5828,7 +5836,9 @@ def test_legacy_non_ascii_formula_only_checkpoint_recovery_blocks_leak(
         ev = db.get(Evidence, (run.run_id, leaked_fp))
         assert ev.status == "PENDING"
         extract_rec = db.scalar(
-            select(records.BatchRecord).filter_by(run_id=run.run_id, stage="extract")
+            select(records.BatchRecord)
+            .filter_by(run_id=run.run_id, stage="extract")
+            .order_by(records.BatchRecord.ordinal)
         )
         assert extract_rec is not None and extract_rec.state == "rejected"
         assert len(extract_rec.attempts) == 2
@@ -6005,10 +6015,22 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
         ver = db.get(Run, run.run_id).version
 
     class RepeatLeakOnResumeGateway(Gateway):
+        echoed = False
+
         def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in body["messages"][0]["content"] and not self.echoed:
+                (vote,) = data["verdicts"]
+                assert vote["source_id"] == src0_fp
+                vote.update(
+                    verdict="FAIL_REPAIRABLE",
+                    defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
+                    repair_hints=["核对适用条件"],
+                )
             if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
+                assert "repair_hints" in json.loads(body["messages"][1]["content"])
+                self.echoed = True
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = f"剔除测试单后统计 {leaked_token} 口径"
             return data
@@ -6022,14 +6044,15 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
         action="resume",
         body=SynthesisCommand(expected_version=ver, idempotency_key=f"resume-malformed-{case}"),
     )
+    gateway = RepeatLeakOnResumeGateway()
     resumed = semantic_pipeline.analyze(
         engine,
         settings,
         run.run_id,
-        client=RepeatLeakOnResumeGateway(),
+        client=gateway,
         job=claim_job(engine, res.job_id),
     )
-    assert resumed.phase == "blocked"
+    assert gateway.echoed and resumed.phase == "blocked"
     with Session(engine) as db:
         assert db.get(Evidence, (run.run_id, src0_fp)).status == "PENDING"
         proposals = db.scalars(
@@ -6262,7 +6285,8 @@ def test_partial_formula_blocks_retry_and_redacts_inherited_http_conflict(kb, sh
     parent = semantic_pipeline.analyze(engine, settings, run.run_id, client=Mixed())
     assert parent.phase == "blocked"
     with Session(engine) as db:
-        attempts = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one().attempts
+        root = db.scalars(select(records.BatchRecord).filter_by(stage="extract", ordinal=1)).one()
+        attempts = root.attempts
         expected_ids = {"秘密表", "秘密金额"} if shape == "formula" else {"秘密金额"}
         assert expected_ids <= set(attempts[0]["restricted_identifiers"])
         assert attempts[1]["error_reason"] == "physical_leak"
@@ -6274,10 +6298,10 @@ def test_partial_formula_blocks_retry_and_redacts_inherited_http_conflict(kb, sh
         def respond(self, **kwargs):
             answer = super().respond(**kwargs)
             if "core_definitions" in answer:
-                for i, c in enumerate(answer["core_definitions"]):
+                for c in answer["core_definitions"]:
                     c["rule"].update(
                         statement_type="formula",
-                        formula="实付" if i else "实付 - 退款",
+                        formula="实付" if c["source_id"] == root.inputs[1] else "实付 - 退款",
                         assertion="按秘密金额核算",
                     )
                 answer["formulas_and_grains"] = answer.pop("core_definitions")

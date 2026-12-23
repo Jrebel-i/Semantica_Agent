@@ -93,11 +93,33 @@ def _deadline(conn, timeout):
 class HttpInvestigator:
     """Only the configured gateway receives Platform SK. Never follow redirects."""
 
-    def __init__(self, attempt=None, *, wire_limit: int = 65_536, semantic=False, metrics=None):
+    def __init__(
+        self,
+        attempt=None,
+        *,
+        wire_limit: int = 65_536,
+        semantic=False,
+        metrics=None,
+        split_capacity: bool = False,
+        harvest=None,
+    ):
+        self.harvest = harvest
+        self.split_capacity = split_capacity
         self.semantic = semantic
         self.metrics = metrics
         self.attempt = attempt
         self.wire_limit = wire_limit
+
+    def _harvest_complete(self, doc):
+        if self.harvest is None:
+            return
+        try:
+            content = _extract_json_object(
+                doc["choices"][0]["message"]["content"], stage="generate", semantic=self.semantic
+            )
+        except (DualModelCallError, AttributeError, KeyError, IndexError, TypeError, ValueError):
+            return
+        self.harvest(content)
 
     def complete(self, *, base_url, model, api_key, request, timeout):
         url = urlsplit(base_url)
@@ -132,6 +154,8 @@ class HttpInvestigator:
                         raise ValueError
                     raw = response.read(self.wire_limit + 1)
                     if len(raw) > self.wire_limit:
+                        if self.split_capacity:
+                            raise synthesis.OutputCapacityError("wire_bytes")
                         raise synthesis.ResponseBudgetError("模型响应超过传输上限")
                     try:
                         doc = json.loads(raw)
@@ -139,6 +163,7 @@ class HttpInvestigator:
                         raise synthesis.InvalidResponse("网关响应不是有效 JSON") from exc
                     if not isinstance(doc, dict):
                         raise synthesis.InvalidResponse("网关响应结构无效")
+                    self._harvest_complete(doc)
                     usage = doc.get("usage")
                     if usage is not None and not isinstance(usage, dict):
                         raise synthesis.InvalidResponse("网关用量字段无效")
@@ -165,6 +190,8 @@ class HttpInvestigator:
                             extract_usage_metrics(usage, finish_reason=finish_reason)
                         )
                     if finish_reason == "length":
+                        if self.split_capacity:
+                            raise synthesis.OutputCapacityError("finish_length")
                         raise synthesis.ResponseBudgetError("模型响应触发长度截断")
                     if finish_reason != "stop":
                         raise synthesis.InvalidResponse("模型结束状态异常")

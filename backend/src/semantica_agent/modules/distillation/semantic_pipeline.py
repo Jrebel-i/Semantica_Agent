@@ -302,6 +302,30 @@ def _load_frozen_texts(engine, settings, run, user_id, rows):
     }
 
 
+def _map_batches(journal, sources):
+    target = journal.calls.run.target
+    models = journal.calls.models
+    roots = journal.load_or_save_map_plan()
+    if roots is None:
+        batches = semantic_verify.plan(target, sources, models, caps=journal.partition_caps)
+        journal.load_or_save_map_plan([semantic_verify.root_manifest(b) for b in batches])
+        return batches
+    indexed = {s["id"]: s for s in sources}
+    if [k for root in roots for k in root["inputs"]] != list(indexed):
+        raise ledger.invalid()
+    batches = []
+    for root in roots:
+        group = [indexed[k] for k in root["inputs"]]
+        batch = semantic_verify.extract_batch(target, group, models[0])
+        if (
+            semantic_verify.root_manifest(batch) != root
+            or len(group) > journal.partition_caps["extract"]
+        ):
+            raise ledger.invalid()
+        batches.append(batch)
+    return batches
+
+
 def _collect_run_restriction_records(db, run):
     ancestor_ids = records.eligible_ancestor_run_ids(db, run)
     attempt_ids = set()
@@ -344,10 +368,14 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         conflicted_rules = {}
         discovered_restricted = set()
         verified_payloads = []
-        non_pending_rows = []
+        frozen_rows = []
+        existing_links = {}
+        pending_keys = set()
         for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id)):
-            if item.status != "PENDING":
-                non_pending_rows.append(
+            if item.status == "PENDING":
+                pending_keys.add(item.fingerprint)
+            if v2:
+                frozen_rows.append(
                     dict(id=item.fingerprint, anchor=item.anchor, mentions=item.mentions)
                 )
             if item.status in ("VERIFIED", "MERGED"):
@@ -357,6 +385,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                     parse_statement(link["rule"]) for link in item.rules
                 ]
             if v2 and item.status in ("VERIFIED", "MERGED", "CONFLICTED") and item.rules:
+                existing_links[item.fingerprint] = item.rules
                 metadata[item.fingerprint] = {
                     link["fingerprint"]: dict(
                         mention_ids=link["mention_ids"],
@@ -367,13 +396,23 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if v2:
             attempt_ids, verified_payloads = _collect_run_restriction_records(db, run)
             discovered_restricted.update(attempt_ids)
-    sources = list(_inputs(engine, settings, run, user_id))
+    sources = (
+        list(
+            _pending(
+                engine, settings, run, user_id, sorted(frozen_rows, key=semantic_batches.order)
+            )
+        )
+        if v2 and frozen_rows
+        else list(_inputs(engine, settings, run, user_id))
+    )
     all_source_texts = None
     if v2:
         all_source_texts = {s["id"]: s["text"] for s in sources}
-        if non_pending_rows:
-            all_source_texts.update(
-                _load_frozen_texts(engine, settings, run, user_id, non_pending_rows)
+        for key, links in existing_links.items():
+            discovered_restricted.update(
+                semantic_verify.collect_restricted_from_links(
+                    links, source_text=all_source_texts[key]
+                )
             )
         for payload in verified_payloads:
             try:
@@ -389,7 +428,16 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
     hit_batch_limit = False
     journal = None
 
-    def scrub_leaks():
+    durable_leaks = {}
+
+    def persist_leaks(db, live):
+        for key, reason in durable_leaks.items():
+            item = db.get(ledger.Evidence, (live.run_id, key))
+            if item.status in ("VERIFIED", "MERGED", "CONFLICTED"):
+                item.status, item.rules, item.reason = "PENDING", [], reason
+                ledger._record(db, live, item, user_id)
+
+    def scrub_leaks(db=None, paused_run=None):
         if v2 and (rules or conflicted_rules):
             combined = {**conflicted_rules, **rules}
             for key, reason in semantic_verify.check_run_public_isolation(
@@ -401,9 +449,36 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 rules.pop(key, None)
                 conflicted_rules.pop(key, None)
                 issues[key] = reason
+                if key in existing_links:
+                    durable_leaks[key] = reason
+        if paused_run is not None:
+            persist_leaks(db, paused_run)
+
+    def scrub_on_error(original):
+        from .synthesis_worker import LEASE_LOST, check_guard_lease
+
+        def authorization_failure(error):
+            return error.code == LEASE_LOST or error.status_code in (401, 403)
+
+        scrub_leaks()
+        if not durable_leaks:
+            return
+        try:
+            with create_session_factory(engine).begin() as db:
+                live = lock_run(db, run_id)
+                if not live or live.version != run.version or live.phase != run.phase:
+                    raise ledger.invalid()
+                records.authorize(db, live, settings, job)
+                persist_leaks(db, live)
+                if job:
+                    db.flush()
+                    check_guard_lease(db, job)
+        except AppError as secondary:
+            if not (authorization_failure(original) and authorization_failure(secondary)):
+                raise
 
     try:
-        if not sources and not rules:
+        if not pending_keys and not rules:
             scrub_leaks()
             return _save(
                 engine,
@@ -418,21 +493,28 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
         journal = records.Journal(calls, job)
-        plan = (
-            (
-                lambda target, items, models: semantic_verify.plan(
-                    target, items, models, caps=journal.partition_caps
-                )
-            )
+        if v2:
+            journal.on_pause = scrub_leaks
+        batches = (
+            _map_batches(journal, sources)
             if v2
-            else semantic_batches.plan
+            else semantic_batches.plan(run.target, sources, calls.models)
         )
-        for batch in plan(run.target, sources, calls.models):
+        for batch in batches:
+            needed = pending_keys.intersection(s["id"] for s in batch.sources)
+            if not needed:
+                continue
             try:
                 if v2:
+                    updates = metadata.copy()
                     verified, pending = semantic_verify.extract(
-                        journal, batch, metadata, extra_restricted=discovered_restricted
+                        journal,
+                        batch,
+                        updates,
+                        extra_restricted=discovered_restricted,
+                        needed_keys=needed,
                     )
+                    metadata.update({k: updates[k] for k in needed if k in verified})
                 else:
                     verified, pending = journal.extract(batch, _extract)
             except records.BatchLimit:
@@ -441,10 +523,10 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             except BudgetError:
                 raise
             except _FAILURES:
-                issues.update({s["id"]: "提取或独立核验不完整，请回读原文" for s in batch.sources})
+                issues.update(dict.fromkeys(needed, "提取或独立核验不完整，请回读原文"))
             else:
-                rules.update(verified)
-                issues.update(pending)
+                rules.update({k: v for k, v in verified.items() if k in needed})
+                issues.update({k: v for k, v in pending.items() if k in needed})
         scrub_leaks()
         if rules and not hit_batch_limit:
             model = calls.models[0]
@@ -472,28 +554,35 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 if any(semantic_fingerprint(r) not in merged for r in values):
                     issues.setdefault(key, "归并未覆盖全部规则")
         calls.check()
+    except records.StaleMapPlan as exc:
+        blocker = str(exc)
     except BudgetError as exc:
         if isinstance(exc, semantic_reduce.ReduceBudgetError):
             issues.update(exc.blocked)
         blocker = "窗口、输出或累计预算不足，请核对未完成的批次"
     except AppError as exc:
         if exc.code not in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"):
+            scrub_on_error(exc)
             raise
         blocker = "平台模型不可用或归并未完成"
     except _FAILURES:
         blocker = "平台模型不可用或归并未完成"
     scrub_leaks()
-    return _save(
-        engine,
-        settings,
-        run,
-        calls,
-        rules,
-        issues,
-        blocker,
-        job,
-        hit_batch_limit=hit_batch_limit and not blocker,
-        progressed=bool(journal and journal.progressed),
-        metadata=metadata,
-        representatives=representatives,
-    )
+    try:
+        return _save(
+            engine,
+            settings,
+            run,
+            calls,
+            rules,
+            issues,
+            blocker,
+            job,
+            hit_batch_limit=hit_batch_limit and not blocker,
+            progressed=bool(journal and journal.progressed),
+            metadata=metadata,
+            representatives=representatives,
+        )
+    except AppError as exc:
+        scrub_on_error(exc)
+        raise

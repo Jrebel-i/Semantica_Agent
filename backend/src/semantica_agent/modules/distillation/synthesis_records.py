@@ -1,8 +1,11 @@
 """S16 durable operations and the last trusted result of each immutable model input."""
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from hashlib import sha256
+from typing import Literal
 from uuid import uuid4
 
 from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, select, text
@@ -13,6 +16,7 @@ from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.request_budget import BudgetError
+from semantica_agent.semantic_audit import planning
 from semantica_agent.semantic_audit.diagnostics import (
     classify_validation_error,
     format_diagnostic_fields,
@@ -30,8 +34,146 @@ from .semantic_batches import (
     encoded,
     request_id,
 )
+from .synthesis import OutputCapacityError
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CallOutcome:
+    kind: Literal["verified", "split", "terminal_invalid"]
+    result: dict | None = None
+    cached: bool = False
+    reason: str | None = None
+    node_digest: str | None = None
+    children: tuple[dict, ...] = ()
+
+
+@dataclass(frozen=True)
+class NodeCallSpec:
+    call: dict
+    node: planning.RequestNode
+    plan_digest: str
+    harvest: Callable[[object], set[str]] | None = None
+
+    def __post_init__(self):
+        if (
+            self.node.depth != len(self.node.path)
+            or set(self.node.path) - {"L", "R"}
+            or self.call["inputs"] != [item.source_id for item in self.node.owned]
+        ):
+            raise invalid()
+
+    @property
+    def node_digest(self):
+        return planning.node_digest(self.plan_digest, self.node)
+
+    @property
+    def split_children(self):
+        node = self.node
+        halves = planning.bisect_items(node.owned)
+        position = int("1" + node.path.replace("L", "0").replace("R", "1"), 2)
+        if (
+            not halves
+            or node.depth >= planning.MAX_SPLIT_DEPTH
+            or 2 * position + 1 > planning.MAX_TREE_NODES
+        ):
+            return ()
+        planning.verify_subdivision_disjoint(node.owned, *halves)
+        return tuple(
+            dict(path=node.path + side, inputs=[item.source_id for item in half])
+            for side, half in zip("LR", halves, strict=True)
+        )
+
+
+def _recorded_outcome(row, spec):
+    extract_attempt_restricted_identifiers(row.attempts)
+    if not row.attempts:
+        if row.state == "rejected":
+            raise invalid()
+        return None
+    seen_extract_versions = set()
+    for attempt in row.attempts:
+        if "job" not in attempt:
+            raise invalid()
+        owner_job = attempt["job"]
+        if owner_job is not None and (not isinstance(owner_job, str) or not owner_job.strip()):
+            raise invalid()
+        if owner_job is None and "request" not in attempt:
+            if (
+                len(row.attempts) != 1
+                or row.request_ids
+                or "version" in attempt
+                or "restricted_identifiers" not in attempt
+            ):
+                raise invalid()
+            if row.state == "verified" and set(attempt) == {"job", "restricted_identifiers"}:
+                return None
+            if attempt.get("outcome") != "split":
+                raise invalid()
+        else:
+            if (
+                not isinstance(attempt.get("request"), str)
+                or not attempt["request"].strip()
+                or type(attempt.get("version")) is not int
+                or attempt.get("fenced_dispatch") is not True
+                or type(attempt.get("count_map_batch")) is not bool
+            ):
+                raise invalid()
+            if row.stage == "extract":
+                ver = attempt["version"]
+                if ver not in seen_extract_versions and attempt["count_map_batch"] is not True:
+                    raise invalid()
+                seen_extract_versions.add(ver)
+    marker = row.attempts[-1]
+    kind = marker.get("outcome")
+    if kind not in ("split", "terminal_invalid"):
+        if (
+            row.state == "rejected"
+            and not marker.get("budget_error")
+            and not marker.get("reconciled")
+        ):
+            if kind is None:
+                raise invalid()
+            same_ver = sum(
+                1
+                for a in row.attempts
+                if a.get("version") == marker.get("version")
+                and not a.get("reconciled")
+                and not a.get("budget_error")
+            )
+            if same_ver >= planning.MAX_VALIDATION_ATTEMPTS_PER_NODE or str(
+                marker.get("error_reason", "")
+            ).startswith("output_limit:"):
+                raise invalid()
+        if (
+            kind not in (None, "retry_validation")
+            or "children" in marker
+            or "node_digest" in marker
+        ):
+            raise invalid()
+        return None
+    children = spec.split_children
+    if (
+        row.state != "rejected"
+        or (kind == "split") != bool(children)
+        or row.result != {}
+        or row.checksum != digest({})
+        or marker.get("node_digest") != spec.node_digest
+        or marker.get("children", []) != list(children)
+        or marker.get("reason")
+        not in ("finish_length", "wire_bytes", "content_bytes", "invalid_response")
+        or marker.get("budget_error")
+        or row.inputs != [item.source_id for item in spec.node.owned]
+    ):
+        raise invalid()
+    return CallOutcome(
+        kind,
+        cached=True,
+        reason=marker["reason"],
+        node_digest=spec.node_digest,
+        children=children,
+    )
 
 
 class Operation(Base):
@@ -421,6 +563,14 @@ def configuration(models, *, policy=None, partition_caps="default"):
 
         config.update(
             rules=semantic_verify.RULES_V3,
+            planner=planning.PLANNER_VERSION,
+            calibration={
+                ("primary" if i == 0 else f"verifier_{i}"): {
+                    stage: semantic_verify.calibration(model, stage).signature()
+                    for stage in (("extract", "repair") if i == 0 else ("inventory", "audit"))
+                }
+                for i, model in enumerate(models)
+            },
             protocol=semantic_verify.PROTOCOL_V3,
             grounding=GROUNDING_VERSION,
             policy_digest=policy.policy_digest,
@@ -483,6 +633,11 @@ class _ParallelValidationFailure(Exception):
         self.original = original
 
 
+class StaleMapPlan(BudgetError):
+    def __init__(self):
+        super().__init__("执行配置已过期，请重新分析")
+
+
 class Journal:
     """Reconcile missing receipts before retrying a model request."""
 
@@ -496,6 +651,7 @@ class Journal:
         self.partition_caps = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
         self.remaining = calls.settings.synthesis_map_batches_per_job
         self.progressed = False
+        self.on_pause = None
         self.active = None
         self.ordinal = 0
         self.max_parallel = budget_ledger._CONCEPT.concurrency
@@ -533,7 +689,25 @@ class Journal:
                                 self.config = configuration(
                                     calls.models, policy=calls.policy, partition_caps=None
                                 )
-                    if run.config and run.config != self.config:
+                            if (
+                                "planner" not in existing_config
+                                or "calibration" not in existing_config
+                            ):
+                                stages = set(
+                                    db.scalars(
+                                        select(BatchRecord.stage)
+                                        .filter_by(run_id=run.run_id)
+                                        .distinct()
+                                    )
+                                )
+                                if stages and "map_plan" not in stages:
+                                    raise StaleMapPlan()
+                                existing_config = {
+                                    "planner": self.config["planner"],
+                                    "calibration": self.config["calibration"],
+                                    **existing_config,
+                                }
+                    if existing_config and existing_config != self.config:
                         raise BudgetError("执行配置已过期，请重新分析")
                     reconcile(db, run, ack=False, bounded=job is not None)
                     self._budget_failed = budget_failure_kind(db, run)
@@ -569,11 +743,34 @@ class Journal:
                                 run_id=run.run_id
                             )
                         )
-                        self.remaining -= sum(
-                            a.get("job") == job.job_id and a.get("count_map_batch", stage == "map")
-                            for stage, attempts in rows
-                            for a in attempts
-                        )
+                        for stage, attempts in rows:
+                            if stage not in ("map", "extract"):
+                                continue
+                            seen_versions = set()
+                            for entry in attempts:
+                                if not isinstance(entry, dict) or "job" not in entry:
+                                    raise invalid()
+                                owner_job = entry["job"]
+                                if owner_job is not None and (
+                                    not isinstance(owner_job, str) or not owner_job.strip()
+                                ):
+                                    raise invalid()
+                                if owner_job is None and "request" not in entry:
+                                    continue
+                                counted = entry.get(
+                                    "count_map_batch", True if stage == "map" else None
+                                )
+                                if type(counted) is not bool:
+                                    raise invalid()
+                                if stage == "extract":
+                                    ver = entry.get("version")
+                                    if type(ver) is not int:
+                                        raise invalid()
+                                    if ver not in seen_versions and counted is not True:
+                                        raise invalid()
+                                    seen_versions.add(ver)
+                                if owner_job == job.job_id:
+                                    self.remaining -= int(counted)
                     break
             except DBAPIError as exc:
                 if (
@@ -612,6 +809,90 @@ class Journal:
             raise BudgetError("执行配置已过期，请重新分析")
         return run
 
+    def _pause(self, db, run):
+        from .synthesis_worker import pause_at_checkpoint
+
+        if not pause_at_checkpoint(db, self.job, run):
+            return False
+        if self.on_pause:
+            self.on_pause(db, run)
+        return True
+
+    def load_or_save_map_plan(self, roots=None):
+        with self.factory.begin() as db:
+            run = self.lock(db)
+            key = digest([run.frozen, self.config, run.target, planning.PLANNER_VERSION])
+            rows = list(
+                db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, stage="map_plan"))
+            )
+            if len(rows) > 1:
+                raise invalid()
+            if not rows and roots is None:
+                if (
+                    "planner" in self.config
+                    and db.scalar(
+                        select(BatchRecord.digest)
+                        .filter_by(run_id=run.run_id, stage="extract", protocol_version="verify-v3")
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    raise invalid()
+                return None
+            if rows:
+                row = rows[0]
+                if (
+                    row.digest != key
+                    or row.state != "verified"
+                    or row.protocol_version != "verify-v3"
+                    or row.role != ""
+                    or row.repair_round != 0
+                    or row.attempts != []
+                    or row.request_ids != []
+                    or not isinstance(row.result, dict)
+                    or row.checksum != digest(row.result)
+                    or row.result.get("version") != planning.PLANNER_VERSION
+                    or (roots is not None and roots != row.result.get("roots"))
+                ):
+                    raise invalid()
+                roots = row.result.get("roots")
+            if not isinstance(roots, list):
+                raise invalid()
+            inputs = []
+            for root in roots:
+                if (
+                    not isinstance(root, dict)
+                    or not isinstance(root.get("inputs"), list)
+                    or not root["inputs"]
+                    or not all(isinstance(k, str) and k for k in root["inputs"])
+                    or not isinstance(root.get("request_sha256"), str)
+                    or root.get("root_id") != digest([root["inputs"], root["request_sha256"]])
+                ):
+                    raise invalid()
+                inputs.extend(root["inputs"])
+            if len(set(inputs)) != len(inputs) or (rows and row.inputs != inputs):
+                raise invalid()
+            if not rows:
+                result = dict(version=planning.PLANNER_VERSION, roots=roots)
+                db.add(
+                    BatchRecord(
+                        run_id=run.run_id,
+                        stage="map_plan",
+                        digest=key,
+                        ordinal=0,
+                        inputs=inputs,
+                        state="verified",
+                        protocol_version="verify-v3",
+                        role="",
+                        repair_round=0,
+                        attempts=[],
+                        request_ids=[],
+                        result=result,
+                        checksum=digest(result),
+                    )
+                )
+            return roots
+
     def begin(self, stage, requests, inputs):
         key = (
             self.calls.run.run_id,
@@ -641,6 +922,7 @@ class Journal:
         retry_error=None,
         _parallel=False,
         validate_prior=None,
+        node_spec=None,
         **metadata,
     ):
         stage = key[1]
@@ -663,6 +945,42 @@ class Journal:
                     and parent.config == self.config
                 ):
                     prior = db.get(BatchRecord, (parent.run_id, stage, key[2]))
+                    if (
+                        prior
+                        and node_spec
+                        and (
+                            prior.inputs != inputs
+                            or any(getattr(prior, k) != v for k, v in metadata.items())
+                        )
+                    ):
+                        raise invalid()
+                    split = _recorded_outcome(prior, node_spec) if prior and node_spec else None
+                    if split and split.kind == "split":
+                        inherited = dict(
+                            outcome="split",
+                            reason=split.reason,
+                            children=list(split.children),
+                            node_digest=split.node_digest,
+                            job=None,
+                            restricted_identifiers=sorted(
+                                extract_attempt_restricted_identifiers(prior.attempts)
+                            ),
+                        )
+                        db.add(
+                            BatchRecord(
+                                run_id=run.run_id,
+                                stage=stage,
+                                digest=key[2],
+                                ordinal=ordinal,
+                                inputs=inputs,
+                                state="rejected",
+                                result={},
+                                checksum=digest({}),
+                                attempts=[inherited],
+                                **metadata,
+                            )
+                        )
+                        return split, False
                     if (
                         prior
                         and prior.state == "verified"
@@ -717,6 +1035,13 @@ class Journal:
             if row:
                 if row.inputs != inputs or any(getattr(row, k) != v for k, v in metadata.items()):
                     raise invalid()
+                outcome = _recorded_outcome(row, node_spec) if node_spec else None
+                if row.state == "verified" or (outcome and outcome.kind == "split"):
+                    if self.job and any(a.get("job") == self.job.job_id for a in row.attempts):
+                        with self._state_lock:
+                            self.progressed = True
+                if outcome:
+                    return outcome, False
                 if row.state == "verified":
                     if digest(row.result) != row.checksum:
                         raise invalid()
@@ -734,7 +1059,6 @@ class Journal:
                     from .synthesis_worker import (
                         Paused,
                         check_next_batch,
-                        pause_at_checkpoint,
                         pause_requested,
                     )
 
@@ -743,7 +1067,7 @@ class Journal:
                             if retry_error is not None:
                                 raise _ParallelValidationFailure(retry_error) from retry_error
                             raise _ParallelPauseDefer()
-                        if pause_at_checkpoint(db, self.job, run):
+                        if self._pause(db, run):
                             db.commit()
                             raise Paused
                         if retry_error is not None:
@@ -752,6 +1076,12 @@ class Journal:
                 if row:
                     if row.state == "sent":
                         raise uncertain()
+                    if (
+                        node_spec
+                        and row.attempts
+                        and row.attempts[-1].get("outcome") == "retry_validation"
+                    ):
+                        count_map_batch = False
                     if validation_retry and row.state == "rejected":
                         if any(
                             a.get("budget_error")
@@ -853,11 +1183,12 @@ class Journal:
         grounded=None,
         error_reason=None,
         metrics=None,
+        node_spec=None,
+        capacity_reason=None,
     ):
         from .synthesis_worker import (
             Paused,
             check_guard_lease,
-            pause_at_checkpoint,
             pause_requested,
         )
 
@@ -875,6 +1206,35 @@ class Journal:
                     self._budget_failed = "response"
                 budget_failed = self._budget_failed
             attempt_patch = {}
+            outcome = None
+            if (
+                node_spec
+                and not valid
+                and allow_retry
+                and (
+                    capacity_reason
+                    or (
+                        len(row.attempts) > 1
+                        and row.attempts[-2].get("outcome") == "retry_validation"
+                    )
+                    or _version_attempts(row, run) >= planning.MAX_VALIDATION_ATTEMPTS_PER_NODE
+                )
+            ):
+                children = node_spec.split_children
+                reason = capacity_reason or "invalid_response"
+                outcome = CallOutcome(
+                    "split" if children else "terminal_invalid",
+                    reason=reason,
+                    node_digest=node_spec.node_digest,
+                    children=children,
+                )
+                attempt_patch.update(
+                    outcome=outcome.kind, reason=reason, node_digest=outcome.node_digest
+                )
+                if children:
+                    attempt_patch["children"] = list(children)
+            elif node_spec and not valid and allow_retry:
+                attempt_patch["outcome"] = "retry_validation"
             if metrics:
                 attempt_patch["usage"] = dict(metrics)
             if not valid and error_reason is not None:
@@ -889,7 +1249,7 @@ class Journal:
             row.checksum = digest(row.result)
             run.usage = row.usage = usage
             pause_pending = bool(self.job and pause_requested(db, run))
-            paused = pause and pause_pending and pause_at_checkpoint(db, self.job, run)
+            paused = pause and pause_pending and self._pause(db, run)
             can_retry = (
                 not valid
                 and allow_retry
@@ -901,12 +1261,19 @@ class Journal:
             if self.job:
                 db.flush()
                 check_guard_lease(db, self.job)
-        if valid:
+        if valid or (outcome and outcome.kind == "split"):
             with self._state_lock:
                 self.progressed = True
         if paused:
             raise Paused
-        return can_retry
+        return outcome or can_retry
+
+    def run_node(self, spec: NodeCallSpec, *, _parallel=False) -> CallOutcome:
+        result = self.run_call(**spec.call, node_spec=spec, _parallel=_parallel)
+        if isinstance(result, CallOutcome):
+            return result
+        answer, cached = result
+        return CallOutcome("verified", result=answer, cached=cached, node_digest=spec.node_digest)
 
     def run_call(
         self,
@@ -925,6 +1292,7 @@ class Journal:
         validate_cached=None,
         grounded_collector=None,
         _parallel=False,
+        node_spec=None,
     ):
         run = self.calls.run
         self.calls.preflight_request(model_spec, stage, request_bytes)
@@ -949,6 +1317,11 @@ class Journal:
                     group_digest,
                     candidate_digest,
                     sha256(request_bytes).hexdigest(),
+                    *(
+                        [node_spec.node_digest]
+                        if node_spec and (node_spec.node.path or "planner" in self.config)
+                        else []
+                    ),
                 ]
             ),
         )
@@ -989,13 +1362,23 @@ class Journal:
                 retry_error=retry_error,
                 _parallel=_parallel,
                 validate_prior=validate_prior,
+                node_spec=node_spec,
                 **metadata,
             )
+            if isinstance(cached, CallOutcome):
+                return cached
             if cached is not None:
                 return cached, True
             received = False
             metrics = {}
             attempt_grounded = set()
+            options = {}
+            if node_spec:
+                options["split_capacity"] = True
+                if node_spec.harvest:
+                    options["harvest"] = lambda answer, found=attempt_grounded: found.update(
+                        node_spec.harvest(answer)
+                    )
             from .synthesis_worker import Paused
 
             try:
@@ -1007,6 +1390,7 @@ class Journal:
                     batches=int(count_map_batch),
                     admit=admit,
                     metrics=metrics,
+                    **options,
                 )
                 if validate:
                     if grounded_collector is not None:
@@ -1027,11 +1411,11 @@ class Journal:
                     if retry_error is not None:
                         raise _ParallelValidationFailure(retry_error) from retry_error
                     raise _ParallelPauseDefer() from None
-                from .synthesis_worker import check_next_batch, pause_at_checkpoint
+                from .synthesis_worker import check_next_batch
 
                 with self.factory.begin() as db:
                     live = self.lock(db)
-                    paused = pause_at_checkpoint(db, self.job, live)
+                    paused = self._pause(db, live)
                     if not paused and retry_error is None:
                         check_next_batch(db, self.job, live)
                 if paused:
@@ -1082,7 +1466,13 @@ class Journal:
                         allow_retry=not is_budget,
                         grounded=attempt_grounded or None,
                         metrics=metrics,
+                        node_spec=node_spec,
+                        capacity_reason=exc.reason
+                        if isinstance(exc, OutputCapacityError)
+                        else None,
                     )
+                    if isinstance(can_retry, CallOutcome):
+                        return can_retry
                     if can_retry:
                         retry_error = exc
                         count_map_batch = False
@@ -1103,14 +1493,20 @@ class Journal:
             )
             return result, False
 
+    def run_nodes_parallel(self, specs: list[NodeCallSpec]) -> list[CallOutcome]:
+        return self._wave([dict(spec=s) for s in specs], self.run_node)
+
     def run_calls_parallel(self, specs):
+        return self._wave(specs, self.run_call)
+
+    def _wave(self, specs, invoke):
         if len(specs) <= 1:
-            return [self.run_call(**spec) for spec in specs]
+            return [invoke(**spec) for spec in specs]
         workers = min(len(specs), max(1, getattr(self, "max_parallel", 2)))
         if workers <= 1:
-            return [self.run_call(**spec) for spec in specs]
+            return [invoke(**spec) for spec in specs]
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(self.run_call, **spec, _parallel=True) for spec in specs]
+            futures = [pool.submit(invoke, **spec, _parallel=True) for spec in specs]
         results = []
         validation_error = None
         pause_deferred = False
@@ -1127,16 +1523,19 @@ class Journal:
             else:
                 fatal_errors.append(error)
         if fatal_errors:
-            for kind in (AppError, ResponseBudgetError, BudgetError):
+            for error in fatal_errors:
+                if isinstance(error, AppError) and error.code != "SYNTHESIS_USAGE_UNCERTAIN":
+                    raise error
+            for kind in (ResponseBudgetError, BudgetError, TimeoutError, AppError):
                 for error in fatal_errors:
                     if isinstance(error, kind):
                         raise error
             raise fatal_errors[0]
         if self.job:
-            from .synthesis_worker import Paused, pause_at_checkpoint
+            from .synthesis_worker import Paused
 
             with self.factory.begin() as db:
-                paused = pause_at_checkpoint(db, self.job, self.lock(db))
+                paused = self._pause(db, self.lock(db))
             if paused:
                 raise Paused
         if pause_deferred:

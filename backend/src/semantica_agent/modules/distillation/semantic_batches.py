@@ -252,7 +252,19 @@ class Calls:
             raise
         return result
 
-    def invoke_request(self, model, stage, request, *, key, batches=0, admit=None, metrics=None):
+    def invoke_request(
+        self,
+        model,
+        stage,
+        request,
+        *,
+        key,
+        batches=0,
+        admit=None,
+        metrics=None,
+        split_capacity: bool = False,
+        harvest=None,
+    ):
         from semantica_agent.core.errors import AppError
 
         try:
@@ -297,6 +309,8 @@ class Calls:
                         or investigation.HttpInvestigator(
                             attempt,
                             wire_limit=model.wire_limit,
+                            **(dict(harvest=harvest) if harvest is not None else {}),
+                            **(dict(split_capacity=True) if split_capacity else {}),
                             **(dict(semantic=True, metrics=metrics) if semantic else {}),
                         )
                     ).complete(
@@ -314,18 +328,22 @@ class Calls:
                         if not isinstance(response, dict):
                             raise ValueError("模型响应结构无效")
                         if len(encoded(response)) > byte_limit:
+                            if split_capacity:
+                                raise synthesis.OutputCapacityError("content_bytes")
                             raise BudgetError("模型响应超过配置的字节上限")
                         investigation._check_data(response, model.key)
                         ledger.left()
+                    except synthesis.OutputCapacityError:
+                        raise
                     except (BudgetError, TimeoutError) as exc:
                         raise ResponseBudgetError(str(exc)) from exc
                     except (TypeError, ValueError, KeyError, IndexError) as exc:
                         raise InvalidResponse(str(exc)) from exc
-            except ResponseBudgetError as exc:
-                if not dispatched:
+            except InvalidResponse as exc:
+                if received and isinstance(response, dict) and harvest is not None:
+                    harvest(response)
+                if isinstance(exc, ResponseBudgetError) and not dispatched:
                     raise PreDispatchError(str(exc)) from exc
-                raise
-            except InvalidResponse:
                 raise
             except AppError as exc:
                 if not dispatched and (
@@ -338,6 +356,8 @@ class Calls:
                 if not dispatched:
                     raise PreDispatchError(str(exc)) from exc
                 if received or attempt._actual:
+                    if received and isinstance(response, dict) and harvest is not None:
+                        harvest(response)
                     ledger.fail_version(self.run.version)
                     raise ResponseBudgetError(str(exc)) from exc
                 raise
