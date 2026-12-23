@@ -250,13 +250,40 @@ class SynthesisEvidencePage(PaginatedData[SynthesisEvidenceItem]):
 
 
 def _run_restricted(db, run_ids) -> set[str]:
-    from .semantic_verify import collect_restricted_from_links
+    from .semantic_verify import (
+        BatchSemanticExtractV2,
+        _batch_restricted,
+        collect_restricted_from_links,
+    )
+    from .synthesis_records import (
+        BatchRecord,
+        eligible_ancestor_run_ids,
+        extract_attempt_restricted_identifiers,
+    )
 
     restricted: set[str] = set()
     if not run_ids:
         return restricted
-    for rules in db.scalars(select(Evidence.rules).where(Evidence.run_id.in_(run_ids))):
+    all_run_ids: set[str] = set()
+    for run in db.scalars(select(Run).where(Run.run_id.in_(run_ids))):
+        all_run_ids.update(eligible_ancestor_run_ids(db, run))
+    if not all_run_ids:
+        all_run_ids = set(run_ids)
+    for rules in db.scalars(select(Evidence.rules).where(Evidence.run_id.in_(all_run_ids))):
         restricted.update(collect_restricted_from_links(rules))
+    for rec in db.scalars(
+        select(BatchRecord).where(
+            BatchRecord.run_id.in_(all_run_ids),
+            BatchRecord.stage.in_(("extract", "repair")),
+        )
+    ):
+        restricted.update(extract_attempt_restricted_identifiers(rec.attempts, strict=False))
+        if rec.state == "verified" and isinstance(rec.result, dict) and rec.result:
+            try:
+                parsed = BatchSemanticExtractV2.model_validate(rec.result)
+                restricted.update(_batch_restricted(parsed, source_texts=None, require_quote=False))
+            except (TypeError, ValueError):
+                pass
     return restricted
 
 

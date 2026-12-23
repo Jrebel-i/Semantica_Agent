@@ -43,8 +43,8 @@ def _amounts(values: dict) -> None:
         raise BudgetError("Invalid budget amount")
 
 
-_TASK = Limits(86400, 64_000_000, 8_000_000, 10000, 4)
-_CONCEPT = Limits(3600, 2_000_000, 1_024_000, 512, 2)
+_TASK = Limits(86400, 64_000_000, 8_000_000, 10000, 16)
+_CONCEPT = Limits(3600, 2_000_000, 1_024_000, 512, 4)
 _ATTEMPT = Limits(90, 256_000, 32_000, 12, 4, rounds=4, batches=6)
 _ATTEMPT_CEILING = replace(_ATTEMPT, seconds=900)
 _USAGE = ("input_tokens", "output_tokens", "rounds", "calls", "batches")
@@ -134,6 +134,10 @@ def _remaining(scopes: list[_Scope], now: datetime) -> float:
     return left
 
 
+class ConcurrencyBusyError(BudgetError):
+    pass
+
+
 def concept_failed_version(db, project_id: str, task_id: str, concept_id: str) -> int | None:
     scope = db.get(_Scope, (project_id, task_id, concept_id, ""))
     return scope.usage.get("failed_version") if scope else None
@@ -143,10 +147,11 @@ def _budget_error(scopes, amounts) -> BudgetError | None:
     for scope in scopes:
         if scope.usage["overruns"]:
             return BudgetError("Prior reservation exceeded")
-        if scope.usage["in_flight"] >= scope.limits["concurrency"]:
-            return BudgetError("Concurrency exhausted")
         if any(scope.usage[k] + n > scope.limits[k] for k, n in amounts.items()):
             return BudgetError("Budget exhausted")
+    for scope in scopes:
+        if scope.usage["in_flight"] >= scope.limits["concurrency"]:
+            return ConcurrencyBusyError("Concurrency exhausted")
     return None
 
 
@@ -302,6 +307,7 @@ class Ledger:
         timeout: float = 30,
         fail_version: int | None = None,
         admit=None,
+        wait_concurrency: bool = False,
     ) -> float:
         """Commit all three debits before dispatch and return the bounded call timeout."""
         amounts = dict(
@@ -316,79 +322,110 @@ class Ledger:
             raise BudgetError("Missing work unit")
         if type(timeout) not in (float, int) or not 0 < timeout <= 2**63 or not isfinite(timeout):
             raise BudgetError("Invalid timeout")
-        failed_error: BudgetError | TimeoutError | None = None
-        expires_at: datetime | None = None
-        lease_until: datetime | None = None
-        on_lease_lost = None
-        with self._locked(before_lock=admit, lock_scopes=True) as (db, now, recheck):
-            lease_until = getattr(recheck, "lease_until", None)
-            on_lease_lost = getattr(recheck, "on_lease_lost", None)
-            scopes = self._scopes(db)
-            concept = scopes[1]
-            if fail_version is not None and concept.usage.get("failed_version") == fail_version:
-                failed_error = BudgetError("Budget exhausted")
-            else:
-                try:
-                    timeout = min(timeout, _remaining(scopes, now))
-                except TimeoutError as exc:
-                    failed_error = exc
+        req_timeout = timeout
+        wait_event = Event()
+        delay = _ADMIT_RETRY_DELAY
+        waited = False
+        check_policy = getattr(admit, "check_policy", None)
+        while True:
+            if waited and check_policy is not None:
+                check_policy()
+            failed_error: BudgetError | TimeoutError | None = None
+            concurrency_busy: ConcurrencyBusyError | None = None
+            expires_at: datetime | None = None
+            lease_until: datetime | None = None
+            on_lease_lost = None
+            attempt_timeout = req_timeout
+            with self._locked(before_lock=admit, lock_scopes=True) as (db, now, recheck):
+                lease_until = getattr(recheck, "lease_until", None)
+                on_lease_lost = getattr(recheck, "on_lease_lost", None)
+                scopes = self._scopes(db)
+                concept = scopes[1]
+                if fail_version is not None and concept.usage.get("failed_version") == fail_version:
+                    failed_error = BudgetError("Budget exhausted")
                 else:
-                    if db.get(_Reservation, (*self._task, _id(request_id))):
-                        raise BudgetError("Request already reserved")
-                    failed_error = _budget_error(scopes, amounts)
-            if failed_error is not None:
-                if fail_version is None:
-                    raise failed_error
-                _mark_failed_version(concept, fail_version)
-            else:
-                expires_at = now + timedelta(seconds=timeout)
-                sp = db.begin_nested()
-                for scope in scopes:
-                    _charge(scope, **amounts, in_flight=1, requests=1)
-                db.add(
-                    _Reservation(
-                        **dict(zip(_KEYS, self._keys[-1], strict=True)),
-                        request_id=request_id,
-                        status="reserved",
-                        reserved=amounts,
-                        created_at=now,
-                        expires_at=expires_at,
-                    )
-                )
-                db.flush()
-                if recheck is not None:
-                    recheck(_utc_now())
-                commit_now = _utc_now()
-                try:
-                    remaining_budget = _remaining(scopes, commit_now)
-                except TimeoutError as exc:
-                    failed_error = exc
-                else:
-                    remaining_res = (expires_at - commit_now).total_seconds()
-                    if remaining_res <= 0:
-                        failed_error = TimeoutError("Investigation deadline exceeded")
+                    try:
+                        attempt_timeout = min(req_timeout, _remaining(scopes, now))
+                    except TimeoutError as exc:
+                        failed_error = exc
                     else:
-                        timeout = min(timeout, remaining_budget, remaining_res)
-                if failed_error is not None:
-                    sp.rollback()
+                        if db.get(_Reservation, (*self._task, _id(request_id))):
+                            raise BudgetError("Request already reserved")
+                        failed_error = _budget_error(scopes, amounts)
+                if isinstance(failed_error, ConcurrencyBusyError):
+                    concurrency_busy = failed_error
+                    failed_error = None
+                elif failed_error is not None:
                     if fail_version is None:
                         raise failed_error
-                    concept = self._scopes(db, lock=True)[1]
                     _mark_failed_version(concept, fail_version)
                 else:
-                    sp.commit()
-        if failed_error is not None:
-            raise failed_error
+                    expires_at = now + timedelta(seconds=attempt_timeout)
+                    sp = db.begin_nested()
+                    for scope in scopes:
+                        _charge(scope, **amounts, in_flight=1, requests=1)
+                    db.add(
+                        _Reservation(
+                            **dict(zip(_KEYS, self._keys[-1], strict=True)),
+                            request_id=request_id,
+                            status="reserved",
+                            reserved=amounts,
+                            created_at=now,
+                            expires_at=expires_at,
+                        )
+                    )
+                    db.flush()
+                    if recheck is not None:
+                        recheck(_utc_now())
+                    commit_now = _utc_now()
+                    try:
+                        remaining_budget = _remaining(scopes, commit_now)
+                    except TimeoutError as exc:
+                        failed_error = exc
+                    else:
+                        remaining_res = (expires_at - commit_now).total_seconds()
+                        if remaining_res <= 0:
+                            failed_error = TimeoutError("Investigation deadline exceeded")
+                        else:
+                            attempt_timeout = min(attempt_timeout, remaining_budget, remaining_res)
+                    if failed_error is not None:
+                        sp.rollback()
+                        if fail_version is None:
+                            raise failed_error
+                        concept = self._scopes(db, lock=True)[1]
+                        _mark_failed_version(concept, fail_version)
+                    else:
+                        sp.commit()
+            if concurrency_busy is not None:
+                if not wait_concurrency:
+                    raise concurrency_busy
+                now_after = _utc_now()
+                if lease_until is not None and lease_until <= now_after:
+                    raise on_lease_lost()
+                remaining_wait = (
+                    min(attempt_timeout, (lease_until - now_after).total_seconds())
+                    if lease_until is not None
+                    else attempt_timeout
+                )
+                if remaining_wait <= 0:
+                    raise TimeoutError("Investigation deadline exceeded")
+                wait_event.wait(min(delay, remaining_wait))
+                delay = min(delay * 2, 0.5)
+                waited = True
+                continue
+            if failed_error is not None:
+                raise failed_error
+            break
         post_now = _utc_now()
         if lease_until is not None and lease_until <= post_now:
             self._void_unsent(request_id)
             raise on_lease_lost()
         remaining_post = (expires_at - post_now).total_seconds()
-        timeout = min(timeout, remaining_post)
-        if timeout <= 0:
+        attempt_timeout = min(attempt_timeout, remaining_post)
+        if attempt_timeout <= 0:
             self._void_unsent(request_id, fail_version=fail_version)
             raise TimeoutError("Investigation deadline exceeded")
-        return float(timeout)
+        return float(attempt_timeout)
 
     def settle(
         self,

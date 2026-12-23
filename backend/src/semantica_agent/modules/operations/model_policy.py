@@ -57,6 +57,7 @@ class ResolvedModelPolicy:
     quorum: int
     protocol_version: Protocol
     policy_digest: str
+    credential_fingerprint: str = ""
 
 
 def slot_error(primary: str, first: str, second: str) -> str | None:
@@ -255,6 +256,20 @@ def resolve_model_policy(
             owner_id="platform",
             purpose=PURPOSE_PLATFORM_LLM_SK,
         ).secret
+        cred_row = db.scalar(
+            select(Credential).where(
+                Credential.owner_type == "platform",
+                Credential.owner_id == "platform",
+                Credential.purpose == PURPOSE_PLATFORM_LLM_SK,
+            )
+        )
+        cred_fp = (
+            sha256(
+                f"{cred_row.credential_id}:{cred_row.version}:{cred_row.ciphertext_b64}".encode()
+            ).hexdigest()
+            if cred_row is not None
+            else ""
+        )
         policy = build_verification_policy(cfg, cred_bound=True, settings=settings)
         quorum = policy.quorum_required if protocol == "semantic_v2" else 1
         return ResolvedModelPolicy(
@@ -266,4 +281,5 @@ def resolve_model_policy(
             quorum,
             protocol,
             policy.policy_digest,
+            cred_fp,
         )

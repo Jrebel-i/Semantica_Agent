@@ -284,6 +284,39 @@ def _save(
     return live
 
 
+def _load_frozen_texts(engine, settings, run, user_id, rows):
+    if not rows:
+        return {}
+    ordered = sorted(rows, key=semantic_batches.order)
+    return {
+        source["id"]: source["text"] for source in _pending(engine, settings, run, user_id, ordered)
+    }
+
+
+def _collect_run_restriction_records(db, run):
+    ancestor_ids = records.eligible_ancestor_run_ids(db, run)
+    attempt_ids = set()
+    verified_payloads = []
+    for rec in db.scalars(
+        select(records.BatchRecord).where(
+            records.BatchRecord.run_id.in_(ancestor_ids),
+            records.BatchRecord.stage.in_(("extract", "repair")),
+        )
+    ):
+        attempt_ids.update(
+            records.extract_attempt_restricted_identifiers(rec.attempts, strict=True)
+        )
+        if rec.state == "verified":
+            if (
+                not isinstance(rec.result, dict)
+                or not rec.result
+                or records.digest(rec.result) != rec.checksum
+            ):
+                raise ledger.invalid()
+            verified_payloads.append(rec.result)
+    return attempt_ids, verified_payloads
+
+
 def analyze(engine, settings, run_id, *, client=None, job=None):
     """Keep verified results across job leases and bounded Map allocations."""
     with create_session_factory(engine).begin() as db:
@@ -298,7 +331,14 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         representatives = {}
         rules = {}
         conflicted_rules = {}
+        discovered_restricted = set()
+        verified_payloads = []
+        non_pending_rows = []
         for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id)):
+            if item.status != "PENDING":
+                non_pending_rows.append(
+                    dict(id=item.fingerprint, anchor=item.anchor, mentions=item.mentions)
+                )
             if item.status in ("VERIFIED", "MERGED"):
                 rules[item.fingerprint] = [parse_statement(link["rule"]) for link in item.rules]
             elif v2 and item.status == "CONFLICTED" and item.rules:
@@ -313,7 +353,25 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                     )
                     for link in item.rules
                 }
-    sources = _inputs(engine, settings, run, user_id)
+        if v2:
+            attempt_ids, verified_payloads = _collect_run_restriction_records(db, run)
+            discovered_restricted.update(attempt_ids)
+    sources = list(_inputs(engine, settings, run, user_id))
+    all_source_texts = None
+    if v2:
+        all_source_texts = {s["id"]: s["text"] for s in sources}
+        if non_pending_rows:
+            all_source_texts.update(
+                _load_frozen_texts(engine, settings, run, user_id, non_pending_rows)
+            )
+        for payload in verified_payloads:
+            try:
+                parsed_rec = semantic_verify.BatchSemanticExtractV2.model_validate(payload)
+                discovered_restricted.update(
+                    semantic_verify._batch_restricted(parsed_rec, source_texts=all_source_texts)
+                )
+            except (TypeError, ValueError) as exc:
+                raise ledger.invalid() from exc
     issues = {}
     calls = None
     blocker = None
@@ -324,7 +382,10 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if v2 and (rules or conflicted_rules):
             combined = {**conflicted_rules, **rules}
             for key, reason in semantic_verify.check_run_public_isolation(
-                combined, metadata
+                combined,
+                metadata,
+                extra_restricted=discovered_restricted,
+                source_texts=all_source_texts,
             ).items():
                 rules.pop(key, None)
                 conflicted_rules.pop(key, None)
@@ -346,11 +407,21 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
         journal = records.Journal(calls, job)
-        plan = semantic_verify.plan if v2 else semantic_batches.plan
+        plan = (
+            (
+                lambda target, items, models: semantic_verify.plan(
+                    target, items, models, caps=journal.partition_caps
+                )
+            )
+            if v2
+            else semantic_batches.plan
+        )
         for batch in plan(run.target, sources, calls.models):
             try:
                 if v2:
-                    verified, pending = semantic_verify.extract(journal, batch, metadata)
+                    verified, pending = semantic_verify.extract(
+                        journal, batch, metadata, extra_restricted=discovered_restricted
+                    )
                 else:
                     verified, pending = journal.extract(batch, _extract)
             except records.BatchLimit:

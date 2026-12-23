@@ -105,7 +105,18 @@ class Attempt:
                 self.ledger.settle(key, input_tokens=0, output_tokens=0)
 
     @contextmanager
-    def model(self, n, inputs, outputs, timeout, batches=0, *, fail_version=None, admit=None):
+    def model(
+        self,
+        n,
+        inputs,
+        outputs,
+        timeout,
+        batches=0,
+        *,
+        fail_version=None,
+        admit=None,
+        wait_concurrency=False,
+    ):
         key = f"{self.job_id}/model/{n}"
         self._model_key = key
         self._actual = {}
@@ -121,6 +132,7 @@ class Attempt:
                     timeout=timeout,
                     fail_version=fail_version,
                     admit=admit,
+                    wait_concurrency=wait_concurrency,
                 ),
             )
         budget_failed = False

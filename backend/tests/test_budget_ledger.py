@@ -132,6 +132,9 @@ def test_restart_preserves_frozen_concept_output_limit(engine):
         resumed.reserve("over", output_tokens=1, rounds=1)
     fresh = Ledger(engine, "p", "t", "new", "first")
     assert fresh.snapshot()["concept"]["limits"]["output_tokens"] == 1_024_000
+    assert fresh.snapshot()["concept"]["limits"]["concurrency"] == 4
+    assert fresh.snapshot()["task"]["limits"]["concurrency"] == 16
+    assert concept["limits"]["concurrency"] == 2
 
 
 def test_default_concept_output_budget_accumulates_across_attempts(engine):

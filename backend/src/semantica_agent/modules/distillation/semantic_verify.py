@@ -22,18 +22,22 @@ from semantica_agent.semantic_audit.coverage import (
     validate_coverage,
 )
 from semantica_agent.semantic_audit.grounding import (
-    formula_identifiers,
+    expression_identifiers,
     physical_identifiers,
     structured_defects,
+    unwrap_markdown_sql,
     validate_public_content,
     validate_quote,
 )
 from semantica_agent.semantic_audit.policy import evaluate_quorum
-from semantica_agent.semantic_audit.public_text import unsafe_public_text
+from semantica_agent.semantic_audit.public_text import (
+    unsafe_business_formula,
+    unsafe_public_text,
+)
 
 from . import semantic_extract as legacy
 from .evidence_identity import Rule, evidence_fingerprint, semantic_fingerprint
-from .formula_syntax import split_top_level_assignment
+from .formula_syntax import looks_like_aggregate, split_top_level_assignment
 from .semantic_batches import Batch, encoded
 from .synthesis import serialize
 from .synthesis_records import digest
@@ -208,8 +212,140 @@ def is_high_risk_source(source, claims):
     )
 
 
-def validate_primary_v2(target, sources, answer, *, extra_restricted=()):
-    batch = BatchSemanticExtractV2.model_validate(answer)
+_BARE_COLUMN_TOKEN = re.compile(r"^`?[^\s+\-*/÷×=%<>!()（）\[\]{},;:'\"`]+`?$")
+_SQL_EXPR_LEADER = re.compile(r"^(?:CASE|WHEN|SELECT|WHERE|IF)\b", re.I)
+
+
+def _sql_expression_identifiers(expression: str | None) -> set[str]:
+    return expression_identifiers(expression, strict=False)
+
+
+def _unique_nonempty(*values: str) -> list[str]:
+    seen = []
+    for value in values:
+        if value and value not in seen:
+            seen.append(value)
+    return seen
+
+
+def _formula_candidates(formula: str) -> list[str]:
+    stripped = formula.strip()
+    if not stripped:
+        return []
+    lhs, rhs = split_top_level_assignment(stripped)
+    if lhs is not None and rhs and not _SQL_EXPR_LEADER.match(lhs) and not unsafe_public_text(lhs):
+        return _unique_nonempty(rhs, unwrap_markdown_sql(rhs))
+    if "=" in stripped:
+        first_lhs, first_rhs = (part.strip() for part in stripped.split("=", 1))
+        if (
+            first_lhs
+            and first_rhs
+            and not _SQL_EXPR_LEADER.match(first_lhs)
+            and not unsafe_public_text(first_lhs)
+            and "(" not in first_lhs
+        ):
+            return _unique_nonempty(first_rhs, unwrap_markdown_sql(first_rhs))
+    return _unique_nonempty(stripped, unwrap_markdown_sql(stripped))
+
+
+def _physical_formula_identifiers(
+    formula: str | None, *, source_text: str | None = None
+) -> set[str]:
+    if not isinstance(formula, str) or not formula.strip():
+        return set()
+    found = set()
+    for candidate in _formula_candidates(formula):
+        if source_text is not None and candidate not in source_text:
+            continue
+        if not (looks_like_aggregate(candidate) or unsafe_business_formula(candidate)):
+            continue
+        found.update(_sql_expression_identifiers(candidate))
+    return found
+
+
+def _harvest_grounded_physical(indexed, answer) -> set[str]:
+    if not isinstance(answer, dict):
+        return set()
+    found = set()
+    claims_by_id: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    all_sources = list(indexed.values())
+    for group in legacy._GROUPS:
+        raw_claims = answer.get(group)
+        if not isinstance(raw_claims, list):
+            continue
+        for raw in raw_claims:
+            if not isinstance(raw, dict):
+                continue
+            cid = raw.get("id")
+            sid = raw.get("source_id")
+            rule = raw.get("rule")
+            raw_formula = (
+                rule.get("formula")
+                if isinstance(rule, dict) and isinstance(rule.get("formula"), str)
+                else None
+            )
+            matched_sources = (
+                [indexed[sid]] if isinstance(sid, str) and sid in indexed else all_sources
+            )
+            if raw_formula is not None:
+                for source in matched_sources:
+                    found.update(
+                        _physical_formula_identifiers(raw_formula, source_text=source["text"])
+                    )
+            if isinstance(cid, str) and isinstance(sid, str) and sid in indexed:
+                claims_by_id[cid].append((sid, raw_formula))
+    raw_items = answer.get("physical_evidence")
+    if isinstance(raw_items, list):
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            cid = raw.get("candidate_id")
+            candidates = claims_by_id.get(cid, ()) if isinstance(cid, str) else ()
+            candidate_sources = (
+                [indexed[sid] for sid, _ in candidates] if candidates else all_sources
+            )
+            for source in candidate_sources:
+                formula = raw.get("formula")
+                if isinstance(formula, str) and formula.strip():
+                    for candidate in _formula_candidates(formula):
+                        if candidate not in source["text"]:
+                            continue
+                        is_physical_expr = looks_like_aggregate(
+                            candidate
+                        ) or unsafe_business_formula(candidate)
+                        is_bare_col = bool(_BARE_COLUMN_TOKEN.fullmatch(candidate))
+                        if is_physical_expr or is_bare_col:
+                            found.update(_sql_expression_identifiers(candidate))
+                for field_name in ("source_tables", "grain_columns", "dimensions"):
+                    vals = raw.get(field_name)
+                    if not isinstance(vals, list):
+                        continue
+                    for value in vals:
+                        if not isinstance(value, str):
+                            continue
+                        try:
+                            validate_quote(source, value)
+                        except ValueError:
+                            continue
+                        found.update(
+                            part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
+                        )
+                raw_filters = raw.get("filters")
+                if isinstance(raw_filters, list):
+                    for rf in raw_filters:
+                        if not isinstance(rf, dict):
+                            continue
+                        expr = rf.get("expression")
+                        kind = rf.get("kind")
+                        if not isinstance(expr, str) or not expr.strip() or kind == "EXPLANATORY":
+                            continue
+                        unwrapped = unwrap_markdown_sql(expr)
+                        if expr in source["text"] or (unwrapped and unwrapped in source["text"]):
+                            found.update(_sql_expression_identifiers(unwrapped or expr))
+    return found
+
+
+def validate_primary_v2(target, sources, answer, *, extra_restricted=(), discovered=None):
     indexed = {s["id"]: s for s in sources}
     if (
         not indexed
@@ -217,6 +353,9 @@ def validate_primary_v2(target, sources, answer, *, extra_restricted=()):
         or any(evidence_fingerprint(s["anchor"], s["text"]) != s["id"] for s in sources)
     ):
         raise ValueError("来源锚点无效")
+    if discovered is not None:
+        discovered.update(_harvest_grounded_physical(indexed, answer))
+    batch = BatchSemanticExtractV2.model_validate(answer)
     claims = batch.grouped()
     validate_coverage(indexed, claims, batch.source_coverage)
     by_id = {c.id: c for group in claims.values() for c in group}
@@ -226,7 +365,15 @@ def validate_primary_v2(target, sources, answer, *, extra_restricted=()):
     ):
         raise ValueError("引用越界")
     seen = set()
-    restricted = set(extra_restricted)
+    grounded = set()
+
+    def record(items):
+        if not items:
+            return
+        grounded.update(items)
+        if discovered is not None:
+            discovered.update(items)
+
     for item in batch.physical_evidence:
         claim = by_id.get(item.candidate_id)
         if not claim or claim.rule.statement_type != "formula" or claim.id in seen:
@@ -241,24 +388,26 @@ def validate_primary_v2(target, sources, answer, *, extra_restricted=()):
             raise ValueError("物理公式不符")
         for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
             validate_quote(source, value)
-            restricted.update(
-                part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
-            )
-        restricted.update(physical_identifiers(item))
+            record({part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")})
         for f in item.filters:
             validate_quote(source, f.source_span)
             if f.expression not in f.source_span:
                 raise ValueError("筛选依据不符")
-    for c in by_id.values():
-        if c.rule.statement_type == "formula":
-            from .evidence_identity import verified_aggregate_expression
-
-            restricted.update(formula_identifiers(verified_aggregate_expression(c.rule)))
+        record(physical_identifiers(item))
     for c in by_id.values():
         source = indexed[c.source_id]
         validate_quote(source, c.quote)
         if c.rule.target != target:
             raise ValueError("目标无效")
+    for c in by_id.values():
+        if c.rule.statement_type == "formula":
+            ids = _physical_formula_identifiers(
+                c.rule.formula, source_text=indexed[c.source_id]["text"]
+            )
+            if ids:
+                record(ids)
+    restricted = set(extra_restricted) | grounded
+    for c in by_id.values():
         private = {"statement_type"}
         if c.rule.statement_type == "formula":
             private.update(("formula", "assertion"))
@@ -309,8 +458,14 @@ def _partition(sources, build):
         yield last
 
 
-def plan(target, sources, models):
+LEGACY_PARTITION_CAPS = {"extract": 6, "inventory": 3, "audit": 2}
+DEFAULT_PARTITION_CAPS = {"extract": 12, "inventory": 8, "audit": 6}
+
+
+def plan(target, sources, models, *, caps=None):
     primary, *verifiers = models
+    limits = caps or DEFAULT_PARTITION_CAPS
+    max_extract = limits["extract"]
 
     def build(group):
         estimate = 200 + sum(
@@ -321,11 +476,11 @@ def plan(target, sources, models):
             if primary.window.configured_synthesis
             else min(primary.window.response_byte_limit, primary.window.output_reserve)
         )
-        if estimate > cap or len(group) > 6:
+        if estimate > cap or len(group) > max_extract:
             raise BudgetError("提取输出预留不足")
         for verifier in verifiers:
-            _verifier_request(verifier, target, [group[-1]], None, [])
-            _verifier_request(verifier, target, [group[-1]], {}, [])
+            _verifier_request(verifier, target, [group[-1]], None, [], caps=limits)
+            _verifier_request(verifier, target, [group[-1]], {}, [], caps=limits)
         packet = request(
             primary, _EXTRACT, dict(target=target, sources=_wire(group)), BatchSemanticExtractV2
         )
@@ -334,9 +489,10 @@ def plan(target, sources, models):
     return _partition(sources, build)
 
 
-def _verifier_request(model, target, sources, candidate, inventory):
+def _verifier_request(model, target, sources, candidate, inventory, *, caps=None):
     blind = candidate is None
-    if len(sources) > (3 if blind else 2):
+    limits = caps or DEFAULT_PARTITION_CAPS
+    if len(sources) > (limits["inventory"] if blind else limits["audit"]):
         raise BudgetError("核验批次源数超过上限")
     payload = dict(target=target, sources=_wire(sources, blind=blind))
     if not blind:
@@ -398,6 +554,7 @@ def _validate_response(sources, candidate, inventory, answer):
 def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0):
     target = journal.calls.run.target
     blind = candidate is None
+    caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
 
     def partitions(index, model):
         role = f"verifier_{index}"
@@ -407,7 +564,7 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
             keys = [s["id"] for s in group]
             part = None if blind else candidate.subset(keys)
             packet = _verifier_request(
-                model, target, group, part, [own[k] for k in keys if k in own]
+                model, target, group, part, [own[k] for k in keys if k in own], caps=caps
             )
             return dict(
                 stage=f"inv_{index}" if blind else f"audit_{index}",
@@ -426,8 +583,10 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
 
     results = defaultdict(list)
     plans = [partitions(i, m) for i, m in enumerate(journal.calls.models[1:], 1)]
-    for wave in zip_longest(*plans):
-        specs = [s for s in wave if s]
+    ordered = [spec for wave in zip_longest(*plans) for spec in wave if spec]
+    width = max(1, getattr(journal, "max_parallel", 2))
+    for start in range(0, len(ordered), width):
+        specs = ordered[start : start + width]
         for spec, (answer, _) in zip(specs, journal.run_calls_parallel(specs), strict=True):
             rows = (
                 InventoryResponse.model_validate(answer).inventories
@@ -775,8 +934,8 @@ def _audit(journal, sources, batch, inventories, repair_round):
     )
 
 
-def collect_restricted_from_links(links) -> set[str]:
-    from .evidence_identity import parse_statement, verified_aggregate_expression
+def collect_restricted_from_links(links, *, source_text: str | None = None) -> set[str]:
+    from .evidence_identity import parse_statement
 
     restricted = set()
     for link in links or ():
@@ -794,25 +953,31 @@ def collect_restricted_from_links(links) -> set[str]:
             except (TypeError, ValueError):
                 parsed = None
             if parsed is not None:
-                restricted.update(formula_identifiers(verified_aggregate_expression(parsed)))
+                restricted.update(
+                    _physical_formula_identifiers(parsed.formula, source_text=source_text)
+                )
     return restricted
 
 
-def collect_restricted_identifiers(metadata):
+def collect_restricted_identifiers(metadata, *, source_texts: dict[str, str] | None = None):
     restricted = set()
-    for links in (metadata or {}).values():
-        restricted.update(collect_restricted_from_links(links.values()))
+    for key, links in (metadata or {}).items():
+        source_text = source_texts.get(key, "") if source_texts is not None else None
+        restricted.update(collect_restricted_from_links(links.values(), source_text=source_text))
     return restricted
 
 
-def check_run_public_isolation(rules, metadata):
-    from .evidence_identity import verified_aggregate_expression
-
-    restricted = collect_restricted_identifiers(metadata)
-    for values in (rules or {}).values():
+def check_run_public_isolation(rules, metadata, *, extra_restricted=(), source_texts=None):
+    restricted = collect_restricted_identifiers(metadata, source_texts=source_texts) | set(
+        extra_restricted or ()
+    )
+    for key, values in (rules or {}).items():
+        source_text = source_texts.get(key, "") if source_texts is not None else None
         for rule in values:
             if rule.statement_type == "formula":
-                restricted.update(formula_identifiers(verified_aggregate_expression(rule)))
+                restricted.update(
+                    _physical_formula_identifiers(rule.formula, source_text=source_text)
+                )
     if not restricted:
         return {}
     leaks = {}
@@ -829,17 +994,98 @@ def check_run_public_isolation(rules, metadata):
     return leaks
 
 
-def extract(journal, packed, metadata):
+def _merge_extract_batches(parts: list[BatchSemanticExtractV2]) -> BatchSemanticExtractV2:
+    if len(parts) == 1:
+        return parts[0]
+    merged = {group: [] for group in legacy._GROUPS}
+    merged.update(
+        intra_batch_conflicts=[],
+        unresolved_subterms=[],
+        source_coverage=[],
+        physical_evidence=[],
+    )
+    seq = 0
+    for part in parts:
+        id_map = {}
+        for group in legacy._GROUPS:
+            for claim in getattr(part, group):
+                seq += 1
+                new_id = f"r_{seq}"
+                id_map[claim.id] = new_id
+                dumped = claim.model_dump()
+                dumped["id"] = new_id
+                merged[group].append(dumped)
+        for row in part.source_coverage:
+            dumped = row.model_dump()
+            dumped["rule_ids"] = [id_map[cid] for cid in dumped["rule_ids"]]
+            merged["source_coverage"].append(dumped)
+        for conflict in part.intra_batch_conflicts:
+            dumped = conflict.model_dump()
+            dumped["left_id"] = id_map[dumped["left_id"]]
+            dumped["right_id"] = id_map[dumped["right_id"]]
+            merged["intra_batch_conflicts"].append(dumped)
+        for item in part.physical_evidence:
+            dumped = item.model_dump()
+            dumped["candidate_id"] = id_map[dumped["candidate_id"]]
+            merged["physical_evidence"].append(dumped)
+        merged["unresolved_subterms"].extend(r.model_dump() for r in part.unresolved_subterms)
+    return BatchSemanticExtractV2.model_validate(merged)
+
+
+def _batch_restricted(
+    batch: BatchSemanticExtractV2,
+    *,
+    source_texts: dict[str, str] | None = None,
+    require_quote: bool = True,
+) -> set[str]:
+    restricted = set()
+    for item in batch.physical_evidence:
+        for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
+            restricted.update(
+                part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
+            )
+        restricted.update(physical_identifiers(item))
+    for group in legacy._GROUPS:
+        for claim in getattr(batch, group):
+            if claim.rule.statement_type == "formula":
+                ref_text = (
+                    (
+                        source_texts.get(claim.source_id, claim.quote)
+                        if source_texts is not None
+                        else claim.quote
+                    )
+                    if require_quote
+                    else None
+                )
+                restricted.update(
+                    _physical_formula_identifiers(claim.rule.formula, source_text=ref_text)
+                )
+    return restricted
+
+
+def extract(journal, packed, metadata, *, extra_restricted=None):
     target = journal.calls.run.target
     sources = packed.sources
     keys = [s["id"] for s in sources]
     primary = journal.calls.models[0]
-    prior_restricted = collect_restricted_identifiers(metadata)
+    prior_restricted = collect_restricted_identifiers(metadata) | set(extra_restricted or ())
+    batch_restricted = set(prior_restricted)
+    caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
 
-    def validate(answer):
+    def record_restricted(items):
+        if not items:
+            return
+        batch_restricted.update(items)
+        if extra_restricted is not None:
+            extra_restricted.update(items)
+
+    def validate(answer, grounded):
         return validate_primary_v2(
-            target, sources, answer, extra_restricted=prior_restricted
+            target, sources, answer, extra_restricted=batch_restricted, discovered=grounded
         ).model_dump()
+
+    def validate_cached(answer):
+        return validate_primary_v2(target, sources, answer, extra_restricted=())
 
     result, _ = journal.run_call(
         "extract",
@@ -851,8 +1097,12 @@ def extract(journal, packed, metadata):
         group_digest=digest(keys),
         count_map_batch=True,
         validate=validate,
+        validate_cached=validate_cached,
+        grounded_collector=record_restricted,
     )
     batch = BatchSemanticExtractV2.model_validate(result)
+    source_texts = {s["id"]: s["text"] for s in sources}
+    record_restricted(_batch_restricted(batch, source_texts=source_texts))
     claims = batch.grouped()
     risky = [s for s in sources if is_high_risk_source(s, claims[s["id"]])]
     inventories = _parallel(journal, risky)
@@ -888,36 +1138,113 @@ def extract(journal, packed, metadata):
             )
         if turn or not repair:
             break
-        sources = [s for s in sources if s["id"] in repair]
-        keys = [s["id"] for s in sources]
-        prior = batch.subset(keys)
-        payload = dict(
-            target=target,
-            sources=_wire(sources),
-            primary_candidate=prior,
-            defects={k: [d.model_dump() for d in decision.defects_by_source[k]] for k in keys},
-            repair_hints={k: decision.repair_hints_by_source[k] for k in keys},
+        repair_sources = [s for s in sources if s["id"] in repair]
+        repair_cap = (
+            min(primary.window.response_byte_limit, max(16_000, primary.window.output_reserve))
+            if primary.window.configured_synthesis
+            else min(primary.window.response_byte_limit, primary.window.output_reserve)
         )
-        packet = request(primary, _REPAIR, payload, BatchSemanticExtractV2)
-        try:
-            result, _ = journal.run_call(
-                "repair",
-                packet,
-                keys,
-                model_spec=primary,
-                role="primary",
-                protocol_version=PROTOCOL_V2,
-                group_digest=digest(keys),
-                candidate_digest=digest(prior),
-                repair_round=1,
-                validate=validate,
+        max_repair = caps["extract"]
+
+        def build_repair(
+            group,
+            *,
+            _repair_cap=repair_cap,
+            _max_repair=max_repair,
+            _batch=batch,
+            _decision=decision,
+        ):
+            gkeys = [s["id"] for s in group]
+            estimate = 200 + sum(
+                850 * max(1, len(s["mentions"])) + 2 * len(encoded(s["text"])) for s in group
             )
-        except BudgetError:
-            raise
+            if estimate > _repair_cap or len(group) > _max_repair:
+                raise BudgetError("修复输出预留不足")
+            gprior = _batch.subset(gkeys)
+            gpayload = dict(
+                target=target,
+                sources=_wire(group),
+                primary_candidate=gprior,
+                defects={
+                    k: [d.model_dump() for d in _decision.defects_by_source[k]] for k in gkeys
+                },
+                repair_hints={k: _decision.repair_hints_by_source[k] for k in gkeys},
+            )
+            gpacket = request(primary, _REPAIR, gpayload, BatchSemanticExtractV2)
+            primary.window.check_synthesis(gpacket)
+            return group, gkeys, gprior, gpacket
+
+        repair_restricted = batch_restricted | collect_restricted_identifiers(metadata)
+        repaired_groups = []
+        for group, gkeys, gprior, gpacket in _partition(repair_sources, build_repair):
+            group_restricted = frozenset(repair_restricted)
+
+            def validate_group(answer, grounded, *, _group=group, _restricted=group_restricted):
+                return validate_primary_v2(
+                    target,
+                    _group,
+                    answer,
+                    extra_restricted=set(_restricted) | batch_restricted,
+                    discovered=grounded,
+                ).model_dump()
+
+            def validate_group_cached(answer, *, _group=group):
+                return validate_primary_v2(target, _group, answer, extra_restricted=())
+
+            def collect_repair(items, *, _repair_restricted=repair_restricted):
+                _repair_restricted.update(items)
+                record_restricted(items)
+
+            try:
+                result, _ = journal.run_call(
+                    "repair",
+                    gpacket,
+                    gkeys,
+                    model_spec=primary,
+                    role="primary",
+                    protocol_version=PROTOCOL_V2,
+                    group_digest=digest(gkeys),
+                    candidate_digest=digest(gprior),
+                    repair_round=1,
+                    validate=validate_group,
+                    validate_cached=validate_group_cached,
+                    grounded_collector=collect_repair,
+                )
+            except BudgetError:
+                raise
+            except (ValueError, TypeError, KeyError, IndexError):
+                issues.update(dict.fromkeys(gkeys, "修复未通过 · UNSUPPORTED_CLAIM"))
+                continue
+            part_batch = BatchSemanticExtractV2.model_validate(result)
+            collect_repair(
+                _batch_restricted(part_batch, source_texts={s["id"]: s["text"] for s in group})
+            )
+            repaired_groups.append((group, gkeys, part_batch))
+        record_restricted(repair_restricted)
+        clean_parts = []
+        repaired_sources = []
+        for group, gkeys, part_batch in repaired_groups:
+            try:
+                validate_primary_v2(
+                    target, group, part_batch.model_dump(), extra_restricted=repair_restricted
+                )
+            except (ValueError, TypeError, KeyError, IndexError):
+                issues.update(dict.fromkeys(gkeys, "修复未通过 · UNSUPPORTED_CLAIM"))
+                continue
+            clean_parts.append(part_batch)
+            repaired_sources.extend(group)
+        if not clean_parts:
+            break
+        sources = repaired_sources
+        keys = [s["id"] for s in sources]
+        merged_batch = _merge_extract_batches(clean_parts)
+        try:
+            batch = validate_primary_v2(
+                target, sources, merged_batch.model_dump(), extra_restricted=repair_restricted
+            )
         except (ValueError, TypeError, KeyError, IndexError):
             issues.update(dict.fromkeys(keys, "修复未通过 · UNSUPPORTED_CLAIM"))
             break
-        batch = BatchSemanticExtractV2.model_validate(result)
         claims = batch.grouped()
         previous_risk = {s["id"] for s in risky}
         newly_risky = [
@@ -927,8 +1254,23 @@ def extract(journal, packed, metadata):
         ]
         extra = _parallel(journal, newly_risky)
         inventories = {
-            v.role: [r for r in inventories.get(v.role, []) if r.source_id in repair]
+            v.role: [r for r in inventories.get(v.role, []) if r.source_id in set(keys)]
             + extra.get(v.role, [])
             for v in journal.calls.policy.verifiers
         }
+    if extra_restricted is not None:
+        extra_restricted.update(batch_restricted)
+    if batch_restricted and verified:
+        for key in list(verified):
+            for rule in verified[key]:
+                private = {"statement_type"}
+                if rule.statement_type == "formula":
+                    private.update(("formula", "assertion"))
+                if validate_public_content(
+                    rule.model_dump(exclude=private), restricted_identifiers=batch_restricted
+                ):
+                    verified.pop(key, None)
+                    metadata.pop(key, None)
+                    issues[key] = "核验未通过 · PHYSICAL_LEAK"
+                    break
     return verified, issues

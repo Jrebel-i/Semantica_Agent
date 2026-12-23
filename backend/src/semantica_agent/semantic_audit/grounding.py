@@ -64,13 +64,142 @@ def _strings(values):
 
 
 _ASCII_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CODE_FENCE = re.compile(r"^```[^\r\n]*\r?\n(.*?)\s*```$", re.S)
+_MD_SQL_INNER = re.compile(r"[\s().=<>!+\-*/]|\b(?:SELECT|CASE|WHEN|SUM|AVG|COUNT|MIN|MAX)\b", re.I)
+_SQL_PLACEHOLDER = re.compile(
+    r"(?<![A-Za-z0-9_\u4e00-\u9fff)\]])<[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff.-]*>"
+    r"|\$\{[^}\r\n]+\}"
+    r"|\{\{[^}\r\n]+\}\}"
+    r"|(?<![:\w]):[A-Za-z_][A-Za-z0-9_]*"
+    r"|(?<!\w)\?(?!\w)"
+)
+_SQL_QUOTED_LITERAL = re.compile(r"'(?:''|[^'])*'")
+_FALLBACK_TOKEN = re.compile(r"[^\s+\-*/÷×=%<>!()（）\[\]{},;:'\"`]+")
+_NUMERIC_TOKEN = re.compile(r"^\d+(?:\.\d+)?$")
+_SQL_KEYWORDS = frozenset(
+    {
+        "abs",
+        "all",
+        "and",
+        "as",
+        "asc",
+        "avg",
+        "between",
+        "by",
+        "case",
+        "cast",
+        "coalesce",
+        "count",
+        "cross",
+        "current",
+        "desc",
+        "distinct",
+        "div",
+        "else",
+        "end",
+        "exists",
+        "false",
+        "first",
+        "following",
+        "from",
+        "full",
+        "group",
+        "having",
+        "if",
+        "ilike",
+        "in",
+        "inner",
+        "is",
+        "join",
+        "last",
+        "left",
+        "like",
+        "limit",
+        "max",
+        "min",
+        "mod",
+        "not",
+        "null",
+        "nullif",
+        "nulls",
+        "offset",
+        "on",
+        "or",
+        "order",
+        "outer",
+        "over",
+        "partition",
+        "preceding",
+        "range",
+        "regexp",
+        "right",
+        "rlike",
+        "round",
+        "row",
+        "rows",
+        "select",
+        "sum",
+        "then",
+        "true",
+        "try_cast",
+        "unbounded",
+        "union",
+        "when",
+        "where",
+    }
+)
+
+
+def unwrap_markdown_sql(expression: str) -> str:
+    text = expression.strip()
+    fence = _CODE_FENCE.fullmatch(text)
+    if fence:
+        text = fence.group(1).strip()
+    while len(text) >= 2 and text[0] == "`":
+        n = 0
+        while n < len(text) and text[n] == "`":
+            n += 1
+        ticks = "`" * n
+        if len(text) > 2 * n and text.endswith(ticks) and ticks not in text[n:-n]:
+            inner = text[n:-n].strip()
+            if inner and _MD_SQL_INNER.search(inner):
+                text = inner
+                continue
+        break
+    return text
+
+
+def _tree_identifiers(tree: exp.Expression) -> set[str]:
+    names = set()
+    for col in tree.find_all(exp.Column):
+        for part in (col.name, col.table, col.db, col.catalog):
+            if part:
+                names.add(part)
+    for table in tree.find_all(exp.Table):
+        for part in (table.name, table.db, table.catalog):
+            if part:
+                names.add(part)
+    return {n for n in names if n}
+
+
+def _fallback_sql_identifiers(expression: str) -> set[str]:
+    cleaned = _SQL_QUOTED_LITERAL.sub(" ", expression)
+    cleaned = _SQL_PLACEHOLDER.sub(" ", cleaned)
+    names = set()
+    for token in _FALLBACK_TOKEN.findall(cleaned):
+        for part in token.split("."):
+            item = part.strip("`\"' ")
+            if not item or _NUMERIC_TOKEN.fullmatch(item) or item.casefold() in _SQL_KEYWORDS:
+                continue
+            names.add(item)
+    return names
 
 
 def formula_identifiers(expression: str | None) -> set[str]:
     if not expression:
         return set()
     try:
-        tree = sqlglot.parse_one(expression, read="doris")
+        tree = sqlglot.parse_one(unwrap_markdown_sql(expression), read="doris")
     except (sqlglot.errors.SqlglotError, RecursionError):
         return set()
     names = {c.name for c in tree.find_all(exp.Column) if c.name and _ASCII_IDENT.fullmatch(c.name)}
@@ -78,6 +207,54 @@ def formula_identifiers(expression: str | None) -> set[str]:
         t.name for t in tree.find_all(exp.Table) if t.name and _ASCII_IDENT.fullmatch(t.name)
     )
     return names
+
+
+def _parse_expression_tree(text: str, *, allow_placeholder: bool) -> exp.Expression | None:
+    try:
+        return sqlglot.parse_one(text, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        if not allow_placeholder:
+            return None
+    normalized = _SQL_PLACEHOLDER.sub("'__placeholder__'", text)
+    if normalized == text:
+        return None
+    try:
+        return sqlglot.parse_one(normalized, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return None
+
+
+def expression_identifiers(expression: str | None, *, strict: bool = False) -> set[str]:
+    if not expression or not expression.strip():
+        return set()
+    stripped = expression.strip()
+    text = unwrap_markdown_sql(stripped)
+    if text != stripped:
+        inner_tree = _parse_expression_tree(text, allow_placeholder=not strict)
+        inner_ids = (
+            _tree_identifiers(inner_tree)
+            if inner_tree is not None and not isinstance(inner_tree, exp.Anonymous)
+            else set()
+        )
+        if inner_ids:
+            if not stripped.startswith("```") and isinstance(inner_tree, exp.Alias):
+                raw_tree = _parse_expression_tree(stripped, allow_placeholder=False)
+                if isinstance(raw_tree, exp.Column):
+                    return inner_ids | _tree_identifiers(raw_tree)
+            return inner_ids
+        if not stripped.startswith("```"):
+            raw_tree = _parse_expression_tree(stripped, allow_placeholder=False)
+            if isinstance(raw_tree, exp.Column):
+                return _tree_identifiers(raw_tree)
+        if strict:
+            raise ValueError("物理表达式无法解析")
+        return _fallback_sql_identifiers(text)
+    tree = _parse_expression_tree(stripped, allow_placeholder=not strict)
+    if tree is not None:
+        return _tree_identifiers(tree)
+    if strict:
+        raise ValueError("物理表达式无法解析")
+    return _fallback_sql_identifiers(stripped)
 
 
 def physical_identifiers(item):
@@ -88,12 +265,7 @@ def physical_identifiers(item):
         item.formula,
         *(f.expression for f in item.filters if f.kind != "EXPLANATORY"),
     ]:
-        try:
-            tree = sqlglot.parse_one(expression, read="doris")
-        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
-            raise ValueError("物理表达式无法解析") from exc
-        names.update(c.name for c in tree.find_all(exp.Column))
-        names.update(t.name for t in tree.find_all(exp.Table) if t.name)
+        names.update(expression_identifiers(expression, strict=True))
     return {n for n in names if n}
 
 

@@ -19,6 +19,7 @@ from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
 from .semantic_batches import (
     InvalidResponse,
+    PreDispatchAppError,
     PreDispatchError,
     ResponseBudgetError,
     encoded,
@@ -98,6 +99,52 @@ def budget_failure_kind(db, run: Run) -> str | None:
     return kind
 
 
+def extract_attempt_restricted_identifiers(attempts, *, strict: bool = True) -> set[str]:
+    if not isinstance(attempts, list):
+        if strict:
+            raise invalid()
+        return set()
+    found = set()
+    for att in attempts:
+        if not isinstance(att, dict):
+            if strict:
+                raise invalid()
+            continue
+        if "restricted_identifiers" in att:
+            raw_ids = att["restricted_identifiers"]
+            if not isinstance(raw_ids, list) or not all(
+                isinstance(x, str) and x.strip() for x in raw_ids
+            ):
+                if strict:
+                    raise invalid()
+                continue
+            found.update(raw_ids)
+    return found
+
+
+def eligible_ancestor_run_ids(db, run: Run) -> list[str]:
+    ancestor_ids = []
+    seen = set()
+    cur = run
+    while cur is not None and cur.run_id not in seen:
+        seen.add(cur.run_id)
+        ancestor_ids.append(cur.run_id)
+        if not cur.previous_id:
+            break
+        parent = db.get(Run, cur.previous_id)
+        if (
+            parent is None
+            or parent.project_id != run.project_id
+            or parent.target != run.target
+            or parent.proposal_id != run.proposal_id
+            or parent.source != run.source
+            or parent.frozen != run.frozen
+        ):
+            break
+        cur = parent
+    return ancestor_ids
+
+
 def _raise_budget_failure(kind: str) -> None:
     if kind == "response":
         raise ResponseBudgetError("模型响应超过配置的字节上限")
@@ -155,7 +202,58 @@ def preload_registered_call(db, *, run) -> None:
     prepare(db, prior.project_id, ids)
 
 
-def call_admitter(*, run, job, key, token, req_id, settings=None):
+def _check_platform_snapshot(db, policy) -> None:
+    if policy is None:
+        return
+    from semantica_agent.modules.credentials.models import Credential
+    from semantica_agent.modules.credentials.usecases import PURPOSE_PLATFORM_LLM_SK
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    cfg = db.get(PlatformModelConfig, "default", populate_existing=True)
+    if cfg is None or cfg.version != policy.config_version:
+        raise BudgetError("平台模型配置已变化")
+    expected_first = policy.verifiers[0].model if policy.verifiers else ""
+    expected_second = policy.verifiers[1].model if len(policy.verifiers) > 1 else ""
+    actual_first = cfg.default_verify_model or ""
+    actual_second = cfg.secondary_verify_model or ""
+    if (
+        (cfg.base_url or "").strip().rstrip("/") != policy.base_url.strip().rstrip("/")
+        or (cfg.default_distill_model or "") != policy.primary.model
+        or (actual_first or cfg.default_distill_model or "") != expected_first
+        or (policy.protocol_version == "semantic_v2" and actual_second != expected_second)
+    ):
+        raise BudgetError("平台模型配置已变化")
+    cred_row = db.scalar(
+        select(Credential)
+        .where(
+            Credential.owner_type == "platform",
+            Credential.owner_id == "platform",
+            Credential.purpose == PURPOSE_PLATFORM_LLM_SK,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if cred_row is None:
+        raise BudgetError("平台模型配置已变化")
+    if policy.credential_fingerprint:
+        live_fp = sha256(
+            f"{cred_row.credential_id}:{cred_row.version}:{cred_row.ciphertext_b64}".encode()
+        ).hexdigest()
+        if live_fp != policy.credential_fingerprint:
+            raise BudgetError("平台模型配置已变化")
+
+
+def call_admitter(
+    *,
+    run,
+    job,
+    key,
+    token,
+    req_id,
+    settings=None,
+    check_pause=False,
+    policy=None,
+    check_policy=None,
+):
     def admit(db):
         return admit_registered_call(
             db,
@@ -165,18 +263,24 @@ def call_admitter(*, run, job, key, token, req_id, settings=None):
             token=token,
             req_id=req_id,
             settings=settings,
+            check_pause=check_pause,
+            policy=policy,
         )
 
     if settings is not None:
         admit.preload = lambda db: preload_registered_call(db, run=run)
+    if check_policy is not None:
+        admit.check_policy = check_policy
     return admit
 
 
-def admit_registered_call(db, *, run, job, key, token, req_id, settings=None):
+def admit_registered_call(
+    db, *, run, job, key, token, req_id, settings=None, check_pause=False, policy=None
+):
     from semantica_agent.modules.documents.snapshots import has_preloaded_evidence
 
     from .synthesis_locks import lock_run
-    from .synthesis_worker import _lost, require_active_lease
+    from .synthesis_worker import _lost, pause_requested, require_active_lease
 
     already_preloaded = has_preloaded_evidence(db, run.project_id)
     live_run = lock_run(
@@ -189,6 +293,9 @@ def admit_registered_call(db, *, run, job, key, token, req_id, settings=None):
     ):
         raise _lost() if job else invalid()
     lease_row = require_active_lease(db, job, live_run)[0] if job is not None else None
+    if check_pause and job is not None and pause_requested(db, live_run):
+        raise _AdmitPauseRequested()
+    _check_platform_snapshot(db, policy)
     user_id = (job.user_id if job else live_run.user_id) if settings is not None else None
     if settings is not None:
         reauthorize(db, user_id=user_id, frozen=live_run.frozen, settings=settings)
@@ -209,7 +316,7 @@ def admit_registered_call(db, *, run, job, key, token, req_id, settings=None):
     kind = budget_failure_kind(db, live_run)
     if kind is not None:
         _raise_budget_failure(kind)
-    if lease_row is None and settings is None:
+    if lease_row is None and settings is None and policy is None:
         return None
 
     def recheck(now):
@@ -217,6 +324,7 @@ def admit_registered_call(db, *, run, job, key, token, req_id, settings=None):
             not lease_row.lease_until or _as_utc(lease_row.lease_until) <= now
         ):
             raise _lost()
+        _check_platform_snapshot(db, policy)
         if settings is not None:
             _refresh_iam(db)
             reauthorize(db, user_id=user_id, frozen=live_run.frozen, settings=settings)
@@ -282,7 +390,7 @@ def digest(value):
     return sha256(encoded(value)).hexdigest()
 
 
-def configuration(models, *, policy=None):
+def configuration(models, *, policy=None, partition_caps="default"):
     config = dict(
         models=[
             dict(
@@ -309,6 +417,10 @@ def configuration(models, *, policy=None):
             prompt=digest(semantic_verify.PROMPTS),
             schema=digest([schema.model_json_schema() for schema in semantic_verify.SCHEMAS]),
         )
+        if partition_caps == "default":
+            config["partition_caps"] = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
+        elif partition_caps is not None:
+            config["partition_caps"] = dict(partition_caps)
     return config
 
 
@@ -351,6 +463,10 @@ class _ParallelPauseDefer(Exception):
     pass
 
 
+class _AdmitPauseRequested(Exception):
+    pass
+
+
 class _ParallelValidationFailure(Exception):
     def __init__(self, original):
         super().__init__(original)
@@ -364,12 +480,18 @@ class Journal:
         self.factory = create_session_factory(calls.engine)
         self.calls = calls
         self.job = job
+        from . import semantic_verify
+
         self.config = configuration(calls.models, policy=calls.policy)
+        self.partition_caps = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
         self.remaining = calls.settings.synthesis_map_batches_per_job
         self.progressed = False
         self.active = None
         self.ordinal = 0
-        from threading import Event
+        self.max_parallel = budget_ledger._CONCEPT.concurrency
+        from threading import Event, Lock
+
+        self._state_lock = Lock()
 
         from sqlalchemy.exc import DBAPIError
 
@@ -378,9 +500,57 @@ class Journal:
         for attempt in range(attempts):
             try:
                 with self.factory.begin() as db:
-                    run = self.lock(db)
+                    run = self.lock(db, check_config=False)
+                    existing_config = run.config or {}
+                    if calls.policy and calls.policy.protocol_version == "semantic_v2":
+                        if existing_config:
+                            if "partition_caps" in existing_config:
+                                raw_caps = existing_config["partition_caps"]
+                                if not (
+                                    isinstance(raw_caps, dict)
+                                    and set(raw_caps) == set(semantic_verify.DEFAULT_PARTITION_CAPS)
+                                    and all(type(v) is int and v >= 1 for v in raw_caps.values())
+                                ):
+                                    raise BudgetError("执行配置已过期，请重新分析")
+                                self.partition_caps = dict(raw_caps)
+                                self.config = configuration(
+                                    calls.models,
+                                    policy=calls.policy,
+                                    partition_caps=self.partition_caps,
+                                )
+                            else:
+                                self.partition_caps = dict(semantic_verify.LEGACY_PARTITION_CAPS)
+                                self.config = configuration(
+                                    calls.models, policy=calls.policy, partition_caps=None
+                                )
+                    if run.config and run.config != self.config:
+                        raise BudgetError("执行配置已过期，请重新分析")
                     reconcile(db, run, ack=False, bounded=job is not None)
                     self._budget_failed = budget_failure_kind(db, run)
+                    concept_scope = db.get(
+                        budget_ledger._Scope,
+                        (run.project_id, run.task_id, run.run_id, ""),
+                    )
+                    task_scope = db.get(
+                        budget_ledger._Scope,
+                        (run.project_id, run.task_id, "", ""),
+                    )
+                    concept_limit = (
+                        concept_scope.limits["concurrency"]
+                        if concept_scope
+                        else budget_ledger._CONCEPT.concurrency
+                    )
+                    task_limit = (
+                        task_scope.limits["concurrency"]
+                        if task_scope
+                        else budget_ledger._TASK.concurrency
+                    )
+                    wave_cap = (
+                        min(2, task_limit)
+                        if task_scope is not None and task_limit <= 4
+                        else budget_ledger._CONCEPT.concurrency
+                    )
+                    self.max_parallel = max(1, min(wave_cap, concept_limit, task_limit))
                     run.config = self.config
                     calls.usage = run.usage
                     if job:
@@ -390,7 +560,7 @@ class Journal:
                             )
                         )
                         self.remaining -= sum(
-                            a["job"] == job.job_id and a.get("count_map_batch", stage == "map")
+                            a.get("job") == job.job_id and a.get("count_map_batch", stage == "map")
                             for stage, attempts in rows
                             for a in attempts
                         )
@@ -406,7 +576,7 @@ class Journal:
                     raise TimeoutError("Budget lock wait exceeded") from exc
                 raise
 
-    def lock(self, db):
+    def lock(self, db, *, check_config: bool = True):
         expected = self.calls.run
         from semantica_agent.modules.documents.snapshots import (
             bind_preloaded_evidence,
@@ -428,7 +598,7 @@ class Journal:
         if not run or run.version != expected.version or run.phase != expected.phase:
             raise invalid()
         authorize(db, run, self.calls.settings, self.job)
-        if run.config and run.config != self.config:
+        if check_config and run.config and run.config != self.config:
             raise BudgetError("执行配置已过期，请重新分析")
         return run
 
@@ -460,12 +630,16 @@ class Journal:
         validation_retry=False,
         retry_error=None,
         _parallel=False,
+        validate_prior=None,
         **metadata,
     ):
         stage = key[1]
+        cached_result = None
         with self.factory.begin() as db:
             run = self.lock(db)
-            self.ordinal += 1
+            with self._state_lock:
+                self.ordinal += 1
+                ordinal = self.ordinal
             row = db.get(BatchRecord, key)
             if not row and run.previous_id:
                 parent = db.get(Run, run.previous_id)
@@ -487,16 +661,45 @@ class Journal:
                     ):
                         if digest(prior.result) != prior.checksum:
                             raise invalid()
+                        inherited_attempts = []
+                        if stage in ("extract", "repair"):
+                            prior_ids = extract_attempt_restricted_identifiers(
+                                prior.attempts, strict=True
+                            )
+                            try:
+                                if validate_prior is not None:
+                                    validate_prior(prior.result)
+                                else:
+                                    from . import semantic_verify
+
+                                    parsed_prior = (
+                                        semantic_verify.BatchSemanticExtractV2.model_validate(
+                                            prior.result
+                                        )
+                                    )
+                                    semantic_verify._batch_restricted(parsed_prior)
+                            except (TypeError, ValueError, KeyError, IndexError) as exc:
+                                raise invalid() from exc
+                            if prior_ids:
+                                inherited_attempts = [
+                                    {"job": None, "restricted_identifiers": sorted(prior_ids)}
+                                ]
+                        elif validate_prior is not None:
+                            try:
+                                validate_prior(prior.result)
+                            except (TypeError, ValueError, KeyError, IndexError) as exc:
+                                raise invalid() from exc
                         db.add(
                             BatchRecord(
                                 run_id=run.run_id,
                                 stage=stage,
                                 digest=key[2],
-                                ordinal=self.ordinal,
+                                ordinal=ordinal,
                                 inputs=inputs,
                                 state="verified",
                                 result=prior.result,
                                 checksum=prior.checksum,
+                                attempts=inherited_attempts,
                                 **metadata,
                             )
                         )
@@ -507,84 +710,106 @@ class Journal:
                 if row.state == "verified":
                     if digest(row.result) != row.checksum:
                         raise invalid()
-                    return row.result, False
-            if self._budget_failed:
-                if retry_error is not None:
-                    if _parallel:
-                        raise _ParallelValidationFailure(retry_error) from retry_error
-                    raise retry_error
-                _raise_budget_failure(self._budget_failed)
-            if self.job:
-                from .synthesis_worker import (
-                    Paused,
-                    check_next_batch,
-                    pause_at_checkpoint,
-                    pause_requested,
-                )
-
-                if pause_requested(db, run):
-                    if _parallel:
-                        if retry_error is not None:
-                            raise _ParallelValidationFailure(retry_error) from retry_error
-                        raise _ParallelPauseDefer()
-                    if pause_at_checkpoint(db, self.job, run):
-                        db.commit()
-                        raise Paused
+                    cached_result = row.result
+            if cached_result is None:
+                with self._state_lock:
+                    budget_failed = self._budget_failed
+                if budget_failed:
                     if retry_error is not None:
+                        if _parallel:
+                            raise _ParallelValidationFailure(retry_error) from retry_error
                         raise retry_error
-                    check_next_batch(db, self.job, run)
-            if row:
-                if row.state == "sent":
-                    raise uncertain()
-                if validation_retry and row.state == "rejected":
-                    if any(
-                        a.get("budget_error")
-                        for a in row.attempts
-                        if a.get("version") == run.version
-                    ):
-                        self._budget_failed = "response"
-                        raise ResponseBudgetError("模型响应超过配置的字节上限")
-                    attempts = _version_attempts(row, run)
-                    if attempts >= 2:
-                        raise InvalidResponse("模型响应未通过校验")
-                    if attempts == 1:
-                        count_map_batch = False
-            else:
-                row = BatchRecord(
-                    run_id=key[0],
-                    stage=stage,
-                    digest=key[2],
-                    inputs=inputs,
-                    ordinal=self.ordinal,
-                    attempts=[],
-                    **metadata,
-                )
-                db.add(row)
-            if count_map_batch:
-                if self.remaining <= 0:
-                    raise BatchLimit
-                self.remaining -= 1
-            row.state = "sent"
-            row.request_ids = ids
-            row.attempts = [
-                *row.attempts,
-                dict(
-                    job=self.job.job_id if self.job else None,
-                    generation=self.job.attempt if self.job else 0,
-                    version=run.version,
-                    request=token,
-                    count_map_batch=count_map_batch,
-                    fenced_dispatch=True,
-                ),
-            ]
+                    _raise_budget_failure(budget_failed)
+                if self.job:
+                    from .synthesis_worker import (
+                        Paused,
+                        check_next_batch,
+                        pause_at_checkpoint,
+                        pause_requested,
+                    )
+
+                    if pause_requested(db, run):
+                        if _parallel:
+                            if retry_error is not None:
+                                raise _ParallelValidationFailure(retry_error) from retry_error
+                            raise _ParallelPauseDefer()
+                        if pause_at_checkpoint(db, self.job, run):
+                            db.commit()
+                            raise Paused
+                        if retry_error is not None:
+                            raise retry_error
+                        check_next_batch(db, self.job, run)
+                if row:
+                    if row.state == "sent":
+                        raise uncertain()
+                    if validation_retry and row.state == "rejected":
+                        if any(
+                            a.get("budget_error")
+                            for a in row.attempts
+                            if a.get("version") == run.version
+                        ):
+                            with self._state_lock:
+                                self._budget_failed = "response"
+                            raise ResponseBudgetError("模型响应超过配置的字节上限")
+                        attempts = _version_attempts(row, run)
+                        if attempts >= 2:
+                            raise InvalidResponse("模型响应未通过校验")
+                        if attempts == 1:
+                            count_map_batch = False
+                else:
+                    row = BatchRecord(
+                        run_id=key[0],
+                        stage=stage,
+                        digest=key[2],
+                        inputs=inputs,
+                        ordinal=ordinal,
+                        attempts=[],
+                        **metadata,
+                    )
+                    db.add(row)
+                if count_map_batch:
+                    with self._state_lock:
+                        if self.remaining <= 0:
+                            raise BatchLimit
+                        self.remaining -= 1
+                row.state = "sent"
+                row.request_ids = ids
+                row.attempts = [
+                    *row.attempts,
+                    dict(
+                        job=self.job.job_id if self.job else None,
+                        generation=self.job.attempt if self.job else 0,
+                        version=run.version,
+                        request=token,
+                        count_map_batch=count_map_batch,
+                        fenced_dispatch=True,
+                    ),
+                ]
+        if cached_result is not None:
+            if validate_prior is not None:
+                try:
+                    validate_prior(cached_result)
+                except (TypeError, ValueError, KeyError, IndexError) as exc:
+                    raise invalid() from exc
+            return cached_result, False
         return None, count_map_batch
 
-    def _abort_unsent(self, key, token, *, count_map_batch=False, validation_retry=False):
+    def _abort_unsent(
+        self,
+        key,
+        token,
+        *,
+        count_map_batch=False,
+        validation_retry=False,
+        mark_budget_failed=True,
+    ):
         if not validation_retry:
             self.calls.active_key = None
         with self.factory.begin() as db:
             run = self.lock(db)
-            self._budget_failed = self._budget_failed or "pre_dispatch"
+            if mark_budget_failed:
+                with self._state_lock:
+                    self._budget_failed = self._budget_failed or "pre_dispatch"
             row = db.get(BatchRecord, key)
             if not row or row.state != "sent" or not row.attempts:
                 return
@@ -595,16 +820,18 @@ class Journal:
             )
             row.request_ids = []
             row.attempts = row.attempts[:-1]
-            row.usage = {**(row.usage or {}), "pre_dispatch_budget_version": run.version}
+            if mark_budget_failed:
+                row.usage = {**(row.usage or {}), "pre_dispatch_budget_version": run.version}
             if count_map_batch:
-                self.remaining += 1
+                with self._state_lock:
+                    self.remaining += 1
 
     def complete(self, result, *, valid):
         self.calls.active_key = None
         self._complete(*self.active, result, valid=valid, pause=True)
         self.active = None
 
-    def _complete(self, key, token, result, *, valid, pause, allow_retry=True):
+    def _complete(self, key, token, result, *, valid, pause, allow_retry=True, grounded=None):
         from .synthesis_worker import (
             Paused,
             check_guard_lease,
@@ -621,9 +848,17 @@ class Journal:
             if row.state != "sent" or row.attempts[-1]["request"] != token:
                 raise invalid()
             row.state = "verified" if valid else "rejected"
+            with self._state_lock:
+                if not valid and not allow_retry:
+                    self._budget_failed = "response"
+                budget_failed = self._budget_failed
+            attempt_patch = {}
             if not valid and not allow_retry:
-                self._budget_failed = "response"
-                row.attempts = [*row.attempts[:-1], {**row.attempts[-1], "budget_error": True}]
+                attempt_patch["budget_error"] = True
+            if grounded:
+                attempt_patch["restricted_identifiers"] = sorted(grounded)
+            if attempt_patch:
+                row.attempts = [*row.attempts[:-1], {**row.attempts[-1], **attempt_patch}]
             row.result = result if valid else {}
             row.checksum = digest(row.result)
             run.usage = row.usage = usage
@@ -632,7 +867,7 @@ class Journal:
             can_retry = (
                 not valid
                 and allow_retry
-                and not self._budget_failed
+                and not budget_failed
                 and not paused
                 and not pause_pending
                 and _version_attempts(row, run) == 1
@@ -641,7 +876,8 @@ class Journal:
                 db.flush()
                 check_guard_lease(db, self.job)
         if valid:
-            self.progressed = True
+            with self._state_lock:
+                self.progressed = True
         if paused:
             raise Paused
         return can_retry
@@ -660,6 +896,8 @@ class Journal:
         repair_round=0,
         count_map_batch=False,
         validate=None,
+        validate_cached=None,
+        grounded_collector=None,
         _parallel=False,
     ):
         run = self.calls.run
@@ -700,6 +938,20 @@ class Journal:
                 token=token,
                 req_id=req_id,
                 settings=self.calls.settings,
+                check_pause=True,
+                policy=self.calls.policy,
+                check_policy=self.calls.check_policy,
+            )
+            validate_prior = (
+                validate_cached
+                if validate_cached is not None
+                else (
+                    (lambda ans: validate(ans, set()))
+                    if grounded_collector is not None
+                    else validate
+                )
+                if validate is not None
+                else None
             )
             cached, count_map_batch = self._begin(
                 key,
@@ -710,11 +962,15 @@ class Journal:
                 validation_retry=True,
                 retry_error=retry_error,
                 _parallel=_parallel,
+                validate_prior=validate_prior,
                 **metadata,
             )
             if cached is not None:
                 return cached, True
             received = False
+            attempt_grounded = set()
+            from .synthesis_worker import Paused
+
             try:
                 result, received = self.calls.invoke_request(
                     model_spec,
@@ -725,16 +981,54 @@ class Journal:
                     admit=admit,
                 )
                 if validate:
-                    validated = validate(result)
+                    if grounded_collector is not None:
+                        validated = validate(result, attempt_grounded)
+                    else:
+                        validated = validate(result)
                     if validated is not None:
                         result = validated
+            except _AdmitPauseRequested:
+                self._abort_unsent(
+                    key,
+                    token,
+                    count_map_batch=count_map_batch,
+                    validation_retry=True,
+                    mark_budget_failed=False,
+                )
+                if _parallel:
+                    if retry_error is not None:
+                        raise _ParallelValidationFailure(retry_error) from retry_error
+                    raise _ParallelPauseDefer() from None
+                from .synthesis_worker import check_next_batch, pause_at_checkpoint
+
+                with self.factory.begin() as db:
+                    live = self.lock(db)
+                    paused = pause_at_checkpoint(db, self.job, live)
+                    if not paused and retry_error is None:
+                        check_next_batch(db, self.job, live)
+                if paused:
+                    raise Paused from None
+                if retry_error is not None:
+                    raise retry_error from None
+                continue
             except PreDispatchError:
                 self._abort_unsent(
                     key, token, count_map_batch=count_map_batch, validation_retry=True
                 )
                 raise
+            except PreDispatchAppError as exc:
+                self._abort_unsent(
+                    key,
+                    token,
+                    count_map_batch=count_map_batch,
+                    validation_retry=True,
+                    mark_budget_failed=False,
+                )
+                raise exc.original from None
             except (TypeError, ValueError, KeyError, IndexError, InvalidResponse) as exc:
                 is_budget = isinstance(exc, BudgetError)
+                if attempt_grounded and grounded_collector is not None:
+                    grounded_collector(attempt_grounded)
                 if received or isinstance(exc, InvalidResponse):
                     can_retry = self._complete(
                         key,
@@ -743,6 +1037,7 @@ class Journal:
                         valid=False,
                         pause=not _parallel and not is_budget,
                         allow_retry=not is_budget,
+                        grounded=attempt_grounded or None,
                     )
                     if can_retry:
                         retry_error = exc
@@ -751,13 +1046,25 @@ class Journal:
                     if _parallel and not is_budget:
                         raise _ParallelValidationFailure(exc) from exc
                 raise
-            self._complete(key, token, result, valid=True, pause=not _parallel)
+            if attempt_grounded and grounded_collector is not None:
+                grounded_collector(attempt_grounded)
+            self._complete(
+                key,
+                token,
+                result,
+                valid=True,
+                pause=not _parallel,
+                grounded=attempt_grounded or None,
+            )
             return result, False
 
     def run_calls_parallel(self, specs):
         if len(specs) <= 1:
             return [self.run_call(**spec) for spec in specs]
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        workers = min(len(specs), max(1, getattr(self, "max_parallel", 2)))
+        if workers <= 1:
+            return [self.run_call(**spec) for spec in specs]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(self.run_call, **spec, _parallel=True) for spec in specs]
         results = []
         validation_error = None
@@ -806,6 +1113,11 @@ class Journal:
                 self._abort_unsent(*self.active, count_map_batch=True)
                 self.active = None
             raise
+        except PreDispatchAppError as exc:
+            if not self.calls.dispatched:
+                self._abort_unsent(*self.active, count_map_batch=True, mark_budget_failed=False)
+                self.active = None
+            raise exc.original from None
         except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
             if self.calls.received:
                 self.complete({}, valid=False)
@@ -830,6 +1142,11 @@ class Journal:
             self._abort_unsent(*self.active)
             self.active = None
             raise
+        except PreDispatchAppError as exc:
+            if not self.calls.dispatched:
+                self._abort_unsent(*self.active, mark_budget_failed=False)
+                self.active = None
+            raise exc.original from None
         except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
             if self.calls.received:
                 self.complete({}, valid=False)

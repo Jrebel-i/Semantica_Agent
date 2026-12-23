@@ -144,6 +144,12 @@ ResponseBudgetError = synthesis.ResponseBudgetError
 PreDispatchError = synthesis.PreDispatchError
 
 
+class PreDispatchAppError(Exception):
+    def __init__(self, original):
+        super().__init__(original.message)
+        self.original = original
+
+
 class Calls:
     """Keep model calls outside the transactions that publish verified results."""
 
@@ -162,16 +168,7 @@ class Calls:
         self._usage_lock = threading.Lock()
         self.usage = {}
 
-    def check(self):
-        from .synthesis_records import authorize
-
-        with create_session_factory(self.engine).begin() as db:
-            from .synthesis_locks import lock_run
-
-            live = lock_run(db, self.run.run_id)
-            if not live or live.version != self.run.version:
-                raise BudgetError("执行版本已变化")
-            authorize(db, live, self.settings, self.job)
+    def check_policy(self):
         current = platform_policy(self.engine, self.settings)
         if (
             self.models != _platforms(current)
@@ -182,6 +179,18 @@ class Calls:
             )
         ):
             raise BudgetError("平台模型配置已变化")
+
+    def check(self):
+        from .synthesis_records import authorize
+
+        with create_session_factory(self.engine).begin() as db:
+            from .synthesis_locks import lock_run
+
+            live = lock_run(db, self.run.run_id)
+            if not live or live.version != self.run.version:
+                raise BudgetError("执行版本已变化")
+            authorize(db, live, self.settings, self.job)
+        self.check_policy()
 
     def preflight_request(self, model, stage, request):
         self.check()
@@ -222,6 +231,8 @@ class Calls:
                 token=self.token,
                 req_id=key,
                 settings=self.settings,
+                policy=self.policy,
+                check_policy=self.check_policy,
             )
             if self.active_key is not None or self.job is not None
             else None
@@ -241,10 +252,18 @@ class Calls:
         return result
 
     def invoke_request(self, model, stage, request, *, key, batches=0, admit=None):
+        from semantica_agent.core.errors import AppError
+
         try:
             length, reserve, byte_limit = self.preflight_request(model, stage, request)
         except BudgetError as exc:
             raise PreDispatchError(str(exc)) from exc
+        except AppError as exc:
+            if exc.code in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN") or exc.code.startswith(
+                "CREDENTIAL_"
+            ):
+                raise PreDispatchAppError(exc) from exc
+            raise
         timeout_seconds = self.settings.zone_a_migration_timeout_seconds
         ledger = Ledger(
             self.engine,
@@ -267,6 +286,7 @@ class Calls:
                     batches=batches,
                     fail_version=self.run.version,
                     admit=admit,
+                    wait_concurrency=True,
                 ) as timeout:
                     dispatched = True
                     self.dispatched = True
@@ -298,6 +318,13 @@ class Calls:
                     raise PreDispatchError(str(exc)) from exc
                 raise
             except InvalidResponse:
+                raise
+            except AppError as exc:
+                if not dispatched and (
+                    exc.code in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN")
+                    or exc.code.startswith("CREDENTIAL_")
+                ):
+                    raise PreDispatchAppError(exc) from exc
                 raise
             except BudgetError as exc:
                 if not dispatched:
