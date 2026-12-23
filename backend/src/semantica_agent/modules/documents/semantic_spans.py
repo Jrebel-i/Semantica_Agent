@@ -1,5 +1,13 @@
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
+from semantica_agent.semantic_audit.planning import (
+    SourceInterval,
+    bisect_codepoint_range,
+    bisect_items,
+    bisect_line_range,
+    verify_subdivision_disjoint,
+)
 from semantica_agent.semantic_audit.wire import EvidenceIndex
 
 from .batches import Piece, Record, _largest_fit
@@ -22,8 +30,25 @@ class SpanUnit:
     text: str
     lines: tuple[Record, ...]
 
-    def contains(self, start, end):
-        return self.start_line <= start <= end <= self.end_line
+    def contains(self, start, end, start_offset=None, end_offset=None):
+        if not self.start_line <= start <= end <= self.end_line:
+            return False
+        if start_offset is None and end_offset is None:
+            return self.start_offset is None
+        if start != end or start_offset is None or end_offset is None:
+            return False
+        base = self.start_offset or 0
+        return (
+            base
+            <= start_offset
+            < end_offset
+            <= base + len(self.lines[start - self.start_line]["text"])
+        )
+
+    def interval(self):
+        return SourceInterval(
+            self.source_id, self.start_line, self.end_line, self.start_offset, self.end_offset
+        )
 
     def wire(self):
         return dict(
@@ -35,6 +60,54 @@ class SpanUnit:
             end_offset=self.end_offset,
             text=self.text,
         )
+
+
+def subdivide_spans(spans: Sequence[SpanUnit]) -> tuple[list[SpanUnit], list[SpanUnit]] | None:
+    if halves := bisect_items(spans):
+        left, right = map(list, halves)
+    elif spans:
+        span = spans[0]
+
+        def child(side, rows):
+            return [
+                replace(
+                    span,
+                    source_id=f"{span.source_id}.{side}",
+                    lines=tuple(rows),
+                    start_line=rows[0]["line_no"],
+                    end_line=rows[-1]["line_no"],
+                    start_offset=rows[0].get("start_offset"),
+                    end_offset=rows[-1].get("end_offset"),
+                    text="\n".join(row["text"] for row in rows),
+                )
+            ]
+
+        if ranges := bisect_line_range(span.start_line, span.end_line):
+            cut = ranges[1][0] - span.start_line
+            left, right = child("L", span.lines[:cut]), child("R", span.lines[cut:])
+        else:
+            base = span.start_offset or 0
+            offsets = bisect_codepoint_range(base, base + len(span.text))
+            if not offsets:
+                return None
+            left, right = (
+                child(
+                    side,
+                    [
+                        dict(
+                            span.lines[0],
+                            start_offset=a,
+                            end_offset=b,
+                            text=span.text[a - base : b - base],
+                        )
+                    ],
+                )
+                for side, (a, b) in zip("LR", offsets, strict=True)
+            )
+    else:
+        return None
+    verify_subdivision_disjoint(*([s.interval() for s in group] for group in (spans, left, right)))
+    return left, right
 
 
 def _groups(lines):

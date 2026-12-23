@@ -11,7 +11,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import sqlglot
 from sqlglot import exp
@@ -603,9 +603,16 @@ class DualModelCallError(RuntimeError):
     """Structured stage-specific failure from Generate or Verify model calls."""
 
     def __init__(
-        self, *, stage: str, code: str, message: str, diagnostic: dict | None = None
+        self,
+        *,
+        stage: str,
+        code: str,
+        message: str,
+        diagnostic: dict | None = None,
+        capacity_reason: Literal["finish_length", "content_bytes", "wire_bytes"] | None = None,
     ) -> None:
         super().__init__(message)
+        self.capacity_reason = capacity_reason
         self.diagnostic = diagnostic
         self.stage = stage
         self.code = code
@@ -828,7 +835,10 @@ def serialize_semantic_request(
     payload: dict[str, Any],
     disable_thinking: bool = False,
     audit: bool = False,
+    execution: dict | None = None,
 ) -> bytes:
+    if execution is not None:
+        payload = dict(payload, execution=execution)
     body = dict(
         model=model,
         temperature=0,
@@ -866,6 +876,7 @@ class HttpPlatformDualModelClient:
         audit: bool = False,
         wire_limit: int | None = None,
         response_byte_limit: int | None = None,
+        execution: dict | None = None,
     ) -> dict[str, Any]:
         if response_byte_limit is None:
             response_byte_limit = (
@@ -882,6 +893,7 @@ class HttpPlatformDualModelClient:
             budget=budget,
             system_prompt=system_prompt,
             payload=payload,
+            execution=execution,
             disable_thinking=disable_thinking,
             audit=audit,
         )
@@ -932,13 +944,27 @@ class HttpPlatformDualModelClient:
     ):
         metrics = {}
 
-        def report(reason):
+        def report(reason, reported=None):
             if not semantic:
                 return None
-            payload = dict(stage=stage, call_id=call_id, model=model, reason_tag=reason, **metrics)
+            usage = metrics if reported is None else reported
+            payload = dict(stage=stage, call_id=call_id, model=model, reason_tag=reason, **usage)
             log = logger.info if reason == "ok" else logger.warning
             log("Semantic model response %s", format_diagnostic_fields(payload), extra=payload)
-            return {"reason": reason, "usage": metrics}
+            return {"reason": reason, "usage": usage}
+
+        def check_usage(usage, *, finish=None, content_bytes=None):
+            reported = extract_usage_metrics(
+                usage, finish_reason=finish, wire_bytes=len(raw_bytes), content_bytes=content_bytes
+            )
+            if reported.get("completion_tokens", 0) > max_tokens:
+                raise DualModelCallError(
+                    stage=stage,
+                    code="MODEL_USAGE_OVERRUN",
+                    diagnostic=report("usage_overrun", reported),
+                    message="网关报告的输出用量超过授权预留",
+                )
+            return reported
 
         endpoint = f"{base_url.rstrip('/')}/chat/completions"
         req = urllib.request.Request(
@@ -963,7 +989,14 @@ class HttpPlatformDualModelClient:
                 if semantic:
                     metrics = extract_usage_metrics(None, wire_bytes=len(raw_bytes))
                 if semantic and len(raw_bytes) > wire_limit:
+                    try:
+                        envelope = json.loads(raw_bytes.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        envelope = None
+                    if isinstance(envelope, dict):
+                        check_usage(envelope.get("usage"))
                     raise DualModelCallError(
+                        capacity_reason="wire_bytes",
                         diagnostic=report("output_limit:wire_bytes"),
                         stage=stage,
                         code="MIGRATION_MODEL_OUTPUT_LIMIT",
@@ -1007,7 +1040,9 @@ class HttpPlatformDualModelClient:
             usage = outer.get("usage") or {}
             choice = outer["choices"][0]
             finish = choice.get("finish_reason")
-            limited = finish == "length" or usage.get("completion_tokens", 0) > max_tokens
+            limited = finish == "length"
+            if not semantic:
+                limited = limited or usage.get("completion_tokens", 0) > max_tokens
             if semantic:
                 message = choice.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
@@ -1016,16 +1051,11 @@ class HttpPlatformDualModelClient:
                     try:
                         content_bytes = len(content.encode("utf-8"))
                     except UnicodeEncodeError:
-                        if not limited:
-                            raise
-                metrics = extract_usage_metrics(
-                    usage,
-                    finish_reason=finish,
-                    wire_bytes=len(raw_bytes),
-                    content_bytes=content_bytes,
-                )
+                        content_bytes = None
+                metrics = check_usage(usage, finish=finish, content_bytes=content_bytes)
             if limited:
                 raise DualModelCallError(
+                    capacity_reason="finish_length" if semantic else None,
                     diagnostic=report(
                         "output_limit:finish_reason_length"
                         if finish == "length"
@@ -1042,6 +1072,7 @@ class HttpPlatformDualModelClient:
                     raise ValueError("Invalid completion content")
                 if content_bytes > response_byte_limit:
                     raise DualModelCallError(
+                        capacity_reason="content_bytes",
                         diagnostic=report("output_limit:content_bytes"),
                         stage=stage,
                         code="MIGRATION_MODEL_OUTPUT_LIMIT",

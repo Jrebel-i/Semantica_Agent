@@ -1,4 +1,5 @@
 from collections import Counter
+from dataclasses import replace
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -243,7 +244,13 @@ def materialize_extract_v3(
             else (max((left, right), key=lambda ev: ev.start_line),)
         )
         if left.source_id.partition("_s")[0] != right.source_id.partition("_s")[0] or not any(
-            ev.source_id in rows and evidence.contains(ev.source_id, ev) for ev in owners
+            (
+                key == ev.source_id
+                or (question_evidence is not None and key.startswith(ev.source_id + "."))
+            )
+            and evidence.contains(key, replace(ev, source_id=key))
+            for ev in owners
+            for key in rows
         ):
             raise ValueError("FOREIGN_QUESTION_OWNER")
         item = Stage1BusinessQuestion(

@@ -124,6 +124,11 @@ class Settings(BaseSettings):
     synthesis_auto_continue: bool = False
     synthesis_max_continuations: int = Field(default=16, ge=0, le=64)
     stage1_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
+    stage1_max_model_calls_per_task: int = Field(default=1024, ge=1, le=100_000)
+    stage1_max_reserved_input_tokens: int = Field(default=16_000_000, ge=1024)
+    stage1_max_reserved_output_tokens: int = Field(default=4_000_000, ge=256)
+    stage1_max_model_calls_per_piece: int = Field(default=128, ge=1, le=10_000)
+    stage1_max_repair_calls_per_piece: int = Field(default=24, ge=1, le=1000)
     stage2_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
     platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)

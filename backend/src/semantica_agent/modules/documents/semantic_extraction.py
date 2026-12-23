@@ -149,22 +149,23 @@ class Stage1ExtractResponse(Record):
     def subset(self, spans):
         ids = {s.source_id for s in spans}
 
-        def included(line):
-            return any(s.contains(line, line) for s in spans)
+        def included(item):
+            return any(_contains(s, item) for s in spans)
 
         return Stage1ExtractResponse(
-            mentions=[m for m in self.mentions if included(m.start_line)],
-            candidates=[c for c in self.candidates if included(c.start_line)],
-            source_coverage=[r for r in self.source_coverage if r.source_id in ids],
+            mentions=[m for m in self.mentions if included(m)],
+            candidates=[c for c in self.candidates if included(c)],
+            source_coverage=[r for r in self.source_coverage if r.source_id in ids and included(r)],
             unresolved_items=[r for r in self.unresolved_items if r.source_id in ids],
             business_questions=[
                 q
                 for q in self.business_questions
-                if included(q.left_line) and included(q.right_line)
+                if all(any(s.contains(n, n) for s in spans) for n in (q.left_line, q.right_line))
             ],
         )
 
     def merge(self, patch):
+        _validate_ownership(self.source_coverage + patch.source_coverage)
         if (
             len({m.mention_id for m in patch.mentions}) != len(patch.mentions)
             or len({c.candidate_id for c in patch.candidates}) != len(patch.candidates)
@@ -227,6 +228,7 @@ class Stage1ExtractResponse(Record):
     def validate_sources(self, spans, *, question_spans=None):
         if len({q.question_id for q in self.business_questions}) != len(self.business_questions):
             raise ValueError("业务问题编号重复")
+        _validate_ownership(spans)
         by_id = {s.source_id: s for s in spans}
         coverage = index_sources(self.source_coverage, by_id)
         mentions = {m.mention_id: m for m in self.mentions}
@@ -364,7 +366,34 @@ class Stage1ExtractResponse(Record):
         return result
 
 
+def _validate_ownership(spans):
+    if len({s.source_id for s in spans}) != len(spans):
+        raise ValueError("重复来源")
+    ordered = sorted(spans, key=lambda s: (s.start_line, s.start_offset or 0))
+    for left, right in zip(ordered, ordered[1:], strict=False):
+        if left.end_line > right.start_line or (
+            left.end_line == right.start_line
+            and (
+                left.end_offset is None
+                or right.start_offset is None
+                or left.end_offset > right.start_offset
+            )
+        ):
+            raise ValueError("来源范围重叠")
+
+
+def _contains(span, item):
+    return span.contains(item.start_line, item.end_line, item.start_offset, item.end_offset)
+
+
 def _anchored(item, span):
+    if not _contains(span, item):
+        raise ValueError("锚点越界")
+    if item.start_offset is not None:
+        base = span.start_offset or 0
+        return span.lines[item.start_line - span.start_line]["text"][
+            item.start_offset - base : item.end_offset - base
+        ]
     return "\n".join(
         r["text"] for r in span.lines if item.start_line <= r["line_no"] <= item.end_line
     )
@@ -472,7 +501,7 @@ def safe_question(question, private, *, tokens=()):
 
 def _owner(item, spans):
     for s in spans:
-        if s.contains(item.start_line, item.end_line):
+        if _contains(s, item):
             return s
     raise ValueError("锚点越界")
 
@@ -487,11 +516,7 @@ def _anchor(item, span):
         valid_section_ids={span.section_id},
         default_section_id=span.section_id,
     )
-    if (
-        errors
-        or item.section_id != span.section_id
-        or (item.start_offset, item.end_offset) != (span.start_offset, span.end_offset)
-    ):
+    if errors or item.section_id != span.section_id or not _contains(span, item):
         raise ValueError("锚点无效")
 
 

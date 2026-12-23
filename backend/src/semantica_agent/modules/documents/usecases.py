@@ -70,6 +70,7 @@ from .checkpoints import (
     Checkpoints,
     Superseded,
     latest_migration_call,
+    stage1_limits,
 )
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
@@ -1480,6 +1481,13 @@ def retry_zone_a_migration_task(
             )
         if task.stale_ignored:
             raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
+        if not uncertain and task.error_code in {
+            "MODEL_USAGE_OVERRUN",
+            "MIGRATION_BUDGET_EXHAUSTED",
+        }:
+            raise AppError(
+                status_code=409, code="TASK_NOT_RETRYABLE", message="迁移用量超限，当前计划已终止"
+            )
         window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
         semantic_replan_error = task.status == "failed" and task.error_code in {
             "MODEL_WINDOW_EXCEEDED",
@@ -2111,7 +2119,9 @@ def execute_zone_a_migration_task(
                     content_sha256,
                     project_type,
                 )
-                checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
+                checkpoints = Checkpoints(
+                    session_factory, task_id, attempt, digest, limits=stage1_limits(settings)
+                )
                 outcome = semantic_migration.run_stage1_semantic_v3(
                     checkpoints,
                     migration_client,

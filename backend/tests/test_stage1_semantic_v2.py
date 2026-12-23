@@ -475,7 +475,9 @@ def test_knowledge_receipt_replays_block_without_physical_keys(env, monkeypatch,
         )
         encoded = call.response_json
         assert "proposed_column" not in encoded and "secret" not in encoded
-        assert json.loads(encoded)["_blocked_mappings"] == [["p1_s1", 0, ["column"]]]
+        saved = json.loads(encoded)
+        assert saved["kind"] == "success"
+        assert saved["answer"]["_blocked_mappings"] == [["p1_s1", 0, ["column"]]]
         cid = call.call_id
     assert client.post(url).json()["data"]["stage"] == "verify_warning"
     assert len(g.calls) == count and len(observed) == 2 and observed[0] == observed[1]
@@ -791,9 +793,9 @@ def test_missing_budget_fails_before_network(env):
 
 def test_dense_wave_utf8_limit(env):
     run(env, "\n\n".join("字" * 500 for _ in range(4)))
-    for prefix in ("inventory_", "audit_"):
+    for prefix, sizes in (("inventory_", [4]), ("audit_", [3, 1])):
         groups = [p["sources"] for stage, _, p in env[2].calls if stage.startswith(prefix)]
-        assert [len(group) for group in groups] == [2, 2]
+        assert [len(group) for group in groups] == sizes
 
 
 def test_paraphrase_and_smaller_waves(env):
@@ -1270,7 +1272,7 @@ def test_cross_piece_budget_and_shared_evidence(env):
     task, _ = run(env, "\n\n".join(texts))
     assert task["stage"] == "staged_candidate", task
     waves = [(stage, p) for stage, _, p in g.calls if stage.startswith("cross_piece_audit")]
-    assert len(waves) > 1 and waves[0][0] == "cross_piece_audit_w1"
+    assert [stage for stage, _ in waves] == [f"cross_piece_audit_w{i}" for i in range(16, 26)]
     assert {
         t
         for _, p in waves
@@ -1384,7 +1386,7 @@ def test_wire(monkeypatch, audit, disable):
             for raw in ("```json\n{}\n```", '{"sources":[],"sources":[]}', '{"value":NaN}')
         ],
         (b'{"choices":[{"finish_reason":"length"}]}', "OUTPUT_LIMIT"),
-        (b'{"choices":[{}],"usage":{"completion_tokens":4001}}', "OUTPUT_LIMIT"),
+        (b'{"choices":[{}],"usage":{"completion_tokens":4001}}', "MODEL_USAGE_OVERRUN"),
     ],
 )
 def test_wire_errors(monkeypatch, response, code):
@@ -1406,7 +1408,7 @@ def test_wire_errors(monkeypatch, response, code):
             payload={},
             audit=True,
         )
-    assert error.value.code == "MIGRATION_MODEL_" + code
+    assert error.value.code == (code if code.startswith("MODEL_") else "MIGRATION_MODEL_" + code)
 
 
 @pytest.mark.parametrize("wire,content", [(32, 1024), (1024, 10)])
@@ -1486,8 +1488,11 @@ def test_validation_diagnostics_survive_retry(env):
         first, last = db.scalars(select(ZoneAMigrationCall).order_by(ZoneAMigrationCall.created_at))
         diagnostic = {"reason": "schema:literal_error:sources.claims.type"}
         marker = {"invalid_response_retry_attempt": task["attempt_count"]}
-        assert json.loads(first.response_json) == {**marker, "diagnostic": diagnostic}
-        assert json.loads(last.response_json) == {"diagnostic": diagnostic}
+        retry, terminal = json.loads(first.response_json), json.loads(last.response_json)
+        assert retry["kind"] == "validation_retry" and terminal["kind"] == "terminal"
+        assert retry["diagnostic"] == terminal["diagnostic"] == diagnostic
+        assert marker.items() <= retry.items()
+        assert retry["accounting"] == terminal["accounting"]
         checks = Checkpoints(None, first.task_id, task["attempt_count"], "")
         for extra in ({}, {"diagnostic": diagnostic}):
             first.response_json = json.dumps({**marker, **extra})
@@ -1540,7 +1545,11 @@ def test_persist_output_limit_diagnostics(env, monkeypatch, semantic_logs, limit
         raw += b" " * (2 * BUDGET.response_byte_limit)
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: BytesIO(raw))
     task, _ = run(env, "private document fragment")
-    assert task["error_code"] == "MIGRATION_MODEL_OUTPUT_LIMIT"
+    overrun = limit == "completion_tokens"
+    reason = "usage_overrun" if overrun else f"output_limit:{limit}"
+    assert task["error_code"] == (
+        "MODEL_USAGE_OVERRUN" if overrun else "MIGRATION_MODEL_OUTPUT_LIMIT"
+    )
     with Session(client.app.state.engine) as db:
         call = db.scalars(select(ZoneAMigrationCall)).one()
         assert call.state == "failed" and call.error_code == task["error_code"]
@@ -1556,15 +1565,17 @@ def test_persist_output_limit_diagnostics(env, monkeypatch, semantic_logs, limit
                 reasoning_tokens=2,
             )
         )
-        assert call.response_json and json.loads(call.response_json) == {
-            "diagnostic": {"reason": f"output_limit:{limit}", "usage": metrics}
-        }
+        saved = json.loads(call.response_json)
+        assert saved["_checkpoint"] == "stage1-call-v3" and saved["kind"] == "terminal"
+        assert saved["accounting"]["input_upper"] > 0
+        assert saved["accounting"]["output_reserved"] == BUDGET.output
+        assert saved["diagnostic"] == {"reason": reason, "usage": metrics}
         (event,) = [r for r in semantic_logs.records if getattr(r, "call_id", None) == call.call_id]
         rendered = event.getMessage()
-        assert f"reason_tag=output_limit:{limit}" in rendered
+        assert f"reason_tag={reason}" in rendered
         assert f"call_id={call.call_id}" in rendered
         assert f"model={call.model_name}" in rendered
-        assert event.reason_tag == f"output_limit:{limit}" and event.model == call.model_name
+        assert event.reason_tag == reason and event.model == call.model_name
         assert metrics.items() <= vars(event).items()
         assert "private" not in rendered and "private" not in str(vars(event))
 
@@ -1645,9 +1656,9 @@ def test_json_allowance_survives_restart(env, monkeypatch):
     assert task["error_code"] == "MIGRATION_MODEL_INVALID_JSON"
     with Session(client.app.state.engine) as db:
         row = db.scalar(select(ZoneAMigrationCall).filter_by(state="failed"))
-        assert json.loads(row.response_json) == dict(
-            invalid_json_retry_attempt=task["attempt_count"]
-        )
+        saved = json.loads(row.response_json)
+        assert saved["invalid_json_retry_attempt"] == task["attempt_count"]
+        assert saved["kind"] == "validation_retry" and saved["accounting"]["input_upper"] > 0
 
 
 @pytest.mark.parametrize("state", ["unknown", "sent", "succeeded", "succeeded_without_id"])
