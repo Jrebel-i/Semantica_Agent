@@ -645,6 +645,7 @@ def test_raw_knowledge_wire_rejects_forged_metadata_and_strips_any_physical_key(
     cleaned = _knowledge_receipt(raw, set())
     assert "proposed_column" in raw["sources"][0]["candidates"][0]
     assert cleaned.pop("_blocked_mappings") == [["p1_s1", 0, ["column", "predicate", "table_ref"]]]
+    assert cleaned.pop("_redaction_tokens")
     KnowledgeExtractWireV3.model_validate(cleaned)
 
 

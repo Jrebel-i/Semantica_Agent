@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 DefectSeverity = Literal["SUBSTANTIVE", "ADVISORY"]
 SubstantiveDefectCode = Literal[
@@ -77,6 +77,7 @@ class ObligationDisposition(Record):
 
 
 class AuditDefect(Record):
+    _binding: tuple[str, str, str, tuple[str, ...]] | None = PrivateAttr(default=None)
     code: SubstantiveDefectCode | AdvisoryDefectCode
     severity: DefectSeverity
     quote: Text | None = None

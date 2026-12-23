@@ -549,7 +549,13 @@ class Replies:
             self.cross.add(model)
             return dict(verdict="PASS")
         spans = fixture_spans(payload)
-        if stage in ("extract", "repair"):
+        if stage == "repair":
+            return dict(
+                patches=[
+                    dict(source_id=t["source_id"], target_ids=[t["id"]]) for t in payload["targets"]
+                ]
+            )
+        if stage == "extract":
             return compact_extract(self.extract(spans))
         if stage.startswith("inventory"):
             assert set(payload) == {"sources", "context"}

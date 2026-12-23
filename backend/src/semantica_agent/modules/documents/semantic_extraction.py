@@ -75,6 +75,10 @@ class Stage1Mention(Range):
 
     def verified(self):
         data = self.model_dump(exclude={"mention_id", "conditions", "exceptions"})
+        return dict(data, source_authority=None, claim_sha256=self.claim_digest(data))
+
+    @staticmethod
+    def claim_digest(data):
         keys = (
             "section_id",
             "start_line",
@@ -85,10 +89,9 @@ class Stage1Mention(Range):
             "triage_category",
             "summary_claim",
         )
-        digest = sha256(
+        return sha256(
             json.dumps({k: data[k] for k in keys}, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        return dict(data, source_authority=None, claim_sha256=digest)
 
 
 class Stage1Candidate(Range):
@@ -110,6 +113,7 @@ class Stage1SpanCoverage(Range):
 
 
 class Stage1UnresolvedItem(Record):
+    _item_id: str | None = PrivateAttr(default=None)
     source_id: Key
     reason: Text
 
@@ -162,6 +166,57 @@ class Stage1ExtractResponse(Record):
                 for q in self.business_questions
                 if all(any(s.contains(n, n) for s in spans) for n in (q.left_line, q.right_line))
             ],
+        )
+
+    def unresolved_index(self):
+        result = {}
+        for item in self.unresolved_items:
+            digest = sha256(item.model_dump_json().encode()).hexdigest()
+            key = item._item_id or digest
+            ordinal = 0
+            while key in result:
+                ordinal += 1
+                key = f"{digest}:{ordinal}"
+            result[key] = item
+        return result
+
+    def rebuild_coverage(self, span, resolution, reason, resolved_ids):
+        key = span.source_id
+        i = next(i for i, r in enumerate(self.source_coverage) if r.source_id == key)
+        row = self.source_coverage[i]
+        ids = [m.mention_id for m in self.mentions if _contains(span, m)]
+        if resolution in ("EXTRACTED", "SKIPPED_NON_SEMANTIC"):
+            remaining = []
+            for uid, item in self.unresolved_index().items():
+                if uid not in resolved_ids:
+                    retained = item.model_copy()
+                    retained._item_id = uid
+                    remaining.append(retained)
+            self.unresolved_items = remaining
+        if resolution == "UNRESOLVED":
+            item = Stage1UnresolvedItem(source_id=key, reason=reason)
+            if not any(u.source_id == key and u.reason == reason for u in self.unresolved_items):
+                self.unresolved_items.append(item)
+        pending = any(u.source_id == key for u in self.unresolved_items)
+        disposition = row.disposition if resolution == "KEEP" else resolution
+        skip = (
+            row.skip_reason
+            if resolution == "KEEP"
+            else reason
+            if disposition == "SKIPPED_NON_SEMANTIC"
+            else None
+        )
+        if disposition == "SKIPPED_NON_SEMANTIC" and (
+            pending or ids or not skip or any(_contains(span, c) for c in self.candidates)
+        ):
+            raise ValueError("INVALID_SKIP")
+        if disposition == "EXTRACTED":
+            if not ids:
+                raise ValueError("MISSING_CLAIMS")
+            if pending:
+                disposition = "UNRESOLVED"
+        self.source_coverage[i] = Stage1SpanCoverage(
+            **dict(row.model_dump(), mention_ids=ids, disposition=disposition, skip_reason=skip)
         )
 
     def merge(self, patch):
@@ -275,7 +330,7 @@ class Stage1ExtractResponse(Record):
             ):
                 raise ValueError("业务问题缺少有效证据")
 
-    def sanitize(self, spans, project_type, *, tokens=()):
+    def sanitize(self, spans, project_type, *, tokens=(), question_owners=None, legacy=False):
         candidates, blocked, private = [], [], set()
         for c in self.candidates:
             span = _owner(c, spans)
@@ -288,10 +343,13 @@ class Stage1ExtractResponse(Record):
                 and (
                     project_type == "knowledge_only"
                     or not data[k].strip()
-                    or not _matches(data[k], text, identifier=k != "proposed_predicate")
+                    or not _matches(
+                        data[k], text, identifier=k != "proposed_predicate", legacy=legacy
+                    )
                 )
             ]
             if rejected:
+                c._blocked_fields = tuple(rejected)
                 for k in MAPPING_FIELDS:
                     value = data.pop(k, None)
                     if value and value.strip():
@@ -307,29 +365,38 @@ class Stage1ExtractResponse(Record):
                 )
             candidates.append(data)
         safe = []
+        if private and not legacy:
+            tokens = [*tokens, redaction_tokens("0" * 16, private)]
         for q in self.business_questions:
-            if safe_question(q.model_dump(), private, tokens=tokens):
+            if safe_question(
+                q.model_dump(), private if legacy else (), tokens=tokens, legacy=legacy
+            ):
                 safe.append(q)
                 continue
-            span = next((s for s in spans if s.contains(q.left_line, q.left_line)), spans[0])
+            source_id = (question_owners or {}).get(q.question_id)
+            if not source_id:
+                span = next((s for s in spans if s.contains(q.left_line, q.left_line)), spans[0])
+                source_id = span.source_id
             blocked.append(
                 dict(
                     code="FABRICATED_MAPPING_BLOCKED",
-                    source_id=span.source_id,
+                    source_id=source_id,
                     message="业务问题包含未确认的物理信息，已拦截",
                 )
             )
         self.business_questions = safe
         return candidates, blocked, private
 
-    def deterministic(self, spans):
+    def deterministic(self, spans, *, legacy=False):
         result = {s.source_id: [] for s in spans}
         mentions = {m.mention_id: m for m in self.mentions}
         for item in self.unresolved_items:
             result[item.source_id].append(defect("UNRESOLVED_REFERENCE", detail=item.reason))
         for row in self.source_coverage:
             errors = result[row.source_id]
-            if row.disposition == "UNRESOLVED":
+            if row.disposition == "UNRESOLVED" and (
+                legacy or not any(u.source_id == row.source_id for u in self.unresolved_items)
+            ):
                 errors.append(defect("UNRESOLVED_REFERENCE"))
             claims = [mentions[mid] for mid in row.mention_ids]
             for m in claims:
@@ -360,9 +427,17 @@ class Stage1ExtractResponse(Record):
                 if m.triage_category == "DISCUSSION_OR_TEMPORAL" and not (
                     (m.effective_from or "").strip() and m.applicable_scope.strip()
                 ):
-                    errors.append(defect("TEMPORAL_DRIFT", detail="TEMPORAL_OR_SCOPE_AMBIGUOUS"))
+                    errors.append(
+                        defect(
+                            "TEMPORAL_DRIFT",
+                            claim_id=None if legacy else m.mention_id,
+                            detail="TEMPORAL_OR_SCOPE_AMBIGUOUS",
+                        )
+                    )
                 if m.unresolved_terms:
-                    errors.append(defect("UNRESOLVED_REFERENCE"))
+                    errors.append(
+                        defect("UNRESOLVED_REFERENCE", claim_id=None if legacy else m.mention_id)
+                    )
         return result
 
 
@@ -403,45 +478,86 @@ def _fold(value):
     return normalize("NFKC", value).casefold()
 
 
-def _matches(value, text, *, identifier=False):
+_STANDALONE_NUMBER = re.compile(r"(?:^|[^a-z0-9_])(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_LEADING_NUMBER = re.compile(r"^[+-]?(?:\d|\.\d)")
+_TRAILING_EXP = re.compile(r"(?:^|[^a-z0-9_])(?:\d+(?:\.\d*)?|\.\d+)[eE]$")
+
+
+def _matches(value, text, *, identifier=False, legacy=False):
     v = _fold(value).strip()
     if not v:
         return False
+    return _grounding_pattern(v, identifier, legacy=legacy).search(text) is not None
+
+
+def _grounding_pattern(v, identifier, *, legacy=False):
     prefix = suffix = ""
     if identifier:
         prefix, suffix = r"(?<![a-z0-9_])", r"(?![a-z0-9_])"
     else:
         if v[0] in "=<>!":
             prefix = r"(?<![=<>!])"
+        elif not legacy and _LEADING_NUMBER.match(v):
+            prefix = r"(?<![a-z0-9_.+-])"
+        elif not legacy and v[0] == ".":
+            prefix = r"(?<![a-z0-9_.])"
         elif re.match(r"[a-z0-9_]", v[0]):
             prefix = r"(?<![a-z0-9_.])"
-        if v[-1].isdigit():
-            suffix = r"(?![0-9.eE])"
+        if v[-1].isdigit() if legacy else _STANDALONE_NUMBER.search(v):
+            suffix = r"(?![0-9.eE])" if legacy else r"(?![a-z0-9_.])"
+        elif not legacy and _TRAILING_EXP.search(v):
+            suffix = r"(?![a-z0-9_.]|[+-]\d)"
+        elif not legacy and v[-1] == ".":
+            suffix = r"(?![a-z0-9_.])"
         elif re.match(r"[a-z0-9_]", v[-1]):
-            suffix = r"(?![a-z0-9_])"
+            suffix = r"(?![a-z0-9_])" if legacy else r"(?![a-z0-9_]|\.[a-z0-9_])"
         elif v[-1] in "=<>!":
             suffix = r"(?![=<>!])"
-    return re.search(prefix + re.escape(v) + suffix, text) is not None
+        elif not legacy and v[-1] in "+-":
+            suffix = r"(?![0-9.+-])"
+    return re.compile(prefix + re.escape(v) + suffix)
+
+
+def _disclosure_pattern(v):
+    prefix = suffix = ""
+    if v[0] in "=<>!":
+        prefix = r"(?<![=<>!])"
+    elif v[0].isdigit():
+        prefix = r"(?<![a-z0-9_])(?<!\d\.)"
+    elif re.match(r"[a-z_]", v[0]):
+        prefix = r"(?<![a-z0-9_])"
+    if _STANDALONE_NUMBER.search(v):
+        suffix = r"(?![0-9])" if re.search(r"[eE][+-]?\d+$", v) else r"(?![0-9]|\.\d|[eE][+-]?\d)"
+    elif re.match(r"[a-z0-9_]", v[-1]):
+        suffix = r"(?![a-z0-9_])"
+    elif v[-1] in "=<>!":
+        suffix = r"(?![=<>!])"
+    return re.compile(prefix + re.escape(v) + suffix)
 
 
 def _token_hash(salt: str, token: str) -> str:
-    return sha256(f"{salt}:{token}".encode()).hexdigest()[:32]
+    return sha256(f"{salt}:{token}".encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
 
 def _is_ident_char(ch: str) -> bool:
     return ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "_"
 
 
-def redaction_tokens(salt: str, values: set[str]) -> list:
+def redaction_tokens(salt: str, values: set[str], *, legacy: bool = False) -> list:
     entries = set()
     for raw in values:
         folded = _fold(raw).strip()
         if not folded:
             continue
         collapsed = " ".join(folded.split())
-        kind = -1 if re.fullmatch(r"[a-z0-9_]+", collapsed) else len(collapsed)
+        numeric = (
+            False
+            if legacy
+            else bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?", collapsed))
+        )
+        kind = -1 if not numeric and re.fullmatch(r"[a-z0-9_]+", collapsed) else len(collapsed)
         entries.add((kind, len(collapsed), _token_hash(salt, collapsed)))
-        if "." in collapsed:
+        if not numeric and "." in collapsed:
             for part in collapsed.split("."):
                 part = part.strip()
                 if len(part) >= 2:
@@ -450,18 +566,24 @@ def redaction_tokens(salt: str, values: set[str]) -> list:
     return [salt, sorted([kind, length, digest] for kind, length, digest in entries)]
 
 
-def _disclosed_by_tokens(folded: str, token_sets) -> bool:
+def _disclosed_by_tokens(
+    folded: str, token_sets, *, grounding: bool = False, legacy: bool = False
+) -> bool:
     if not token_sets:
         return False
     compact = " ".join(folded.split())
+    matcher = (lambda v: _grounding_pattern(v, False)) if grounding else _disclosure_pattern
+    texts = (folded,) if grounding else (folded, compact)
     for salt, entries in token_sets:
         ident_by_len: dict[int, set[str]] = {}
         raw_by_len: dict[int, set[str]] = {}
         for kind, length, digest in entries:
             if length <= 0:
                 continue
-            (ident_by_len if kind < 0 else raw_by_len).setdefault(length, set()).add(digest)
-        for text in (folded, compact):
+            (ident_by_len if kind < 0 and not grounding else raw_by_len).setdefault(
+                length, set()
+            ).add(digest)
+        for text in texts:
             n = len(text)
             for length, digests in ident_by_len.items():
                 if length > n:
@@ -476,24 +598,59 @@ def _disclosed_by_tokens(folded: str, token_sets) -> bool:
                 if length > n:
                     continue
                 for i in range(n - length + 1):
-                    if _token_hash(salt, text[i : i + length]) in digests:
+                    value = text[i : i + length]
+                    if _token_hash(salt, value) in digests and (
+                        legacy or matcher(value).match(text, i)
+                    ):
                         return True
     return False
 
 
-def disclosed(text, private, *, tokens=()):
+def filter_grounded_tokens(folded: str, token_sets) -> list:
+    if not token_sets:
+        return []
+    n = len(folded)
+    result = []
+    for salt, entries in token_sets:
+        by_len: dict[int, set[str]] = {}
+        for _, length, digest in entries:
+            if 0 < length <= n:
+                by_len.setdefault(length, set()).add(digest)
+        grounded: set[tuple[int, str]] = set()
+        for length, digests in by_len.items():
+            for i in range(n - length + 1):
+                value = folded[i : i + length]
+                digest = _token_hash(salt, value)
+                if digest in digests and _grounding_pattern(value, False).match(folded, i):
+                    grounded.add((length, digest))
+        kept = [e for e in entries if (e[1], e[2]) not in grounded]
+        if kept:
+            result.append([salt, kept])
+    return result
+
+
+def disclosed(text, private, *, tokens=(), legacy=False):
     folded = _fold(text)
     compact = " ".join(folded.split())
-    return (
-        bool(_PHYSICAL_CHECK.search(compact))
-        or any(_matches(v, folded, identifier=True) or _matches(v, folded) for v in private)
-        or _disclosed_by_tokens(folded, tokens)
-    )
+    if legacy:
+        return (
+            bool(_PHYSICAL_CHECK.search(compact))
+            or any(
+                _matches(v, folded, identifier=True, legacy=True)
+                or _matches(v, folded, legacy=True)
+                for v in private
+            )
+            or _disclosed_by_tokens(folded, tokens, legacy=True)
+        )
+    if private:
+        tokens = [*tokens, redaction_tokens("0" * 16, private)]
+    return bool(_PHYSICAL_CHECK.search(compact)) or _disclosed_by_tokens(folded, tokens)
 
 
-def safe_question(question, private, *, tokens=()):
+def safe_question(question, private, *, tokens=(), legacy=False):
     return not any(
-        question[k] == REDACTED_MAPPING or disclosed(question[k], private, tokens=tokens)
+        (question[k] == REDACTED_MAPPING if legacy else REDACTED_MAPPING in _fold(question[k]))
+        or disclosed(question[k], private, tokens=tokens, legacy=legacy)
         for k in ("question", "impact", "left_quote", "right_quote", "first", "second")
         if k in question
     )
@@ -669,20 +826,18 @@ def _negation_preserved(src, linked):
     )
 
 
-def trace_defects(inventory, vote, claims, *, evidence_by_id=None):
+def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, legacy=False):
     obligations = {o.id: o for o in inventory.obligations}
 
     def anchor(oid):
         return evidence_by_id[oid] if evidence_by_id is not None else obligations[oid].source_span
 
-    for d in vote.dispositions:
-        if d.disposition != "COVERED":
-            continue
+    def check(d):
         o = obligations[d.obligation_id]
         linked = [claims[k] for k in d.claim_ids]
         if not linked:
             yield defect("MISSING_OBLIGATION", quote=o.source_span)
-            continue
+            return
         if o.kind in {
             "FORMULA",
             "EXCEPTION",
@@ -755,7 +910,10 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None):
         )
         if o.kind == "FORMULA" and (
             not _operators(expression) <= _operators(text)
-            or (not _matches(expression, _fold(text)) and _operand_drift(expression, text))
+            or (
+                not _matches(expression, _fold(text), legacy=legacy)
+                and _operand_drift(expression, text)
+            )
         ):
             yield defect("FORMULA_OR_UNIT_DRIFT", quote=o.source_span)
         if (
@@ -765,7 +923,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None):
         ) and not _negation_preserved(lit_norm or src, linked):
             yield defect("NEGATION_INVERSION", quote=o.source_span)
         if o.kind in {"CONDITION", "FILTER"} and not lit_vals:
-            if literal and not _matches(lit_norm, _fold(local_text)):
+            if literal and not _matches(lit_norm, _fold(local_text), legacy=legacy):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
             elif not literal and _condition_omitted(original, local_text, related_text, linked):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
@@ -789,3 +947,10 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None):
         else:
             yield from structured_defects(src, text)
             yield from structured_defects(original, related_text, intervals=intervals or None)
+
+    for d in vote.dispositions:
+        if d.disposition == "COVERED":
+            for item in check(d):
+                if role:
+                    item._binding = (role, vote.source_id, d.obligation_id, tuple(d.claim_ids))
+                yield item

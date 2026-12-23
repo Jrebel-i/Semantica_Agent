@@ -1661,7 +1661,8 @@ def retry_zone_a_migration_task(
                 "verify_warning",
             }:
                 batch.stage = "generated" if batch.generated_json else "pending"
-                batch.verified_json = None
+                if frozen_protocol == "legacy":
+                    batch.verified_json = None
         if uncertain:
             _record_audit(
                 session,
@@ -1951,6 +1952,8 @@ def execute_zone_a_migration_task(
             message="Platform model gateway base_url must be configured by admin before migration",
         )
 
+    checkpoints = None
+
     def legacy_generate(source):
         nonlocal number
         models, plan, recover = batches.migration_plan(
@@ -2093,56 +2096,23 @@ def execute_zone_a_migration_task(
         return source, pieces, generate, results, generated_payload, raw_verify, warning_batches
 
     number = None
-    try:
-        if protocol == STAGE1_PROTOCOL_V2:
-            semantic_v2_compat.replay_v2(
-                Checkpoints(session_factory, task_id, attempt, frozen_digest)
-            )
-        if not isinstance(parser_warnings, list) or not all(
-            isinstance(w, dict) for w in parser_warnings
+
+    def _persist_failure(exc, *, allow_redact=True):
+        if (
+            allow_redact
+            and checkpoints
+            and isinstance(exc, DualModelCallError)
+            and exc.code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
         ):
-            raise DualModelCallError(
-                stage="plan", code="SOURCE_INCOMPLETE", message="解析器状态不完整"
-            )
-        if "\n".join(line["text"] for line in raw_lines) != normalized_text:
-            raise DualModelCallError(
-                stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
-            )
-        if semantic:
-            if protocol == STAGE1_PROTOCOL_V3:
-                pieces, digest = semantic_migration.prepare_plan(
-                    settings,
-                    policy,
-                    raw_lines,
-                    raw_sections,
-                    parser_version,
-                    content_sha256,
-                    project_type,
-                )
-                checkpoints = Checkpoints(
-                    session_factory, task_id, attempt, digest, limits=stage1_limits(settings)
-                )
-                outcome = semantic_migration.run_stage1_semantic_v3(
-                    checkpoints,
-                    migration_client,
-                    policy,
-                    pieces,
-                    project_type,
-                    raw_lines,
-                    parser_warnings,
-                    version_id=version_id,
-                )
-            else:
-                raise DualModelCallError(
-                    stage="plan", code="BATCH_PLAN_CHANGED", message="冻结协议无效，请重新规划"
-                )
-            generated_payload, audited, warning_batches, pieces, policy = outcome
-            ver_model = ",".join(v.model for v in policy.verifiers)[:128]
-        else:
-            source, pieces, generate, results, generated_payload, raw_verify, warning_batches = (
-                legacy_generate(source)
-            )
-    except (DualModelCallError, Superseded) as exc:
+            try:
+                checkpoints.prepare_final_redaction()
+            except DualModelCallError as redact_exc:
+                if not getattr(redact_exc, "call_id", None):
+                    redact_exc.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+                        checkpoints, "last_success_id", None
+                    )
+                return _persist_failure(redact_exc, allow_redact=False)
+        redact_failure = None
         with session_factory() as session:
             _require_zone_a_project(session, project_id, require_writable=True)
             row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
@@ -2184,25 +2154,94 @@ def execute_zone_a_migration_task(
                 )
             ):
                 return _serialize_task(row, timeout_seconds=timeout_seconds)
-            row.status = row.stage = "failed"
-            row.failure_stage = exc.stage[:32]
-            row.error_code = exc.code
-            if historical_unknown:
-                row.outstanding_call_id = exc_call_id
-            elif exc.code != "MODEL_RESULT_UNKNOWN":
-                row.outstanding_call_id = None
-            row.error_detail = exc.message
-            row.updated_at = _utc_now(now)
-            number = getattr(exc, "batch_number", number)
-            if number and 1 <= number <= len(row.batches):
-                row.batches[number - 1].stage = f"{exc.stage[:25]}_failed"
-            version = session.get(ZoneADocumentVersion, version_id)
-            doc = session.get(ZoneADocument, doc_id, with_for_update=True)
-            version.migration_status = "failed"
-            if doc.latest_version_id == version_id:
-                doc.migration_status = "failed"
-            session.commit()
-            return _serialize_task(row, timeout_seconds=timeout_seconds)
+            if (
+                allow_redact
+                and checkpoints
+                and exc.code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+            ):
+                try:
+                    checkpoints.apply_final_redaction(session)
+                except DualModelCallError as redact_exc:
+                    session.rollback()
+                    redact_failure = redact_exc
+            if redact_failure is None:
+                row.status = row.stage = "failed"
+                row.failure_stage = exc.stage[:32]
+                row.error_code = exc.code
+                if historical_unknown:
+                    row.outstanding_call_id = exc_call_id
+                elif exc.code != "MODEL_RESULT_UNKNOWN":
+                    row.outstanding_call_id = None
+                row.error_detail = exc.message
+                row.updated_at = _utc_now(now)
+                batch_no = getattr(exc, "batch_number", number)
+                if batch_no and 1 <= batch_no <= len(row.batches):
+                    row.batches[batch_no - 1].stage = f"{exc.stage[:25]}_failed"
+                version = session.get(ZoneADocumentVersion, version_id)
+                doc = session.get(ZoneADocument, doc_id, with_for_update=True)
+                version.migration_status = "failed"
+                if doc.latest_version_id == version_id:
+                    doc.migration_status = "failed"
+                session.commit()
+                return _serialize_task(row, timeout_seconds=timeout_seconds)
+        if not getattr(redact_failure, "call_id", None) and checkpoints:
+            redact_failure.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+                checkpoints, "last_success_id", None
+            )
+        return _persist_failure(redact_failure, allow_redact=False)
+
+    try:
+        if protocol == STAGE1_PROTOCOL_V2:
+            semantic_v2_compat.replay_v2(
+                Checkpoints(session_factory, task_id, attempt, frozen_digest)
+            )
+        if not isinstance(parser_warnings, list) or not all(
+            isinstance(w, dict) for w in parser_warnings
+        ):
+            raise DualModelCallError(
+                stage="plan", code="SOURCE_INCOMPLETE", message="解析器状态不完整"
+            )
+        if "\n".join(line["text"] for line in raw_lines) != normalized_text:
+            raise DualModelCallError(
+                stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
+            )
+        if semantic:
+            if protocol == STAGE1_PROTOCOL_V3:
+                pieces, digest = semantic_migration.prepare_plan(
+                    settings,
+                    policy,
+                    raw_lines,
+                    raw_sections,
+                    parser_version,
+                    content_sha256,
+                    project_type,
+                )
+                checkpoints = Checkpoints(
+                    session_factory, task_id, attempt, digest, limits=stage1_limits(settings)
+                )
+                outcome = semantic_migration.run_stage1_semantic_v3(
+                    checkpoints,
+                    migration_client,
+                    policy,
+                    pieces,
+                    project_type,
+                    raw_lines,
+                    parser_warnings,
+                    version_id=version_id,
+                    defer_final_scrub=True,
+                )
+            else:
+                raise DualModelCallError(
+                    stage="plan", code="BATCH_PLAN_CHANGED", message="冻结协议无效，请重新规划"
+                )
+            generated_payload, audited, warning_batches, pieces, policy = outcome
+            ver_model = ",".join(v.model for v in policy.verifiers)[:128]
+        else:
+            source, pieces, generate, results, generated_payload, raw_verify, warning_batches = (
+                legacy_generate(source)
+            )
+    except (DualModelCallError, Superseded) as exc:
+        return _persist_failure(exc)
 
     if not semantic:
         notices.guard(
@@ -2245,7 +2284,17 @@ def execute_zone_a_migration_task(
 
     end_ts = _utc_now(now)
     final_status = str(audited["final_status"])
+    if checkpoints:
+        try:
+            checkpoints.prepare_final_redaction()
+        except DualModelCallError as exc:
+            if not getattr(exc, "call_id", None):
+                exc.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+                    checkpoints, "last_success_id", None
+                )
+            return _persist_failure(exc, allow_redact=False)
 
+    redact_failure = None
     with session_factory() as session:
         _require_zone_a_project(session, project_id, require_writable=True)
         t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
@@ -2341,19 +2390,31 @@ def execute_zone_a_migration_task(
             ).hexdigest()
             d_row.updated_at = end_ts
 
-        _record_audit(
-            session,
-            action="zone_a_migration_completed",
-            outcome=final_status,
-            request_id=request_id,
-            now=end_ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
+        if checkpoints:
+            try:
+                checkpoints.apply_final_redaction(session)
+            except DualModelCallError as exc:
+                session.rollback()
+                redact_failure = exc
+        if redact_failure is None:
+            _record_audit(
+                session,
+                action="zone_a_migration_completed",
+                outcome=final_status,
+                request_id=request_id,
+                now=end_ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
+            )
+            session.commit()
+            return _serialize_task(t_row, timeout_seconds=timeout_seconds)
+    if not getattr(redact_failure, "call_id", None) and checkpoints:
+        redact_failure.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+            checkpoints, "last_success_id", None
         )
-        session.commit()
-        return _serialize_task(t_row, timeout_seconds=timeout_seconds)
+    return _persist_failure(redact_failure, allow_redact=False)
 
 
 def confirm_zone_a_snapshot(

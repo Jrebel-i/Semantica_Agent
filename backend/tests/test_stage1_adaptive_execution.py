@@ -40,6 +40,13 @@ def error(stage, code="MIGRATION_MODEL_OUTPUT_LIMIT", reason="finish_length"):
 
 
 @pytest.fixture
+def legacy_repair(monkeypatch):
+    from semantica_agent.modules.documents.checkpoints import EXECUTION_V3
+
+    monkeypatch.setitem(EXECUTION_V3, "repair", "replacement-v1")
+
+
+@pytest.fixture
 def gateway(env, monkeypatch):
     fake = env[2]
     original = fake.call_semantic_stage
@@ -83,6 +90,16 @@ def receipts(env):
                 select(ZoneAMigrationCall.response_json).order_by(ZoneAMigrationCall.created_at)
             )
         ]
+
+
+def test_gateway_uses_patch_protocol_by_default(env, gateway):
+    gateway.mode = "repair"
+    task, _ = run(env, document(2))
+    assert task["stage"] == "staged_candidate"
+    assert (
+        next(r for r in receipts(env) if r["stage"] == "repair")["patch_protocol"]
+        == "obligation-patch-v1"
+    )
 
 
 def test_extract_output_limit_splits_only_failed_group(env, gateway):
@@ -572,6 +589,7 @@ def test_large_inventory_is_grounded_and_audited_in_bounded_parts(
 
 
 @pytest.mark.parametrize("limit", [1, 24])
+@pytest.mark.usefixtures("legacy_repair")
 def test_split_repair_keeps_crossing_claim_and_checks_budget(env, gateway, limit):
     env[1].stage1_max_repair_calls_per_piece = limit
     gateway.mode = "repair"
@@ -623,6 +641,7 @@ def split_repair(stage, path, payload, **kw):
 
 
 @pytest.mark.parametrize("echo", [False, True])
+@pytest.mark.usefixtures("legacy_repair")
 def test_split_repair_preserves_crossing_business_question(env, gateway, echo):
     def respond(stage, path, **kw):
         gateway.mode = (
@@ -641,6 +660,7 @@ def test_split_repair_preserves_crossing_business_question(env, gateway, echo):
             assert question["question"] in str(payload["sources"][0]["immutable_dependencies"])
 
 
+@pytest.mark.usefixtures("legacy_repair")
 def test_multi_source_split_repair_preserves_shared_business_question(env, gateway):
     def respond(stage, path, payload, **kw):
         if stage == "extract":
@@ -720,6 +740,7 @@ def test_multi_source_split_repair_preserves_shared_business_question(env, gatew
     assert paths(gateway, "repair") == ["", "L", "R"]
 
 
+@pytest.mark.usefixtures("legacy_repair")
 def test_knowledge_only_split_repair_redacts_frozen_crossing_extract_claim(env, gateway):
     secret = "prohibited_field"
 
@@ -775,6 +796,7 @@ def test_knowledge_only_split_repair_redacts_frozen_crossing_extract_claim(env, 
     assert secret not in str(receipts(env)) and secret not in str(audit)
 
 
+@pytest.mark.usefixtures("legacy_repair")
 def test_knowledge_only_split_repair_redacts_earlier_sibling_and_reaudit(env, gateway):
     secret = "prohibited_field"
 

@@ -154,6 +154,57 @@ class KnowledgeExtractWireV3(Stage1ExtractWireV3):
     sources: list[KnowledgeSource] = Field(min_length=1, max_length=128)
 
 
+class MentionReplacement(Record):
+    mention_id: Key
+    value: WireClaim
+
+
+class CandidateReplacement(Record):
+    candidate_id: Key
+    value: WireCandidate
+
+
+class QuestionReplacement(Record):
+    question_id: Key
+    value: WireQuestion
+
+
+class SourcePatch(Record):
+    source_id: Key
+    target_ids: list[Key] = Field(min_length=1, max_length=128)
+    add_mentions: list[WireClaim] = Field(default_factory=list, max_length=128)
+    replace_mentions: list[MentionReplacement] = Field(default_factory=list, max_length=128)
+    remove_mentions: list[Key] = Field(default_factory=list, max_length=128)
+    add_candidates: list[WireCandidate] = Field(default_factory=list, max_length=128)
+    replace_candidates: list[CandidateReplacement] = Field(default_factory=list, max_length=128)
+    remove_candidates: list[Key] = Field(default_factory=list, max_length=128)
+    add_questions: list[WireQuestion] = Field(default_factory=list, max_length=128)
+    replace_questions: list[QuestionReplacement] = Field(default_factory=list, max_length=128)
+    remove_questions: list[Key] = Field(default_factory=list, max_length=128)
+    resolution: Literal["KEEP", "EXTRACTED", "SKIPPED_NON_SEMANTIC", "UNRESOLVED"] = "KEEP"
+    reason: Text | None = None
+
+
+class Stage1RepairWireV3(Record):
+    patches: list[SourcePatch] = Field(min_length=1, max_length=128)
+
+
+class KnowledgeCandidateReplacement(Record):
+    candidate_id: Key
+    value: KnowledgeCandidate
+
+
+class KnowledgeSourcePatch(SourcePatch):
+    add_candidates: list[KnowledgeCandidate] = Field(default_factory=list, max_length=128)
+    replace_candidates: list[KnowledgeCandidateReplacement] = Field(
+        default_factory=list, max_length=128
+    )
+
+
+class KnowledgeRepairWireV3(Record):
+    patches: list[KnowledgeSourcePatch] = Field(min_length=1, max_length=128)
+
+
 def _anchor(item):
     return {k: getattr(item, k) for k in Range.model_fields}
 

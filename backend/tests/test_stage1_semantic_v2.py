@@ -98,6 +98,32 @@ def compact_extract(data):
 
 
 class Gateway:
+    def patch(self, payload, data):
+        patches = []
+        for source in data["sources"]:
+            key = source["source_id"]
+            targets = [t for t in payload["targets"] if t["source_id"] == key]
+            mids = list(dict.fromkeys(m for t in targets for m in t["writable_mentions"]))
+            qids = list(dict.fromkeys(q for t in targets for q in t["writable_questions"]))
+            claims = source["claims"]
+            questions = data["questions"]
+            patches.append(
+                dict(
+                    source_id=key,
+                    target_ids=[t["id"] for t in targets],
+                    resolution="EXTRACTED",
+                    replace_mentions=[
+                        dict(mention_id=m, value=v) for m, v in zip(mids, claims, strict=False)
+                    ],
+                    add_mentions=claims[len(mids) :],
+                    replace_questions=[
+                        dict(question_id=q, value=v) for q, v in zip(qids, questions, strict=False)
+                    ],
+                    remove_questions=qids[len(questions) :],
+                )
+            )
+        return dict(patches=patches)
+
     def __init__(self):
         self.calls = []
         self.mode = ""
@@ -167,7 +193,7 @@ class Gateway:
             for row in data["sources"]:
                 for c in row["candidates"]:
                     c["lines"][1] = c["lines"][0]
-            return data
+            return self.patch(payload, data) if "targets" in payload else data
         if stage.startswith("inventory"):
             return dict(
                 inventories=[
@@ -1201,27 +1227,41 @@ def test_question_evidence_across_waves_and_repair(env, repair, target):
                     data["business_questions"] = []
                 else:
                     q.update(impact="new impact")
-            else:
-                data["unresolved_items"] = [dict(source_id=target, reason="check")]
         return data
 
+    original_call = g.call_semantic_stage
+
+    def call(**kwargs):
+        answer = original_call(**kwargs)
+        if repair != "none" and kwargs["stage"].startswith("audit_w"):
+            line = 3 if target == "p1_s2" else 7
+            for vote in answer["verdicts"]:
+                if vote["source_id"] == target:
+                    vote.update(
+                        verdict="FAIL_REPAIRABLE",
+                        defects=[
+                            dict(code="UNRESOLVED_REFERENCE", evidence=dict(lines=[line, line]))
+                        ],
+                        repair_hints=["check"],
+                    )
+        return answer
+
+    g.call_semantic_stage = call
     g.extract = extract
     task, audit = run(env, "# one\n\n# Use gross\n\n# three\n\n# Use net")
     assert task["stage"] in {"staged_candidate", "verify_warning"}, task
     requests = {stage: p for stage, _, p in g.calls}
     assert not requests["audit_w1"].get("questions")
-    for stage in (
-        ["audit_w2"]
-        + (["repair"] if repair != "none" else [])
-        + (["audit_repair_w1"] if repair == "replace" else [])
-    ):
-        assert requests[stage]["questions"]
-        other = [3, "# Use gross"] if stage == "audit_w2" or target == "p1_s4" else [7, "# Use net"]
-        assert requests[stage]["question_evidence_lines"] == [other]
+    assert requests["audit_w2"]["questions"]
+    assert requests["audit_w2"]["question_evidence_lines"] == [[3, "# Use gross"]]
     if repair != "none":
+        assert requests["repair"]["current"]["questions"]
+        other = [3, "# Use gross"] if target == "p1_s4" else [7, "# Use net"]
+        assert requests["repair"]["readonly"][0]["rows"] == [other]
         assert requests["repair"]["sources"][0]["id"] == target
         assert bool(requests["audit_repair_w1"].get("questions")) == (repair == "replace")
-        assert requests["repair"]["sources"][0]["unresolved_reason"] == "check"
+        assert {s["id"] for s in requests["audit_repair_w1"]["sources"]} == {"p1_s2", "p1_s4"}
+        assert "check" in requests["repair"]["targets"][0]["hints"]
     assert task["stage"] == ("staged_candidate" if repair == "drop" else "verify_warning")
     assert [q["impact"] for q in audit["business_questions"]] == {
         "none": ["Totals differ"],
