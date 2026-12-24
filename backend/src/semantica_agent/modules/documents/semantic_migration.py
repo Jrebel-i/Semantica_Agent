@@ -101,8 +101,8 @@ Return raw JSON only (one JSON object, no markdown code fences)
 conforming to the schema.
 Evidence pointers must use either a two-integer inclusive lines pair
 [start,end] or a ref key only when refs are provided for that source,
-never both; omit value_or_operator unless copied verbatim from the
-cited evidence.
+never both; omit value_or_operator unless it is an exact verbatim
+substring of the cited lines or ref.
 Omit optional fields when absent."""
 _EXTRACT = """Extract every independently meaningful statement from each source.
 Preserve its meaning, polarity, quantities, units, relationships,
@@ -123,7 +123,9 @@ Return each source exactly once."""
 _AUDIT = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
 Account for every obligation exactly once.
-Link covered obligations to the supplied claim identifiers.
+Link every COVERED obligation to at least one supplied claim identifier;
+if no supplied claim covers an obligation, mark it MISSING and do not
+return PASS.
 Accept equivalent wording and equivalent decomposition.
 Report omitted, changed, unsupported or incorrectly classified meaning.
 Identify supporting evidence using supplied pointers.
@@ -151,8 +153,9 @@ Modify only explicitly writable records.
 Use supplied identifiers for existing records.
 Use evidence pointers for new or replacement statements.
 Do not resolve contradictions or uncertainty without supporting evidence.
-Cover every supplied target identifier exactly once, combining same-source
-targets that share writable records into one patch."""
+Cover every supplied target identifier exactly once.
+Emit one patch per target, combining targets in the same source into one
+patch only when they share a writable record identifier."""
 _TEXTS = {
     "extract": _EXTRACT,
     "repair": _REPAIR + "\n" + _EXTRACT,

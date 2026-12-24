@@ -250,21 +250,21 @@ def test_stage2_general_prompt_snapshot():
     from semantica_agent.modules.distillation import semantic_verify
 
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "ceedb0d501461d240a759381432e84c9c8f42d192842081b56c48d70825a67ac",
-        "d4fc217f9e3084a7056e83dec89a7a6b7f37ce7a8eca66cb920ff28bf7a8d6fb",
-        "50cde49e32b8cf41440eb1322908e276d319954de6deda53b449870a39ed6531",
-        "29d1d7194a364c36e5572b9a75f8d52ef6d087bb80cb26522ae58eca6da5d25c",
-        "34e9bce0c706eb1a99ff506df6101b6c640c5b638b731231aef3dff3867e5821",
+        "58d846b488f5ed90b0ef19b6c70c516c7cc54b842a359fe024b0ed0b9b07b3be",
+        "fbda0991506395f7b7316484db18f75e0d8bcdcdfbe19ae12f2bf8e4ec9b72e0",
+        "7eead8c881e66c1b4d6b672bedee84435a732c8a76b92eb66513d826169087d9",
+        "d65c20127eb824aff1d0a15ed74e422b497c7c5a2ad3bca7ffa98afc0cb83a25",
+        "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
     ]
 
 
 def test_prompt_has_no_domain_or_format_directives():
     expected = {
-        "extract": "8be046739c7d38ca2fcdd2a07b8f10eea296fdb24d9ec8ced6cad7e29bacedb1",
-        "repair": "a389c315d8d58ee4aa6b779ef233ae881ecfde8b3e2969049fcf2ba645757fb0",
-        "inventory": "0e267234d7092b67a02326138cd126168045bb0ee6b7272cb2d02f44064e6f0a",
-        "audit": "f4c095b23fc8481ec18b4323b5f99c3f5ea9347bca065119897e1a04a851bbe1",
-        "cross_piece_audit": "b1a41ff26594eccd47a34239d770072e04a03d5ccf1e60fa3749fb55668fc724",
+        "extract": "b05224c8fe92fad6f4abbd45e659f58c7b2a365db440c7fe338ca410314f1890",
+        "repair": "706e8d9ed55e2bbf80269efb6d532780d437c0bc7ebf35ec404a5062a3874161",
+        "inventory": "ced5e61fc38067fafd83f233cabcec53528be3d339533d991dab0c2d7128eaca",
+        "audit": "ffe37f55979f8b9c2c9f8ad33df947972804c0b351fbf5523343217ab3c1b7bb",
+        "cross_piece_audit": "e290b549c9cefd4d06d4d2bfb962bba835383886e4e99a3e7856e43df4a389d5",
     }
     for prompts in (PROMPTS, _KNOWLEDGE_PROMPTS):
         assert {

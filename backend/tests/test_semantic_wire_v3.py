@@ -537,7 +537,7 @@ def test_inventory_grounding_uses_original_text():
     with pytest.raises(ValueError):
         inventory(index, "1")
     with pytest.raises(ValueError):
-        inventory(EvidenceIndex(spans("a" * 4097)))
+        inventory(EvidenceIndex(spans("a" * 32769)))
 
 
 def audit(dispositions, **values):
@@ -791,3 +791,102 @@ def test_materialize_extract_v3_caps_long_question_quotes():
     assert len(out.business_questions) == 1
     assert len(out.business_questions[0].left_quote) == 4096
     assert len(out.business_questions[0].right_quote) == 4096
+
+
+def test_stage2_wire_rule_normalizes_absent_measurement_fields_and_rejects_unknown():
+    from semantica_agent.modules.distillation.semantic_verify import materialize_stage2_extract_v3
+
+    sources = [frozen_source("指标名称为测试指标")]
+    key = sources[0]["id"]
+    batch = materialize_stage2_extract_v3(
+        "测试指标",
+        sources,
+        dict(
+            claims=[
+                dict(
+                    source_id=key,
+                    lines=[7, 7],
+                    mention_ids=["u1"],
+                    rule=dict(
+                        target="测试指标",
+                        business_domain="core",
+                        object="测试指标",
+                        applicable_scope="全量范围",
+                        statement_type="definition",
+                        assertion="指标名称为测试指标",
+                        unit=None,
+                        precision="",
+                    ),
+                )
+            ]
+        ),
+    )
+    (claim_item,) = batch.core_definitions
+    assert (claim_item.rule.unit, claim_item.rule.precision, claim_item.rule.grain) == (
+        "不适用",
+        "不适用",
+        "不适用",
+    )
+    assert claim_item.rule.conditions == [] and claim_item.rule.exceptions == []
+    with pytest.raises(ValueError, match="规则含未核实内容"):
+        materialize_stage2_extract_v3(
+            "测试指标",
+            sources,
+            dict(
+                claims=[
+                    dict(
+                        source_id=key,
+                        lines=[7, 7],
+                        mention_ids=["u1"],
+                        rule=dict(
+                            target="测试指标",
+                            business_domain="core",
+                            object="测试指标",
+                            applicable_scope="全量范围",
+                            statement_type="definition",
+                            assertion="指标名称为测试指标",
+                            unit="未知",
+                        ),
+                    )
+                ]
+            ),
+        )
+
+
+def test_inventory_and_audit_accept_verbatim_long_source_span():
+    long_line = "rule: " + ("x" * 6000)
+    piece = spans(long_line)
+    index = EvidenceIndex(piece)
+    inv = materialize_inventory_v3(
+        InventoryWireV3(
+            inventories=[
+                dict(
+                    source_id="p1_s1",
+                    obligations=[
+                        dict(kind="FILTER", polarity="REQUIRED", evidence=dict(lines=[1, 1]))
+                    ],
+                )
+            ]
+        ),
+        role="verifier_1",
+        sources=index,
+        expected_source_ids=("p1_s1",),
+    )
+    assert len(inv.inventories[0].obligations[0].source_span) == len(long_line)
+    audit = materialize_audit_v3(
+        AuditWireV3(
+            verdicts=[
+                dict(
+                    source_id="p1_s1",
+                    verdict="FAIL_REPAIRABLE",
+                    dispositions=[dict(obligation_id="o1", disposition="MISSING")],
+                    defects=[dict(code="MISSING_OBLIGATION", obligation_id="o1")],
+                )
+            ]
+        ),
+        role="verifier_1",
+        sources=index,
+        inventories={"p1_s1": inv.inventories[0]},
+        claim_aliases={"p1_s1": {}},
+    )
+    assert len(audit.verdicts[0].defects[0].quote) == len(long_line)

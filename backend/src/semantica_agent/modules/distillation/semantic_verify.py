@@ -123,8 +123,8 @@ Return raw JSON only (one JSON object, no markdown code fences)
 conforming to the schema.
 Evidence pointers must use either a two-integer inclusive lines pair
 [start,end] or a ref key only when refs are provided for that source,
-never both; omit value_or_operator unless copied verbatim from the
-cited evidence.
+never both; omit value_or_operator unless it is an exact verbatim
+substring of the cited lines or ref.
 Omit optional fields when absent."""
 _DERIVE = """Derive structured semantic statements for the supplied target from
 each source.
@@ -132,8 +132,13 @@ Preserve all supported meaning, qualifications and relationships.
 Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
 Keep the supplied target unchanged.
+Every non-narrative rule must specify its subject in object; omit unit,
+precision, and grain when not stated in the source.
 Report unresolved meaning explicitly.
 Keep private evidence separate from public semantic descriptions.
+Keep physical storage identifiers (schema, table, column, or query tokens)
+out of non-formula claims and descriptive fields; record physical bindings
+for formula claims only in physical_evidence.
 Do not infer unsupported relationships or bindings."""
 _LIST = """Independently enumerate the semantic obligations of every supplied source.
 Preserve meaning, polarity, quantities, units, relationships, conditions,
@@ -144,7 +149,9 @@ Return each source exactly once."""
 _ASSESS = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
 Account for every obligation exactly once.
-Link covered obligations to the supplied claim identifiers.
+Link every COVERED obligation to at least one supplied claim identifier;
+if no supplied claim covers an obligation, mark it MISSING and do not
+return PASS.
 Accept equivalent wording and equivalent decomposition.
 Report omitted, changed, unsupported or incorrectly classified meaning.
 Identify supporting evidence using supplied pointers.

@@ -494,7 +494,7 @@ def materialize_cross_audit_v3(
     for d in wire.defects:
         evidence = [sources.resolve(p.source_id, p) for p in d.evidence]
         for ev in evidence:
-            if len(ev.text) > 4096:
+            if len(ev.text) > 32768:
                 raise ValueError("EVIDENCE_TOO_LONG")
             bindings.append(DefectBinding(ev.source_id, role, d.code, None, (), ev, d.detail))
         defects.append(_defect(d.code, evidence[0], d.detail))

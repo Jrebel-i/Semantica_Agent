@@ -46,6 +46,7 @@ RelationKind = Literal[
 ]
 Key = Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")]
 Text = Annotated[str, Field(min_length=1, max_length=4096, pattern=r"\S")]
+EvidenceText = Annotated[str, Field(min_length=1, max_length=32768, pattern=r"\S")]
 
 
 class Record(BaseModel):
@@ -56,7 +57,7 @@ class ObligationItem(Record):
     id: Key
     kind: ObligationKind
     polarity: ObligationPolarity
-    source_span: Text
+    source_span: EvidenceText
     value_or_operator: Text | None = None
     applies_to: Text | None = None
 
@@ -80,7 +81,7 @@ class AuditDefect(Record):
     _binding: tuple[str, str, str, tuple[str, ...]] | None = PrivateAttr(default=None)
     code: SubstantiveDefectCode | AdvisoryDefectCode
     severity: DefectSeverity
-    quote: Text | None = None
+    quote: EvidenceText | None = None
     claim_id: Key | None = None
     detail: Text | None = None
 
@@ -116,13 +117,13 @@ class ReduceRelationResponse(Record):
 class PhysicalFilterItem(Record):
     kind: Literal["REQUIRED", "EXPLORATORY", "EXAMPLE", "EXPLANATORY"]
     expression: Text
-    source_span: Text
+    source_span: EvidenceText
 
 
 class PhysicalEvidenceItem(Record):
     candidate_id: Key
     formula: Text
-    formula_span: Text
+    formula_span: EvidenceText
     source_tables: list[Text] = Field(default_factory=list, max_length=32)
     grain_columns: list[Text] = Field(default_factory=list, max_length=64)
     dimensions: list[Text] = Field(default_factory=list, max_length=128)

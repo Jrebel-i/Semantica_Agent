@@ -2,7 +2,7 @@
 
 from collections import Counter
 from types import SimpleNamespace
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -16,13 +16,42 @@ from semantica_agent.semantic_audit.wire import (
 )
 
 from . import semantic_extract as legacy
-from .evidence_identity import Statement, evidence_fingerprint
+from .evidence_identity import (
+    Narrative,
+    Rule,
+    _Clause,
+    _Date,
+    _Label,
+    evidence_fingerprint,
+)
+
+_WireLabel = Annotated[str, Field(max_length=256)]
+
+
+class WireRule(Record):
+    target: _Label
+    business_domain: _Label
+    object: _Label
+    applicable_scope: _Label
+    effective_from: _Date | None = None
+    effective_to: _Date | None = None
+    statement_type: Literal["definition", "formula", "enum", "filter", "boundary", "exception"]
+    assertion: _Clause
+    formula: _Clause | None = None
+    unit: _WireLabel | None = None
+    precision: _WireLabel | None = None
+    grain: _WireLabel | None = None
+    conditions: list[_Clause] = Field(default_factory=list, max_length=64)
+    exceptions: list[_Clause] = Field(default_factory=list, max_length=64)
+
+
+WireStatement = Annotated[Narrative | WireRule, Field(discriminator="statement_type")]
 
 
 class Stage2WireClaim(Record):
     source_id: Key
     lines: LinePair
-    rule: Statement
+    rule: WireStatement
     mention_ids: list[Key] | None = Field(default=None, max_length=128)
 
 
@@ -118,7 +147,15 @@ def normalize_extract(wire: Stage2ExtractWireV3, index: Stage2EvidenceIndex):
         mentions = None if item.mention_ids is None else [aliases[a] for a in item.mention_ids]
         if mentions is None and len(aliases) == 1:
             mentions = list(aliases.values())
-        rule = item.rule.model_dump()
+        if isinstance(item.rule, WireRule):
+            data = item.rule.model_dump()
+            for name in ("unit", "precision", "grain"):
+                value = data.get(name)
+                if value is None or not value.strip():
+                    data[name] = "不适用"
+            rule = Rule.model_validate(data).model_dump()
+        else:
+            rule = item.rule.model_dump()
         base = stable_id("claim", key, item.lines, rule, mentions)
         cid = stable_id(f"r_{ev.start_line}_{ev.end_line}", base, counts[base])
         counts[base] += 1
