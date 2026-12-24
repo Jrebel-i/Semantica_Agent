@@ -755,3 +755,39 @@ def test_linked_literals_and_dates_use_exact_evidence():
         [claim(effective_from="2025-05-01", effective_to="2025-01-01")],
         [("PERIOD", 1, None)],
     )
+
+
+def test_materialize_extract_v3_caps_long_question_quotes():
+    long_left = "A" * 5000
+    long_right = "B" * 5000
+    piece = spans(long_left, long_right)
+    index = EvidenceIndex(piece)
+    wire = Stage1ExtractWireV3(
+        sources=[
+            dict(
+                source_id=s.source_id,
+                claims=[
+                    dict(
+                        lines=[s.start_line, s.start_line],
+                        term="alpha",
+                        type="definition",
+                        claim="defined",
+                    )
+                ],
+            )
+            for s in piece
+        ],
+        questions=[
+            dict(
+                category="definition",
+                question="Which definition governs?",
+                impact="Affects total",
+                left_line=1,
+                right_line=2,
+            )
+        ],
+    )
+    out = materialize_extract_v3(wire, version_id="v1", spans=piece, evidence=index)
+    assert len(out.business_questions) == 1
+    assert len(out.business_questions[0].left_quote) == 4096
+    assert len(out.business_questions[0].right_quote) == 4096

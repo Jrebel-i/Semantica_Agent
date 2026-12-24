@@ -843,6 +843,7 @@ def serialize_semantic_request(
         model=model,
         temperature=0,
         max_tokens=budget.audit_output_limit if audit else budget.output,
+        response_format={"type": "json_object"},
         messages=[
             dict(role="system", content=system_prompt),
             dict(

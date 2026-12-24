@@ -304,10 +304,12 @@ def materialize_extract_v3(
             for key in rows
         ):
             raise ValueError("FOREIGN_QUESTION_OWNER")
+        left_quote = left.text if len(left.text) <= 4096 else left.text.strip()[:4096]
+        right_quote = right.text if len(right.text) <= 4096 else right.text.strip()[:4096]
         item = Stage1BusinessQuestion(
             question_id=stable_id("q", version_id, question.category, pair),
-            left_quote=left.text,
-            right_quote=right.text,
+            left_quote=left_quote,
+            right_quote=right_quote,
             **question.model_dump(),
         )
         result.business_questions.append(item)

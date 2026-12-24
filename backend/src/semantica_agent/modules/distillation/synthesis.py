@@ -40,6 +40,7 @@ def serialize(
         model=model,
         temperature=0,
         max_tokens=window.audit_output_reserve if audit else window.output_reserve,
+        response_format={"type": "json_object"},
         messages=[
             dict(role="system", content=system),
             dict(role="user", content=json.dumps(data, ensure_ascii=False)),

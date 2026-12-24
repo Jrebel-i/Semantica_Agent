@@ -250,21 +250,21 @@ def test_stage2_general_prompt_snapshot():
     from semantica_agent.modules.distillation import semantic_verify
 
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "26f7e353845e39a2c1d10953d2ef55df3dedc41a8a2e46e00f625768fb318bcb",
-        "b0c57bfbfe0d2c352fc6d8f23eebd2461e7a67e6042223caa201039ad4d2796c",
-        "af8012947cebde1860559bdfa48cb983628c5f84ab52218d37465f13370b43c4",
-        "92d546ca941bed5301328a670e8593911341c07b9a439200df8380503d7e8596",
-        "9a59741064c25f392416354d4391dbb6a765c9b5f907038269504edefc1a3eac",
+        "ceedb0d501461d240a759381432e84c9c8f42d192842081b56c48d70825a67ac",
+        "d4fc217f9e3084a7056e83dec89a7a6b7f37ce7a8eca66cb920ff28bf7a8d6fb",
+        "50cde49e32b8cf41440eb1322908e276d319954de6deda53b449870a39ed6531",
+        "29d1d7194a364c36e5572b9a75f8d52ef6d087bb80cb26522ae58eca6da5d25c",
+        "34e9bce0c706eb1a99ff506df6101b6c640c5b638b731231aef3dff3867e5821",
     ]
 
 
 def test_prompt_has_no_domain_or_format_directives():
     expected = {
-        "extract": "6a87ae363106686c285638969af01a36696605cc9e2cd7bf4502c6a98e2ef32d",
-        "repair": "be7ec504db60c2b81f603e533c0025a73e8e1ba260cf8655da3306acc333f06c",
-        "inventory": "1b5920a8966487f60ae2e1af0f8c18fd2b2be57f2907f6cb8b4d20f38d326bb5",
-        "audit": "eef259bc949a9d64224eac2dae398e4e45b7d8bc1377a33be74d22fed7ba7429",
-        "cross_piece_audit": "412bc2c7de8afb88a468dc098883f00c111c10d54e416b1a6184cce81630a0b1",
+        "extract": "8be046739c7d38ca2fcdd2a07b8f10eea296fdb24d9ec8ced6cad7e29bacedb1",
+        "repair": "a389c315d8d58ee4aa6b779ef233ae881ecfde8b3e2969049fcf2ba645757fb0",
+        "inventory": "0e267234d7092b67a02326138cd126168045bb0ee6b7272cb2d02f44064e6f0a",
+        "audit": "f4c095b23fc8481ec18b4323b5f99c3f5ea9347bca065119897e1a04a851bbe1",
+        "cross_piece_audit": "b1a41ff26594eccd47a34239d770072e04a03d5ccf1e60fa3749fb55668fc724",
     }
     for prompts in (PROMPTS, _KNOWLEDGE_PROMPTS):
         assert {
@@ -474,3 +474,19 @@ def test_v3_frozen_before_first_call_resumes(env, monkeypatch):
     settings.stage1_verification_protocol = "legacy"
     assert client.post(url).json()["data"]["stage"] == "staged_candidate"
     assert gateway.calls[0][2]["sources"] == [dict(id="p1_s1", rows=[[1, "one"]])]
+
+
+def test_semantic_requests_enforce_json_object_response_format():
+    from semantica_agent.modules.distillation import synthesis
+    from semantica_agent.modules.documents.migrator import serialize_semantic_request
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=64000, output=8000, margin=500, audit_output=4000)
+    s1 = json.loads(
+        serialize_semantic_request(
+            model="m", budget=budget, system_prompt="sys", payload={"k": "v"}, audit=True
+        )
+    )
+    s2 = json.loads(synthesis.serialize(budget, "m", "sys", {"k": "v"}, audit=True))
+    assert s1["response_format"] == {"type": "json_object"}
+    assert s2["response_format"] == {"type": "json_object"}
