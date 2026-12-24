@@ -80,6 +80,42 @@ def test_balanced_calls_and_scoped_negation():
     assert not structured_defects("F(x) + G(y)", "g(y) + f(X)")
 
 
+def test_parenthetical_prose_keeps_real_calls_and_comparisons_grounded():
+    source = "金额（CNY），时间筛选(值仅示例)，指标（示例），SUM(x)，值＞＝１０"
+    assert not structured_defects(
+        "金额（CNY），时间筛选(值仅示例)，指标（示例），值＞＝１０", "值>=10"
+    )
+    assert [
+        d.code
+        for d in structured_defects(
+            "金额（CNY），时间筛选(值仅示例)，指标（示例），值＞＝１０", "值<10"
+        )
+    ] == ["FORMULA_OR_UNIT_DRIFT"]
+    assert not structured_defects("SUM（x）+COUNT(y)", "SUM(x)+COUNT(y)")
+    assert [d.code for d in structured_defects("汇总（金额）；COUNT(id)", "COUNT(id)")] == [
+        "FORMULA_OR_UNIT_DRIFT"
+    ]
+    for before, after, code in [
+        (source, "COUNT(x)，值>=10", "FORMULA_OR_UNIT_DRIFT"),
+        (source, "SUM(x)，值<10", "FORMULA_OR_UNIT_DRIFT"),
+        ("合计为SUM(x)，结果", "合计为AVG(x)，结果", "FORMULA_OR_UNIT_DRIFT"),
+        ("SUM（x）", "AVG（x）", "FORMULA_OR_UNIT_DRIFT"),
+        ("sum（x）", "avg（x）", "FORMULA_OR_UNIT_DRIFT"),
+        ("sum （x）", "avg （x）", "FORMULA_OR_UNIT_DRIFT"),
+        ("sum（金额）", "avg（金额）", "FORMULA_OR_UNIT_DRIFT"),
+        ("sum （x）", "sum （金额）", "FORMULA_OR_UNIT_DRIFT"),
+        ("汇总（金额）", "汇总（数量）", "FORMULA_OR_UNIT_DRIFT"),
+        ("汇总（金额）+SUM(x)", "汇总（数量）+SUM(x)", "FORMULA_OR_UNIT_DRIFT"),
+        ("汇总（金额）+SUM(x)", "平均（金额）+SUM(x)", "FORMULA_OR_UNIT_DRIFT"),
+        ("SUM（x）", "AVG(x)", "FORMULA_OR_UNIT_DRIFT"),
+        ("ROUND（SUM(x),2）", "FLOOR（SUM(x),2）", "FORMULA_OR_UNIT_DRIFT"),
+        ("x NOT IN （1,2）", "x IN （1,2）", "NEGATION_INVERSION"),
+        ("schema.fn(x)", "schema.fn(y)", "FORMULA_OR_UNIT_DRIFT"),
+        ("NOT IN (x)", "IN (x)", "NEGATION_INVERSION"),
+    ]:
+        assert [d.code for d in structured_defects(before, after)] == [code]
+
+
 def test_reversed_interval_with_and_without_structured_dates():
     a, b = "2025-01-01", "2025-05-01"
     for candidate, intervals in [
@@ -199,6 +235,876 @@ def test_semantic_binding_checks_only_the_linked_quantity_on_a_shared_line():
         ("FORMULA", "SUM(a + b)", None, dict(formula="SUM(b+a)"), None),
         ("FORMULA", "F(a)+G(b)", "F(a)", dict(formula="F(a)"), "FORMULA_OR_UNIT_DRIFT"),
         ("FORMULA", "F(x) and G(y)", "F(x)", dict(formula="F(x)"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FORMULA",
+            "计算方式：汇总(金额)",
+            None,
+            dict(formula="汇总(数量)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "计算方式：汇总（金额）",
+            None,
+            dict(formula="汇总（数量）"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FORMULA", "SUM（x）", None, dict(formula="AVG（x）"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FORMULA", "sum（x）", None, dict(formula="avg（x）"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FORMULA", "SUM（x）", None, dict(formula="AVG(x)"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FORMULA", "SUM（x）+COUNT(y)", None, dict(formula="SUM(x)+COUNT(y)"), None),
+        ("FACT", "时间筛选（值仅示例）", None, dict(assertion="按时间筛选"), None),
+        (
+            "FACT",
+            "汇总（金额）>=10",
+            None,
+            dict(assertion="COUNT(id)>=10"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FORMULA", "汇总（金额）+SUM(x)", None, dict(formula="SUM(x)"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FORMULA",
+            "汇总（金额）；COUNT(id)",
+            None,
+            dict(formula="COUNT(id)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "SUM(x)=AVG(x)；COUNT(id)",
+            None,
+            dict(formula="AVG(x)；COUNT(id)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "SUM(x)=AVG(x)",
+            None,
+            dict(formula="AVG(x)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "计算方式：汇总（金额）+SUM(x)",
+            None,
+            dict(formula="SUM(x)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "计算方式：（汇总（金额））+SUM(x)",
+            None,
+            dict(formula="SUM(x)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "计算方式：四舍五入（SUM(x)）",
+            None,
+            dict(formula="SUM(x)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "总额=汇总（金额）；笔数=COUNT(id)",
+            None,
+            dict(formula="COUNT(id)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "总额=汇总（金额）；笔数=COUNT(id)",
+            None,
+            dict(formula="汇总(金额)；COUNT(id)"),
+            None,
+        ),
+        (
+            "FORMULA",
+            "汇总(x)=AVG(x)",
+            None,
+            dict(formula="AVG(x)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "汇总（金额）=平均（金额）",
+            None,
+            dict(formula="平均（金额）"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "汇总（金额）=平均（金额）",
+            None,
+            dict(formula="汇总（金额）=平均（金额）"),
+            None,
+        ),
+        (
+            "FORMULA",
+            "汇总（金额）=平均（金额）",
+            "平均（金额）",
+            dict(formula="平均（金额）"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "金额>=下限", None, dict(assertion="下限<=金额"), None),
+        ("FACT", "金额>=MIN", None, dict(assertion="金额不低于MAX"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额>=MIN", ">=", dict(assertion="金额不低于MAX"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额>=MIN", None, dict(assertion="金额不低于MAX时计入"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MAX"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于`limits.MAX`"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="limits.MIN<=金额"),
+            None,
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="当limits.MIN<=金额"),
+            None,
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="limits.MAX<=金额"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "limits.MIN<=金额",
+            None,
+            dict(assertion="金额不低于limits.MIN"),
+            None,
+        ),
+        (
+            "FACT",
+            "limits.MIN<=金额",
+            None,
+            dict(assertion="金额不低于上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不晚于给定时间"),
+            None,
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不晚于2025-12-31"),
+            None,
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不晚于2026-12-31"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不晚于2026-12-31，金额不超过上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="limits.MIN （x）不高于金额"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额大于或等于下限"),
+            None,
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额>=下限", exceptions=("下限小于或等于金额时除外",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不早于2025-12-31"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不早于给定时间"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            "2025-12-31",
+            dict(assertion="完成时间不早于给定时间"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不早于给定时间，金额不超过10"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            "2025-12-31",
+            dict(assertion="完成时间不早于给定时间，金额不超过10"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "finished_time <= STR_TO_TIME('2025-12-31', '%Y-%m-%d')",
+            None,
+            dict(assertion="完成时间不早于给定时间，金额不超过上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于（limits.MIN）*2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MIN（x）"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MIN （x）"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MIN*2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MIN * 2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MIN * -2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额不低于limits.MIN * +2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=MIN",
+            None,
+            dict(assertion="金额不低于MIN(x)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不低于下限*2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=(A+B)*C",
+            None,
+            dict(assertion="金额不低于A+B*C"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=(A+B)*C",
+            None,
+            dict(assertion="金额不低于(A+B)*C"),
+            None,
+        ),
+        (
+            "FACT",
+            "金额>=(limits.MIN)",
+            None,
+            dict(assertion="金额不超过上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="(limits.MIN)<=金额"),
+            None,
+        ),
+        (
+            "FACT",
+            "金额>=limits.MIN",
+            None,
+            dict(assertion="金额＞＝limits.MIN"),
+            None,
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则(旧).md)",
+            None,
+            dict(statement_type="reference", assertion="详见甲/规则(旧).md"),
+            None,
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见其他规则.md"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见其他规则(旧).md"),
+            "MISSING_OBLIGATION",
+        ),
+        ("FACT", "金额>=10", ">=", dict(assertion="金额>=10"), None),
+        ("FACT", "金额>=下限", ">=", dict(assertion="金额不低于上限"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额>=下限", "下限", dict(assertion="金额不低于"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "日期早于10", None, dict(assertion="日期不早于10"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FACT",
+            "日期早于2026-01-01",
+            None,
+            dict(assertion="日期不早于2026-01-01"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "实际金额>=下限且金额<=上限", "金额", dict(assertion="金额<=上限"), None),
+        (
+            "REFERENCE",
+            "详见[规则](甲/常见规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见甲/常见规则.md"),
+            None,
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见乙甲/规则.md"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见乙/甲/规则.md"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见../甲/规则.md"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见/乙/规则.md"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[甲](a.md)和[乙](b.md)",
+            None,
+            dict(statement_type="reference", assertion="详见[甲](b.md)和[乙](a.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见./甲/规则.md"),
+            None,
+        ),
+        ("UNIT", "金额>=下限，单位为元", "元", dict(assertion="单位为元", unit="元"), None),
+        ("FACT", "金额>=下限且数量<=上限", "上限", dict(assertion="数量<=上限"), None),
+        (
+            "FACT",
+            "金额>=下限且数量<=上限",
+            "上限",
+            dict(assertion="金额>=下限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限且数量<=上限",
+            "上限",
+            dict(assertion="数量>=上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "金额>=下限，已付款", "已付款", dict(assertion="已付款"), None),
+        ("FACT", "金额>=下限，数量<=下限值", "下限", dict(assertion="金额>=下限"), None),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见甲/规则.md"),
+            None,
+        ),
+        (
+            "FACT",
+            "已确认的订单计入",
+            None,
+            dict(assertion="订单计入", exceptions=("已确认除外",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](a.md)",
+            None,
+            dict(statement_type="reference", assertion="statement"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见乙/规则.md"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](a(b(c))d.md)",
+            "规则",
+            dict(statement_type="reference", assertion="详见[规则](a(b(c))e.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        ("FACT", "完成时间<=给定时间", None, dict(assertion="完成时间不晚于给定时间"), None),
+        ("FACT", "日期>=指定时间点", None, dict(assertion="日期不早于指定时间点"), None),
+        ("FACT", "数量>=下限", None, dict(assertion="数量不少于下限"), None),
+        ("FACT", "数量<=上限", None, dict(assertion="数量不超过上限"), None),
+        (
+            "FACT",
+            "日期>=指定时间点",
+            None,
+            dict(assertion="日期不晚于指定时间点"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "数量>=下限", None, dict(assertion="数量不超过下限"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额低于下限", None, dict(assertion="金额不低于下限"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额不低于下限", None, dict(assertion="金额低于下限"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额>=下限", None, dict(assertion="金额不低于上限"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不超过下限", exceptions=("金额不低于下限",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不超过下限", exceptions=("数量不低于下限",)),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限，数量<=上限",
+            None,
+            dict(assertion="金额不超过下限，数量不少于上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=10，数量<=上限",
+            None,
+            dict(assertion="金额>=10，数量不少于上限"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "金额>=10元", None, dict(assertion="金额>=10 元"), None),
+        ("FACT", "金额>=下限", "下限", dict(assertion="金额不超过下限"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FACT",
+            "金额>=下限1",
+            "下限1",
+            dict(assertion="金额不超过下限1"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "金额>=10且数量<=上限", "10", dict(assertion="金额>=10"), None),
+        ("FACT", "金额>=10元且数量<=上限", "10元", dict(assertion="金额>=10元"), None),
+        ("FACT", "金额>=下限×2", "2", dict(assertion="金额不超过下限×2"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不低于下限（元）×2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不低于下限 （元）×2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不低于下限 （人民币(CNY)）×2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不低于下限 (人民币(CNY))×2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额不低于下限 （人民币(CNY)）（元）×2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FACT",
+            "金额>=下限×2；数量>=2",
+            "下限×2",
+            dict(assertion="金额不超过下限×2；数量>=2"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FACT", "金额>=10", None, dict(assertion="金额不得低于10"), None),
+        ("FACT", "金额不得低于10", None, dict(assertion="金额低于10"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "金额不低于+10", None, dict(assertion="金额低于+10"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FACT", "日期>=10", None, dict(assertion="日期不晚于10"), "FORMULA_OR_UNIT_DRIFT"),
+        *[
+            ("FACT", "金额计入", None, dict(assertion="计入金额", exceptions=(note,)), None)
+            for note in ("不满足条件时计入0", "该业务已下线，不适用于当前业务", "时间值仅为示例")
+        ],
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="适用范围", exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="已确认", exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="已确认", exceptions=("已确认除外",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="已确认", exceptions=("已确认时除外",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "状态为A",
+            None,
+            dict(assertion="状态为A", exceptions=("A",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "状态为A",
+            None,
+            dict(assertion="状态为A", exceptions=("A时除外",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "状态为A",
+            None,
+            dict(assertion="状态为A", exceptions=("A时除外。",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "状态为甲",
+            None,
+            dict(assertion="状态为甲", exceptions=("甲时除外。",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "状态为甲",
+            None,
+            dict(assertion="状态为甲", exceptions=("当甲时除外。",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "金额>=下限",
+            None,
+            dict(assertion="金额>=下限", exceptions=("下限<=金额",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "状态为A",
+            None,
+            dict(assertion="状态为A", exceptions=("非A时除外",)),
+            None,
+        ),
+        (
+            "FACT",
+            "状态为A",
+            None,
+            dict(assertion="状态为A", exceptions=("非A",)),
+            None,
+        ),
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="已确认", exceptions=("已确认但未付款",)),
+            None,
+        ),
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="已确认", conditions=("已确认",), exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认",
+            None,
+            dict(assertion="已确认", exceptions=("未确认",)),
+            None,
+        ),
+        (
+            "FACT",
+            "已确认的订单计入",
+            None,
+            dict(assertion="已确认的订单计入", exceptions=("未确认的订单不计入",)),
+            None,
+        ),
+        (
+            "FACT",
+            "历史上针对特定客户收取的服务费；该业务已下线，保留用于历史利润回溯。",
+            None,
+            dict(
+                assertion="历史上针对特定客户收取的服务费，该业务已下线，保留用于历史利润回溯。",
+                exceptions=("该业务已下线，不适用于当前业务，仅保留用于历史利润回溯。",),
+            ),
+            None,
+        ),
+        (
+            "FACT",
+            "已确认，已付款",
+            None,
+            dict(assertion="已付款", exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认、已付款",
+            None,
+            dict(assertion="已付款", exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认且已付款",
+            None,
+            dict(assertion="已付款", exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认的订单计入",
+            None,
+            dict(assertion="订单计入", exceptions=("已确认",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "已确认，已付款",
+            None,
+            dict(assertion="规则", exceptions=("已确认", "已付款")),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "金额计入",
+            None,
+            dict(assertion="规则", exceptions=("金额计入",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "active",
+            None,
+            dict(assertion="all records", exceptions=("active",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "FACT",
+            "include members",
+            None,
+            dict(assertion="rule", exceptions=("include members",)),
+            "NEGATION_INVERSION",
+        ),
+        ("FACT", "only A", None, dict(assertion="only A", exceptions=("late payment",)), None),
+        ("FACT", "金额>=10", None, dict(assertion="金额>=10", exceptions=("数量>=10",)), None),
+        ("FACT", "金额>=10", None, dict(exceptions=("金额至少10",)), "NEGATION_INVERSION"),
+        ("FACT", "only A", None, dict(exceptions=("a",)), "NEGATION_INVERSION"),
+        ("FACT", "已确认", None, dict(statement_type="exception"), "NEGATION_INVERSION"),
+        (
+            "REFERENCE",
+            "见附录",
+            None,
+            dict(statement_type="reference", assertion="详见附录说明"),
+            None,
+        ),
+        (
+            "REFERENCE",
+            "结构关系见[规则说明](../规则说明.md)。",
+            "见[规则说明](../规则说明.md)",
+            dict(statement_type="reference", assertion="结构关系见规则说明。"),
+            None,
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](附录甲.md)",
+            None,
+            dict(statement_type="reference", assertion="详见[规则](附录乙.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](附录甲.md)",
+            "规则",
+            dict(statement_type="reference", assertion="详见[规则](附录乙.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](甲/规则.md)",
+            None,
+            dict(statement_type="reference", assertion="详见[规则](乙/规则.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](Rules.md)",
+            None,
+            dict(statement_type="reference", assertion="详见[规则](rules.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](a(b)c.md)",
+            "规则",
+            dict(statement_type="reference", assertion="详见[规则](a(b)d.md)"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见[规则](附录甲.md)",
+            None,
+            dict(statement_type="reference", assertion="详见规则，附录乙"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见附录甲",
+            "附录甲",
+            dict(statement_type="reference", assertion="详见附录乙", scope="附录甲"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "见附录",
+            None,
+            dict(statement_type="reference", assertion="statement"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见附录甲",
+            "附录甲",
+            dict(statement_type="reference", assertion="详见附录乙"),
+            "MISSING_OBLIGATION",
+        ),
+        (
+            "REFERENCE",
+            "详见附录 2",
+            None,
+            dict(statement_type="reference", assertion="详见附录 3"),
+            "MISSING_OBLIGATION",
+        ),
+        ("REFERENCE", "见附录", None, dict(statement_type="skip"), "MISSING_OBLIGATION"),
+        ("FACT", "已确认", None, dict(statement_type="reference"), "MISSING_OBLIGATION"),
+        ("CONDITION", "已确认", None, dict(statement_type="reference"), "CLASSIFICATION_LOSS"),
         ("CONDITION", "仅限会员", None, dict(assertion="排除会员"), "NEGATION_INVERSION"),
         (
             "CONDITION",
@@ -355,6 +1261,120 @@ def test_stage2_bound_dimensions(kind, original, literal, candidate, expected):
     )
     defects = validate_semantic_binding(obligation, [linked], evidence)
     assert [d.code for d in defects] == ([expected] if expected else [])
+
+
+def test_reference_obligation_rejects_drift_with_adjacent_skip():
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    obligation = ObligationItem(
+        id="o",
+        kind="REFERENCE",
+        polarity="REQUIRED",
+        source_span="详见附录甲",
+        value_or_operator="附录甲",
+    )
+    evidence = ResolvedEvidence("s", "p", 1, 1, None, None, "详见附录甲")
+    linked = [
+        SemanticClaimView("reference", "详见附录乙"),
+        SemanticClaimView("skip", "附录甲"),
+    ]
+    assert [d.code for d in validate_semantic_binding(obligation, linked, evidence)] == [
+        "MISSING_OBLIGATION"
+    ]
+
+
+def test_symbolic_comparisons_bound_separately_by_literal():
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    src = "金额>=下限，数量<=上限"
+    evidence = ResolvedEvidence("s", "p", 1, 1, None, None, src)
+    claims = [SemanticClaimView("boundary", part) for part in src.split("，")]
+    for claim, literal in zip(claims, ("下限", "上限"), strict=True):
+        ob = ObligationItem(
+            id="o", kind="FACT", polarity="REQUIRED", source_span=src, value_or_operator=literal
+        )
+        assert not validate_semantic_binding(ob, [claim], evidence, related_claims=claims)
+
+
+def test_symbolic_comparison_scaling_stays_linear_both_directions(monkeypatch):
+    from semantica_agent.semantic_audit import binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    orig_fn = binding._non_ascii_operand_matches
+    for a, c in (
+        ("金额>=下限{i}", "金额>=下限{i}时"),
+        ("金额>=下限{i}时", "金额>=下限{i}"),
+        ("金额>=下限{i}", "总金额>=下限{i}"),
+        ("金额{i}时>=下限", "金额{i}>=下限"),
+        ("金额{i}+税>=下限", "金额{i}+税>=下限时"),
+        ("金额{i}+税>=下限时", "金额{i}+税>=下限"),
+        ("金额>=limit{i}", "总金额>=limit{i}"),
+        ("金额>=下限{i:03d}", "金额>=下限{i:03d}时"),
+        ("金额>=下限{i:03d}时", "金额>=下限{i:03d}"),
+    ):
+        counts = []
+        for n in (90, 180, 360):
+            calls = [0]
+
+            def counted(expected, actual, _c=calls):
+                _c[0] += 1
+                return orig_fn(expected, actual)
+
+            monkeypatch.setattr(binding, "_non_ascii_operand_matches", counted)
+            source = "；".join(a.format(i=i) for i in range(n))
+            cand = "；".join(c.format(i=i) for i in range(n))
+            ob = ObligationItem(id="o", kind="FACT", polarity="REQUIRED", source_span=source)
+            ev = ResolvedEvidence("s", "p", 1, 1, None, None, source)
+            claim = binding.SemanticClaimView("boundary", cand)
+            assert not binding.validate_semantic_binding(ob, [claim], ev)
+            counts.append(calls[0])
+        assert counts[0] > 0 and counts[2] <= counts[0] * 5, (a, c, counts)
+
+    class CountStr(str):
+        reads = 0
+
+        def __iter__(self):
+            for ch in super().__iter__():
+                CountStr.reads += 1
+                yield ch
+
+    read_counts = []
+    for length in (90, 180, 360):
+        CountStr.reads = 0
+        ac = binding._build_ac({"甲" * (length - 1): [("x", "y", False)]})
+        assert len(binding._ac_substring_buckets(ac, CountStr("甲" * length))) == 2
+        read_counts.append(CountStr.reads)
+    assert read_counts[0] > 0 and read_counts[2] <= read_counts[0] * 5, read_counts
+
+    src = "金额>=下限；（收入+补贴）×2>=10"
+    ev = ResolvedEvidence("s", "p", 1, 1, None, None, src)
+    split_claims = [
+        binding.SemanticClaimView("boundary", "金额>=下限"),
+        binding.SemanticClaimView("boundary", "（收入+补贴）×2>=10"),
+    ]
+    assert not binding.validate_semantic_binding(
+        ObligationItem(id="o", kind="FACT", polarity="REQUIRED", source_span=src),
+        split_claims,
+        ev,
+        related_claims=split_claims,
+    )
+    for broken_pair in (("金额>=（", "下限）"), ("金额>=(", "下限)"), ("金额", "不低于下限")):
+        ev_broken = ResolvedEvidence("s", "p", 1, 1, None, None, "金额>=下限")
+        broken_claims = [binding.SemanticClaimView("boundary", part) for part in broken_pair]
+        assert [
+            d.code
+            for d in binding.validate_semantic_binding(
+                ObligationItem(id="o", kind="FACT", polarity="REQUIRED", source_span="金额>=下限"),
+                broken_claims,
+                ev_broken,
+                related_claims=broken_claims,
+            )
+        ] == ["FORMULA_OR_UNIT_DRIFT"]
 
 
 def test_formula_ast_preserves_grouping_order_and_multiplicity():

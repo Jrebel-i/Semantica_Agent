@@ -8,7 +8,7 @@ from sqlglot import exp
 from .contracts import AuditDefect
 from .public_text import has_sensitive_content, unsafe_business_formula, unsafe_public_text
 
-_COMPARISON = re.compile(r"(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?)\s*(%?)")
+_COMPARISON = re.compile(r"(>=|<=|!=|<>|>|<|=)\s*([+-]?\d+(?:\.\d+)?)\s*(%?)")
 _INTERVAL = re.compile(
     r"(\d{4}-\d\d-\d\d)\s*(?:至|到|through|to|and|\.{2,}|[-—–~,/])\s*(\d{4}-\d\d-\d\d)", re.I
 )
