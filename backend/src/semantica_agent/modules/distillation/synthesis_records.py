@@ -229,6 +229,15 @@ def has_sent_batches(db, run_id: str) -> bool:
     )
 
 
+def has_durable_job_progress(db, run_id: str, job_id: str) -> bool:
+    rows = db.execute(select(BatchRecord.state, BatchRecord.attempts).filter_by(run_id=run_id))
+    return any(
+        attempt.get("job") == job_id and (state == "verified" or attempt.get("outcome") == "split")
+        for state, attempts in rows
+        for attempt in attempts or ()
+    )
+
+
 def budget_failure_kind(db, run: Run) -> str | None:
     version = run.version
     failures = db.execute(
@@ -563,6 +572,7 @@ def configuration(models, *, policy=None, partition_caps="default"):
 
         config.update(
             rules=semantic_verify.RULES_V3,
+            behavior_revision=semantic_verify.STAGE2_BEHAVIOR_REVISION,
             planner=planning.PLANNER_VERSION,
             calibration={
                 ("primary" if i == 0 else f"verifier_{i}"): {
@@ -633,9 +643,13 @@ class _ParallelValidationFailure(Exception):
         self.original = original
 
 
-class StaleMapPlan(BudgetError):
+class StaleExecutionConfig(BudgetError):
     def __init__(self):
         super().__init__("执行配置已过期，请重新分析")
+
+
+class StaleMapPlan(StaleExecutionConfig):
+    pass
 
 
 class Journal:
@@ -667,7 +681,14 @@ class Journal:
             try:
                 with self.factory.begin() as db:
                     run = self.lock(db, check_config=False)
+                    stages = set(
+                        db.scalars(
+                            select(BatchRecord.stage).filter_by(run_id=run.run_id).distinct()
+                        )
+                    )
                     existing_config = run.config or {}
+                    if not existing_config and stages:
+                        raise StaleExecutionConfig()
                     if calls.policy and calls.policy.protocol_version == "semantic_v2":
                         if existing_config:
                             if "partition_caps" in existing_config:
@@ -677,7 +698,7 @@ class Journal:
                                     and set(raw_caps) == set(semantic_verify.DEFAULT_PARTITION_CAPS)
                                     and all(type(v) is int and v >= 1 for v in raw_caps.values())
                                 ):
-                                    raise BudgetError("执行配置已过期，请重新分析")
+                                    raise StaleExecutionConfig()
                                 self.partition_caps = dict(raw_caps)
                                 self.config = configuration(
                                     calls.models,
@@ -690,25 +711,24 @@ class Journal:
                                     calls.models, policy=calls.policy, partition_caps=None
                                 )
                             if (
-                                "planner" not in existing_config
-                                or "calibration" not in existing_config
-                            ):
-                                stages = set(
-                                    db.scalars(
-                                        select(BatchRecord.stage)
-                                        .filter_by(run_id=run.run_id)
-                                        .distinct()
-                                    )
+                                stages
+                                and "map_plan" not in stages
+                                and (
+                                    "planner" not in existing_config
+                                    or "calibration" not in existing_config
                                 )
-                                if stages and "map_plan" not in stages:
-                                    raise StaleMapPlan()
-                                existing_config = {
-                                    "planner": self.config["planner"],
-                                    "calibration": self.config["calibration"],
-                                    **existing_config,
-                                }
+                            ):
+                                raise StaleMapPlan()
+                            existing_config = {
+                                "planner": self.config["planner"],
+                                "calibration": self.config["calibration"],
+                                **existing_config,
+                            }
+                            if not stages:
+                                for field in ("behavior_revision", "rules"):
+                                    existing_config[field] = self.config[field]
                     if existing_config and existing_config != self.config:
-                        raise BudgetError("执行配置已过期，请重新分析")
+                        raise StaleExecutionConfig()
                     reconcile(db, run, ack=False, bounded=job is not None)
                     self._budget_failed = budget_failure_kind(db, run)
                     concept_scope = db.get(
@@ -805,8 +825,8 @@ class Journal:
         if not run or run.version != expected.version or run.phase != expected.phase:
             raise invalid()
         authorize(db, run, self.calls.settings, self.job)
-        if check_config and run.config and run.config != self.config:
-            raise BudgetError("执行配置已过期，请重新分析")
+        if check_config and run.config != self.config:
+            raise StaleExecutionConfig()
         return run
 
     def _pause(self, db, run):
@@ -922,6 +942,7 @@ class Journal:
         retry_error=None,
         _parallel=False,
         validate_prior=None,
+        can_inherit: Callable[[dict], bool] | None = None,
         node_spec=None,
         **metadata,
     ):
@@ -1017,21 +1038,26 @@ class Journal:
                                 validate_prior(prior.result)
                             except (TypeError, ValueError, KeyError, IndexError) as exc:
                                 raise invalid() from exc
-                        db.add(
-                            BatchRecord(
-                                run_id=run.run_id,
-                                stage=stage,
-                                digest=key[2],
-                                ordinal=ordinal,
-                                inputs=inputs,
-                                state="verified",
-                                result=prior.result,
-                                checksum=prior.checksum,
-                                attempts=inherited_attempts,
-                                **metadata,
+                        if (
+                            prior.run_id == run.run_id
+                            or can_inherit is None
+                            or can_inherit(prior.result)
+                        ):
+                            db.add(
+                                BatchRecord(
+                                    run_id=run.run_id,
+                                    stage=stage,
+                                    digest=key[2],
+                                    ordinal=ordinal,
+                                    inputs=inputs,
+                                    state="verified",
+                                    result=prior.result,
+                                    checksum=prior.checksum,
+                                    attempts=inherited_attempts,
+                                    **metadata,
+                                )
                             )
-                        )
-                        return prior.result, False
+                            return prior.result, False
             if row:
                 if row.inputs != inputs or any(getattr(row, k) != v for k, v in metadata.items()):
                     raise invalid()
@@ -1290,6 +1316,7 @@ class Journal:
         count_map_batch=False,
         validate=None,
         validate_cached=None,
+        can_inherit: Callable[[dict], bool] | None = None,
         grounded_collector=None,
         _parallel=False,
         node_spec=None,
@@ -1362,6 +1389,7 @@ class Journal:
                 retry_error=retry_error,
                 _parallel=_parallel,
                 validate_prior=validate_prior,
+                can_inherit=can_inherit,
                 node_spec=node_spec,
                 **metadata,
             )

@@ -19,6 +19,7 @@ from semantica_agent.modules.distillation import (
 )
 from semantica_agent.modules.distillation import synthesis_records as records
 from semantica_agent.modules.distillation.evidence_ledger import Evidence, Run
+from semantica_agent.request_budget import BudgetError
 
 
 def scenario(kb, count, **kwargs):
@@ -390,6 +391,39 @@ def test_rejected_parent_identifier_survives_split(kb):
         assert receipt.actual["output_tokens"] == 30 and receipt.actual["input_tokens"] == 21
 
 
+def test_reanalysis_reextracts_only_disclosure_failed_split_child(kb):
+    from test_synthesis_control import command, post
+
+    from semantica_agent.modules.jobs.usecases import claim_job
+
+    class Leaking(Restricted):
+        def result(self, stage, keys, answer):
+            if stage == "extract" and keys == self.requests[0][1][:1]:
+                answer["claims"][0]["rule"]["assertion"] += " PrivateColumn"
+            return super().result(stage, keys, answer)
+
+    case = private_case(kb)
+    engine, settings, run = case
+    parent = Leaking()
+    blocked = analyze(case, parent, job=dispatch(kb[0], run, "start"))
+    assert blocked.phase == "blocked"
+    leaking, clean = parent.requests[0][1]
+    with Session(engine) as db:
+        assert "PHYSICAL_LEAK" in db.get(Evidence, (run.run_id, leaking)).reason
+        assert db.get(Evidence, (run.run_id, clean)).status == "MERGED"
+    child = post(kb[0], blocked, "reanalyze", command(blocked.version, "retry")).json()["data"]
+    gateway = Adaptive()
+    done = semantic_pipeline.analyze(
+        engine,
+        settings,
+        child["synthesis_run_id"],
+        client=gateway,
+        job=claim_job(engine, child["job_id"]),
+    )
+    assert [keys for stage, keys in gateway.requests if stage == "extract"] == [[leaking]]
+    assert done.phase == "merged"
+
+
 def test_reanalysis_inherits_split_attempt_restrictions(kb):
     from test_synthesis_control import command, post
 
@@ -462,7 +496,6 @@ def test_http_capacity_respects_usage_and_legacy_hard_limit(monkeypatch, reason)
     from unittest.mock import MagicMock
 
     from semantica_agent.modules.distillation import investigation
-    from semantica_agent.request_budget import BudgetError
 
     conn = MagicMock()
     response = MagicMock(status=200)
@@ -701,8 +734,6 @@ def test_same_job_cannot_restore_allocation_from_missing_batch_count(kb, monkeyp
 
 @pytest.mark.parametrize("missing", ["planner", "calibration"])
 def test_pre_p1b_v3_checkpoint_without_planner_fails_closed_instead_of_rebilling(kb, missing):
-    from semantica_agent.request_budget import BudgetError
-
     engine, settings, run = case = scenario(kb, 2)
     settings.synthesis_map_batches_per_job = 1
     first = analyze(case, Adaptive(), job=dispatch(kb[0], run, "start"))
@@ -821,11 +852,7 @@ def test_invalid_merged_repair_keeps_turn_zero_success(kb, monkeypatch):
         ]
 
 
-def test_terminal_child_does_not_replay_on_auto_continuation(kb):
-    from test_phase2_checkpoints import jobs_for
-
-    from semantica_agent.modules.jobs.usecases import claim_job
-
+def test_terminal_child_blocks_auto_continue_and_does_not_replay_on_resume(kb):
     case = scenario(kb, 2)
     engine, settings, run = case
     settings.synthesis_auto_continue = True
@@ -833,10 +860,12 @@ def test_terminal_child_does_not_replay_on_auto_continuation(kb):
     gateway = LeftFails()
     job = dispatch(kb[0], run, "start")
     first = analyze(case, gateway, job=job)
-    assert first.phase == "queued"
+    assert first.phase == "blocked" and first.continuation_count == 0
     with Session(engine) as db:
-        (next_id,) = [j.job_id for j in jobs_for(db, run) if j.job_id != job.job_id]
-    done = analyze(case, gateway, job=claim_job(engine, next_id))
+        left = db.get(Evidence, (run.run_id, gateway.requests[0][1][0]))
+        assert left.status == "PENDING" and left.reason == "提取未通过 · INCOMPLETE"
+    resume_job = dispatch(kb[0], first, "resume")
+    done = analyze(case, gateway, job=resume_job)
     assert done.phase == "blocked" and gateway.sizes("extract") == [2, 1, 1]
     with Session(engine) as db:
         assert set(db.scalars(select(Evidence.status))) == {"PENDING", "MERGED"}
@@ -944,3 +973,293 @@ def test_invalid_then_budget_overrun_allows_same_config_reanalysis(kb):
         job=claim_job(engine, child["job_id"]),
     )
     assert done.phase == "merged"
+
+
+def _synthetic_primary_tree(kb, *, first_assertion="仅统计已出票订单", physical_evidence=None):
+    engine, settings, run = scenario(kb, 2)
+    with Session(engine) as db:
+        rows = [
+            dict(id=r.fingerprint, anchor=r.anchor, mentions=r.mentions)
+            for r in db.scalars(select(Evidence).filter_by(run_id=run.run_id))
+        ]
+    sources = list(semantic_pipeline._pending(engine, settings, run, run.user_id, rows))
+    models = semantic_batches.platform(engine, settings)
+    claims = [
+        dict(
+            id=f"c{i}",
+            source_id=source["id"],
+            quote=source["text"],
+            mention_ids=[m["mention_id"] for m in source["mentions"]],
+            rule=dict(
+                target=run.target,
+                business_domain="交易",
+                object="订单",
+                applicable_scope="全量",
+                effective_from=None,
+                effective_to=None,
+                statement_type="definition",
+                assertion=first_assertion if i == 1 else "仅统计已出票订单",
+                formula=None,
+                unit="不适用",
+                precision="不适用",
+                grain="不适用",
+                conditions=[],
+                exceptions=[],
+            ),
+        )
+        for i, source in enumerate(sources, 1)
+    ]
+    part = semantic_verify.BatchSemanticExtractV2(
+        core_definitions=claims,
+        physical_evidence=physical_evidence or [],
+        source_coverage=[dict(source_id=c["source_id"], rule_ids=[c["id"]]) for c in claims],
+        formulas_and_grains=[],
+        filters_and_exclusions=[],
+        exceptions_and_boundaries=[],
+        intra_batch_conflicts=[],
+        unresolved_subterms=[],
+    )
+
+    class SyntheticJournal:
+        calls = type("Calls", (), {"run": run, "models": models})()
+
+        def run_node(self, spec):
+            return records.CallOutcome("verified", result=part.model_dump())
+
+    issues = {}
+    restricted = {"biz_secret"}
+    kept, merged = semantic_verify._primary_tree(
+        SyntheticJournal(),
+        sources,
+        restricted,
+        restricted.update,
+        issues,
+        packed=semantic_verify.extract_batch(run.target, sources, models[0]),
+    )
+    return sources, kept, merged, issues
+
+
+def test_per_source_physical_leak_isolates_leaking_sibling_without_poisoning_clean_sibling(kb):
+    (left, right), kept, merged, issues = _synthetic_primary_tree(
+        kb, first_assertion="仅统计 biz_secret 订单"
+    )
+    assert [s["id"] for s in kept] == [right["id"]]
+    assert merged is not None and list(merged.grouped()) == [right["id"]]
+    assert issues == {left["id"]: "核验未通过 · PHYSICAL_LEAK"}
+
+
+def test_structural_ownership_error_still_rejects_entire_part(kb):
+    (left, right), kept, merged, issues = _synthetic_primary_tree(
+        kb,
+        physical_evidence=[
+            dict(
+                candidate_id="c1",
+                formula="SUM(amt)",
+                formula_span="SUM(amt)",
+                source_tables=["dw.tbl"],
+            )
+        ],
+    )
+    assert kept == [] and merged is None
+    assert set(issues) == {left["id"], right["id"]}
+
+
+def test_behavior_revision_change_blocks_started_resume_but_backfills_unstarted(kb):
+    engine, settings, run = scenario(kb, 1)
+    calls = semantic_batches.Calls(engine, settings, run, None)
+    full_config = records.configuration(calls.models, policy=calls.policy, partition_caps=None)
+    assert full_config["behavior_revision"] == semantic_verify.STAGE2_BEHAVIOR_REVISION
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).config = {
+            k: v for k, v in full_config.items() if k != "behavior_revision"
+        }
+    records.Journal(calls, None)
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).config == full_config
+
+    case = scenario(kb, 2)
+    eng2, set2, run2 = case
+    set2.synthesis_map_batches_per_job = 1
+    first = analyze(case, Adaptive(), job=dispatch(kb[0], run2, "start-rev"))
+    with Session(eng2) as db, db.begin():
+        live = db.get(Run, first.run_id)
+        live.config = {**live.config, "behavior_revision": "stage2-old-v1"}
+    job = dispatch(kb[0], first, "resume-rev")
+    with Session(eng2) as db:
+        calls2 = semantic_batches.Calls(eng2, set2, db.get(Run, first.run_id), None, job)
+    with pytest.raises(BudgetError, match="执行配置已过期，请重新分析"):
+        records.Journal(calls2, job)
+
+
+def test_stagnant_batch_limit_wave_does_not_auto_continue(kb):
+    engine, settings, run = scenario(kb, 2)
+    settings.synthesis_auto_continue = True
+    job = dispatch(kb[0], run, "stagnant")
+    with Session(engine) as db:
+        live = db.get(Run, run.run_id)
+        db.expunge(live)
+    done = semantic_pipeline._save(
+        engine,
+        settings,
+        live,
+        None,
+        {},
+        {},
+        None,
+        job,
+        hit_batch_limit=True,
+        progressed=True,
+        metadata={},
+    )
+    assert done.phase == "blocked" and done.continuation_count == 0
+
+
+@pytest.mark.parametrize(
+    "mode,failure",
+    [(mode, None) for mode in ("known", "same", "late", "repair", "limit", "child_limit")]
+    + [("repair", BudgetError), ("repair", TimeoutError)],
+)
+def test_live_disclosure_attribution(kb, mode, failure):
+    count = {"same": 3, "late": 4}.get(mode, 2)
+    case = scenario(kb, count, tails=["非测试单 SUM(PrivateColumn)"] * count)
+    engine, settings, run = case
+    leak_index = 1 if mode == "same" else 0
+    limited = mode in ("limit", "child_limit")
+    if limited:
+        settings.synthesis_auto_continue = True
+        settings.synthesis_map_batches_per_job = 1 if mode == "limit" else 2
+    if mode not in ("same", "late"):
+        calls = semantic_batches.Calls(engine, settings, run, None)
+        config = records.configuration(calls.models, policy=calls.policy)
+        if mode == "limit":
+            config["partition_caps"]["extract"] = 1
+        with Session(engine) as db, db.begin():
+            db.get(Run, run.run_id).config = config
+            db.add(
+                records.BatchRecord(
+                    run_id=run.run_id,
+                    stage="repair",
+                    digest="prior",
+                    ordinal=0,
+                    inputs=[],
+                    state="rejected",
+                    attempts=[dict(job=None, restricted_identifiers=["PrivateColumn"])],
+                )
+            )
+
+    class Disclosure(Adaptive):
+        def result(self, stage, keys, answer):
+            root = self.requests[0][1]
+            if failure and stage == "audit_1" and len(self.sizes(stage)) == 2:
+                raise failure("sibling verification failed")
+            if mode == "repair" and stage == "audit_1" and len(self.sizes(stage)) == 1:
+                for vote in answer["verdicts"]:
+                    vote.update(
+                        verdict="FAIL_REPAIRABLE",
+                        defects=[dict(code="EXCEPTION_OMISSION", obligation_id="o1")],
+                        repair_hints=[vote["source_id"]],
+                    )
+            if stage == ("repair" if mode == "repair" else "extract"):
+                if mode in ("late", "child_limit") and keys == root:
+                    raise synthesis.OutputCapacityError("finish_length")
+                for claim in answer["claims"]:
+                    key = claim["source_id"]
+                    if key == root[leak_index]:
+                        claim["rule"]["assertion"] += " PrivateColumn"
+                    elif (mode == "same" and key == root[0]) or (
+                        mode == "late" and key == root[-1]
+                    ):
+                        claim["rule"].update(statement_type="formula", formula="SUM(PrivateColumn)")
+            return answer
+
+    gateway = Disclosure()
+    job = dispatch(kb[0], run, "start")
+    done = analyze(case, gateway, job=job)
+    assert done.phase == "blocked" and done.continuation_count == 0
+    expected = {"limit": [1], "child_limit": [2, 1], "late": [4, 2, 2]}
+    assert gateway.sizes("extract") == expected.get(mode, [count])
+    if mode == "repair":
+        assert gateway.sizes("repair") == [2]
+    root = gateway.requests[0][1]
+    leaking = root[leak_index]
+    with Session(engine) as db:
+        item = db.get(Evidence, (run.run_id, leaking))
+        assert item.status == "PENDING" and item.reason == "核验未通过 · PHYSICAL_LEAK"
+        assert not item.rules
+        if failure:
+            assert gateway.sizes("audit_1") == [2, 1]
+            sibling = db.get(Evidence, (run.run_id, root[1]))
+            assert sibling.status == "PENDING"
+            if failure is TimeoutError:
+                assert sibling.reason == "提取或独立核验不完整，请回读原文"
+            else:
+                assert "预算不足" in done.blocker
+        elif limited:
+            completed = db.scalars(
+                select(records.BatchRecord).filter_by(
+                    run_id=run.run_id, stage="extract", state="verified"
+                )
+            ).one()
+            assert completed.inputs == [leaking] and completed.attempts[-1]["job"] == job.job_id
+            assert records.has_durable_job_progress(db, run.run_id, job.job_id)
+            assert not records.has_durable_job_progress(db, run.run_id, "other-job")
+        else:
+            for key in set(root) - {leaking}:
+                sibling = db.get(Evidence, (run.run_id, key))
+                assert sibling.status == "MERGED", sibling.reason
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (None, None),
+        ("behavior_revision", None),
+        ("behavior_revision", "old"),
+        ("rules", None),
+        ("rules", "semantic-v11"),
+    ],
+)
+def test_started_stale_config_blocks_resume(kb, field, value):
+    case = scenario(kb, 2)
+    engine, settings, run = case
+    settings.synthesis_map_batches_per_job = 1
+    first = analyze(case, Adaptive(), job=dispatch(kb[0], run, "start"))
+    job = dispatch(kb[0], first, "resume")
+    with Session(engine) as db, db.begin():
+        live = db.get(Run, run.run_id)
+        config = dict(live.config) if field else {}
+        if field:
+            config.pop(field)
+            if value:
+                config[field] = value
+        live.config = config
+    with Session(engine) as db:
+        calls = semantic_batches.Calls(engine, settings, db.get(Run, run.run_id), None, job)
+    with pytest.raises(records.StaleExecutionConfig, match="执行配置已过期，请重新分析"):
+        records.Journal(calls, job)
+    gateway = Adaptive()
+    done = analyze(case, gateway, job=job)
+    assert done.phase == "blocked" and done.blocker == "执行配置已过期，请重新分析"
+    assert not gateway.requests
+
+
+def test_unstarted_config_upgrades_only_revisions_and_missing_plan(kb):
+    engine, settings, run = scenario(kb, 1)
+    calls = semantic_batches.Calls(engine, settings, run, None)
+    current = records.configuration(calls.models, policy=calls.policy)
+    for field in ("models", "policy_digest", "planner", "calibration"):
+        with Session(engine) as db, db.begin():
+            db.get(Run, run.run_id).config = {**current, field: "changed"}
+        with pytest.raises(records.StaleExecutionConfig):
+            records.Journal(calls, None)
+    for revisions in ({}, dict(behavior_revision="old", rules="semantic-v11")):
+        with Session(engine) as db, db.begin():
+            config = {
+                k: v
+                for k, v in current.items()
+                if k not in ("planner", "calibration", "behavior_revision", "rules")
+            }
+            db.get(Run, run.run_id).config = {**config, **revisions}
+        records.Journal(calls, None)
+        with Session(engine) as db:
+            assert db.get(Run, run.run_id).config == current

@@ -203,12 +203,17 @@ def _save(
         if calls and calls.usage:
             live.usage = calls.usage
         db.flush()
+        check_continuation = (
+            job is not None and hit_batch_limit and settings.synthesis_auto_continue
+        )
+        newly_verified = False
         for status, reason in (
             ("EXTRACTED", "原文规则已提取"),
             ("VERIFIED", "独立核验一致"),
             ("MERGED", "已归并到候选规则"),
         ):
             eligible = {}
+            transitions = []
             for key, values in rules.items():
                 row = db.get(ledger.Evidence, (live.run_id, key))
                 if row.status in ("CONFLICTED", "MERGED") or (
@@ -218,9 +223,9 @@ def _save(
                 if status == "MERGED" and (key in issues or blocker or row.status != "VERIFIED"):
                     continue
                 eligible[key] = values, row.mentions
+                if check_continuation and status != "MERGED" and row.status != status:
+                    transitions.append(row)
             if eligible:
-                if status in ("EXTRACTED", "VERIFIED"):
-                    progressed = True
                 ledger.change(
                     db,
                     live,
@@ -229,6 +234,8 @@ def _save(
                     expected_version=live.version,
                     settings=settings,
                 )
+                if any(item.status == status for item in transitions):
+                    newly_verified = True
         if representatives:
             ledger.consolidate(db, live, representatives, user_id)
         live.version += 1
@@ -263,16 +270,17 @@ def _save(
         live.updated_at = _utc_now()
         has_sent = records.has_sent_batches(db, live.run_id)
         can_auto_continue = (
-            job is not None
-            and hit_batch_limit
-            and settings.synthesis_auto_continue
-            and progressed
+            check_continuation
             and live.continuation_count < settings.synthesis_max_continuations
-            and (metadata is None or not issues)
+            and not issues
             and not stats["by_status"]["CONFLICTED"]
             and not pausing
             and not has_sent
             and budget_available(db, live)
+            and (
+                newly_verified
+                or (progressed and records.has_durable_job_progress(db, live.run_id, job.job_id))
+            )
         )
         if can_auto_continue:
             live.phase = "queued"
@@ -504,6 +512,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             needed = pending_keys.intersection(s["id"] for s in batch.sources)
             if not needed:
                 continue
+            partial_issues = {}
             try:
                 if v2:
                     updates = metadata.copy()
@@ -513,17 +522,22 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                         updates,
                         extra_restricted=discovered_restricted,
                         needed_keys=needed,
+                        out_issues=partial_issues,
                     )
                     metadata.update({k: updates[k] for k in needed if k in verified})
                 else:
                     verified, pending = journal.extract(batch, _extract)
             except records.BatchLimit:
+                issues.update({k: v for k, v in partial_issues.items() if k in needed})
                 hit_batch_limit = True
                 break
             except BudgetError:
+                issues.update({k: v for k, v in partial_issues.items() if k in needed})
                 raise
             except _FAILURES:
-                issues.update(dict.fromkeys(needed, "提取或独立核验不完整，请回读原文"))
+                issues.update({k: v for k, v in partial_issues.items() if k in needed})
+                for k in needed:
+                    issues.setdefault(k, "提取或独立核验不完整，请回读原文")
             else:
                 rules.update({k: v for k, v in verified.items() if k in needed})
                 issues.update({k: v for k, v in pending.items() if k in needed})
@@ -554,7 +568,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 if any(semantic_fingerprint(r) not in merged for r in values):
                     issues.setdefault(key, "归并未覆盖全部规则")
         calls.check()
-    except records.StaleMapPlan as exc:
+    except records.StaleExecutionConfig as exc:
         blocker = str(exc)
     except BudgetError as exc:
         if isinstance(exc, semantic_reduce.ReduceBudgetError):

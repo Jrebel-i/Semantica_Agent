@@ -65,10 +65,11 @@ from .semantic_wire import (
     repair_payload,
 )
 from .synthesis import serialize
-from .synthesis_records import CallOutcome, NodeCallSpec, digest
+from .synthesis_records import BatchLimit, CallOutcome, NodeCallSpec, digest
 
 PROTOCOL_V3 = "verify-v3"
-RULES_V3 = "semantic-v11"
+RULES_V3 = "semantic-v12"
+STAGE2_BEHAVIOR_REVISION = "stage2-disclosure-attribution-v2-continuation-v2"
 RULES_V2 = "semantic-v10"
 PROTOCOL_V2 = "verify-v2"
 
@@ -355,7 +356,13 @@ def harvest_wire_physical(raw_answer: object, *, sources: EvidenceIndex) -> set[
 
 
 def materialize_stage2_extract_v3(
-    target, sources, raw_answer, *, extra_restricted=(), discovered=None
+    target,
+    sources,
+    raw_answer,
+    *,
+    extra_restricted=(),
+    discovered=None,
+    validate_public: bool = True,
 ):
     index = Stage2EvidenceIndex(sources)
     if isinstance(raw_answer, Stage2ExtractWireV3):
@@ -371,10 +378,19 @@ def materialize_stage2_extract_v3(
         normalized,
         extra_restricted=set(extra_restricted) | harvested,
         discovered=discovered,
+        validate_public=validate_public,
     )
 
 
-def validate_primary_v2(target, sources, answer, *, extra_restricted=(), discovered=None):
+def validate_primary_v2(
+    target,
+    sources,
+    answer,
+    *,
+    extra_restricted=(),
+    discovered=None,
+    validate_public=True,
+):
     indexed = {s["id"]: s for s in sources}
     if (
         not indexed
@@ -437,15 +453,27 @@ def validate_primary_v2(target, sources, answer, *, extra_restricted=(), discove
             if ids:
                 record(ids)
     restricted = set(extra_restricted) | grounded
-    for c in by_id.values():
-        private = {"statement_type"}
-        if c.rule.statement_type == "formula":
-            private.update(("formula", "assertion"))
-        if validate_public_content(
-            c.rule.model_dump(exclude=private), restricted_identifiers=restricted
-        ):
-            raise ValueError("PHYSICAL_LEAK")
+    if validate_public and _public_leaks_by_source(batch, restricted):
+        raise ValueError("PHYSICAL_LEAK")
     return batch
+
+
+def _public_leaks_by_source(batch, restricted):
+    leaking = set()
+    for claim_group in batch.grouped().values():
+        for claim in claim_group:
+            if validate_public_content(
+                _rule_public_dump(claim.rule), restricted_identifiers=restricted
+            ):
+                leaking.add(claim.source_id)
+    return leaking
+
+
+def _rule_public_dump(rule):
+    private = {"statement_type"}
+    if rule.statement_type == "formula":
+        private.update(("formula", "assertion"))
+    return rule.model_dump(exclude=private)
 
 
 @cache
@@ -842,12 +870,7 @@ def check_run_public_isolation(rules, metadata, *, extra_restricted=(), source_t
     leaks = {}
     for key, values in rules.items():
         for rule in values:
-            private = {"statement_type"}
-            if rule.statement_type == "formula":
-                private.update(("formula", "assertion"))
-            if validate_public_content(
-                rule.model_dump(exclude=private), restricted_identifiers=restricted
-            ):
+            if validate_public_content(_rule_public_dump(rule), restricted_identifiers=restricted):
                 leaks[key] = "核验未通过 · PHYSICAL_LEAK"
                 break
     return leaks
@@ -960,8 +983,22 @@ def _primary_tree(
 
         def validate(answer, grounded):
             return materialize_stage2_extract_v3(
-                target, group, answer, extra_restricted=restricted, discovered=grounded
+                target,
+                group,
+                answer,
+                extra_restricted=restricted,
+                discovered=grounded,
+                validate_public=False,
             ).model_dump()
+
+        def can_inherit(result):
+            try:
+                validate_primary_v2(
+                    target, group, result, extra_restricted=restricted, validate_public=True
+                )
+                return True
+            except ValueError:
+                return False
 
         call = dict(
             stage=stage,
@@ -975,7 +1012,8 @@ def _primary_tree(
             repair_round=int(repair),
             candidate_digest=digest(prior) if repair else "",
             validate=validate,
-            validate_cached=partial(validate_primary_v2, target, group),
+            validate_cached=partial(validate_primary_v2, target, group, validate_public=False),
+            can_inherit=can_inherit,
             grounded_collector=record,
         )
         return _spec(
@@ -989,58 +1027,110 @@ def _primary_tree(
 
     caps = getattr(journal, "partition_caps", DEFAULT_PARTITION_CAPS)
     ready = deque(_partition(sources, build, caps["extract"]) if repair else [build(sources)])
-    parts = []
+    structurally_valid = []
+    leak_reason = "核验未通过 · PHYSICAL_LEAK"
+
+    def attribute(part):
+        leaking = _public_leaks_by_source(part, restricted)
+        issues.update(dict.fromkeys(leaking, leak_reason))
+        return leaking
+
+    def run(spec):
+        if hasattr(journal, "run_node"):
+            return journal.run_node(spec)
+        args = spec.call.copy()
+        result, cached = journal.run_call(
+            args.pop("stage"), args.pop("request_bytes"), args.pop("inputs"), **args
+        )
+        return CallOutcome("verified", result, cached)
+
     while ready:
         spec = ready.popleft()
-        if hasattr(journal, "run_node"):
-            outcome = journal.run_node(spec)
-        else:
-            args = spec.call.copy()
-            result, cached = journal.run_call(
-                args.pop("stage"), args.pop("request_bytes"), args.pop("inputs"), **args
-            )
-            outcome = CallOutcome("verified", result, cached)
+        try:
+            outcome = run(spec)
+        except BatchLimit:
+            for _, part in structurally_valid:
+                attribute(part)
+            raise
         if outcome.kind == "split":
             for child in reversed(outcome.children):
                 ready.appendleft(
                     build([indexed[k] for k in child["inputs"]], parent=spec, path=child["path"])
                 )
-        elif outcome.kind == "terminal_invalid":
-            issues.update(dict.fromkeys(spec.call["inputs"], failure))
-        else:
-            part = BatchSemanticExtractV2.model_validate(outcome.result)
-            record(
-                _batch_restricted(
-                    part, source_texts={k: indexed[k]["text"] for k in spec.call["inputs"]}
-                )
+            continue
+        keys = spec.call["inputs"]
+        if outcome.kind == "terminal_invalid":
+            issues.update(dict.fromkeys(keys, failure))
+            continue
+        group = [indexed[k] for k in keys]
+        part_grounded = set()
+        try:
+            validated_part = validate_primary_v2(
+                target,
+                group,
+                outcome.result,
+                extra_restricted=restricted,
+                discovered=part_grounded,
+                validate_public=False,
             )
-            parts.append((spec.call["inputs"], part))
+        except ValueError:
+            record(part_grounded)
+            issues.update(dict.fromkeys(keys, failure))
+            continue
+        record(part_grounded)
+        record(
+            _batch_restricted(validated_part, source_texts={k: indexed[k]["text"] for k in keys})
+        )
+        structurally_valid.append((keys, validated_part))
 
     clean, successful = [], []
-    for keys, part in parts:
-        group = [indexed[k] for k in keys]
-        try:
-            validate_primary_v2(target, group, part.model_dump(), extra_restricted=restricted)
-        except ValueError:
-            issues.update(dict.fromkeys(keys, failure if repair else "核验未通过 · PHYSICAL_LEAK"))
+    for keys, part in structurally_valid:
+        leaking = attribute(part)
+        retained_keys = [key for key in keys if key not in leaking]
+        if not retained_keys:
             continue
-        clean.append(part)
-        successful.extend(group)
+        retained_group = [indexed[key] for key in retained_keys]
+        retained_payload = part.subset(retained_keys) if leaking else part.model_dump()
+        try:
+            retained = validate_primary_v2(
+                target,
+                retained_group,
+                retained_payload,
+                validate_public=True,
+                extra_restricted=restricted,
+            )
+        except ValueError:
+            issues.update(dict.fromkeys(retained_keys, failure))
+            continue
+        clean.append(retained)
+        successful.extend(retained_group)
     if not clean:
         return [], None
     try:
         merged = _merge_extract_batches(clean)
         return successful, validate_primary_v2(
-            target, successful, merged.model_dump(), extra_restricted=restricted
+            target,
+            successful,
+            merged.model_dump(),
+            validate_public=True,
+            extra_restricted=restricted,
         )
     except ValueError:
         issues.update(dict.fromkeys((s["id"] for s in successful), failure))
         return [], None
 
 
-def extract(journal, packed, metadata, *, extra_restricted=None, needed_keys=None):
+def extract(
+    journal,
+    packed,
+    metadata,
+    *,
+    extra_restricted=None,
+    needed_keys=None,
+    out_issues=None,
+):
     sources = packed.sources
-    issues = {}
+    issues = out_issues if out_issues is not None else {}
     batch_restricted = collect_restricted_identifiers(metadata) | set(extra_restricted or ())
 
     def record_restricted(items):
@@ -1051,7 +1141,12 @@ def extract(journal, packed, metadata, *, extra_restricted=None, needed_keys=Non
             extra_restricted.update(items)
 
     sources, batch = _primary_tree(
-        journal, sources, batch_restricted, record_restricted, issues, packed=packed
+        journal,
+        sources,
+        batch_restricted,
+        record_restricted,
+        issues,
+        packed=packed,
     )
     verify_sources = [s for s in sources if needed_keys is None or s["id"] in needed_keys]
     if not verify_sources:
@@ -1121,11 +1216,8 @@ def extract(journal, packed, metadata, *, extra_restricted=None, needed_keys=Non
     if batch_restricted and verified:
         for key in list(verified):
             for rule in verified[key]:
-                private = {"statement_type"}
-                if rule.statement_type == "formula":
-                    private.update(("formula", "assertion"))
                 if validate_public_content(
-                    rule.model_dump(exclude=private), restricted_identifiers=batch_restricted
+                    _rule_public_dump(rule), restricted_identifiers=batch_restricted
                 ):
                     verified.pop(key, None)
                     metadata.pop(key, None)

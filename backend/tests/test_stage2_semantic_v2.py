@@ -2024,7 +2024,7 @@ def test_verified_paraphrases_merge_all_origins(kb, dual):
     gateway = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
     assert done.phase == "merged", (done.blocker, gateway.calls)
-    assert done.config["rules"] == "semantic-v11" and done.config["protocol"] == "verify-v3"
+    assert done.config["rules"] == "semantic-v12" and done.config["protocol"] == "verify-v3"
     assert len(done.config["models"]) == 2 + dual
     with Session(engine) as db:
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
@@ -4607,7 +4607,7 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
     gw = RejectedRepairWithGroundedFormulaGateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gw)
     assert done.phase == "blocked"
-    assert gw.turn0_accepted and gw.repair_calls == 10
+    assert gw.turn0_accepted and gw.repair_calls == 1
     with Session(engine) as db:
         ev = db.get(Evidence, (run.run_id, gw.turn0_accepted))
         assert ev.status == "PENDING"
@@ -5352,7 +5352,7 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
     gw1 = ParentRejectedThenRetryCleanGateway()
     parent_done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gw1, job=job1)
     assert parent_done.phase == "blocked"
-    assert gw1.extract_calls == 12
+    assert gw1.extract_calls == 1
     with Session(engine) as db:
         parent_ver = db.get(Run, run.run_id).version
 
@@ -5796,6 +5796,8 @@ def test_legacy_non_ascii_formula_only_checkpoint_recovery_blocks_leak(
             src0.reason = "人工排除"
             src0.rules = []
         live_run = db.get(Run, run.run_id)
+        calls = semantic_batches.Calls(engine, settings, live_run, None)
+        live_run.config = records.configuration(calls.models, policy=calls.policy)
         live_run.phase = "blocked"
         ver = live_run.version
         leaked_fp = src1.fingerprint
@@ -5834,14 +5836,16 @@ def test_legacy_non_ascii_formula_only_checkpoint_recovery_blocks_leak(
     assert done.phase == "blocked"
     with Session(engine) as db:
         ev = db.get(Evidence, (run.run_id, leaked_fp))
-        assert ev.status == "PENDING"
+        assert ev.status == "PENDING" and "PHYSICAL_LEAK" in (ev.reason or "")
         extract_rec = db.scalar(
             select(records.BatchRecord)
             .filter_by(run_id=run.run_id, stage="extract")
             .order_by(records.BatchRecord.ordinal)
         )
-        assert extract_rec is not None and extract_rec.state == "rejected"
-        assert len(extract_rec.attempts) == 2
+        assert extract_rec is not None and extract_rec.state == "verified"
+        if not exclude_source:
+            clean_ev = db.get(Evidence, (run.run_id, src0_fp))
+            assert clean_ev.status == "MERGED"
         proposals = db.scalars(
             select(DistillationProposal).filter_by(project_id=run.project_id)
         ).all()
@@ -6289,7 +6293,10 @@ def test_partial_formula_blocks_retry_and_redacts_inherited_http_conflict(kb, sh
         attempts = root.attempts
         expected_ids = {"秘密表", "秘密金额"} if shape == "formula" else {"秘密金额"}
         assert expected_ids <= set(attempts[0]["restricted_identifiers"])
-        assert attempts[1]["error_reason"] == "physical_leak"
+        assert root.state == "verified"
+        leaking = db.get(Evidence, (run.run_id, root.inputs[0]))
+        assert leaking.status == "PENDING" and "PHYSICAL_LEAK" in leaking.reason
+        assert db.get(Evidence, (run.run_id, root.inputs[1])).status == "MERGED"
     response = post(kb[0], parent, "reanalyze", command(parent.version, "inherited-conflict"))
     assert response.status_code == 200, response.text
     child = response.json()["data"]
@@ -6308,13 +6315,15 @@ def test_partial_formula_blocks_retry_and_redacts_inherited_http_conflict(kb, sh
                 answer["core_definitions"] = []
             return answer
 
+    gateway = Conflict("CONTRADICTORY")
     done = semantic_pipeline.analyze(
         engine,
         settings,
         child["synthesis_run_id"],
-        client=Conflict("CONTRADICTORY"),
+        client=gateway,
         job=claim_job(engine, child["job_id"]),
     )
+    assert any(name == "Stage2ExtractWireV3" for _, name, _ in gateway.calls)
     assert done.phase == "blocked"
     result = kb[0].get(f"{ROOT}{done.run_id}/evidence")
     assert result.status_code == 200
