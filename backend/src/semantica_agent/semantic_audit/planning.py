@@ -203,6 +203,8 @@ def estimate_stage(
     claims: int = 0,
     obligations: int = 0,
     defects: int = 0,
+    dependency_count: int = 0,
+    finding_density: int = 0,
     reasoning_reserve: int = 0,
     calibration: Calibration | None = None,
 ) -> Prediction:
@@ -212,6 +214,8 @@ def estimate_stage(
     c = max(0, claims)
     o = max(0, obligations)
     d = max(0, defects)
+    dependencies = max(0, dependency_count)
+    findings = max(0, finding_density)
     if stage_family == "stage1_extract":
         vis = 96 + 100 * s + ceil_div(b, 4)
         content = 256 + 260 * s + b
@@ -225,8 +229,8 @@ def estimate_stage(
         vis = 96 + 100 * s + 80 * c + 36 * d + ceil_div(b, 6)
         content = 256 + 260 * s + 220 * c + 100 * d + b
     elif stage_family == "cross_piece_audit":
-        vis = 96 + 32 * s + 18 * c
-        content = 256 + 100 * s + 60 * c
+        vis = 96 + 32 * s + 18 * c + 24 * dependencies + 32 * findings
+        content = 256 + 100 * s + 60 * c + 120 * dependencies + 160 * findings
     elif stage_family == "stage2_extract":
         vis = 96 + 120 * s + 150 * m + ceil_div(b, 5)
         content = 256 + 350 * s + 450 * m + b

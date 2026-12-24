@@ -45,11 +45,11 @@ STAGE1_PROTOCOL_V3 = "stage1-semantic-v3"
 ROUTE_VERSION = "statement-route-v1"
 
 STAGE1_BEHAVIORAL_REVISION = dict(
-    grounding_binding="s1-grounding-binding-v2",
-    repair_planning_application="s1-repair-plan-application-v2",
-    audit_materialization="s1-audit-materialization-v2",
-    public_projection_attribution="s1-public-projection-attribution-v2",
-    capacity_estimation="s1-capacity-estimation-v2",
+    grounding_binding="stage1-wave-b-v2",
+    repair_planning_application="stage1-wave-b-v2",
+    audit_materialization="stage1-wave-b-v2",
+    public_projection_attribution="stage1-wave-b-v2",
+    capacity_estimation="stage1-wave-b-v2",
 )
 
 EXECUTION_V3 = dict(
@@ -516,6 +516,21 @@ def latest_migration_call(session: Session, task_id: str) -> ZoneAMigrationCall 
         .order_by(ZoneAMigrationCall.created_at.desc(), ZoneAMigrationCall.call_id.desc())
         .limit(1)
     )
+
+
+def _is_replacement_task(task: ZoneAMigrationTask | None) -> bool:
+    if not task or not task.batch_plan_sha256 or not task.batches:
+        return False
+    try:
+        execution = json.loads(task.batches[0].anchor_json)["_execution"]
+    except (KeyError, ValueError, TypeError):
+        return False
+    return execution == dict(EXECUTION_V3, repair="replacement-v1")
+
+
+def is_frozen_replacement(factory: sessionmaker, task_id: str) -> bool:
+    with factory() as session:
+        return _is_replacement_task(session.get(ZoneAMigrationTask, task_id))
 
 
 @dataclass
@@ -988,13 +1003,7 @@ class Checkpoints:
     def select_frozen_repair(self, legacy_digest):
         with self.factory() as session:
             task = session.get(ZoneAMigrationTask, self.task_id)
-            if not task or not task.batch_plan_sha256 or not task.batches:
-                return
-            try:
-                execution = json.loads(task.batches[0].anchor_json)["_execution"]
-            except (KeyError, ValueError, TypeError):
-                return
-            if execution == dict(EXECUTION_V3, repair="replacement-v1"):
+            if _is_replacement_task(task):
                 version = session.get(ZoneADocumentVersion, task.version_id)
                 self.digest = legacy_digest(version.parser_version, version.content_sha256)
                 self.repair_protocol = "replacement-v1"

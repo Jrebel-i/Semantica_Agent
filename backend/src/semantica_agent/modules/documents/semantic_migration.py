@@ -10,6 +10,7 @@ from typing import Any, Literal
 from semantica_agent.modules.operations.model_policy import ModelSpec, ResolvedModelPolicy
 from semantica_agent.request_budget import BudgetError
 from semantica_agent.semantic_audit.contracts import (
+    AuditDefect,
     QuorumDecision,
     SourceAuditVerdict,
     SourceObligationInventory,
@@ -32,6 +33,7 @@ from semantica_agent.semantic_audit.policy import evaluate_quorum
 from semantica_agent.semantic_audit.wire import (
     AuditWireV3,
     CrossAuditWireV3,
+    DefectBinding,
     EvidenceIndex,
     EvidencePointer,
     IndexedPointer,
@@ -106,6 +108,32 @@ Evidence pointers must use either a two-integer inclusive lines pair
 never both; omit value_or_operator unless it is an exact verbatim
 substring of the cited lines or ref.
 Omit optional fields when absent."""
+_SINGLE_LINE_GUIDANCE = (
+    "Single-line shorthand [line] or line is also accepted as an equivalent of [line,line]. "
+    "A ref may identify a server-registered verbatim excerpt."
+)
+_WAREHOUSE_EXTRACT_GUIDANCE = (
+    "Extraction separates plain business descriptions from proposed physical mappings.\n"
+    "Emit proposed_table_ref, proposed_column or proposed_predicate only when the\n"
+    "candidate's frozen evidence directly owns that proposed mapping.\n"
+    "Put structured conditions and exceptions in their typed fields.\n"
+    + _SINGLE_LINE_GUIDANCE
+    + "\n"
+)
+_KNOWLEDGE_EXTRACT_GUIDANCE = _SINGLE_LINE_GUIDANCE + "\n"
+_INVENTORY_GUIDANCE = (
+    _SINGLE_LINE_GUIDANCE
+    + " An obligation may use value_ref to select one exact registered literal\n"
+    "from its source evidence instead of supplying value_or_operator.\n"
+)
+_AUDIT_GUIDANCE = (
+    "Each source uses its own local alias namespace via allowed_claim_aliases and\n"
+    "allowed_obligation_aliases. Select only aliases listed for that source and never\n"
+    "substitute an alias from another source.\n" + _SINGLE_LINE_GUIDANCE + "\n"
+)
+_CROSS_GUIDANCE = (
+    "Single-line shorthand [line] or line is also accepted as an equivalent of [line,line].\n"
+)
 _EXTRACT = """Extract every independently meaningful statement from each source.
 Preserve its meaning, polarity, quantities, units, relationships,
 conditions, exceptions, scope and validity.
@@ -179,13 +207,72 @@ _SCHEMAS = dict(
 )
 
 
+_LEGACY_LINES_SCHEMA = {
+    "items": {"minimum": 1, "type": "integer"},
+    "maxItems": 2,
+    "minItems": 2,
+    "title": "Lines",
+    "type": "array",
+}
+
+
+def _legacy_schema_dict(schema_cls):
+    raw = deepcopy(schema_cls.model_json_schema())
+    defs = raw.get("$defs", {})
+    for name, item in defs.items():
+        props = item.get("properties")
+        if not isinstance(props, dict):
+            continue
+        if "lines" in props and "anyOf" in props["lines"]:
+            props["lines"] = deepcopy(_LEGACY_LINES_SCHEMA)
+        if name == "WireObligation":
+            props.pop("value_ref", None)
+        if name == "WireQuestion":
+            props.pop("left_ref", None)
+            props.pop("right_ref", None)
+            props["left_line"] = {"minimum": 1, "title": "Left Line", "type": "integer"}
+            props["right_line"] = {"minimum": 1, "title": "Right Line", "type": "integer"}
+            item["required"] = [
+                "category",
+                "question",
+                "impact",
+                "left_line",
+                "right_line",
+            ]
+    return raw
+
+
+def _stage_guidance(kind, *, knowledge=False):
+    if kind in ("extract", "repair"):
+        return _KNOWLEDGE_EXTRACT_GUIDANCE if knowledge else _WAREHOUSE_EXTRACT_GUIDANCE
+    if kind == "inventory":
+        return _INVENTORY_GUIDANCE
+    if kind == "audit":
+        return _AUDIT_GUIDANCE
+    return _CROSS_GUIDANCE
+
+
 def _prompts(schemas):
+    knowledge = schemas.get("extract") is KnowledgeExtractWireV3
     return {
         k: _COMMON
         + "\n"
         + _TEXTS[k]
         + "\n"
         + json.dumps(v.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+        + _stage_guidance(k, knowledge=knowledge)
+        for k, v in schemas.items()
+    }
+
+
+def _legacy_prompts(schemas):
+    return {
+        k: _COMMON
+        + "\n"
+        + _TEXTS[k]
+        + "\n"
+        + json.dumps(_legacy_schema_dict(v), ensure_ascii=False, separators=(",", ":"))
         for k, v in schemas.items()
     }
 
@@ -193,6 +280,8 @@ def _prompts(schemas):
 PROMPTS = _prompts(_SCHEMAS)
 _KNOWLEDGE_SCHEMAS = dict(_SCHEMAS, extract=KnowledgeExtractWireV3, repair=KnowledgeExtractWireV3)
 _KNOWLEDGE_PROMPTS = _prompts(_KNOWLEDGE_SCHEMAS)
+_LEGACY_PROMPTS = _legacy_prompts(_SCHEMAS)
+_LEGACY_KNOWLEDGE_PROMPTS = _legacy_prompts(_KNOWLEDGE_SCHEMAS)
 
 
 _PATCH_PROMPTS = {
@@ -201,6 +290,8 @@ _PATCH_PROMPTS = {
     + _PATCH
     + "\n"
     + json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    + "\n"
+    + _stage_guidance("repair", knowledge=schema is KnowledgeRepairWireV3)
     for schema in (Stage1RepairWireV3, KnowledgeRepairWireV3)
 }
 
@@ -216,14 +307,19 @@ def plan_digest_v3(
     repair_protocol=None,
 ):
     knowledge = project_type == "knowledge_only"
-    schemas = _KNOWLEDGE_SCHEMAS if knowledge else _SCHEMAS
-    prompts = _KNOWLEDGE_PROMPTS if knowledge else PROMPTS
-
     repair_protocol = repair_protocol or EXECUTION_V3["repair"]
-    if repair_protocol == "obligation-patch-v1":
-        schema = KnowledgeRepairWireV3 if knowledge else Stage1RepairWireV3
-        schemas = dict(schemas, repair=schema)
-        prompts = dict(prompts, repair=_PATCH_PROMPTS[schema])
+    legacy_replacement = repair_protocol == "replacement-v1"
+    schemas = _KNOWLEDGE_SCHEMAS if knowledge else _SCHEMAS
+    if legacy_replacement:
+        prompts = _LEGACY_KNOWLEDGE_PROMPTS if knowledge else _LEGACY_PROMPTS
+        schema_dicts = {k: _legacy_schema_dict(v) for k, v in schemas.items()}
+    else:
+        prompts = _KNOWLEDGE_PROMPTS if knowledge else PROMPTS
+        if repair_protocol == "obligation-patch-v1":
+            schema = KnowledgeRepairWireV3 if knowledge else Stage1RepairWireV3
+            schemas = dict(schemas, repair=schema)
+            prompts = dict(prompts, repair=_PATCH_PROMPTS[schema])
+        schema_dicts = {k: v.model_json_schema() for k, v in schemas.items()}
 
     def interval(row):
         return [
@@ -267,10 +363,7 @@ def plan_digest_v3(
             for m in (policy.primary, *policy.verifiers)
         ],
         prompts={k: sha256(v.encode()).hexdigest() for k, v in prompts.items()},
-        schemas={
-            k: sha256(canonical_bytes(v.model_json_schema())).hexdigest()
-            for k, v in schemas.items()
-        },
+        schemas={k: sha256(canonical_bytes(v)).hexdigest() for k, v in schema_dicts.items()},
         parser_version=parser_version,
         content_sha256=content_sha256,
         project_type=project_type,
@@ -283,26 +376,38 @@ def plan_digest_v3(
             for n, p in enumerate(pieces, 1)
         ],
     )
-    if repair_protocol != "replacement-v1":
+    if not legacy_replacement:
         identity["behavior"] = STAGE1_BEHAVIORAL_REVISION
     return sha256(canonical_bytes(identity)).hexdigest()
 
 
-def _request(model: ModelSpec, kind, payload, *, stage=None, execution=None, patch_schema=None):
+def _request(
+    model: ModelSpec,
+    kind,
+    payload,
+    *,
+    stage=None,
+    execution=None,
+    patch_schema=None,
+    legacy=False,
+):
     stage = stage or kind
     if not model.window:
         raise DualModelCallError(stage=stage, code="MODEL_WINDOW_UNKNOWN", message="缺少模型预算")
     audit = model.role != "primary"
+    knowledge = payload.get("project_type") == "knowledge_only"
+    if patch_schema:
+        system_prompt = _PATCH_PROMPTS[patch_schema]
+    elif legacy:
+        system_prompt = (_LEGACY_KNOWLEDGE_PROMPTS if knowledge else _LEGACY_PROMPTS)[kind]
+    else:
+        system_prompt = (_KNOWLEDGE_PROMPTS if knowledge else PROMPTS)[kind]
     params = dict(
         model=model.model,
         budget=model.window,
         disable_thinking=model.disable_thinking,
         audit=audit,
-        system_prompt=_PATCH_PROMPTS[patch_schema]
-        if patch_schema
-        else (_KNOWLEDGE_PROMPTS if payload.get("project_type") == "knowledge_only" else PROMPTS)[
-            kind
-        ],
+        system_prompt=system_prompt,
         payload=payload,
     )
     if execution:
@@ -324,21 +429,40 @@ def _request(model: ModelSpec, kind, payload, *, stage=None, execution=None, pat
     return params, sha256(body).hexdigest(), check
 
 
-def _primary_payload(piece, spans, project_type):
-    return dict(**source_payload(piece, spans), project_type=project_type)
+def _primary_payload(piece, spans, project_type, *, legacy=False):
+    index = EvidenceIndex(spans, include_literals=not legacy)
+    return dict(**source_payload(piece, spans, evidence=index), project_type=project_type)
 
 
-def prepare_plan(settings, policy, lines, sections, parser_version, content_sha256, project_type):
+def prepare_plan(
+    settings,
+    policy,
+    lines,
+    sections,
+    parser_version,
+    content_sha256,
+    project_type,
+    *,
+    legacy_replacement=False,
+):
     def preflight(piece, spans):
         _request(
-            policy.primary, "extract", _primary_payload(piece, spans, project_type), stage="plan"
+            policy.primary,
+            "extract",
+            _primary_payload(piece, spans, project_type, legacy=legacy_replacement),
+            stage="plan",
+            legacy=legacy_replacement,
         )
         for model in policy.verifiers:
             for span in spans:
-                payload = source_payload(piece, [span])
-                _request(model, "inventory", payload, stage="plan")
+                payload = source_payload(
+                    piece,
+                    [span],
+                    evidence=EvidenceIndex([span], include_literals=not legacy_replacement),
+                )
+                _request(model, "inventory", payload, stage="plan", legacy=legacy_replacement)
                 payload["sources"][0].update(claims=[], own_inventory=[])
-                _request(model, "audit", payload, stage="plan")
+                _request(model, "audit", payload, stage="plan", legacy=legacy_replacement)
 
     pieces = partition(
         lines, sections, settings.zone_a_max_batch_bytes or DEFAULT_PIECE_BYTES, preflight
@@ -350,9 +474,16 @@ def prepare_plan(settings, policy, lines, sections, parser_version, content_sha2
                 "cross_piece_audit",
                 dict(pieces=[dict(piece_number=n, sources=[]) for n in (1, 2)]),
                 stage="plan",
+                legacy=legacy_replacement,
             )
     return pieces, plan_digest_v3(
-        policy, parser_version, content_sha256, project_type, pieces, limits=stage1_limits(settings)
+        policy,
+        parser_version,
+        content_sha256,
+        project_type,
+        pieces,
+        limits=stage1_limits(settings),
+        repair_protocol="replacement-v1" if legacy_replacement else None,
     )
 
 
@@ -444,13 +575,9 @@ def _grounding_text(candidate, span):
         index = EvidenceIndex([span])
         if isinstance(ref, str) and lines is None:
             return index.resolve(span.source_id, IndexedPointer(ref=ref)).text
-        if (
-            isinstance(lines, list)
-            and len(lines) == 2
-            and all(type(n) is int for n in lines)
-            and ref is None
-        ):
-            return index.resolve(span.source_id, EvidencePointer(lines=lines)).text
+        if lines is not None and ref is None:
+            pointer = EvidencePointer.model_validate({"lines": lines})
+            return index.resolve(span.source_id, pointer).text
     except ValueError:
         return ""
     return ""
@@ -571,6 +698,7 @@ _KEEP_RESPONSE_KEYS = frozenset(
         "candidate_id",
         "question_id",
         "source_id",
+        "source_ids",
         "section_id",
         "statement_type",
         "mention_role",
@@ -701,14 +829,21 @@ def _row_text(data, span):
                 base = span.start_offset or 0
                 return span.lines[lo - span.start_line]["text"][so - base : eo - base]
             return "\n".join(r["text"] for r in span.lines if lo <= r["line_no"] <= hi)
+        ref = data.get("ref")
         lines = data.get("lines")
-        if (
-            isinstance(lines, list)
-            and len(lines) == 2
-            and all(type(n) is int for n in lines)
-            and span.contains(lines[0], lines[1])
-        ):
-            return "\n".join(r["text"] for r in span.lines if lines[0] <= r["line_no"] <= lines[1])
+        if isinstance(ref, str) and lines is None:
+            try:
+                return EvidenceIndex([span]).resolve(span.source_id, IndexedPointer(ref=ref)).text
+            except ValueError:
+                pass
+        if lines is not None and ref is None:
+            try:
+                pointer = EvidencePointer.model_validate({"lines": lines})
+                lo, hi = pointer.lines
+                if span.contains(lo, hi):
+                    return "\n".join(r["text"] for r in span.lines if lo <= r["line_no"] <= hi)
+            except ValueError:
+                pass
     return span.text
 
 
@@ -948,8 +1083,8 @@ def _starts_in(item, span):
 
 
 class AuditEvidence(EvidenceIndex):
-    def __init__(self, spans):
-        super().__init__(spans)
+    def __init__(self, spans, *, include_literals=True):
+        super().__init__(spans, include_literals=include_literals)
         self.dependencies = {}
 
     def register(self, row, ev):
@@ -1011,12 +1146,28 @@ def _audit_items(span, result, inventory, role, evidence, questions):
 
 
 def _audit_request(
-    piece, group, owners, items, result, own, role, bindings, tokens, warehouse_spans, *, cache=None
+    piece,
+    group,
+    owners,
+    items,
+    result,
+    own,
+    role,
+    bindings,
+    tokens,
+    warehouse_spans,
+    *,
+    cache=None,
+    legacy=False,
 ):
     if cache is None:
         cache = {}
-    index = AuditEvidence(group)
+    index = AuditEvidence(group, include_literals=not legacy)
     payload = source_payload(piece, group, evidence=index)
+    if not legacy:
+        for row in payload["sources"]:
+            row["allowed_claim_aliases"] = []
+            row["allowed_obligation_aliases"] = []
     aliases, anchors, local = {}, {}, {}
     questions = []
     for span, row in zip(group, payload["sources"], strict=True):
@@ -1039,11 +1190,15 @@ def _audit_request(
                 row.setdefault("candidates", []).append(data)
         row["claims"] = []
         aliases[key] = {}
+        if not legacy:
+            row["allowed_claim_aliases"] = []
         for m in part.mentions:
             if m.mention_id not in linked and not _overlap(m, span):
                 continue
             alias = f"m{len(aliases[key]) + 1}"
             aliases[key][alias] = m.mention_id
+            if not legacy:
+                row["allowed_claim_aliases"].append(alias)
             ev = replace(_resolved(original, m), source_id=key)
             anchors[key, m.mention_id] = ev
             claim = dict(id=alias, **_compact_claim(m))
@@ -1054,6 +1209,8 @@ def _audit_request(
             row["claims"].append(claim)
         obligations = [o for o in own[source].obligations if o.id in assigned]
         local[key] = SourceObligationInventory(source_id=key, obligations=obligations)
+        if not legacy:
+            row["allowed_obligation_aliases"] = [f"o{i}" for i in range(1, len(obligations) + 1)]
         row["own_inventory"] = []
         for i, o in enumerate(obligations, 1):
             ev = replace(assigned[o.id].evidence[0], source_id=key)
@@ -1108,12 +1265,16 @@ def _prediction_fits(model, kind, group, payload):
         obligations=sum(len(t["obligations"]) for t in payload.get("targets", ()))
         + sum(len(r.get("own_inventory", ())) for r in rows),
         defects=len(payload.get("targets", ())) + sum(len(r.get("defects", ())) for r in rows),
+        dependency_count=sum(len(r.get("dependencies", ())) for r in rows),
+        finding_density=sum(
+            len(r.get("defects", ())) + len(r.get("repair_hints", ())) for r in rows
+        ),
         reasoning_reserve=capacity.reasoning_tokens,
     )
     return prediction_fits(prediction, capacity)
 
 
-def _packed(model, kind, units, prepare):
+def _packed(model, kind, units, prepare, *, legacy=False):
     def check(group):
         if len({s.source_id for s in group}) != len(group):
             raise CapacityExceeded
@@ -1126,6 +1287,7 @@ def _packed(model, kind, units, prepare):
                 kind,
                 payload,
                 execution=dict(node="0" * 64, root=f"{kind}_w{len(units)}", path="", round=0),
+                legacy=legacy,
             )
         except DualModelCallError as exc:
             if exc.code != "MODEL_WINDOW_EXCEEDED":
@@ -1193,6 +1355,10 @@ class Runner:
     @property
     def strict_restrictions(self):
         return getattr(self.checkpoints, "strict_restrictions", True)
+
+    @property
+    def is_legacy_replacement(self):
+        return getattr(self.checkpoints, "repair_protocol", None) == "replacement-v1"
 
     def redact(self, data):
         return _redact_answer(
@@ -1478,9 +1644,12 @@ class Runner:
         divide=subdivide_spans,
         owned=lambda units: units,
         combine=lambda parts: parts,
+        finding_counts=None,
+        can_subdivide=None,
     ):
         jobs = {}
         plan = getattr(self.checkpoints, "digest", "")
+        subdividable = can_subdivide or (lambda group, payload: bool(subdivide_spans(group)))
 
         def make(group, path):
             payload, validator = prepare(group)
@@ -1499,16 +1668,19 @@ class Runner:
 
         def build(node):
             group, payload, _ = jobs[node.path]
+            legacy = self.is_legacy_replacement
             if (
                 kind != "cross_piece_audit"
                 and len(group) == 1
                 and not _prediction_fits(model, kind, group, payload)
-                and subdivide_spans(group)
+                and (bool(subdivide_spans(group)) if legacy else subdividable(group, payload))
             ):
                 raise DualModelCallError(
                     stage=kind, code="MODEL_WINDOW_EXCEEDED", message="预计超过模型输出预算"
                 )
-            if kind == "cross_piece_audit" and len(node.owned) > 2:
+            if kind == "cross_piece_audit" and (
+                len(node.owned) > 2 if legacy else bool(divide(group))
+            ):
                 capacity = model.window.capacity_for(
                     stage_family=kind,
                     wire_limit=model.wire_limit,
@@ -1518,6 +1690,12 @@ class Runner:
                     kind,
                     sources=len(node.owned),
                     claims=sum(len(data["claims"]) for _, units in group for _, data in units),
+                    dependency_count=0
+                    if legacy
+                    else sum(
+                        len(data.get("dependencies", ())) for _, units in group for _, data in units
+                    ),
+                    finding_density=0 if legacy else _cross_finding_density(group, finding_counts),
                     reasoning_reserve=capacity.reasoning_tokens,
                 )
                 if not prediction_fits(prediction, capacity):
@@ -1528,7 +1706,13 @@ class Runner:
                     )
             if kind == "repair":
                 payload = self.repair_payload(payload)
-            return _request(model, kind, payload, execution=node.execution_meta(plan))
+            return _request(
+                model,
+                kind,
+                payload,
+                execution=node.execution_meta(plan),
+                legacy=legacy,
+            )
 
         def validate(node, request, children):
             label = stage
@@ -1580,10 +1764,12 @@ class Runner:
                 leaves.extend(group)
                 return response
 
-            return _primary_payload(piece, group, project_type), validate
+            return _primary_payload(
+                piece, group, project_type, legacy=self.is_legacy_replacement
+            ), validate
 
         parts = []
-        groups = _packed(primary, "extract", roots, prepare)
+        groups = _packed(primary, "extract", roots, prepare, legacy=self.is_legacy_replacement)
         for n, group in enumerate(groups, 1):
             stage = "extract" if len(groups) == 1 else f"extract_w{n}"
             parts.extend(self.tree(primary, stage, "extract", group, prepare))
@@ -1604,7 +1790,7 @@ class Runner:
         collected = {s.source_id: {} for s in spans}
 
         def prepare(group):
-            index = EvidenceIndex(group)
+            index = EvidenceIndex(group, include_literals=not self.is_legacy_replacement)
 
             def validate(answer):
                 rows = materialize_inventory_v3(
@@ -1617,7 +1803,9 @@ class Runner:
 
             return source_payload(piece, group, evidence=index), validate
 
-        for wave, group in enumerate(_packed(model, "inventory", spans, prepare), 1):
+        for wave, group in enumerate(
+            _packed(model, "inventory", spans, prepare, legacy=self.is_legacy_replacement), 1
+        ):
             parts = self.tree(model, f"inventory_w{wave}", "inventory", group, prepare)
             for child, row, index in chain.from_iterable(parts):
                 key = next(s.source_id for s in group if _contains(s, child))
@@ -1680,10 +1868,32 @@ class Runner:
                     self.rejected_tokens if self.strict_restrictions else (),
                     self.warehouse_spans,
                     cache=self._cache(),
+                    legacy=self.is_legacy_replacement,
                 )
 
             def divide(group, owners=owners, items=items):
                 halves = subdivide_spans(group)
+                if not halves and len(group) == 1 and not self.is_legacy_replacement:
+                    parent_span = group[0]
+                    parent = parent_span.source_id
+                    obligation_items = [item for item in items[parent] if item.kind == "obligation"]
+                    if len(obligation_items) >= 2:
+                        question_items = [item for item in items[parent] if item.kind == "question"]
+                        midpoint = (len(obligation_items) + 1) // 2
+                        groups = (obligation_items[:midpoint], obligation_items[midpoint:])
+                        children = []
+                        for ordinal, obligations in enumerate(groups, 1):
+                            child_id = f"{parent}.og{ordinal}"
+                            child = replace(parent_span, source_id=child_id)
+                            owners[child_id] = owners[parent]
+                            items[child_id] = (
+                                [*question_items, *obligations]
+                                if ordinal == 1
+                                else list(obligations)
+                            )
+                            children.append((child,))
+                        return children
+                    return None
                 if halves and len(group) == 1:
                     parent = group[0].source_id
                     assigned = []
@@ -1698,10 +1908,21 @@ class Runner:
                         raise ValueError("INVALID_SUBDIVISION")
                 return halves
 
-            for group in _packed(model, "audit", targets, prepare):
+            for group in _packed(
+                model, "audit", targets, prepare, legacy=self.is_legacy_replacement
+            ):
                 wave += 1
                 parts = self.tree(
-                    model, f"{prefix}_w{wave}", "audit", group, prepare, divide=divide
+                    model,
+                    f"{prefix}_w{wave}",
+                    "audit",
+                    group,
+                    prepare,
+                    divide=divide,
+                    can_subdivide=lambda g, p: (
+                        bool(subdivide_spans(g))
+                        or (len(g) == 1 and len(p["sources"][0].get("own_inventory", ())) >= 2)
+                    ),
                 )
                 for vote in chain.from_iterable(parts):
                     votes[vote.source_id].append(vote)
@@ -1773,7 +1994,9 @@ class Runner:
             return halves
 
         def prepare(group):
-            payload = _primary_payload(piece, group, project_type)
+            payload = _primary_payload(
+                piece, group, project_type, legacy=self.is_legacy_replacement
+            )
             active_frozen_q = {
                 q.question_id: q
                 for anc in ancestors(group_key(group))
@@ -1839,7 +2062,7 @@ class Runner:
 
             return payload, validate
 
-        groups = _packed(primary, "repair", target, prepare)
+        groups = _packed(primary, "repair", target, prepare, legacy=self.is_legacy_replacement)
 
         def collect():
             patches = []
@@ -3126,8 +3349,8 @@ def _cross_units(summaries):
     return summaries, sorted(pairs)
 
 
-def _cross_payload(group):
-    index = EvidenceIndex([s for _, units in group for s, _ in units])
+def _cross_payload(group, *, legacy=False):
+    index = EvidenceIndex([s for _, units in group for s, _ in units], include_literals=not legacy)
     return dict(
         pieces=[
             dict(
@@ -3219,20 +3442,122 @@ def _cross_requests(model, pieces, pairs):
             yield from _cross_requests(model, group, pairs)
 
 
+@dataclass(frozen=True)
+class CrossVerdict:
+    vote: SourceAuditVerdict
+    bindings: tuple[DefectBinding, ...]
+    defect_groups: tuple[tuple[AuditDefect, tuple[str, ...], tuple], ...]
+
+    @property
+    def source_id(self):
+        return self.vote.source_id
+
+    @property
+    def verdict(self):
+        return self.vote.verdict
+
+    @property
+    def defects(self):
+        return self.vote.defects
+
+    def model_dump(self):
+        return self.vote.model_dump()
+
+
+def _cross_finding_counts(receipt):
+    counts = defaultdict(int)
+    for key, items in receipt.get("defects_by_source", {}).items():
+        if isinstance(items, list):
+            counts[key] = max(counts[key], len(items))
+    for rows in receipt.get("verifier_verdicts", {}).values():
+        if not isinstance(rows, dict):
+            continue
+        for key, vote in rows.items():
+            if key.startswith("doc_cross_piece") or not isinstance(vote, dict):
+                continue
+            parts = vote.get("partitions")
+            if isinstance(parts, list):
+                total = sum(
+                    len(p.get("defects", ())) + len(p.get("repair_hints", ()))
+                    for p in parts
+                    if isinstance(p, dict)
+                )
+            else:
+                total = len(vote.get("defects", ())) + len(vote.get("repair_hints", ()))
+            counts[key] = max(counts[key], total)
+    return dict(counts)
+
+
+def _nearest_finding_owner(source_id: str, finding_counts: dict[str, int]) -> str | None:
+    cur = source_id
+    while True:
+        if cur in finding_counts:
+            return cur
+        if "." not in cur:
+            return None
+        cur = cur.rsplit(".", 1)[0]
+
+
+def _cross_finding_density(group, finding_counts):
+    total = sum(
+        len(data.get("defects", ())) + len(data.get("repair_hints", ()))
+        for _, units in group
+        for _, data in units
+    )
+    if finding_counts:
+        seen = set()
+        for _, units in group:
+            for s, _ in units:
+                key = _nearest_finding_owner(s.source_id, finding_counts)
+                if key is not None and key not in seen:
+                    seen.add(key)
+                    total += finding_counts[key]
+    return total
+
+
 def _cross_piece(runner, summaries, lines, receipt, diffs):
     runner.number = 0
     pieces = [(n, rows) for n, rows in summaries if any(s.text.strip() for s, _ in rows)]
     if len(pieces) < 2:
         return
+    finding_counts = _cross_finding_counts(receipt)
+    seen_finding_keys = set()
+    legacy = getattr(runner, "is_legacy_replacement", False)
     for model in runner.policy.verifiers:
 
         def prepare(group, role=model.role):
-            payload, index = _cross_payload(group)
+            payload, index = _cross_payload(group, legacy=legacy)
 
             def validate(answer):
-                return materialize_cross_audit_v3(
-                    CrossAuditWireV3.model_validate(answer), sources=index, role=role
-                ).verdicts
+                wire = CrossAuditWireV3.model_validate(answer)
+                start = len(index.bindings)
+                response = materialize_cross_audit_v3(wire, sources=index, role=role)
+                vote = response.verdicts[0]
+                wave_bindings = tuple(index.bindings[start:])
+                defect_groups = []
+                offset = 0
+                for raw, defect in zip(wire.defects, vote.defects, strict=True):
+                    span_count = len(raw.evidence)
+                    chunk = wave_bindings[offset : offset + span_count]
+                    offset += span_count
+                    sids = tuple(sorted({b.source_id for b in chunk}))
+                    coords = tuple(
+                        sorted(
+                            (
+                                b.evidence.source_id,
+                                b.evidence.start_line,
+                                b.evidence.end_line,
+                                b.evidence.start_offset
+                                if b.evidence.start_offset is not None
+                                else -1,
+                                b.evidence.end_offset if b.evidence.end_offset is not None else -1,
+                            )
+                            for b in chunk
+                            if b.evidence is not None
+                        )
+                    )
+                    defect_groups.append((defect, sids, coords))
+                return [CrossVerdict(vote, wave_bindings, tuple(defect_groups))]
 
             return payload, validate
 
@@ -3244,18 +3569,91 @@ def _cross_piece(runner, summaries, lines, receipt, diffs):
             prepare,
             divide=_cross_divide,
             owned=lambda group: [s for _, units in group for s, _ in units],
+            finding_counts=finding_counts,
         )
         for w, (vote,) in enumerate(parts, 1):
             key = "doc_cross_piece" if len(parts) == 1 else f"doc_cross_piece_w{w}"
             receipt["verifier_verdicts"][model.role][key] = vote.model_dump()
-            if vote.verdict != "PASS" or any(d.severity == "SUBSTANTIVE" for d in vote.defects):
-                diffs.append(
+            matched_bindings = vote.bindings if isinstance(vote, CrossVerdict) else ()
+            if matched_bindings:
+                receipt["verifier_verdicts"][model.role][key]["bindings"] = [
                     dict(
-                        code="CROSS_PIECE_SEMANTIC_DEFECT",
-                        message="跨片语义核验未通过",
-                        role=model.role,
+                        source_id=b.source_id,
+                        role=b.role,
+                        code=b.code,
+                        obligation_id=b.obligation_id,
+                        claim_ids=list(b.claim_ids),
+                        evidence=(
+                            dict(
+                                source_id=b.evidence.source_id,
+                                start_line=b.evidence.start_line,
+                                end_line=b.evidence.end_line,
+                                start_offset=b.evidence.start_offset,
+                                end_offset=b.evidence.end_offset,
+                                text=b.evidence.text,
+                            )
+                            if b.evidence
+                            else None
+                        ),
+                        detail=b.detail,
+                    )
+                    for b in matched_bindings
+                ]
+            if vote.verdict != "PASS" or any(d.severity == "SUBSTANTIVE" for d in vote.defects):
+                defect_groups = (
+                    vote.defect_groups
+                    if isinstance(vote, CrossVerdict)
+                    else tuple(
+                        (d, tuple(sorted({b.source_id for b in matched_bindings})), ())
+                        for d in vote.defects
                     )
                 )
+                if defect_groups:
+                    fresh = []
+                    for d, sids, coords in defect_groups:
+                        finding_key = (
+                            vote.verdict,
+                            coords if coords else sids,
+                            d.code,
+                            d.severity,
+                            d.detail is not None,
+                            d.detail or "",
+                            d.claim_id is not None,
+                            d.claim_id or "",
+                        )
+                        if finding_key not in seen_finding_keys:
+                            seen_finding_keys.add(finding_key)
+                            fresh.append((d, sids))
+                    if fresh:
+                        diffs.append(
+                            dict(
+                                code="CROSS_PIECE_SEMANTIC_DEFECT",
+                                message="跨片语义核验未通过",
+                                role=model.role,
+                                verifier_verdict=vote.verdict,
+                                defect_codes=[d.code for d, _ in fresh],
+                                source_ids=sorted({sid for _, sids in fresh for sid in sids}),
+                                findings=[
+                                    dict(d.model_dump(), source_ids=list(sids)) for d, sids in fresh
+                                ],
+                            )
+                        )
+                else:
+                    source_ids = sorted({b.source_id for b in matched_bindings})
+                    finding_key = ("verdict_only", vote.verdict, tuple(source_ids))
+                    if finding_key not in seen_finding_keys:
+                        seen_finding_keys.add(finding_key)
+                        diffs.append(
+                            dict(
+                                code="CROSS_PIECE_SEMANTIC_DEFECT",
+                                message="跨片语义核验未通过",
+                                role=model.role,
+                                verifier_verdict=vote.verdict,
+                                defect_codes=[],
+                                source_ids=source_ids,
+                                findings=[],
+                            )
+                        )
 
 
 def run_stage1_semantic_v3(
@@ -3974,6 +4372,10 @@ def finish_semantic(
         dict(reason=q["impact"], start_line=q["start_line"], end_line=q["end_line"])
         for q in questions.values()
     )
+    if restricted or private:
+        for item in diffs:
+            if "findings" in item:
+                item["findings"] = redact(item["findings"])
     for items, field_name in ((pending, "reason"), (diffs, "message")):
         for item in items:
             if disclosed(item[field_name], private, tokens=tokens):

@@ -501,7 +501,9 @@ def test_pointer_cannot_use_context():
 
 
 def test_pointer_rejects_noninteger_and_reversed_ranges():
-    for lines in [[1.0, 1], ["1", 2], [True, 1], [0, 1], [2, 1], [1], [1, 2, 3]]:
+    assert EvidencePointer(lines=[1]).lines == [1, 1]
+    assert EvidencePointer(lines=1).lines == [1, 1]
+    for lines in [[1.0, 1], ["1", 2], [True, 1], [0, 1], [2, 1], [0], [True], ["1"], [1, 2, 3]]:
         with pytest.raises(ValueError):
             EvidencePointer(lines=lines)
 

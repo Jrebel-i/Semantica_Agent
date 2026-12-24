@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Annotated, Literal, get_args
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from .contracts import (
     AdvisoryDefectCode,
@@ -35,6 +35,20 @@ LinePair = Annotated[
 
 class EvidencePointer(Record):
     lines: LinePair
+
+    @field_validator(
+        "lines",
+        mode="before",
+        json_schema_input_type=PositiveLine
+        | Annotated[list[PositiveLine], Field(min_length=1, max_length=2)],
+    )
+    @classmethod
+    def normalize_single_line(cls, value):
+        if type(value) is int:
+            return [value, value]
+        if isinstance(value, list) and len(value) == 1 and type(value[0]) is int:
+            return [value[0], value[0]]
+        return value
 
     @model_validator(mode="after")
     def ordered(self):
@@ -71,7 +85,14 @@ class WireObligation(Record):
     evidence: EvidenceRef
 
     value_or_operator: Text | None = None
+    value_ref: Key | None = None
     applies_to: Text | None = None
+
+    @model_validator(mode="after")
+    def one_value_source(self):
+        if self.value_ref is not None and self.value_or_operator is not None:
+            raise ValueError("DUPLICATE_VALUE_SOURCE")
+        return self
 
 
 class WireInventory(Record):
@@ -199,8 +220,14 @@ GROUNDING_VERSION = "indexed-evidence-v1"
 
 
 class EvidenceIndex:
-    def __init__(self, spans):
+    _LITERAL_RE = re.compile(
+        r"(?:>=|<=|!=|<>|≥|≤|≠|[><=])"
+        r"|(?<![A-Za-z0-9_.])(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[+-]?[0-9]+(?:[.][0-9]+)?%?)(?![A-Za-z0-9_.])"
+    )
+
+    def __init__(self, spans, *, include_literals=True):
         self.spans = tuple(spans)
+        self._include_literals = include_literals
         self._sources = {}
         self._refs = {}
         self.obligation_evidence = {}
@@ -239,7 +266,20 @@ class EvidenceIndex:
                 raise ValueError("INVALID_FRAGMENT")
             self._sources[key] = (span, rows)
             refs = self._refs[key] = {}
+            literals = self._literal_refs = getattr(self, "_literal_refs", {})
+            literal_refs = literals[key] = {}
             for line, text in enumerate(rows, span.start_line):
+                for match in self._LITERAL_RE.finditer(text):
+                    ref = f"l{len(literal_refs) + 1}"
+                    literal_refs[ref] = ResolvedEvidence(
+                        key,
+                        span.section_id,
+                        line,
+                        line,
+                        (start or 0) + match.start(),
+                        (start or 0) + match.end(),
+                        match.group(),
+                    )
                 if len(text) > 256:
                     for i in range(0, len(text), 256):
                         a = (start or 0) + i
@@ -258,7 +298,31 @@ class EvidenceIndex:
             data["refs"] = [
                 [k, v.start_line, v.start_offset, v.end_offset] for k, v in refs.items()
             ]
+        if self._include_literals and (literals := self._literal_refs[key]):
+            data["literals"] = [
+                [k, v.start_line, v.start_offset, v.end_offset, v.text] for k, v in literals.items()
+            ]
         return data
+
+    def resolve_literal(self, source_id: str, ref: str, evidence: ResolvedEvidence) -> str:
+        literal = self._literal_refs.get(source_id, {}).get(ref)
+        if (
+            literal is None
+            or not self.contains(source_id, evidence)
+            or not (
+                evidence.start_line <= literal.start_line <= evidence.end_line
+                and (
+                    evidence.start_offset is None
+                    or (
+                        literal.start_offset is not None
+                        and evidence.start_offset <= literal.start_offset
+                        and literal.end_offset <= evidence.end_offset
+                    )
+                )
+            )
+        ):
+            raise ValueError("UNGROUNDED_LITERAL")
+        return literal.text
 
     def resolve(
         self, source_id: str, pointer: EvidenceRef, *, require_full_line=False
@@ -325,7 +389,10 @@ class EvidenceIndex:
         return {"lines": [item.start_line, item.end_line]}
 
 
-def _obligation_identity(role, item, evidence, counts):
+_UNSET = object()
+
+
+def _obligation_identity(role, item, evidence, counts, *, value_or_operator=_UNSET):
     anchor = (
         evidence.section_id,
         evidence.start_line,
@@ -333,7 +400,8 @@ def _obligation_identity(role, item, evidence, counts):
         evidence.start_offset,
         evidence.end_offset,
     )
-    parts = (anchor, item.kind, item.polarity, item.value_or_operator, item.applies_to)
+    value = item.value_or_operator if value_or_operator is _UNSET else value_or_operator
+    parts = (anchor, item.kind, item.polarity, value, item.applies_to)
     return stable_id("o", role, evidence.source_id, *parts, counts[parts]), parts
 
 
@@ -373,6 +441,8 @@ def materialize_inventory_v3(
         for item in rows[key].obligations:
             evidence = sources.resolve(key, item.evidence)
             value = item.value_or_operator
+            if item.value_ref is not None:
+                value = sources.resolve_literal(key, item.value_ref, evidence)
             if value and (
                 value not in evidence.text
                 or (
@@ -383,11 +453,14 @@ def materialize_inventory_v3(
                 )
             ):
                 raise ValueError("UNGROUNDED_LITERAL")
-            oid, parts = _obligation_identity(role, item, evidence, counts)
+            oid, parts = _obligation_identity(role, item, evidence, counts, value_or_operator=value)
             counts[parts] += 1
             items.append(
                 ObligationItem(
-                    id=oid, source_span=evidence.text, **item.model_dump(exclude={"evidence"})
+                    id=oid,
+                    source_span=evidence.text,
+                    **item.model_dump(exclude={"evidence", "value_ref", "value_or_operator"}),
+                    value_or_operator=value,
                 )
             )
             sidecar[role, key, oid] = evidence

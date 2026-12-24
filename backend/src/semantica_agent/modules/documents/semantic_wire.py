@@ -13,6 +13,7 @@ from semantica_agent.semantic_audit.coverage import index_sources
 from semantica_agent.semantic_audit.wire import (
     EvidenceIndex,
     EvidencePointer,
+    IndexedPointer,
     PositiveLine,
     canonical_bytes,
     stable_id,
@@ -119,13 +120,20 @@ class WireQuestion(Record):
     question: Text
     impact: Text
 
-    left_line: PositiveLine
-    right_line: PositiveLine
+    left_line: PositiveLine | None = None
+    right_line: PositiveLine | None = None
+    left_ref: Key | None = None
+    right_ref: Key | None = None
 
     @model_validator(mode="after")
     def distinct_lines(self):
-        if self.left_line == self.right_line:
+        sides = ((self.left_line, self.left_ref), (self.right_line, self.right_ref))
+        if any((line is None) == (ref is None) for line, ref in sides):
+            raise ValueError("INVALID_QUESTION_POINTER")
+        if self.left_line is not None and self.left_line == self.right_line:
             raise ValueError("SAME_QUESTION_LINE")
+        if self.left_ref is not None and self.left_ref == self.right_ref:
+            raise ValueError("SAME_QUESTION_REF")
         return self
 
 
@@ -209,6 +217,24 @@ def _anchor(item):
     return {k: getattr(item, k) for k in Range.model_fields}
 
 
+def resolve_question_side(questions: EvidenceIndex, line: int | None, ref: str | None):
+    if ref is not None:
+        matches = []
+        for source in questions.spans:
+            try:
+                resolved = questions.resolve(source.source_id, IndexedPointer(ref=ref))
+            except ValueError:
+                continue
+            matches.append(resolved)
+        if len(matches) != 1:
+            raise ValueError("UNKNOWN_REF")
+        resolved = matches[0]
+        if resolved.start_line != resolved.end_line or not resolved.text.strip():
+            raise ValueError("INVALID_QUESTION_EXCERPT")
+        return resolved
+    return questions.full_line(line)
+
+
 def materialize_extract_v3(
     wire: Stage1ExtractWireV3,
     *,
@@ -287,7 +313,10 @@ def materialize_extract_v3(
         )
     questions = question_evidence or evidence
     for question in wire.questions:
-        left, right = (questions.full_line(n) for n in (question.left_line, question.right_line))
+        left = resolve_question_side(questions, question.left_line, question.left_ref)
+        right = resolve_question_side(questions, question.right_line, question.right_ref)
+        if left.start_line == right.start_line:
+            raise ValueError("SAME_QUESTION_LINE")
         pair = sorted([(left.start_line, left.text), (right.start_line, right.text)])
         owners = (
             (left, right)
@@ -308,9 +337,13 @@ def materialize_extract_v3(
         right_quote = right.text if len(right.text) <= 4096 else right.text.strip()[:4096]
         item = Stage1BusinessQuestion(
             question_id=stable_id("q", version_id, question.category, pair),
+            left_line=left.start_line,
             left_quote=left_quote,
+            right_line=right.start_line,
             right_quote=right_quote,
-            **question.model_dump(),
+            question=question.question,
+            impact=question.impact,
+            category=question.category,
         )
         result.business_questions.append(item)
     result.validate_sources(spans, question_spans=questions.spans)

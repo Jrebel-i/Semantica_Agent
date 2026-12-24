@@ -9,7 +9,11 @@ from pydantic import Field, PrivateAttr, model_validator
 
 from semantica_agent.semantic_audit.contracts import AuditDefect, Key, Record, Text
 from semantica_agent.semantic_audit.coverage import index_sources
-from semantica_agent.semantic_audit.grounding import _extract_calls, structured_defects
+from semantica_agent.semantic_audit.grounding import (
+    _extract_calls,
+    parse_formula_ast,
+    structured_defects,
+)
 
 from .migrator import _normalize_anchor
 from .review import _PHYSICAL_CHECK
@@ -745,7 +749,7 @@ def _condition_omitted(original: str, local_text: str, related_text: str, linked
 
 
 def _normalize_bounds(text):
-    text = text.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
+    text = normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
     text = re.sub(
         r"(?:不低于|不少于|至少|\b(?:at least|no less than))(?=\s*-?\d)", ">=", text, flags=re.I
     )
@@ -783,8 +787,64 @@ def _operand_drift(src, text):
     return False
 
 
+_CALENDAR_CHAIN_3 = re.compile(r"[日天周月季年](?:[ \t]*/[ \t]*[日天周月季年]){2,}")
+_CALENDAR_PAIR_2 = re.compile(
+    r"(?<![A-Za-z0-9_\u4e00-\u9fff]{2})[日天周月季年][ \t]*/[ \t]*[日天周月季年]"
+)
+_CLAUSE_SPLIT = re.compile(r"([，；。;,\n])")
+_ARITH_CONTEXT = re.compile(r"[=*×÷+]")
+_CJK_ARITH_OPS = (
+    ("*", r"乘"),
+    ("/", r"(?<![排剔])除(?!外|非)"),
+    ("+", r"加"),
+    ("-", r"减"),
+)
+
+
+def _strip_calendar_clause(part: str) -> str:
+    if _CLAUSE_SPLIT.fullmatch(part) or _ARITH_CONTEXT.search(part):
+        return part
+    return _CALENDAR_PAIR_2.sub(" ", _CALENDAR_CHAIN_3.sub(" ", part))
+
+
 def _operators(text):
-    text = _ISO_DATE.sub(" ", text)
+    normalized = _ISO_DATE.sub(" ", _normalize_bounds(text))
+    parts = _CLAUSE_SPLIT.split(normalized)
+    cleaned = "".join(_strip_calendar_clause(part) for part in parts)
+    formula_text = (
+        cleaned.replace("除以", "/")
+        .replace("乘以", "*")
+        .replace("减去", "-")
+        .replace("加上", "+")
+        .replace("×", "*")
+        .replace("÷", "/")
+    )
+    try:
+        tree = parse_formula_ast(formula_text, allow_assignment=True)
+    except RecursionError:
+        tree = None
+    if tree is not None:
+        found = set()
+        stack = [tree]
+        while stack:
+            node = stack.pop()
+            if not isinstance(node, tuple) or not node:
+                continue
+            tag = node[0]
+            if tag == "value":
+                found.update(op for op, pattern in _CJK_ARITH_OPS if re.search(pattern, node[1]))
+            elif tag in {"+", "*"}:
+                found.add(tag)
+                stack.extend(node[1])
+            elif tag in {"-", "/"}:
+                found.add(tag)
+                stack.append(node[1])
+                stack.append(node[2])
+            elif tag == "neg":
+                stack.append(node[1])
+            elif tag == "call":
+                stack.extend(node[2])
+        return found
     return {
         op
         for op, pattern in (
@@ -793,7 +853,7 @@ def _operators(text):
             ("+", r"[+加]"),
             ("-", r"减|[\w)]\s*-\s*[\w(]"),
         )
-        if re.search(pattern, text)
+        if re.search(pattern, cleaned)
     }
 
 

@@ -25,6 +25,7 @@ from .semantic_wire import (
     Stage1ExtractWireV3,
     Stage1RepairWireV3,
     materialize_extract_v3,
+    resolve_question_side,
 )
 
 
@@ -1007,9 +1008,20 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
                 raise PatchValidationError("patch_conflicting_write")
             written.update(edit.replacements)
         questions = edits["questions"].values()
-        if any({q.left_line, q.right_line} - batch.allowed_lines for q in questions):
-            raise PatchValidationError("patch_invalid_attribution")
-        _check_unique_questions(questions)
+        question_owners = set()
+        for q in questions:
+            try:
+                left = resolve_question_side(index, q.left_line, q.left_ref)
+                right = resolve_question_side(index, q.right_line, q.right_ref)
+            except ValueError as exc:
+                raise PatchValidationError("patch_invalid_attribution") from exc
+            if left.start_line == right.start_line or (
+                {left.start_line, right.start_line} - batch.allowed_lines
+            ):
+                raise PatchValidationError("patch_invalid_attribution")
+            question_owners.add((q.category, *sorted((left.start_line, right.start_line))))
+        if len(question_owners) != len(questions):
+            raise PatchValidationError("patch_duplicate_question")
         kept = [
             compact_claim(m)
             for m in result.mentions

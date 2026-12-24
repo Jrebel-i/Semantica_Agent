@@ -13,7 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, object_session, selectinload
 
 from semantica_agent.config import Settings, zone_a_active_horizon_seconds
 from semantica_agent.core.envelope import PaginatedData
@@ -70,6 +70,7 @@ from .checkpoints import (
     STAGE1_PROTOCOL_V3,
     Checkpoints,
     Superseded,
+    is_frozen_replacement,
     latest_migration_call,
     stage1_limits,
 )
@@ -1027,6 +1028,14 @@ def get_zone_a_document_detail(
             )
             .order_by(ZoneAMigrationTask.stale_ignored.asc(), ZoneAMigrationTask.created_at.desc())
         )
+        serialized_task = (
+            _serialize_task(
+                version_task,
+                timeout_seconds=(settings.zone_a_migration_timeout_seconds if settings else 180),
+            )
+            if version_task is not None
+            else None
+        )
         mention_rows = list(
             session.scalars(
                 select(ZoneAConceptMention)
@@ -1127,12 +1136,7 @@ def get_zone_a_document_detail(
         highlighted_range=highlighted,
         outbound_hints=outbound_hints if isinstance(outbound_hints, list) else [],
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
-        latest_task=_serialize_task(
-            version_task,
-            timeout_seconds=(settings.zone_a_migration_timeout_seconds if settings else 180),
-        )
-        if version_task is not None
-        else None,
+        latest_task=serialized_task,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
         business_questions=ver_payload.get("business_questions"),
         review_notices=ver_payload.get("review_notices", []),
@@ -1202,6 +1206,22 @@ def _serialize_task(
     row: ZoneAMigrationTask, *, timeout_seconds: int = 180
 ) -> ZoneAMigrationTaskItem:
     completed = _safe_json_obj(row.completed_stages_json, [])
+    outstanding = (
+        None
+        if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
+        else row.outstanding_call_id
+    )
+    if (
+        outstanding is None
+        and row.status == "failed"
+        and row.error_code == "MODEL_USAGE_OVERRUN"
+        and not row.stale_ignored
+    ):
+        sess = object_session(row)
+        if sess is not None:
+            unreconciled = _unreconciled_overrun_call_ids(sess, row.project_id, row.task_id)
+            if unreconciled:
+                outstanding = unreconciled[0]
     return ZoneAMigrationTaskItem(
         task_id=row.task_id,
         project_id=row.project_id,
@@ -1212,9 +1232,7 @@ def _serialize_task(
         stage=row.stage,
         attempt_count=int(row.attempt_count),
         failure_stage=row.failure_stage,
-        outstanding_call_id=None
-        if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
-        else row.outstanding_call_id,
+        outstanding_call_id=outstanding,
         batches=[
             BatchProgress(
                 number=b.number,
@@ -1273,10 +1291,11 @@ def list_zone_a_migration_tasks(
             .limit(page_size)
         )
         rows = session.scalars(stmt).all()
+        timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
+        items = [_serialize_task(r, timeout_seconds=timeout_seconds) for r in rows]
     total_pages = ceil(total / page_size) if total > 0 else 0
-    timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
     return PaginatedData(
-        items=[_serialize_task(r, timeout_seconds=timeout_seconds) for r in rows],
+        items=items,
         page=page,
         page_size=page_size,
         total=total,
@@ -1424,8 +1443,8 @@ def _frozen_protocol(session, task, settings):
     )
 
 
-def _has_unreconciled_unknown_calls(session: Session, project_id: str, task_id: str) -> bool:
-    reconciled = (
+def _call_reconciled_exists(project_id: str, task_id: str):
+    return (
         select(AuthAuditLog)
         .where(
             AuthAuditLog.action == "zone_a_call_reconciled",
@@ -1440,12 +1459,71 @@ def _has_unreconciled_unknown_calls(session: Session, project_id: str, task_id: 
         )
         .exists()
     )
+
+
+def _has_unreconciled_unknown_calls(
+    session: Session, project_id: str, task_id: str, *, exclude_call_id: str | None = None
+) -> bool:
     unknown = (
         select(ZoneAMigrationCall.call_id)
         .filter_by(task_id=task_id, state="unknown")
-        .where(~reconciled)
+        .where(~_call_reconciled_exists(project_id, task_id))
     )
+    if exclude_call_id is not None:
+        unknown = unknown.where(ZoneAMigrationCall.call_id != exclude_call_id)
     return bool(session.scalar(select(unknown.exists())))
+
+
+def _overrun_calls_query(task_id: str):
+    return (
+        select(ZoneAMigrationCall.call_id)
+        .filter_by(task_id=task_id, error_code="MODEL_USAGE_OVERRUN")
+        .order_by(ZoneAMigrationCall.created_at.desc(), ZoneAMigrationCall.call_id.desc())
+    )
+
+
+def _overrun_call_ids(session: Session, task_id: str) -> list[str]:
+    return list(session.scalars(_overrun_calls_query(task_id)))
+
+
+def _unreconciled_overrun_call_ids(session: Session, project_id: str, task_id: str) -> list[str]:
+    return list(
+        session.scalars(
+            _overrun_calls_query(task_id).where(~_call_reconciled_exists(project_id, task_id))
+        )
+    )
+
+
+def _reconcile_call(
+    session: Session,
+    task: ZoneAMigrationTask,
+    call_id: str,
+    *,
+    project_id: str,
+    actor: SessionData,
+    request_id: str,
+    now: datetime,
+) -> None:
+    _record_audit(
+        session,
+        action="zone_a_call_reconciled",
+        outcome="retry",
+        request_id=request_id,
+        now=now,
+        actor_user_id=actor.user.user_id,
+        actor_username=actor.user.username,
+        session_id=actor.session_id,
+        project_id=project_id,
+        target_id=task.task_id,
+        reason_code=call_id,
+    )
+    call = session.get(ZoneAMigrationCall, call_id)
+    if call and call.task_id == task.task_id and call.state == "sent":
+        call.state = "unknown"
+        call.error_code = "MODEL_RESULT_UNKNOWN"
+        call.updated_at = now
+    if task.outstanding_call_id == call_id:
+        task.outstanding_call_id = None
 
 
 def retry_zone_a_migration_task(
@@ -1482,7 +1560,26 @@ def retry_zone_a_migration_task(
             )
         if _call_is_active(task, ts, timeout_seconds=timeout_seconds):
             raise AppError(status_code=409, code="MODEL_CALL_ACTIVE", message="模型调用尚在进行")
-        if reconciled_call_id is not None and reconciled_call_id != task.outstanding_call_id:
+        overrun_ids = (
+            _overrun_call_ids(session, task_id) if task.error_code == "MODEL_USAGE_OVERRUN" else []
+        )
+        unreconciled_overruns = (
+            _unreconciled_overrun_call_ids(session, project_id, task_id)
+            if task.error_code == "MODEL_USAGE_OVERRUN"
+            else []
+        )
+        reconciling_overrun = (
+            task.outstanding_call_id is None
+            and task.status == "failed"
+            and task.error_code == "MODEL_USAGE_OVERRUN"
+            and reconciled_call_id is not None
+            and reconciled_call_id in unreconciled_overruns
+        )
+        if (
+            reconciled_call_id is not None
+            and reconciled_call_id != task.outstanding_call_id
+            and not reconciling_overrun
+        ):
             raise AppError(
                 status_code=409, code="STALE_RECONCILIATION", message="任务已更新，请重新核对"
             )
@@ -1513,8 +1610,27 @@ def retry_zone_a_migration_task(
             "MIGRATION_MODEL_OUTPUT_LIMIT",
             "BATCH_PLAN_CHANGED",
         }
+        reconciling_outstanding = uncertain and reconciled_call_id == task.outstanding_call_id
+        other_unreconciled = _has_unreconciled_unknown_calls(
+            session,
+            project_id,
+            task_id,
+            exclude_call_id=reconciled_call_id if reconciling_outstanding else None,
+        )
+        remaining_unreconciled_overruns = [
+            cid
+            for cid in unreconciled_overruns
+            if not (reconciling_overrun or reconciling_outstanding) or cid != reconciled_call_id
+        ]
+        overrun_reconciled = (
+            task.error_code == "MODEL_USAGE_OVERRUN"
+            and not other_unreconciled
+            and not remaining_unreconciled_overruns
+            and (reconciling_outstanding or reconciling_overrun or bool(overrun_ids))
+        )
         if (
             (budget_error or semantic_replan_error)
+            and not overrun_reconciled
             and (uncertain or _has_unreconciled_unknown_calls(session, project_id, task_id))
         ) or (
             task.status == "verify_warning"
@@ -1527,10 +1643,11 @@ def retry_zone_a_migration_task(
         if budget_error:
             budget_replan = False
             if (
-                task.error_code == "MIGRATION_BUDGET_EXHAUSTED"
+                task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
                 and settings is not None
                 and settings.stage1_verification_protocol == "semantic_v2"
                 and task.batch_plan_sha256
+                and (task.error_code != "MODEL_USAGE_OVERRUN" or overrun_reconciled)
             ):
                 try:
                     raw_lines = json.loads(version.lines_json)
@@ -1657,6 +1774,16 @@ def retry_zone_a_migration_task(
                         )
                         for i, piece in enumerate(pieces, 1)
                     ]
+                if reconciling_outstanding or reconciling_overrun:
+                    _reconcile_call(
+                        session,
+                        task,
+                        reconciled_call_id,
+                        project_id=project_id,
+                        actor=actor,
+                        request_id=request_id,
+                        now=ts,
+                    )
                 task.stale_ignored = True
                 task.stage = "stale_ignored"
                 doc.latest_task_id = new_id
@@ -1729,25 +1856,15 @@ def retry_zone_a_migration_task(
                 if frozen_protocol == "legacy":
                     batch.verified_json = None
         if uncertain:
-            _record_audit(
+            _reconcile_call(
                 session,
-                action="zone_a_call_reconciled",
-                outcome="retry",
+                task,
+                reconciled_call_id,
+                project_id=project_id,
+                actor=actor,
                 request_id=request_id,
                 now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                project_id=project_id,
-                target_id=task_id,
-                reason_code=reconciled_call_id,
             )
-            call = session.get(ZoneAMigrationCall, task.outstanding_call_id)
-            if call and call.task_id == task.task_id and call.state == "sent":
-                call.state = "unknown"
-                call.error_code = "MODEL_RESULT_UNKNOWN"
-                call.updated_at = ts
-            task.outstanding_call_id = None
         task.completed_stages_json = json.dumps(["generated"] if has_generated else [])
         task.attempt_count = int(task.attempt_count) + 1
         task.status = "pending"
@@ -2274,6 +2391,7 @@ def execute_zone_a_migration_task(
             )
         if semantic:
             if protocol == STAGE1_PROTOCOL_V3:
+                legacy_replacement = is_frozen_replacement(session_factory, task_id)
                 pieces, digest = semantic_migration.prepare_plan(
                     settings,
                     policy,
@@ -2282,6 +2400,7 @@ def execute_zone_a_migration_task(
                     parser_version,
                     content_sha256,
                     project_type,
+                    legacy_replacement=legacy_replacement,
                 )
                 checkpoints = Checkpoints(
                     session_factory, task_id, attempt, digest, limits=stage1_limits(settings)
