@@ -419,20 +419,27 @@ def stable_variant_metric_ref(
     required_filters: Sequence[str] | None = None,
     *,
     variant_scope: str | None = None,
+    opaque: bool = False,
 ) -> str:
     """Return a deterministic Ossie metric ref that keeps filter variants separate."""
-    domain_slug = _slug_with_digest(domain, prefix="d", max_length=40, digest_length=12)
+    if opaque:
+        domain_slug = "d_" + hashlib.sha256(domain.encode("utf-8")).hexdigest()[:12]
+    else:
+        domain_slug = _slug_with_digest(domain, prefix="d", max_length=40, digest_length=12)
     suffix = (
         variant_scope_suffix(required_filters, variant_scope)
         if variant_scope
         else variant_filter_suffix(required_filters)
     )
-    metric_slug = _slug_with_digest(
-        metric_name,
-        prefix="m",
-        max_length=48 - len(suffix),
-        digest_length=12,
-    )
+    if opaque:
+        metric_slug = "m_" + hashlib.sha256(metric_name.encode("utf-8")).hexdigest()[:12]
+    else:
+        metric_slug = _slug_with_digest(
+            metric_name,
+            prefix="m",
+            max_length=48 - len(suffix),
+            digest_length=12,
+        )
     return f"metric:{domain_slug}__{metric_slug}{suffix}"
 
 

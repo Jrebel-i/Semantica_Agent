@@ -6,7 +6,9 @@ from functools import cache, partial
 from hashlib import sha256
 from itertools import zip_longest
 
+import sqlglot
 from pydantic import Field
+from sqlglot import exp
 
 from semantica_agent.request_budget import BudgetError
 from semantica_agent.semantic_audit import planning
@@ -45,6 +47,9 @@ from semantica_agent.semantic_audit.public_text import (
 from semantica_agent.semantic_audit.wire import (
     AuditWireV3,
     EvidenceIndex,
+    EvidencePointer,
+    EvidenceRef,
+    IndexedPointer,
     InventoryWireV3,
     canonical_bytes,
     materialize_audit_v3,
@@ -65,16 +70,18 @@ from .semantic_wire import (
     repair_payload,
 )
 from .synthesis import serialize
-from .synthesis_records import BatchLimit, CallOutcome, NodeCallSpec, digest
+from .synthesis_records import CallOutcome, NodeCallSpec, digest
 
 PROTOCOL_V3 = "verify-v3"
-RULES_V3 = "semantic-v12"
-STAGE2_BEHAVIOR_REVISION = "stage2-disclosure-attribution-v2-continuation-v2"
+RULES_V3 = "semantic-v13"
+STAGE2_BEHAVIOR_REVISION = "stage2-evidence-label-wire-v3"
 RULES_V2 = "semantic-v10"
 PROTOCOL_V2 = "verify-v2"
 
 
 class ClaimV2(legacy._Claim):
+    source_evidence_spans: list[str] = Field(default_factory=list, max_length=32)
+    source_evidence_refs: list[EvidenceRef] = Field(default_factory=list, max_length=32)
     mention_ids: list[Key] | None = Field(default=None, max_length=128)
 
 
@@ -132,18 +139,23 @@ each source.
 Preserve all supported meaning, qualifications and relationships.
 Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
-Keep the supplied target unchanged.
+Keep the supplied target unchanged. If unsuitable for public display,
+provide a faithful, evidence-supported business name in display_label.
 Every non-narrative rule (definition, formula, enum, filter, boundary,
 exception) must specify its subject in object; narrative claims (process,
 reference, skip, scenario) must omit object, formula, unit, precision,
 grain, conditions, and exceptions.
 Omit unit, precision, and grain when not stated in the source.
 Report unresolved meaning explicitly.
+For rules, put independently supported qualifications in conditions and
+explicit exclusions or exceptions in exceptions, even when in assertion.
 Keep private evidence separate from public semantic descriptions.
-Never copy schema, table, column, physical field identifiers, or SQL
-expressions into non-formula claims or descriptive fields (express their
-meaning in plain business terms instead); attach physical_evidence entries
-only to formula claims (at most one per formula claim).
+Express non-formula meaning in plain business terms. Keep physical
+identifiers and expressions out of public fields. Cite their fragments
+using source_evidence_refs for private provenance only, never for binding
+or in place of a business claim. Reserve physical_evidence for formula
+claims only (at most one per claim). Omit its formula when identical to
+the rule's right-hand side and expression for exact filter spans.
 Do not infer unsupported relationships or bindings."""
 _LIST = """Independently enumerate the semantic obligations of every supplied source.
 Preserve meaning, polarity, quantities, units, relationships, conditions,
@@ -153,6 +165,9 @@ An empty inventory is allowed only when no semantic obligation exists.
 Return each source exactly once."""
 _ASSESS = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
+Verify each display_label faithfully names the frozen target from the
+evidence. Reject unsupported or misleading labels with UNSUPPORTED_CLAIM.
+Use only that source's allowed_claim_aliases and allowed_obligation_aliases.
 Account for every obligation exactly once.
 Link every COVERED obligation to at least one supplied claim identifier;
 if no supplied claim covers an obligation, mark it MISSING and do not
@@ -165,6 +180,8 @@ Use a blocking verdict for unresolved contradictions.
 Use an incomplete verdict when verification cannot be completed.
 Return each source exactly once."""
 _CORRECT = """Correct the identified substantive defects for the supplied sources.
+Repair each expected_field directly. Restore conditions and exceptions
+in their structured fields, not solely in assertion.
 Preserve supported meaning and evidence associations.
 Return the complete corrected statements for those sources.
 Do not change other sources."""
@@ -216,6 +233,503 @@ def _formula_candidates(formula: str) -> list[str]:
     return _unique_nonempty(stripped, unwrap_markdown_sql(stripped))
 
 
+_PREFIX_NEGATOR = re.compile(r"(?:(?<![A-Za-z0-9_])not(?:\s*\()+|(?<![A-Za-z0-9_])not|!)\s*$", re.I)
+_PREFIX_ARITH = re.compile(r"[+\-*/%×÷]\s*(?:\(\s*)*$")
+_SUFFIX_ARITH = re.compile(r"^(?:\s*\))*\s*(?:[+*/%×÷]|-(?=\s*[\w(.]))")
+_SUFFIX_TRUTH_TEST = re.compile(r"^\s*(?:\)\s*)*\bis\s+(?:not\s+)?(?:false|true|unknown)\b", re.I)
+_CLAUSE_BREAK_CHARS = frozenset(";。，；：！？、")
+_SQL_CLAUSE_START = re.compile(
+    r"^(?:SELECT|WHERE|HAVING|FROM|JOIN|ON|CASE|WHEN|AND|OR|NOT)\b", re.I
+)
+_TRAILING_PROJ_COMMA = re.compile(r",\s*(?:FROM\b|$)", re.I)
+_FULLWIDTH_SQL_MAP = {
+    "（": "(",
+    "）": ")",
+    "＋": "+",
+    "－": "-",
+    "＊": "*",
+    "／": "/",
+}
+_EXPLICIT_AS_ALIAS = re.compile(r"\bAS\s+[A-Za-z_][A-Za-z0-9_]*\s*$", re.I)
+
+
+def _normalize_sql_parens(text: str) -> str:
+    out = []
+    quote = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote in ("'", '"') and i + 1 < n:
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            out.append(ch)
+        elif ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+        else:
+            out.append(_FULLWIDTH_SQL_MAP.get(ch, ch))
+        i += 1
+    return "".join(out)
+
+
+def _sql_inactive_positions(text: str) -> tuple[set[int], set[int]]:
+    commented = set()
+    quoted = set()
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            q = ch
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\" and q in ("'", '"') and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == q:
+                    if i + 1 < n and text[i + 1] == q:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            if q in ("'", '"'):
+                quoted.update(range(start + 1, min(i - 1, n)))
+        elif (ch == "-" and i + 1 < n and text[i + 1] == "-") or ch == "#":
+            start = i
+            i += 2 if ch == "-" else 1
+            while i < n and text[i] not in ("\r", "\n"):
+                i += 1
+            commented.update(range(start, i))
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start = i
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            commented.update(range(start, i))
+        else:
+            i += 1
+    return commented, quoted
+
+
+def _strip_sql_comments(text: str) -> str:
+    commented, _ = _sql_inactive_positions(text)
+    if not commented:
+        return text
+    return "".join(" " if idx in commented else ch for idx, ch in enumerate(text))
+
+
+def _matching_occurrences(
+    value: str,
+    text: str,
+    *,
+    semantic_expr: bool = False,
+    reject_negation: bool = False,
+) -> list[tuple[int, int]]:
+    if not value or not text:
+        return []
+    commented, quoted = _sql_inactive_positions(text) if semantic_expr else (set(), set())
+    hits = []
+    start = 0
+    while True:
+        index = text.find(value, start)
+        if index < 0:
+            break
+        before = text[index - 1] if index else ""
+        after_index = index + len(value)
+        after = text[after_index] if after_index < len(text) else ""
+        before_is_identifier = before.isascii() and (before.isalnum() or before == "_")
+        after_is_identifier = after.isascii() and (after.isalnum() or after == "_")
+        before_is_decimal = before == "." and value[0].isdigit()
+        after_is_decimal = (
+            after == "."
+            and value[-1].isdigit()
+            and after_index + 1 < len(text)
+            and text[after_index + 1].isdigit()
+        )
+        ok = (
+            not before_is_identifier
+            and not after_is_identifier
+            and not before_is_decimal
+            and not after_is_decimal
+        )
+        if (
+            ok
+            and semantic_expr
+            and (index in commented or (after_index - 1) in commented or index in quoted)
+        ):
+            ok = False
+        if ok and semantic_expr:
+            cleaned = _strip_sql_comments(text)
+            prefix = cleaned[:index]
+            suffix = cleaned[after_index:]
+            if _PREFIX_ARITH.search(prefix) or _SUFFIX_ARITH.search(suffix):
+                ok = False
+            elif reject_negation and (
+                _PREFIX_NEGATOR.search(prefix) or _SUFFIX_TRUTH_TEST.search(suffix)
+            ):
+                ok = False
+        if ok:
+            hits.append((index, after_index))
+        start = index + 1
+    return hits
+
+
+def _exact_occurrence(
+    value: str,
+    text: str,
+    *,
+    semantic_expr: bool = False,
+    reject_negation: bool = False,
+) -> bool:
+    return bool(
+        _matching_occurrences(
+            value, text, semantic_expr=semantic_expr, reject_negation=reject_negation
+        )
+    )
+
+
+def _positive_conjuncts(node: exp.Expression | None) -> list[exp.Expression]:
+    while isinstance(node, (exp.Paren, exp.Where)):
+        node = node.this
+    if node is None:
+        return []
+    if isinstance(node, exp.And):
+        return _positive_conjuncts(node.this) + _positive_conjuncts(node.expression)
+    return [node]
+
+
+def _is_clause_boundary(ch: str) -> bool:
+    return ch in _CLAUSE_BREAK_CHARS or "\u4e00" <= ch <= "\u9fff"
+
+
+def _is_markdown_table_pipe(text: str, pos: int) -> bool:
+    if text[pos] != "|":
+        return False
+    if (pos > 0 and text[pos - 1] == "|") or (pos + 1 < len(text) and text[pos + 1] == "|"):
+        return False
+    stripped = text.strip()
+    return stripped.startswith("|") or stripped.endswith("|")
+
+
+def _is_colon_boundary(text: str, pos: int) -> bool:
+    return (
+        text[pos] == ":"
+        and (pos == 0 or text[pos - 1] != ":")
+        and (pos + 1 >= len(text) or text[pos + 1] not in (":", "="))
+        and (pos + 1 >= len(text) or text[pos + 1].isspace())
+    )
+
+
+def _has_prose_punctuation(text: str) -> bool:
+    uncommented = _strip_sql_comments(text)
+    quote = None
+    i = 0
+    n = len(uncommented)
+    while i < n:
+        ch = uncommented[i]
+        if quote:
+            if ch == "\\" and quote in ("'", '"') and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif (
+            ch in _CLAUSE_BREAK_CHARS
+            or _is_markdown_table_pipe(uncommented, i)
+            or _is_colon_boundary(uncommented, i)
+        ):
+            return True
+        i += 1
+    return False
+
+
+def _has_prose_boundary(text: str) -> bool:
+    in_quote = False
+    for idx, ch in enumerate(text):
+        if ch == "'":
+            in_quote = not in_quote
+        elif not in_quote and (
+            _is_clause_boundary(ch)
+            or _is_markdown_table_pipe(text, idx)
+            or _is_colon_boundary(text, idx)
+        ):
+            return True
+    return False
+
+
+def _extract_sql_clause(text: str, start: int, end: int) -> str:
+    left = start
+    quote = None
+    while left > 0:
+        pos = left - 1
+        ch = text[pos]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif (
+            _is_markdown_table_pipe(text, pos)
+            or _is_colon_boundary(text, pos)
+            or ch in _CLAUSE_BREAK_CHARS
+            or (
+                "\u4e00" <= ch <= "\u9fff" and bool(text[left:start]) and text[left:start].isspace()
+            )
+        ):
+            break
+        left -= 1
+    right = end
+    quote = None
+    while right < len(text):
+        ch = text[right]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif (
+            ch in _CLAUSE_BREAK_CHARS
+            or _is_markdown_table_pipe(text, right)
+            or _is_colon_boundary(text, right)
+            or ("\u4e00" <= ch <= "\u9fff" and bool(text[end:right]) and text[end:right].isspace())
+            or (
+                ch == "("
+                and right + 1 < len(text)
+                and "\u4e00" <= text[right + 1] <= "\u9fff"
+                and "(" not in text[left:right]
+            )
+        ):
+            break
+        right += 1
+    clause = text[left:right].strip()
+    if (
+        left > 0
+        and "\u4e00" <= text[left - 1] <= "\u9fff"
+        and clause.startswith("=")
+        and not clause.startswith("==")
+    ):
+        clause = clause[1:].strip()
+    if clause.startswith("`") and clause.endswith("`") and clause.count("`") == 2:
+        clause = clause[1:-1].strip()
+    clause = re.sub(r"^(?:WHERE|HAVING)\b\s*", "", clause, flags=re.I)
+    return clause
+
+
+def _ast_confirms_positive(ast: exp.Expression, cand_ast: exp.Expression) -> bool:
+    if isinstance(ast, exp.Select):
+        ast = ast.args.get("where")
+        if ast is None:
+            return False
+    if isinstance(ast, (exp.Column, exp.Identifier, exp.Alias)):
+        return False
+    if any(isinstance(node, exp.Alias) for node in ast.walk()):
+        return False
+    cand_conjuncts = _positive_conjuncts(cand_ast)
+    if not cand_conjuncts:
+        return False
+    span_conjuncts = _positive_conjuncts(ast)
+    return all(any(item == target for item in span_conjuncts) for target in cand_conjuncts)
+
+
+_FORMULA_PLACEHOLDER = re.compile(
+    r"(?<![A-Za-z0-9_\u4e00-\u9fff)\]])<[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff.-]*>"
+    r"|\$\{[^}\r\n]+\}"
+    r"|\{\{[^}\r\n]+\}\}"
+)
+
+
+_DANGLING_SQL_TAIL = re.compile(
+    r"\b(?:as|and|or|div|mod|over|where|from|case|when|then|else|limit|order|group|having|by)\s*$",
+    re.I,
+)
+
+
+def _parse_formula_ast(text: str) -> exp.Expression | None:
+    stripped = _strip_sql_comments(text).strip().rstrip(";").strip()
+    if not stripped or _TRAILING_PROJ_COMMA.search(stripped) or _DANGLING_SQL_TAIL.search(stripped):
+        return None
+    try:
+        return sqlglot.parse_one(stripped, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+        normalized = _FORMULA_PLACEHOLDER.sub("'__placeholder__'", stripped)
+        if normalized == stripped:
+            return None
+        try:
+            return sqlglot.parse_one(normalized, read="doris")
+        except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+            return None
+
+
+def _unwrap_single_formula(node: exp.Expression, *, allow_alias: bool = False) -> exp.Expression:
+    while isinstance(node, exp.Paren) or (allow_alias and isinstance(node, exp.Alias)):
+        node = node.this
+    return node
+
+
+def _unwrap_formula_ast(node: exp.Expression, *, text: str = "") -> exp.Expression:
+    cleaned = _strip_sql_comments(text).strip().rstrip(";").strip() if text else ""
+    allow_alias = bool(cleaned and _EXPLICIT_AS_ALIAS.search(cleaned))
+    node = _unwrap_single_formula(node, allow_alias=allow_alias)
+    if (
+        isinstance(node, exp.Select)
+        and len(node.expressions) == 1
+        and not any(
+            node.args.get(k)
+            for k in (
+                "where",
+                "group",
+                "having",
+                "qualify",
+                "order",
+                "limit",
+                "distinct",
+                "joins",
+                "windows",
+            )
+        )
+    ):
+        return _unwrap_single_formula(node.expressions[0], allow_alias=allow_alias)
+    return node
+
+
+def _assignment_rhs(text: str) -> str:
+    uncommented = _strip_sql_comments(text)
+    if _SQL_CLAUSE_START.match(uncommented.strip()):
+        return uncommented
+    lhs, rhs = split_top_level_assignment(uncommented)
+    return (
+        rhs if lhs and "(" not in lhs and not _SQL_CLAUSE_START.match(lhs.strip()) else uncommented
+    )
+
+
+def _grounded_formula_expression(formula: str, span: str) -> bool:
+    norm_span = _normalize_sql_parens(span)
+    cand_text = _normalize_sql_parens(unwrap_markdown_sql(formula) or formula)
+    span_text = _normalize_sql_parens(unwrap_markdown_sql(norm_span) or norm_span)
+    hits = _matching_occurrences(formula, norm_span, semantic_expr=True)
+    if not hits and cand_text != formula:
+        hits = _matching_occurrences(cand_text, span_text, semantic_expr=True)
+    if not hits:
+        return False
+    cand_ast = _parse_formula_ast(cand_text)
+    if cand_ast is None:
+        return False
+    cand_ast = _unwrap_formula_ast(cand_ast)
+    target_text = _assignment_rhs(span_text)
+    span_ast = _parse_formula_ast(target_text)
+    if span_ast is not None:
+        if _unwrap_formula_ast(span_ast, text=target_text) == cand_ast:
+            return True
+        if not _has_prose_punctuation(norm_span):
+            return False
+    if not _has_prose_boundary(norm_span):
+        return False
+    for start, end in hits:
+        clause = _extract_sql_clause(norm_span, start, end)
+        if not clause:
+            continue
+        clause_expr = _assignment_rhs(clause)
+        clause_ast = _parse_formula_ast(clause_expr)
+        if clause_ast is not None and _unwrap_formula_ast(clause_ast, text=clause_expr) == cand_ast:
+            return True
+    return False
+
+
+def _grounded_filter_expression(expression: str, span: str) -> bool:
+    norm_span = _normalize_sql_parens(span)
+    cand_text = _normalize_sql_parens(unwrap_markdown_sql(expression) or expression)
+    span_text = _normalize_sql_parens(unwrap_markdown_sql(norm_span) or norm_span)
+    hits = _matching_occurrences(expression, norm_span, semantic_expr=True, reject_negation=True)
+    if not hits and cand_text != expression:
+        hits = _matching_occurrences(cand_text, span_text, semantic_expr=True, reject_negation=True)
+    if not hits:
+        return False
+    try:
+        cand_ast = sqlglot.parse_one(cand_text, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+        return False
+    if not _is_boolean_predicate(cand_ast):
+        return False
+    while isinstance(cand_ast, exp.Paren):
+        cand_ast = cand_ast.this
+    span_expr = re.sub(
+        r"^(?:WHERE|HAVING)\b\s*", "", _strip_sql_comments(span_text).strip(), flags=re.I
+    )
+    span_clean = span_expr.rstrip(";").strip()
+    try:
+        span_ast = sqlglot.parse_one(span_clean, read="doris") if span_clean else None
+    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+        span_ast = None
+    if span_ast is not None:
+        if _ast_confirms_positive(span_ast, cand_ast):
+            return True
+        if not _has_prose_punctuation(norm_span):
+            return False
+    if not _has_prose_boundary(norm_span):
+        return False
+    for start, end in hits:
+        clause = _extract_sql_clause(norm_span, start, end)
+        if not clause or (span_ast is not None and clause == span_text.strip()):
+            continue
+        try:
+            clause_ast = sqlglot.parse_one(clause, read="doris")
+        except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+            continue
+        if _ast_confirms_positive(clause_ast, cand_ast):
+            return True
+    return False
+
+
+def _is_boolean_predicate(node: exp.Expression | None) -> bool:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if node is None:
+        return False
+    if isinstance(node, (exp.And, exp.Or)):
+        return _is_boolean_predicate(node.this) and _is_boolean_predicate(node.expression)
+    if isinstance(node, exp.Not):
+        return _is_boolean_predicate(node.this)
+    return isinstance(
+        node,
+        (
+            exp.EQ,
+            exp.NEQ,
+            exp.GT,
+            exp.GTE,
+            exp.LT,
+            exp.LTE,
+            exp.In,
+            exp.Like,
+            exp.ILike,
+            exp.Is,
+            exp.Between,
+            exp.Exists,
+            exp.RegexpLike,
+            exp.RegexpILike,
+        ),
+    )
+
+
+def _is_required_predicate(expression: str) -> bool:
+    unwrapped = unwrap_markdown_sql(expression) or expression
+    try:
+        node = sqlglot.parse_one(unwrapped, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+        return False
+    return _is_boolean_predicate(node)
+
+
 def _identifier_present(value, text):
     if not value.strip():
         return False
@@ -227,7 +741,7 @@ def _identifier_present(value, text):
 def _grounded_expression(candidate, source_text):
     names = _sql_expression_identifiers(candidate)
     if source_text is None or (
-        candidate in source_text and not _BARE_COLUMN_TOKEN.fullmatch(candidate)
+        _exact_occurrence(candidate, source_text) and not _BARE_COLUMN_TOKEN.fullmatch(candidate)
     ):
         return names
     return {name for name in names if _identifier_present(name, source_text)}
@@ -254,6 +768,8 @@ def _harvest_grounded_physical(indexed, answer) -> set[str]:
         return set()
     found = set()
     claims_by_id: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    claim_formulas_by_id: dict[str, list[str]] = defaultdict(list)
+    all_claim_formulas: list[str] = []
     all_sources = list(indexed.values())
     for group in legacy._GROUPS:
         raw_claims = answer.get(group)
@@ -274,6 +790,9 @@ def _harvest_grounded_physical(indexed, answer) -> set[str]:
                 [indexed[sid]] if isinstance(sid, str) and sid in indexed else all_sources
             )
             if raw_formula is not None:
+                all_claim_formulas.append(raw_formula)
+                if isinstance(cid, str):
+                    claim_formulas_by_id[cid].append(raw_formula)
                 for source in matched_sources:
                     found.update(
                         _physical_formula_identifiers(raw_formula, source_text=source["text"])
@@ -290,12 +809,47 @@ def _harvest_grounded_physical(indexed, answer) -> set[str]:
             candidate_sources = (
                 [indexed[sid] for sid, _ in candidates] if candidates else all_sources
             )
+            candidate_formulas = (
+                claim_formulas_by_id.get(cid, ())
+                if isinstance(cid, str) and cid in claim_formulas_by_id
+                else all_claim_formulas
+            )
             for source in candidate_sources:
-                found.update(
-                    _physical_formula_identifiers(
-                        raw.get("formula"), source_text=source["text"], allow_column=True
+                phys_formulas = []
+                raw_phys = raw.get("formula")
+                if isinstance(raw_phys, str) and raw_phys.strip():
+                    phys_formulas.append(raw_phys)
+                elif raw_phys is None:
+                    for claim_formula in candidate_formulas:
+                        if isinstance(claim_formula, str) and claim_formula.strip():
+                            phys_formulas.append(split_top_level_assignment(claim_formula)[1])
+                    if (
+                        isinstance(raw.get("evidence"), dict)
+                        and "index" in source
+                        and "span" in source
+                    ):
+                        try:
+                            raw_ev = raw["evidence"]
+                            pointer = (
+                                IndexedPointer.model_validate(raw_ev)
+                                if "ref" in raw_ev
+                                else EvidencePointer.model_validate(raw_ev)
+                            )
+                            resolved_text = (
+                                source["index"]
+                                .resolve(source["span"].source_id, pointer)
+                                .text.strip()
+                            )
+                            if resolved_text:
+                                phys_formulas.append(resolved_text)
+                        except (ValueError, TypeError, KeyError):
+                            pass
+                for phys_formula in phys_formulas:
+                    found.update(
+                        _physical_formula_identifiers(
+                            phys_formula, source_text=source["text"], allow_column=True
+                        )
                     )
-                )
                 for field_name in ("source_tables", "grain_columns", "dimensions"):
                     vals = raw.get(field_name)
                     if not isinstance(vals, list):
@@ -313,6 +867,26 @@ def _harvest_grounded_physical(indexed, answer) -> set[str]:
                         if not isinstance(rf, dict):
                             continue
                         expr = rf.get("expression")
+                        if (
+                            expr is None
+                            and isinstance(rf.get("evidence"), dict)
+                            and "index" in source
+                            and "span" in source
+                        ):
+                            try:
+                                raw_ev = rf["evidence"]
+                                pointer = (
+                                    IndexedPointer.model_validate(raw_ev)
+                                    if "ref" in raw_ev
+                                    else EvidencePointer.model_validate(raw_ev)
+                                )
+                                expr = (
+                                    source["index"]
+                                    .resolve(source["span"].source_id, pointer)
+                                    .text.strip()
+                                )
+                            except (ValueError, TypeError, KeyError):
+                                expr = None
                         kind = rf.get("kind")
                         if not isinstance(expr, str) or not expr.strip() or kind == "EXPLANATORY":
                             continue
@@ -334,7 +908,7 @@ def _harvest_items(value):
 def harvest_wire_physical(raw_answer: object, *, sources: EvidenceIndex) -> set[str]:
     if not isinstance(raw_answer, dict):
         return set()
-    indexed = {s.source_id: dict(text=s.text) for s in sources.spans}
+    indexed = {s.source_id: dict(text=s.text, span=s, index=sources) for s in sources.spans}
     rows = raw_answer.get("claims")
     claims = [
         dict(c, id=str(i) if isinstance(rows, list) else None)
@@ -427,7 +1001,7 @@ def validate_primary_v2(
         source = indexed[claim.source_id]
         validate_quote(source, item.formula_span)
         if (
-            item.formula not in item.formula_span
+            not _grounded_formula_expression(item.formula, item.formula_span)
             or split_top_level_assignment(claim.rule.formula)[1] != item.formula
         ):
             raise ValueError("物理公式不符")
@@ -437,12 +1011,26 @@ def validate_primary_v2(
             record({part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")})
         for f in item.filters:
             validate_quote(source, f.source_span)
-            if f.expression not in f.source_span:
-                raise ValueError("筛选依据不符")
+            if f.kind == "EXPLANATORY":
+                if not _exact_occurrence(f.expression, f.source_span):
+                    raise ValueError("筛选依据不符")
+            else:
+                if not _grounded_filter_expression(f.expression, f.source_span):
+                    raise ValueError("筛选依据不符")
+                if f.kind == "REQUIRED" and not _is_required_predicate(f.expression):
+                    raise ValueError("必需筛选必须是布尔条件")
         record(physical_identifiers(item))
     for c in by_id.values():
         source = indexed[c.source_id]
         validate_quote(source, c.quote)
+        for span in c.source_evidence_spans:
+            validate_quote(source, span)
+        if len(c.source_evidence_refs) != len(c.source_evidence_spans):
+            raise ValueError("INVALID_EVIDENCE")
+        for pointer, span in zip(c.source_evidence_refs, c.source_evidence_spans, strict=True):
+            resolved = Stage2EvidenceIndex([source]).resolve(c.source_id, pointer)
+            if resolved.text != span:
+                raise ValueError("INVALID_EVIDENCE")
         if c.rule.target != target:
             raise ValueError("目标无效")
     for c in by_id.values():
@@ -462,15 +1050,27 @@ def _public_leaks_by_source(batch, restricted):
     leaking = set()
     for claim_group in batch.grouped().values():
         for claim in claim_group:
-            if validate_public_content(
-                _rule_public_dump(claim.rule), restricted_identifiers=restricted
-            ):
+            if _rule_leaks(claim.rule, restricted):
                 leaking.add(claim.source_id)
     return leaking
 
 
-def _rule_public_dump(rule):
+def _rule_leaks(rule, restricted):
+    return bool(
+        validate_public_content(
+            _rule_public_dump(rule, restricted=restricted), restricted_identifiers=restricted
+        )
+    )
+
+
+def _rule_public_dump(rule, *, restricted=()):
     private = {"statement_type"}
+    if (
+        rule.display_label
+        and rule.display_label.strip()
+        and not validate_public_content(rule.display_label, restricted_identifiers=restricted)
+    ):
+        private.add("target")
     if rule.statement_type == "formula":
         private.update(("formula", "assertion"))
     return rule.model_dump(exclude=private)
@@ -756,7 +1356,9 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
     return execute_verifier_waves(journal, plans, builders, sources, blind)
 
 
-def _audit(journal, sources, batch, inventories, repair_round, index, *, issues=None):
+def _audit(
+    journal, sources, batch, inventories, repair_round, index, *, issues=None, obligation_map=None
+):
     votes = _parallel(journal, sources, batch, inventories, repair_round, index=index)
     claims = batch.grouped()
     if issues is not None:
@@ -765,60 +1367,159 @@ def _audit(journal, sources, batch, inventories, repair_round, index, *, issues=
             issues.update(dict.fromkeys(missing, "核验未通过 · INCOMPLETE"))
     physical = {item.candidate_id: item for item in batch.physical_evidence}
     defects = defaultdict(list)
+    det_refs = defaultdict(list)
+    by_defect_sig = defaultdict(list)
+    unmet_by_source = defaultdict(lambda: defaultdict(list))
+    for binding in index.bindings:
+        if binding.obligation_id:
+            sig = (
+                binding.source_id,
+                binding.code,
+                binding.evidence.text if binding.evidence else None,
+                binding.detail,
+            )
+            by_defect_sig[sig].append((binding.role, binding.source_id, binding.obligation_id))
     for role, rows in votes.items():
-        obligations = {r.source_id: {o.id: o for o in r.obligations} for r in inventories[role]}
+        inv_by_source = {r.source_id: r for r in inventories[role]}
+        obligations = {
+            key: {o.id: o for o in inv.obligations} for key, inv in inv_by_source.items()
+        }
         for row in rows:
             key = row.source_id
             views = {
                 c.id: SemanticClaimView.from_rule(c.rule, physical.get(c.id)) for c in claims[key]
             }
             related = defaultdict(dict)
+            disp_by_oid = {}
             for d in row.dispositions:
+                disp_by_oid[d.obligation_id] = d.disposition
                 if d.disposition == "COVERED":
                     anchor = index.obligation_evidence[role, key, d.obligation_id]
                     related[obligations[key][d.obligation_id].kind == "FORMULA", anchor].update(
                         {cid: views[cid] for cid in d.claim_ids}
                     )
+            for obl in inv_by_source[key].obligations if key in inv_by_source else ():
+                disp = disp_by_oid.get(obl.id)
+                if disp != "COVERED":
+                    unmet_by_source[key][disp or "MISSING"].append((role, key, obl.id))
             for disposition in row.dispositions:
                 if disposition.disposition == "COVERED":
                     oid = disposition.obligation_id
                     anchor = index.obligation_evidence[role, key, oid]
                     obl = obligations[key][oid]
-                    defects[key].extend(
-                        validate_semantic_binding(
-                            obl,
-                            [views[c] for c in disposition.claim_ids],
-                            anchor,
-                            related_claims=tuple(related[obl.kind == "FORMULA", anchor].values()),
-                        )
+                    bound = validate_semantic_binding(
+                        obl,
+                        [views[c] for c in disposition.claim_ids],
+                        anchor,
+                        related_claims=tuple(related[obl.kind == "FORMULA", anchor].values()),
                     )
+                    solo_claim = (
+                        disposition.claim_ids[0] if len(disposition.claim_ids) == 1 else None
+                    )
+                    for item in bound:
+                        if item.claim_id is None and solo_claim is not None:
+                            item = item.model_copy(update={"claim_id": solo_claim})
+                        defects[key].append(item)
+                        det_refs[key].append((role, key, oid))
+                        by_defect_sig[(key, item.code, item.quote, item.detail)].append(
+                            (role, key, oid)
+                        )
     for source in sources:
         key = source["id"]
+        if len(journal.calls.policy.verifiers) < 2:
+            for claim in claims[key]:
+                label = claim.rule.display_label
+                if label and label.strip() != claim.rule.target.strip():
+                    defects[key].append(
+                        AuditDefect(
+                            code="UNSUPPORTED_CLAIM", severity="SUBSTANTIVE", claim_id=claim.id
+                        )
+                    )
+                    det_refs[key].append(None)
         views = [SemanticClaimView.from_rule(c.rule, physical.get(c.id)) for c in claims[key]]
-        defects[key].extend(
-            structured_defects(
-                source["text"],
-                "\n".join(v.text for v in views),
-                intervals=claim_intervals(views),
-                allow_subset=True,
-            )
+        structured = structured_defects(
+            source["text"],
+            "\n".join(v.text for v in views),
+            intervals=claim_intervals(views),
+            allow_subset=True,
         )
+        defects[key].extend(structured)
+        det_refs[key].extend([None] * len(structured))
     for row in batch.source_coverage:
         if row.pending_reason or row.exclusion_basis or not row.rule_ids:
             defects[row.source_id].append(
                 AuditDefect(code="MISSING_OBLIGATION", severity="SUBSTANTIVE")
             )
+            det_refs[row.source_id].append(None)
     for row in batch.unresolved_subterms:
         defects[row.source_id].append(
             AuditDefect(code="UNRESOLVED_REFERENCE", severity="SUBSTANTIVE")
         )
-    return evaluate_quorum(
+        det_refs[row.source_id].append(None)
+    required_roles = [v.role for v in journal.calls.policy.verifiers]
+    inv_maps = {
+        role: {r.source_id: r for r in inventories.get(role, ())} for role in required_roles
+    }
+    high_risk = set().union(*(m.keys() for m in inv_maps.values()))
+    bindings_by_role_source = defaultdict(list)
+    for binding in index.bindings:
+        bindings_by_role_source[binding.role, binding.source_id].append(binding)
+    by_defect_index = {key: list(det_refs[key]) for key in claims}
+    for role in required_roles:
+        vote_map = {r.source_id: r for r in votes.get(role, ())}
+        for key in claims:
+            vote = vote_map.get(key)
+            inv = inv_maps[role].get(key)
+            if not vote or (key in high_risk and not inv):
+                continue
+            role_bindings = bindings_by_role_source.get((role, key), ())
+            recent = (
+                role_bindings[-len(vote.defects) :]
+                if vote.defects and len(role_bindings) >= len(vote.defects)
+                else ()
+            )
+            use_recent = len(recent) == len(vote.defects) and all(
+                b.code == d.code
+                and (b.evidence.text if b.evidence else None) == d.quote
+                and b.detail == d.detail
+                for b, d in zip(recent, vote.defects, strict=True)
+            )
+            for idx, d in enumerate(vote.defects):
+                if use_recent and recent[idx].obligation_id:
+                    by_defect_index[key].append((role, key, recent[idx].obligation_id))
+                elif inv and d.quote:
+                    span_hits = [o for o in inv.obligations if o.source_span == d.quote]
+                    if len(span_hits) > 1 and d.detail:
+                        narrowed = [
+                            o
+                            for o in span_hits
+                            if o.value_or_operator and o.value_or_operator in d.detail
+                        ]
+                        if len(narrowed) == 1:
+                            span_hits = narrowed
+                    by_defect_index[key].append(
+                        (role, key, span_hits[0].id) if len(span_hits) == 1 else None
+                    )
+                else:
+                    by_defect_index[key].append(None)
+            actual_disp = {d.obligation_id: d.disposition for d in vote.dispositions}
+            for obl in inv.obligations if inv else ():
+                if actual_disp.get(obl.id) != "COVERED":
+                    by_defect_index[key].append((role, key, obl.id))
+    decision = evaluate_quorum(
         claims,
         {role: SemanticAuditResponse(verdicts=rows) for role, rows in votes.items()},
-        required_verifiers=[v.role for v in journal.calls.policy.verifiers],
+        required_verifiers=required_roles,
         inventories_by_verifier=inventories,
         deterministic_defects_by_source=defects,
     )
+    if obligation_map is not None:
+        obligation_map.update(
+            by_defect_sig=dict(by_defect_sig),
+            unmet_by_source=dict(unmet_by_source),
+            by_defect_index=by_defect_index,
+        )
+    return decision
 
 
 def collect_restricted_from_links(links, *, source_text: str | None = None) -> set[str]:
@@ -870,7 +1571,7 @@ def check_run_public_isolation(rules, metadata, *, extra_restricted=(), source_t
     leaks = {}
     for key, values in rules.items():
         for rule in values:
-            if validate_public_content(_rule_public_dump(rule), restricted_identifiers=restricted):
+            if _rule_leaks(rule, restricted):
                 leaks[key] = "核验未通过 · PHYSICAL_LEAK"
                 break
     return leaks
@@ -959,6 +1660,8 @@ def _primary_tree(
     candidate=None,
     decision=None,
     index=None,
+    inventories=None,
+    obligation_map=None,
 ):
     target = journal.calls.run.target
     primary = journal.calls.models[0]
@@ -972,7 +1675,17 @@ def _primary_tree(
         if repair:
             _check_prediction(primary, stage, group, decision=decision)
             prior = candidate.subset(keys)
-            payload = dict(target=target, **repair_payload(index, group, prior, decision))
+            payload = dict(
+                target=target,
+                **repair_payload(
+                    index,
+                    group,
+                    prior,
+                    decision,
+                    inventories=inventories,
+                    obligation_map=obligation_map,
+                ),
+            )
             packet = request(primary, _REPAIR, payload, Stage2ExtractWireV3)
         else:
             packet = (
@@ -1044,24 +1757,18 @@ def _primary_tree(
         )
         return CallOutcome("verified", result, cached)
 
-    while ready:
-        spec = ready.popleft()
-        try:
-            outcome = run(spec)
-        except BatchLimit:
-            for _, part in structurally_valid:
-                attribute(part)
-            raise
+    def process(spec):
+        outcome = run(spec)
         if outcome.kind == "split":
             for child in reversed(outcome.children):
                 ready.appendleft(
                     build([indexed[k] for k in child["inputs"]], parent=spec, path=child["path"])
                 )
-            continue
+            return
         keys = spec.call["inputs"]
         if outcome.kind == "terminal_invalid":
             issues.update(dict.fromkeys(keys, failure))
-            continue
+            return
         group = [indexed[k] for k in keys]
         part_grounded = set()
         try:
@@ -1076,16 +1783,23 @@ def _primary_tree(
         except ValueError:
             record(part_grounded)
             issues.update(dict.fromkeys(keys, failure))
-            continue
+            return
         record(part_grounded)
         record(
             _batch_restricted(validated_part, source_texts={k: indexed[k]["text"] for k in keys})
         )
         structurally_valid.append((keys, validated_part))
 
+    leaking = set()
+    try:
+        while ready:
+            process(ready.popleft())
+    finally:
+        for _, part in structurally_valid:
+            leaking.update(attribute(part))
+
     clean, successful = [], []
     for keys, part in structurally_valid:
-        leaking = attribute(part)
         retained_keys = [key for key in keys if key not in leaking]
         if not retained_keys:
             continue
@@ -1161,7 +1875,17 @@ def extract(
     verified = {}
     for turn in range(planning.MAX_SEMANTIC_REPAIR_ROUNDS + 1):
         try:
-            decision = _audit(journal, sources, batch, inventories, turn, index, issues=issues)
+            obligation_map = {}
+            decision = _audit(
+                journal,
+                sources,
+                batch,
+                inventories,
+                turn,
+                index,
+                issues=issues,
+                obligation_map=obligation_map,
+            )
         except BudgetError:
             raise
         except (ValueError, TypeError, KeyError, IndexError):
@@ -1203,6 +1927,8 @@ def extract(
             candidate=batch,
             decision=decision,
             index=index,
+            inventories=inventories,
+            obligation_map=obligation_map,
         )
         if not sources:
             break
@@ -1216,9 +1942,7 @@ def extract(
     if batch_restricted and verified:
         for key in list(verified):
             for rule in verified[key]:
-                if validate_public_content(
-                    _rule_public_dump(rule), restricted_identifiers=batch_restricted
-                ):
+                if _rule_leaks(rule, batch_restricted):
                     verified.pop(key, None)
                     metadata.pop(key, None)
                     issues[key] = "核验未通过 · PHYSICAL_LEAK"

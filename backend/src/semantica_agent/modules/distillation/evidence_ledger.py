@@ -550,7 +550,7 @@ def _missing_mentions(item):
 
 
 def _advance(target, item, links, *, explicit=False):
-    from .evidence_identity import Narrative, parse_statement, semantic_fingerprint
+    from .evidence_identity import Narrative, parse_statement, semantic_fingerprint, statement_data
 
     if not links:
         raise invalid()
@@ -602,7 +602,7 @@ def _advance(target, item, links, *, explicit=False):
             mention_ids=ids,
             status=status,
             reason=reason,
-            rule=rule.model_dump(mode="json"),
+            rule=statement_data(rule),
             **(
                 {"physical_evidence": entry["physical_evidence"]}
                 if "physical_evidence" in entry

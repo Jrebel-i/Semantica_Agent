@@ -161,7 +161,75 @@ def get_synthesis_run_detail(
         return _reply(request, response, run_detail(db, run))
 
 
-def run_detail(db, run):
+def _planning_run_ids(db, run) -> set[str]:
+    ids = {run.run_id}
+    if run.proposal_id:
+        from .models import DistillationProposal
+        from .synthesis_preview import current_runs
+
+        proposal = db.scalar(
+            select(DistillationProposal).filter_by(
+                project_id=run.project_id, proposal_id=run.proposal_id
+            )
+        )
+        if proposal:
+            ids.update(r.run_id for r in current_runs(db, proposal, lock=False))
+        ids.update(
+            db.scalars(
+                select(Run.run_id).filter_by(
+                    project_id=run.project_id,
+                    proposal_id=run.proposal_id,
+                    revision=run.revision,
+                )
+            )
+        )
+    if run.source == "migration" and run.task_id:
+        ids.update(
+            db.scalars(
+                select(Run.run_id).filter_by(
+                    project_id=run.project_id,
+                    task_id=run.task_id,
+                    source="migration",
+                )
+            )
+        )
+    return ids
+
+
+def _public_target(db, run, *, restricted=None):
+    from semantica_agent.semantic_audit.grounding import validate_public_content
+
+    if restricted is _RESTRICTED_UNAVAILABLE:
+        return "待核实业务名称"
+    if restricted is None:
+        try:
+            restricted = _run_restricted(db, _planning_run_ids(db, run))
+        except (AppError, ValueError, TypeError, KeyError):
+            return "待核实业务名称"
+    rows = db.scalars(
+        select(Evidence.rules)
+        .filter_by(run_id=run.run_id)
+        .order_by(Evidence.fingerprint)
+        .execution_options(yield_per=128)
+    )
+    for links in rows:
+        for link in links:
+            rule = link["rule"]
+            label = rule.get("display_label")
+            if (
+                link["status"] in ("VERIFIED", "MERGED", "CONFLICTED")
+                and rule["target"] == run.target
+                and label
+                and label.strip()
+                and not validate_public_content(label, restricted_identifiers=restricted)
+            ):
+                return label
+    if validate_public_content(run.target, restricted_identifiers=restricted):
+        return "待核实业务名称"
+    return run.target
+
+
+def run_detail(db, run, *, restricted=None):
     from .budget_ledger import _Scope
     from .synthesis_records import uncertain_summary
 
@@ -182,7 +250,7 @@ def run_detail(db, run):
         task_id=run.task_id,
         project_id=run.project_id,
         source=run.source,
-        target=run.target,
+        target=_public_target(db, run, restricted=restricted),
         version=run.version,
         release_id=run.frozen["release_id"],
         backend=run.frozen["backend"],
@@ -257,6 +325,7 @@ def _run_restricted(db, run_ids) -> set[str]:
     )
     from .synthesis_records import (
         BatchRecord,
+        digest,
         eligible_ancestor_run_ids,
         extract_attempt_restricted_identifiers,
     )
@@ -269,21 +338,31 @@ def _run_restricted(db, run_ids) -> set[str]:
         all_run_ids.update(eligible_ancestor_run_ids(db, run))
     if not all_run_ids:
         all_run_ids = set(run_ids)
-    for rules in db.scalars(select(Evidence.rules).where(Evidence.run_id.in_(all_run_ids))):
+    for rules in db.scalars(
+        select(Evidence.rules)
+        .where(Evidence.run_id.in_(all_run_ids))
+        .execution_options(yield_per=128)
+    ):
         restricted.update(collect_restricted_from_links(rules))
     for rec in db.scalars(
-        select(BatchRecord).where(
+        select(BatchRecord)
+        .where(
             BatchRecord.run_id.in_(all_run_ids),
             BatchRecord.stage.in_(("extract", "repair")),
         )
+        .execution_options(yield_per=32)
     ):
-        restricted.update(extract_attempt_restricted_identifiers(rec.attempts, strict=False))
-        if rec.state == "verified" and isinstance(rec.result, dict) and rec.result:
-            try:
-                parsed = BatchSemanticExtractV2.model_validate(rec.result)
-                restricted.update(_batch_restricted(parsed, source_texts=None, require_quote=False))
-            except (TypeError, ValueError):
-                pass
+        restricted.update(extract_attempt_restricted_identifiers(rec.attempts, strict=True))
+        if rec.state == "verified":
+            if (
+                not isinstance(rec.result, dict)
+                or not rec.result
+                or not rec.checksum
+                or digest(rec.result) != rec.checksum
+            ):
+                raise AppError(status_code=409, code="A_EVIDENCE_STALE", message="请重新核对来源")
+            parsed = BatchSemanticExtractV2.model_validate(rec.result)
+            restricted.update(_batch_restricted(parsed, source_texts=None, require_quote=False))
     return restricted
 
 
@@ -302,29 +381,105 @@ def _safe_conflict_quote(rule, restricted) -> str | None:
     return assertion
 
 
+def _safe_scope(raw_scope, restricted) -> str | None:
+    from semantica_agent.semantic_audit.grounding import validate_public_content
+
+    if not raw_scope:
+        return None
+    if restricted is None or validate_public_content(raw_scope, restricted_identifiers=restricted):
+        return "适用范围待核对原文"
+    return raw_scope
+
+
+def _safe_alternative(alt, statement_type, restricted):
+    from .feedback import digest
+    from .native_plan import _ref_contains_restricted
+
+    if not isinstance(alt, dict):
+        return alt
+    out = dict(alt)
+    if out.get("definition"):
+        if restricted is None:
+            out["definition"] = (
+                "公式口径存在业务分歧，请回读原文核对"
+                if statement_type == "formula"
+                else "口径存在业务分歧，请回读原文核对"
+            )
+        else:
+            out["definition"] = (
+                _safe_conflict_quote(
+                    dict(assertion=out["definition"], statement_type=statement_type), restricted
+                )
+                or out["definition"]
+            )
+    if out.get("ref") and (restricted is None or _ref_contains_restricted(out["ref"], restricted)):
+        out["ref"] = f"ref:r_{digest(out['ref'])[:12]}"
+    if out.get("path") and (
+        restricted is None or _ref_contains_restricted(out["path"], restricted)
+    ):
+        out["path"] = "受限资产路径"
+    return out
+
+
+_RESTRICTED_UNAVAILABLE = object()
+
+
 def _item(row, project_id, *, restricted=None):
+    from .feedback import digest
+    from .native_plan import _ref_contains_restricted
     from .semantic_verify import collect_restricted_from_links
 
     if row.anchor.get("project_id") != project_id:
         raise AppError(status_code=409, code="A_EVIDENCE_STALE", message="请重新核对来源")
-    has_conflict = row.status == "CONFLICTED" and any(
-        link["status"] == "CONFLICTED" for link in row.rules
-    )
-    all_restricted = (
-        (set(restricted) if restricted is not None else collect_restricted_from_links(row.rules))
-        if has_conflict
-        else ()
-    )
+    if restricted is _RESTRICTED_UNAVAILABLE:
+        all_restricted = None
+    elif restricted is not None:
+        all_restricted = set(restricted)
+    else:
+        all_restricted = collect_restricted_from_links(row.rules)
     links = []
     for link in row.rules:
         rule = link["rule"]
         conflict = link["status"] == "CONFLICTED" and row.status == "CONFLICTED"
+        alternatives = link.get("alternatives")
+        if conflict and isinstance(alternatives, list):
+            alternatives = [
+                _safe_alternative(alt, rule.get("statement_type"), all_restricted)
+                for alt in alternatives
+            ]
+        conflict_quote = None
+        if conflict:
+            if all_restricted is None:
+                conflict_quote = (
+                    "公式口径存在业务分歧，请回读原文核对"
+                    if rule.get("statement_type") == "formula"
+                    else "口径存在业务分歧，请回读原文核对"
+                )
+            else:
+                conflict_quote = _safe_conflict_quote(rule, all_restricted)
+        raw_target_ref = link.get("target_ref")
+        safe_target_ref = (
+            f"ref:r_{digest(raw_target_ref)[:12]}"
+            if raw_target_ref
+            and (all_restricted is None or _ref_contains_restricted(raw_target_ref, all_restricted))
+            else raw_target_ref
+        )
+        raw_paragraph = link.get("paragraph")
+        safe_paragraph = (
+            f"paragraph:r_{digest(raw_paragraph)[:12]}"
+            if raw_paragraph
+            and (all_restricted is None or _ref_contains_restricted(raw_paragraph, all_restricted))
+            else raw_paragraph
+        )
         links.append(
             SynthesisRuleLink.model_validate(
                 dict(
                     link,
-                    conflict_quote=_safe_conflict_quote(rule, all_restricted) if conflict else None,
-                    scope=rule.get("applicable_scope"),
+                    **({"alternatives": alternatives} if alternatives is not None else {}),
+                    target_ref=safe_target_ref,
+                    paragraph=safe_paragraph,
+                    conflict_quote=conflict_quote,
+                    scope=_safe_scope(rule.get("applicable_scope"), all_restricted),
                     effective_from=rule.get("effective_from"),
                     effective_to=rule.get("effective_to"),
                 )
@@ -420,14 +575,18 @@ def review_statements(
         )
         entries = list(rows)
         page_ids = {row.run_id for row in entries}
-        restricted = (
-            _run_restricted(db, page_ids)
-            if any(row.status == "CONFLICTED" for row in entries)
-            else ()
-        )
+        all_proposal_run_ids = {r.run_id for r in runs}
+        try:
+            restricted = _run_restricted(db, all_proposal_run_ids)
+        except (AppError, ValueError, TypeError, KeyError):
+            restricted = _RESTRICTED_UNAVAILABLE
         result = SynthesisEvidencePage(
             version=expected_revision,
-            runs=[run_detail(db, r) for r in runs if r.run_id in page_ids or not total],
+            runs=[
+                run_detail(db, r, restricted=restricted)
+                for r in runs
+                if r.run_id in page_ids or not total
+            ],
             items=[_item(row, project_id, restricted=restricted) for row in entries],
             page=page,
             page_size=page_size,
@@ -463,11 +622,10 @@ def list_synthesis_evidence(
             .limit(page_size)
         )
         entries = list(rows)
-        restricted = (
-            _run_restricted(db, {run.run_id})
-            if any(row.status == "CONFLICTED" for row in entries)
-            else ()
-        )
+        try:
+            restricted = _run_restricted(db, _planning_run_ids(db, run))
+        except (AppError, ValueError, TypeError, KeyError):
+            restricted = _RESTRICTED_UNAVAILABLE
         items = [_item(row, project_id, restricted=restricted) for row in entries]
         data = SynthesisEvidencePage(
             version=run.version,

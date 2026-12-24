@@ -516,31 +516,31 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             try:
                 if v2:
                     updates = metadata.copy()
-                    verified, pending = semantic_verify.extract(
-                        journal,
-                        batch,
-                        updates,
-                        extra_restricted=discovered_restricted,
-                        needed_keys=needed,
-                        out_issues=partial_issues,
-                    )
+                    try:
+                        verified, _ = semantic_verify.extract(
+                            journal,
+                            batch,
+                            updates,
+                            extra_restricted=discovered_restricted,
+                            needed_keys=needed,
+                            out_issues=partial_issues,
+                        )
+                    finally:
+                        issues.update({k: v for k, v in partial_issues.items() if k in needed})
                     metadata.update({k: updates[k] for k in needed if k in verified})
                 else:
                     verified, pending = journal.extract(batch, _extract)
+                    issues.update({k: v for k, v in pending.items() if k in needed})
             except records.BatchLimit:
-                issues.update({k: v for k, v in partial_issues.items() if k in needed})
                 hit_batch_limit = True
                 break
             except BudgetError:
-                issues.update({k: v for k, v in partial_issues.items() if k in needed})
                 raise
             except _FAILURES:
-                issues.update({k: v for k, v in partial_issues.items() if k in needed})
                 for k in needed:
                     issues.setdefault(k, "提取或独立核验不完整，请回读原文")
             else:
                 rules.update({k: v for k, v in verified.items() if k in needed})
-                issues.update({k: v for k, v in pending.items() if k in needed})
         scrub_leaks()
         if rules and not hit_batch_limit:
             model = calls.models[0]

@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 from sqlalchemy import select, tuple_
 
+from semantica_agent.core.errors import AppError
 from semantica_agent.modules.documents.models import ZoneADocumentVersion
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
@@ -15,9 +16,10 @@ from semantica_agent.modules.semantics.ledger import analyze
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.modules.warehouse.publication import lock_project
+from semantica_agent.semantic_audit.grounding import validate_public_content
 
 from . import approved_evidence
-from .evidence_identity import parse_statement, semantic_fingerprint
+from .evidence_identity import _public_name, parse_statement, semantic_fingerprint
 from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
@@ -775,7 +777,15 @@ def materialize(db, run, *, settings, user_id):
         texts, lines = _document_texts(db, live.project_id, claims)
         claims = _separate_variants(claims, texts)
     planning_run_ids = [r.run_id for r in planning_runs]
+    from .synthesis_router import _run_restricted
+
+    try:
+        restricted = _run_restricted(db, planning_run_ids)
+    except (AppError, ValueError, TypeError, KeyError):
+        live.phase, live.blocker = "blocked", "受限标识记录无效，请重新分析"
+        return None
     initial_excluded = _excluded_by_target(db, planning_run_ids)
+
     draft_ontology = []
     if live.proposal_id and live.source not in ("migration", "b_zone_alignment"):
         revision = db.scalar(
@@ -799,6 +809,7 @@ def materialize(db, run, *, settings, user_id):
             document_texts=texts,
             document_lines=lines,
             excluded_spans=excluded,
+            restricted_identifiers=restricted,
         )
         for ont_path, ont_doc in draft_ontology:
             candidate_plan.include_draft(ont_path, ont_doc)
@@ -1015,8 +1026,18 @@ def materialize(db, run, *, settings, user_id):
                 proposal.summary = "跨篇迁移，已自动通过"
                 db.flush()
         return None
-    title = next(
-        (c.statement.target for c in claims.values() if c.destination == "topic"), runs[0].target
+    topic_claim = next((c for c in claims.values() if c.destination == "topic"), None)
+    first_claim = next(iter(claims.values()), None)
+    candidate_title = (
+        _public_name(topic_claim.statement)
+        if topic_claim is not None
+        else (_public_name(first_claim.statement) if first_claim is not None else runs[0].target)
+    )
+    title = (
+        candidate_title
+        if candidate_title
+        and not validate_public_content(candidate_title, restricted_identifiers=restricted)
+        else "待核实业务名称"
     )
     item = _create_frozen_proposal_record(
         db,

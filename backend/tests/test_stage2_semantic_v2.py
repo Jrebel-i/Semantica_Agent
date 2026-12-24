@@ -2024,7 +2024,7 @@ def test_verified_paraphrases_merge_all_origins(kb, dual):
     gateway = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
     assert done.phase == "merged", (done.blocker, gateway.calls)
-    assert done.config["rules"] == "semantic-v12" and done.config["protocol"] == "verify-v3"
+    assert done.config["rules"] == "semantic-v13" and done.config["protocol"] == "verify-v3"
     assert len(done.config["models"]) == 2 + dual
     with Session(engine) as db:
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))

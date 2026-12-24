@@ -15,7 +15,13 @@ from sqlglot.dialects.doris import Doris
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from .evidence_identity import Rule, conflicts, semantic_fingerprint, verified_aggregate_expression
+from .evidence_identity import (
+    Rule,
+    conflicts,
+    semantic_fingerprint,
+    statement_data,
+    verified_aggregate_expression,
+)
 from .formula_syntax import split_top_level_assignment
 from .synthesis import serialize
 
@@ -58,7 +64,7 @@ def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thin
     review_bytes = len(json.dumps({"review": keys}).encode())
     if review_bytes > window.output_reserve or review_bytes > window.response_byte_limit:
         return dict.fromkeys(keys, _LIMIT)
-    payload = dict(dimension=dimension, rules={key: rules[key].model_dump() for key in keys})
+    payload = dict(dimension=dimension, rules={key: statement_data(rules[key]) for key in keys})
     if len(json.dumps(payload, ensure_ascii=False).encode()) > window.reduce_payload_limit:
         return dict.fromkeys(keys, _LIMIT)
     try:
@@ -717,7 +723,7 @@ def _relations(journal, dimension, part, pairs, rules, origins):
 
     payload = dict(
         dimension=dimension,
-        rules={k: rules[k].model_dump() for k in part},
+        rules={k: statement_data(rules[k]) for k in part},
         source_ids={k: sorted(origins[k]) for k in part},
         pairs=pairs,
     )

@@ -137,14 +137,19 @@ def same_metric(rule, asset, scope, assets):
     ):
         return False
     description = p.get("description") or ""
-    if set(_BASIS.findall(description)) != set(_BASIS.findall(rule.assertion)):
-        return False
     if description.endswith("\n" + scope):
-        # Compare the SQL independently of spelling and the display alias in the prose.
         original = description.removesuffix("\n" + scope)
+        orig_lhs, orig_rhs = split_top_level_assignment(original)
+        rule_lhs, rule_rhs = split_top_level_assignment(rule.assertion)
+        basis_left = orig_rhs if orig_lhs else original
+        basis_right = rule_rhs if rule_lhs else rule.assertion
+        if set(_BASIS.findall(basis_left)) != set(_BASIS.findall(basis_right)):
+            return False
         if original.partition("，")[2] != rule.assertion.partition("，")[2]:
             return False
     else:
+        if set(_BASIS.findall(description)) != set(_BASIS.findall(rule.assertion)):
+            return False
         if (
             rule.effective_from
             or rule.effective_to

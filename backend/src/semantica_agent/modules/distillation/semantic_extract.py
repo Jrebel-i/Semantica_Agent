@@ -1766,6 +1766,8 @@ def canonical_rule_for_agreement(source: dict, rule: Statement) -> Statement | N
 
 
 def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
+    if rule.display_label is not None:
+        return None
     canonical = canonical_rule_for_agreement(source, rule)
     if canonical is None:
         return None
@@ -1774,6 +1776,7 @@ def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
             field: getattr(canonical, field)
             for field in (
                 "target",
+                "display_label",
                 "business_domain",
                 "applicable_scope",
                 "statement_type",
@@ -1786,6 +1789,7 @@ def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
             field: getattr(canonical, field)
             for field in (
                 "target",
+                "display_label",
                 "business_domain",
                 "object",
                 "applicable_scope",
@@ -1806,6 +1810,8 @@ def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
 
 def _grounded(target, source, claim):
     rule = claim.rule
+    if rule.display_label is not None:
+        return False
     text = source["text"]
     if isinstance(rule, Narrative):
         anchor = source.get("anchor") or {}

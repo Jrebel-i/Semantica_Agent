@@ -265,6 +265,7 @@ class Rule(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True, frozen=True)
 
     target: _Label
+    display_label: _Label | None = None
     business_domain: _Label
     object: _Label
     applicable_scope: _Label
@@ -320,6 +321,7 @@ class Narrative(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     target: _Label
+    display_label: _Label | None = None
     assertion: str = Field(min_length=1)
     statement_type: Literal["process", "reference", "skip", "scenario"]
     business_domain: str | None = None
@@ -331,8 +333,16 @@ Statement = Annotated[Narrative | Rule, Field(discriminator="statement_type")]
 parse_statement = TypeAdapter(Statement).validate_python
 
 
+def _public_name(statement: Statement) -> str:
+    return statement.display_label or statement.target
+
+
+def statement_data(rule: Statement) -> dict:
+    return rule.model_dump(exclude={"display_label"} if rule.display_label is None else None)
+
+
 def semantic_fingerprint(rule: Statement) -> str:
-    return _fingerprint("semantic-v1", rule.model_dump())
+    return _fingerprint("semantic-v1", statement_data(rule))
 
 
 _SUBJECT = (
