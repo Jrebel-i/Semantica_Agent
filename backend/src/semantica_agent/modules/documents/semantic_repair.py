@@ -930,12 +930,13 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
             for name, edit in edits.items():
                 edit.collect(patch, name, targets, batch.aliases)
             if patch.resolution != "KEEP":
+                patch_reason = None if patch.resolution == "EXTRACTED" else patch.reason
                 if resolution != "KEEP" and (resolution, reason) != (
                     patch.resolution,
-                    patch.reason,
+                    patch_reason,
                 ):
                     raise ValueError("CONFLICTING_RESOLUTION")
-                resolution, reason = patch.resolution, patch.reason
+                resolution, reason = patch.resolution, patch_reason
                 resolved_ids.update(uid for t in targets for uid in t.unresolved_ids)
         for edit in edits.values():
             if written.intersection(edit.replacements):

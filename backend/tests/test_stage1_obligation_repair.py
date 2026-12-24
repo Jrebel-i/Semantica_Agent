@@ -6372,3 +6372,76 @@ def test_nested_legacy_split_restores_crossing_records_in_deterministic_order(en
         "cross left",
         "cross right",
     ]
+
+
+def test_same_source_extracted_patches_allow_distinct_explanatory_reasons(env):
+    text = "line one\nline two"
+
+    def transform(stage, model, payload, answer):
+        if stage.startswith("extract"):
+            answer["sources"][0]["claims"] = [
+                dict(lines=[1, 1], term="a", type="definition", claim="old a"),
+                dict(lines=[2, 2], term="b", type="definition", claim="old b"),
+            ]
+        elif stage.startswith("inventory"):
+            answer["inventories"][0]["obligations"] = [
+                dict(kind="DEFINITION", polarity="REQUIRED", evidence=dict(lines=[1, 1])),
+                dict(kind="DEFINITION", polarity="REQUIRED", evidence=dict(lines=[2, 2])),
+            ]
+        elif stage.startswith("audit_w") and model == MODELS[1]:
+            answer["verdicts"][0].update(
+                verdict="FAIL_REPAIRABLE",
+                dispositions=[
+                    dict(obligation_id="o1", disposition="COVERED", claim_ids=["m1"]),
+                    dict(obligation_id="o2", disposition="COVERED", claim_ids=["m2"]),
+                ],
+                defects=[
+                    dict(code="CONDITION_OMISSION", claim_id="m1", obligation_id="o1"),
+                    dict(code="SCOPE_DRIFT", claim_id="m2", obligation_id="o2"),
+                ],
+            )
+        elif stage.startswith("audit_w") or stage.startswith("audit_repair"):
+            answer["verdicts"][0].update(
+                verdict="PASS",
+                dispositions=[
+                    dict(obligation_id="o1", disposition="COVERED", claim_ids=["m1"]),
+                    dict(obligation_id="o2", disposition="COVERED", claim_ids=["m2"]),
+                ],
+                defects=[],
+            )
+
+    def respond(stage, model, payload):
+        if not stage.startswith("repair"):
+            return None
+        by_id = {m["id"]: m for m in payload["current"].get("mentions", [])}
+        return dict(
+            patches=[
+                dict(
+                    source_id=t["source_id"],
+                    target_ids=[t["id"]],
+                    replace_mentions=[
+                        dict(
+                            mention_id=t["writable_mentions"][0],
+                            value=dict(
+                                lines=by_id[t["writable_mentions"][0]]["lines"],
+                                term=by_id[t["writable_mentions"][0]]["term"],
+                                type="definition",
+                                claim=f"fixed {by_id[t['writable_mentions'][0]]['term']}",
+                            ),
+                        )
+                    ],
+                    resolution="EXTRACTED",
+                    reason=f"Clarified target {i + 1}.",
+                )
+                for i, t in enumerate(payload["targets"])
+            ]
+        )
+
+    task, audit = mixed(env, "PASS", text=text, respond=respond, transform=transform)
+    assert (task["stage"], task["failure_stage"], task["error_code"]) == (
+        "staged_candidate",
+        None,
+        None,
+    )
+    assert audit is not None
+    assert {m["summary_claim"] for m in audit["verified_mentions"]} == {"fixed a", "fixed b"}
