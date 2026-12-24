@@ -29,15 +29,56 @@ INVALID_RANGE INVALID_EVIDENCE INVALID_QUESTION_LINE UNGROUNDED_LITERAL MISSING_
 UNKNOWN_ALIAS INVALID_ALIASES FOREIGN_EVIDENCE EVIDENCE_TOO_LONG INVALID_SKIP MISSING_DISPOSITION
 SAME_QUESTION_LINE INVALID_SOURCE_OWNERSHIP INVALID_ROUTE FOREIGN_QUESTION_OWNER
 INVALID_TEMPORAL_ROUTE INCOMPLETE_TEMPORAL_ROUTE INVALID_PENDING INVALID_CLAIM_INDEX
+INVALID_PATCH INVALID_CANDIDATE_COUNT MISSING_CLAIMS
 DUPLICATE_JSON_FIELD INVALID_JSON_CONSTANT""".split()
 )
+_PATCH_DIAGNOSTICS = frozenset(
+    {
+        "patch_target_coverage",
+        "patch_unauthorized_write",
+        "patch_conflicting_write",
+        "patch_conflicting_resolution",
+        "patch_duplicate_question",
+        "patch_invalid_attribution",
+        "patch_no_effect",
+    }
+)
+
+_PATCH_LEGACY_CODES = {
+    "INVALID_TARGET_COVERAGE": "patch_target_coverage",
+    "FORBIDDEN_WRITE": "patch_unauthorized_write",
+    "FOREIGN_SOURCE": "patch_invalid_attribution",
+    "FOREIGN_QUESTION": "patch_invalid_attribution",
+    "INVALID_TARGET": "patch_unauthorized_write",
+    "CONFLICTING_WRITE": "patch_conflicting_write",
+    "CONFLICTING_RESOLUTION": "patch_conflicting_resolution",
+    "DUPLICATE_QUESTION": "patch_duplicate_question",
+    "NO_EFFECT": "patch_no_effect",
+    "INEFFECTIVE_PATCH": "patch_no_effect",
+}
+
+
 _MESSAGES = {
     **{code: code.lower() for code in _V3_CODES},
     "引文不属于冻结来源": "quote_mismatch",
+    "无效行范围": "invalid_range",
     "覆盖范围不符": "coverage_range_mismatch",
     "来源覆盖": "coverage_incomplete",
     "来源缺失": "coverage_incomplete",
     "来源关联不完整": "coverage_incomplete",
+    "规则与来源映射不符": "rule_source_mismatch",
+    "缺少来源去向": "missing_source_disposition",
+    "无效提及关联": "invalid_mention_link",
+    "提及覆盖不完整": "incomplete_mention_coverage",
+    "义务关联不完整": "incomplete_obligation_link",
+    "无效通过裁决": "invalid_pass_verdict",
+    "义务引用重复或越界": "invalid_obligation_ref",
+    "缺陷等级与代码不符": "defect_severity_mismatch",
+    "缺少去向依据": "missing_disposition_reason",
+    "重复或无效提及": "invalid_mention_ref",
+    "业务问题缺少有效证据": "invalid_question_evidence",
+    "重复来源": "duplicate_source",
+    "来源范围重叠": "overlapping_source_range",
     "编号重复": "duplicate_id",
     "重复义务": "duplicate_obligation",
     "锚点无效": "invalid_anchor",
@@ -50,6 +91,7 @@ _MESSAGES = {
     "物理证据归属无效": "physical_evidence_owner",
     "物理公式不符": "physical_formula_mismatch",
     "筛选依据不符": "physical_filter_mismatch",
+    "物理表达式无法解析": "invalid_physical_expression",
     "引用越界": "reference_oob",
     "目标无效": "target_mismatch",
     "模型响应结构无效": "invalid_structure",
@@ -57,6 +99,7 @@ _MESSAGES = {
     "网关响应缺少候选结果": "invalid_structure",
     "JSON": "invalid_json",
 }
+_REPAIR_CORRECTION_CODES = _PATCH_DIAGNOSTICS | frozenset(_MESSAGES.values())
 _LIMITS = {
     "模型响应超过传输上限": "output_limit:wire_bytes",
     "模型响应体超过允许字节上限": "output_limit:wire_bytes",
@@ -103,6 +146,23 @@ _LOG_FIELDS = (
 )
 
 
+def is_repair_correction_code(reason: str | None) -> bool:
+    if not isinstance(reason, str):
+        return False
+    if reason in _REPAIR_CORRECTION_CODES:
+        return True
+    if not reason.startswith("schema:") or len(reason) > 64:
+        return False
+    parts = reason.split(":")
+    if len(parts) not in (2, 3) or parts[1] not in _SCHEMA_ERRORS:
+        return False
+    if len(parts) == 3:
+        fields = parts[2].split(".")
+        if not fields or any(field not in _SCHEMA_FIELDS for field in fields):
+            return False
+    return True
+
+
 def format_diagnostic_fields(fields: dict[str, object]) -> str:
     parts = []
     for key in _LOG_FIELDS:
@@ -121,6 +181,9 @@ def format_diagnostic_fields(fields: dict[str, object]) -> str:
 
 
 def classify_validation_error(exc: Exception) -> str:
+    diagnostic_code = getattr(exc, "diagnostic_code", None)
+    if diagnostic_code in _PATCH_DIAGNOSTICS:
+        return diagnostic_code
     if isinstance(exc, ValidationError):
         errors = exc.errors(include_input=False, include_url=False)
         if errors and errors[0]["type"] == "value_error":
@@ -162,6 +225,8 @@ def classify_validation_error(exc: Exception) -> str:
     if isinstance(exc, ValueError):
         message = str(exc)
         code = message.partition(" ")[0]
+        if code in _PATCH_LEGACY_CODES:
+            return _PATCH_LEGACY_CODES[code]
         if code in _V3_CODES:
             return _MESSAGES[code]
         for fragment, reason in _MESSAGES.items():

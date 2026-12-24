@@ -11,7 +11,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, delete, func, select
+from sqlalchemy import Engine, and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, defer, selectinload
 
@@ -43,6 +43,7 @@ from semantica_agent.modules.documents.parser import (
     parse_document_bytes,
 )
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
@@ -1423,6 +1424,30 @@ def _frozen_protocol(session, task, settings):
     )
 
 
+def _has_unreconciled_unknown_calls(session: Session, project_id: str, task_id: str) -> bool:
+    reconciled = (
+        select(AuthAuditLog)
+        .where(
+            AuthAuditLog.action == "zone_a_call_reconciled",
+            or_(
+                and_(
+                    AuthAuditLog.project_id == project_id,
+                    AuthAuditLog.target_id == task_id,
+                    AuthAuditLog.reason_code == ZoneAMigrationCall.call_id,
+                ),
+                AuthAuditLog.reason_code == f"{project_id}:{task_id}:" + ZoneAMigrationCall.call_id,
+            ),
+        )
+        .exists()
+    )
+    unknown = (
+        select(ZoneAMigrationCall.call_id)
+        .filter_by(task_id=task_id, state="unknown")
+        .where(~reconciled)
+    )
+    return bool(session.scalar(select(unknown.exists())))
+
+
 def retry_zone_a_migration_task(
     engine: Engine,
     project_id: str,
@@ -1481,11 +1506,26 @@ def retry_zone_a_migration_task(
             )
         if task.stale_ignored:
             raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
-        budget_replan = False
-        if not uncertain and task.error_code in {
-            "MODEL_USAGE_OVERRUN",
-            "MIGRATION_BUDGET_EXHAUSTED",
-        }:
+        budget_error = task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+        window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
+        semantic_replan_error = task.status == "failed" and task.error_code in {
+            "MODEL_WINDOW_EXCEEDED",
+            "MIGRATION_MODEL_OUTPUT_LIMIT",
+            "BATCH_PLAN_CHANGED",
+        }
+        if (
+            (budget_error or semantic_replan_error)
+            and (uncertain or _has_unreconciled_unknown_calls(session, project_id, task_id))
+        ) or (
+            task.status == "verify_warning"
+            and not uncertain
+            and _has_unreconciled_unknown_calls(session, project_id, task_id)
+        ):
+            raise AppError(
+                status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"
+            )
+        if budget_error:
+            budget_replan = False
             if (
                 task.error_code == "MIGRATION_BUDGET_EXHAUSTED"
                 and settings is not None
@@ -1516,20 +1556,7 @@ def retry_zone_a_migration_task(
                     code="TASK_NOT_RETRYABLE",
                     message="迁移用量超限，当前计划已终止",
                 )
-        window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
-        semantic_replan_error = task.status == "failed" and (
-            budget_replan
-            or task.error_code
-            in {
-                "MODEL_WINDOW_EXCEEDED",
-                "MIGRATION_MODEL_OUTPUT_LIMIT",
-                "BATCH_PLAN_CHANGED",
-            }
-        )
-        if (window_error or semantic_replan_error) and uncertain:
-            raise AppError(
-                status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"
-            )
+            semantic_replan_error = task.status == "failed"
         frozen_protocol = _frozen_protocol(session, task, settings)
         if (
             semantic_replan_error
@@ -1668,6 +1695,12 @@ def retry_zone_a_migration_task(
             and task.batches[0].generated_json is None
             and task.batches[0].verified_json is None
         ):
+            if _has_unreconciled_unknown_calls(session, project_id, task_id):
+                raise AppError(
+                    status_code=409,
+                    code="MODEL_RESULT_UNKNOWN",
+                    message="未确认的调用禁止重新规划",
+                )
             # Only an explicit retry with no reusable work may adopt the new plan.
             _record_audit(
                 session,
@@ -1705,7 +1738,9 @@ def retry_zone_a_migration_task(
                 actor_user_id=actor.user.user_id,
                 actor_username=actor.user.username,
                 session_id=actor.session_id,
-                reason_code=f"{project_id}:{task_id}:{reconciled_call_id}",
+                project_id=project_id,
+                target_id=task_id,
+                reason_code=reconciled_call_id,
             )
             call = session.get(ZoneAMigrationCall, task.outstanding_call_id)
             if call and call.task_id == task.task_id and call.state == "sent":

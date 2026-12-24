@@ -28,6 +28,12 @@ from .semantic_wire import (
 )
 
 
+class PatchValidationError(ValueError):
+    def __init__(self, diagnostic_code):
+        self.diagnostic_code = diagnostic_code
+        super().__init__(diagnostic_code)
+
+
 @dataclass(frozen=True)
 class ObligationRef:
     role: str
@@ -121,6 +127,7 @@ class PatchMergeResult:
     touched_source_ids: frozenset[str]
     audit_dependency_closure: frozenset[str]
     unresolved_target_ids: frozenset[str]
+    ineffective_targets: frozenset[str]
     blocked_question_sources: frozenset[str] = frozenset()
     question_writers: tuple[tuple[str, str], ...] = ()
 
@@ -425,6 +432,7 @@ class PatchBatch:
     patches: list
     allowed_lines: frozenset[int]
     component_ids: dict[str, str]
+    allowed_resolutions: dict[str, frozenset[str]]
     blocked_candidates: dict[int, tuple[str, ...]]
 
 
@@ -450,6 +458,8 @@ def repair_request(components, original, index):
     keys = list(dict.fromkeys(t.source_id for t in targets.values()))
     aliases = {}
     current = defaultdict(list)
+    surviving_claims = set()
+    surviving_candidates = set()
     records = {r for c in components for r in c.writable_records}
 
     def register(name, identifier, key, data):
@@ -465,6 +475,8 @@ def repair_request(components, original, index):
         for m in part.mentions:
             if m.mention_id in records:
                 register("mentions", m.mention_id, key, compact_claim(m))
+            else:
+                surviving_claims.add(key)
         for c in part.candidates:
             if c.candidate_id in records:
                 register(
@@ -485,6 +497,8 @@ def repair_request(components, original, index):
                         ),
                     ),
                 )
+            else:
+                surviving_candidates.add(key)
     for q in original.business_questions:
         if q.question_id in records:
             key = next(
@@ -529,9 +543,12 @@ def repair_request(components, original, index):
         )
         return {k: v for k, v in data.items() if v is not None}
 
+    component_ids = {t.target_id: c.component_id for c in components for t in c.targets}
     rows = [
         dict(
             id=alias,
+            component_id=component_ids[t.target_id],
+            permitted_operations=["add_mentions", "add_candidates", "add_questions"],
             source_id=t.source_id,
             codes=list(t.defect_codes),
             obligations=[obligation(o) for o in t.obligations],
@@ -555,12 +572,48 @@ def repair_request(components, original, index):
                 continue
             seen_readonly.add((ev.source_id, ev.start_line))
             readonly.append(dict(source_id=ev.source_id, rows=[[ev.start_line, ev.text]]))
-    payload = dict(round=1, sources=sources, targets=rows, current=dict(current), readonly=readonly)
+    source_records = defaultdict(lambda: defaultdict(set))
+    for row in rows:
+        for name in ("mentions", "candidates", "questions"):
+            writable = row["writable_" + name]
+            if writable:
+                row["permitted_operations"].extend(["replace_" + name, "remove_" + name])
+            source_records[row["source_id"]][name].update(writable)
+    payload = dict(
+        round=1,
+        sources=sources,
+        targets=rows,
+        current=dict(current),
+        readonly=readonly,
+        source_constraints=[
+            dict(
+                source_id=key,
+                allowed_resolutions=(
+                    ["KEEP", "EXTRACTED"]
+                    if key in surviving_claims
+                    else (
+                        ["KEEP", "EXTRACTED", "UNRESOLVED"]
+                        if key in surviving_candidates
+                        else ["KEEP", "EXTRACTED", "SKIPPED_NON_SEMANTIC", "UNRESOLVED"]
+                    )
+                ),
+                writable_mentions=sorted(source_records[key]["mentions"]),
+                writable_candidates=sorted(source_records[key]["candidates"]),
+                writable_questions=sorted(source_records[key]["questions"]),
+            )
+            for key in keys
+        ],
+    )
+
+    allowed_resolutions = {
+        row["source_id"]: frozenset(row["allowed_resolutions"])
+        for row in payload["source_constraints"]
+    }
 
     def decode(answer, knowledge, rejected=()):
         wire = (KnowledgeRepairWireV3 if knowledge else Stage1RepairWireV3).model_validate(answer)
         if Counter(a for p in wire.patches for a in p.target_ids) != Counter(targets.keys()):
-            raise ValueError("INVALID_TARGET_COVERAGE")
+            raise PatchValidationError("patch_target_coverage")
         blocked = {}
         for row_index, i, fields in mapping_entries(rejected):
             if type(row_index) is not int or not 0 <= row_index < len(wire.patches):
@@ -578,7 +631,8 @@ def repair_request(components, original, index):
             {v: k for k, v in aliases.items()},
             wire.patches,
             frozenset(n for row in sources + readonly for n, _ in row["rows"]),
-            {t.target_id: c.component_id for c in components for t in c.targets},
+            component_ids,
+            allowed_resolutions,
             blocked,
         )
 
@@ -599,8 +653,10 @@ class Edits:
         )
         for alias, value in changes:
             key = aliases.get(alias)
-            if key not in allowed or key in self.replacements:
-                raise ValueError("FORBIDDEN_WRITE")
+            if key not in allowed:
+                raise PatchValidationError("patch_unauthorized_write")
+            if key in self.replacements:
+                raise PatchValidationError("patch_conflicting_write")
             self.replacements[key] = value
         self.additions.extend(getattr(patch, "add_" + name))
 
@@ -782,7 +838,7 @@ def _resolved_targets(
                 if item is not None and not _attributable(
                     item, [ev for t in owners for ev in t.evidence]
                 ):
-                    raise ValueError("FORBIDDEN_WRITE")
+                    raise PatchValidationError("patch_invalid_attribution")
                 for target in owners:
                     tid = target.target_id
                     if old != new:
@@ -797,12 +853,12 @@ def _resolved_targets(
                 vid = id(value)
                 if vid in rejected_adds:
                     if not [t for t in targets if _attributable(rejected_adds[vid], t.evidence)]:
-                        raise ValueError("FORBIDDEN_WRITE")
+                        raise PatchValidationError("patch_invalid_attribution")
                     continue
                 item, _ = additions[vid]
                 owners = [t for t in targets if _attributable(item, t.evidence)]
                 if not owners:
-                    raise ValueError("FORBIDDEN_WRITE")
+                    raise PatchValidationError("patch_invalid_attribution")
                 for target in owners:
                     if not target.records or len(targets) == 1 or target.target_id in modified:
                         (added_mentions if kind_name == "mention" else added_other)[
@@ -885,6 +941,12 @@ def _resolved_targets(
     return resolved
 
 
+def _check_unique_questions(questions):
+    owners = {(q.category, *sorted((q.left_line, q.right_line))) for q in questions}
+    if len(owners) != len(questions):
+        raise PatchValidationError("patch_duplicate_question")
+
+
 def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_question_sources=()):
     result = original.model_copy(deep=True)
     index = EvidenceIndex(spans)
@@ -892,9 +954,11 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
     for patch in batch.patches:
         targets = [batch.targets[a] for a in patch.target_ids]
         if any(t.source_id != patch.source_id for t in targets):
-            raise ValueError("FOREIGN_SOURCE")
+            raise PatchValidationError("patch_invalid_attribution")
         if len({batch.component_ids[t.target_id] for t in targets}) != 1:
-            raise ValueError("FORBIDDEN_WRITE")
+            raise PatchValidationError("patch_unauthorized_write")
+        if patch.resolution not in batch.allowed_resolutions[patch.source_id]:
+            raise PatchValidationError("patch_conflicting_resolution")
         patches[patch.source_id].append((patch, targets))
     written = set()
     all_rows = []
@@ -925,26 +989,27 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
         before = _resolution_state(original, key)
         edits = {name: Edits({}, []) for name in ("mentions", "candidates", "questions")}
         resolved_ids = set()
-        resolution, reason = "KEEP", None
+        resolution = "KEEP"
+        reasons = set()
         for patch, targets in patches[key]:
             for name, edit in edits.items():
                 edit.collect(patch, name, targets, batch.aliases)
             if patch.resolution != "KEEP":
-                patch_reason = None if patch.resolution == "EXTRACTED" else patch.reason
-                if resolution != "KEEP" and (resolution, reason) != (
-                    patch.resolution,
-                    patch_reason,
-                ):
-                    raise ValueError("CONFLICTING_RESOLUTION")
-                resolution, reason = patch.resolution, patch_reason
+                if resolution != "KEEP" and resolution != patch.resolution:
+                    raise PatchValidationError("patch_conflicting_resolution")
+                resolution = patch.resolution
+                if resolution != "EXTRACTED" and patch.reason and patch.reason.strip():
+                    reasons.add(patch.reason.strip())
                 resolved_ids.update(uid for t in targets for uid in t.unresolved_ids)
+        reason = "；".join(sorted(reasons))[:4096] or None
         for edit in edits.values():
             if written.intersection(edit.replacements):
-                raise ValueError("CONFLICTING_WRITE")
+                raise PatchValidationError("patch_conflicting_write")
             written.update(edit.replacements)
         questions = edits["questions"].values()
         if any({q.left_line, q.right_line} - batch.allowed_lines for q in questions):
-            raise ValueError("FOREIGN_QUESTION")
+            raise PatchValidationError("patch_invalid_attribution")
+        _check_unique_questions(questions)
         kept = [
             compact_claim(m)
             for m in result.mentions
@@ -1025,9 +1090,7 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
         tokens=tokens,
         rejected_items=rejected_items,
     )
-    owners = [(q.category, *sorted((q.left_line, q.right_line))) for q in result.business_questions]
-    if len(set(owners)) != len(owners):
-        raise ValueError("DUPLICATE_QUESTION")
+    _check_unique_questions(result.business_questions)
     result.validate_sources(spans)
     return result, resolved_targets, frozenset(blocked_questions), question_writers
 
@@ -1078,6 +1141,7 @@ def apply_valid_patches(
         raise ValueError("CHANGED_REPAIR_BASE")
     merged = original
     pending = {t.target_id: t for t in plan.targets}
+    ineffective_targets = set()
     skip_targets = set(skip_target_ids)
     written = set()
     blocked_questions = set()
@@ -1089,10 +1153,10 @@ def apply_valid_patches(
                 t.source_id not in plan.writable_source_ids or pending.get(t.target_id) != t
                 for t in batch.targets.values()
             ):
-                raise ValueError("INVALID_TARGET")
+                raise PatchValidationError("patch_unauthorized_write")
             records = set().union(*(t.records for t in batch.targets.values()))
             if written & records:
-                raise ValueError("CONFLICTING_WRITE")
+                raise PatchValidationError("patch_conflicting_write")
             while True:
                 updated, resolved_targets, bad_q, writers = _apply_batch(
                     merged,
@@ -1101,6 +1165,11 @@ def apply_valid_patches(
                     version_id,
                     tokens=tokens,
                     dropped_question_sources=dropped_question_sources,
+                )
+                ineffective_targets.update(
+                    t.target_id
+                    for t in batch.targets.values()
+                    if t.target_id not in resolved_targets
                 )
                 blocked_questions.update(bad_q)
                 if strict:
@@ -1152,6 +1221,7 @@ def apply_valid_patches(
         touched,
         closure,
         frozenset(pending),
+        frozenset(ineffective_targets & pending.keys()),
         frozenset(blocked_questions),
         tuple((qid, sorted(ws)[-1]) for qid, ws in sorted(question_writers.items())),
     )

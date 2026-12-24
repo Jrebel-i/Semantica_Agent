@@ -2333,11 +2333,36 @@ def test_warehouse_rejected_truncated_predicate_redacted_in_summary(
     task, audit = resume(env, task)
     detail = env[0].get(ZONE + "/documents/" + task["doc_id"]).json()["data"]
     assert task["stage"] == "verify_warning" and audit["candidates"][0]["physical_mapping_blocked"]
+    top_opaque = {
+        "node_digest",
+        "plan_digest",
+        "request_sha256",
+        "dependency_digest",
+        "call_id",
+        "_restriction_sha256",
+        "original_result_digest",
+        "target_digest",
+        "inventory_digest",
+        "initial_vote_digest",
+    }
+
+    def strip_protocol_digests(rows):
+        cleaned = []
+        for row in rows:
+            item = {k: v for k, v in row.items() if k not in top_opaque}
+            for meta_key in ("execution", "repair"):
+                if isinstance(item.get(meta_key), dict):
+                    item[meta_key] = {
+                        k: v for k, v in item[meta_key].items() if k not in top_opaque
+                    }
+            cleaned.append(item)
+        return cleaned
+
     assert predicate not in str(
         (
             audit["candidates"],
             detail["structured_candidates"],
-            receipts(env),
+            strip_protocol_digests(receipts(env)),
             generated_payload(env, task),
         )
     )

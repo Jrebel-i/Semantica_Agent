@@ -15,6 +15,7 @@ from semantica_agent.semantic_audit.contracts import (
     SourceObligationInventory,
 )
 from semantica_agent.semantic_audit.coverage import validate_dispositions
+from semantica_agent.semantic_audit.diagnostics import is_repair_correction_code
 from semantica_agent.semantic_audit.planning import (
     MAX_SPLIT_DEPTH,
     MAX_TREE_NODES,
@@ -46,6 +47,7 @@ from semantica_agent.semantic_audit.wire import (
 from . import semantic_repair as patches
 from .checkpoints import (
     EXECUTION_V3,
+    STAGE1_BEHAVIORAL_REVISION,
     STAGE1_PROTOCOL_V3,
     Checkpoints,
     NodeCall,
@@ -154,8 +156,13 @@ Use supplied identifiers for existing records.
 Use evidence pointers for new or replacement statements.
 Do not resolve contradictions or uncertainty without supporting evidence.
 Cover every supplied target identifier exactly once.
-Emit one patch per target, combining targets in the same source into one
-patch only when they share a writable record identifier."""
+Emit one patch per target. Combine targets only when they belong to the same
+source and component and share writable records identified by the same alias.
+Respect each target's explicit writable_* aliases and each source's
+source_constraints allowed_resolutions. Never modify records outside writable
+aliases or combine targets from different components or sources.
+Keep same-source patch resolutions semantically compatible. Consolidate
+compatible dispositions deterministically."""
 _TEXTS = {
     "extract": _EXTRACT,
     "repair": _REPAIR + "\n" + _EXTRACT,
@@ -276,6 +283,8 @@ def plan_digest_v3(
             for n, p in enumerate(pieces, 1)
         ],
     )
+    if repair_protocol != "replacement-v1":
+        identity["behavior"] = STAGE1_BEHAVIORAL_REVISION
     return sha256(canonical_bytes(identity)).hexdigest()
 
 
@@ -1313,10 +1322,33 @@ class Runner:
         )
         before_tokens = len(self.rejected_tokens)
 
-        def prepare_request():
+        def prepare_request(retry_reason=None):
             current, request_digest, verify = (
                 rebuild() if len(self.rejected_tokens) != before_tokens else request
             )
+            if patch_schema and is_repair_correction_code(retry_reason):
+                payload = current["payload"].copy()
+                payload["correction"] = dict(
+                    version="repair-retry-v1",
+                    failure_code=retry_reason,
+                    required_target_ids=sorted(t["id"] for t in payload["targets"]),
+                    writable_aliases={
+                        t["id"]: {
+                            k: t[k]
+                            for k in (
+                                "writable_mentions",
+                                "writable_candidates",
+                                "writable_questions",
+                            )
+                            if t[k]
+                        }
+                        for t in payload["targets"]
+                    },
+                )
+                current, request_digest, verify = _request(
+                    model, "repair", payload, stage=stage, patch_schema=patch_schema
+                )
+
             return (
                 request_digest,
                 verify,
@@ -1951,8 +1983,17 @@ class Runner:
                 patch_schema=schema,
             )
 
-        def pack(group):
-            node = make(group, "", f"repair_w{len(components)}")
+        def pack(group, *, stage_name=None):
+            if len(group) > 1:
+                total_targets = sum(len(component.targets) for component in group)
+                total_writes = sum(len(component.writable_records) for component in group)
+                total_deps = sum(len(component.readonly_dependencies) for component in group)
+                if total_targets > 6 or (total_targets * 2 + total_writes + total_deps) > 24:
+                    raise CapacityExceeded
+            stage = stage_name or (
+                "repair" if len(group) == len(components) else f"repair_w{len(components)}"
+            )
+            node = make(group, "", stage)
             try:
                 build(node)
             except DualModelCallError as exc:
@@ -1962,6 +2003,40 @@ class Runner:
             finally:
                 jobs.pop(node)
             return group
+
+        def pack_sequence(items, *, max_units):
+            result = []
+            i = 0
+            while i < len(items):
+                wave_index = len(result) + 1
+                end = min(len(items), i + max_units)
+                chosen = None
+                while end > i:
+                    cand = items[i:end]
+                    stage_name = "repair" if len(cand) == count else f"repair_w{wave_index}"
+                    try:
+                        chosen = pack(cand, stage_name=stage_name)
+                        break
+                    except CapacityExceeded:
+                        if end - i == 1:
+                            chosen = [items[i]]
+                            break
+                        end = i + max(1, (end - i) // 2)
+                if chosen is None:
+                    chosen = [items[i]]
+                if len(chosen) < max_units and i + len(chosen) < len(items):
+                    grown = list(chosen)
+                    while len(grown) < max_units and i + len(grown) < len(items):
+                        nxt = [*grown, items[i + len(grown)]]
+                        stage_name = "repair" if len(nxt) == count else f"repair_w{wave_index}"
+                        try:
+                            grown = pack(nxt, stage_name=stage_name)
+                        except CapacityExceeded:
+                            break
+                    chosen = grown
+                result.append(chosen)
+                i += len(chosen)
+            return result
 
         def divide(node):
             group, _, _, stage, _ = jobs[node]
@@ -2006,12 +2081,697 @@ class Runner:
                 spans=owned,
             )
 
-        groups = pack_units(
-            components,
-            max_units=STAGE1_INITIAL_CEILINGS["repair"],
-            build_group=pack,
-            build_singleton=lambda c: [c],
+        repair_limit = getattr(self.checkpoints, "limits", {}).get(
+            "stage1_max_repair_calls_per_piece", 24
         )
+        used_calls = (
+            self.checkpoints.repair_calls_used(self.number, before_plan=identity)
+            if isinstance(self.checkpoints, Checkpoints)
+            else 0
+        )
+        budget = repair_limit - used_calls
+        count = len(components)
+        minimum_waves = 1
+        if count <= 1:
+            max_components = 1
+        elif budget >= 2 * count:
+            minimum_waves = max(1, (4 * count - budget + 1) // 2)
+            max_components = max(1, min(6, (count + minimum_waves - 1) // minimum_waves))
+        elif budget <= 1:
+            max_components = count
+        else:
+            min_size_for_happy = (count + budget - 1) // budget
+            waves = max(1, budget // 2)
+            max_components = max(min_size_for_happy, min(6, (count + waves - 1) // waves))
+        groups = pack_sequence(components, max_units=max_components)
+        if len(groups) < minimum_waves:
+            extra = minimum_waves - len(groups)
+            expanded = []
+            for group in groups:
+                split = min(extra, len(group) - 1)
+                expanded.extend([component] for component in group[:split])
+                expanded.append(group[split:])
+                extra -= split
+            groups = expanded
+        if 0 < budget < len(groups):
+            repacked = pack_sequence(components, max_units=count)
+            if len(repacked) < len(groups):
+                groups = repacked
+        if 0 < budget < len(groups):
+            order = {id(component): i for i, component in enumerate(components)}
+            stats = {
+                id(c): (
+                    len(c.targets),
+                    len(c.targets) * 2 + len(c.writable_records) + len(c.readonly_dependencies),
+                )
+                for c in components
+            }
+            min_t_total = sum(min(6, t) for t, _ in stats.values())
+            min_c_total = sum(min(24, c) for _, c in stats.values())
+            pack_cache = {}
+
+            def fits(cand, stage_name):
+                if len(cand) > 1:
+                    tot_t = sum(stats[id(item)][0] for item in cand)
+                    tot_c = sum(stats[id(item)][1] for item in cand)
+                    if tot_t > 6 or tot_c > 24:
+                        return False
+                key = (stage_name, tuple(order[id(item)] for item in cand))
+                ok = pack_cache.get(key)
+                if ok is None:
+                    try:
+                        pack(cand, stage_name=stage_name)
+                        ok = True
+                    except CapacityExceeded:
+                        ok = False
+                    pack_cache[key] = ok
+                return ok
+
+            def wave_stage(total_waves, idx):
+                return "repair" if total_waves == 1 else f"repair_w{idx}"
+
+            def first_invalid_wave(ordered):
+                total = len(ordered)
+                for idx, grp in enumerate(ordered, 1):
+                    if len(grp) > 1 and not fits(grp, wave_stage(total, idx)):
+                        return idx - 1
+                return None
+
+            def waves_fit(candidate_bins):
+                ordered = sorted(candidate_bins, key=lambda g: order[id(g[0])])
+                return ordered if first_invalid_wave(ordered) is None else None
+
+            if min_t_total <= 6 * budget and min_c_total <= 24 * budget:
+
+                def component_profile(comp):
+                    node = make([comp], "", "repair_w1")
+                    try:
+                        _, payload, _, _, owned = jobs[node]
+                        c_bytes = 0
+                        if model.window:
+                            params = dict(
+                                model=model.model,
+                                budget=model.window,
+                                disable_thinking=model.disable_thinking,
+                                audit=model.role != "primary",
+                                system_prompt=_PATCH_PROMPTS[schema],
+                                payload=dict(
+                                    self.repair_payload(payload),
+                                    execution=node.execution_meta(frozen_digest),
+                                ),
+                            )
+                            c_bytes = len(serialize_semantic_request(**params))
+                        current = payload.get("current", {})
+                        return (
+                            c_bytes,
+                            len(owned),
+                            sum(len(s.text.encode()) for s in owned),
+                            len(current.get("mentions", ())),
+                            len(current.get("candidates", ())),
+                            len(current.get("questions", ())),
+                        )
+                    finally:
+                        jobs.pop(node)
+
+                profiles = {id(c): component_profile(c) for c in components}
+                comp_keys = {
+                    id(c): {t.source_id for t in c.targets}
+                    | {ev.source_id for ev in c.readonly_dependencies}
+                    for c in components
+                }
+                key_freq = Counter(k for keys in comp_keys.values() for k in keys)
+                ranked = sorted(
+                    components,
+                    key=lambda c: (
+                        -stats[id(c)][1],
+                        -stats[id(c)][0],
+                        -profiles[id(c)][0],
+                        order[id(c)],
+                    ),
+                )
+                forced = []
+                flexible = []
+                for comp in ranked:
+                    ct, cc = stats[id(comp)]
+                    if (
+                        ct >= 6
+                        or cc >= 24
+                        or not any(
+                            other is not comp
+                            and ct + stats[id(other)][0] <= 6
+                            and cc + stats[id(other)][1] <= 24
+                            for other in ranked
+                        )
+                    ):
+                        forced.append(comp)
+                    else:
+                        flexible.append(comp)
+                forced_bins = [[comp] for comp in forced]
+                eff_budget = budget - len(forced)
+
+                def balance_bins(bin_lists):
+                    b_bytes = [sum(profiles[id(c)][0] for c in grp) for grp in bin_lists]
+                    b_t = [sum(stats[id(c)][0] for c in grp) for grp in bin_lists]
+                    b_c = [sum(stats[id(c)][1] for c in grp) for grp in bin_lists]
+                    k_bins = len(bin_lists)
+                    for _ in range(96):
+                        cur_sq = sum(v * v for v in b_bytes)
+                        best = None
+                        best_obj = (max(b_bytes), cur_sq)
+
+                        def eval_swap(a, b, idxs_a, idxs_b, cur_sq=cur_sq):
+                            ga = bin_lists[a]
+                            gb = bin_lists[b]
+                            ta = sum(stats[id(ga[i])][0] for i in idxs_a)
+                            cca = sum(stats[id(ga[i])][1] for i in idxs_a)
+                            ba = sum(profiles[id(ga[i])][0] for i in idxs_a)
+                            tb = sum(stats[id(gb[j])][0] for j in idxs_b)
+                            ccb = sum(stats[id(gb[j])][1] for j in idxs_b)
+                            bb = sum(profiles[id(gb[j])][0] for j in idxs_b)
+                            if ba == bb:
+                                return None
+                            nta = b_t[a] - ta + tb
+                            nca = b_c[a] - cca + ccb
+                            ntb = b_t[b] - tb + ta
+                            ncb = b_c[b] - ccb + cca
+                            if (len(ga) > 1 and (nta > 6 or nca > 24)) or (
+                                len(gb) > 1 and (ntb > 6 or ncb > 24)
+                            ):
+                                return None
+                            nba = b_bytes[a] - ba + bb
+                            nbb = b_bytes[b] - bb + ba
+                            cand_max = max(
+                                nba,
+                                nbb,
+                                *(b_bytes[x] for x in range(k_bins) if x != a and x != b),
+                            )
+                            cand_sq = (
+                                cur_sq
+                                - b_bytes[a] * b_bytes[a]
+                                - b_bytes[b] * b_bytes[b]
+                                + nba * nba
+                                + nbb * nbb
+                            )
+                            return (cand_max, cand_sq), (
+                                a,
+                                b,
+                                idxs_a,
+                                idxs_b,
+                                nta,
+                                nca,
+                                ntb,
+                                ncb,
+                                nba,
+                                nbb,
+                            )
+
+                        for a in range(k_bins):
+                            for b in range(a + 1, k_bins):
+                                for i in range(len(bin_lists[a])):
+                                    for j in range(len(bin_lists[b])):
+                                        res = eval_swap(a, b, (i,), (j,))
+                                        if res is not None and res[0] < best_obj:
+                                            best_obj, best = res
+                        if best is None:
+                            for a in range(k_bins):
+                                if len(bin_lists[a]) < 2:
+                                    continue
+                                for b in range(a + 1, k_bins):
+                                    if len(bin_lists[b]) < 2:
+                                        continue
+                                    for i1 in range(len(bin_lists[a])):
+                                        for i2 in range(i1 + 1, len(bin_lists[a])):
+                                            for j1 in range(len(bin_lists[b])):
+                                                for j2 in range(j1 + 1, len(bin_lists[b])):
+                                                    res = eval_swap(a, b, (i1, i2), (j1, j2))
+                                                    if res is not None and res[0] < best_obj:
+                                                        best_obj, best = res
+                        if best is None:
+                            break
+                        a, b, idxs_a, idxs_b, nta, nca, ntb, ncb, nba, nbb = best
+                        for ia, ib in zip(idxs_a, idxs_b, strict=True):
+                            bin_lists[a][ia], bin_lists[b][ib] = (
+                                bin_lists[b][ib],
+                                bin_lists[a][ia],
+                            )
+                        b_t[a], b_c[a], b_t[b], b_c[b] = nta, nca, ntb, ncb
+                        b_bytes[a], b_bytes[b] = nba, nbb
+                    return bin_lists
+
+                def solve_exact(pool, target_bins, locked_bins):
+                    if not pool or not (0 < target_bins <= 12) or len(pool) > 36:
+                        return None
+                    ordered_pool = sorted(
+                        pool,
+                        key=lambda c: (
+                            -stats[id(c)][1],
+                            -stats[id(c)][0],
+                            -profiles[id(c)][0],
+                            order[id(c)],
+                        ),
+                    )
+                    by_tc = defaultdict(list)
+                    for c in ordered_pool:
+                        by_tc[stats[id(c)]].append(c)
+                    tc_types = sorted(by_tc, key=lambda item: (-item[1], -item[0]))
+                    tc_buckets = [by_tc[tc] for tc in tc_types]
+                    m_types = len(tc_types)
+                    tc_t = [tc[0] for tc in tc_types]
+                    tc_c = [tc[1] for tc in tc_types]
+                    tc_t_cap = [min(6, v) for v in tc_t]
+                    tc_c_cap = [min(24, v) for v in tc_c]
+                    dead_tc = set()
+                    tc_nodes = [0]
+                    leaf_tries = [0]
+
+                    def materialize_slots(slot_bins):
+                        bin_lists = [[] for _ in slot_bins]
+                        bin_bytes = [0] * len(slot_bins)
+                        for k in range(m_types):
+                            quotas = {}
+                            for b_idx, slot in enumerate(slot_bins):
+                                cnt = slot.count(k)
+                                if cnt:
+                                    quotas[b_idx] = cnt
+                            for comp in tc_buckets[k]:
+                                chosen_idx = min(quotas, key=lambda idx: (bin_bytes[idx], idx))
+                                bin_lists[chosen_idx].append(comp)
+                                bin_bytes[chosen_idx] += profiles[id(comp)][0]
+                                quotas[chosen_idx] -= 1
+                                if quotas[chosen_idx] == 0:
+                                    del quotas[chosen_idx]
+                        res = waves_fit(
+                            [
+                                *locked_bins,
+                                *(
+                                    sorted(grp, key=lambda item: order[id(item)])
+                                    for grp in bin_lists
+                                ),
+                            ]
+                        )
+                        if res is not None:
+                            return res
+                        if len(bin_lists) > 1:
+                            balanced = balance_bins([list(grp) for grp in bin_lists])
+                            return waves_fit(
+                                [
+                                    *locked_bins,
+                                    *(
+                                        sorted(grp, key=lambda item: order[id(item)])
+                                        for grp in balanced
+                                    ),
+                                ]
+                            )
+                        return None
+
+                    def solve_tc(counts, bins_left, slot_bins):
+                        if not any(counts):
+                            leaf_tries[0] += 1
+                            return materialize_slots(slot_bins)
+                        if bins_left == 0 or leaf_tries[0] >= 64 or tc_nodes[0] >= 16384:
+                            return None
+                        rem_t = sum(counts[k] * tc_t_cap[k] for k in range(m_types))
+                        rem_c = sum(counts[k] * tc_c_cap[k] for k in range(m_types))
+                        if rem_t > 6 * bins_left or rem_c > 24 * bins_left:
+                            return None
+                        if bins_left == 1:
+                            total_items = sum(counts)
+                            raw_t = sum(counts[k] * tc_t[k] for k in range(m_types))
+                            raw_c = sum(counts[k] * tc_c[k] for k in range(m_types))
+                            if total_items == 1 or (raw_t <= 6 and raw_c <= 24):
+                                last_slot = tuple(
+                                    k for k in range(m_types) for _ in range(counts[k])
+                                )
+                                leaf_tries[0] += 1
+                                return materialize_slots([*slot_bins, last_slot])
+                            return None
+                        state = (counts, bins_left)
+                        if state in dead_tc:
+                            return None
+                        leaves_before = leaf_tries[0]
+                        anchor = next(k for k in range(m_types) if counts[k])
+                        nxt = list(counts)
+                        nxt[anchor] -= 1
+                        rest_counts = tuple(nxt)
+                        if tc_t[anchor] >= 6 or tc_c[anchor] >= 24:
+                            res = solve_tc(rest_counts, bins_left - 1, [*slot_bins, (anchor,)])
+                        else:
+                            res = fill_tc(
+                                [anchor],
+                                tc_t[anchor],
+                                tc_c[anchor],
+                                rest_counts,
+                                anchor,
+                                bins_left,
+                                slot_bins,
+                            )
+                        if res is None and leaf_tries[0] == leaves_before and tc_nodes[0] < 16384:
+                            dead_tc.add(state)
+                        return res
+
+                    def fill_tc(
+                        cur_slot, cur_t, cur_c, cur_counts, start_type, bins_left, slot_bins
+                    ):
+                        if leaf_tries[0] >= 64 or tc_nodes[0] >= 16384:
+                            return None
+                        tc_nodes[0] += 1
+                        rem_t = sum(cur_counts[k] * tc_t_cap[k] for k in range(m_types))
+                        rem_c = sum(cur_counts[k] * tc_c_cap[k] for k in range(m_types))
+                        min_add_t = max(0, rem_t - 6 * (bins_left - 1))
+                        min_add_c = max(0, rem_c - 24 * (bins_left - 1))
+                        if cur_t + min_add_t > 6 or cur_c + min_add_c > 24:
+                            return None
+                        avail_t = 0
+                        avail_c = 0
+                        for k in range(start_type, m_types):
+                            cnt = cur_counts[k]
+                            if cnt and cur_t + tc_t[k] <= 6 and cur_c + tc_c[k] <= 24:
+                                max_take = min(
+                                    cnt,
+                                    (6 - cur_t) // tc_t[k] if tc_t[k] else cnt,
+                                    (24 - cur_c) // tc_c[k] if tc_c[k] else cnt,
+                                )
+                                avail_t += max_take * tc_t[k]
+                                avail_c += max_take * tc_c[k]
+                        if avail_t < min_add_t or avail_c < min_add_c:
+                            return None
+                        for k in range(start_type, m_types):
+                            if not cur_counts[k]:
+                                continue
+                            tk = tc_t[k]
+                            ck = tc_c[k]
+                            if cur_t + tk > 6 or cur_c + ck > 24:
+                                continue
+                            nxt = list(cur_counts)
+                            nxt[k] -= 1
+                            res = fill_tc(
+                                [*cur_slot, k],
+                                cur_t + tk,
+                                cur_c + ck,
+                                tuple(nxt),
+                                k,
+                                bins_left,
+                                slot_bins,
+                            )
+                            if res is not None:
+                                return res
+                        if min_add_t == 0 and min_add_c == 0:
+                            return solve_tc(
+                                cur_counts, bins_left - 1, [*slot_bins, tuple(cur_slot)]
+                            )
+                        return None
+
+                    found = solve_tc(tuple(len(b) for b in tc_buckets), target_bins, [])
+                    if found is not None or len(ordered_pool) > 24:
+                        return found
+                    n = len(ordered_pool)
+                    t_arr = [stats[id(c)][0] for c in ordered_pool]
+                    c_arr = [stats[id(c)][1] for c in ordered_pool]
+                    t_cap = [min(6, v) for v in t_arr]
+                    c_cap = [min(24, v) for v in c_arr]
+                    total_target = len(locked_bins) + target_bins
+                    sig_arr = [
+                        (
+                            t_arr[i],
+                            len(ordered_pool[i].writable_records),
+                            len(ordered_pool[i].readonly_dependencies),
+                            profiles[id(ordered_pool[i])],
+                            tuple(
+                                sorted(
+                                    Counter(
+                                        o.role
+                                        for t in ordered_pool[i].targets
+                                        for o in t.obligations
+                                    ).items()
+                                )
+                            ),
+                            frozenset(k for k in comp_keys[id(ordered_pool[i])] if key_freq[k] > 1),
+                            0 if total_target < 10 else order[id(ordered_pool[i])],
+                        )
+                        for i in range(n)
+                    ]
+                    stage_hint = "repair" if total_target == 1 else "repair_w1"
+                    nodes = [0]
+                    dead_states = set()
+
+                    def mask_sums(mask):
+                        rt = 0
+                        rc = 0
+                        m = mask
+                        while m:
+                            bit = m & -m
+                            idx = bit.bit_length() - 1
+                            rt += t_cap[idx]
+                            rc += c_cap[idx]
+                            m ^= bit
+                        return rt, rc
+
+                    def cutoff_hit():
+                        return nodes[0] >= 16384 or len(pack_cache) >= 2048
+
+                    def solve_bins(mask, bins_left, chosen):
+                        if mask == 0:
+                            return waves_fit([*locked_bins, *chosen])
+                        if bins_left == 0 or cutoff_hit():
+                            return None
+                        rt, rc = mask_sums(mask)
+                        if rt > 6 * bins_left or rc > 24 * bins_left:
+                            return None
+                        if bins_left == 1:
+                            last_bin = sorted(
+                                [ordered_pool[i] for i in range(n) if (mask >> i) & 1],
+                                key=lambda item: order[id(item)],
+                            )
+                            if len(last_bin) == 1 or (
+                                sum(t_arr[i] for i in range(n) if (mask >> i) & 1) <= 6
+                                and sum(c_arr[i] for i in range(n) if (mask >> i) & 1) <= 24
+                                and fits(
+                                    last_bin, "repair" if len(last_bin) == count else stage_hint
+                                )
+                            ):
+                                return waves_fit([*locked_bins, *chosen, last_bin])
+                            return None
+                        state = (mask, bins_left)
+                        if total_target < 10 and state in dead_states:
+                            return None
+                        anchor = (mask & -mask).bit_length() - 1
+                        rest = mask ^ (1 << anchor)
+                        anchor_comp = ordered_pool[anchor]
+                        anchor_t = t_arr[anchor]
+                        anchor_c = c_arr[anchor]
+                        if anchor_t >= 6 or anchor_c >= 24:
+                            res = solve_bins(rest, bins_left - 1, [*chosen, [anchor_comp]])
+                        else:
+                            res = fill_bin(
+                                [anchor_comp],
+                                anchor_t,
+                                anchor_c,
+                                rest,
+                                anchor + 1,
+                                bins_left,
+                                chosen,
+                            )
+                        if res is None and total_target < 10 and not cutoff_hit():
+                            dead_states.add(state)
+                        return res
+
+                    def fill_bin(cur_items, cur_t, cur_c, cur_mask, start_idx, bins_left, chosen):
+                        if cutoff_hit():
+                            return None
+                        nodes[0] += 1
+                        rt, rc = mask_sums(cur_mask)
+                        min_add_t = max(0, rt - 6 * (bins_left - 1))
+                        min_add_c = max(0, rc - 24 * (bins_left - 1))
+                        if cur_t + min_add_t > 6 or cur_c + min_add_c > 24:
+                            return None
+                        avail_t = 0
+                        avail_c = 0
+                        usable = []
+                        m = cur_mask >> start_idx
+                        j = start_idx
+                        while m:
+                            if m & 1:
+                                if cur_t + t_arr[j] <= 6 and cur_c + c_arr[j] <= 24:
+                                    usable.append(j)
+                                    avail_t += t_arr[j]
+                                    avail_c += c_arr[j]
+                            m >>= 1
+                            j += 1
+                        if avail_t < min_add_t or avail_c < min_add_c:
+                            return None
+                        tried_sigs = set()
+                        rem_avail_t = avail_t
+                        rem_avail_c = avail_c
+                        for j in usable:
+                            tj = t_arr[j]
+                            cj = c_arr[j]
+                            rem_avail_t -= tj
+                            rem_avail_c -= cj
+                            if sig_arr[j] in tried_sigs:
+                                continue
+                            if tj + rem_avail_t < min_add_t or cj + rem_avail_c < min_add_c:
+                                continue
+                            tried_sigs.add(sig_arr[j])
+                            cand = sorted(
+                                [*cur_items, ordered_pool[j]], key=lambda item: order[id(item)]
+                            )
+                            if not fits(cand, "repair" if len(cand) == count else stage_hint):
+                                continue
+                            res = fill_bin(
+                                cand,
+                                cur_t + tj,
+                                cur_c + cj,
+                                cur_mask ^ (1 << j),
+                                j + 1,
+                                bins_left,
+                                chosen,
+                            )
+                            if res is not None:
+                                return res
+                        if min_add_t == 0 and min_add_c == 0:
+                            return solve_bins(cur_mask, bins_left - 1, [*chosen, cur_items])
+                        return None
+
+                    return solve_bins((1 << n) - 1, target_bins, [])
+
+                exact = solve_exact(flexible, eff_budget, forced_bins)
+                if exact is not None and len(exact) < len(groups):
+                    groups = exact
+                else:
+
+                    def repair_waves(candidate_bins):
+                        ordered = sorted(candidate_bins, key=lambda g: order[id(g[0])])
+                        while True:
+                            bad = first_invalid_wave(ordered)
+                            if bad is None:
+                                return ordered
+                            if len(ordered) == 1:
+                                return None
+                            grp = ordered[bad]
+                            idx = bad + 1
+                            rebuilt = []
+                            cur = []
+                            for item in grp:
+                                cand = [*cur, item]
+                                if len(cand) == 1 or fits(cand, f"repair_w{idx + len(rebuilt)}"):
+                                    cur = cand
+                                else:
+                                    rebuilt.append(cur)
+                                    cur = [item]
+                            if cur:
+                                rebuilt.append(cur)
+                            ordered[bad : bad + 1] = rebuilt
+                            ordered.sort(key=lambda g: order[id(g[0])])
+
+                    placed = []
+                    for component in flexible:
+                        for i, current_bin in enumerate(placed):
+                            candidate = sorted(
+                                [*current_bin, component], key=lambda item: order[id(item)]
+                            )
+                            stage_name = "repair" if len(candidate) == count else "repair_w1"
+                            if fits(candidate, stage_name):
+                                placed[i] = candidate
+                                break
+                        else:
+                            placed.append([component])
+                    checked = repair_waves([*forced_bins, *placed])
+                    if checked is not None and len(checked) < len(groups):
+                        groups = checked
+                while 0 < budget < len(groups):
+                    g_t = [sum(stats[id(c)][0] for c in grp) for grp in groups]
+                    g_c = [sum(stats[id(c)][1] for c in grp) for grp in groups]
+                    pairs = sorted(
+                        (
+                            (i, j)
+                            for i in range(len(groups))
+                            for j in range(i + 1, len(groups))
+                            if g_t[i] + g_t[j] <= 6 and g_c[i] + g_c[j] <= 24
+                        ),
+                        key=lambda pair: (g_t[pair[0]] + g_t[pair[1]], pair[0], pair[1]),
+                    )
+                    merged_any = False
+                    for i, j in pairs:
+                        stage_name = wave_stage(len(groups) - 1, i + 1)
+                        candidate = sorted(groups[i] + groups[j], key=lambda item: order[id(item)])
+                        if not fits(candidate, stage_name):
+                            continue
+                        groups[i] = candidate
+                        del groups[j]
+                        merged_any = True
+                        break
+                    if merged_any:
+                        continue
+                    slack_idxs = sorted(
+                        (idx for idx in range(len(groups)) if g_t[idx] < 6 and g_c[idx] < 24),
+                        key=lambda idx: (g_c[idx], -g_t[idx], -idx),
+                    )
+                    regrouped = None
+                    if len(slack_idxs) >= 2:
+                        chosen_slack = slack_idxs[: min(len(slack_idxs), 8)]
+                        slack_set = set(chosen_slack)
+                        slack_pool = [c for idx in chosen_slack for c in groups[idx]]
+                        locked = [grp for idx, grp in enumerate(groups) if idx not in slack_set]
+                        regrouped = solve_exact(slack_pool, len(chosen_slack) - 1, locked)
+                    if regrouped is None:
+                        t_full = sorted(
+                            (idx for idx in range(len(groups)) if g_t[idx] >= 6 and g_c[idx] < 24),
+                            key=lambda idx: g_c[idx],
+                        )[:4]
+                        c_full = sorted(
+                            (idx for idx in range(len(groups)) if g_c[idx] >= 24 and g_t[idx] < 6),
+                            key=lambda idx: g_t[idx],
+                        )[:4]
+                        mixed_idxs = list(dict.fromkeys([*slack_idxs, *t_full, *c_full]))
+                        if len(mixed_idxs) > len(slack_idxs) and len(mixed_idxs) >= 2:
+                            mixed_set = set(mixed_idxs)
+                            mixed_pool = [c for idx in mixed_idxs for c in groups[idx]]
+                            locked = [grp for idx, grp in enumerate(groups) if idx not in mixed_set]
+                            regrouped = solve_exact(mixed_pool, len(mixed_idxs) - 1, locked)
+                    if regrouped is not None and len(regrouped) < len(groups):
+                        groups = regrouped
+                        continue
+                    repaired_any = False
+                    multi = [a for a, grp in enumerate(groups) if len(grp) > 1]
+                    singles = [b for b, grp in enumerate(groups) if len(grp) == 1]
+                    for a in multi:
+                        for b_idx, b in enumerate(singles):
+                            sb = groups[b][0]
+                            tb, cb = stats[id(sb)]
+                            for c in singles[b_idx + 1 :]:
+                                sc = groups[c][0]
+                                tc, cc = stats[id(sc)]
+                                for pos, item in enumerate(groups[a]):
+                                    ti, ci = stats[id(item)]
+                                    if (
+                                        g_t[a] - ti + tb <= 6
+                                        and g_c[a] - ci + cb <= 24
+                                        and ti + tc <= 6
+                                        and ci + cc <= 24
+                                    ):
+                                        cand_a = sorted(
+                                            [*groups[a][:pos], *groups[a][pos + 1 :], sb],
+                                            key=lambda x: order[id(x)],
+                                        )
+                                        cand_bc = sorted([item, sc], key=lambda x: order[id(x)])
+                                        trial = [
+                                            grp
+                                            for k, grp in enumerate(groups)
+                                            if k not in (a, b, c)
+                                        ] + [cand_a, cand_bc]
+                                        checked_trial = waves_fit(trial)
+                                        if checked_trial is not None:
+                                            groups = checked_trial
+                                            repaired_any = True
+                                            break
+                                if repaired_any:
+                                    break
+                            if repaired_any:
+                                break
+                        if repaired_any:
+                            break
+                    if not repaired_any:
+                        break
         batches = []
         for i, group in enumerate(groups, 1):
             stage = "repair" if len(groups) == 1 else f"repair_w{i}"
@@ -2204,6 +2964,8 @@ class Runner:
             touched_sources=sorted(touched),
             reaudited_sources=sorted(closure),
             unresolved_targets=sorted(merged.unresolved_target_ids),
+            ineffective_targets=sorted(merged.ineffective_targets),
+            patch_diagnostics=["patch_no_effect"] if merged.ineffective_targets else [],
             component_count=len(components),
             successful_components=sum(
                 not any(t.target_id in merged.unresolved_target_ids for t in c.targets)

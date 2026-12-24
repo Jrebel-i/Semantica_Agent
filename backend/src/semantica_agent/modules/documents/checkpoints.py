@@ -16,6 +16,7 @@ from semantica_agent.config import Settings
 from semantica_agent.semantic_audit.diagnostics import (
     classify_validation_error,
     extract_usage_metrics,
+    is_repair_correction_code,
 )
 from semantica_agent.semantic_audit.planning import (
     MAX_SPLIT_DEPTH,
@@ -43,6 +44,14 @@ STAGE1_PROTOCOL_V2 = "stage1-semantic-v2"
 STAGE1_PROTOCOL_V3 = "stage1-semantic-v3"
 ROUTE_VERSION = "statement-route-v1"
 
+STAGE1_BEHAVIORAL_REVISION = dict(
+    grounding_binding="s1-grounding-binding-v2",
+    repair_planning_application="s1-repair-plan-application-v2",
+    audit_materialization="s1-audit-materialization-v2",
+    public_projection_attribution="s1-public-projection-attribution-v2",
+    capacity_estimation="s1-capacity-estimation-v2",
+)
+
 EXECUTION_V3 = dict(
     protocol=STAGE1_PROTOCOL_V3,
     grounding=GROUNDING_VERSION,
@@ -54,6 +63,23 @@ EXECUTION_V3 = dict(
 
 CALL_V3 = "stage1-call-v3"
 CAPACITY_REASONS = {"finish_length", "content_bytes", "wire_bytes"}
+
+
+def _prepare_with_retry_reason(prepare_request, retry_reason=None):
+    if retry_reason is None:
+        return prepare_request()
+    return prepare_request(retry_reason=retry_reason)
+
+
+def _repair_retry_reason(stage: str, error_code: str | None, data: dict) -> str | None:
+    if not stage.startswith("repair") or error_code not in {
+        "MODEL_RESPONSE_INVALID",
+        "MIGRATION_MODEL_INVALID_JSON",
+    }:
+        return None
+    diagnostic = data.get("diagnostic")
+    reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
+    return reason if is_repair_correction_code(reason) else None
 
 
 def _is_unledgered_ledger_failure(row, data):
@@ -1434,6 +1460,42 @@ class Checkpoints:
         self._call_meta_cache[key] = signature, data
         return data
 
+    def repair_calls_used(self, number, *, before_plan=None):
+        """Restore the packing budget at plan entry when replaying its own waves."""
+        call = ZoneAMigrationCall
+        with self.factory() as session:
+            rows = session.execute(
+                select(
+                    call.call_id,
+                    call.batch_number,
+                    call.stage,
+                    call.role,
+                    call.model_name,
+                    call.request_sha256,
+                    call.state,
+                    call.error_code,
+                    call.response_json,
+                )
+                .where(
+                    call.task_id == self.task_id,
+                    call.batch_number == number,
+                    call.stage.startswith("repair"),
+                )
+                .execution_options(yield_per=32)
+            )
+            used = 0
+            for row in rows:
+                try:
+                    meta = self._node_meta(row)
+                except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+                    raise DualModelCallError(
+                        stage="repair", code="CHECKPOINT_INCOMPLETE", message="已保存的执行节点无效"
+                    ) from exc
+                if before_plan and before_plan.items() <= meta.items():
+                    continue
+                used += 1
+            return used
+
     def lookup_node(
         self,
         session,
@@ -1473,14 +1535,16 @@ class Checkpoints:
         retries = {}
         json_retries = set()
         retry_chain = []
+        retry_reasons = {}
+        latest_retry_reason = None
         expected_by_batch = {}
         live = set()
         has_later = has_descendants = False
-        reservation, check, _ = prepare_request()
-        root, _, wave = reservation["root"].rpartition("_w")
         cur_rank = _stage_rank(stage)
         latest = None
         tracked_chain = self.strict_restrictions and stage.startswith(("extract", "repair"))
+        reservation, check, _ = prepare_request()
+        root, _, wave = reservation["root"].rpartition("_w")
         try:
             for row in rows:
                 latest = row.call_id
@@ -1547,11 +1611,13 @@ class Checkpoints:
                     and row.request_sha256 != reservation["request_sha256"]
                 ):
                     continue
-                reservation, check, _ = prepare_request()
+                reservation, check, _ = _prepare_with_retry_reason(
+                    prepare_request, retry_reasons.get(data["task_attempt"])
+                )
                 if (
                     found
-                    or row.request_sha256 != reservation["request_sha256"]
                     or not set(data.get("_blocked_sources", ())) <= node_call.allowed_sources
+                    or row.request_sha256 != reservation["request_sha256"]
                     or (row.batch_number, row.stage, row.role, row.model_name)
                     != (number, stage, role, model)
                     or any(
@@ -1596,6 +1662,9 @@ class Checkpoints:
                         or data["invalid_json_retry_attempt"] != data["task_attempt"]
                     ):
                         raise ValueError
+                    reason = _repair_retry_reason(stage, row.error_code, data)
+                    if reason is not None:
+                        latest_retry_reason = retry_reasons[data["task_attempt"]] = reason
                     if tracked_chain:
                         retry_chain.append(
                             [row.call_id, row.error_code, data["_restriction_sha256"]]
@@ -1697,7 +1766,21 @@ class Checkpoints:
                 if self._call_meta_cache.keys() - live:
                     raise ValueError("MISSING_RECEIPT")
                 try:
-                    prepare_request()
+                    current_reason = retry_reasons.get(self.attempt)
+                    _prepare_with_retry_reason(prepare_request, current_reason)
+                    if (
+                        latest_retry_reason is not None
+                        and latest_retry_reason != current_reason
+                        and (
+                            has_descendants
+                            or (
+                                has_later
+                                and stage.startswith("repair")
+                                and not node_call.children()
+                            )
+                        )
+                    ):
+                        _prepare_with_retry_reason(prepare_request, latest_retry_reason)
                 except DualModelCallError as exc:
                     if exc.code != "MODEL_WINDOW_EXCEEDED":
                         raise
@@ -1740,7 +1823,9 @@ class Checkpoints:
             raise error from exc
         if prior_retries is not None:
             prior_retries[:] = retry_chain
-        reservation, check, _ = prepare_request()
+        reservation, check, _ = _prepare_with_retry_reason(
+            prepare_request, retry_reasons.get(self.attempt)
+        )
         check()
         charges.charge(reservation["accounting"], stage, number)
         if not charges.fits(self.limits):
@@ -1872,21 +1957,29 @@ class Checkpoints:
                 raise _NeedsPrewarm(children=True)
             return children_cache
 
-        def prepare(*, locked=False, defer_error=False):
+        selected_reason = None
+
+        def prepare(*, locked=False, defer_error=False, retry_reason=None):
+            nonlocal selected_reason
+            if locked:
+                selected_reason = retry_reason
             count = len(tokens_state or ())
-            if count not in prepared:
+            cache_key = count, retry_reason
+            if cache_key not in prepared:
                 if locked:
                     raise _NeedsPrewarm(tokens=tuple(tokens_state or ()))
                 try:
-                    digest, check, call, size = prepare_request()
+                    digest, check, call, size = _prepare_with_retry_reason(
+                        prepare_request, retry_reason
+                    )
                     reservation = node_call.reservation(self.digest, digest, self.attempt, size)
                     reservation.update(stage=stage, role=role, model=model, batch=number)
-                    prepared[count] = reservation, check, call
+                    prepared[cache_key] = reservation, check, call
                 except DualModelCallError as exc:
                     if not defer_error or exc.code != "MODEL_WINDOW_EXCEEDED":
                         raise
-                    prepared[count] = exc
-            entry = prepared[count]
+                    prepared[cache_key] = exc
+            entry = prepared[cache_key]
             if isinstance(entry, DualModelCallError):
                 if defer_error:
                     return None
@@ -1897,7 +1990,11 @@ class Checkpoints:
             with self.factory() as session:
                 persisted = list(
                     session.execute(
-                        select(ZoneAMigrationCall.state, ZoneAMigrationCall.response_json)
+                        select(
+                            ZoneAMigrationCall.state,
+                            ZoneAMigrationCall.error_code,
+                            ZoneAMigrationCall.response_json,
+                        )
                         .filter_by(
                             task_id=self.task_id, batch_number=number, stage=stage, role=role
                         )
@@ -1907,7 +2004,7 @@ class Checkpoints:
             snapshot = list(tokens_state) if tokens_state is not None else None
             try:
                 prepare(defer_error=True)
-                for row_state, encoded in persisted:
+                for row_state, row_error_code, encoded in persisted:
                     if row_state == "unknown" or not encoded:
                         continue
                     try:
@@ -1945,6 +2042,13 @@ class Checkpoints:
                                     grew = True
                             if grew and prepare(defer_error=True) is None:
                                 get_children()
+                    if data.get("kind") == "validation_retry":
+                        reason = _repair_retry_reason(stage, row_error_code, data)
+                        if (
+                            reason is not None
+                            and prepare(defer_error=True, retry_reason=reason) is None
+                        ):
+                            get_children()
             finally:
                 if tokens_state is not None and snapshot is not None:
                     tokens_state[:] = snapshot
@@ -1978,7 +2082,7 @@ class Checkpoints:
                         prior_retries,
                     )
                     if cached is None:
-                        reservation, _, call = locked_prepare()
+                        reservation, _, call = locked_prepare(retry_reason=selected_reason)
                         prior = task.stage
                         task.stage = _active_stage(stage)
                         call_id = self._send(
@@ -1994,13 +2098,16 @@ class Checkpoints:
             except _NeedsPrewarm as miss:
                 if miss.children:
                     get_children()
-                if miss.tokens and tokens_state is not None:
-                    snapshot = list(tokens_state)
+                else:
+                    snapshot = list(tokens_state or ())
                     try:
-                        tokens_state[:] = list(miss.tokens)
-                        prepare(defer_error=True)
+                        if tokens_state is not None:
+                            tokens_state[:] = miss.tokens
+                        if prepare(defer_error=True, retry_reason=selected_reason) is None:
+                            get_children()
                     finally:
-                        tokens_state[:] = snapshot
+                        if tokens_state is not None:
+                            tokens_state[:] = snapshot
                 prewarm()
                 continue
             if cached is not None:
