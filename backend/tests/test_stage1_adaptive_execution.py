@@ -905,3 +905,20 @@ def test_partial_tree_cannot_stage_document(env, gateway):
     assert task["stage"] == "failed" and audit is None and paths(gateway) == ["", "L", "R"]
     with Session(env[0].app.state.engine) as db:
         assert not db.get(ZoneAMigrationTask, task["task_id"]).candidate_manifest_sha256
+
+
+def test_budget_exhausted_replan_requires_changed_plan(env, gateway):
+    client, settings, _ = env
+    settings.stage1_max_reserved_input_tokens = 1024
+    url = upload(client, "short")
+    failed = client.post(url + "/run").json()["data"]
+    assert failed["error_code"] == "MIGRATION_BUDGET_EXHAUSTED"
+    same_plan = client.post(url + "/retry")
+    assert same_plan.status_code == 409 and same_plan.json()["code"] == "TASK_NOT_RETRYABLE"
+    settings.stage1_max_reserved_input_tokens = 2_000_000
+    replanned = client.post(url + "/retry")
+    assert replanned.status_code == 200
+    fresh = replanned.json()["data"]
+    assert fresh["task_id"] != failed["task_id"] and fresh["stage"] == "queued"
+    done = client.post(url.rsplit("/", 1)[0] + "/" + fresh["task_id"] + "/run").json()["data"]
+    assert done["stage"] == "staged_candidate"

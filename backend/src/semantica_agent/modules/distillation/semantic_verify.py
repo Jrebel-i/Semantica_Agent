@@ -132,13 +132,17 @@ Preserve all supported meaning, qualifications and relationships.
 Associate every statement with its supporting source, evidence and
 relevant mention identifiers.
 Keep the supplied target unchanged.
-Every non-narrative rule must specify its subject in object; omit unit,
-precision, and grain when not stated in the source.
+Every non-narrative rule (definition, formula, enum, filter, boundary,
+exception) must specify its subject in object; narrative claims (process,
+reference, skip, scenario) must omit object, formula, unit, precision,
+grain, conditions, and exceptions.
+Omit unit, precision, and grain when not stated in the source.
 Report unresolved meaning explicitly.
 Keep private evidence separate from public semantic descriptions.
-Keep physical storage identifiers (schema, table, column, or query tokens)
-out of non-formula claims and descriptive fields; record physical bindings
-for formula claims only in physical_evidence.
+Never copy schema, table, column, physical field identifiers, or SQL
+expressions into non-formula claims or descriptive fields (express their
+meaning in plain business terms instead); attach physical_evidence entries
+only to formula claims (at most one per formula claim).
 Do not infer unsupported relationships or bindings."""
 _LIST = """Independently enumerate the semantic obligations of every supplied source.
 Preserve meaning, polarity, quantities, units, relationships, conditions,

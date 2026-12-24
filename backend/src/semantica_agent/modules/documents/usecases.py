@@ -1481,19 +1481,51 @@ def retry_zone_a_migration_task(
             )
         if task.stale_ignored:
             raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
+        budget_replan = False
         if not uncertain and task.error_code in {
             "MODEL_USAGE_OVERRUN",
             "MIGRATION_BUDGET_EXHAUSTED",
         }:
-            raise AppError(
-                status_code=409, code="TASK_NOT_RETRYABLE", message="迁移用量超限，当前计划已终止"
-            )
+            if (
+                task.error_code == "MIGRATION_BUDGET_EXHAUSTED"
+                and settings is not None
+                and settings.stage1_verification_protocol == "semantic_v2"
+                and task.batch_plan_sha256
+            ):
+                try:
+                    raw_lines = json.loads(version.lines_json)
+                    raw_sections = json.loads(version.sections_json)
+                    policy = resolve_model_policy(
+                        engine, settings, stage2=False, protocol_version="semantic_v2"
+                    )
+                    _, current_digest = semantic_migration.prepare_plan(
+                        settings,
+                        policy,
+                        raw_lines,
+                        raw_sections,
+                        version.parser_version,
+                        version.content_sha256,
+                        project.project_type,
+                    )
+                    budget_replan = current_digest != task.batch_plan_sha256
+                except (AppError, DualModelCallError, TypeError, ValueError):
+                    budget_replan = False
+            if not budget_replan:
+                raise AppError(
+                    status_code=409,
+                    code="TASK_NOT_RETRYABLE",
+                    message="迁移用量超限，当前计划已终止",
+                )
         window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
-        semantic_replan_error = task.status == "failed" and task.error_code in {
-            "MODEL_WINDOW_EXCEEDED",
-            "MIGRATION_MODEL_OUTPUT_LIMIT",
-            "BATCH_PLAN_CHANGED",
-        }
+        semantic_replan_error = task.status == "failed" and (
+            budget_replan
+            or task.error_code
+            in {
+                "MODEL_WINDOW_EXCEEDED",
+                "MIGRATION_MODEL_OUTPUT_LIMIT",
+                "BATCH_PLAN_CHANGED",
+            }
+        )
         if (window_error or semantic_replan_error) and uncertain:
             raise AppError(
                 status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"

@@ -250,10 +250,10 @@ def test_stage2_general_prompt_snapshot():
     from semantica_agent.modules.distillation import semantic_verify
 
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "58d846b488f5ed90b0ef19b6c70c516c7cc54b842a359fe024b0ed0b9b07b3be",
+        "2d37d872c860fffc09117e591818c96166f36b9c07fbf35ee83befd5c93d87f1",
         "fbda0991506395f7b7316484db18f75e0d8bcdcdfbe19ae12f2bf8e4ec9b72e0",
         "7eead8c881e66c1b4d6b672bedee84435a732c8a76b92eb66513d826169087d9",
-        "d65c20127eb824aff1d0a15ed74e422b497c7c5a2ad3bca7ffa98afc0cb83a25",
+        "f2bca9782656a4ea87b0a3c63bf22c06e5fa9ff43346d29c3f6aa8054f13ea13",
         "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
     ]
 
