@@ -5,10 +5,13 @@ from collections.abc import Iterable, Mapping
 SUBSTANTIVE_DEFECT_CODES = frozenset(
     {
         "MISSING_OBLIGATION",
-        "FORMULA_OR_UNIT_DRIFT",
-        "NEGATION_INVERSION",
-        "SCOPE_OR_PERIOD_DRIFT",
         "UNSUPPORTED_CLAIM",
+        "NEGATION_INVERSION",
+        "CONDITION_OMISSION",
+        "EXCEPTION_OMISSION",
+        "TEMPORAL_DRIFT",
+        "SCOPE_DRIFT",
+        "FORMULA_OR_UNIT_DRIFT",
         "CLASSIFICATION_LOSS",
         "UNRESOLVED_REFERENCE",
     }

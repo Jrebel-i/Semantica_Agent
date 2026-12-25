@@ -33,10 +33,13 @@ def test_settings_keep_partial_quarantine_disabled_by_default():
     "code",
     [
         "MISSING_OBLIGATION",
-        "FORMULA_OR_UNIT_DRIFT",
-        "NEGATION_INVERSION",
-        "SCOPE_OR_PERIOD_DRIFT",
         "UNSUPPORTED_CLAIM",
+        "NEGATION_INVERSION",
+        "CONDITION_OMISSION",
+        "EXCEPTION_OMISSION",
+        "TEMPORAL_DRIFT",
+        "SCOPE_DRIFT",
+        "FORMULA_OR_UNIT_DRIFT",
         "CLASSIFICATION_LOSS",
         "UNRESOLVED_REFERENCE",
     ],
@@ -44,6 +47,17 @@ def test_settings_keep_partial_quarantine_disabled_by_default():
 def test_stage1_accepts_only_single_source_allowlisted_defects(code):
     entry = {"source_id": "source-a", "code": code}
     assert stage1_entry_quarantinable(entry)
+
+
+def test_quarantine_allowlist_matches_contracts_non_leak_substantive_codes():
+    from typing import get_args
+
+    from semantica_agent.semantic_audit.contracts import SubstantiveDefectCode
+    from semantica_agent.semantic_audit.quarantine import SUBSTANTIVE_DEFECT_CODES
+
+    assert SUBSTANTIVE_DEFECT_CODES == frozenset(get_args(SubstantiveDefectCode)) - {
+        "PHYSICAL_LEAK"
+    }
 
 
 @pytest.mark.parametrize("code", sorted(HARD_BLOCKER_CODES))
