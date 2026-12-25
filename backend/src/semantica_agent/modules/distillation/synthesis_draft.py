@@ -44,6 +44,7 @@ from .synthesis_preview import (
     prepare_preview,
     span_tuple,
 )
+from .target_triage import _contains_physical_token, is_safe_public_label
 from .topic_evidence import SourceSpan, freeze_topics
 from .usecases import (
     CreateProposalRequest,
@@ -783,6 +784,61 @@ def materialize(db, run, *, settings, user_id):
         restricted = _run_restricted(db, planning_run_ids)
     except (AppError, ValueError, TypeError, KeyError):
         live.phase, live.blocker = "blocked", "受限标识记录无效，请重新分析"
+        return None
+    claims_by_target: dict[str, list] = defaultdict(list)
+    for claim in claims.values():
+        claims_by_target[claim.statement.target].append(claim)
+    offending = []
+    for peer_run in planning_runs:
+        needs_label = bool(
+            _contains_physical_token(peer_run.target)
+            or validate_public_content(peer_run.target, restricted_identifiers=restricted)
+        )
+        peer_claims = claims_by_target.get(peer_run.target, ())
+        if not needs_label:
+            if any(
+                claim.statement.display_label is not None
+                and str(claim.statement.display_label).strip()
+                and not is_safe_public_label(
+                    peer_run.target,
+                    claim.statement.display_label,
+                    restricted=restricted,
+                )
+                for claim in peer_claims
+            ):
+                peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
+                peer_run.version += 1
+                peer_run.updated_at = _utc_now()
+                offending.append(peer_run)
+            continue
+        safe_labels = {
+            claim.statement.display_label.strip()
+            for claim in peer_claims
+            if is_safe_public_label(
+                peer_run.target,
+                claim.statement.display_label,
+                restricted=restricted,
+            )
+        }
+        canonical_label = next(iter(sorted(safe_labels)), None)
+        if not canonical_label or any(
+            not is_safe_public_label(
+                peer_run.target,
+                claim.statement.display_label,
+                restricted=restricted,
+            )
+            or claim.statement.display_label.strip() != canonical_label
+            for claim in peer_claims
+        ):
+            peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
+            peer_run.version += 1
+            peer_run.updated_at = _utc_now()
+            offending.append(peer_run)
+    if offending:
+        if warehouse and live.proposal_id and live.previous_id and live not in offending:
+            live.phase, live.blocker = "blocked", "同提案其他目标的显示名称需要人工核对"
+            live.version += 1
+            live.updated_at = _utc_now()
         return None
     initial_excluded = _excluded_by_target(db, planning_run_ids)
 

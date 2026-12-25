@@ -74,6 +74,7 @@ from .checkpoints import (
     latest_migration_call,
     stage1_limits,
 )
+from .preflight import lint_zone_a_document
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
 
@@ -1118,6 +1119,14 @@ def get_zone_a_document_detail(
         candidates_list = frozen["candidates"]
         outbound_hints = frozen["outbound_hints"]
         parser_warnings = frozen["parser_warnings"]
+    preflight_notices = [
+        notice.as_dict() for notice in lint_zone_a_document(lines, sections, outbound_hints)
+    ]
+    existing_review_notices = ver_payload.get("review_notices", [])
+    review_notice_items = (
+        list(existing_review_notices) if isinstance(existing_review_notices, list) else []
+    )
+    review_notice_items.extend(preflight_notices)
     return ZoneADocumentDetailData(
         doc_id=doc.doc_id,
         project_id=doc.project_id,
@@ -1139,7 +1148,7 @@ def get_zone_a_document_detail(
         latest_task=serialized_task,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
         business_questions=ver_payload.get("business_questions"),
-        review_notices=ver_payload.get("review_notices", []),
+        review_notices=review_notice_items,
         verification_diffs=review.feedback(diffs_list),
         pending_verification_items=review.feedback(pending_list, pending=True)
         if isinstance(pending_list, list)

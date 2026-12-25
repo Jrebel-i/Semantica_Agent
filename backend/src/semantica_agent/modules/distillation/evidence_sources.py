@@ -392,3 +392,24 @@ def iter_sources(
         yield mention, anchor, text
     with Session(engine) as db:
         reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
+
+
+def enrich_authorized_occurrences(engine, settings, *, user_id, frozen, terms):
+    authorized = []
+    for mention, anchor, text in iter_sources(
+        engine,
+        settings,
+        user_id=user_id,
+        frozen=frozen,
+        target=terms,
+        semantic_annotations=True,
+    ):
+        authorized.append(
+            dict(
+                mention,
+                text=text,
+                _anchor=anchor,
+                _source_kind=mention.get("_source_kind"),
+            )
+        )
+    return authorized

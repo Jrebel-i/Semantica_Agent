@@ -17,10 +17,17 @@ from semantica_agent.modules.operations.model_policy import read_policy_snapshot
 
 from . import evidence_ledger as ledger
 from . import frozen_sources
-from .evidence_sources import reauthorize
+from .evidence_sources import enrich_authorized_occurrences, reauthorize
 from .models import DistillationProposal
 from .synthesis_control import _latest, _transition, project_lock
 from .synthesis_records import digest
+from .target_triage import (
+    NAVIGATION_ONLY,
+    PHYSICAL_ONLY,
+    TRIAGE_VERSION,
+    target_key,
+    triage_targets,
+)
 
 
 class Task(Base):
@@ -73,6 +80,44 @@ class MigrationReceipt(BaseModel):
     task_id: str
 
 
+def _eligible_terms(doc):
+    decisions = {
+        item["target_key"]: item
+        for item in doc.get("_d4_triage", [])
+        if isinstance(item, dict) and item.get("target_key")
+    }
+    return [
+        term
+        for term in doc["terms"]
+        if decisions.get(target_key(term), {}).get("disposition")
+        not in {PHYSICAL_ONLY, NAVIGATION_ONLY}
+    ]
+
+
+def _dependency_identity(doc):
+    return {key: doc.get(key) for key in ("version", "sha", "terms")}
+
+
+def _apply_target_triage(docs, mentions):
+    terms = {term for doc in docs.values() for term in doc["terms"]}
+    decisions = triage_targets(terms, mentions)
+    local_ids: dict[tuple[str, str], list[str]] = {}
+    for mention in mentions:
+        doc_id = mention.get("doc_id")
+        term_key = str(mention.get("normalized_term", "")).strip().casefold()
+        mention_id = mention.get("mention_id")
+        if doc_id and term_key and mention_id:
+            local_ids.setdefault((doc_id, term_key), []).append(str(mention_id))
+    for doc_id, doc in docs.items():
+        entries = []
+        for term in doc["terms"]:
+            key = target_key(term)
+            ids = sorted(set(local_ids.get((doc_id, term.casefold()), ())))
+            entries.append(decisions[term].as_local_dict(key, ids))
+        doc["_d4_triage"] = entries
+    return decisions
+
+
 def conflict():
     return AppError(
         status_code=409,
@@ -115,7 +160,7 @@ def linked(db, pid, scope, frozen, user):
     return row
 
 
-def select_targets(db, pid, scope, docs, frozen):
+def _select_targets(db, pid, scope, docs, frozen):
     current = set(docs)
     if scope.mode == "selected":
         if scope.baseline_task_id is not None:
@@ -162,30 +207,37 @@ def select_targets(db, pid, scope, docs, frozen):
         changed = {
             k
             for k in current | prior.dependencies.keys()
-            if docs.get(k) != prior.dependencies.get(k)
+            if _dependency_identity(docs.get(k, {}))
+            != _dependency_identity(prior.dependencies.get(k, {}))
         }
         if not changed:
-            return 0, []
-        # A withdrawn name is not authorized by the current release. Never
-        # expose it in a preview or use it as the title of a new run.
+            return 0, [], False
         names = {t.casefold(): t for doc in docs.values() for t in doc["terms"]}
         if any(
             t.casefold() not in names for doc in prior.dependencies.values() for t in doc["terms"]
         ):
             raise conflict()
-        # Cross-document dependencies may involve any live term.
-        return len(changed), sorted(names.values())
+        eligible = {t.casefold(): t for doc in docs.values() for t in _eligible_terms(doc)}
+        return len(changed), sorted(eligible.values()), bool(names)
     if scope.baseline_task_id is not None:
         raise conflict()
-    terms = {t for k in selected for t in docs[k]["terms"]}
+    raw_terms = {t for k in selected for t in docs[k]["terms"]}
+    terms = {t for k in selected for t in _eligible_terms(docs[k])}
     if scope.target:
         terms = {t for t in terms if t.casefold() == scope.target.strip().casefold()}
         if not terms:
+            if any(t.casefold() == scope.target.strip().casefold() for t in raw_terms):
+                return len(selected), [], True
             raise conflict()
-    return len(selected), sorted(terms)
+    return len(selected), sorted(terms), bool(raw_terms)
 
 
-def preview(engine, settings, pid, user, scope):
+def select_targets(db, pid, scope, docs, frozen):
+    count, targets, _ = _select_targets(db, pid, scope, docs, frozen)
+    return count, targets
+
+
+def _preview_with_candidates(engine, settings, pid, user, scope):
     from .budget_ledger import _TASK
 
     factory = create_session_factory(engine)
@@ -205,6 +257,19 @@ def preview(engine, settings, pid, user, scope):
         docs[mention["doc_id"]]["terms"].append(canonical.setdefault(term.casefold(), term))
     for doc in docs.values():
         doc["terms"] = sorted(set(doc["terms"]))
+    all_terms = sorted({term for doc in docs.values() for term in doc["terms"]})
+    authorized_mentions = (
+        enrich_authorized_occurrences(
+            engine,
+            settings,
+            user_id=user,
+            frozen=frozen,
+            terms=all_terms,
+        )
+        if all_terms
+        else []
+    )
+    decisions = _apply_target_triage(docs, authorized_mentions)
     with factory.begin() as db:
         from .synthesis_locks import prepare
 
@@ -213,7 +278,7 @@ def preview(engine, settings, pid, user, scope):
             authorize(db, pid, user)
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
         linked(db, pid, scope, frozen, user)
-        count, targets = select_targets(db, pid, scope, docs, frozen)
+        count, targets, had_candidates = _select_targets(db, pid, scope, docs, frozen)
         policy = read_policy_snapshot(db, settings, lock_read=True)
     signature = digest(
         [
@@ -222,6 +287,23 @@ def preview(engine, settings, pid, user, scope):
             scope.model_dump(include=set(MigrationScope.model_fields)),
             count,
             targets,
+            TRIAGE_VERSION,
+            [
+                (target_key(target), decisions[target].as_dict())
+                for target in sorted(decisions, key=target_key)
+            ],
+            [
+                (
+                    doc_id,
+                    doc["version"],
+                    doc["sha"],
+                    sorted(
+                        (entry["target_key"], tuple(entry["mention_ids"]))
+                        for entry in doc.get("_d4_triage", [])
+                    ),
+                )
+                for doc_id, doc in sorted(docs.items())
+            ],
             policy.policy_digest,
         ]
     )
@@ -237,7 +319,14 @@ def preview(engine, settings, pid, user, scope):
         input_limit=_TASK.input_tokens,
         output_limit=_TASK.output_tokens,
     )
-    return data, targets, docs, frozen, policy.policy_digest
+    return data, targets, docs, frozen, policy.policy_digest, had_candidates
+
+
+def preview(engine, settings, pid, user, scope):
+    data, targets, docs, frozen, policy_digest, _ = _preview_with_candidates(
+        engine, settings, pid, user, scope
+    )
+    return data, targets, docs, frozen, policy_digest
 
 
 def _existing(db, pid, user, body):
@@ -255,10 +344,19 @@ def start(engine, settings, pid, user, body):
         if existing:
             return MigrationReceipt(task_id=existing.task_id)
     ledger.require_new_verification_policy(settings)
-    info, targets, docs, frozen, policy_digest = preview(engine, settings, pid, user, body)
-    if info.preview_digest != body.preview_digest or not targets:
+    info, targets, docs, frozen, policy_digest, had_candidates = _preview_with_candidates(
+        engine, settings, pid, user, body
+    )
+    if info.preview_digest != body.preview_digest:
         raise conflict()
-    gathered = ledger.gather_many(engine, settings, user_id=user, frozen=frozen, targets=targets)
+    if not targets:
+        if info.target_documents == 0 or not had_candidates:
+            raise conflict()
+        gathered = {}
+    else:
+        gathered = ledger.gather_many(
+            engine, settings, user_id=user, frozen=frozen, targets=targets
+        )
     with factory.begin() as db:
         from .synthesis_locks import prepare
 
