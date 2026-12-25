@@ -154,7 +154,9 @@ class NodeCall:
     allowed_sources: frozenset[str]
     repair_identity: dict | None = None
 
-    def reservation(self, plan, request_sha256, attempt, input_upper):
+    def reservation(
+        self, plan, request_sha256, attempt, input_upper, *, escalation=None, parent=None
+    ):
         if self.node.stage_family == "repair" and (
             type(self.node.repair_round) is not int or self.node.repair_round != 1
         ):
@@ -174,7 +176,19 @@ class NodeCall:
             depth=self.node.depth,
             request_sha256=request_sha256,
             task_attempt=attempt,
-            accounting=dict(input_upper=input_upper, output_reserved=self.output_reserved),
+            accounting=dict(
+                input_upper=input_upper,
+                output_reserved=escalation.window.output if escalation else self.output_reserved,
+            ),
+            **(
+                dict(
+                    tier="escalation",
+                    parent_call_id=parent,
+                    escalation_fingerprint=escalation.config_fingerprint,
+                )
+                if escalation
+                else {}
+            ),
         )
 
 
@@ -494,6 +508,40 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
         or (data["kind"] == "success") != ("answer" in data)
     ):
         raise ValueError("INVALID_CHECKPOINT")
+    pending = data["kind"] == "escalation_pending"
+    fallback = data.get("tier") == "escalation"
+    if (pending or fallback) and (
+        not strict_restrictions
+        or row.role != "primary"
+        or not row.stage.startswith(("extract", "repair"))
+        or not isinstance(data.get("escalation_fingerprint"), str)
+        or (
+            fallback
+            and (
+                not data.get("parent_call_id")
+                or data["kind"] not in {"success", "sent", "split", "terminal"}
+            )
+        )
+        or (
+            pending
+            and (
+                row.state != "failed"
+                or row.error_code not in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}
+                or data.get("reason") != row.error_code
+                or not isinstance(data.get("diagnostic"), dict)
+                or not data.get("escalation_model")
+                or "capacity_reason" in data
+            )
+        )
+    ):
+        raise ValueError("INVALID_ESCALATION")
+    if (
+        fallback != ("tier" in data)
+        or fallback != ("parent_call_id" in data)
+        or pending != ("escalation_model" in data)
+        or (fallback or pending) != ("escalation_fingerprint" in data)
+    ):
+        raise ValueError("INVALID_TIER")
     _validate_attribution(data, strict_restrictions=strict_restrictions)
     return data
 
@@ -1522,7 +1570,9 @@ class Checkpoints:
         tokens_state=None,
         blocked_state: set[str] | None = None,
         prior_retries: list | None = None,
+        escalation_spec=None,
     ):
+        pending = pending_reason = None
         if task.outstanding_call_id:
             raise Superseded
         call = ZoneAMigrationCall
@@ -1546,6 +1596,7 @@ class Checkpoints:
         found = None
         retries = {}
         json_retries = set()
+        node_json_retries = set()
         retry_chain = []
         retry_reasons = {}
         latest_retry_reason = None
@@ -1587,6 +1638,7 @@ class Checkpoints:
                     if data["task_attempt"] in json_retries:
                         raise ValueError
                     json_retries.add(data["task_attempt"])
+                    node_json_retries.add((data["task_attempt"], data["node_digest"]))
                 charges.charge(data["accounting"], row.stage, number and row.batch_number == number)
                 same_tree = (data["root"], row.role) == (reservation["root"], role)
                 same = same_tree and data["path"] == reservation["path"]
@@ -1623,15 +1675,26 @@ class Checkpoints:
                     and row.request_sha256 != reservation["request_sha256"]
                 ):
                     continue
-                reservation, check, _ = _prepare_with_retry_reason(
-                    prepare_request, retry_reasons.get(data["task_attempt"])
-                )
+                fallback = data.get("tier") == "escalation"
+                if fallback != bool(pending):
+                    raise ValueError("INVALID_PARENT")
+                reason = retry_reasons.get(data["task_attempt"])
+                if fallback:
+                    try:
+                        reservation, check, _ = prepare_request(
+                            retry_reason=pending_reason, parent=pending
+                        )
+                    except DualModelCallError as exc:
+                        raise ValueError("INVALID_ESCALATION_REQUEST") from exc
+                    pending = None
+                else:
+                    reservation, check, _ = _prepare_with_retry_reason(prepare_request, reason)
                 if (
                     found
                     or not set(data.get("_blocked_sources", ())) <= node_call.allowed_sources
                     or row.request_sha256 != reservation["request_sha256"]
                     or (row.batch_number, row.stage, row.role, row.model_name)
-                    != (number, stage, role, model)
+                    != (number, stage, role, reservation["model"])
                     or any(
                         type(data[k]) is not type(v) or data[k] != v
                         for k, v in reservation.items()
@@ -1648,6 +1711,30 @@ class Checkpoints:
                     found = row, data
                 elif row.state != "failed" or not row.error_code:
                     raise ValueError
+                elif kind == "escalation_pending":
+                    attempt = data["task_attempt"]
+                    diag_reason = (
+                        data["diagnostic"].get("reason")
+                        if isinstance(data.get("diagnostic"), dict)
+                        else None
+                    )
+                    if (
+                        not escalation_spec
+                        or data["escalation_model"] != escalation_spec.model
+                        or data["escalation_fingerprint"] != escalation_spec.config_fingerprint
+                        or data.get("_blocked_sources")
+                        or data.get("_redaction_tokens")
+                        or diag_reason in {"physical_leak", "sensitive_content"}
+                        or (row.error_code == "MODEL_RESPONSE_INVALID" and not retries.get(attempt))
+                        or (
+                            row.error_code == "MIGRATION_MODEL_INVALID_JSON"
+                            and (attempt, data["node_digest"]) not in node_json_retries
+                        )
+                    ):
+                        raise ValueError("INVALID_ESCALATION_PARENT")
+                    pending = row.call_id
+                    retry_chain.append([pending, row.error_code, data["_restriction_sha256"]])
+                    pending_reason = _repair_retry_reason(stage, row.error_code, data) or reason
                 elif kind == "validation_retry":
                     if (
                         type(data["attempt"]) is not int
@@ -1696,8 +1783,11 @@ class Checkpoints:
                             )
                             or (
                                 row.error_code == "MODEL_RESPONSE_INVALID"
-                                and retries.get(data["task_attempt"], 0)
-                                == MAX_VALIDATION_ATTEMPTS_PER_NODE - 1
+                                and (
+                                    fallback
+                                    or retries.get(data["task_attempt"], 0)
+                                    == MAX_VALIDATION_ATTEMPTS_PER_NODE - 1
+                                )
                                 and data["capacity_reason"] is None
                             )
                         )
@@ -1709,8 +1799,11 @@ class Checkpoints:
                         (
                             row.error_code == "MODEL_RESPONSE_INVALID"
                             and (
-                                retries.get(data["task_attempt"], 0)
-                                != MAX_VALIDATION_ATTEMPTS_PER_NODE - 1
+                                (
+                                    not fallback
+                                    and retries.get(data["task_attempt"], 0)
+                                    != MAX_VALIDATION_ATTEMPTS_PER_NODE - 1
+                                )
                                 or bool(node_call.children())
                             )
                         )
@@ -1722,7 +1815,7 @@ class Checkpoints:
                         or (
                             row.error_code == "MIGRATION_MODEL_INVALID_JSON"
                             and (
-                                data["task_attempt"] not in json_retries
+                                (not fallback and data["task_attempt"] not in json_retries)
                                 or type(data.get("invalid_json_retry_attempt")) is not int
                                 or data["invalid_json_retry_attempt"] != data["task_attempt"]
                             )
@@ -1776,7 +1869,18 @@ class Checkpoints:
                         raise ValueError("INVALID_LEDGER")
                 if not expected_by_batch.keys() <= batch_numbers:
                     raise ValueError("INVALID_LEDGER")
-            if found is None and (retry_chain or latest_retry_reason is not None):
+            if found is None and pending:
+                try:
+                    prepare_request(retry_reason=pending_reason, parent=pending)
+                except DualModelCallError as exc:
+                    if exc.code != "MODEL_WINDOW_EXCEEDED" or self._call_meta_cache.keys() - live:
+                        raise ValueError("INVALID_PENDING") from exc
+                    if has_descendants and not node_call.children():
+                        raise ValueError("MISSING_RECEIPT") from None
+                    if has_later and not has_descendants and node_call.children():
+                        raise ValueError("MISSING_RECEIPT") from None
+                    raise
+            elif found is None and (retry_chain or latest_retry_reason is not None):
                 if self._call_meta_cache.keys() - live:
                     raise ValueError("MISSING_RECEIPT")
                 try:
@@ -1837,9 +1941,12 @@ class Checkpoints:
             raise error from exc
         if prior_retries is not None:
             prior_retries[:] = retry_chain
-        reservation, check, _ = _prepare_with_retry_reason(
-            prepare_request, retry_reasons.get(self.attempt)
-        )
+        if pending:
+            reservation, check, _ = prepare_request(retry_reason=pending_reason, parent=pending)
+        else:
+            reservation, check, _ = _prepare_with_retry_reason(
+                prepare_request, retry_reasons.get(self.attempt)
+            )
         check()
         charges.charge(reservation["accounting"], stage, number)
         if not charges.fits(self.limits):
@@ -1862,6 +1969,49 @@ class Checkpoints:
         ) and (children := node_call.children()):
             marker.update(kind="split", children=children, capacity_reason=exc.capacity_reason)
 
+    def _can_escalate(self, session, marker, cap, exc_code=None):
+        pending = set()
+        used = 0
+        had_node_retry = False
+        for cid, state, error_code, encoded in session.execute(
+            select(
+                ZoneAMigrationCall.call_id,
+                ZoneAMigrationCall.state,
+                ZoneAMigrationCall.error_code,
+                ZoneAMigrationCall.response_json,
+            )
+            .filter_by(task_id=self.task_id)
+            .order_by(ZoneAMigrationCall.created_at, ZoneAMigrationCall.call_id)
+            .execution_options(yield_per=32)
+        ):
+            if not encoded:
+                continue
+            cached = self._call_meta_cache.get((cid, state, error_code))
+            saved = cached[1] if cached is not None else json.loads(encoded)
+            if (
+                exc_code is not None
+                and saved.get("kind") == "validation_retry"
+                and error_code == exc_code
+                and saved.get("task_attempt") == self.attempt
+                and saved.get("node_digest") == marker["node_digest"]
+            ):
+                had_node_retry = True
+            if saved.get("kind") == "escalation_pending":
+                pending.add(cid)
+            if saved.get("tier") == "escalation":
+                pending.discard(saved["parent_call_id"])
+                used += 1
+                if (
+                    saved["task_attempt"] == self.attempt
+                    and saved["node_digest"] == marker["node_digest"]
+                ):
+                    return False
+                if used >= cap:
+                    return False
+        if exc_code is not None and not had_node_retry:
+            return False
+        return used + len(pending) < cap
+
     def _retry_node(
         self,
         call_id,
@@ -1870,6 +2020,8 @@ class Checkpoints:
         new_tokens=(),
         blocked_state: set[str] | None = None,
         prior_retries=(),
+        *,
+        escalation=None,
     ):
         if not isinstance(exc, DualModelCallError) or exc.code not in {
             "MODEL_RESPONSE_INVALID",
@@ -1882,7 +2034,12 @@ class Checkpoints:
             if task.outstanding_call_id != call_id or not row or row.state != "sent":
                 raise Superseded
             marker = json.loads(row.response_json)
-            if exc.code == "MIGRATION_MODEL_INVALID_JSON":
+            if marker.get("tier") == "escalation":
+                return False
+            if escalation:
+                if not self._can_escalate(session, marker, escalation.stage1_task_cap, exc.code):
+                    return False
+            elif exc.code == "MIGRATION_MODEL_INVALID_JSON":
                 if self._retry_used(session):
                     return False
                 marker.update(invalid_json_retry_attempt=self.attempt)
@@ -1911,13 +2068,22 @@ class Checkpoints:
                 prior_retries=prior_retries,
             )
             diagnostic = _diagnostic(exc)
-            marker.update(
-                kind="validation_retry",
-                attempt=1,
-                reason=exc.code,
-                diagnostic=diagnostic,
-                error_types=[diagnostic["reason"]],
-            )
+            if escalation:
+                marker.update(
+                    kind="escalation_pending",
+                    reason=exc.code,
+                    diagnostic=diagnostic,
+                    escalation_model=escalation.model,
+                    escalation_fingerprint=escalation.config_fingerprint,
+                )
+            else:
+                marker.update(
+                    kind="validation_retry",
+                    attempt=1,
+                    reason=exc.code,
+                    diagnostic=diagnostic,
+                    error_types=[diagnostic["reason"]],
+                )
             ledger_error = None
             if not self._ledger_valid(session, row.batch_number):
                 ledger_error = self._resolve_ledger_failure(
@@ -1953,6 +2119,8 @@ class Checkpoints:
         node_call,
         tokens_state=None,
         blocked_state: set[str] | None = None,
+        prepare_escalation=None,
+        escalation_spec=None,
     ):
         initial = len(tokens_state or ())
         prepared = {}
@@ -1971,23 +2139,28 @@ class Checkpoints:
                 raise _NeedsPrewarm(children=True)
             return children_cache
 
-        selected_reason = None
+        selected_reason = selected_parent = None
 
-        def prepare(*, locked=False, defer_error=False, retry_reason=None):
-            nonlocal selected_reason
+        def prepare(*, locked=False, defer_error=False, retry_reason=None, parent=None):
+            nonlocal selected_reason, selected_parent
             if locked:
-                selected_reason = retry_reason
+                selected_reason, selected_parent = retry_reason, parent
             count = len(tokens_state or ())
-            cache_key = count, retry_reason
+            cache_key = count, retry_reason, parent
             if cache_key not in prepared:
                 if locked:
                     raise _NeedsPrewarm(tokens=tuple(tokens_state or ()))
                 try:
                     digest, check, call, size = _prepare_with_retry_reason(
-                        prepare_request, retry_reason
+                        prepare_escalation if parent else prepare_request, retry_reason
                     )
-                    reservation = node_call.reservation(self.digest, digest, self.attempt, size)
-                    reservation.update(stage=stage, role=role, model=model, batch=number)
+                    esc = escalation_spec if parent else None
+                    reservation = node_call.reservation(
+                        self.digest, digest, self.attempt, size, escalation=esc, parent=parent
+                    )
+                    reservation.update(
+                        stage=stage, role=role, model=esc.model if esc else model, batch=number
+                    )
                     prepared[cache_key] = reservation, check, call
                 except DualModelCallError as exc:
                     if not defer_error or exc.code != "MODEL_WINDOW_EXCEEDED":
@@ -2005,6 +2178,7 @@ class Checkpoints:
                 persisted = list(
                     session.execute(
                         select(
+                            ZoneAMigrationCall.call_id,
                             ZoneAMigrationCall.state,
                             ZoneAMigrationCall.error_code,
                             ZoneAMigrationCall.response_json,
@@ -2018,7 +2192,8 @@ class Checkpoints:
             snapshot = list(tokens_state) if tokens_state is not None else None
             try:
                 prepare(defer_error=True)
-                for row_state, row_error_code, encoded in persisted:
+                reasons = {}
+                for cid, row_state, row_error_code, encoded in persisted:
                     if row_state == "unknown" or not encoded:
                         continue
                     try:
@@ -2045,6 +2220,7 @@ class Checkpoints:
                         get_children()
                     if tokens_state is not None and data.get("kind") in (
                         "validation_retry",
+                        "escalation_pending",
                         "terminal",
                     ):
                         raw_tokens = data.get("_redaction_tokens")
@@ -2056,15 +2232,25 @@ class Checkpoints:
                                     grew = True
                             if grew and prepare(defer_error=True) is None:
                                 get_children()
+                    if (
+                        data.get("kind") == "escalation_pending"
+                        and prepare_escalation
+                        and type(data.get("task_attempt")) is int
+                    ):
+                        reason = _repair_retry_reason(stage, row_error_code, data) or reasons.get(
+                            data.get("task_attempt")
+                        )
+                        if prepare(defer_error=True, retry_reason=reason, parent=cid) is None:
+                            get_children()
                     if data.get("kind") == "validation_retry":
                         reason = _repair_retry_reason(
                             stage, row_error_code, data, legacy=not self.strict_restrictions
                         )
-                        if (
-                            reason is not None
-                            and prepare(defer_error=True, retry_reason=reason) is None
-                        ):
-                            get_children()
+                        if reason is not None:
+                            if type(data.get("task_attempt")) is int:
+                                reasons[data["task_attempt"]] = reason
+                            if prepare(defer_error=True, retry_reason=reason) is None:
+                                get_children()
             finally:
                 if tokens_state is not None and snapshot is not None:
                     tokens_state[:] = snapshot
@@ -2096,9 +2282,12 @@ class Checkpoints:
                         tokens_state,
                         blocked_state,
                         prior_retries,
+                        escalation_spec,
                     )
                     if cached is None:
-                        reservation, _, call = locked_prepare(retry_reason=selected_reason)
+                        reservation, _, call = locked_prepare(
+                            retry_reason=selected_reason, parent=selected_parent
+                        )
                         prior = task.stage
                         task.stage = _active_stage(stage)
                         call_id = self._send(
@@ -2107,7 +2296,7 @@ class Checkpoints:
                             number,
                             stage,
                             role,
-                            model,
+                            reservation["model"],
                             reservation["request_sha256"],
                             reservation=reservation,
                         )
@@ -2119,7 +2308,14 @@ class Checkpoints:
                     try:
                         if tokens_state is not None:
                             tokens_state[:] = miss.tokens
-                        if prepare(defer_error=True, retry_reason=selected_reason) is None:
+                        if (
+                            prepare(
+                                defer_error=True,
+                                retry_reason=selected_reason,
+                                parent=selected_parent,
+                            )
+                            is None
+                        ):
                             get_children()
                     finally:
                         if tokens_state is not None:
@@ -2190,8 +2386,46 @@ class Checkpoints:
                             new_tokens = [tok]
                             if tok not in tokens_state:
                                 tokens_state.extend(new_tokens)
-                if self._retry_node(call_id, prior, exc, new_tokens, new_blocked, prior_retries):
+                if (
+                    selected_parent
+                    and isinstance(exc, DualModelCallError)
+                    and exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT"
+                    and exc.capacity_reason == "response_bytes"
+                ):
+                    exc.capacity_reason = "content_bytes"
+                retry_args = (call_id, prior, exc, new_tokens, new_blocked, prior_retries)
+                if self._retry_node(*retry_args):
                     continue
+                if (
+                    role == "primary"
+                    and stage.startswith(("extract", "repair"))
+                    and self.strict_restrictions
+                    and prepare_escalation
+                    and escalation_spec
+                    and not selected_parent
+                    and isinstance(exc, DualModelCallError)
+                    and exc.code in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}
+                    and not call_private
+                    and not new_blocked
+                ):
+                    diag = _diagnostic(exc)
+                    diag_reason = diag.get("reason")
+                    next_reason = (
+                        _repair_retry_reason(
+                            stage,
+                            exc.code,
+                            {"diagnostic": diag},
+                            legacy=not self.strict_restrictions,
+                        )
+                        or selected_reason
+                    )
+                    if (
+                        diag_reason not in {"physical_leak", "sensitive_content"}
+                        and prepare(defer_error=True, retry_reason=next_reason, parent=call_id)
+                        is not None
+                        and self._retry_node(*retry_args, escalation=escalation_spec)
+                    ):
+                        continue
                 raise self._failure(
                     call_id,
                     stage,
@@ -2354,6 +2588,8 @@ class Checkpoints:
         prepare_request=None,
         tokens_state=None,
         blocked_state: set[str] | None = None,
+        prepare_escalation=None,
+        escalation_spec=None,
     ) -> Record:
         if node_call:
             return self.invoke_node(
@@ -2367,6 +2603,8 @@ class Checkpoints:
                 node_call,
                 tokens_state,
                 blocked_state,
+                prepare_escalation,
+                escalation_spec,
             )
         with self.factory.begin() as session:
             task = self.lock(session)

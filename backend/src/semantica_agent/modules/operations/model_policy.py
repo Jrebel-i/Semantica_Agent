@@ -10,6 +10,7 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
+from semantica_agent.core import llm_protocol
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.credentials.models import Credential
@@ -48,6 +49,38 @@ class VerificationPolicyData(BaseModel):
 
 
 @dataclass(frozen=True)
+class EscalationSpec:
+    model: str
+    protocol: llm_protocol.Protocol
+    reasoning_effort: Literal["low", "medium", "high"] | None
+    base_url: str
+    auth_mode: llm_protocol.AuthMode
+    anthropic_version: str | None
+    thinking_mode: Literal["adaptive", "disabled"] | None
+    window: ModelBudget
+    disable_thinking: bool
+    wire_limit: int
+    stage1_task_cap: int
+    stage2_run_cap: int
+    config_fingerprint: str
+
+    def prepare(self, system_prompt, user_content, reserve):
+        return llm_protocol.prepare_request(
+            protocol=self.protocol,
+            model=self.model,
+            system_prompt=system_prompt,
+            user_content=user_content,
+            max_output_tokens=reserve,
+            reasoning_effort=self.reasoning_effort,
+            auth_mode=self.auth_mode,
+            anthropic_version=self.anthropic_version,
+            thinking_mode=self.thinking_mode,
+            disable_thinking=self.disable_thinking,
+            json_object_mode=self.protocol == "openai_chat",
+        )
+
+
+@dataclass(frozen=True)
 class ResolvedModelPolicy:
     base_url: str
     config_version: int
@@ -58,6 +91,8 @@ class ResolvedModelPolicy:
     protocol_version: Protocol
     policy_digest: str
     credential_fingerprint: str = ""
+    escalation: EscalationSpec | None = None
+    legacy_policy_digest: str = ""
 
 
 def slot_error(primary: str, first: str, second: str) -> str | None:
@@ -82,6 +117,49 @@ def _effective_budget(settings: Settings, model: str, *, stage2: bool) -> ModelB
     )
 
 
+def _escalation(settings, url, slots, *, stage2):
+    model = settings.llm_escalation_model
+    cap1 = settings.llm_escalation_stage1_task_cap
+    cap2 = settings.llm_escalation_stage2_run_cap
+    stage_cap = cap2 if stage2 else cap1
+    if not model or not stage_cap:
+        return None
+    protocol = settings.llm_escalation_protocol
+    disabled = model in settings.zone_a_disable_thinking_models
+    effort = settings.llm_escalation_reasoning_effort
+    if not protocol or model in slots or (protocol == "anthropic_messages" and disabled and effort):
+        raise AppError(
+            status_code=412, code="MODEL_POLICY_INVALID", message="升级模型配置无效或与现有模型重复"
+        )
+    window = _effective_budget(settings, model, stage2=stage2)
+    stage_fits = bool(
+        window
+        and (window.input_limit > 0 if stage2 else window.window > window.output + window.margin)
+    )
+    if not stage_fits:
+        raise AppError(
+            status_code=412, code="MODEL_WINDOW_UNKNOWN", message="升级模型缺少可用的模型预算"
+        )
+    gateway = _validate_approved_gateway(settings.llm_escalation_base_url or url, settings)
+    wire = max(65_536, 2 * window.response_byte_limit)
+    options = (
+        model,
+        protocol,
+        effort,
+        gateway,
+        settings.llm_escalation_auth_mode or "bearer",
+        settings.llm_escalation_anthropic_version,
+        settings.llm_escalation_thinking_mode,
+    )
+    limits = (disabled, wire, cap1, cap2)
+    identity = json.dumps(
+        (*options, window.version, disabled, wire, "stage2" if stage2 else "stage1", stage_cap),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return EscalationSpec(*options, window, *limits, sha256(identity.encode()).hexdigest())
+
+
 def lock_platform_config(db: Session, *, exclusive: bool) -> None:
     if db.get_bind().dialect.name == "postgresql":
         fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
@@ -89,7 +167,7 @@ def lock_platform_config(db: Session, *, exclusive: bool) -> None:
 
 
 def read_policy_snapshot(
-    db: Session, settings: Settings, *, lock_read: bool = False
+    db: Session, settings: Settings, *, lock_read: bool = False, stage2: bool | None = None
 ) -> VerificationPolicyData:
     if lock_read:
         lock_platform_config(db, exclusive=False)
@@ -105,11 +183,15 @@ def read_policy_snapshot(
         )
         is not None
     )
-    return build_verification_policy(cfg, cred_bound=bound, settings=settings)
+    return build_verification_policy(cfg, cred_bound=bound, settings=settings, stage2=stage2)
 
 
 def build_verification_policy(
-    cfg: PlatformModelConfig | None, *, cred_bound: bool, settings: Settings
+    cfg: PlatformModelConfig | None,
+    *,
+    cred_bound: bool,
+    settings: Settings,
+    stage2: bool | None = None,
 ) -> VerificationPolicyData:
     primary = (cfg.default_distill_model or "") if cfg else ""
     first = (cfg.default_verify_model or "") if cfg else ""
@@ -170,6 +252,26 @@ def build_verification_policy(
         disable_thinking,
         cred_bound,
     ]
+    if settings.escalation_enabled:
+        fingerprints = {}
+        stages = (stage2,) if stage2 is not None else (False, True)
+        for is_stage2 in stages:
+            label = "stage2" if is_stage2 else "stage1"
+            try:
+                spec = _escalation(
+                    settings,
+                    cfg.base_url if cfg else None,
+                    (primary, first, second),
+                    stage2=is_stage2,
+                )
+            except AppError as exc:
+                blockers.append(f"{label} {exc.message}")
+                fingerprints[label] = exc.code
+            else:
+                if spec:
+                    fingerprints[label] = spec.config_fingerprint
+        if fingerprints:
+            signature.append({"escalation-v1": fingerprints})
     return VerificationPolicyData(
         stage1_protocol=settings.stage1_verification_protocol,
         stage2_protocol=settings.stage2_verification_protocol,
@@ -248,6 +350,11 @@ def resolve_model_policy(
         verifiers = [spec("verifier_1", first or primary)]
         if protocol == "semantic_v2" and second:
             verifiers.append(spec("verifier_2", second))
+        escalation = (
+            _escalation(settings, url, (primary, first, second), stage2=stage2)
+            if protocol == "semantic_v2"
+            else None
+        )
         key = resolve_credential_secret(
             engine,
             settings,
@@ -270,7 +377,15 @@ def resolve_model_policy(
             if cred_row is not None
             else ""
         )
-        policy = build_verification_policy(cfg, cred_bound=True, settings=settings)
+        legacy_digest = ""
+        if escalation:
+            base = settings.model_copy(
+                update=dict(llm_escalation_stage1_task_cap=0, llm_escalation_stage2_run_cap=0)
+            )
+            legacy_digest = build_verification_policy(
+                cfg, cred_bound=True, settings=base, stage2=stage2
+            ).policy_digest
+        policy = build_verification_policy(cfg, cred_bound=True, settings=settings, stage2=stage2)
         quorum = policy.quorum_required if protocol == "semantic_v2" else 1
         return ResolvedModelPolicy(
             url,
@@ -282,4 +397,6 @@ def resolve_model_policy(
             protocol,
             policy.policy_digest,
             cred_fp,
+            escalation,
+            legacy_digest,
         )

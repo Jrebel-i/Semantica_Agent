@@ -22,9 +22,17 @@ import sqlglot
 from sqlglot import exp
 
 from semantica_agent.core.llm_protocol import (
+    PreparedLlmRequest,
     decode_response,
+    extract_raw_text_from_envelope,
+    extract_usage_from_envelope,
+    inspect_request,
+    is_policy_refusal_envelope,
+    is_truncated_envelope,
     normalize_endpoint_url,
+    parse_envelope_object,
     prepare_request,
+    safe_utf8_byte_len,
 )
 from semantica_agent.request_budget import ModelBudget
 from semantica_agent.semantic_audit.diagnostics import (
@@ -1019,6 +1027,7 @@ class HttpPlatformDualModelClient:
         anthropic_version: str | None = None,
         execution: dict | None = None,
         connection_factory=None,
+        prepared: PreparedLlmRequest | None = None,
     ) -> dict[str, Any]:
         if response_byte_limit is None:
             response_byte_limit = (
@@ -1034,24 +1043,48 @@ class HttpPlatformDualModelClient:
             )
         elif type(wire_limit) is not int or wire_limit < 0:
             raise ValueError("wire_limit must be a non-negative integer")
-        user_content = json.dumps(
-            dict(payload, **({"execution": execution} if execution is not None else {})),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        prepared = prepare_request(
-            protocol=protocol,
-            model=model,
-            system_prompt=system_prompt,
-            user_content=user_content,
-            max_output_tokens=budget.audit_output_limit if audit else budget.output,
-            reasoning_effort=reasoning_effort,
-            auth_mode=auth_mode,
-            anthropic_version=anthropic_version,
-            thinking_mode=thinking_mode,
-            disable_thinking=disable_thinking,
-            json_object_mode=protocol == "openai_chat",
-        )
+        expected_output = budget.audit_output_limit if audit else budget.output
+        effective_auth = auth_mode or "bearer"
+        if prepared is None:
+            user_content = json.dumps(
+                dict(payload, **({"execution": execution} if execution is not None else {})),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            prepared = prepare_request(
+                protocol=protocol,
+                model=model,
+                system_prompt=system_prompt,
+                user_content=user_content,
+                max_output_tokens=expected_output,
+                reasoning_effort=reasoning_effort,
+                auth_mode=effective_auth,
+                anthropic_version=anthropic_version,
+                thinking_mode=thinking_mode,
+                disable_thinking=disable_thinking,
+                json_object_mode=protocol == "openai_chat",
+            )
+        else:
+            expected_path = (
+                "/v1/messages"
+                if protocol == "anthropic_messages"
+                else ("/responses" if protocol == "openai_responses" else "/chat/completions")
+            )
+            info = inspect_request(protocol, prepared.body_bytes)
+            if (
+                prepared.protocol != protocol
+                or prepared.model != model
+                or prepared.endpoint_path != expected_path
+                or prepared.auth_mode != effective_auth
+                or prepared.max_output_tokens != expected_output
+                or prepared.reasoning_effort != reasoning_effort
+                or info["model"] != model
+                or info["max_output_tokens"] != expected_output
+                or info["reasoning_effort"] != reasoning_effort
+            ):
+                raise ValueError(
+                    "prepared request does not match protocol, model, auth, or output budget"
+                )
         (budget.check_audit if audit else budget.check)(prepared.body_bytes)
         endpoint = normalize_endpoint_url(base_url, prepared.endpoint_path)
         parsed = urlsplit(endpoint)
@@ -1087,6 +1120,24 @@ class HttpPlatformDualModelClient:
             )
             return {"reason": reason, "usage": usage or metrics}
 
+        def check_overrun(usage_dict: dict[str, int] | None, *, finish=None, content_bytes=None):
+            reported = extract_usage_metrics(
+                usage_dict,
+                finish_reason=finish,
+                wire_bytes=len(raw_bytes),
+                content_bytes=content_bytes,
+            )
+            if reported.get("completion_tokens", 0) > prepared.max_output_tokens or reported.get(
+                "prompt_tokens", 0
+            ) > len(prepared.body_bytes):
+                raise DualModelCallError(
+                    stage=stage,
+                    code="MODEL_USAGE_OVERRUN",
+                    diagnostic=report("usage_overrun", reported),
+                    message="网关报告的用量超过授权预留",
+                )
+            return reported
+
         try:
             with _protocol_deadline(conn, self._timeout):
                 conn.request("POST", parsed.path, prepared.body_bytes, headers=headers)
@@ -1094,11 +1145,25 @@ class HttpPlatformDualModelClient:
                     if response.status != 200:
                         raise DualModelCallError(
                             stage=stage,
-                            code="MIGRATION_MODEL_HTTP_ERROR",
+                            code="MIGRATION_MODEL_UNREACHABLE"
+                            if response.status == 408 or response.status >= 500
+                            else "MIGRATION_MODEL_HTTP_ERROR",
                             message=f"Platform model gateway HTTP {response.status} in {stage}",
                         )
                     raw_bytes = response.read(wire_limit + 1)
                     if len(raw_bytes) > wire_limit:
+                        check_overrun(
+                            extract_usage_from_envelope(
+                                protocol, raw_bytes, input_bound=len(prepared.body_bytes)
+                            )
+                        )
+                        if is_policy_refusal_envelope(protocol, raw_bytes):
+                            raise DualModelCallError(
+                                stage=stage,
+                                code="MIGRATION_MODEL_INVALID_RESPONSE",
+                                diagnostic=report("policy_refusal"),
+                                message=f"Platform model gateway refused completion during {stage}",
+                            )
                         raise DualModelCallError(
                             capacity_reason="wire_bytes",
                             diagnostic=report("output_limit:wire_bytes"),
@@ -1123,10 +1188,9 @@ class HttpPlatformDualModelClient:
                 "completion_tokens": decoded.output_tokens,
                 "reasoning_tokens": decoded.reasoning_tokens,
             }
-            metrics = extract_usage_metrics(
+            metrics = check_overrun(
                 usage,
-                finish_reason=decoded.finish_reason,
-                wire_bytes=decoded.wire_bytes,
+                finish=decoded.finish_reason,
                 content_bytes=decoded.content_bytes,
             )
             if decoded.content_bytes > response_byte_limit:
@@ -1137,7 +1201,7 @@ class HttpPlatformDualModelClient:
                     code="MIGRATION_MODEL_OUTPUT_LIMIT",
                     message="模型输出超过允许字节上限",
                 )
-            if decoded.truncated or decoded.output_tokens > prepared.max_output_tokens:
+            if decoded.truncated:
                 raise DualModelCallError(
                     capacity_reason="finish_length",
                     diagnostic=report("output_limit:finish_reason_length"),
@@ -1149,6 +1213,36 @@ class HttpPlatformDualModelClient:
         except DualModelCallError:
             raise
         except ValueError as exc:
+            check_overrun(
+                extract_usage_from_envelope(
+                    protocol, raw_bytes, input_bound=len(prepared.body_bytes)
+                )
+            )
+            if is_policy_refusal_envelope(protocol, raw_bytes):
+                raise DualModelCallError(
+                    stage=stage,
+                    code="MIGRATION_MODEL_INVALID_RESPONSE",
+                    diagnostic=report("policy_refusal"),
+                    message=f"Platform model gateway refused completion during {stage}",
+                ) from exc
+            if is_truncated_envelope(protocol, raw_bytes):
+                raise DualModelCallError(
+                    capacity_reason="finish_length",
+                    diagnostic=report("output_limit:finish_reason_length"),
+                    stage=stage,
+                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                    message="模型输出达到长度上限，未采纳不完整结果",
+                ) from exc
+            raw_text = extract_raw_text_from_envelope(protocol, raw_bytes)
+            raw_text_bytes = safe_utf8_byte_len(raw_text)
+            if raw_text_bytes is not None and raw_text_bytes > response_byte_limit:
+                raise DualModelCallError(
+                    capacity_reason="response_bytes",
+                    diagnostic=report("output_limit:content_bytes"),
+                    stage=stage,
+                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                    message="模型输出超过允许字节上限",
+                ) from exc
             raise DualModelCallError(
                 stage=stage,
                 code="MIGRATION_MODEL_INVALID_RESPONSE",
@@ -1202,14 +1296,19 @@ class HttpPlatformDualModelClient:
 
         def check_usage(usage, *, finish=None, content_bytes=None):
             reported = extract_usage_metrics(
-                usage, finish_reason=finish, wire_bytes=len(raw_bytes), content_bytes=content_bytes
+                usage,
+                finish_reason=finish,
+                wire_bytes=len(raw_bytes),
+                content_bytes=content_bytes,
             )
-            if reported.get("completion_tokens", 0) > max_tokens:
+            if reported.get("completion_tokens", 0) > max_tokens or (
+                semantic and reported.get("prompt_tokens", 0) > len(req_body)
+            ):
                 raise DualModelCallError(
                     stage=stage,
                     code="MODEL_USAGE_OVERRUN",
                     diagnostic=report("usage_overrun", reported),
-                    message="网关报告的输出用量超过授权预留",
+                    message="网关报告的用量超过授权预留",
                 )
             return reported
 
@@ -1236,12 +1335,18 @@ class HttpPlatformDualModelClient:
                 if semantic:
                     metrics = extract_usage_metrics(None, wire_bytes=len(raw_bytes))
                 if semantic and len(raw_bytes) > wire_limit:
-                    try:
-                        envelope = json.loads(raw_bytes.decode("utf-8"))
-                    except (ValueError, RecursionError):
-                        envelope = None
-                    if isinstance(envelope, dict):
-                        check_usage(envelope.get("usage"))
+                    check_usage(
+                        extract_usage_from_envelope(
+                            "openai_chat", raw_bytes, input_bound=len(req_body)
+                        )
+                    )
+                    if is_policy_refusal_envelope("openai_chat", raw_bytes):
+                        raise DualModelCallError(
+                            stage=stage,
+                            code="MIGRATION_MODEL_INVALID_RESPONSE",
+                            diagnostic=report("policy_refusal"),
+                            message=f"Platform model gateway refused completion during {stage}",
+                        )
                     raise DualModelCallError(
                         capacity_reason="wire_bytes",
                         diagnostic=report("output_limit:wire_bytes"),
@@ -1283,8 +1388,15 @@ class HttpPlatformDualModelClient:
             ) from exc
 
         try:
-            outer = json.loads(raw_resp)
+            outer = parse_envelope_object(raw_bytes) if semantic else json.loads(raw_resp)
             usage = outer.get("usage") or {}
+            normalized_usage = (
+                extract_usage_from_envelope("openai_chat", raw_bytes, input_bound=len(req_body))
+                if semantic
+                else None
+            )
+            if semantic:
+                metrics = check_usage(normalized_usage)
             choice = outer["choices"][0]
             finish = choice.get("finish_reason")
             limited = finish == "length"
@@ -1299,7 +1411,11 @@ class HttpPlatformDualModelClient:
                         content_bytes = len(content.encode("utf-8"))
                     except UnicodeEncodeError:
                         content_bytes = None
-                metrics = check_usage(usage, finish=finish, content_bytes=content_bytes)
+                metrics = check_usage(normalized_usage, finish=finish, content_bytes=content_bytes)
+                if is_policy_refusal_envelope("openai_chat", raw_bytes) or (
+                    isinstance(message, dict) and message.get("refusal") is not None
+                ):
+                    raise ValueError("Model refused completion")
             if limited:
                 raise DualModelCallError(
                     capacity_reason="finish_length" if semantic else None,

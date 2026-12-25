@@ -79,7 +79,7 @@ def prepare_request(
     if protocol == "openai_chat":
         body: dict[str, Any] = {
             "model": model,
-            "temperature": temperature,
+            **({"temperature": temperature} if reasoning_effort is None else {}),
             "max_tokens": max_output_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -265,7 +265,182 @@ def _safe_reasoning_value(usage: dict[str, Any], details_name: str) -> int:
         return 0
 
 
-def extract_usage_from_envelope(protocol: Protocol, raw_wire_bytes: bytes) -> dict[str, int] | None:
+def extract_raw_text_from_envelope(protocol: Protocol, raw_wire_bytes: bytes) -> str | None:
+    try:
+        body = _loads(raw_wire_bytes)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    if protocol == "openai_chat":
+        choices = body.get("choices")
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            return None
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            return None
+        if "role" in message and message.get("role") != "assistant":
+            return None
+        if message.get("refusal") is not None or message.get("function_call") is not None:
+            return None
+        tool_calls = message.get("tool_calls")
+        if tool_calls is not None and (not isinstance(tool_calls, list) or tool_calls):
+            return None
+        text = message.get("content")
+        return text if isinstance(text, str) and text else None
+    if protocol == "openai_responses":
+        output = body.get("output")
+        if not isinstance(output, list):
+            return None
+        chunks: list[str] = []
+        for item in output:
+            if not isinstance(item, dict):
+                return None
+            item_type = item.get("type")
+            if not isinstance(item_type, str) or item_type not in {"message", "reasoning"}:
+                return None
+            parts = item.get("content", [])
+            if not isinstance(parts, list):
+                return None
+            for part in parts:
+                if not isinstance(part, dict) or part.get("type") == "refusal":
+                    return None
+            if item_type != "message":
+                continue
+            if item.get("role") != "assistant":
+                return None
+            for part in parts:
+                if part.get("type") == "output_text":
+                    text = part.get("text")
+                    if not isinstance(text, str):
+                        return None
+                    chunks.append(text)
+        joined = "".join(chunks)
+        return joined or None
+    if protocol == "anthropic_messages":
+        if "role" in body and body.get("role") != "assistant":
+            return None
+        blocks = body.get("content")
+        if not isinstance(blocks, list):
+            return None
+        chunks = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                return None
+            block_type = block.get("type")
+            if not isinstance(block_type, str) or block_type not in {
+                "text",
+                "thinking",
+                "redacted_thinking",
+            }:
+                return None
+            if block_type == "text":
+                text = block.get("text")
+                if not isinstance(text, str):
+                    return None
+                chunks.append(text)
+        joined = "".join(chunks)
+        return joined or None
+    return None
+
+
+def safe_utf8_byte_len(text: Any) -> int | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+
+
+def parse_envelope_object(raw_wire_bytes: bytes) -> dict[str, Any]:
+    body = _loads(raw_wire_bytes)
+    if not isinstance(body, dict):
+        raise ValueError("response must be an object")
+    return body
+
+
+def is_truncated_envelope(protocol: Protocol, raw_wire_bytes: bytes) -> bool:
+    try:
+        body = _loads(raw_wire_bytes)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    if protocol == "openai_chat":
+        choices = body.get("choices")
+        return (
+            isinstance(choices, list)
+            and len(choices) == 1
+            and isinstance(choices[0], dict)
+            and choices[0].get("finish_reason") == "length"
+        )
+    if protocol == "openai_responses":
+        details = body.get("incomplete_details")
+        return (
+            body.get("status") == "incomplete"
+            and isinstance(details, dict)
+            and details.get("reason") == "max_output_tokens"
+        )
+    if protocol == "anthropic_messages":
+        return body.get("stop_reason") == "max_tokens"
+    return False
+
+
+def is_policy_refusal_envelope(protocol: Protocol, raw_wire_bytes: bytes) -> bool:
+    try:
+        body = _loads(raw_wire_bytes)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(body, dict):
+        return False
+    if protocol == "openai_chat":
+        choices = body.get("choices")
+        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+            choice = choices[0]
+            finish_reason = choice.get("finish_reason")
+            if isinstance(finish_reason, str) and finish_reason in {"content_filter", "refusal"}:
+                return True
+            message = choice.get("message")
+            if isinstance(message, dict) and message.get("refusal") is not None:
+                return True
+        return False
+    if protocol == "openai_responses":
+        details = body.get("incomplete_details")
+        if (
+            body.get("status") == "incomplete"
+            and isinstance(details, dict)
+            and details.get("reason") == "content_filter"
+        ):
+            return True
+        output = body.get("output")
+        if isinstance(output, list):
+            for item in output:
+                if isinstance(item, dict) and isinstance(item.get("content"), list):
+                    if any(
+                        isinstance(part, dict) and part.get("type") == "refusal"
+                        for part in item["content"]
+                    ):
+                        return True
+        return False
+    if protocol == "anthropic_messages":
+        return body.get("stop_reason") == "refusal"
+    return False
+
+
+def _optional_usage_value(usage: dict[str, Any], *names: str) -> int | None:
+    for name in names:
+        if name in usage:
+            value = usage[name]
+            if type(value) is int and value >= 0:
+                return value
+            return None
+    return None
+
+
+def extract_usage_from_envelope(
+    protocol: Protocol, raw_wire_bytes: bytes, *, input_bound: int | None = None
+) -> dict[str, int] | None:
     try:
         body = _loads(raw_wire_bytes)
     except (UnicodeDecodeError, ValueError):
@@ -275,36 +450,48 @@ def extract_usage_from_envelope(protocol: Protocol, raw_wire_bytes: bytes) -> di
     usage = body.get("usage")
     if not isinstance(usage, dict):
         return None
-    try:
-        if protocol == "openai_chat":
-            return {
-                "prompt_tokens": _usage_value(usage, "prompt_tokens", "input_tokens"),
-                "completion_tokens": _usage_value(usage, "completion_tokens", "output_tokens"),
-                "reasoning_tokens": _safe_reasoning_value(usage, "completion_tokens_details"),
-            }
-        if protocol == "openai_responses":
-            return {
-                "prompt_tokens": _usage_value(usage, "input_tokens"),
-                "completion_tokens": _usage_value(usage, "output_tokens"),
-                "reasoning_tokens": _safe_reasoning_value(usage, "output_tokens_details"),
-            }
-        if protocol == "anthropic_messages":
-            input_tokens = sum(
-                _usage_value(usage, name)
-                for name in (
-                    "input_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                )
-            )
-            return {
-                "prompt_tokens": input_tokens,
-                "completion_tokens": _usage_value(usage, "output_tokens"),
-                "reasoning_tokens": _safe_reasoning_value(usage, "output_tokens_details"),
-            }
-    except ValueError:
+    if protocol == "openai_chat":
+        prompt = _optional_usage_value(usage, "prompt_tokens", "input_tokens")
+        completion = _optional_usage_value(usage, "completion_tokens", "output_tokens")
+        reasoning = _safe_reasoning_value(usage, "completion_tokens_details")
+    elif protocol == "openai_responses":
+        prompt = _optional_usage_value(usage, "input_tokens")
+        completion = _optional_usage_value(usage, "output_tokens")
+        reasoning = _safe_reasoning_value(usage, "output_tokens_details")
+    elif protocol == "anthropic_messages":
+        input_keys = (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        )
+        input_incomplete = not (
+            type(usage.get("input_tokens")) is int and usage["input_tokens"] >= 0
+        ) or any(
+            name in usage and not (type(usage[name]) is int and usage[name] >= 0)
+            for name in ("cache_creation_input_tokens", "cache_read_input_tokens")
+        )
+        parts = [_optional_usage_value(usage, name) for name in input_keys]
+        valid_parts = [v for v in parts if v is not None]
+        if valid_parts:
+            valid_sum = sum(valid_parts)
+            if not input_incomplete or (input_bound is not None and valid_sum > input_bound):
+                prompt = valid_sum
+            else:
+                prompt = None
+        else:
+            prompt = None
+        completion = _optional_usage_value(usage, "output_tokens")
+        reasoning = _safe_reasoning_value(usage, "output_tokens_details")
+    else:
         return None
-    return None
+    recovered: dict[str, int] = {}
+    if prompt is not None:
+        recovered["prompt_tokens"] = prompt
+    if completion is not None:
+        recovered["completion_tokens"] = completion
+    if recovered:
+        recovered["reasoning_tokens"] = reasoning
+    return recovered or None
 
 
 def decode_response(protocol: Protocol, raw_wire_bytes: bytes) -> DecodedLlmResponse:
@@ -313,7 +500,7 @@ def decode_response(protocol: Protocol, raw_wire_bytes: bytes) -> DecodedLlmResp
         raise ValueError("response must be an object")
     if protocol == "openai_chat":
         choices = body.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise ValueError("chat choices missing")
         choice = choices[0]
         finish = choice.get("finish_reason")
@@ -437,6 +624,12 @@ def decode_response(protocol: Protocol, raw_wire_bytes: bytes) -> DecodedLlmResp
     if not truncated and not text:
         raise ValueError("messages response has no text")
     usage = body.get("usage")
+    if (
+        isinstance(usage, dict)
+        and "input_tokens" not in usage
+        and ("cache_creation_input_tokens" in usage or "cache_read_input_tokens" in usage)
+    ):
+        raise ValueError("messages usage missing input_tokens")
     input_tokens = sum(
         _usage_value(usage, name)
         for name in (

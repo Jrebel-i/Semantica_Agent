@@ -279,7 +279,7 @@ def _preview_with_candidates(engine, settings, pid, user, scope):
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
         linked(db, pid, scope, frozen, user)
         count, targets, had_candidates = _select_targets(db, pid, scope, docs, frozen)
-        policy = read_policy_snapshot(db, settings, lock_read=True)
+        policy = read_policy_snapshot(db, settings, lock_read=True, stage2=True)
     signature = digest(
         [
             user,
@@ -371,7 +371,10 @@ def start(engine, settings, pid, user, body):
         proposal = linked(db, pid, body, frozen, user)
         if select_targets(db, pid, body, docs, frozen) != (info.target_documents, targets):
             raise conflict()
-        if read_policy_snapshot(db, settings, lock_read=True).policy_digest != policy_digest:
+        if (
+            read_policy_snapshot(db, settings, lock_read=True, stage2=True).policy_digest
+            != policy_digest
+        ):
             raise conflict()
         ledger.require_new_verification_policy(settings)
         task = Task(

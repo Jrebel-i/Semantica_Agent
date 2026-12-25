@@ -410,8 +410,14 @@ def plan_digest_v3(
             for n, p in enumerate(pieces, 1)
         ],
     )
+    legacy_policy_digest = getattr(policy, "legacy_policy_digest", "")
+    if legacy_replacement and legacy_policy_digest:
+        identity["policy_digest"] = legacy_policy_digest
     if not legacy_replacement:
         identity["behavior"] = STAGE1_BEHAVIORAL_REVISION
+        escalation = getattr(policy, "escalation", None)
+        if escalation and escalation.stage1_task_cap:
+            identity["escalation"] = escalation.config_fingerprint
     return sha256(canonical_bytes(identity)).hexdigest()
 
 
@@ -1514,6 +1520,15 @@ class Runner:
 
         def validate_reply(answer):
             nonlocal validated
+            if (
+                getattr(self.policy, "escalation", None)
+                and not self.is_legacy_replacement
+                and self.policy.key
+                and self.policy.key in json.dumps(answer, ensure_ascii=False)
+            ):
+                raise DualModelCallError(
+                    stage=stage, code="MODEL_POLICY_INVALID", message="模型响应包含受限内容"
+                )
             validated = validate(answer)
 
         knowledge = patch_schema is KnowledgeRepairWireV3 or (
@@ -1522,7 +1537,7 @@ class Runner:
         )
         before_tokens = len(self.rejected_tokens)
 
-        def prepare_request(retry_reason=None):
+        def current_request(retry_reason=None):
             current, request_digest, verify = (
                 rebuild() if len(self.rejected_tokens) != before_tokens else request
             )
@@ -1596,6 +1611,10 @@ class Runner:
                     legacy=self.is_legacy_replacement,
                 )
 
+            return current, request_digest, verify
+
+        def prepare_request(retry_reason=None):
+            current, request_digest, verify = current_request(retry_reason)
             return (
                 request_digest,
                 verify,
@@ -1624,6 +1643,64 @@ class Runner:
                 options["tokens_state"] = self.rejected_tokens
                 options["blocked_state"] = self.blocked_sources
             options["prepare_request"] = prepare_request
+            esc = getattr(self.policy, "escalation", None)
+            if (
+                esc
+                and esc.stage1_task_cap
+                and model.role == "primary"
+                and stage.startswith(("extract", "repair"))
+                and not self.is_legacy_replacement
+            ):
+
+                def prepare_escalation(retry_reason=None):
+                    current, _, _ = current_request(retry_reason)
+                    payload = current["payload"]
+                    execution = current.get("execution")
+                    content = (
+                        dict(payload, execution=execution) if execution is not None else payload
+                    )
+                    prepared = esc.prepare(
+                        current["system_prompt"],
+                        json.dumps(content, ensure_ascii=False, separators=(",", ":")),
+                        esc.window.output,
+                    )
+                    body = prepared.body_bytes
+
+                    def check_window():
+                        try:
+                            esc.window.check(body)
+                        except BudgetError as exc:
+                            raise DualModelCallError(
+                                stage=stage, code="MODEL_WINDOW_EXCEEDED", message=str(exc)
+                            ) from exc
+
+                    def dispatch(call_id):
+                        return self.client.call_protocol_stage(
+                            stage=stage,
+                            call_id=call_id,
+                            base_url=esc.base_url,
+                            api_key=self.policy.key,
+                            protocol=esc.protocol,
+                            model=esc.model,
+                            budget=esc.window,
+                            disable_thinking=esc.disable_thinking,
+                            audit=False,
+                            system_prompt=current["system_prompt"],
+                            payload=payload,
+                            execution=execution,
+                            wire_limit=esc.wire_limit,
+                            response_byte_limit=esc.window.response_byte_limit,
+                            reasoning_effort=esc.reasoning_effort,
+                            auth_mode=esc.auth_mode,
+                            thinking_mode=esc.thinking_mode,
+                            anthropic_version=esc.anthropic_version,
+                            prepared=prepared,
+                        )
+
+                    check_window()
+                    return sha256(body).hexdigest(), check_window, dispatch, len(body)
+
+                options.update(prepare_escalation=prepare_escalation, escalation_spec=esc)
             options["node_call"] = NodeCall(
                 node,
                 model.window.audit_output_reserve if params["audit"] else model.window.output,
@@ -3798,7 +3875,9 @@ def finish_semantic(
     models = [v.model for v in policy.verifiers]
     receipt = dict(
         protocol=protocol,
-        policy_digest=policy.policy_digest,
+        policy_digest=(getattr(policy, "legacy_policy_digest", "") or policy.policy_digest)
+        if runner.is_legacy_replacement
+        else policy.policy_digest,
         primary_model=policy.primary.model,
         verifier_models=models,
         quorum_required=policy.quorum,

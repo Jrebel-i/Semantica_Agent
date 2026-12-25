@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
+from semantica_agent.core import llm_protocol
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.operations.model_policy import (
     ResolvedModelPolicy,
@@ -141,8 +142,13 @@ def request_id(run_id, token, stage):
 
 
 InvalidResponse = synthesis.InvalidResponse
+PolicyRejectionResponse = investigation.PolicyRejectionResponse
 ResponseBudgetError = synthesis.ResponseBudgetError
 PreDispatchError = synthesis.PreDispatchError
+
+
+class SensitiveResponse(PolicyRejectionResponse):
+    pass
 
 
 class PreDispatchAppError(Exception):
@@ -174,6 +180,7 @@ class Calls:
         if (
             self.models != _platforms(current)
             or self.policy.protocol_version != current.protocol_version
+            or self.policy.escalation != current.escalation
             or (
                 self.policy.protocol_version == "semantic_v2"
                 and self.policy.policy_digest != current.policy_digest
@@ -193,8 +200,29 @@ class Calls:
             authorize(db, live, self.settings, self.job)
         self.check_policy()
 
-    def preflight_request(self, model, stage, request):
+    def preflight_request(self, model, stage, request, *, escalation=None):
         self.check()
+        if escalation is not None:
+            window = escalation.window
+            try:
+                info = llm_protocol.inspect_request(escalation.protocol, request)
+                if (
+                    escalation != self.policy.escalation
+                    or stage not in {"extract", "repair"}
+                    or model != self.models[0]
+                    or info["model"] != escalation.model
+                    or info["max_output_tokens"] != window.output_reserve
+                    or info["reasoning_effort"] != escalation.reasoning_effort
+                ):
+                    raise ValueError
+                investigation._check_data(json.loads(info["user_content"]), self.policy.key)
+            except ValueError as exc:
+                raise BudgetError("请求与升级模型配置不一致") from exc
+            return (
+                window.check_synthesis(request),
+                window.output_reserve,
+                window.response_byte_limit,
+            )
         window = model.window
         if stage.startswith(("inv_", "audit_", "red_audit_")) and window.configured_audit:
             length = len(request)
@@ -264,11 +292,17 @@ class Calls:
         metrics=None,
         split_capacity: bool = False,
         harvest=None,
+        escalation=None,
     ):
         from semantica_agent.core.errors import AppError
 
         try:
-            length, reserve, byte_limit = self.preflight_request(model, stage, request)
+            if escalation is None:
+                length, reserve, byte_limit = self.preflight_request(model, stage, request)
+            else:
+                length, reserve, byte_limit = self.preflight_request(
+                    model, stage, request, escalation=escalation
+                )
         except BudgetError as exc:
             raise PreDispatchError(str(exc)) from exc
         except AppError as exc:
@@ -304,22 +338,35 @@ class Calls:
                     dispatched = True
                     self.dispatched = True
                     semantic = self.policy.protocol_version == "semantic_v2"
-                    response = (
-                        self.client
-                        or investigation.HttpInvestigator(
-                            attempt,
-                            wire_limit=model.wire_limit,
-                            **(dict(harvest=harvest) if harvest is not None else {}),
-                            **(dict(split_capacity=True) if split_capacity else {}),
-                            **(dict(semantic=True, metrics=metrics) if semantic else {}),
-                        )
-                    ).complete(
-                        base_url=model.url,
-                        model=model.model,
-                        api_key=model.key,
-                        request=request,
-                        timeout=timeout,
+                    client = self.client or investigation.HttpInvestigator(
+                        attempt,
+                        wire_limit=(escalation or model).wire_limit,
+                        **(dict(harvest=harvest) if harvest is not None else {}),
+                        **(dict(split_capacity=True) if split_capacity else {}),
+                        **(dict(semantic=True, metrics=metrics) if semantic else {}),
                     )
+                    if self.client is None and not escalation:
+                        client._response_byte_limit = byte_limit
+                    if escalation:
+                        response = client.complete_protocol(
+                            base_url=escalation.base_url,
+                            protocol=escalation.protocol,
+                            model=escalation.model,
+                            api_key=self.policy.key,
+                            request=request,
+                            timeout=timeout,
+                            auth_mode=escalation.auth_mode,
+                            anthropic_version=escalation.anthropic_version,
+                            response_byte_limit=byte_limit,
+                        )
+                    else:
+                        response = client.complete(
+                            base_url=model.url,
+                            model=model.model,
+                            api_key=model.key,
+                            request=request,
+                            timeout=timeout,
+                        )
                     received = True
                     if metrics is not None and isinstance(response, synthesis.Answer):
                         metrics.update(extract_usage_metrics(response.usage))
@@ -331,9 +378,14 @@ class Calls:
                             if split_capacity:
                                 raise synthesis.OutputCapacityError("content_bytes")
                             raise BudgetError("模型响应超过配置的字节上限")
-                        investigation._check_data(response, model.key)
+                        try:
+                            investigation._check_data(response, model.key)
+                        except ValueError as exc:
+                            if self.policy.escalation:
+                                raise SensitiveResponse("模型响应包含受限内容") from exc
+                            raise
                         ledger.left()
-                    except synthesis.OutputCapacityError:
+                    except (synthesis.OutputCapacityError, SensitiveResponse):
                         raise
                     except (BudgetError, TimeoutError) as exc:
                         raise ResponseBudgetError(str(exc)) from exc

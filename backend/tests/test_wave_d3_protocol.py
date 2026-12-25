@@ -32,6 +32,8 @@ def test_openai_chat_json_object_mode_and_round_trip():
     )
     body = json.loads(prepared.body_bytes)
     assert prepared.endpoint_path == "/chat/completions"
+    assert "temperature" not in body
+    assert json.loads(prepared_json.body_bytes)["temperature"] == 0.0
     assert "response_format" not in body
     assert body["messages"] == [
         {"role": "system", "content": "system"},
