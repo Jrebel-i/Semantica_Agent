@@ -749,7 +749,9 @@ class Gateway(WireGateway):
         self.calls.append((model, name, payload))
         if name == "InventoryWireV3":
             assert set(payload) == {"target", "sources"}
-            assert all(set(s) == {"id", "rows"} for s in payload["sources"])
+            assert all(
+                {"id", "rows"} <= set(s) <= {"id", "rows", "literals"} for s in payload["sources"]
+            )
             return dict(
                 inventories=[
                     dict(
@@ -2024,7 +2026,7 @@ def test_verified_paraphrases_merge_all_origins(kb, dual):
     gateway = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
     assert done.phase == "merged", (done.blocker, gateway.calls)
-    assert done.config["rules"] == "semantic-v13" and done.config["protocol"] == "verify-v3"
+    assert done.config["rules"] == "semantic-v14" and done.config["protocol"] == "verify-v3"
     assert len(done.config["models"]) == 2 + dual
     with Session(engine) as db:
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
