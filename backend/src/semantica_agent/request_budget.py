@@ -33,6 +33,7 @@ class ModelBudget(BaseModel):
     audit_output: PositiveInt | None = None
     audit_response_bytes: PositiveInt | None = None
     audit_target_input: PositiveInt | None = None
+    omit_temperature: bool = False
 
     @model_validator(mode="after")
     def validate_synthesis_limits(self):
@@ -110,13 +111,18 @@ class ModelBudget(BaseModel):
     @property
     def version(self) -> str:
         fields = {"window", "output", "margin", "target_input"}
+        if self.omit_temperature:
+            fields.add("omit_temperature")
         if self.configured_audit:
             policy = (
                 f"s16-v3:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
                 f"{self.response_byte_limit}:{self.reduce_payload_limit}:"
                 f"{self.audit_input_limit}:{self.audit_output_reserve}:{self.audit_response_byte_limit}:"
             )
-            return sha256((policy + self.model_dump_json()).encode()).hexdigest()
+            dump = self.model_dump_json(
+                exclude=None if self.omit_temperature else {"omit_temperature"}
+            )
+            return sha256((policy + dump).encode()).hexdigest()
         if self.configured_synthesis:
             fields.update(
                 {"synthesis_output", "synthesis_response_bytes", "synthesis_reduce_bytes"}

@@ -120,6 +120,18 @@ def test_stage1_dispatch(env, stage, protocol, code):
     policy = enable(env, protocol)
     calls = fail_primary(env, stage, code)
     task, _ = run(env, "# Source A\n# Source B")
+    if stage == "repair":
+        assert calls == [FALLBACK]
+        assert task["stage"] == "staged_candidate", task
+        records = rows(env)
+        assert {r.model_name for r in records if r.stage.startswith("audit")} == set(MODELS[1:])
+        (c,) = [r for r in records if r.stage.startswith(stage)]
+        data = json.loads(c.response_json)
+        assert data["parent_call_id"] == "direct_repair" and data["tier"] == "escalation"
+        assert data["kind"] == "success" and c.model_name == FALLBACK
+        assert data["accounting"]["output_reserved"] == 4096
+        assert all(policy.key not in r.response_json for r in records)
+        return
     assert calls == [MODELS[0], MODELS[0], FALLBACK]
     assert task["stage"] == "staged_candidate", task
     records = rows(env)
@@ -318,8 +330,7 @@ def test_stage1_real_http_client_request_identity_and_repair_correction(env, mon
     assert wire["body"]["max_tokens"] == 4096
     user_payload = json.loads(wire["body"]["messages"][-1]["content"])
     if stage == "repair":
-        assert user_payload["correction"]["version"] == "repair-retry-v1"
-        assert user_payload["correction"]["required_target_ids"]
+        assert "targets" in user_payload
     rec = next(r for r in rows(env) if r.model_name == FALLBACK)
     saved = json.loads(rec.response_json)
     assert rec.request_sha256 == sha256(raw_body).hexdigest()

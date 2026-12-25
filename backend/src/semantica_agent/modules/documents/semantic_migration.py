@@ -114,7 +114,7 @@ _SINGLE_LINE_GUIDANCE = (
     "A ref may identify a server-registered verbatim excerpt."
 )
 _WAREHOUSE_EXTRACT_GUIDANCE = (
-    "Extraction separates plain business descriptions from proposed physical mappings.\n"
+    "Preserve supported terminology, identifiers, and expressions faithfully from the source.\n"
     "Emit proposed_table_ref, proposed_column or proposed_predicate only when the\n"
     "candidate's frozen evidence directly owns that proposed mapping.\n"
     "Put structured conditions and exceptions in their typed fields.\n"
@@ -174,6 +174,8 @@ Link every COVERED obligation to at least one supplied claim identifier;
 if no supplied claim covers an obligation, mark it MISSING and do not
 return PASS.
 Accept equivalent wording and equivalent decomposition.
+Do not report PHYSICAL_LEAK for supported table names, column names, or
+SQL expressions present in the source.
 Report omitted, changed, unsupported or incorrectly classified meaning.
 Identify supporting evidence using supplied pointers.
 Use a repairable verdict only when the source supports a correction.

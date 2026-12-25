@@ -44,7 +44,7 @@ from .synthesis_preview import (
     prepare_preview,
     span_tuple,
 )
-from .target_triage import _contains_physical_token, is_safe_public_label
+from .target_triage import is_safe_public_label
 from .topic_evidence import SourceSpan, freeze_topics
 from .usecases import (
     CreateProposalRequest,
@@ -791,8 +791,7 @@ def materialize(db, run, *, settings, user_id):
     offending = []
     for peer_run in planning_runs:
         needs_label = bool(
-            _contains_physical_token(peer_run.target)
-            or validate_public_content(peer_run.target, restricted_identifiers=restricted)
+            validate_public_content(peer_run.target, restricted_identifiers=restricted)
         )
         peer_claims = claims_by_target.get(peer_run.target, ())
         if not needs_label:

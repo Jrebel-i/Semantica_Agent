@@ -10,8 +10,7 @@ from .public_text import (
     _CALENDAR_DATE,
     _HYPHEN_CODE,
     has_sensitive_content,
-    unsafe_business_formula,
-    unsafe_public_text,
+    has_unsafe_source_scalar,
 )
 
 _COMPARISON = re.compile(
@@ -446,20 +445,11 @@ def physical_identifiers(item):
 def validate_public_content(
     values, *, restricted_identifiers=(), allow_business_equation: bool = False
 ) -> list[str]:
-    restricted = {
-        unicodedata.normalize("NFKC", name).casefold() for name in restricted_identifiers if name
-    }
     errors = set()
     for value in _strings(values):
         normalized = unicodedata.normalize("NFKC", value)
         if has_sensitive_content(normalized):
             errors.add("SENSITIVE_CONTENT")
-        unsafe = (
-            unsafe_business_formula(value) if allow_business_equation else unsafe_public_text(value)
-        )
-        if unsafe or any(
-            re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", normalized.casefold())
-            for name in restricted
-        ):
+        if has_unsafe_source_scalar(normalized):
             errors.add("PHYSICAL_LEAK")
     return sorted(errors)

@@ -793,7 +793,7 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
         instruction = instruction.removesuffix(RULES) + rule
     body = {
         "model": model,
-        "temperature": 0,
+        **({} if budget.omit_temperature else {"temperature": 0}),
         "max_tokens": budget.output,
         "messages": [
             {"role": "system", "content": instruction + guidance},
@@ -860,7 +860,7 @@ def serialize_semantic_request(
         payload = dict(payload, execution=execution)
     body = dict(
         model=model,
-        temperature=0,
+        **({} if budget.omit_temperature else {"temperature": 0}),
         max_tokens=budget.audit_output_limit if audit else budget.output,
         response_format={"type": "json_object"},
         messages=[

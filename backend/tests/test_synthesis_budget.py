@@ -149,7 +149,7 @@ def test_opt_in_synthesis_profile_preserves_legacy_version_and_validates_bounds(
         == hashlib.sha256(
             (
                 "s16-v3:utf8_bytes:64000:16000:131072:48000:9000:1024:12000:"
-                + audit.model_dump_json()
+                + audit.model_dump_json(exclude={"omit_temperature"})
             ).encode()
         ).hexdigest()
     )
@@ -174,3 +174,36 @@ def test_opt_in_synthesis_profile_preserves_legacy_version_and_validates_bounds(
         ModelBudget(window=200000, output=65536, margin=1000, synthesis_response_bytes=1_048_577)
     with pytest.raises(ValueError):
         ModelBudget(window=200000, output=65536, margin=1000, synthesis_reduce_bytes=64_001)
+
+
+def test_omit_temperature_budget_and_serialization():
+    import json
+
+    from semantica_agent.modules.distillation import synthesis
+    from semantica_agent.modules.documents.migrator import (
+        serialize_request,
+        serialize_semantic_request,
+    )
+
+    base = ModelBudget(window=200000, output=32000, margin=8192)
+    omitted = ModelBudget(window=200000, output=32000, margin=8192, omit_temperature=True)
+    assert base.version != omitted.version
+
+    s1_base = json.loads(
+        serialize_semantic_request(
+            model="model-a", budget=base, system_prompt="sys", payload={"k": 1}
+        )
+    )
+    s1_omitted = json.loads(
+        serialize_semantic_request(
+            model="model-a", budget=omitted, system_prompt="sys", payload={"k": 1}
+        )
+    )
+    assert s1_base["temperature"] == 0 and "temperature" not in s1_omitted
+
+    legacy_omitted = json.loads(serialize_request("generate", "model-a", omitted, lines=[]))
+    assert "temperature" not in legacy_omitted
+
+    s2_base = json.loads(synthesis.serialize(base, "model-a", "sys", {"k": 1}))
+    s2_omitted = json.loads(synthesis.serialize(omitted, "model-a", "sys", {"k": 1}))
+    assert s2_base["temperature"] == 0 and "temperature" not in s2_omitted

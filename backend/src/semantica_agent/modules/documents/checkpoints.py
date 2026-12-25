@@ -519,6 +519,10 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
             fallback
             and (
                 not data.get("parent_call_id")
+                or (
+                    data.get("parent_call_id") == "direct_repair"
+                    and not row.stage.startswith("repair")
+                )
                 or data["kind"] not in {"success", "sent", "split", "terminal"}
             )
         )
@@ -1676,17 +1680,27 @@ class Checkpoints:
                 ):
                     continue
                 fallback = data.get("tier") == "escalation"
-                if fallback != bool(pending):
+                direct_repair = (
+                    fallback
+                    and not pending
+                    and not retry_chain
+                    and row.stage.startswith("repair")
+                    and data.get("parent_call_id") == "direct_repair"
+                    and escalation_spec is not None
+                )
+                if fallback != (bool(pending) or direct_repair):
                     raise ValueError("INVALID_PARENT")
                 reason = retry_reasons.get(data["task_attempt"])
                 if fallback:
                     try:
                         reservation, check, _ = prepare_request(
-                            retry_reason=pending_reason, parent=pending
+                            retry_reason=reason if direct_repair else pending_reason,
+                            parent="direct_repair" if direct_repair else pending,
                         )
                     except DualModelCallError as exc:
                         raise ValueError("INVALID_ESCALATION_REQUEST") from exc
-                    pending = None
+                    if not direct_repair:
+                        pending = None
                 else:
                     reservation, check, _ = _prepare_with_retry_reason(prepare_request, reason)
                 if (
@@ -1944,9 +1958,31 @@ class Checkpoints:
         if pending:
             reservation, check, _ = prepare_request(retry_reason=pending_reason, parent=pending)
         else:
-            reservation, check, _ = _prepare_with_retry_reason(
-                prepare_request, retry_reasons.get(self.attempt)
-            )
+            direct_entry = None
+            if (
+                not retry_chain
+                and stage.startswith("repair")
+                and role == "primary"
+                and escalation_spec
+                and escalation_spec.stage1_task_cap > 0
+                and self._can_escalate(
+                    session,
+                    {"node_digest": node_digest(self.digest, node_call.node)},
+                    escalation_spec.stage1_task_cap,
+                    None,
+                )
+            ):
+                direct_entry = prepare_request(
+                    defer_error=True,
+                    retry_reason=retry_reasons.get(self.attempt),
+                    parent="direct_repair",
+                )
+            if direct_entry is not None:
+                reservation, check, _ = direct_entry
+            else:
+                reservation, check, _ = _prepare_with_retry_reason(
+                    prepare_request, retry_reasons.get(self.attempt)
+                )
         check()
         charges.charge(reservation["accounting"], stage, number)
         if not charges.fits(self.limits):
@@ -2251,6 +2287,13 @@ class Checkpoints:
                                 reasons[data["task_attempt"]] = reason
                             if prepare(defer_error=True, retry_reason=reason) is None:
                                 get_children()
+                if (
+                    stage.startswith("repair")
+                    and role == "primary"
+                    and prepare_escalation
+                    and escalation_spec
+                ):
+                    prepare(defer_error=True, parent="direct_repair")
             finally:
                 if tokens_state is not None and snapshot is not None:
                     tokens_state[:] = snapshot
@@ -2260,6 +2303,7 @@ class Checkpoints:
         prewarm()
 
         while True:
+            selected_reason = selected_parent = None
             prepare(defer_error=True)
             if tokens_state is not None:
                 del tokens_state[initial:]
@@ -2282,7 +2326,7 @@ class Checkpoints:
                         tokens_state,
                         blocked_state,
                         prior_retries,
-                        escalation_spec,
+                        escalation_spec if prepare_escalation else None,
                     )
                     if cached is None:
                         reservation, _, call = locked_prepare(

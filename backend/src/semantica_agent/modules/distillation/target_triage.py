@@ -254,7 +254,6 @@ def is_safe_public_label(target: str, label: str | None, *, restricted: Iterable
     return bool(
         value
         and value.casefold() != target_value.casefold()
-        and not _contains_physical_token(value)
         and not validate_public_content(value, restricted_identifiers=restricted)
     )
 

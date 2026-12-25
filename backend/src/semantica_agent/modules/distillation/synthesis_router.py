@@ -24,7 +24,7 @@ from .synthesis_control import (
     control,
     visible_phase,
 )
-from .target_triage import _contains_physical_token, is_safe_public_label
+from .target_triage import is_safe_public_label
 
 router = APIRouter(tags=["distillation"])
 ROOT = "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}"
@@ -225,9 +225,7 @@ def _public_target(db, run, *, restricted=None):
                 and is_safe_public_label(run.target, label, restricted=restricted)
             ):
                 return label
-    if _contains_physical_token(run.target) or validate_public_content(
-        run.target, restricted_identifiers=restricted
-    ):
+    if validate_public_content(run.target, restricted_identifiers=restricted):
         return "待核实业务名称"
     return run.target
 

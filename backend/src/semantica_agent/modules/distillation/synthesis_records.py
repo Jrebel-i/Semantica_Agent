@@ -439,6 +439,13 @@ def _validate_record_receipts(
                 raise invalid()
             used += 1
             pending_parent = None
+        elif (
+            stage == "repair"
+            and attempt.get("tier") == "escalation"
+            and attempt.get("parent_request") == "direct_repair"
+            and not any(a.get("version") == attempt.get("version") for a in attempts[:index])
+        ):
+            used += 1
         elif "tier" in attempt or "parent_request" in attempt:
             raise invalid()
         if (
@@ -1206,6 +1213,7 @@ class Journal:
         can_inherit: Callable[[dict], bool] | None = None,
         node_spec=None,
         fallback_request=None,
+        fallback_fits=False,
         **metadata,
     ):
         stage = key[1]
@@ -1412,6 +1420,22 @@ class Journal:
                         **metadata,
                     )
                     db.add(row)
+                if (
+                    not dispatch
+                    and node_spec
+                    and stage == "repair"
+                    and metadata.get("role") == "primary"
+                    and esc
+                    and fallback_request is not None
+                    and fallback_fits
+                    and not any(a.get("version") == run.version for a in row.attempts)
+                    and self._run_escalation_count(db, run, limit=esc.stage2_run_cap)
+                    < esc.stage2_run_cap
+                ):
+                    count_map_batch = False
+                    dispatch = self._fallback_fields(
+                        esc, fallback_request, {"request": "direct_repair"}
+                    )
                 if count_map_batch:
                     with self._state_lock:
                         if self.remaining <= 0:
@@ -1472,6 +1496,21 @@ class Journal:
                     raise invalid()
                 versions.add(attempt.get("version"))
                 parent = None
+            elif (
+                attempt.get("tier") == "escalation"
+                and row.stage == "repair"
+                and attempt.get("parent_request") == "direct_repair"
+            ):
+                if not esc or request is None:
+                    raise invalid()
+                expected = self._fallback_fields(esc, request, {"request": "direct_repair"})
+                if (
+                    not expected.items() <= attempt.items()
+                    or attempt.get("count_map_batch") is not False
+                    or attempt.get("version") in versions
+                ):
+                    raise invalid()
+                versions.add(attempt.get("version"))
             if attempt.get("outcome") == "escalate_validation":
                 if (
                     not esc
@@ -1785,6 +1824,7 @@ class Journal:
                 can_inherit=can_inherit,
                 node_spec=node_spec,
                 fallback_request=fallback_request,
+                fallback_fits=fallback_fits,
                 **metadata,
             )
             dispatch = cached == "escalate" and esc is not None

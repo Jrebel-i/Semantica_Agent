@@ -49,7 +49,9 @@ from semantica_agent.semantic_audit.wire import INVENTORY_LITERAL_GUIDANCE, Reso
 )
 def test_arithmetic_is_detected_in_prose(text):
     assert contains_sql_predicate_or_expression(text)
-    assert validate_public_content([text]) == ["PHYSICAL_LEAK"]
+    assert validate_public_content([text]) == []
+    assert validate_public_content(["zone-a/internal.md"]) == ["PHYSICAL_LEAK"]
+    assert validate_public_content(["sk-secret1234567890"]) == ["SENSITIVE_CONTENT"]
 
 
 @pytest.mark.parametrize(

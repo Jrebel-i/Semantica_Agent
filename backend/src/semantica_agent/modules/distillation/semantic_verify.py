@@ -75,7 +75,7 @@ from .synthesis_records import CallOutcome, NodeCallSpec, digest
 
 PROTOCOL_V3 = "verify-v3"
 RULES_V3 = "semantic-v14"
-STAGE2_BEHAVIOR_REVISION = "stage2-wave-c-v1"
+STAGE2_BEHAVIOR_REVISION = "stage2-wave-e-v1"
 STAGE2_BEHAVIORAL_REVISION = STAGE2_BEHAVIOR_REVISION
 RULES_V2 = "semantic-v10"
 PROTOCOL_V2 = "verify-v2"
@@ -151,22 +151,21 @@ Omit unit, precision, and grain when not stated in the source.
 Report unresolved meaning explicitly.
 For rules, put independently supported qualifications in conditions and
 explicit exclusions or exceptions in exceptions, even when in assertion.
-Keep private evidence separate from public semantic descriptions.
-Express non-formula meaning in plain business terms. Keep physical
-identifiers and expressions out of public fields. Cite their fragments
-using source_evidence_refs for private provenance only, never for binding
-or in place of a business claim. Reserve physical_evidence for formula
-claims only (at most one per claim). Omit its formula when identical to
-the rule's right-hand side and expression for exact filter spans.
+Preserve supported terminology, identifiers, conditions, and expressions
+faithfully from the source. Cite supporting fragments using
+source_evidence_refs for provenance. Reserve physical_evidence for
+formula claims only (at most one per claim). Omit its formula when
+identical to the rule's right-hand side and expression for exact filter
+spans.
 claim_index is the zero-based position in the returned claims array.
 Attach physical_evidence only to a formula claim with a nonempty formula.
 Return at most one physical_evidence item for that claim. Its formula
-must equal the complete right-hand side of the owning rule formula. Omit
-it when that value is already supplied by the rule. For physical filters,
-omit expression only when the complete resolved evidence is the intended
-expression. Otherwise supply the exact supported expression within the
-evidence. Do not extract a positive predicate from negated or otherwise
-different expression context. Use source_evidence_refs for private
+must be verbatim grounded in formula_span. Omit it when identical to the
+complete right-hand side of the owning rule formula. For physical
+filters, omit expression only when the complete resolved evidence is the
+intended expression. Otherwise supply the exact supported expression
+within the evidence. Do not extract a positive predicate from negated or
+otherwise different expression context. Use source_evidence_refs for
 provenance that does not establish a physical formula or filter.
 Do not infer unsupported relationships or bindings."""
 _LIST = (
@@ -189,6 +188,8 @@ Link every COVERED obligation to at least one supplied claim identifier;
 if no supplied claim covers an obligation, mark it MISSING and do not
 return PASS.
 Accept equivalent wording and equivalent decomposition.
+Do not report PHYSICAL_LEAK for supported table names, column names, or
+SQL expressions present in the source.
 Report omitted, changed, unsupported or incorrectly classified meaning.
 Identify supporting evidence using supplied pointers.
 Use a repairable verdict only when the source supports a correction.
@@ -1442,10 +1443,7 @@ def validate_primary_v2(
         seen.add(claim.id)
         source = indexed[claim.source_id]
         validate_quote(source, item.formula_span)
-        if (
-            not _grounded_formula_expression(item.formula, item.formula_span)
-            or split_top_level_assignment(claim.rule.formula)[1] != item.formula
-        ):
+        if not _grounded_formula_expression(item.formula, item.formula_span):
             raise ValueError("物理公式不符")
         for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
             if not _identifier_present(value, source["text"]):

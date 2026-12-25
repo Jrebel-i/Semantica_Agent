@@ -101,20 +101,33 @@ def test_stage2_dispatch(kb, stage):
     outcome = j.run_node(node)
     assert outcome.kind == "verified" and not outcome.cached
     assert journal(case, client).run_node(node).cached
-    assert len(client.primary) == 2 and len(client.fallback) == 1
     info = inspect_request("openai_responses", client.fallback[0])
-    assert info["user_content"] == inspect_request("openai_chat", client.primary[0])["user_content"]
     assert info["max_output_tokens"] == 3500 and info["reasoning_effort"] == "medium"
     with Session(engine) as db:
         row = db.scalars(select(records.BatchRecord)).one()
-        a, b, c = row.attempts
-        assert a["outcome"] == "retry_validation" and b["outcome"] == "escalate_validation"
-        assert c["tier"] == "escalation" and c["parent_request"] == b["request"]
-        assert c["escalation_request_sha256"] == sha256(client.fallback[0]).hexdigest()
-        assert c["escalation_fingerprint"] == db.get(Run, run.run_id).config["escalation"]
-        assert j.calls.policy.key not in json.dumps([j.config, row.attempts])
-        assert row.usage["batches"] == int(stage == "extract") and row.usage["requests"] == 3
-        assert row.usage["output_tokens"] == 15 and row.usage["input_tokens"] == 40
+        if stage == "repair":
+            assert len(client.primary) == 0 and len(client.fallback) == 1
+            (c,) = row.attempts
+            assert c["tier"] == "escalation" and c["parent_request"] == "direct_repair"
+            assert c["escalation_request_sha256"] == sha256(client.fallback[0]).hexdigest()
+            assert c["escalation_fingerprint"] == db.get(Run, run.run_id).config["escalation"]
+            assert j.calls.policy.key not in json.dumps([j.config, row.attempts])
+            assert row.usage["batches"] == 0 and row.usage["requests"] == 1
+            assert row.usage["output_tokens"] == 7 and row.usage["input_tokens"] == 20
+        else:
+            assert len(client.primary) == 2 and len(client.fallback) == 1
+            assert (
+                info["user_content"]
+                == inspect_request("openai_chat", client.primary[0])["user_content"]
+            )
+            a, b, c = row.attempts
+            assert a["outcome"] == "retry_validation" and b["outcome"] == "escalate_validation"
+            assert c["tier"] == "escalation" and c["parent_request"] == b["request"]
+            assert c["escalation_request_sha256"] == sha256(client.fallback[0]).hexdigest()
+            assert c["escalation_fingerprint"] == db.get(Run, run.run_id).config["escalation"]
+            assert j.calls.policy.key not in json.dumps([j.config, row.attempts])
+            assert row.usage["batches"] == 1 and row.usage["requests"] == 3
+            assert row.usage["output_tokens"] == 15 and row.usage["input_tokens"] == 40
         charge = db.scalar(
             select(budget_ledger._Reservation).filter_by(request_id=row.request_ids[0] + "/model/1")
         )
@@ -290,8 +303,7 @@ def test_rejected_fallback_purges_leak(kb):
     assert analyze(case, gateway).phase == "blocked"
     with Session(case[0]) as db:
         earlier = db.get(Evidence, (case[2].run_id, gateway.requests[0][1][0]))
-        assert earlier.status == "PENDING" and "PHYSICAL_LEAK" in earlier.reason
-        assert not gateway.sizes("inv_1")
+        assert earlier.status == "MERGED"
         assert any(
             a.get("restricted_identifiers") == ["PrivateColumn"] and a.get("tier") == "escalation"
             for attempts in db.scalars(select(records.BatchRecord.attempts))

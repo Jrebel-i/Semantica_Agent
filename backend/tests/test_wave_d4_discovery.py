@@ -144,9 +144,11 @@ def test_is_safe_public_label_rejects_equivalent_fullwidth_and_embedded_physical
     assert not is_safe_public_label("Alpha", " ALPHA ")
     assert not is_safe_public_label("col_a", "   ")
     assert not is_safe_public_label("col_a", "ｃｏｌ＿ａ")
-    assert not is_safe_public_label("col_a", "col_a name")
-    assert not is_safe_public_label("Alpha", "field_beta")
-    assert not is_safe_public_label("col_a", "Label X", restricted={"Label X"})
+    assert is_safe_public_label("col_a", "col_a name")
+    assert is_safe_public_label("Alpha", "field_beta")
+    assert not is_safe_public_label("col_a", "zone-a/secret.md")
+    assert not is_safe_public_label("col_a", "https://internal.example/doc")
+    assert not is_safe_public_label("col_a", "sk-secret1234567890")
     assert is_safe_public_label("col_a", "Example label")
 
 
@@ -370,10 +372,10 @@ def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_pe
             )
             db.add(ev)
 
-        r_fullwidth = make_run("r-fw", "col_a", task_id="t-fw")
-        add_evidence(r_fullwidth, "ｃｏｌ＿ａ")
-        r_embedded = make_run("r-emb", "col_a name", task_id="t-emb")
-        add_evidence(r_embedded, "col_a name")
+        r_fullwidth = make_run("r-fw", "zone-a/a.md", task_id="t-fw")
+        add_evidence(r_fullwidth, "zone-a/a.md")
+        r_embedded = make_run("r-emb", "https://example.test/x", task_id="t-emb")
+        add_evidence(r_embedded, "https://example.test/x")
         db.flush()
 
         with patch.object(sr, "_run_restricted", return_value=set()):
@@ -391,7 +393,7 @@ def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_pe
 
         many_runs = [make_run(f"r-lin-{i}", f"Alpha{i}", task_id="t-lin") for i in range(50)]
         for idx, row in enumerate(many_runs):
-            add_evidence(row, "field_beta" if idx == 0 else None)
+            add_evidence(row, "zone-a/bad.md" if idx == 0 else None)
         db.flush()
         raw_claims = sd._claims(db, many_runs)
         with (
@@ -409,7 +411,7 @@ def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_pe
             assert many_runs[-1].phase == "merged"
 
         r_ord = make_run("r-ord", "Alpha", task_id="t-ord")
-        add_evidence(r_ord, "field_beta")
+        add_evidence(r_ord, "zone-a/bad.md")
         db.flush()
         with (
             patch.object(sd, "lock_project"),
@@ -424,7 +426,7 @@ def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_pe
             assert r_ord.blocker == "目标显示名称需要人工核对"
 
         r_batch_clean = make_run("r-bc", "Alpha", task_id="t-batch")
-        r_batch_bad = make_run("r-bb", "col_a", task_id="t-batch")
+        r_batch_bad = make_run("r-bb", "zone-a/bad.md", task_id="t-batch")
         add_evidence(r_batch_clean, None)
         add_evidence(r_batch_bad, None)
         db.flush()
@@ -445,7 +447,7 @@ def test_router_materialize_and_rebase_enforce_labels_and_attribute_offending_pe
         r_live = make_run(
             "r-live", "Alpha", previous_id="r-old", task_id="t-reb-live", proposal_id="prop-rebase"
         )
-        r_peer = make_run("r-peer", "col_a", task_id="t-reb", proposal_id="prop-rebase")
+        r_peer = make_run("r-peer", "zone-a/bad.md", task_id="t-reb", proposal_id="prop-rebase")
         add_evidence(r_old, None)
         add_evidence(r_live, None)
         add_evidence(r_peer, None)

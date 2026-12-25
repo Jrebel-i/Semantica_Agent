@@ -38,7 +38,7 @@ def serialize(
 ) -> bytes:
     body = dict(
         model=model,
-        temperature=0,
+        **({} if window.omit_temperature else {"temperature": 0}),
         max_tokens=window.audit_output_reserve if audit else window.output_reserve,
         response_format={"type": "json_object"},
         messages=[

@@ -332,9 +332,9 @@ def test_rejected_sibling_omitted_filter_purges_earlier_public_leak_and_keeps_cl
     issues = {}
     verified, out_issues = verify.extract(MemoryJournal(), packed, metadata, out_issues=issues)
 
-    assert leaking_src["id"] not in verified
-    assert leaking_src["id"] not in metadata
-    assert out_issues[leaking_src["id"]] == "核验未通过 · PHYSICAL_LEAK"
+    assert leaking_src["id"] in verified
+    assert leaking_src["id"] in metadata
+    assert leaking_src["id"] not in out_issues
     assert clean_src["id"] in verified
     assert clean_src["id"] in metadata
     assert rejected_src["id"] not in verified
@@ -571,17 +571,48 @@ def test_fragment_scanning_is_linear_on_long_and_nested_inputs():
 
 
 def test_prompts_include_inventory_guidance_and_operational_derivation_rules():
+    derive = " ".join(verify._DERIVE.split())
     assert INVENTORY_LITERAL_GUIDANCE in verify._LIST
-    assert "claim_index is the zero-based position" in verify._DERIVE
-    assert "complete right-hand side" in verify._DERIVE
-    assert "negated or otherwise" in verify._DERIVE
+    assert "claim_index is the zero-based position" in derive
+    assert "verbatim grounded in formula_span" in derive
+    assert "negated or otherwise" in derive
     assert "Metric" not in verify._LIST and "candidate" not in verify._LIST
 
 
 def test_stage2_revision_constants():
     assert verify.RULES_V3 == "semantic-v14"
-    assert verify.STAGE2_BEHAVIORAL_REVISION == "stage2-wave-c-v1"
-    assert verify.STAGE2_BEHAVIOR_REVISION == "stage2-wave-c-v1"
+    assert verify.STAGE2_BEHAVIORAL_REVISION == "stage2-wave-e-v1"
+    assert verify.STAGE2_BEHAVIOR_REVISION == "stage2-wave-e-v1"
     assert verify.PROTOCOL_V3 == "verify-v3"
     assert verify.RULES_V2 == "semantic-v10"
     assert verify.PROTOCOL_V2 == "verify-v2"
+
+
+def test_physical_formula_mismatch_allows_business_formula_with_grounded_physical_span():
+    source = frozen_source("净额 = SUM(net_amt_cny) - SUM(fee_cny)")
+    raw = dict(
+        claims=[formula_claim(source, "净额 = 收入 - 费用", lines=[7, 7])],
+        physical_evidence=[
+            dict(
+                claim_index=0,
+                formula="SUM(net_amt_cny) - SUM(fee_cny)",
+                evidence=dict(lines=[7, 7]),
+            )
+        ],
+    )
+    batch = verify.materialize_stage2_extract_v3("Metric", [source], raw, validate_public=True)
+    assert len(batch.physical_evidence) == 1
+    assert batch.physical_evidence[0].formula == "SUM(net_amt_cny) - SUM(fee_cny)"
+
+    ungrounded = dict(
+        claims=[formula_claim(source, "净额 = 收入 - 费用", lines=[7, 7])],
+        physical_evidence=[
+            dict(
+                claim_index=0,
+                formula="SUM(hallucinated_col)",
+                evidence=dict(lines=[7, 7]),
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="物理公式不符"):
+        verify.materialize_stage2_extract_v3("Metric", [source], ungrounded, validate_public=True)
