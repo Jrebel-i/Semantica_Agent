@@ -580,12 +580,62 @@ def repair_request(components, original, index):
             if writable:
                 row["permitted_operations"].extend(["replace_" + name, "remove_" + name])
             source_records[row["source_id"]][name].update(writable)
+
+    def alias_order(value):
+        return (value[0], int(value[1:])) if value[1:].isdigit() else (value, 0)
+
+    write_groups = []
+    by_scope = defaultdict(list)
+    for target_alias, target in targets.items():
+        if target.records:
+            by_scope[target.source_id, component_ids[target.target_id]].append(
+                (target_alias, target)
+            )
+    for (source_id, component_id), members in sorted(by_scope.items()):
+        connected_groups = []
+        for entry in members:
+            _, target = entry
+            hits = [
+                group
+                for group in connected_groups
+                if any(other.records & target.records for _, other in group)
+            ]
+            connected_groups = [g for g in connected_groups if g not in hits] + [
+                [item for g in hits for item in g] + [entry]
+            ]
+        for group in connected_groups:
+            if len(group) < 2:
+                continue
+            group_targets = sorted((alias for alias, _ in group), key=alias_order)
+            item = dict(
+                source_id=source_id,
+                component_id=component_id,
+                target_ids=group_targets,
+            )
+            for name in ("mentions", "candidates", "questions"):
+                field = "affected_" + name[:-1] + "_ids"
+                counts = Counter(rid for _, t in group for rid in getattr(t, field))
+                shared = sorted(
+                    (aliases[rid] for rid, count in counts.items() if count > 1),
+                    key=alias_order,
+                )
+                if shared:
+                    item["shared_" + name] = shared
+            write_groups.append(item)
+    write_groups.sort(
+        key=lambda item: (
+            item["source_id"],
+            item["component_id"],
+            tuple(alias_order(tid) for tid in item["target_ids"]),
+        )
+    )
     payload = dict(
         round=1,
         sources=sources,
         targets=rows,
         current=dict(current),
         readonly=readonly,
+        write_groups=write_groups,
         source_constraints=[
             dict(
                 source_id=key,

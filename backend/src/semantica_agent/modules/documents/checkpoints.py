@@ -45,10 +45,10 @@ STAGE1_PROTOCOL_V3 = "stage1-semantic-v3"
 ROUTE_VERSION = "statement-route-v1"
 
 STAGE1_BEHAVIORAL_REVISION = dict(
-    grounding_binding="stage1-wave-b-v2",
-    repair_planning_application="stage1-wave-b-v2",
-    audit_materialization="stage1-wave-b-v2",
-    public_projection_attribution="stage1-wave-b-v2",
+    grounding_binding="stage1-wave-c-v1",
+    repair_planning_application="stage1-wave-c-v1",
+    audit_materialization="stage1-wave-c-v1",
+    public_projection_attribution="stage1-wave-c-v1",
     capacity_estimation="stage1-wave-b-v2",
 )
 
@@ -71,15 +71,18 @@ def _prepare_with_retry_reason(prepare_request, retry_reason=None):
     return prepare_request(retry_reason=retry_reason)
 
 
-def _repair_retry_reason(stage: str, error_code: str | None, data: dict) -> str | None:
-    if not stage.startswith("repair") or error_code not in {
-        "MODEL_RESPONSE_INVALID",
-        "MIGRATION_MODEL_INVALID_JSON",
-    }:
+def _repair_retry_reason(
+    stage: str, error_code: str | None, data: dict, *, legacy: bool = False
+) -> str | None:
+    if error_code not in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}:
         return None
     diagnostic = data.get("diagnostic")
     reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
-    return reason if is_repair_correction_code(reason) else None
+    if stage.startswith("repair"):
+        return reason if is_repair_correction_code(reason) else None
+    if not legacy and stage.startswith("inventory") and reason == "ungrounded_literal":
+        return reason
+    return None
 
 
 def _is_unledgered_ledger_failure(row, data):
@@ -1671,7 +1674,9 @@ class Checkpoints:
                         or data["invalid_json_retry_attempt"] != data["task_attempt"]
                     ):
                         raise ValueError
-                    reason = _repair_retry_reason(stage, row.error_code, data)
+                    reason = _repair_retry_reason(
+                        stage, row.error_code, data, legacy=not self.strict_restrictions
+                    )
                     if reason is not None:
                         latest_retry_reason = retry_reasons[data["task_attempt"]] = reason
                     if tracked_chain:
@@ -1771,7 +1776,7 @@ class Checkpoints:
                         raise ValueError("INVALID_LEDGER")
                 if not expected_by_batch.keys() <= batch_numbers:
                     raise ValueError("INVALID_LEDGER")
-            if found is None and retry_chain:
+            if found is None and (retry_chain or latest_retry_reason is not None):
                 if self._call_meta_cache.keys() - live:
                     raise ValueError("MISSING_RECEIPT")
                 try:
@@ -2052,7 +2057,9 @@ class Checkpoints:
                             if grew and prepare(defer_error=True) is None:
                                 get_children()
                     if data.get("kind") == "validation_retry":
-                        reason = _repair_retry_reason(stage, row_error_code, data)
+                        reason = _repair_retry_reason(
+                            stage, row_error_code, data, legacy=not self.strict_restrictions
+                        )
                         if (
                             reason is not None
                             and prepare(defer_error=True, retry_reason=reason) is None

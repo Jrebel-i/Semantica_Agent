@@ -11,6 +11,8 @@ from semantica_agent.semantic_audit.contracts import AuditDefect, Key, Record, T
 from semantica_agent.semantic_audit.coverage import index_sources
 from semantica_agent.semantic_audit.grounding import (
     _extract_calls,
+    extract_calendar_date_list,
+    extract_numeric_facts,
     parse_formula_ast,
     structured_defects,
 )
@@ -715,8 +717,10 @@ _COMPARISONS = (
 _LITERAL = re.compile(r"(\d{4}-\d\d-\d\d)|(-?\d+(?:\.\d+)?)\s*(%?)")
 
 
-def _literals(text):
-    return {date or (Decimal(value), unit) for date, value, unit in _LITERAL.findall(text)}
+def _literals(text, *, legacy=False):
+    if legacy:
+        return {date or (Decimal(value), unit) for date, value, unit in _LITERAL.findall(text)}
+    return set(extract_calendar_date_list(text)) | extract_numeric_facts(text)
 
 
 _RESTRICTION_LOGIC = re.compile(
@@ -888,9 +892,24 @@ def _negation_preserved(src, linked):
 
 def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, legacy=False):
     obligations = {o.id: o for o in inventory.obligations}
+    vote_source_id = getattr(vote, "source_id", None)
+    claim_order = {mid: idx for idx, mid in enumerate(claims)}
 
     def anchor(oid):
         return evidence_by_id[oid] if evidence_by_id is not None else obligations[oid].source_span
+
+    def evidence_key(ev):
+        if hasattr(ev, "start_line") and hasattr(ev, "end_line"):
+            return (
+                getattr(ev, "source_id", None),
+                ev.start_line,
+                ev.end_line,
+                getattr(ev, "start_offset", None),
+                getattr(ev, "end_offset", None),
+            )
+        return ("span", ev)
+
+    structured_cache = {}
 
     def check(d):
         o = obligations[d.obligation_id]
@@ -915,13 +934,13 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
         literal = getattr(o, "value_or_operator", None)
         original = _normalize_bounds(o.source_span)
         lit_norm = _normalize_bounds(literal) if literal else None
-        lit_vals = _literals(lit_norm) if lit_norm else set()
+        lit_vals = _literals(lit_norm, legacy=legacy) if lit_norm else set()
         src = lit_norm if lit_vals else original
         if literal and re.fullmatch(r"[+-]?\d+(?:\.\d+)?%?", literal):
             literal_with_unit = literal
             if not literal.endswith("%"):
                 value = Decimal(literal)
-                values = _literals(original)
+                values = _literals(original, legacy=legacy)
                 if (value, "%") in values and (value, "") not in values:
                     literal_with_unit += "%"
             src = literal_with_unit
@@ -942,9 +961,20 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 for mid in row.claim_ids
             )
         )
+        if not legacy:
+            related_ids.sort(
+                key=lambda mid: (
+                    getattr(claims[mid], "start_line", 0) or 0,
+                    getattr(claims[mid], "start_offset", 0) or 0,
+                    getattr(claims[mid], "end_line", 0) or 0,
+                    getattr(claims[mid], "end_offset", 0) or 0,
+                    claim_order.get(mid, 0),
+                    mid,
+                )
+            )
         related_claims = [claims[mid] for mid in related_ids] if related_ids else linked
         related_text = _normalize_bounds(claims_text(related_claims))
-        original_values = _literals(original)
+        original_values = _literals(original, legacy=legacy)
         shared_values = (
             not lit_vals
             and original_values
@@ -954,7 +984,8 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 and anchor(row.obligation_id) == anchor(o.id)
                 and original_values
                 <= _literals(
-                    getattr(obligations[row.obligation_id], "value_or_operator", None) or ""
+                    getattr(obligations[row.obligation_id], "value_or_operator", None) or "",
+                    legacy=legacy,
                 )
                 for row in vote.dispositions
             )
@@ -987,7 +1018,7 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
             elif not literal and _condition_omitted(original, local_text, related_text, linked):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
-        if not _literals(src) <= _literals(text) or any(
+        if not _literals(src, legacy=legacy) <= _literals(text, legacy=legacy) or any(
             (
                 re.search(rf"(?:{op})(?=\s*[+-]?\d)", src)
                 or re.search(rf"[\w)]\s*(?:{op})\s*\w", src)
@@ -1001,16 +1032,44 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
             for m in related_claims
             if m.effective_from or m.effective_to
         }
+        if legacy:
+            if lit_norm and _extract_calls(lit_norm):
+                yield from structured_defects(lit_norm, local_text)
+                yield from structured_defects(original, related_text, intervals=intervals or None)
+            else:
+                yield from structured_defects(src, text)
+                yield from structured_defects(original, related_text, intervals=intervals or None)
+            return
+        norm_intervals = frozenset(intervals) if intervals else None
         if lit_norm and _extract_calls(lit_norm):
-            yield from structured_defects(lit_norm, local_text)
-            yield from structured_defects(original, related_text, intervals=intervals or None)
+            calls = (
+                (lit_norm, local_text, None),
+                (original, related_text, norm_intervals),
+            )
         else:
-            yield from structured_defects(src, text)
-            yield from structured_defects(original, related_text, intervals=intervals or None)
+            calls = (
+                (src, text, None),
+                (original, related_text, norm_intervals),
+            )
+        ev_key = evidence_key(anchor(o.id))
+        rel_key = tuple(sorted(related_ids or d.claim_ids))
+        emitted = set()
+        for expected, actual, call_intervals in calls:
+            key = (role, vote_source_id, ev_key, rel_key, expected, actual, call_intervals)
+            results = structured_cache.get(key)
+            if results is None:
+                results = tuple(structured_defects(expected, actual, intervals=call_intervals))
+                structured_cache[key] = results
+            for item in results:
+                sig = (item.code, item.quote, item.detail, item.claim_id)
+                if sig in emitted:
+                    continue
+                emitted.add(sig)
+                yield item.model_copy()
 
     for d in vote.dispositions:
         if d.disposition == "COVERED":
             for item in check(d):
                 if role:
-                    item._binding = (role, vote.source_id, d.obligation_id, tuple(d.claim_ids))
+                    item._binding = (role, vote_source_id, d.obligation_id, tuple(d.claim_ids))
                 yield item

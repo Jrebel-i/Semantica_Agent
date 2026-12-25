@@ -31,6 +31,7 @@ from semantica_agent.semantic_audit.planning import (
 )
 from semantica_agent.semantic_audit.policy import evaluate_quorum
 from semantica_agent.semantic_audit.wire import (
+    INVENTORY_LITERAL_GUIDANCE,
     AuditWireV3,
     CrossAuditWireV3,
     DefectBinding,
@@ -150,6 +151,22 @@ exceptions, scope and validity.
 Give each obligation the narrowest available supporting evidence pointer.
 An empty inventory is allowed only when no semantic obligation exists.
 Return each source exactly once."""
+_ROUTE_GUIDANCE = (
+    "Use process, scenario, reference, and skip only when a statement has no independent "
+    "substantive qualification. Represent conditions, exceptions, boundaries, formulas, "
+    "and validity constraints through supported substantive statements. When narrative "
+    "context and qualified meaning coexist, separate independently supported statements. "
+    "Never remove a qualification to make a narrative classification valid."
+)
+_INVENTORY_THRESHOLD_GUIDANCE = (
+    "Classify an obligation by the meaning it asserts and do not classify incidental context "
+    "as a governing condition, exception, formula, or boundary. An obligation must express "
+    "independently meaningful information that can be preserved, omitted, contradicted, or "
+    "qualified. A label that only names or organizes surrounding material has no independent "
+    "obligation unless it also conveys substantive meaning. Preserve contextual meaning "
+    "through the statements it governs. Return an empty inventory for a source with no "
+    "semantic obligation while returning that source exactly once."
+)
 _AUDIT = """Independently assess the completeness and semantic equivalence of the
 candidate statements against the supplied sources and your own inventory.
 Account for every obligation exactly once.
@@ -184,11 +201,20 @@ Use supplied identifiers for existing records.
 Use evidence pointers for new or replacement statements.
 Do not resolve contradictions or uncertainty without supporting evidence.
 Cover every supplied target identifier exactly once.
-Emit one patch per target. Combine targets only when they belong to the same
-source and component and share writable records identified by the same alias.
+When targets share writable records within the same source and component,
+consolidate compatible corrections into one patch listing all relevant target identifiers.
+Each existing record alias may appear in at most one replacement or removal
+across the entire response.
+Use one replacement incorporating all supported corrections for that record.
+A replacement must cite evidence attributable to a target that owns the writable
+record. An addition must cite evidence attributable to a listed target.
+Read-only evidence provides context only and grants no write permission.
+For missing obligations, add the missing supported statement. For inaccurate
+existing statements, replace the affected statement.
+Do not combine targets from different sources or components.
 Respect each target's explicit writable_* aliases and each source's
 source_constraints allowed_resolutions. Never modify records outside writable
-aliases or combine targets from different components or sources.
+aliases.
 Keep same-source patch resolutions semantically compatible. Consolidate
 compatible dispositions deterministically."""
 _TEXTS = {
@@ -262,6 +288,12 @@ def _prompts(schemas):
         + json.dumps(v.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
         + "\n"
         + _stage_guidance(k, knowledge=knowledge)
+        + ("\n" + _ROUTE_GUIDANCE if k in ("extract", "repair") else "")
+        + (
+            "\n" + _INVENTORY_THRESHOLD_GUIDANCE + "\n" + INVENTORY_LITERAL_GUIDANCE
+            if k == "inventory"
+            else ""
+        )
         for k, v in schemas.items()
     }
 
@@ -292,6 +324,8 @@ _PATCH_PROMPTS = {
     + json.dumps(schema.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
     + "\n"
     + _stage_guidance("repair", knowledge=schema is KnowledgeRepairWireV3)
+    + "\n"
+    + _ROUTE_GUIDANCE
     for schema in (Stage1RepairWireV3, KnowledgeRepairWireV3)
 }
 
@@ -1494,7 +1528,30 @@ class Runner:
             )
             if patch_schema and is_repair_correction_code(retry_reason):
                 payload = current["payload"].copy()
-                payload["correction"] = dict(
+                instructions = {
+                    "patch_conflicting_write": (
+                        "Use each existing record alias in at most one replacement or removal."
+                    ),
+                    "patch_invalid_attribution": (
+                        "Cite only evidence attributable to the target that owns "
+                        "the writable record."
+                    ),
+                    "patch_unauthorized_write": (
+                        "Modify only explicitly writable records in the listed "
+                        "source and component."
+                    ),
+                    "patch_target_coverage": (
+                        "Cover every supplied target identifier exactly once."
+                    ),
+                    "patch_conflicting_resolution": (
+                        "Use one compatible resolution for each source."
+                    ),
+                    "patch_duplicate_question": (
+                        "Do not add duplicate questions covering the same issue and evidence lines."
+                    ),
+                    "patch_no_effect": "Make a supported change that resolves the supplied defect.",
+                }
+                correction = dict(
                     version="repair-retry-v1",
                     failure_code=retry_reason,
                     required_target_ids=sorted(t["id"] for t in payload["targets"]),
@@ -1511,8 +1568,32 @@ class Runner:
                         for t in payload["targets"]
                     },
                 )
+                if retry_reason in instructions:
+                    payload["correction_instruction"] = instructions[retry_reason]
+                payload["correction"] = correction
                 current, request_digest, verify = _request(
                     model, "repair", payload, stage=stage, patch_schema=patch_schema
+                )
+            elif (
+                not self.is_legacy_replacement
+                and stage.startswith("inventory")
+                and retry_reason == "ungrounded_literal"
+            ):
+                payload = current["payload"].copy()
+                payload["correction"] = {
+                    "failure_code": "ungrounded_literal",
+                    "instruction": (
+                        "Use an in-evidence registered literal reference or an exact contiguous "
+                        "source substring. Preserve every obligation."
+                    ),
+                }
+                current, request_digest, verify = _request(
+                    model,
+                    "inventory",
+                    payload,
+                    stage=stage,
+                    execution=current.get("execution"),
+                    legacy=self.is_legacy_replacement,
                 )
 
             return (
