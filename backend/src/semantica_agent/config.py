@@ -19,6 +19,15 @@ ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss"})
 DEV_DEFAULT_DATABASE_URL = "sqlite:///./semantica_dev.sqlite3"
 DEV_DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEV_DEFAULT_AUTH_SECRET = "dev-only-change-before-staging-or-prod-32bytes"
+ZONE_A_ACTIVE_CALL_GRACE_SECONDS = 60
+
+
+def zone_a_active_horizon_seconds(timeout_seconds: int) -> int:
+    return timeout_seconds + ZONE_A_ACTIVE_CALL_GRACE_SECONDS
+
+
+def synthesis_lease_seconds(timeout_seconds: int) -> int:
+    return max(120, zone_a_active_horizon_seconds(timeout_seconds))
 
 
 class RunnerImage(BaseModel):
@@ -87,6 +96,9 @@ class Settings(BaseSettings):
     job_lease_seconds: int = Field(default=30, ge=5, le=3600)
     job_default_max_attempts: int = Field(default=3, ge=1, le=10)
     build_strict_isolation: bool = False
+    distillation_require_manual_approval: bool = False
+    zone_a_partial_quarantine_enabled: bool = False
+    stage2_partial_quarantine_enabled: bool = False
     auth_secret_key: str = Field(default=DEV_DEFAULT_AUTH_SECRET, min_length=32)
     session_ttl_seconds: int = Field(default=28800, ge=60, le=604800)
     static_dir: Path | None = None
@@ -110,11 +122,33 @@ class Settings(BaseSettings):
         default="https://litellm-gateway.internal.corp/v1", min_length=1
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
+    synthesis_map_batches_per_job: int = Field(default=6, ge=1, le=64)
+    synthesis_auto_continue: bool = False
+    synthesis_max_continuations: int = Field(default=16, ge=0, le=64)
+    stage1_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
+    stage1_max_model_calls_per_task: int = Field(default=1024, ge=1, le=100_000)
+    stage1_max_reserved_input_tokens: int = Field(default=16_000_000, ge=1024)
+    stage1_max_reserved_output_tokens: int = Field(default=4_000_000, ge=256)
+    stage1_max_model_calls_per_piece: int = Field(default=128, ge=1, le=10_000)
+    stage1_max_repair_calls_per_piece: int = Field(default=24, ge=1, le=1000)
+    stage2_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
     platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_retry_low_effort_models: set[str] = Field(default_factory=set)
     zone_a_navigation_context: bool = False
+    zone_a_migration_timeout_seconds: int = Field(default=180, ge=30, le=900)
     zone_a_disable_thinking_models: set[str] = Field(default_factory=set)
+    llm_escalation_model: str | None = Field(default=None, min_length=1)
+    llm_escalation_protocol: (
+        Literal["openai_chat", "openai_responses", "anthropic_messages"] | None
+    ) = None
+    llm_escalation_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    llm_escalation_base_url: str | None = Field(default=None, min_length=1)
+    llm_escalation_auth_mode: Literal["bearer", "x_api_key"] | None = None
+    llm_escalation_anthropic_version: str | None = Field(default=None, min_length=1)
+    llm_escalation_thinking_mode: Literal["adaptive", "disabled"] | None = None
+    llm_escalation_stage1_task_cap: int = Field(default=0, ge=0, le=64)
+    llm_escalation_stage2_run_cap: int = Field(default=0, ge=0, le=64)
     zone_a_max_batch_bytes: int | None = Field(default=None, ge=1024)
     zone_a_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     zone_a_max_uncompressed_bytes: int = Field(
@@ -153,6 +187,69 @@ class Settings(BaseSettings):
     query_result_root: Path | None = None
     query_result_ttl_seconds: int = Field(default=86400, ge=60, le=2592000)
     zone_c_git_root: Path | None = None
+
+    @field_validator(
+        "llm_escalation_model",
+        "llm_escalation_base_url",
+        "llm_escalation_anthropic_version",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_escalation_optional_strings(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_escalation_config(self) -> "Settings":
+        if self.llm_escalation_base_url is not None:
+            parsed = urlparse(self.llm_escalation_base_url)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError("SEMANTICA_LLM_ESCALATION_BASE_URL must be a clean HTTP URL")
+        caps_enabled = bool(
+            self.llm_escalation_stage1_task_cap or self.llm_escalation_stage2_run_cap
+        )
+        option_enabled = any(
+            value is not None
+            for value in (
+                self.llm_escalation_protocol,
+                self.llm_escalation_reasoning_effort,
+                self.llm_escalation_base_url,
+                self.llm_escalation_auth_mode,
+                self.llm_escalation_anthropic_version,
+                self.llm_escalation_thinking_mode,
+            )
+        )
+        if self.llm_escalation_model is None:
+            if caps_enabled or option_enabled:
+                raise ValueError("LLM escalation options require a model")
+            return self
+        if self.llm_escalation_protocol is None:
+            raise ValueError("LLM escalation model and protocol are required when enabled")
+        if self.llm_escalation_protocol == "anthropic_messages":
+            if not self.llm_escalation_anthropic_version or self.llm_escalation_auth_mode is None:
+                raise ValueError("Anthropic escalation requires anthropic version and auth mode")
+            if self.llm_escalation_reasoning_effort is not None and (
+                self.llm_escalation_thinking_mode != "adaptive"
+            ):
+                raise ValueError("Anthropic reasoning effort requires adaptive thinking")
+        return self
+
+    @property
+    def escalation_enabled(self) -> bool:
+        return bool(
+            self.llm_escalation_model
+            and self.llm_escalation_protocol
+            and (self.llm_escalation_stage1_task_cap > 0 or self.llm_escalation_stage2_run_cap > 0)
+        )
 
     @field_validator(
         "credential_master_keys",

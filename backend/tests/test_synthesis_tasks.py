@@ -13,6 +13,42 @@ def ok(response):
     return response.json()["data"]
 
 
+def test_preview_binds_model_policy_even_without_version_bump(published):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    client, _, args, _ = published
+    scope = {"mode": "full"}
+    settings = client.app.state.settings
+    for field in (
+        "budget",
+        "stage1_verification_protocol",
+        "stage2_verification_protocol",
+        "default_verify_model",
+        "secondary_verify_model",
+        "default_distill_model",
+        "base_url",
+    ):
+        signature = ok(client.post(TASKS + "/preview", json=scope))["preview_digest"]
+        with Session(args["engine"]) as db, db.begin():
+            cfg = db.get(PlatformModelConfig, "default")
+            if field == "budget":
+                budgets = settings.platform_model_budgets
+                budgets[cfg.default_distill_model] = budgets[cfg.default_distill_model].model_copy(
+                    update={"audit_target_input": 1000}
+                )
+            elif field.endswith("_protocol"):
+                setattr(settings, field, "semantic_v2")
+            else:
+                setattr(cfg, field, field)
+        response = client.post(
+            TASKS, json=scope | dict(preview_digest=signature, idempotency_key=field)
+        )
+        assert response.status_code == 409
+        assert response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
+
+
 def test_selected_documents_do_not_hide_other_authorized_evidence(published):
     client, docs, args, run = published
     body = dict(mode="selected", doc_ids=[docs[0]["doc_id"]])
@@ -268,3 +304,48 @@ def test_incremental_preview_never_discloses_a_withdrawn_name(published):
         TASKS + "/preview", json=dict(mode="incremental", baseline_task_id="old")
     )
     assert "撤回专有词" not in response.text and response.status_code == 409
+
+
+def test_start_rejects_mid_flight_platform_policy_change_during_gather(published, monkeypatch):
+    from datetime import UTC, datetime
+
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation import evidence_ledger
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    client, _, args, _ = published
+    scope = {"mode": "full"}
+    first_preview = ok(client.post(TASKS + "/preview", json=scope))
+    original_gather = evidence_ledger.gather_many
+
+    def racing_gather(*a, **kw):
+        result = original_gather(*a, **kw)
+        now = datetime.now(UTC)
+        with Session(args["engine"]) as db, db.begin():
+            cfg = db.get(PlatformModelConfig, "default")
+            if cfg is None:
+                db.add(
+                    PlatformModelConfig(
+                        config_id="default",
+                        base_url=args["settings"].default_litellm_base_url,
+                        default_distill_model="changed-primary",
+                        default_verify_model="changed-verifier",
+                        secondary_verify_model="",
+                        version=2,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                cfg.default_verify_model = "changed-verifier"
+                cfg.version += 1
+        return result
+
+    monkeypatch.setattr(evidence_ledger, "gather_many", racing_gather)
+    response = client.post(
+        TASKS,
+        json=scope
+        | dict(preview_digest=first_preview["preview_digest"], idempotency_key="race-policy"),
+    )
+    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"

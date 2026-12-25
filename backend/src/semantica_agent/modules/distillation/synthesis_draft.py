@@ -1,37 +1,135 @@
 """Materialize one task's verified native changes in the fenced worker transaction."""
 
 import json
+from collections import defaultdict
+from copy import deepcopy
 from dataclasses import asdict
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
+from semantica_agent.core.errors import AppError
+from semantica_agent.modules.documents.models import ZoneADocumentVersion
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
+from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput, manifest_digest
 from semantica_agent.modules.semantics.ledger import analyze
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.modules.warehouse.publication import lock_project
+from semantica_agent.semantic_audit.grounding import validate_public_content
 
-from .evidence_identity import parse_statement, semantic_fingerprint
+from . import approved_evidence
+from .evidence_identity import _public_name, parse_statement, semantic_fingerprint
 from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
 from .models import DistillationProposal, DistillationRevision
 from .native_plan import Claim, NativePlan
+from .sql_variant_admission import PinnedZoneBCatalog
+from .sql_variant_plan import (
+    aggregate_shorthand,
+    document_variants,
+    has_physical_context,
+    source_pairs,
+    structured_evidence,
+)
 from .statement_identity import asset_identity
 from .synthesis_candidate import validate_candidate
-from .synthesis_preview import current_runs, prepare_preview
-from .topic_evidence import freeze_topics
+from .synthesis_preview import (
+    _EXCLUDED_DESTINATIONS,
+    current_runs,
+    excluded_evidence_spans,
+    is_inactive_doc,
+    is_span_excluded,
+    prepare_preview,
+    publication_closed,
+    span_tuple,
+)
+from .target_triage import _norm_text, is_safe_public_label
+from .topic_evidence import SourceSpan, freeze_topics
 from .usecases import (
     CreateProposalRequest,
     EvidenceAnchorInput,
+    PendingVerificationItemInput,
+    _build_proposal_detail,
     _create_frozen_proposal_record,
     _load_baseline_file_records,
+    _maybe_auto_approve_in_session,
     _unassigned,
     reviewed_files,
     verify_review_evidence,
 )
+
+
+def _physical_identity(assets, metric):
+    if not metric or metric.kind != "metric" or not metric.dataset:
+        raise invalid()
+    dataset = assets.get("dataset:" + metric.dataset)
+    if not dataset or dataset.kind != "dataset":
+        raise invalid()
+    data = dataset.payload
+    return dict(
+        table_fqn=data["source"],
+        grain=sorted(data["grain"]),
+        fields={name: field["expression"]["sql"] for name, field in data["fields"].items()},
+        required_filters=sorted(metric.payload.get("required_filters", [])),
+        supported_dimensions=sorted(metric.payload.get("supported_dimensions", [])),
+    )
+
+
+def _span_key(anchor):
+    return tuple(anchor[k] for k in SourceSpan.model_fields)
+
+
+def _note_identity(topic):
+    return digest(
+        topic["knowledge_ref"],
+        topic["content_sha256"],
+        sorted(_span_key(s) for s in topic["source_evidence_refs"]),
+    )
+
+
+def _unbound_identity(link, asset, assets, topics, anchor):
+    ref, _, section = link["paragraph"].partition("#")
+    topic = assets.get(ref)
+    if (
+        not asset
+        or asset.kind != "pending_metric"
+        or not topic
+        or topic.kind != "knowledge"
+        or asset.payload.get("knowledge_refs") != [dict(ref=ref, purpose="explanation")]
+        or link["fingerprint"] != semantic_fingerprint(parse_statement(link["rule"]))
+    ):
+        raise invalid()
+    sections = {s["section_anchor"]: s["content_sha256"] for s in topic.payload["sections"]}
+    bindings = {t["section_anchor"]: t for t in topics if t["knowledge_ref"] == ref}
+    if sections.get(section) != link["paragraph_sha256"]:
+        raise invalid()
+    if sections.keys() != bindings.keys() or any(
+        t.get("needs_rebind") or t["content_sha256"] != sections[key] for key, t in bindings.items()
+    ):
+        raise invalid()
+    if not any(
+        _span_key(s) == _span_key(anchor) for s in bindings[section]["source_evidence_refs"]
+    ):
+        raise invalid()
+    return digest(
+        asset.ref,
+        asset_identity(asset),
+        asset.payload,
+        link["unbound_variant"],
+        link["fingerprint"],
+        _span_key(anchor),
+        ref,
+        topic.payload["content_sha256"],
+        {k: _note_identity(v) for k, v in bindings.items()},
+    )
+
+
+def _shorthand_identity(row, link):
+    return digest(
+        row.anchor, row.fingerprint, link["fingerprint"], link["destination"], link["target_ref"]
+    )
 
 
 def check_routes(db, proposal, runs):
@@ -49,6 +147,14 @@ def check_routes(db, proposal, runs):
         p: r.structured_doc for p, r in _load_baseline_file_records(db, proposal.project_id).items()
     }
     topics = verify_review_evidence(revision).get("topic_evidence", [])
+    if not publication_closed(
+        db,
+        runs,
+        json.loads(revision.evidence_items_json),
+        topics,
+        json.loads(revision.evidence_refs_json),
+    ):
+        raise invalid()
     changed_topics = set()
     for file in reviewed_files(revision)[0]:
         path = file["file_path"]
@@ -59,18 +165,65 @@ def check_routes(db, proposal, runs):
             if file["layer"] == "knowledge":
                 changed_topics.add(docs[path]["ref"])
     assets = build_assets(docs, include_yaml=False)
+    signed_anchors = {
+        (item.get("target_ref") or "", _span_key(item))
+        for item in json.loads(revision.evidence_items_json)
+        if item.get("source_type") == "zone_a"
+        and all(item.get(k) is not None for k in SourceSpan.model_fields)
+    }
+    physical_refs = set()
     for row in db.scalars(
         select(Evidence).where(
             Evidence.run_id.in_([r.run_id for r in runs]), Evidence.status == "MERGED"
         )
     ):
         for link in row.rules:
-            if link.get("destination") in ("skip", "unassigned"):
-                continue
-            asset = assets.get(link.get("target_ref"))
-            if not asset:
+            destination = link.get("destination")
+            if destination == "review_blocker":
                 raise invalid()
-            if asset_identity(asset) != link.get("asset_identity"):
+            asset = assets.get(link.get("target_ref"))
+            try:
+                rule = parse_statement(link["rule"])
+            except (KeyError, ValueError):
+                raise invalid() from None
+            shorthand = aggregate_shorthand(rule)
+            if shorthand or "shorthand_identity" in link:
+                if (
+                    not shorthand
+                    or semantic_fingerprint(rule) != link.get("fingerprint")
+                    or destination not in ("metric", "pending_metrics", "reuse")
+                    or link.get("shorthand_identity") != _shorthand_identity(row, link)
+                    or not asset
+                    or (asset.kind == "metric" and not link.get("physical_identity"))
+                    or (asset.kind == "pending_metric" and not link.get("unbound_identity"))
+                    or asset.kind not in ("metric", "pending_metric")
+                ):
+                    raise invalid()
+            if (
+                destination in ("metric", "pending_metrics")
+                or "shorthand_identity" in link
+                or "physical_identity" in link
+                or "unbound_identity" in link
+            ) and (link.get("target_ref") or "", _span_key(row.anchor)) not in signed_anchors:
+                raise invalid()
+            if destination == "metric" or "physical_identity" in link:
+                if _physical_identity(assets, asset) != link.get("physical_identity"):
+                    raise invalid()
+                physical_refs.add(asset.ref)
+                if note := link.get("note_identity"):
+                    refs = {r["ref"] for r in asset.payload.get("knowledge_refs", [])}
+                    if not any(
+                        t["knowledge_ref"] in refs and _note_identity(t) == note for t in topics
+                    ):
+                        raise invalid()
+            elif "unbound_variant" in link or "unbound_identity" in link:
+                if not link.get("unbound_variant") or link.get(
+                    "unbound_identity"
+                ) != _unbound_identity(link, asset, assets, topics, row.anchor):
+                    raise invalid()
+            elif destination in ("skip", "unassigned"):
+                continue
+            if not asset or asset_identity(asset) != link.get("asset_identity"):
                 raise invalid()
             for cref, expected_identity in (link.get("concept_identities") or {}).items():
                 concept = assets.get(cref)
@@ -88,21 +241,68 @@ def check_routes(db, proposal, runs):
                 ):
                     raise invalid()
                 if ref in changed_topics:
-                    fields = ("doc_id", "version_id", "start_line", "end_line")
-                    original = tuple(row.anchor[k] for k in fields)
+                    original = _span_key(row.anchor)
                     if not any(
                         t["knowledge_ref"] == ref
                         and t["content_sha256"] == link["paragraph_sha256"]
                         and not t["needs_rebind"]
-                        and any(
-                            tuple(span.get(k) for k in fields) == original
-                            for span in t["source_evidence_refs"]
-                        )
+                        and any(_span_key(span) == original for span in t["source_evidence_refs"])
                         for t in topics
                     ):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
+    if physical_refs and revision.b_snapshot_ref:
+        project = db.get(Project, proposal.project_id)
+        if project.project_type == "warehouse":
+            analyzed = analyze(
+                db, project, docs, revision.b_snapshot_ref, current_tree=False, include_yaml=False
+            )
+            if any(ref not in analyzed or not analyzed[ref].sql_eligible for ref in physical_refs):
+                raise invalid()
+
+
+def quarantined_items(db, runs, *, restricted=(), public_labels=None):
+    targets = {run.run_id: run.target for run in runs}
+    restricted_names = {_norm_text(name).casefold() for name in restricted}
+    pending = {}
+    for row in db.scalars(
+        select(Evidence)
+        .where(Evidence.run_id.in_(targets), Evidence.required, Evidence.status == "QUARANTINED")
+        .order_by(Evidence.fingerprint)
+    ):
+        target = targets[row.run_id]
+        item_id = "qrn_" + digest(target, row.fingerprint)[:12]
+        label = _norm_text(target)
+        if label.casefold() in restricted_names or validate_public_content(
+            label, restricted_identifiers=restricted
+        ):
+            candidate = (public_labels or {}).get(target)
+            label = (
+                _norm_text(candidate)
+                if is_safe_public_label(label, candidate, restricted=restricted)
+                and _norm_text(candidate).casefold() not in restricted_names
+                else "待核实业务名称"
+            )
+        description = (
+            f"[QUARANTINED] {row.anchor['doc_id']} "
+            f"L{row.anchor['start_line']}-L{row.anchor['end_line']}: {row.reason}"
+        )
+        if validate_public_content(row.reason, restricted_identifiers=restricted) or (
+            label != _norm_text(target)
+            and _norm_text(target).casefold() in _norm_text(description).casefold()
+        ):
+            description = "[QUARANTINED] 来源已隔离，请核对证据台账"
+        entry = PendingVerificationItemInput(
+            item_id=item_id,
+            target_ref=label,
+            description=description[:512],
+            required=False,
+            status="QUARANTINED",
+        ).model_dump()
+        if pending.setdefault(item_id, entry) != entry:
+            raise invalid()
+    return [pending[k] for k in sorted(pending)]
 
 
 def _claims(db, runs):
@@ -126,6 +326,74 @@ def _claims(db, runs):
     return claims
 
 
+def _document_texts(db, project_id, claims):
+    pairs = {pair for c in claims.values() for pair in source_pairs(c)}
+    version = ZoneADocumentVersion
+    texts, lines = {}, {}
+    with db.no_autoflush:
+        rows = db.execute(
+            select(
+                version.doc_id, version.version_id, version.normalized_text, version.lines_json
+            ).where(
+                version.project_id == project_id,
+                tuple_(version.doc_id, version.version_id).in_(pairs),
+            )
+        )
+        for doc, vid, text, raw_lines in rows:
+            texts[doc, vid] = text
+            try:
+                parsed = json.loads(raw_lines)
+            except (ValueError, TypeError):
+                raise invalid() from None
+            if not isinstance(parsed, list):
+                raise invalid()
+            lines[doc, vid] = {
+                n: SourceSpan(doc_id=doc, version_id=vid, start_line=n, end_line=n)
+                for n, (line, entry) in enumerate(zip(text.splitlines(), parsed, strict=False), 1)
+                if "|" in line
+                and isinstance(entry, dict)
+                and entry.get("line_no") == n
+                and entry.get("text") == line
+            }
+    if texts.keys() != pairs:
+        raise invalid()
+    return texts, lines
+
+
+def _separate_variants(claims, texts):
+    """Keep distinct document filters even when verbatim formulas have the same fingerprint."""
+    if not any(len(source_pairs(c)) > 1 for c in claims.values()):
+        return claims
+    documents = defaultdict(list)
+    for claim in claims.values():
+        by_document = defaultdict(list)
+        for row in claim.sources:
+            by_document[row.anchor["doc_id"], row.anchor["version_id"]].append(row)
+        for pair, sources in by_document.items():
+            documents[pair].append(Claim(claim.statement, sources))
+    variants = set()
+    for pair, group in documents.items():
+        candidates, peers = document_variants(group, texts[pair], {}, {})
+        for candidate in candidates:
+            peers.extend(candidate.claims)
+        variants.update((semantic_fingerprint(c.statement), pair) for c in peers)
+        if any(structured_evidence(c) is None for c in group) and has_physical_context(texts[pair]):
+            variants.update(
+                (semantic_fingerprint(c.statement), pair)
+                for c in group
+                if c.statement.statement_type == "formula" and structured_evidence(c) is None
+            )
+    if not variants:
+        return claims
+    result = {}
+    for key, c in claims.items():
+        for row in c.sources:
+            pair = row.anchor["doc_id"], row.anchor["version_id"]
+            group = (key, pair) if (key, pair) in variants else key
+            result.setdefault(group, Claim(c.statement)).sources.append(row)
+    return result
+
+
 def _anchors(claims):
     for c in claims:
         for span in c.spans():
@@ -134,16 +402,261 @@ def _anchors(claims):
             )
 
 
+def _claim_included(claim, sql_variant_refs):
+    return claim.destination not in _EXCLUDED_DESTINATIONS or (
+        claim.destination == "reuse"
+        and (bool(claim.unbound_evidence) or claim.ref in sql_variant_refs)
+    )
+
+
+def _excluded_by_target(db, run_ids, *, plan=None):
+    if not run_ids:
+        return {}
+    runs = {
+        run.run_id: run.target.casefold()
+        for run in db.scalars(select(Run).where(Run.run_id.in_(run_ids)))
+        if run.target
+    }
+    rows_by_target = defaultdict(list)
+    for row in db.scalars(select(Evidence).where(Evidence.run_id.in_(run_ids))):
+        target = runs.get(row.run_id, "")
+        rows_by_target[target].append(row)
+    included_by_target = defaultdict(set)
+    if plan is not None:
+        for claim in plan.claims:
+            if not _claim_included(claim, plan.sql_variant_refs):
+                continue
+            target = claim.statement.target.casefold()
+            for row in claim.sources:
+                if row.anchor.get("doc_id"):
+                    included_by_target[target].add(span_tuple(row.anchor))
+    result = {}
+    for target, rows in rows_by_target.items():
+        if plan is None:
+            result[target] = {
+                span_tuple(row.anchor)
+                for row in rows
+                if row.anchor.get("doc_id") and (row.status != "MERGED" or not row.required)
+            }
+        else:
+            result[target] = excluded_evidence_spans(rows, included_by_target[target])
+    return result
+
+
+def _prune_excluded_fresh_bindings(plan, excluded_map):
+    if not plan.bindings or not excluded_map:
+        return
+    reused = {
+        c.ref
+        for c in plan.claims
+        if c.destination == "reuse" and (c.unbound_evidence or c.ref in plan.sql_variant_refs)
+    }
+    reused_topics = {
+        link["ref"]
+        for ref in reused
+        for link in plan.assets[ref].payload.get("knowledge_refs", [])
+        if isinstance(link, dict) and link.get("ref")
+    }
+    live_assets = build_assets(plan.docs, include_yaml=False)
+    targets_by_topic = defaultdict(set)
+    for claim in plan.claims:
+        target = claim.statement.target.casefold()
+        if not target:
+            continue
+        if claim.ref in live_assets:
+            asset = live_assets[claim.ref]
+            if asset.kind == "knowledge":
+                targets_by_topic[asset.ref].add(target)
+            for link in asset.payload.get("knowledge_refs", []):
+                if isinstance(link, dict) and link.get("ref"):
+                    targets_by_topic[link["ref"]].add(target)
+    kept = []
+    for binding in plan.bindings:
+        topic_excluded = set().union(
+            *(excluded_map.get(t, set()) for t in targets_by_topic[binding.knowledge_ref])
+        )
+        if topic_excluded:
+            binding.source_evidence_refs = [
+                s
+                for s in binding.source_evidence_refs
+                if not is_span_excluded(span_tuple(s), topic_excluded)
+            ]
+        if binding.source_evidence_refs or binding.knowledge_ref in reused_topics:
+            kept.append(binding)
+    plan.bindings[:] = kept
+
+
+def _merge_reused_evidence(
+    db,
+    pid,
+    baseline,
+    plan,
+    changes,
+    *,
+    preview=False,
+    run_ids=(),
+    extra_refs=None,
+    excluded_map=None,
+):
+    from semantica_agent.modules.documents.snapshots import _active
+
+    reused = {
+        c.ref
+        for c in plan.claims
+        if c.destination == "reuse" and (c.unbound_evidence or c.ref in plan.sql_variant_refs)
+    }
+    if not reused:
+        return []
+    topics = {
+        link["ref"] for ref in reused for link in plan.assets[ref].payload.get("knowledge_refs", [])
+    }
+    active = {doc_id: version_id for doc_id, version_id, _ in _active(db, pid)}
+    run_rows = (
+        list(db.scalars(select(Evidence).where(Evidence.run_id.in_(run_ids)))) if run_ids else []
+    )
+    if excluded_map is None:
+        excluded_map = _excluded_by_target(db, run_ids, plan=plan)
+    targets_by_ref = defaultdict(set)
+    for c in plan.claims:
+        if c.ref in reused:
+            targets_by_ref[c.ref].add(c.statement.target.casefold())
+    targets_by_topic = defaultdict(set)
+    for ref in reused:
+        for link in plan.assets[ref].payload.get("knowledge_refs", []):
+            targets_by_topic[link["ref"]].update(targets_by_ref[ref])
+    run_versions = {}
+    for row in run_rows:
+        if row.anchor.get("doc_id") and row.anchor.get("version_id"):
+            run_versions[row.anchor["doc_id"]] = row.anchor["version_id"]
+    for c in plan.claims:
+        for row in c.sources:
+            if row.anchor.get("doc_id") and row.anchor.get("version_id"):
+                run_versions[row.anchor["doc_id"]] = row.anchor["version_id"]
+    for binding in plan.bindings:
+        for span in binding.source_evidence_refs:
+            run_versions.setdefault(span.doc_id, span.version_id)
+    incoming_versions = {**active, **run_versions}
+    paths = {plan.assets[ref].file_path for ref in reused | topics}
+    overlays = approved_evidence.successors(db, pid, approved_evidence.approvals(db, pid))
+    prior = {}
+    for path in sorted(paths):
+        file = baseline[path]
+        prior.update(approved_evidence.ledger(db, pid, path, file.commit_sha, overlays))
+    has_delta = False
+    for binding in plan.bindings:
+        if binding.knowledge_ref not in topics:
+            continue
+        key = (binding.knowledge_ref, binding.section_anchor)
+        if key not in prior:
+            raise invalid()
+        _, sources, section = prior[key]
+        if section["content_sha256"] != binding.content_sha256:
+            raise invalid()
+        topic_excluded = set().union(
+            *(excluded_map.get(t, set()) for t in targets_by_topic[binding.knowledge_ref])
+        )
+        prior_keys = sorted(_span_key(s) for s in sources)
+        spans = {
+            _span_key(s): SourceSpan(**{k: s[k] for k in SourceSpan.model_fields})
+            for s in sources
+            if not is_inactive_doc(
+                s["doc_id"], s["version_id"], active, incoming_versions, run_versions
+            )
+            and not is_span_excluded(span_tuple(s), topic_excluded)
+        }
+        spans.update(
+            {
+                _span_key(s.model_dump()): s
+                for s in binding.source_evidence_refs
+                if not is_span_excluded(span_tuple(s), topic_excluded)
+            }
+        )
+        if not spans:
+            raise invalid()
+        merged_keys = sorted(spans)
+        if merged_keys != prior_keys:
+            has_delta = True
+        binding.source_evidence_refs = [spans[k] for k in merged_keys]
+    anchors = {
+        a.evidence_id: a.model_dump() for a in _anchors(c for c in plan.claims if c.ref in reused)
+    }
+    for ref in sorted(reused):
+        if (ref, None) not in prior:
+            raise invalid()
+        ref_excluded = set().union(*(excluded_map.get(t, set()) for t in targets_by_ref[ref]))
+        prior_ids = set()
+        for source in prior[ref, None][1]:
+            if isinstance(source, str):
+                doc = source.strip().partition("#")[0].partition("@")[0]
+                if doc.startswith(("doc_", "doc:")):
+                    raise invalid()
+                if extra_refs is not None and source not in extra_refs:
+                    extra_refs.append(source)
+                continue
+            if not isinstance(source, dict):
+                raise invalid()
+            if source.get("source_type") != "zone_a":
+                key = digest(ref, source)
+                prior_ids.add(key)
+                anchors[key] = dict(source, evidence_id=key)
+                continue
+            if source.get("target_ref") != ref:
+                raise invalid()
+            span = {k: source[k] for k in SourceSpan.model_fields}
+            key = digest(ref, span)
+            prior_ids.add(key)
+            if is_inactive_doc(
+                source["doc_id"], source["version_id"], active, incoming_versions, run_versions
+            ) or is_span_excluded(span_tuple(source), ref_excluded):
+                continue
+            anchors[key] = dict(source, evidence_id=key, excerpt="")
+        merged_ids = {k for k, v in anchors.items() if v.get("target_ref") == ref}
+        if merged_ids != prior_ids:
+            has_delta = True
+    if not has_delta and not changes and not preview:
+        return []
+    changed = {f.file_path for f in changes}
+    for path in sorted(paths):
+        if path not in changed:
+            changes.append(
+                BatchFileChangeInput(path, "update", yaml_content=baseline[path].yaml_content)
+            )
+    return list(anchors.values())
+
+
+def _freeze_metric_route(link, assets, variant_refs, bound, anchor):
+    link.pop("note_identity", None)
+    link.pop("physical_identity", None)
+    if link["destination"] != "metric" and not (
+        link["destination"] == "reuse" and link["target_ref"] in variant_refs
+    ):
+        return
+    metric = assets.get(link["target_ref"])
+    link["physical_identity"] = _physical_identity(assets, metric)
+    if metric.ref not in variant_refs:
+        return
+    for knowledge in metric.payload.get("knowledge_refs", []):
+        if topic := bound.get((knowledge["ref"], "p1")):
+            link["note_identity"] = _note_identity(topic.model_dump())
+            if not any(
+                _span_key(s.model_dump()) == _span_key(anchor) for s in topic.source_evidence_refs
+            ):
+                link.update(paragraph="", paragraph_sha256="", topic_binding_required=False)
+
+
 def _record_routes(db, runs, claims, user_id, plan):
     assets = build_assets(plan.docs, include_yaml=False)
-    bound = {binding.knowledge_ref for binding in plan.bindings}
+    bound = {(binding.knowledge_ref, binding.section_anchor): binding for binding in plan.bindings}
+    topics = [binding.model_dump() for binding in bound.values()]
     for run in runs:
         run.version += 1
         rows = db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED"))
         for row in rows:
             links = []
+            pair = row.anchor.get("doc_id"), row.anchor.get("version_id")
             for link in row.rules:
-                c = claims[link["fingerprint"]]
+                key = link["fingerprint"]
+                c = claims.get((key, pair)) or claims[key]
                 status = "CONFLICTED" if c.destination == "conflict" else "MERGED"
                 concept_identities = (
                     {
@@ -161,7 +674,7 @@ def _record_routes(db, runs, claims, user_id, plan):
                         **(
                             {"concept_identities": concept_identities} if concept_identities else {}
                         ),
-                        topic_binding_required=c.paragraph.partition("#")[0] in bound,
+                        topic_binding_required=tuple(c.paragraph.split("#", 1)) in bound,
                         destination=c.destination,
                         target_ref=c.ref,
                         paragraph=c.paragraph,
@@ -171,6 +684,17 @@ def _record_routes(db, runs, claims, user_id, plan):
                         alternatives=c.other,
                     )
                 )
+                route = links[-1]
+                if aggregate_shorthand(c.statement):
+                    route["shorthand_identity"] = _shorthand_identity(row, route)
+                route.pop("unbound_variant", None)
+                route.pop("unbound_identity", None)
+                if c.ref in plan.unbound_variant_refs:
+                    route["unbound_variant"] = c.unbound_evidence
+                    route["unbound_identity"] = _unbound_identity(
+                        route, assets[c.ref], assets, topics, row.anchor
+                    )
+                _freeze_metric_route(links[-1], assets, plan.sql_variant_refs, bound, row.anchor)
                 if status == "CONFLICTED":
                     row.status = status
                     run.phase, run.blocker = "blocked", c.reason
@@ -180,7 +704,7 @@ def _record_routes(db, runs, claims, user_id, plan):
     db.flush()
 
 
-def _preview(db, run, changes, plan, settings, user_id):
+def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
     prior = db.scalar(
         select(DistillationRevision).filter_by(
             project_id=run.project_id, proposal_id=run.proposal_id, revision=run.revision
@@ -209,12 +733,39 @@ def _preview(db, run, changes, plan, settings, user_id):
     if (
         run.source == "migration"
         and not run.previous_id
+        and not plan.bindings
+        and not reused_anchors
         and len(changes) == len(reviewed_files(prior)[0])
     ):
         return None
     return prepare_preview(
-        db, run, settings=settings, user_id=user_id, changes=changes, topic_bindings=plan.bindings
+        db,
+        run,
+        settings=settings,
+        user_id=user_id,
+        changes=changes,
+        topic_bindings=plan.bindings,
+        extra_anchors=reused_anchors,
     )
+
+
+_ACTIVE_PHASES = frozenset({"discovered", "queued", "paused"})
+_TERMINAL_PHASES = frozenset({"merged", "blocked", "cancelled", "failed"})
+
+
+def eligible_runs(db, project_id, task_id):
+    db.flush()
+    siblings = list(
+        db.scalars(
+            select(Run)
+            .filter_by(project_id=project_id, task_id=task_id, source="migration")
+            .order_by(Run.target)
+            .execution_options(populate_existing=True)
+        )
+    )
+    if any(r.phase in _ACTIVE_PHASES or r.phase not in _TERMINAL_PHASES for r in siblings):
+        return []
+    return [r for r in siblings if r.phase == "merged" and not r.blocker and not r.proposal_id]
 
 
 def materialize(db, run, *, settings, user_id):
@@ -236,15 +787,8 @@ def materialize(db, run, *, settings, user_id):
     warehouse = live.frozen["project_type"] == "warehouse"
     runs = [live]
     if warehouse and not live.proposal_id:
-        # The last completed target sees all committed peers under the project lock.
-        runs = list(
-            db.scalars(
-                select(Run)
-                .filter_by(project_id=live.project_id, task_id=live.task_id, source="migration")
-                .order_by(Run.target)
-            )
-        )
-        if any(r.phase != "merged" or r.blocker for r in runs):
+        runs = eligible_runs(db, live.project_id, live.task_id)
+        if not runs:
             return None
         if any(
             r.frozen != live.frozen
@@ -253,6 +797,20 @@ def materialize(db, run, *, settings, user_id):
             for r in runs
         ):
             raise invalid()
+    while runs:
+        offending = []
+        result = _materialize(db, live, runs, warehouse, offending, settings, user_id)
+        if not offending or not warehouse or live.proposal_id:
+            return result
+        runs = [r for r in runs if r not in offending]
+        if runs:
+            if db.get(Project, live.project_id) is None:
+                return None
+            live = runs[0]
+    return None
+
+
+def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
         proposal = db.scalar(
@@ -284,11 +842,90 @@ def materialize(db, run, *, settings, user_id):
                 return None
             planning_runs.append(peer)
     claims = _claims(db, planning_runs)
-    docs = {
-        path: row.structured_doc
-        for path, row in _load_baseline_file_records(db, live.project_id).items()
-    }
-    plan = NativePlan(docs, list(claims.values()), warehouse)
+    baseline = _load_baseline_file_records(db, live.project_id)
+    docs = {path: row.structured_doc for path, row in baseline.items()}
+    catalog = None
+    texts, lines = {}, {}
+    if warehouse and live.frozen.get("b_snapshot_ref"):
+        try:
+            catalog = PinnedZoneBCatalog.from_session(
+                db, live.project_id, live.frozen["b_snapshot_ref"]
+            )
+        except ValueError:
+            raise invalid() from None
+        texts, lines = _document_texts(db, live.project_id, claims)
+        claims = _separate_variants(claims, texts)
+    planning_run_ids = [r.run_id for r in planning_runs]
+    from .synthesis_router import _run_restricted
+
+    try:
+        restricted = _run_restricted(db, planning_run_ids)
+    except (AppError, ValueError, TypeError, KeyError):
+        live.phase, live.blocker = "blocked", "受限标识记录无效，请重新分析"
+        return None
+    claims_by_target: dict[str, list] = defaultdict(list)
+    for claim in claims.values():
+        claims_by_target[claim.statement.target].append(claim)
+    public_labels = {}
+    for peer_run in planning_runs:
+        normalized_target = _norm_text(peer_run.target)
+        needs_label = bool(
+            validate_public_content(normalized_target, restricted_identifiers=restricted)
+        )
+        peer_claims = claims_by_target.get(peer_run.target, ())
+        if not needs_label:
+            if any(
+                claim.statement.display_label is not None
+                and str(claim.statement.display_label).strip()
+                and not is_safe_public_label(
+                    normalized_target,
+                    claim.statement.display_label,
+                    restricted=restricted,
+                    require_distinct=needs_label,
+                )
+                for claim in peer_claims
+            ):
+                peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
+                peer_run.version += 1
+                peer_run.updated_at = _utc_now()
+                offending.append(peer_run)
+            continue
+        safe_labels = {
+            claim.statement.display_label.strip()
+            for claim in peer_claims
+            if is_safe_public_label(
+                normalized_target,
+                claim.statement.display_label,
+                restricted=restricted,
+                require_distinct=needs_label,
+            )
+        }
+        canonical_label = next(iter(sorted(safe_labels)), None)
+        if not canonical_label or any(
+            not is_safe_public_label(
+                normalized_target,
+                claim.statement.display_label,
+                restricted=restricted,
+                require_distinct=needs_label,
+            )
+            or claim.statement.display_label.strip() != canonical_label
+            for claim in peer_claims
+        ):
+            peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
+            peer_run.version += 1
+            peer_run.updated_at = _utc_now()
+            offending.append(peer_run)
+        else:
+            public_labels[peer_run.target] = canonical_label
+    if offending:
+        if warehouse and live.proposal_id and live.previous_id and live not in offending:
+            live.phase, live.blocker = "blocked", "同提案其他目标的显示名称需要人工核对"
+            live.version += 1
+            live.updated_at = _utc_now()
+        return None
+    initial_excluded = _excluded_by_target(db, planning_run_ids)
+
+    draft_ontology = []
     if live.proposal_id and live.source not in ("migration", "b_zone_alignment"):
         revision = db.scalar(
             select(DistillationRevision).filter_by(
@@ -300,18 +937,155 @@ def materialize(db, run, *, settings, user_id):
         verify_review_evidence(revision)
         for file in reviewed_files(revision)[0]:
             if file["operation"] != "delete" and file["layer"] == "ontology":
-                plan.include_draft(file["file_path"], file["structured_doc"])
-    try:
-        changes = plan.build()
-    except ValueError as exc:
-        if not warehouse and live.source == "migration":
-            raise invalid() from None
-        live.phase, live.blocker = (
-            "blocked",
-            str(exc)[:256] if type(exc) is ValueError else "候选格式错误，需复核原文",
+                draft_ontology.append((file["file_path"], file["structured_doc"]))
+
+    def _build_plan(active_claims, excluded):
+        candidate_plan = NativePlan(
+            docs,
+            list(active_claims.values()),
+            warehouse,
+            zone_b_catalog=catalog,
+            document_texts=texts,
+            document_lines=lines,
+            excluded_spans=excluded,
+            restricted_identifiers=restricted,
         )
+        for ont_path, ont_doc in draft_ontology:
+            candidate_plan.include_draft(ont_path, ont_doc)
+        return candidate_plan, candidate_plan.build()
+
+    def _run_build(target_claims, excluded):
+        try:
+            return _build_plan(target_claims, excluded)
+        except ValueError as exc:
+            if not warehouse and live.source == "migration":
+                raise invalid() from None
+            failures = [(live, exc)]
+            if warehouse and not live.proposal_id and len(runs) > 1:
+                failures = []
+                for peer in runs:
+                    single = _claims(db, [peer])
+                    if texts:
+                        single = _separate_variants(single, texts)
+                    try:
+                        _build_plan(
+                            single,
+                            {peer.target.casefold(): excluded.get(peer.target.casefold(), set())},
+                        )
+                    except ValueError as error:
+                        failures.append((peer, error))
+                if not failures:
+                    failures = [(peer, exc) for peer in runs]
+            for peer, error in failures:
+                peer.phase = "blocked"
+                peer.blocker = (
+                    str(error)[:256] if type(error) is ValueError else "候选格式错误，需复核原文"
+                )
+                peer.version += 1
+                peer.updated_at = _utc_now()
+                offending.append(peer)
+            return None
+
+    built = _run_build(claims, initial_excluded)
+    if built is None:
         return None
-    _record_routes(db, runs, claims, user_id, plan)
+    plan, changes = built
+    final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
+    if not plan.review_blockers and any(
+        final_excluded.get(t, set()) - initial_excluded.get(t, set()) for t in final_excluded
+    ):
+        claims = _claims(db, planning_runs)
+        if warehouse and live.frozen.get("b_snapshot_ref"):
+            claims = _separate_variants(claims, texts)
+        built = _run_build(claims, final_excluded)
+        if built is None:
+            return None
+        plan, changes = built
+        final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
+    if plan.review_blockers:
+        if warehouse and not live.proposal_id and 0 < len(plan.blocked_targets) < len(runs):
+            for peer in runs:
+                if peer.target in plan.blocked_targets:
+                    peer.phase = "blocked"
+                    peer.blocker = next(
+                        (
+                            c.reason[:256]
+                            for c in plan.claims
+                            if c.statement.target == peer.target
+                            and c.destination == "review_blocker"
+                        ),
+                        "目标规划未通过",
+                    )
+                    peer.version += 1
+                    peer.updated_at = _utc_now()
+                    offending.append(peer)
+            if offending:
+                return None
+        first = plan.review_blockers[0]
+        for claim in claims.values():
+            if claim.destination in (
+                "metric",
+                "rule",
+                "topic",
+                "pending_metrics",
+                "unassigned",
+                "scenario",
+            ):
+                claim.route(
+                    "review_blocker", "", f"[{first['code']}] 同批存在阻断项：{first['message']}"
+                )
+                claim.paragraph = claim.paragraph_sha256 = ""
+        plan.docs = deepcopy(plan.before)
+        plan.bindings.clear()
+        plan.unassigned.clear()
+        plan.physical.clear()
+        plan.sql_variant_refs.clear()
+        plan.unbound_variant_refs.clear()
+        plan.field_pairs.clear()
+        changes = []
+    _prune_excluded_fresh_bindings(plan, final_excluded)
+    reused_refs: list[str] = []
+    reused_anchors = _merge_reused_evidence(
+        db,
+        live.project_id,
+        baseline,
+        plan,
+        changes,
+        preview=bool(live.proposal_id),
+        run_ids=planning_run_ids,
+        extra_refs=reused_refs,
+        excluded_map=final_excluded,
+    )
+    fresh = [
+        a.model_dump()
+        for a in _anchors(
+            c
+            for c in claims.values()
+            if c.destination not in ("skip", "unassigned", "reference", "reuse")
+        )
+    ]
+    anchors = [*fresh, *reused_anchors]
+    if not publication_closed(db, planning_runs, anchors, plan.bindings, reused_refs):
+        for peer in runs:
+            peer.phase, peer.blocker = "blocked", "隔离来源与提案证据重叠，请重新分析"
+            peer.version += 1
+            peer.updated_at = _utc_now()
+        return None
+    if len(runs) > 1:
+        with db.begin_nested() as routes:
+            _record_routes(db, runs, claims, user_id, plan)
+            conflicts = [(peer, peer.blocker) for peer in runs if peer.blocker]
+            if 0 < len(conflicts) < len(runs):
+                routes.rollback()
+        if 0 < len(conflicts) < len(runs):
+            for peer, reason in conflicts:
+                peer.phase, peer.blocker = "blocked", reason[:256]
+                peer.version += 1
+                peer.updated_at = _utc_now()
+                offending.append(peer)
+            return None
+    else:
+        _record_routes(db, runs, claims, user_id, plan)
     if (
         len(planning_runs) > 1
         and live.proposal_id
@@ -339,8 +1113,6 @@ def materialize(db, run, *, settings, user_id):
                     else link
                     for link in row.rules
                 ]
-    if not changes and not (live.proposal_id and live.source != "migration"):
-        return None
     if plan.physical:
         assets = analyze(
             db,
@@ -350,21 +1122,64 @@ def materialize(db, run, *, settings, user_id):
             current_tree=False,
             include_yaml=False,
         )
-        if any(not assets[ref].sql_eligible for ref in plan.physical):
+        if any(ref not in assets or not assets[ref].sql_eligible for ref in plan.physical):
             raise invalid()
+    if (
+        not changes
+        and not plan.review_blockers
+        and not (live.proposal_id and live.source != "migration")
+    ):
+        return None
     if live.proposal_id:
-        return _preview(db, live, changes, plan, settings, user_id)
-    result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
-    files = [asdict(f) for f in result.prepared_files]
-    freeze_topics(db, live.project_id, files, result.impact_summary, plan.bindings, 1)
-    anchors = [
-        a.model_dump()
-        for a in _anchors(
-            c
-            for c in claims.values()
-            if c.destination not in ("skip", "unassigned", "reference", "reuse")
+        if plan.review_blockers:
+            if live.previous_id or live.source != "migration":
+                live.phase, live.blocker = "blocked", plan.review_blockers[0]["message"][:256]
+            return None
+        return _preview(db, live, changes, plan, settings, user_id, reused_anchors=reused_anchors)
+    pending = []
+    if plan.review_blockers:
+        files, bases, manifest = [], {}, manifest_digest([])
+        unique = {
+            (b["target_ref"], b["code"], b["location"], b["message"]): b
+            for b in plan.review_blockers
+        }
+        diagnostics = list(unique.values())
+        impact = dict(
+            review_only_blocker=True,
+            blocker_codes=list(dict.fromkeys(b["code"] for b in diagnostics)),
+            sql_variant_diagnostics=diagnostics,
+            affected_metrics=list(dict.fromkeys(b["target_ref"] for b in diagnostics)),
         )
-    ]
+        pending = [
+            PendingVerificationItemInput(
+                item_id="pnd_" + digest(*key)[:12],
+                target_ref=b["target_ref"],
+                description=f"[{b['code']}] {b['message']}"[:512],
+                required=True,
+                status="UNRESOLVED",
+            ).model_dump()
+            for key, b in unique.items()
+        ]
+    else:
+        result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
+        files = [asdict(f) for f in result.prepared_files]
+        bases, manifest, impact = result.base_commits, result.manifest_sha256, result.impact_summary
+        freeze_topics(db, live.project_id, files, impact, plan.bindings, 1)
+    quarantined_pending = quarantined_items(
+        db, planning_runs, restricted=restricted, public_labels=public_labels
+    )
+    pending.extend(quarantined_pending)
+    summary = (
+        f"跨篇迁移（已核验入稿，隔离 {len(quarantined_pending)} 条待核实来源）"
+        if quarantined_pending
+        else "跨篇迁移，待人工核对"
+    )
+    if reused_anchors and not impact["changed_keys"]:
+        duplicate = approved_evidence.freeze(
+            db, project, actor, files, impact, anchors, reused_refs, [], plan.bindings
+        )
+        if duplicate:
+            return None
     prior = db.execute(
         select(DistillationProposal, DistillationRevision)
         .join(
@@ -375,21 +1190,61 @@ def materialize(db, run, *, settings, user_id):
         .where(
             DistillationProposal.project_id == live.project_id,
             DistillationProposal.source == "migration",
-            DistillationProposal.status.in_(("pending_review", "approved")),
-            DistillationRevision.manifest_sha256 == result.manifest_sha256,
+            DistillationProposal.status.in_(
+                ("pending_review",) if plan.review_blockers else ("pending_review", "approved")
+            ),
+            DistillationRevision.manifest_sha256 == manifest,
         )
     )
     for proposal, revision in prior:
-        if json.loads(revision.evidence_items_json) == anchors and verify_review_evidence(
-            revision
-        ).get("topic_evidence") == result.impact_summary.get("topic_evidence"):
-            for peer in runs:
-                peer.proposal_id = proposal.proposal_id
-                peer.revision = proposal.current_revision
-            db.flush()
-            return None
-    title = next(
-        (c.statement.target for c in claims.values() if c.destination == "topic"), runs[0].target
+        if (
+            json.loads(revision.evidence_items_json) != anchors
+            or json.loads(revision.evidence_refs_json) != reused_refs
+            or json.loads(revision.pending_items_json) != pending
+        ):
+            continue
+        previous = verify_review_evidence(revision)
+        if plan.review_blockers:
+            if (
+                not previous.get("review_only_blocker")
+                or previous.get("sql_variant_diagnostics") != diagnostics
+            ):
+                continue
+        elif previous.get("topic_evidence") != impact.get("topic_evidence"):
+            continue
+        for peer in runs:
+            peer.proposal_id = proposal.proposal_id
+            peer.revision = proposal.current_revision
+        db.flush()
+        if (
+            proposal.current_revision == 1
+            and proposal.status == "pending_review"
+            and not plan.review_blockers
+        ):
+            if _maybe_auto_approve_in_session(
+                db,
+                project=project,
+                actor=actor,
+                proposal_id=proposal.proposal_id,
+                request_id=live.run_id,
+                settings=settings,
+                ts=_utc_now(),
+            ):
+                proposal.summary = "跨篇迁移，已自动通过"
+                db.flush()
+        return None
+    topic_claim = next((c for c in claims.values() if c.destination == "topic"), None)
+    first_claim = next(iter(claims.values()), None)
+    candidate_title = (
+        _public_name(topic_claim.statement)
+        if topic_claim is not None
+        else (_public_name(first_claim.statement) if first_claim is not None else runs[0].target)
+    )
+    title = (
+        candidate_title
+        if candidate_title
+        and not validate_public_content(candidate_title, restricted_identifiers=restricted)
+        else "待核实业务名称"
     )
     item = _create_frozen_proposal_record(
         db,
@@ -399,16 +1254,16 @@ def materialize(db, run, *, settings, user_id):
         ts=_utc_now(),
         source="migration",
         title=title,
-        summary="跨篇迁移，待人工核对",
+        summary=summary,
         prepared_files=files,
-        base_commits=result.base_commits,
-        manifest_sha256=result.manifest_sha256,
-        impact_summary=result.impact_summary,
-        evidence_refs=[],
+        base_commits=bases,
+        manifest_sha256=manifest,
+        impact_summary=impact,
+        evidence_refs=reused_refs,
         evidence_items=anchors,
-        pending_items=[],
+        pending_items=pending,
         conflicts=[],
-        field_pairs=[],
+        field_pairs=plan.field_pairs,
         ambiguities=[],
         clarifications={},
         decision_rationale="",
@@ -417,4 +1272,17 @@ def materialize(db, run, *, settings, user_id):
         peer.proposal_id = item.proposal_id
         peer.revision = item.current_revision
     db.flush()
-    return item
+    approved = _maybe_auto_approve_in_session(
+        db,
+        project=project,
+        actor=actor,
+        proposal_id=item.proposal_id,
+        request_id=live.run_id,
+        settings=settings,
+        ts=_utc_now(),
+    )
+    proposal_row = db.get(DistillationProposal, item.proposal_id)
+    if approved and proposal_row is not None:
+        proposal_row.summary = "跨篇迁移，已自动通过"
+        db.flush()
+    return _build_proposal_detail(db, proposal_row) if proposal_row is not None else item

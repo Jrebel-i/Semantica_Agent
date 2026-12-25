@@ -281,7 +281,7 @@ def test_aggregate_reference_and_duplicate_temporal_coverage(warehouse):
 
 def test_one_to_one_requires_both_sides_and_all_keys(warehouse):
     client = warehouse[0]
-    prepare_warehouse(warehouse)
+    prepare_warehouse(warehouse, ticket_grain=["day_num", "terminal_id"])
     mapping = yaml.safe_load(_air_docs()[PATH])
     join = mapping["relationships"][0]
     join["cardinality"] = "OneToOne"

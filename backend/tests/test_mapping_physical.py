@@ -20,12 +20,15 @@ def _air():
     assert not list(validate_tree(docs, "warehouse"))
     for ds in docs[MODEL]["datasets"]:
         table = ds["source"]
+        grain = ds["nonportable_extensions"][0]["data"]["grain"]
+        physical = [f["expression"]["sql"] for f in ds["fields"] if f["name"] in grain]
         for index, field in enumerate(ds["fields"], 1):
             key = field["name"]
             column = field["expression"]["sql"]
             rows.append(
                 dict(
                     table_name=table,
+                    grain=physical,
                     column_name=column,
                     seq_no=10001 if key == "day_num" else index,
                     data_type="BIGINT" if key in {"issued", "refunded", "net_amount"} else "STRING",
@@ -47,6 +50,20 @@ def _tables(rows):
         )
         for t in parse_zone_b_tables(raw_rows=rows, whitelist=["hive"])
     }
+
+
+@pytest.mark.parametrize("missing", ["dataset", "snapshot"])
+def test_unproven_grain_disables_dataset_and_binding(missing):
+    items, rows = _air()
+    tables = _tables(rows)
+    ds = items["dataset:air.sales"]
+    if missing == "dataset":
+        ds.payload["grain"] = []
+    else:
+        tables[ds.table_ref].grain_candidates_json = "[]"
+    check_physical(items, tables, {})
+    assert ds.status == "unverified" and not ds.sql_eligible
+    assert not items["binding:air__sales_android"].sql_eligible
 
 
 def test_air_resolves_logical_names_but_never_assumes_uniqueness():

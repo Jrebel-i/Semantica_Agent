@@ -5,7 +5,8 @@ export function PlatformModelBudgets({ config }: { config: PlatformSkConfigData 
   const generation = config.default_distill_model || 'qwen-plus';
   const verification = config.default_verify_model || generation;
   const budgets = Array.isArray(config.model_budgets) ? config.model_budgets : [];
-  const models = new Set([generation, verification, ...budgets.map(row => row?.model).filter(Boolean)]);
+  const secondary = config.secondary_verify_model ?? '';
+  const models = new Set([generation, verification, secondary, ...budgets.map(row => row?.model)].filter(Boolean));
 
   return (
     <section aria-label="后台模型预算" className="space-y-3 text-[13px] [overflow-wrap:anywhere]">
@@ -22,7 +23,7 @@ export function PlatformModelBudgets({ config }: { config: PlatformSkConfigData 
             /^[0-9a-f]{64}$/.test(item.version) && Number.isSafeInteger(item.input_limit) &&
             [item.target_input, item.output_reserve, item.output, item.margin, item.window]
               .every(limit => Number.isSafeInteger(limit) && limit > 0));
-          const roles = [generation === model && '生成', verification === model && '校验'].filter(Boolean);
+          const roles = [generation === model && '生成', verification === model && (secondary ? '校验 1' : '校验'), secondary === model && '校验 2'].filter(Boolean);
           return (
             <article key={model} className="min-w-0 space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
               <h4 className="font-semibold">{roles.join(' / ') || '其他模型'} · {modelLabel(model)}</h4>
@@ -35,6 +36,12 @@ export function PlatformModelBudgets({ config }: { config: PlatformSkConfigData 
                   ) : <p>窗口不足，已阻止调用。请调整部署配置。</p>}
                   <p>窗口 {row.window} · 目标输入 {row.target_input} · 安全余量 {row.margin}</p>
                   <p>输出上限 {row.output} · 输出预留 {row.output_reserve}</p>
+                  {row.audit_input_limit != null && Number.isSafeInteger(row.audit_input_limit) && row.audit_input_limit > 0 && (
+                    <p>审计输入 {row.audit_input_limit} 字节
+                      {row.audit_output_reserve != null && ` · 输出预留 ${row.audit_output_reserve}`}
+                      {row.audit_response_bytes != null && ` · 响应上限 ${row.audit_response_bytes} 字节`}
+                    </p>
+                  )}
                   <p>来源 · 部署配置 · 计数方式 <code>{row.count_method}</code></p>
                   <p className="text-xs text-[var(--muted)]">预算版本 <code>{row.version}</code></p>
                 </>

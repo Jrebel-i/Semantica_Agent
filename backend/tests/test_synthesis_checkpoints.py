@@ -21,6 +21,55 @@ class Crash(Local):
         return super().complete(**kwargs)
 
 
+@pytest.mark.parametrize("stale_rules", ["semantic-v6", "semantic-v7", "semantic-v8"])
+def test_semantic_v9_rejects_stale_checkpoint_before_model_calls(kb, stale_rules):
+    from semantica_agent.modules.distillation.semantic_batches import platform
+    from semantica_agent.modules.distillation.synthesis_records import configuration
+
+    engine, settings, run = prepare(kb)
+    config = configuration(platform(engine, settings))
+    assert config["rules"] == "semantic-v9"
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).config = dict(config, rules=stale_rules)
+    client = Local()
+    result = analyze(engine, settings, run.run_id, client=client)
+    assert result.phase == "blocked" and not client.requests
+    assert not result.proposal_id and result.config["rules"] == stale_rules
+
+
+@pytest.mark.parametrize(
+    ("parent_version", "expected_calls"), [("semantic-v8", 2), ("semantic-v9", 0)]
+)
+def test_reanalysis_reuses_only_same_version_verified_batches(kb, parent_version, expected_calls):
+    from semantica_agent.modules.distillation.evidence_ledger import discover
+
+    engine, settings, run = prepare(kb)
+    parent = analyze(engine, settings, run.run_id, client=Local())
+    assert parent.phase == "merged"
+    child = discover(
+        engine,
+        settings,
+        user_id=parent.user_id,
+        frozen=parent.frozen,
+        target=parent.target,
+        task_id="another",
+    )
+    with Session(engine) as db, db.begin():
+        previous = db.get(Run, parent.run_id)
+        previous.config = dict(previous.config, rules=parent_version)
+        current = db.get(Run, child.run_id)
+        current.previous_id = parent.run_id
+        current.proposal_id = parent.proposal_id
+        current.revision = parent.revision
+    client = Local()
+    result = analyze(engine, settings, child.run_id, client=client)
+    assert result.phase == "merged"
+    assert len(client.requests) == expected_calls
+    assert result.config["rules"] == "semantic-v9"
+    with Session(engine) as db:
+        assert db.get(Run, parent.run_id).config["rules"] == parent_version
+
+
 def test_crash_does_not_replay_verified_map_or_silently_rebill(kb):
     engine, settings, run = prepare(kb, 2)
     limits = settings.platform_model_budgets

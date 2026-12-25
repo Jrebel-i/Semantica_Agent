@@ -44,6 +44,8 @@ function doc(docId: string, folderPath: string, filename: string): ZoneADocument
     is_deprecated: false,
     is_frozen: false,
     latest_task_id: null,
+    partial_quarantine: false,
+    quarantined_count: 0,
     updated_at_utc: '2026-12-21T00:00:00Z',
   };
 }

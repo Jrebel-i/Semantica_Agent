@@ -168,6 +168,34 @@ class ZoneAMigrationTask(Base):
     )
 
 
+class ZoneAMigrationCall(Base):
+    __tablename__ = "zone_a_migration_calls"
+    __table_args__ = (
+        Index(
+            "ix_zone_a_migration_calls_lookup",
+            "task_id",
+            "batch_number",
+            "stage",
+            "role",
+            "request_sha256",
+        ),
+    )
+    call_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("zone_a_migration_tasks.task_id", ondelete="CASCADE")
+    )
+    batch_number: Mapped[int] = mapped_column(Integer)
+    stage: Mapped[str] = mapped_column(String(32))
+    role: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    model_name: Mapped[str] = mapped_column(String(128))
+    request_sha256: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(24))
+    response_json: Mapped[str | None] = mapped_column(Text, deferred=True)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class ZoneAMigrationBatch(Base):
     """Source anchor and stage results, scoped by the immutable owner task."""
 

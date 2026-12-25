@@ -95,7 +95,7 @@ def test_inaccessible_active_snapshot_is_not_an_empty_project(kb):
         compile_project(client)
 
 
-def prepare_warehouse(warehouse):
+def prepare_warehouse(warehouse, *, ticket_grain=None):
     client, gateway, factory, root = warehouse
     docs = _air_docs()
     template = gateway.tables_rows[0]
@@ -103,6 +103,9 @@ def prepare_warehouse(warehouse):
     for i, ds in enumerate(
         yaml.safe_load(docs["semantic_models/air.semantic_model.yaml"])["datasets"]
     ):
+        grain = ds["nonportable_extensions"][0]["data"]["grain"]
+        if ds["name"] == "tickets" and ticket_grain:
+            grain = ticket_grain
         for n, field in enumerate(ds["fields"], 1):
             name = field["expression"]["sql"]
             gateway.tables_rows.append(
@@ -111,6 +114,7 @@ def prepare_warehouse(warehouse):
                     "table_id": i + 101,
                     "table_name": ds["source"].split(".")[-1],
                     "column_name": name,
+                    "grain": grain if n == 1 else [],
                     "seq_no": 10001 if name == "day_num" else n,
                     "data_type": "BIGINT" if name.endswith(("_cnt", "_amt")) else "STRING",
                 }
@@ -169,6 +173,10 @@ def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(war
 
 def test_long_lines_keep_original_section_identity_and_line_range(kb):
     client, settings = kb
+    for name, budget in settings.platform_model_budgets.items():
+        settings.platform_model_budgets[name] = budget.model_copy(
+            update={"window": 64000, "target_input": 48000}
+        )
     publish_version(client, settings, "长段" * 1800)
     view = compile_project(client)
     nodes = {node["id"]: node for node in view["graph"]}

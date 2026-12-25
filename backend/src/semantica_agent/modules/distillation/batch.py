@@ -160,6 +160,11 @@ def preserve_requirements(current, pending, conflicts):
     if len(requirements) != len(pending) or len(anchors) != len(conflicts):
         conflict()
     for item in json.loads(current.pending_items_json):
+        if item.get("status") == "QUARANTINED":
+            revised = requirements.get(item["item_id"])
+            if revised != item:
+                conflict()
+            continue
         if item.get("required", True) and item.get("status") != "RESOLVED":
             revised = requirements.get(item["item_id"])
             if (

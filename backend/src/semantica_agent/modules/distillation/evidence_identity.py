@@ -3,11 +3,32 @@
 import hashlib
 import json
 from datetime import date
+from functools import lru_cache
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from semantica_agent.modules.documents.statements import restricted
+from semantica_agent.modules.documents.review import (
+    is_clean_overview_boilerplate,
+    is_clean_variant_boilerplate,
+)
+from semantica_agent.modules.documents.statements import (
+    is_clean_field_source_row,
+    is_clean_navigation_preview_row,
+    is_clean_table_source_line,
+    is_metric_title_scope,
+    is_observed_distribution_header,
+    is_observed_distribution_rows,
+    is_verified_provenance_text,
+    restricted,
+    table_cells,
+)
+
+from .formula_syntax import (
+    looks_like_aggregate,
+    split_top_level_assignment,
+    valid_verbatim_aggregate,
+)
 
 _SOURCE = ("project_id", "doc_id", "version_id", "parser_version", "section_id")
 
@@ -86,8 +107,115 @@ def _specific(value: object) -> bool:
     return _known(value) and value.strip() != "不适用"
 
 
-def classify(mention: dict, text: str) -> tuple[str, str]:
+def _summary_matches(summary: str, text: str, source_kind: str | None) -> bool:
+    summary, text = summary.strip(), text.strip()
+    return summary == text or (
+        source_kind == "OVERVIEW_BOILERPLATE"
+        and text.startswith("# ")
+        and summary == text[2:].strip()
+    )
+
+
+def classify(
+    mention: dict,
+    text: str,
+    *,
+    source_kind=None,
+    table_header=None,
+    section_title=None,
+    next_line=None,
+    variant_title=None,
+    source_titles=None,
+) -> tuple[str, str]:
     """Only an unambiguous S04 background/skip pair can leave the denominator."""
+    if (
+        source_kind
+        in (
+            "NAVIGATION_PREVIEW",
+            "PROVENANCE",
+            "OBSERVED_DISTRIBUTION",
+            "FIELD_SOURCE",
+            "OVERVIEW_BOILERPLATE",
+            "VARIANT_BOILERPLATE",
+        )
+        and _known(text)
+        and (
+            source_kind != "NAVIGATION_PREVIEW"
+            or is_clean_navigation_preview_row(text, table_header)
+        )
+        and (source_kind != "PROVENANCE" or is_verified_provenance_text(text))
+        and (
+            source_kind != "OBSERVED_DISTRIBUTION"
+            or (
+                is_observed_distribution_rows(text, table_header)
+                or (is_observed_distribution_header(text) and table_header == text)
+            )
+        )
+        and (
+            source_kind != "FIELD_SOURCE"
+            or is_clean_field_source_row(text, table_header)
+            or is_clean_table_source_line(text, section_title)
+        )
+        and (
+            source_kind != "OVERVIEW_BOILERPLATE"
+            or is_clean_overview_boilerplate([{"text": line} for line in text.splitlines()], text)
+        )
+        and (
+            source_kind != "VARIANT_BOILERPLATE"
+            or is_clean_variant_boilerplate(
+                [{"text": text}],
+                text,
+                next_line=next_line,
+                variant_title=variant_title,
+            )
+        )
+        and mention.get("triage_category") == "SKIP_DISTILL"
+        and mention.get("mention_role") == "note"
+        and mention.get("statement_type") == "skip"
+        and not any(
+            mention.get(k)
+            for k in (
+                "effective_from",
+                "effective_to",
+                "conditions",
+                "exceptions",
+                "unresolved_terms",
+            )
+        )
+        and isinstance(mention.get("summary_claim"), str)
+        and _summary_matches(mention["summary_claim"], text, source_kind)
+        and (
+            mention.get("applicable_scope") in (None, "")
+            or (
+                isinstance(mention.get("applicable_scope"), str)
+                and (
+                    not restricted(mention["applicable_scope"], reference=True)
+                    or (
+                        source_kind
+                        in ("FIELD_SOURCE", "VARIANT_BOILERPLATE", "OVERVIEW_BOILERPLATE")
+                        and is_metric_title_scope(
+                            mention["applicable_scope"],
+                            source_titles=frozenset(source_titles or ()),
+                        )
+                    )
+                )
+            )
+        )
+    ):
+        reason = (
+            "经核验的导航预览，不生成结构化规则"
+            if source_kind == "NAVIGATION_PREVIEW"
+            else "经核验的观测频次或分布样本，不生成结构化规则"
+            if source_kind == "OBSERVED_DISTRIBUTION"
+            else "经核验的物理字段或来源表清单，不生成结构化规则"
+            if source_kind == "FIELD_SOURCE"
+            else "经核验的指标概览模板说明，不生成结构化规则"
+            if source_kind == "OVERVIEW_BOILERPLATE"
+            else "经核验的口径变体固定结构，不生成结构化规则"
+            if source_kind == "VARIANT_BOILERPLATE"
+            else "经核验的来源与置信度元信息，不生成结构化规则"
+        )
+        return "EXCLUDED", reason
     kind, role = mention.get("triage_category"), mention.get("mention_role")
     background = kind in ("SCENARIO_CONTEXT", "SKIP_DISTILL")
     substantive = role in ("primary_def", "boundary_patch", "enum_dict", "formula")
@@ -137,6 +265,7 @@ class Rule(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True, frozen=True)
 
     target: _Label
+    display_label: _Label | None = None
     business_domain: _Label
     object: _Label
     applicable_scope: _Label
@@ -192,6 +321,7 @@ class Narrative(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     target: _Label
+    display_label: _Label | None = None
     assertion: str = Field(min_length=1)
     statement_type: Literal["process", "reference", "skip", "scenario"]
     business_domain: str | None = None
@@ -203,8 +333,16 @@ Statement = Annotated[Narrative | Rule, Field(discriminator="statement_type")]
 parse_statement = TypeAdapter(Statement).validate_python
 
 
+def _public_name(statement: Statement) -> str:
+    return statement.display_label or statement.target
+
+
+def statement_data(rule: Statement) -> dict:
+    return rule.model_dump(exclude={"display_label"} if rule.display_label is None else None)
+
+
 def semantic_fingerprint(rule: Statement) -> str:
-    return _fingerprint("semantic-v1", rule.model_dump())
+    return _fingerprint("semantic-v1", statement_data(rule))
 
 
 _SUBJECT = (
@@ -222,6 +360,64 @@ def subject(rule: Rule) -> tuple:
     return tuple(getattr(rule, k) for k in _SUBJECT[:-1]) + (tuple(rule.conditions),)
 
 
+def verified_aggregate_expression(rule: Rule) -> str | None:
+    if rule.statement_type != "formula" or not rule.formula:
+        return None
+    return _cached_verified_aggregate(rule.formula, rule.target)
+
+
+@lru_cache(maxsize=1024)
+def _cached_verified_aggregate(formula: str, target: str) -> str | None:
+    lhs, rhs = split_top_level_assignment(formula)
+    if lhs not in (None, target) or not looks_like_aggregate(rhs):
+        return None
+    return rhs if valid_verbatim_aggregate(rhs) else None
+
+
+def _bare_aggregate_surface(rule: Rule) -> str | None:
+    rhs = verified_aggregate_expression(rule)
+    if not rhs:
+        return None
+    text = rule.assertion
+    table = text.startswith("|")
+    if table:
+        cells = table_cells(text, strict=True)
+        if not text.endswith("|") or len(cells) != 2 or cells[0] not in ("汇总方式", "聚合方式"):
+            return None
+        text = cells[1]
+    if text.startswith("`") and text.endswith("`") and text.count("`") == 2:
+        text = text[1:-1]
+    if text == rhs:
+        return rhs
+    lhs, expression = split_top_level_assignment(text)
+    return rhs if not table and lhs == rule.target and expression == rhs else None
+
+
+@lru_cache(maxsize=1024)
+def _formula_rhs(formula: str) -> str:
+    return split_top_level_assignment(formula)[1]
+
+
+def equivalent_formula_surfaces(left: Statement, right: Statement) -> bool:
+    if left.statement_type != "formula" or right.statement_type != "formula":
+        return False
+    if left.conditions or right.conditions or left.exceptions or right.exceptions:
+        return False
+    if subject(left) != subject(right) or any(
+        getattr(left, k) != getattr(right, k)
+        for k in ("effective_from", "effective_to", "unit", "precision", "grain")
+    ):
+        return False
+    if (
+        not left.formula
+        or not right.formula
+        or _formula_rhs(left.formula) != _formula_rhs(right.formula)
+    ):
+        return False
+    expression = _bare_aggregate_surface(left)
+    return expression is not None and expression == _bare_aggregate_surface(right)
+
+
 def conflicts(left: Rule, right: Rule) -> bool:
     """Flag divergent assertions for review. ISO day strings compare chronologically."""
     if (
@@ -233,6 +429,8 @@ def conflicts(left: Rule, right: Rule) -> bool:
     if not overlaps(
         left.effective_from, left.effective_to, right.effective_from, right.effective_to
     ):
+        return False
+    if equivalent_formula_surfaces(left, right):
         return False
     return any(getattr(left, k) != getattr(right, k) for k in _ASSERTION)
 

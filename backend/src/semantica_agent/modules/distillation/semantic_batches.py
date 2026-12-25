@@ -1,14 +1,21 @@
 """Plan requests using the actual generator and verifier envelopes, before sending either."""
 
 import json
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
+from semantica_agent.core import llm_protocol
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.operations.model_policy import (
+    ResolvedModelPolicy,
+    resolve_model_policy,
+)
 from semantica_agent.request_budget import BudgetError
+from semantica_agent.semantic_audit.diagnostics import extract_usage_metrics
 
 from . import investigation, semantic_extract, synthesis
-from .budget_ledger import Ledger
+from .budget_ledger import _ATTEMPT, Ledger
 
 
 def encoded(data):
@@ -39,25 +46,45 @@ class Batch:
     verify: bytes
 
 
+_WIRE_SOURCE_FIELDS = frozenset({"id", "anchor", "text", "mentions"})
+
+
 def _batch(target, sources, models, limit):
-    payload = dict(target=target, sources=sources)
-    if len(encoded(sources)) > limit:
+    wire_sources = [{k: v for k, v in s.items() if k in _WIRE_SOURCE_FIELDS} for s in sources]
+    payload = dict(target=target, sources=wire_sources)
+    comparison_ids = [s["id"] for s in sources if semantic_extract.is_comparison_row(s)]
+    if comparison_ids:
+        payload["comparison_source_ids"] = comparison_ids
+    if len(encoded(wire_sources)) > limit:
         raise BudgetError("证据超出本批上限")
-    # The response must at least reproduce the quotation and one rule per location.
+    estimated_response_bytes = 200 + sum(
+        max(1, len(s["mentions"])) * (550 + 2 * len(encoded(s["text"]))) for s in sources
+    )
     minimum = 200 + sum(550 + 2 * len(encoded(s["text"])) for s in sources)
     requests = []
     for model in models:
-        if minimum > model.window.output_reserve:
+        if model.window.configured_synthesis:
+            pack_cap = min(
+                model.window.response_byte_limit, max(16_000, model.window.output_reserve)
+            )
+            if estimated_response_bytes > pack_cap:
+                raise BudgetError("模型响应超过配置的字节上限")
+        elif minimum > model.window.output_reserve:
             raise BudgetError("输出预留不足以覆盖本批证据")
         requests.append(
-            synthesis.serialize(model.window, model.model, semantic_extract.MAP_SYSTEM, payload)
+            synthesis.serialize(
+                model.window,
+                model.model,
+                semantic_extract.MAP_SYSTEM,
+                payload,
+                disable_thinking=getattr(model, "disable_thinking", False),
+            )
         )
     return Batch(sources, *requests)
 
 
 def plan(target, sources, models):
     """Ordinary targets take one window. Split targets keep a stable ordering and no gaps."""
-    # Source order is fixed from the ledger before opening any document.
     ordered = iter(sources)
     buffered = []
     for source in ordered:
@@ -86,15 +113,48 @@ def plan(target, sources, models):
         yield current
 
 
+def platform_policy(engine, settings) -> ResolvedModelPolicy:
+    return resolve_model_policy(engine, settings, stage2=True)
+
+
 def platform(engine, settings):
-    return (
-        investigation._platform(engine, settings),
-        investigation._platform(engine, settings, verify=True),
-    )
+    return _platforms(platform_policy(engine, settings))
+
+
+def _platforms(policy):
+
+    def platform_for(spec):
+        return investigation._Platform(
+            policy.base_url,
+            spec.model,
+            policy.config_version,
+            policy.key,
+            spec.window,
+            spec.disable_thinking,
+            spec.wire_limit,
+        )
+
+    return tuple(map(platform_for, (policy.primary, *policy.verifiers)))
 
 
 def request_id(run_id, token, stage):
     return sha256(f"{run_id}:{token}:{stage}".encode()).hexdigest()
+
+
+InvalidResponse = synthesis.InvalidResponse
+PolicyRejectionResponse = investigation.PolicyRejectionResponse
+ResponseBudgetError = synthesis.ResponseBudgetError
+PreDispatchError = synthesis.PreDispatchError
+
+
+class SensitiveResponse(PolicyRejectionResponse):
+    pass
+
+
+class PreDispatchAppError(Exception):
+    def __init__(self, original):
+        super().__init__(original.message)
+        self.original = original
 
 
 class Calls:
@@ -103,13 +163,33 @@ class Calls:
     def __init__(self, engine, settings, run, client, job=None):
         self.job = job
         self.token = ""
+        self.active_key = None
         self.engine = engine
+        enabled = (run.config or {}).get("partial_quarantine_enabled") is True
+        if not enabled and settings.stage2_partial_quarantine_enabled:
+            settings = settings.model_copy(update={"stage2_partial_quarantine_enabled": False})
         self.settings = settings
         self.run = run
         self.client = client
-        self.models = platform(engine, settings)
+        self.policy = platform_policy(engine, settings)
+        self.models = _platforms(self.policy)
         self.received = False
+        self.dispatched = False
+        self._usage_lock = threading.Lock()
         self.usage = {}
+
+    def check_policy(self):
+        current = platform_policy(self.engine, self.settings)
+        if (
+            self.models != _platforms(current)
+            or self.policy.protocol_version != current.protocol_version
+            or self.policy.escalation != current.escalation
+            or (
+                self.policy.protocol_version == "semantic_v2"
+                and self.policy.policy_digest != current.policy_digest
+            )
+        ):
+            raise BudgetError("平台模型配置已变化")
 
     def check(self):
         from .synthesis_records import authorize
@@ -121,41 +201,232 @@ class Calls:
             if not live or live.version != self.run.version:
                 raise BudgetError("执行版本已变化")
             authorize(db, live, self.settings, self.job)
-        if self.models != platform(self.engine, self.settings):
-            raise BudgetError("平台模型配置已变化")
+        self.check_policy()
 
-    def __call__(self, stage, request):
+    def preflight_request(self, model, stage, request, *, escalation=None):
         self.check()
-        model = self.models[stage == "verify"]
-        length = model.window.check_synthesis(request)
+        if escalation is not None:
+            window = escalation.window
+            try:
+                info = llm_protocol.inspect_request(escalation.protocol, request)
+                if (
+                    escalation != self.policy.escalation
+                    or stage not in {"extract", "repair"}
+                    or model != self.models[0]
+                    or info["model"] != escalation.model
+                    or info["max_output_tokens"] != window.output_reserve
+                    or info["reasoning_effort"] != escalation.reasoning_effort
+                ):
+                    raise ValueError
+                investigation._check_data(json.loads(info["user_content"]), self.policy.key)
+            except ValueError as exc:
+                raise BudgetError("请求与升级模型配置不一致") from exc
+            return (
+                window.check_synthesis(request),
+                window.output_reserve,
+                window.response_byte_limit,
+            )
+        window = model.window
+        if stage.startswith(("inv_", "audit_", "red_audit_")) and window.configured_audit:
+            length = len(request)
+            if not 0 < length <= window.audit_input_limit:
+                raise BudgetError("审计请求超出后台模型可用输入")
+            reserve = window.audit_output_reserve
+            byte_limit = window.audit_response_byte_limit
+        else:
+            length = window.check_synthesis(request)
+            reserve = window.output_reserve
+            byte_limit = window.response_byte_limit
         envelope = json.loads(request)
-        if (envelope["model"], envelope["max_tokens"]) != (
+        expected_thinking = (
+            {"type": "disabled"} if getattr(model, "disable_thinking", False) else None
+        )
+        if (envelope["model"], envelope["max_tokens"], envelope.get("thinking")) != (
             model.model,
-            model.window.output_reserve,
+            reserve,
+            expected_thinking,
         ):
             raise BudgetError("请求与模型配置不一致")
         investigation._check_data(json.loads(envelope["messages"][-1]["content"]), model.key)
-        # Map and Reduce calls are independent of the four-round investigation allowance.
+        return length, reserve, byte_limit
+
+    def __call__(self, stage, request):
+        from .synthesis_records import call_admitter
+
         self.received = False
         key = request_id(self.run.run_id, self.token, stage)
-        ledger = Ledger(self.engine, self.run.project_id, self.run.task_id, self.run.run_id, key)
-        attempt = synthesis.Attempt(key, ledger)
-        reserve = model.window.output_reserve
+        admit = (
+            call_admitter(
+                run=self.run,
+                job=self.job,
+                key=self.active_key,
+                token=self.token,
+                req_id=key,
+                settings=self.settings,
+                policy=self.policy,
+                check_policy=self.check_policy,
+            )
+            if self.active_key is not None or self.job is not None
+            else None
+        )
         try:
-            with attempt.model(1, length, reserve, 30, batches=int(stage == "map")) as timeout:
-                response = (self.client or investigation.HttpInvestigator(attempt)).complete(
-                    base_url=model.url,
-                    model=model.model,
-                    api_key=model.key,
-                    request=request,
-                    timeout=timeout,
+            result, self.received = self.invoke_request(
+                self.models[stage == "verify"],
+                stage,
+                request,
+                key=key,
+                batches=int(stage == "map"),
+                admit=admit,
+            )
+        except InvalidResponse:
+            self.received = True
+            raise
+        return result
+
+    def invoke_request(
+        self,
+        model,
+        stage,
+        request,
+        *,
+        key,
+        batches=0,
+        admit=None,
+        metrics=None,
+        split_capacity: bool = False,
+        harvest=None,
+        escalation=None,
+    ):
+        from semantica_agent.core.errors import AppError
+
+        try:
+            if escalation is None:
+                length, reserve, byte_limit = self.preflight_request(model, stage, request)
+            else:
+                length, reserve, byte_limit = self.preflight_request(
+                    model, stage, request, escalation=escalation
                 )
-                self.received = True
-                attempt.account(response, length, reserve)
-                if not isinstance(response, dict) or len(encoded(response)) > reserve:
-                    raise BudgetError("响应超出预留")
-                investigation._check_data(response, model.key)
-                ledger.left()
-                return response
+        except BudgetError as exc:
+            raise PreDispatchError(str(exc)) from exc
+        except AppError as exc:
+            if exc.code in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN") or exc.code.startswith(
+                "CREDENTIAL_"
+            ):
+                raise PreDispatchAppError(exc) from exc
+            raise
+        timeout_seconds = self.settings.zone_a_migration_timeout_seconds
+        ledger = Ledger(
+            self.engine,
+            self.run.project_id,
+            self.run.task_id,
+            self.run.run_id,
+            key,
+            attempt=replace(_ATTEMPT, seconds=timeout_seconds),
+        )
+        attempt = synthesis.Attempt(key, ledger)
+        dispatched = False
+        received = False
+        try:
+            try:
+                with attempt.model(
+                    1,
+                    length,
+                    reserve,
+                    timeout_seconds,
+                    batches=batches,
+                    fail_version=self.run.version,
+                    admit=admit,
+                    wait_concurrency=True,
+                ) as timeout:
+                    dispatched = True
+                    self.dispatched = True
+                    semantic = self.policy.protocol_version == "semantic_v2"
+                    client = self.client or investigation.HttpInvestigator(
+                        attempt,
+                        wire_limit=(escalation or model).wire_limit,
+                        **(dict(harvest=harvest) if harvest is not None else {}),
+                        **(dict(split_capacity=True) if split_capacity else {}),
+                        **(dict(semantic=True, metrics=metrics) if semantic else {}),
+                    )
+                    if self.client is None and not escalation:
+                        client._response_byte_limit = byte_limit
+                    if escalation:
+                        response = client.complete_protocol(
+                            base_url=escalation.base_url,
+                            protocol=escalation.protocol,
+                            model=escalation.model,
+                            api_key=self.policy.key,
+                            request=request,
+                            timeout=timeout,
+                            auth_mode=escalation.auth_mode,
+                            anthropic_version=escalation.anthropic_version,
+                            response_byte_limit=byte_limit,
+                        )
+                    else:
+                        response = client.complete(
+                            base_url=model.url,
+                            model=model.model,
+                            api_key=model.key,
+                            request=request,
+                            timeout=timeout,
+                        )
+                    received = True
+                    if metrics is not None and isinstance(response, synthesis.Answer):
+                        metrics.update(extract_usage_metrics(response.usage))
+                    try:
+                        attempt.account(response, length, reserve)
+                        if not isinstance(response, dict):
+                            raise ValueError("模型响应结构无效")
+                        if len(encoded(response)) > byte_limit:
+                            if split_capacity:
+                                raise synthesis.OutputCapacityError("content_bytes")
+                            raise BudgetError("模型响应超过配置的字节上限")
+                        try:
+                            investigation._check_data(response, model.key)
+                        except ValueError as exc:
+                            if self.policy.escalation:
+                                raise SensitiveResponse("模型响应包含受限内容") from exc
+                            raise
+                        ledger.left()
+                    except (synthesis.OutputCapacityError, SensitiveResponse):
+                        raise
+                    except (BudgetError, TimeoutError) as exc:
+                        raise ResponseBudgetError(str(exc)) from exc
+                    except (TypeError, ValueError, KeyError, IndexError) as exc:
+                        raise InvalidResponse(str(exc)) from exc
+            except InvalidResponse as exc:
+                if received and isinstance(response, dict) and harvest is not None:
+                    harvest(response)
+                if isinstance(exc, ResponseBudgetError) and not dispatched:
+                    raise PreDispatchError(str(exc)) from exc
+                raise
+            except AppError as exc:
+                if not dispatched and (
+                    exc.code in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN")
+                    or exc.code.startswith("CREDENTIAL_")
+                ):
+                    raise PreDispatchAppError(exc) from exc
+                raise
+            except BudgetError as exc:
+                if not dispatched:
+                    raise PreDispatchError(str(exc)) from exc
+                if received or attempt._actual:
+                    if received and isinstance(response, dict) and harvest is not None:
+                        harvest(response)
+                    ledger.fail_version(self.run.version)
+                    raise ResponseBudgetError(str(exc)) from exc
+                raise
+            except TimeoutError as exc:
+                if not dispatched:
+                    raise PreDispatchError(str(exc)) from exc
+                raise
+            return response, True
         finally:
-            self.usage = ledger.snapshot()["concept"]
+            while True:
+                with self._usage_lock:
+                    previous = self.usage
+                usage = ledger.snapshot()["concept"]
+                with self._usage_lock:
+                    if self.usage is previous:
+                        self.usage = usage
+                        break

@@ -11,11 +11,11 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, delete, func, select
+from sqlalchemy import Engine, and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, defer, selectinload
+from sqlalchemy.orm import Session, defer, object_session, selectinload
 
-from semantica_agent.config import Settings
+from semantica_agent.config import Settings, zone_a_active_horizon_seconds
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -33,6 +33,8 @@ from semantica_agent.modules.documents.models import (
     ZoneADocument,
     ZoneADocumentVersion,
     ZoneAFolder,
+    ZoneAMigrationBatch,
+    ZoneAMigrationCall,
     ZoneAMigrationTask,
 )
 from semantica_agent.modules.documents.parser import (
@@ -41,6 +43,7 @@ from semantica_agent.modules.documents.parser import (
     parse_document_bytes,
 )
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
@@ -49,11 +52,29 @@ from semantica_agent.modules.iam.usecases import (
 )
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
+from semantica_agent.modules.operations.model_policy import resolve_model_policy
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
-from . import batches, notices, references, review, snapshots
-from .checkpoints import Checkpoints, Superseded
+from . import (
+    batches,
+    notices,
+    references,
+    review,
+    semantic_migration,
+    semantic_v2_compat,
+    snapshots,
+)
+from .checkpoints import (
+    STAGE1_PROTOCOL_V2,
+    STAGE1_PROTOCOL_V3,
+    Checkpoints,
+    Superseded,
+    is_frozen_replacement,
+    latest_migration_call,
+    stage1_limits,
+)
+from .preflight import lint_zone_a_document
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
 
@@ -107,6 +128,9 @@ class ZoneADocumentListItem(BaseModel):
     is_deprecated: bool = False
     is_frozen: bool = False
     latest_task_id: str | None = None
+    partial_quarantine: bool = False
+    quarantined_count: int = 0
+    quarantined_sources: list[dict[str, Any]] = Field(default_factory=list)
     updated_at_utc: str
 
 
@@ -261,6 +285,9 @@ class ZoneAMigrationTaskItem(BaseModel):
     legacy_baseline: bool = False
     stale_ignored: bool = False
     requires_human_review: bool = True
+    partial_quarantine: bool = False
+    quarantined_count: int = 0
+    quarantined_sources: list[dict[str, Any]] = Field(default_factory=list)
     error_code: str | None = None
     error_detail: str | None = None
     created_at_utc: str
@@ -305,6 +332,9 @@ class ZoneADocumentDetailData(BaseModel):
     pending_verification_items: list[dict[str, Any]] = Field(default_factory=list)
     mentions: list[ZoneAConceptMentionItem] = Field(default_factory=list)
     requires_human_review: bool = True
+    partial_quarantine: bool = False
+    quarantined_count: int = 0
+    quarantined_sources: list[dict[str, Any]] = Field(default_factory=list)
     candidate_manifest_sha256: str | None = None
     editable: bool = False
 
@@ -553,6 +583,23 @@ def get_zone_a_tree(
     total_pages = ceil(total / page_size) if total > 0 else 0
     start = (page - 1) * page_size
     page_items = filtered_docs[start : start + page_size]
+    task_ids = [d.latest_task_id for d in page_items if d.latest_task_id]
+    with session_factory() as session:
+        quarantine_by_task = (
+            {
+                key: _quarantine_fields(_safe_json_obj(raw, {}))
+                for key, raw in session.execute(
+                    select(
+                        ZoneAMigrationTask.task_id, ZoneAMigrationTask.verification_payload_json
+                    ).where(
+                        ZoneAMigrationTask.project_id == project_id,
+                        ZoneAMigrationTask.task_id.in_(task_ids),
+                    )
+                )
+            }
+            if task_ids
+            else {}
+        )
 
     return ZoneATreeData(
         project_id=project.project_id,
@@ -575,6 +622,7 @@ def get_zone_a_tree(
                 is_deprecated=bool(d.is_deprecated),
                 is_frozen=bool(d.is_frozen),
                 latest_task_id=d.latest_task_id,
+                **quarantine_by_task.get(d.latest_task_id, {}),
                 updated_at_utc=_format_utc(d.updated_at),
             )
             for d in page_items
@@ -942,6 +990,7 @@ def get_zone_a_document_detail(
     version_id: str | None = None,
     section_id: str | None = None,
     start_line: int | None = None,
+    settings: Settings | None = None,
     end_line: int | None = None,
 ) -> ZoneADocumentDetailData:
     """Read an immutable versioned original with deterministic line & section anchors."""
@@ -1006,6 +1055,14 @@ def get_zone_a_document_detail(
                 ZoneAMigrationTask.version_id == active.version_id,
             )
             .order_by(ZoneAMigrationTask.stale_ignored.asc(), ZoneAMigrationTask.created_at.desc())
+        )
+        serialized_task = (
+            _serialize_task(
+                version_task,
+                timeout_seconds=(settings.zone_a_migration_timeout_seconds if settings else 180),
+            )
+            if version_task is not None
+            else None
         )
         mention_rows = list(
             session.scalars(
@@ -1089,6 +1146,14 @@ def get_zone_a_document_detail(
         candidates_list = frozen["candidates"]
         outbound_hints = frozen["outbound_hints"]
         parser_warnings = frozen["parser_warnings"]
+    preflight_notices = [
+        notice.as_dict() for notice in lint_zone_a_document(lines, sections, outbound_hints)
+    ]
+    existing_review_notices = ver_payload.get("review_notices", [])
+    review_notice_items = (
+        list(existing_review_notices) if isinstance(existing_review_notices, list) else []
+    )
+    review_notice_items.extend(preflight_notices)
     return ZoneADocumentDetailData(
         doc_id=doc.doc_id,
         project_id=doc.project_id,
@@ -1107,10 +1172,10 @@ def get_zone_a_document_detail(
         highlighted_range=highlighted,
         outbound_hints=outbound_hints if isinstance(outbound_hints, list) else [],
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
-        latest_task=_serialize_task(version_task) if version_task is not None else None,
+        latest_task=serialized_task,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
         business_questions=ver_payload.get("business_questions"),
-        review_notices=ver_payload.get("review_notices", []),
+        review_notices=review_notice_items,
         verification_diffs=review.feedback(diffs_list),
         pending_verification_items=review.feedback(pending_list, pending=True)
         if isinstance(pending_list, list)
@@ -1144,6 +1209,7 @@ def get_zone_a_document_detail(
         requires_human_review=(
             bool(version_task.requires_human_review) if version_task is not None else True
         ),
+        **_quarantine_fields(ver_payload),
         candidate_manifest_sha256=(
             version_task.candidate_manifest_sha256 if version_task is not None else None
         ),
@@ -1160,19 +1226,58 @@ def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
-def _call_is_active(task: ZoneAMigrationTask, now: datetime) -> bool:
+def _quarantine_fields(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not payload.get("partial_quarantine"):
+        return {}
+    from semantica_agent.semantic_audit.quarantine import stage1_entry_quarantinable, valid_span
+
+    sources = payload.get("quarantined_sources")
+    if (
+        payload["partial_quarantine"] is not True
+        or not isinstance(sources, list)
+        or not sources
+        or not all(valid_span(s) and stage1_entry_quarantinable(s) for s in sources)
+    ):
+        raise snapshots._invalid()
+    return dict(
+        partial_quarantine=True, quarantined_count=len(sources), quarantined_sources=sources
+    )
+
+
+def _call_is_active(task: ZoneAMigrationTask, now: datetime, *, timeout_seconds: int = 180) -> bool:
     # Allow a full gateway timeout plus a grace period for a lost worker.
     # Legacy calls have no plan and already require operator reconciliation.
     return bool(
         task.outstanding_call_id
         and task.batch_plan_sha256
         and task.stage in {"generating", "verifying"}
-        and now < _utc_now(task.updated_at) + timedelta(seconds=120)
+        and now
+        < _utc_now(task.updated_at)
+        + timedelta(seconds=zone_a_active_horizon_seconds(timeout_seconds))
     )
 
 
-def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
+def _serialize_task(
+    row: ZoneAMigrationTask, *, timeout_seconds: int = 180
+) -> ZoneAMigrationTaskItem:
     completed = _safe_json_obj(row.completed_stages_json, [])
+    verification = _safe_json_obj(row.verification_payload_json, {})
+    outstanding = (
+        None
+        if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
+        else row.outstanding_call_id
+    )
+    if (
+        outstanding is None
+        and row.status == "failed"
+        and row.error_code == "MODEL_USAGE_OVERRUN"
+        and not row.stale_ignored
+    ):
+        sess = object_session(row)
+        if sess is not None:
+            unreconciled = _unreconciled_overrun_call_ids(sess, row.project_id, row.task_id)
+            if unreconciled:
+                outstanding = unreconciled[0]
     return ZoneAMigrationTaskItem(
         task_id=row.task_id,
         project_id=row.project_id,
@@ -1183,9 +1288,13 @@ def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
         stage=row.stage,
         attempt_count=int(row.attempt_count),
         failure_stage=row.failure_stage,
-        outstanding_call_id=None if _call_is_active(row, _utc_now()) else row.outstanding_call_id,
+        outstanding_call_id=outstanding,
         batches=[
-            BatchProgress(number=b.number, stage=b.stage, **json.loads(b.anchor_json))
+            BatchProgress(
+                number=b.number,
+                stage=b.stage,
+                **{k: v for k, v in json.loads(b.anchor_json).items() if k != "_execution"},
+            )
             for b in row.batches
         ],
         completed_stages=[str(x) for x in completed] if isinstance(completed, list) else [],
@@ -1195,6 +1304,7 @@ def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
         legacy_baseline=bool(row.legacy_baseline),
         stale_ignored=bool(row.stale_ignored),
         requires_human_review=bool(row.requires_human_review),
+        **_quarantine_fields(verification),
         error_code=row.error_code,
         error_detail=row.error_detail,
         created_at_utc=_format_utc(row.created_at),
@@ -1211,6 +1321,7 @@ def list_zone_a_migration_tasks(
     doc_id: str | None = None,
     page: int = 1,
     page_size: int = 10,
+    settings: Settings | None = None,
 ) -> PaginatedData[ZoneAMigrationTaskItem]:
     """Return paginated Zone A migration tasks scoped to `project_id`."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
@@ -1223,13 +1334,11 @@ def list_zone_a_migration_tasks(
         if doc_id:
             filters.append(ZoneAMigrationTask.doc_id == doc_id)
         total = session.scalar(select(func.count(ZoneAMigrationTask.task_id)).where(*filters))
-        # Progress polling needs anchors for this page only, never model payloads.
         stmt = (
             select(ZoneAMigrationTask)
             .options(
                 selectinload(ZoneAMigrationTask.batches),
                 defer(ZoneAMigrationTask.generated_payload_json),
-                defer(ZoneAMigrationTask.verification_payload_json),
             )
             .where(*filters)
             .order_by(ZoneAMigrationTask.updated_at.desc(), ZoneAMigrationTask.task_id.asc())
@@ -1237,14 +1346,239 @@ def list_zone_a_migration_tasks(
             .limit(page_size)
         )
         rows = session.scalars(stmt).all()
+        timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
+        items = [_serialize_task(r, timeout_seconds=timeout_seconds) for r in rows]
     total_pages = ceil(total / page_size) if total > 0 else 0
     return PaginatedData(
-        items=[_serialize_task(r) for r in rows],
+        items=items,
         page=page,
         page_size=page_size,
         total=total,
         total_pages=total_pages,
     )
+
+
+def _migration_source(session, settings, doc, version, project_type, lines):
+    facts, wave3_facts, target_bodies = references.checks_with_wave3(
+        session, settings, doc, project_type, lines
+    )
+    lineage = []
+    if project_type == "warehouse":
+        from ..warehouse.usecases import migration_lineage
+
+        lineage = migration_lineage(session, settings, doc.project_id, facts)
+    notes = notices.collect(lines, facts, lineage)
+    result = dict(
+        project_id=doc.project_id,
+        project_type=project_type,
+        doc_id=doc.doc_id,
+        version_id=version.version_id,
+        filename=doc.filename,
+        reference_checks=facts,
+        review_notices=notes,
+        linked_excerpts=notices.excerpts(
+            session, doc.project_id, lines, facts, notes, bodies=target_bodies
+        ),
+    )
+    result["_wave4_notices"] = notices.collect(lines, facts, lineage, policy="wave4")
+    if wave3_facts is not None:
+        wave3_notes = notices.collect(lines, wave3_facts, lineage, policy="wave4")
+        result["_wave3_replay"] = dict(
+            reference_checks=wave3_facts,
+            review_notices=wave3_notes,
+            linked_excerpts=notices.excerpts(
+                session,
+                doc.project_id,
+                lines,
+                wave3_facts,
+                wave3_notes,
+                bodies=target_bodies,
+            ),
+        )
+    return result
+
+
+def _window_replacement(session, settings, task, doc, version, project_type):
+    batch = task.batches[0]
+    receipt = _safe_json_obj(batch.generated_json, None)
+    lines = _safe_json_obj(version.lines_json, [])
+    config = session.get(PlatformModelConfig, "default")
+    if not (
+        settings
+        and config
+        and config.base_url
+        and config.default_distill_model
+        and task.batch_plan_sha256
+        and task.outstanding_call_id is None
+        and task.verification_payload_json is None
+        and _safe_json_obj(task.completed_stages_json, None) == ["generated"]
+        and batch.number == 1
+        and batch.stage == "verify_failed"
+        and batch.verified_json is None
+        and isinstance(receipt, dict)
+        and not receipt.get("truncated")
+        and all(
+            isinstance(receipt.get(k), list) and all(isinstance(i, dict) for i in receipt[k])
+            for k in batches.EMPTY
+        )
+        and all(batches.valid_mention(m) for m in receipt["mentions"])
+        and lines
+        and _safe_json_obj(batch.anchor_json, None) == batches.Piece(lines, []).anchor()
+        and "\n".join(r["text"] for r in lines) == version.normalized_text
+    ):
+        return None
+    source = _migration_source(session, settings, doc, version, project_type, lines)
+    names = (
+        config.default_distill_model.strip(),
+        (config.default_verify_model or config.default_distill_model).strip(),
+    )
+    try:
+        _, (_, pieces, digest), _ = batches.migration_plan(
+            settings,
+            names,
+            source,
+            lines,
+            _safe_json_obj(version.sections_json, None),
+            version.parser_version,
+            version.content_sha256,
+            config.base_url.strip(),
+            None,
+            False,
+        )
+    except DualModelCallError:
+        return None
+    if len(pieces) > 1 and digest != task.batch_plan_sha256:
+        return names, pieces, digest
+    return None
+
+
+def _has_semantic_calls(session, task_id):
+    return (
+        session.scalar(
+            select(ZoneAMigrationCall.call_id)
+            .where(
+                ZoneAMigrationCall.task_id == task_id,
+                ZoneAMigrationCall.role.in_(("primary", "verifier_1", "verifier_2")),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _frozen_protocol(session, task, settings):
+    protocols = set()
+    for batch in task.batches:
+        anchor = _safe_json_obj(batch.anchor_json, None)
+        if not isinstance(anchor, dict):
+            return "invalid"
+        execution = anchor.get("_execution", {})
+        if not isinstance(execution, dict):
+            return "invalid"
+        protocol = execution.get("protocol")
+        if "_execution" in anchor and protocol not in (STAGE1_PROTOCOL_V2, STAGE1_PROTOCOL_V3):
+            return "invalid"
+        protocols.add(protocol)
+    if len(protocols) > 1:
+        return "invalid"
+    if protocols and None not in protocols:
+        return protocols.pop()
+    if _has_semantic_calls(session, task.task_id):
+        return STAGE1_PROTOCOL_V2
+    if any(b.generated_json or b.verified_json for b in task.batches) or session.scalar(
+        select(ZoneAMigrationCall.call_id).filter_by(task_id=task.task_id, role="").limit(1)
+    ):
+        return "legacy"
+    if task.batch_plan_sha256:
+        return "unmarked"
+    return (
+        STAGE1_PROTOCOL_V3
+        if settings and settings.stage1_verification_protocol == "semantic_v2"
+        else "legacy"
+    )
+
+
+def _call_reconciled_exists(project_id: str, task_id: str):
+    return (
+        select(AuthAuditLog)
+        .where(
+            AuthAuditLog.action == "zone_a_call_reconciled",
+            or_(
+                and_(
+                    AuthAuditLog.project_id == project_id,
+                    AuthAuditLog.target_id == task_id,
+                    AuthAuditLog.reason_code == ZoneAMigrationCall.call_id,
+                ),
+                AuthAuditLog.reason_code == f"{project_id}:{task_id}:" + ZoneAMigrationCall.call_id,
+            ),
+        )
+        .exists()
+    )
+
+
+def _has_unreconciled_unknown_calls(
+    session: Session, project_id: str, task_id: str, *, exclude_call_id: str | None = None
+) -> bool:
+    unknown = (
+        select(ZoneAMigrationCall.call_id)
+        .filter_by(task_id=task_id, state="unknown")
+        .where(~_call_reconciled_exists(project_id, task_id))
+    )
+    if exclude_call_id is not None:
+        unknown = unknown.where(ZoneAMigrationCall.call_id != exclude_call_id)
+    return bool(session.scalar(select(unknown.exists())))
+
+
+def _overrun_calls_query(task_id: str):
+    return (
+        select(ZoneAMigrationCall.call_id)
+        .filter_by(task_id=task_id, error_code="MODEL_USAGE_OVERRUN")
+        .order_by(ZoneAMigrationCall.created_at.desc(), ZoneAMigrationCall.call_id.desc())
+    )
+
+
+def _overrun_call_ids(session: Session, task_id: str) -> list[str]:
+    return list(session.scalars(_overrun_calls_query(task_id)))
+
+
+def _unreconciled_overrun_call_ids(session: Session, project_id: str, task_id: str) -> list[str]:
+    return list(
+        session.scalars(
+            _overrun_calls_query(task_id).where(~_call_reconciled_exists(project_id, task_id))
+        )
+    )
+
+
+def _reconcile_call(
+    session: Session,
+    task: ZoneAMigrationTask,
+    call_id: str,
+    *,
+    project_id: str,
+    actor: SessionData,
+    request_id: str,
+    now: datetime,
+) -> None:
+    _record_audit(
+        session,
+        action="zone_a_call_reconciled",
+        outcome="retry",
+        request_id=request_id,
+        now=now,
+        actor_user_id=actor.user.user_id,
+        actor_username=actor.user.username,
+        session_id=actor.session_id,
+        project_id=project_id,
+        target_id=task.task_id,
+        reason_code=call_id,
+    )
+    call = session.get(ZoneAMigrationCall, call_id)
+    if call and call.task_id == task.task_id and call.state == "sent":
+        call.state = "unknown"
+        call.error_code = "MODEL_RESULT_UNKNOWN"
+        call.updated_at = now
+    if task.outstanding_call_id == call_id:
+        task.outstanding_call_id = None
 
 
 def retry_zone_a_migration_task(
@@ -1256,13 +1590,15 @@ def retry_zone_a_migration_task(
     reconciled_call_id: str | None = None,
     request_id: str,
     now: datetime | None = None,
+    settings: Settings | None = None,
 ) -> ZoneAMigrationTaskItem:
     """Retry a failed/verify_warning migration task while preserving history."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
     with session_factory() as session:
-        _require_zone_a_project(session, project_id, require_writable=True)
+        project = _require_zone_a_project(session, project_id, require_writable=True)
         task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if task is None or task.project_id != project_id:
             raise AppError(
@@ -1277,9 +1613,28 @@ def retry_zone_a_migration_task(
                 code="DOC_VERSION_NOT_FOUND",
                 message="Document version for migration task is missing",
             )
-        if _call_is_active(task, ts):
+        if _call_is_active(task, ts, timeout_seconds=timeout_seconds):
             raise AppError(status_code=409, code="MODEL_CALL_ACTIVE", message="模型调用尚在进行")
-        if reconciled_call_id is not None and reconciled_call_id != task.outstanding_call_id:
+        overrun_ids = (
+            _overrun_call_ids(session, task_id) if task.error_code == "MODEL_USAGE_OVERRUN" else []
+        )
+        unreconciled_overruns = (
+            _unreconciled_overrun_call_ids(session, project_id, task_id)
+            if task.error_code == "MODEL_USAGE_OVERRUN"
+            else []
+        )
+        reconciling_overrun = (
+            task.outstanding_call_id is None
+            and task.status == "failed"
+            and task.error_code == "MODEL_USAGE_OVERRUN"
+            and reconciled_call_id is not None
+            and reconciled_call_id in unreconciled_overruns
+        )
+        if (
+            reconciled_call_id is not None
+            and reconciled_call_id != task.outstanding_call_id
+            and not reconciling_overrun
+        ):
             raise AppError(
                 status_code=409, code="STALE_RECONCILIATION", message="任务已更新，请重新核对"
             )
@@ -1287,7 +1642,7 @@ def retry_zone_a_migration_task(
             session, task, version, user_id=actor.user.user_id, now=ts, repair=True
         ):
             session.commit()
-            return _serialize_task(task)
+            return _serialize_task(task, timeout_seconds=timeout_seconds)
         uncertain = task.outstanding_call_id is not None
         if uncertain and reconciled_call_id != task.outstanding_call_id:
             raise AppError(
@@ -1303,8 +1658,112 @@ def retry_zone_a_migration_task(
             )
         if task.stale_ignored:
             raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
-        if task.status == "verify_warning" and not uncertain:
+        budget_error = task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+        window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
+        semantic_replan_error = task.status == "failed" and task.error_code in {
+            "MODEL_WINDOW_EXCEEDED",
+            "MIGRATION_MODEL_OUTPUT_LIMIT",
+            "BATCH_PLAN_CHANGED",
+        }
+        reconciling_outstanding = uncertain and reconciled_call_id == task.outstanding_call_id
+        other_unreconciled = _has_unreconciled_unknown_calls(
+            session,
+            project_id,
+            task_id,
+            exclude_call_id=reconciled_call_id if reconciling_outstanding else None,
+        )
+        remaining_unreconciled_overruns = [
+            cid
+            for cid in unreconciled_overruns
+            if not (reconciling_overrun or reconciling_outstanding) or cid != reconciled_call_id
+        ]
+        overrun_reconciled = (
+            task.error_code == "MODEL_USAGE_OVERRUN"
+            and not other_unreconciled
+            and not remaining_unreconciled_overruns
+            and (reconciling_outstanding or reconciling_overrun or bool(overrun_ids))
+        )
+        if (
+            (budget_error or semantic_replan_error)
+            and not overrun_reconciled
+            and (uncertain or _has_unreconciled_unknown_calls(session, project_id, task_id))
+        ) or (
+            task.status == "verify_warning"
+            and not uncertain
+            and _has_unreconciled_unknown_calls(session, project_id, task_id)
+        ):
+            raise AppError(
+                status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"
+            )
+        if budget_error:
+            budget_replan = False
+            if (
+                task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+                and settings is not None
+                and settings.stage1_verification_protocol == "semantic_v2"
+                and task.batch_plan_sha256
+                and (task.error_code != "MODEL_USAGE_OVERRUN" or overrun_reconciled)
+            ):
+                try:
+                    raw_lines = json.loads(version.lines_json)
+                    raw_sections = json.loads(version.sections_json)
+                    policy = resolve_model_policy(
+                        engine, settings, stage2=False, protocol_version="semantic_v2"
+                    )
+                    _, current_digest = semantic_migration.prepare_plan(
+                        settings,
+                        policy,
+                        raw_lines,
+                        raw_sections,
+                        version.parser_version,
+                        version.content_sha256,
+                        project.project_type,
+                    )
+                    budget_replan = current_digest != task.batch_plan_sha256
+                except (AppError, DualModelCallError, TypeError, ValueError):
+                    budget_replan = False
+            if not budget_replan:
+                raise AppError(
+                    status_code=409,
+                    code="TASK_NOT_RETRYABLE",
+                    message="迁移用量超限，当前计划已终止",
+                )
+            semantic_replan_error = task.status == "failed"
+        frozen_protocol = _frozen_protocol(session, task, settings)
+        if (
+            semantic_replan_error
+            and frozen_protocol == STAGE1_PROTOCOL_V2
+            and (not settings or settings.stage1_verification_protocol != "semantic_v2")
+        ):
+            raise AppError(
+                status_code=409,
+                code="TASK_NOT_RETRYABLE",
+                message="历史语义任务须启用独立核验后重新规划",
+            )
+        semantic_window = semantic_replan_error and (
+            frozen_protocol in (STAGE1_PROTOCOL_V2, STAGE1_PROTOCOL_V3, "invalid")
+            or (
+                frozen_protocol == "unmarked"
+                and task.error_code == "BATCH_PLAN_CHANGED"
+                and bool(settings and settings.stage1_verification_protocol == "semantic_v2")
+            )
+        )
+        window_failure = semantic_window or (
+            window_error and task.failure_stage == "verify" and len(task.batches) == 1
+        )
+        if window_failure or (task.status == "verify_warning" and not uncertain):
             doc = session.get(ZoneADocument, task.doc_id, with_for_update=True)
+            if window_failure and (
+                not doc
+                or doc.latest_version_id != version.version_id
+                or doc.project_id != project_id
+                or version.doc_id != doc.doc_id
+                or version.project_id != project_id
+                or doc.published_version_id == version.version_id
+            ):
+                raise AppError(
+                    status_code=409, code="TASK_NOT_RETRYABLE", message="版本已变更或已发布"
+                )
             if doc and doc.latest_version_id == version.version_id:
                 if (
                     doc.latest_task_id != task_id
@@ -1335,6 +1794,51 @@ def retry_zone_a_migration_task(
                     created_at=ts,
                     updated_at=ts,
                 )
+                if (
+                    window_failure
+                    and not semantic_window
+                    and not (
+                        settings is not None
+                        and settings.stage1_verification_protocol == "semantic_v2"
+                    )
+                ):
+                    if (
+                        settings is not None
+                        and settings.stage1_verification_protocol == "legacy"
+                        and "stage1_verification_protocol" in settings.model_fields_set
+                    ):
+                        raise AppError(
+                            status_code=412,
+                            code="MODEL_POLICY_INVALID",
+                            message="新任务须启用独立语义核验",
+                        )
+                    replacement = _window_replacement(
+                        session, settings, task, doc, version, project.project_type
+                    )
+                    if not replacement:
+                        raise AppError(
+                            status_code=409,
+                            code="TASK_NOT_RETRYABLE",
+                            message="缺少完整生成记录或无法安全缩小分片",
+                        )
+                    names, pieces, fresh.batch_plan_sha256 = replacement
+                    fresh.generate_model, fresh.verify_model = names
+                    fresh.batches = [
+                        ZoneAMigrationBatch(
+                            number=i, stage="pending", anchor_json=json.dumps(piece.anchor())
+                        )
+                        for i, piece in enumerate(pieces, 1)
+                    ]
+                if reconciling_outstanding or reconciling_overrun:
+                    _reconcile_call(
+                        session,
+                        task,
+                        reconciled_call_id,
+                        project_id=project_id,
+                        actor=actor,
+                        request_id=request_id,
+                        now=ts,
+                    )
                 task.stale_ignored = True
                 task.stage = "stale_ignored"
                 doc.latest_task_id = new_id
@@ -1357,7 +1861,7 @@ def retry_zone_a_migration_task(
                     reason_code=task_id,
                 )
                 session.commit()
-                return _serialize_task(fresh)
+                return _serialize_task(fresh, timeout_seconds=timeout_seconds)
         completed = _safe_json_obj(task.completed_stages_json, [])
         has_generated = isinstance(completed, list) and "generated" in completed
         if (
@@ -1373,6 +1877,12 @@ def retry_zone_a_migration_task(
             and task.batches[0].generated_json is None
             and task.batches[0].verified_json is None
         ):
+            if _has_unreconciled_unknown_calls(session, project_id, task_id):
+                raise AppError(
+                    status_code=409,
+                    code="MODEL_RESULT_UNKNOWN",
+                    message="未确认的调用禁止重新规划",
+                )
             # Only an explicit retry with no reusable work may adopt the new plan.
             _record_audit(
                 session,
@@ -1392,28 +1902,24 @@ def retry_zone_a_migration_task(
             session.expire(task, ["batches"])
             task.batch_plan_sha256 = None
         for batch in task.batches:
-            if batch.stage in {
+            if batch.stage.endswith("_failed") or batch.stage in {
                 "generating",
                 "verifying",
-                "generate_failed",
-                "verify_failed",
                 "verify_warning",
             }:
                 batch.stage = "generated" if batch.generated_json else "pending"
-                batch.verified_json = None
+                if frozen_protocol == "legacy":
+                    batch.verified_json = None
         if uncertain:
-            _record_audit(
+            _reconcile_call(
                 session,
-                action="zone_a_call_reconciled",
-                outcome="retry",
+                task,
+                reconciled_call_id,
+                project_id=project_id,
+                actor=actor,
                 request_id=request_id,
                 now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"{project_id}:{task_id}:{reconciled_call_id}",
             )
-            task.outstanding_call_id = None
         task.completed_stages_json = json.dumps(["generated"] if has_generated else [])
         task.attempt_count = int(task.attempt_count) + 1
         task.status = "pending"
@@ -1428,7 +1934,7 @@ def retry_zone_a_migration_task(
             doc.updated_at = ts
         _ensure_migration_job(session, task, version, user_id=actor.user.user_id, now=ts)
         session.commit()
-        return _serialize_task(task)
+        return _serialize_task(task, timeout_seconds=timeout_seconds)
 
 
 def update_zone_a_document_flags(
@@ -1487,6 +1993,8 @@ def update_zone_a_document_flags(
         session.commit()
         session.refresh(doc)
         effective = _effective_versions(session, project_id)
+        task = session.get(ZoneAMigrationTask, doc.latest_task_id) if doc.latest_task_id else None
+        verification = _safe_json_obj(task.verification_payload_json if task else None, {})
         return ZoneADocumentListItem(
             doc_id=doc.doc_id,
             project_id=doc.project_id,
@@ -1502,6 +2010,7 @@ def update_zone_a_document_flags(
             is_deprecated=bool(doc.is_deprecated),
             is_frozen=bool(doc.is_frozen),
             latest_task_id=doc.latest_task_id,
+            **_quarantine_fields(verification),
             updated_at_utc=_format_utc(doc.updated_at),
         )
 
@@ -1524,6 +2033,7 @@ def execute_zone_a_migration_task(
 ) -> ZoneAMigrationTaskItem:
     """Execute staged dual-model migration with checkpoint resume and stale-task protection."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    timeout_seconds = settings.zone_a_migration_timeout_seconds
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
 
@@ -1541,7 +2051,7 @@ def execute_zone_a_migration_task(
             or task.status in {"failed", "verify_warning"}
             or task.stage in {"generating", "verifying"}
         ):
-            return _serialize_task(task)
+            return _serialize_task(task, timeout_seconds=timeout_seconds)
         # Old checkpoints do not prove that the verifier returned its own
         # mention list. Reuse generation only and verify the original again.
         version = session.get(ZoneADocumentVersion, task.version_id)
@@ -1562,7 +2072,6 @@ def execute_zone_a_migration_task(
         doc_id = doc.doc_id
         version_id = version.version_id
         version_number = int(version.version_number)
-        filename = doc.filename
         frozen_digest = task.batch_plan_sha256
         renew_verifier = (
             task.stage == "generated"
@@ -1577,14 +2086,24 @@ def execute_zone_a_migration_task(
         normalized_text = version.normalized_text
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
-        facts = references.checks(session, settings, doc, project_type, raw_lines)
-        lineage = []
-        if project_type == "warehouse":
-            from ..warehouse.usecases import migration_lineage
-
-            lineage = migration_lineage(session, settings, project_id, facts)
-        notes = notices.collect(raw_lines, facts, lineage)
-        linked = notices.excerpts(session, project_id, raw_lines, facts, notes)
+        protocol = _frozen_protocol(session, task, settings)
+        initial_call = latest_migration_call(session, task_id)
+        initial_call_id = initial_call.call_id if initial_call else None
+        semantic = protocol not in ("legacy", "unmarked")
+        explicit_legacy = (
+            protocol == "legacy"
+            and not frozen_digest
+            and not task.batches
+            and settings.stage1_verification_protocol == "legacy"
+            and "stage1_verification_protocol" in settings.model_fields_set
+            and initial_call is None
+            and not task.generated_payload_json
+        )
+        source = (
+            {}
+            if semantic or explicit_legacy
+            else _migration_source(session, settings, doc, version, project_type, raw_lines)
+        )
         parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
         model_cfg = session.get(PlatformModelConfig, "default")
         base_url = (model_cfg.base_url if model_cfg else "").strip()
@@ -1593,26 +2112,49 @@ def execute_zone_a_migration_task(
 
     # Resolve Platform SK exclusively (zero fallback to caller personal LiteLLM SK).
     try:
-        resolved_sk = resolve_credential_secret(
-            engine,
-            settings,
-            owner_type="platform",
-            owner_id="platform",
-            purpose=PURPOSE_PLATFORM_LLM_SK,
-        )
-        platform_sk = resolved_sk.secret
+        if explicit_legacy:
+            raise AppError(
+                status_code=412, code="MODEL_POLICY_INVALID", message="新任务须启用独立语义核验"
+            )
+        if protocol == STAGE1_PROTOCOL_V3:
+            policy = resolve_model_policy(
+                engine, settings, stage2=False, protocol_version="semantic_v2"
+            )
+            base_url = policy.base_url
+            platform_sk = policy.key
+        elif not semantic:
+            platform_sk = resolve_credential_secret(
+                engine,
+                settings,
+                owner_type="platform",
+                owner_id="platform",
+                purpose=PURPOSE_PLATFORM_LLM_SK,
+            ).secret
     except AppError as exc:
         with session_factory() as session:
             _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
-                return _serialize_task(t_fail)
+            latest_call = latest_migration_call(session, task_id)
+            if (
+                _completed(t_fail)
+                or t_fail.attempt_count != attempt
+                or t_fail.outstanding_call_id
+                or t_fail.status in {"failed", "verify_warning"}
+                or t_fail.stage in {"generating", "verifying"}
+                or (latest_call.call_id if latest_call else None) != initial_call_id
+            ):
+                return _serialize_task(t_fail, timeout_seconds=timeout_seconds)
             v_fail = session.get(ZoneADocumentVersion, version_id)
             d_fail = session.get(ZoneADocument, doc_id)
             if t_fail is not None:
                 t_fail.status = "failed"
                 t_fail.stage = "failed"
-                t_fail.failure_stage = "platform_sk"
+                t_fail.failure_stage = (
+                    "plan"
+                    if (semantic or explicit_legacy)
+                    and exc.code in {"MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"}
+                    else "platform_sk"
+                )
                 t_fail.error_code = exc.code
                 t_fail.error_detail = exc.message
                 t_fail.updated_at = ts
@@ -1624,12 +2166,20 @@ def execute_zone_a_migration_task(
             session.commit()
         raise
 
-    if not base_url:
+    if not base_url and protocol not in (STAGE1_PROTOCOL_V2, "invalid"):
         with session_factory() as session:
             _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
-                return _serialize_task(t_fail)
+            latest_call = latest_migration_call(session, task_id)
+            if (
+                _completed(t_fail)
+                or t_fail.attempt_count != attempt
+                or t_fail.outstanding_call_id
+                or t_fail.status in {"failed", "verify_warning"}
+                or t_fail.stage in {"generating", "verifying"}
+                or (latest_call.call_id if latest_call else None) != initial_call_id
+            ):
+                return _serialize_task(t_fail, timeout_seconds=timeout_seconds)
             if t_fail is not None:
                 t_fail.status = "failed"
                 t_fail.stage = "failed"
@@ -1644,28 +2194,10 @@ def execute_zone_a_migration_task(
             message="Platform model gateway base_url must be configured by admin before migration",
         )
 
-    source = dict(
-        project_id=project_id,
-        project_type=project_type,
-        doc_id=doc_id,
-        version_id=version_id,
-        filename=filename,
-    )
-    number = None
-    try:
-        if not isinstance(parser_warnings, list) or not all(
-            isinstance(w, dict) for w in parser_warnings
-        ):
-            raise DualModelCallError(
-                stage="plan", code="SOURCE_INCOMPLETE", message="解析器状态不完整"
-            )
-        if "\n".join(line["text"] for line in raw_lines) != normalized_text:
-            raise DualModelCallError(
-                stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
-            )
-        source["reference_checks"] = facts
-        source["review_notices"] = notes
-        source["linked_excerpts"] = linked
+    checkpoints = None
+
+    def legacy_generate(source):
+        nonlocal number
         models, plan, recover = batches.migration_plan(
             settings,
             (gen_model, ver_model),
@@ -1700,7 +2232,13 @@ def execute_zone_a_migration_task(
                 and source.get("anchor_rule") == batches.VERIFY_RULE
                 and frozen_digest
                 == batches.plan_digest(
-                    original, parser_version, content_sha256, base_url, models, pieces
+                    original,
+                    parser_version,
+                    content_sha256,
+                    base_url,
+                    models,
+                    pieces,
+                    frozen_digest=frozen_digest,
                 )
                 and generation_bytes(original) == generation_bytes(source)
             ):
@@ -1792,46 +2330,191 @@ def execute_zone_a_migration_task(
                     recover = False
             results.append((piece, gen, verified))
         generated_payload, raw_verify, warning_batches = batches.combine(
-            results, source.get("reference_checks", [])
+            results,
+            source.get("reference_checks", []),
+            review_notices=source.get("review_notices", []),
+            policy=generate.policy,
         )
-    except (DualModelCallError, Superseded) as exc:
+        return source, pieces, generate, results, generated_payload, raw_verify, warning_batches
+
+    number = None
+
+    def _persist_failure(exc, *, allow_redact=True):
+        if (
+            allow_redact
+            and checkpoints
+            and isinstance(exc, DualModelCallError)
+            and exc.code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+        ):
+            try:
+                checkpoints.prepare_final_redaction()
+            except DualModelCallError as redact_exc:
+                if not getattr(redact_exc, "call_id", None):
+                    redact_exc.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+                        checkpoints, "last_success_id", None
+                    )
+                return _persist_failure(redact_exc, allow_redact=False)
+        redact_failure = None
         with session_factory() as session:
             _require_zone_a_project(session, project_id, require_writable=True)
             row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if isinstance(exc, Superseded) or _completed(row) or row.attempt_count != attempt:
-                return _serialize_task(row)
-            row.status = row.stage = "failed"
-            row.failure_stage = exc.stage
-            row.error_code = exc.code
-            if exc.code != "MODEL_RESULT_UNKNOWN":
-                row.outstanding_call_id = None
-            row.error_detail = exc.message
-            row.updated_at = _utc_now(now)
-            if number:
-                row.batches[number - 1].stage = f"{exc.stage}_failed"
-            version = session.get(ZoneADocumentVersion, version_id)
-            doc = session.get(ZoneADocument, doc_id, with_for_update=True)
-            version.migration_status = "failed"
-            if doc.latest_version_id == version_id:
-                doc.migration_status = "failed"
-            session.commit()
-            return _serialize_task(row)
+            exc_call_id = getattr(exc, "call_id", None)
+            latest_call = latest_migration_call(session, task_id)
+            if (
+                isinstance(exc, DualModelCallError)
+                and exc.code == "BATCH_PLAN_CHANGED"
+                and not exc_call_id
+            ):
+                exc_call_id = initial_call_id
+            historical_unknown = (
+                protocol == STAGE1_PROTOCOL_V2
+                and getattr(exc, "code", None) == "MODEL_RESULT_UNKNOWN"
+            )
+            if (
+                isinstance(exc, Superseded)
+                or (
+                    exc_call_id is not None
+                    and not historical_unknown
+                    and (latest_call is None or latest_call.call_id != exc_call_id)
+                )
+                or (
+                    exc_call_id is None
+                    and latest_call is not None
+                    and latest_call.state in {"sent", "succeeded", "unknown"}
+                )
+                or _completed(row)
+                or row.attempt_count != attempt
+                or (row.outstanding_call_id is not None and row.outstanding_call_id != exc_call_id)
+                or (
+                    not historical_unknown
+                    and session.scalar(
+                        select(ZoneAMigrationCall.call_id)
+                        .filter_by(task_id=task_id, state="sent")
+                        .limit(1)
+                    )
+                    is not None
+                )
+            ):
+                return _serialize_task(row, timeout_seconds=timeout_seconds)
+            if (
+                allow_redact
+                and checkpoints
+                and exc.code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+            ):
+                try:
+                    checkpoints.apply_final_redaction(session)
+                except DualModelCallError as redact_exc:
+                    session.rollback()
+                    redact_failure = redact_exc
+            if redact_failure is None:
+                row.status = row.stage = "failed"
+                row.failure_stage = exc.stage[:32]
+                row.error_code = exc.code
+                if historical_unknown:
+                    row.outstanding_call_id = exc_call_id
+                elif exc.code != "MODEL_RESULT_UNKNOWN":
+                    row.outstanding_call_id = None
+                row.error_detail = exc.message
+                row.updated_at = _utc_now(now)
+                batch_no = getattr(exc, "batch_number", number)
+                if batch_no and 1 <= batch_no <= len(row.batches):
+                    row.batches[batch_no - 1].stage = f"{exc.stage[:25]}_failed"
+                version = session.get(ZoneADocumentVersion, version_id)
+                doc = session.get(ZoneADocument, doc_id, with_for_update=True)
+                version.migration_status = "failed"
+                if doc.latest_version_id == version_id:
+                    doc.migration_status = "failed"
+                session.commit()
+                return _serialize_task(row, timeout_seconds=timeout_seconds)
+        if not getattr(redact_failure, "call_id", None) and checkpoints:
+            redact_failure.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+                checkpoints, "last_success_id", None
+            )
+        return _persist_failure(redact_failure, allow_redact=False)
 
-    notices.guard(raw_verify, source.get("review_notices", []))
-    audited = audit_dual_model_outputs(
-        project_id=project_id,
-        project_type=project_type,
-        doc_id=doc_id,
-        version_id=version_id,
-        content_sha256=content_sha256,
-        parser_version=parser_version,
-        normalized_text=normalized_text,
-        lines=raw_lines if isinstance(raw_lines, list) else [],
-        sections=raw_sections if isinstance(raw_sections, list) else [],
-        parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
-        generated_payload=generated_payload,
-        verification_payload=raw_verify,
-    )
+    try:
+        if protocol == STAGE1_PROTOCOL_V2:
+            semantic_v2_compat.replay_v2(
+                Checkpoints(session_factory, task_id, attempt, frozen_digest)
+            )
+        if not isinstance(parser_warnings, list) or not all(
+            isinstance(w, dict) for w in parser_warnings
+        ):
+            raise DualModelCallError(
+                stage="plan", code="SOURCE_INCOMPLETE", message="解析器状态不完整"
+            )
+        if "\n".join(line["text"] for line in raw_lines) != normalized_text:
+            raise DualModelCallError(
+                stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
+            )
+        if semantic:
+            if protocol == STAGE1_PROTOCOL_V3:
+                legacy_replacement = is_frozen_replacement(session_factory, task_id)
+                pieces, digest = semantic_migration.prepare_plan(
+                    settings,
+                    policy,
+                    raw_lines,
+                    raw_sections,
+                    parser_version,
+                    content_sha256,
+                    project_type,
+                    legacy_replacement=legacy_replacement,
+                )
+                checkpoints = Checkpoints(
+                    session_factory,
+                    task_id,
+                    attempt,
+                    digest,
+                    limits=stage1_limits(settings),
+                    partial_quarantine_enabled=settings.zone_a_partial_quarantine_enabled,
+                )
+                outcome = semantic_migration.run_stage1_semantic_v3(
+                    checkpoints,
+                    migration_client,
+                    policy,
+                    pieces,
+                    project_type,
+                    raw_lines,
+                    parser_warnings,
+                    version_id=version_id,
+                    defer_final_scrub=True,
+                )
+            else:
+                raise DualModelCallError(
+                    stage="plan", code="BATCH_PLAN_CHANGED", message="冻结协议无效，请重新规划"
+                )
+            generated_payload, audited, warning_batches, pieces, policy = outcome
+            ver_model = ",".join(v.model for v in policy.verifiers)[:128]
+        else:
+            source, pieces, generate, results, generated_payload, raw_verify, warning_batches = (
+                legacy_generate(source)
+            )
+    except (DualModelCallError, Superseded) as exc:
+        return _persist_failure(exc)
+
+    if not semantic:
+        notices.guard(
+            raw_verify,
+            source.get("review_notices", []),
+            lines=raw_lines,
+            legacy=bool(source.get("legacy_classify")),
+        )
+        audited = audit_dual_model_outputs(
+            project_id=project_id,
+            project_type=project_type,
+            doc_id=doc_id,
+            version_id=version_id,
+            content_sha256=content_sha256,
+            parser_version=parser_version,
+            normalized_text=normalized_text,
+            lines=raw_lines if isinstance(raw_lines, list) else [],
+            sections=raw_sections if isinstance(raw_sections, list) else [],
+            parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
+            generated_payload=generated_payload,
+            verification_payload=raw_verify,
+            policy=generate.policy,
+            review_notices=source.get("review_notices", []),
+        )
     if source.get("decision_protocol") == "evidence-v1":
         # This flag routes A-zone questions only. Snapshot delivery and C-zone
         # approval have their own version, permission and manifest checks.
@@ -1850,18 +2533,28 @@ def execute_zone_a_migration_task(
 
     end_ts = _utc_now(now)
     final_status = str(audited["final_status"])
+    if checkpoints:
+        try:
+            checkpoints.prepare_final_redaction()
+        except DualModelCallError as exc:
+            if not getattr(exc, "call_id", None):
+                exc.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+                    checkpoints, "last_success_id", None
+                )
+            return _persist_failure(exc, allow_redact=False)
 
+    redact_failure = None
     with session_factory() as session:
         _require_zone_a_project(session, project_id, require_writable=True)
         t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if _completed(t_row):
-            return _serialize_task(t_row)
+            return _serialize_task(t_row, timeout_seconds=timeout_seconds)
         v_row = session.get(ZoneADocumentVersion, version_id)
         d_row = session.get(ZoneADocument, doc_id, with_for_update=True)
         assert t_row is not None and v_row is not None and d_row is not None
 
         if v_row.snapshot_sha256 or t_row.attempt_count != attempt or t_row.status != "migrating":
-            return _serialize_task(t_row)
+            return _serialize_task(t_row, timeout_seconds=timeout_seconds)
         # Replace mentions strictly for this version
         session.execute(
             delete(ZoneAConceptMention).where(
@@ -1906,6 +2599,8 @@ def execute_zone_a_migration_task(
                 if batch.number in warning_batches:
                     batch.stage = "verify_warning"
         t_row.generated_payload_json = json.dumps(generated_payload, ensure_ascii=False)
+        if semantic:
+            t_row.generate_model = policy.primary.model
         t_row.verify_model = ver_model
         t_row.completed_stages_json = json.dumps(completed_stages)
         t_row.verification_payload_json = json.dumps(audited, ensure_ascii=False)
@@ -1944,19 +2639,31 @@ def execute_zone_a_migration_task(
             ).hexdigest()
             d_row.updated_at = end_ts
 
-        _record_audit(
-            session,
-            action="zone_a_migration_completed",
-            outcome=final_status,
-            request_id=request_id,
-            now=end_ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
+        if checkpoints:
+            try:
+                checkpoints.apply_final_redaction(session)
+            except DualModelCallError as exc:
+                session.rollback()
+                redact_failure = exc
+        if redact_failure is None:
+            _record_audit(
+                session,
+                action="zone_a_migration_completed",
+                outcome=final_status,
+                request_id=request_id,
+                now=end_ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
+            )
+            session.commit()
+            return _serialize_task(t_row, timeout_seconds=timeout_seconds)
+    if not getattr(redact_failure, "call_id", None) and checkpoints:
+        redact_failure.call_id = getattr(checkpoints, "last_observed_id", None) or getattr(
+            checkpoints, "last_success_id", None
         )
-        session.commit()
-        return _serialize_task(t_row)
+    return _persist_failure(redact_failure, allow_redact=False)
 
 
 def confirm_zone_a_snapshot(

@@ -45,6 +45,7 @@ def prepare_warehouse(warehouse):
     datasets.append(
         dict(
             name="issues",
+            nonportable_extensions=vendor(grain=["ticket_no"]),
             source=ISSUES,
             fields=[
                 dict(name=k, expression=dict(sql=k)) for k in ("ticket_no", "order_id", "day_num")
@@ -56,6 +57,7 @@ def prepare_warehouse(warehouse):
             **gateway.tables_rows[0],
             "table_id": 101 + i,
             "table_name": ds["source"].split(".")[-1],
+            "grain": ["order_id" if i == 0 else "ticket_no"],
             "column_name": column,
             "seq_no": 10001 if column == "day_num" else n,
             "data_type": "BIGINT" if column.endswith(("_cnt", "_amt")) else "STRING",

@@ -33,6 +33,7 @@ def migrated_settings_factory(tmp_path: Path, monkeypatch) -> Callable[..., tupl
         app_version: str = "0.1.0",
         git_sha: str = "abc1234",
         subdir: str | None = None,
+        distillation_require_manual_approval: bool = True,
     ) -> tuple[Settings, Path]:
         base = tmp_path / subdir if subdir else tmp_path
         base.mkdir(parents=True, exist_ok=True)
@@ -48,6 +49,7 @@ def migrated_settings_factory(tmp_path: Path, monkeypatch) -> Callable[..., tupl
             git_sha=git_sha,
             database_url=database_url,
             static_dir=static_dir,
+            distillation_require_manual_approval=distillation_require_manual_approval,
         )
         run_migrations(settings.database_url, migrations_dir=settings.migrations_dir)
         engine = create_db_engine(settings.database_url)

@@ -300,7 +300,7 @@ def test_missing_target_removes_mapping(warehouse, monkeypatch, target):
         elif target == CONCEPT:
             assert ONTOLOGY not in docs
         else:
-            assert "order_code" not in str(docs[MODEL])
+            assert MODEL not in docs
 
 
 def test_unproven_join_and_dialect(warehouse):

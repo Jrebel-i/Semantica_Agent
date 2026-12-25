@@ -17,6 +17,7 @@ class PlatformModelConfig(Base):
     base_url: Mapped[str] = mapped_column(String(512), nullable=False)
     default_distill_model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     default_verify_model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    secondary_verify_model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     updated_by_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

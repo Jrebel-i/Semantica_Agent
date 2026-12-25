@@ -10,6 +10,11 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.semantic_audit.quarantine import (
+    spans_overlap,
+    stage1_defect_codes,
+    valid_span,
+)
 
 from .models import (
     ZoneAConceptMention,
@@ -56,6 +61,126 @@ def _encode(data: dict) -> bytes:
     ).encode()
 
 
+def _validate_partial(task, audited, mentions, lines):
+    from .checkpoints import STAGE1_PROTOCOL_V3
+
+    if not task.batch_plan_sha256 or not task.batches:
+        raise _invalid()
+    for batch in task.batches:
+        try:
+            execution = json.loads(batch.anchor_json)["_execution"]
+        except (ValueError, TypeError, KeyError):
+            raise _invalid() from None
+        if (
+            not isinstance(execution, dict)
+            or execution.get("protocol") != STAGE1_PROTOCOL_V3
+            or execution.get("partial_quarantine_enabled") is not True
+        ):
+            raise _invalid()
+    sources = audited.get("quarantined_sources")
+    diffs = audited.get("verification_diffs")
+    pending = audited.get("pending_verification_items")
+    receipt = audited.get("semantic_audit", {})
+    if (
+        not mentions
+        or audited.get("business_questions")
+        or not isinstance(receipt, dict)
+        or receipt.get("protocol") != STAGE1_PROTOCOL_V3
+        or not isinstance(receipt.get("mentions_full"), list)
+        or not isinstance(sources, list)
+        or not sources
+        or not isinstance(diffs, list)
+        or not diffs
+        or not isinstance(pending, list)
+    ):
+        raise _invalid()
+
+    def anchored(row):
+        if not valid_span(row) or row["end_line"] > len(lines):
+            return False
+        start = lines[row["start_line"] - 1]
+        end = lines[row["end_line"] - 1]
+        return row["section_id"] == start["section_id"] == end["section_id"] and (
+            row.get("end_offset") is None or row["end_offset"] <= len(start["text"])
+        )
+
+    codes = {}
+    for entry in [*diffs, *pending]:
+        local = stage1_defect_codes(entry)
+        if not local or entry.get("quarantined") is not True:
+            raise _invalid()
+        codes.setdefault(entry["source_id"], set()).update(local)
+    if codes.keys() != {d["source_id"] for d in diffs}:
+        raise _invalid()
+    coverage = receipt.get("source_coverage", [])
+    if (
+        not isinstance(coverage, list)
+        or not coverage
+        or not all(
+            isinstance(row, dict) and isinstance(row.get("source_id"), str) for row in coverage
+        )
+    ):
+        raise _invalid()
+    by_id = {row["source_id"]: row for row in coverage}
+    quorum = receipt.get("quorum_required")
+    votes = receipt.get("verifier_verdicts")
+    models = receipt.get("verifier_models")
+    if (
+        len(by_id) != len(coverage)
+        or type(quorum) is not int
+        or quorum not in (1, 2)
+        or not isinstance(models, list)
+        or len(models) != quorum
+        or not isinstance(votes, dict)
+        or set(votes) != {f"verifier_{i}" for i in range(1, quorum + 1)}
+    ):
+        raise _invalid()
+    for rows in votes.values():
+        if not isinstance(rows, dict) or rows.keys() != by_id.keys():
+            raise _invalid()
+        for key, vote in rows.items():
+            allowed = ("PASS", "FAIL_BLOCKING", "FAIL_REPAIRABLE") if key in codes else ("PASS",)
+            if (
+                not isinstance(vote, dict)
+                or vote.get("source_id") != key
+                or vote.get("verdict") not in allowed
+            ):
+                raise _invalid()
+    for source in sources:
+        if not anchored(source) or not stage1_defect_codes(source):
+            raise _invalid()
+        key = source["source_id"]
+        if (
+            not isinstance(source.get("message"), str)
+            or not {"start_offset", "end_offset"} <= source.keys()
+            or key not in codes
+            or source.get("codes") != sorted(codes.pop(key))
+        ):
+            raise _invalid()
+        if key not in by_id or any(
+            field not in by_id[key] or by_id[key][field] != source[field]
+            for field in ("start_line", "end_line", "start_offset", "end_offset")
+        ):
+            raise _invalid()
+    if codes:
+        raise _invalid()
+    for rows in (
+        mentions,
+        audited["verified_mentions"],
+        audited.get("candidates"),
+        receipt.get("mentions_full", []),
+    ):
+        if not isinstance(rows, list):
+            raise _invalid()
+        for item in rows:
+            if (
+                not anchored(item)
+                or item.get("physical_mapping_blocked")
+                or any(spans_overlap(item, source) for source in sources)
+            ):
+                raise _invalid()
+
+
 def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
     task = session.get(ZoneAMigrationTask, task_id)
     if (
@@ -70,9 +195,13 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
     if not version or version.project_id != project_id or version.doc_id != task.doc_id:
         raise _invalid()
     audited = json.loads(task.verification_payload_json)
+    partial = audited.get("partial_quarantine") is True
     if (
-        audited.get("verification_diffs")
-        or audited.get("pending_verification_items")
+        (
+            not partial
+            and (audited.get("verification_diffs") or audited.get("pending_verification_items"))
+        )
+        or not isinstance(audited.get("verified_mentions"), list)
         or audited.get("final_status") != "migrating"
         or not {"generated", "verified"}.issubset(json.loads(task.completed_stages_json))
     ):
@@ -95,29 +224,42 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
         }
         item["unresolved_terms"] = json.loads(item.pop("unresolved_terms_json"))
         mentions.append(item)
+
     if len(mentions) != len(audited["verified_mentions"]):
         raise _invalid()
-    return _encode(
-        dict(
-            format_version=1,
-            project_id=project_id,
-            task_id=task_id,
-            doc_id=task.doc_id,
-            version_id=version.version_id,
-            version_number=version.version_number,
-            content_sha256=version.content_sha256,
-            parser_version=version.parser_version,
-            normalized_text=version.normalized_text,
-            sections=json.loads(version.sections_json),
-            lines=json.loads(version.lines_json),
-            outbound_hints=json.loads(version.outbound_hints_json),
-            parser_warnings=json.loads(version.parser_warnings_json),
-            candidates=audited["candidates"],
-            mentions=mentions,
-            generate_model=task.generate_model,
-            verify_model=task.verify_model,
+    lines = json.loads(version.lines_json)
+    if partial:
+        _validate_partial(task, audited, mentions, lines)
+    semantic = {}
+    if receipt := audited.get("semantic_audit"):
+        semantic = dict(
+            semantic_audit_receipt_sha256=hashlib.sha256(_encode(receipt)).hexdigest(),
+            semantic_mentions=receipt["mentions_full"],
         )
+    payload = dict(
+        **semantic,
+        format_version=1,
+        project_id=project_id,
+        task_id=task_id,
+        doc_id=task.doc_id,
+        version_id=version.version_id,
+        version_number=version.version_number,
+        content_sha256=version.content_sha256,
+        parser_version=version.parser_version,
+        normalized_text=version.normalized_text,
+        sections=json.loads(version.sections_json),
+        lines=lines,
+        outbound_hints=json.loads(version.outbound_hints_json),
+        parser_warnings=json.loads(version.parser_warnings_json),
+        candidates=audited["candidates"],
+        mentions=mentions,
+        generate_model=task.generate_model,
+        verify_model=task.verify_model,
     )
+    if partial:
+        payload["partial_coverage"] = True
+        payload["quarantined_sources"] = audited["quarantined_sources"]
+    return _encode(payload)
 
 
 def verified_payload(
@@ -269,7 +411,7 @@ def _stale():
 
 
 def preload_evidence(session, project_id, doc_ids):
-    """Read immutable bytes before acquiring any row locks. Never reuse across transactions."""
+    """Read immutable bytes before locks; transfer only via bind_preloaded_evidence."""
     active = _active(session, project_id) if doc_ids else []
     cache = {}
     try:
@@ -281,6 +423,25 @@ def preload_evidence(session, project_id, doc_ids):
     except AppError as exc:
         raise _stale() from exc
     session.info["review_payloads"] = (session.get_transaction(), project_id, cache)
+
+
+def capture_preloaded_evidence(session):
+    proof = session.info.get("review_payloads")
+    if proof is None:
+        return None
+    return proof[1], dict(proof[2])
+
+
+def bind_preloaded_evidence(session, preloaded) -> None:
+    if preloaded is None:
+        return
+    project_id, cache = preloaded
+    session.info["review_payloads"] = (session.get_transaction(), project_id, dict(cache))
+
+
+def has_preloaded_evidence(session, project_id: str) -> bool:
+    proof = session.info.get("review_payloads")
+    return bool(proof and proof[0] is session.get_transaction() and proof[1] == project_id)
 
 
 def prepared_payload(session, project_id, doc_id, version_id, digest):

@@ -2,6 +2,7 @@
 
 import json
 import re
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
@@ -9,6 +10,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -332,10 +334,10 @@ def resolve_credential_secret(
     owner_type: Literal["user", "project", "platform"],
     owner_id: str,
     purpose: str,
+    db: Session | None = None,
 ) -> ResolvedCredential:
     """Resolve and AEAD-verify a credential strictly by `(owner_type, owner_id, purpose)`."""
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with nullcontext(db) if db is not None else create_session_factory(engine)() as session:
         row = session.scalar(
             select(Credential).where(
                 Credential.owner_type == owner_type,

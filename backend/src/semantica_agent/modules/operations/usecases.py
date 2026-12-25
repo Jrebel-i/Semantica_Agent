@@ -44,6 +44,12 @@ from semantica_agent.modules.operations.healthcheck import (
     InfraProbeResult,
     scrub_secret_from_text,
 )
+from semantica_agent.modules.operations.model_policy import (
+    VerificationPolicyData,
+    build_verification_policy,
+    lock_platform_config,
+    slot_error,
+)
 from semantica_agent.modules.operations.models import InfraService, PlatformModelConfig
 from semantica_agent.modules.projects.pg_scope import preflight
 
@@ -124,6 +130,7 @@ class UpdatePlatformSkConfigInput(BaseModel):
     secret_action: SecretAction = "keep"
     default_distill_model: str = Field(default="", max_length=128)
     default_verify_model: str = Field(default="", max_length=128)
+    secondary_verify_model: str = Field(default="", max_length=128)
     expected_version: int | None = Field(default=None, ge=1)
 
     @field_validator(
@@ -131,6 +138,7 @@ class UpdatePlatformSkConfigInput(BaseModel):
         "api_key",
         "default_distill_model",
         "default_verify_model",
+        "secondary_verify_model",
         mode="before",
     )
     @classmethod
@@ -152,6 +160,11 @@ class PlatformModelBudgetData(BaseModel):
     margin: int
     target_input: int
     input_limit: int
+    audit_output: int | None = None
+    audit_output_reserve: int | None = None
+    audit_response_bytes: int | None = None
+    audit_target_input: int | None = None
+    audit_input_limit: int | None = None
     version: str
 
 
@@ -165,6 +178,8 @@ class PlatformSkConfigData(BaseModel):
     approved_base_urls: list[str] = Field(default_factory=list)
     default_distill_model: str
     default_verify_model: str
+    secondary_verify_model: str
+    verification_policy: VerificationPolicyData
     model_budgets: list[PlatformModelBudgetData]
     version: int
     updated_at_utc: str
@@ -307,12 +322,28 @@ def _ensure_platform_model_config(
     settings: Settings,
     *,
     ts: datetime,
+    lock: bool = False,
 ) -> PlatformModelConfig:
-    row = session.scalar(
-        select(PlatformModelConfig).where(PlatformModelConfig.config_id == "default")
-    )
+    query = select(PlatformModelConfig).filter_by(config_id="default")
+    if lock:
+        query = query.with_for_update()
+    row = session.scalar(query)
     if row is not None:
         return row
+    if session.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+
+        session.execute(
+            insert(PlatformModelConfig)
+            .values(
+                config_id="default",
+                base_url=settings.default_litellm_base_url,
+                created_at=ts,
+                updated_at=ts,
+            )
+            .on_conflict_do_nothing(index_elements=["config_id"])
+        )
+        return session.scalars(query).one()
     row = PlatformModelConfig(
         config_id="default",
         base_url=settings.default_litellm_base_url,
@@ -345,6 +376,10 @@ def _serialize_platform_sk_config(
         approved_base_urls=list(settings.parsed_approved_litellm_base_urls),
         default_distill_model=cfg.default_distill_model,
         default_verify_model=cfg.default_verify_model,
+        secondary_verify_model=cfg.secondary_verify_model,
+        verification_policy=build_verification_policy(
+            cfg, cred_bound=cred is not None, settings=settings
+        ),
         model_budgets=[
             PlatformModelBudgetData(
                 model=model,
@@ -356,6 +391,13 @@ def _serialize_platform_sk_config(
                 margin=budget.margin,
                 target_input=budget.target_input,
                 input_limit=budget.input_limit,
+                audit_output=budget.audit_output,
+                audit_output_reserve=budget.audit_output_reserve
+                if budget.configured_audit
+                else None,
+                audit_response_bytes=budget.audit_response_bytes,
+                audit_target_input=budget.audit_target_input,
+                audit_input_limit=budget.audit_input_limit if budget.configured_audit else None,
                 version=budget.version,
             )
             for model, budget in sorted(settings.platform_model_budgets.items())
@@ -407,7 +449,6 @@ def update_platform_sk_config(
 ) -> PlatformSkConfigData:
     """Update Platform SK gateway/models while supporting keep/replace/clear and versioning."""
     require_permission(actor, "admin:platform")
-    resolved_base_url = _validate_approved_gateway(payload.base_url, settings)
     effective_action: SecretAction = payload.secret_action
     if payload.api_key and effective_action == "keep":
         effective_action = "replace"
@@ -422,7 +463,17 @@ def update_platform_sk_config(
     session_factory = create_session_factory(engine)
     try:
         with session_factory() as session:
-            cfg = _ensure_platform_model_config(session, settings, ts=ts)
+            if engine.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                lock_platform_config(session, exclusive=True)
+            cfg = _ensure_platform_model_config(session, settings, ts=ts, lock=True)
+            candidate_base_url = (
+                payload.base_url
+                if "base_url" in payload.model_fields_set and payload.base_url is not None
+                else cfg.base_url or settings.default_litellm_base_url
+            )
+            resolved_base_url = _validate_approved_gateway(candidate_base_url, settings)
             if (
                 payload.expected_version is not None
                 and int(cfg.version) != payload.expected_version
@@ -436,6 +487,13 @@ def update_platform_sk_config(
                     ),
                 )
 
+            for name in ("default_distill_model", "default_verify_model", "secondary_verify_model"):
+                if name in payload.model_fields_set:
+                    setattr(cfg, name, getattr(payload, name))
+            if problem := slot_error(
+                cfg.default_distill_model, cfg.default_verify_model, cfg.secondary_verify_model
+            ):
+                raise AppError(status_code=422, code="VALIDATION_ERROR", message=problem)
             cred = session.scalar(
                 select(Credential).where(
                     Credential.owner_type == "platform",
@@ -465,8 +523,6 @@ def update_platform_sk_config(
                 cred.updated_at = ts
 
             cfg.base_url = resolved_base_url
-            cfg.default_distill_model = payload.default_distill_model
-            cfg.default_verify_model = payload.default_verify_model
             cfg.version = int(cfg.version) + 1
             cfg.updated_by_user_id = actor.user.user_id
             cfg.updated_at = ts

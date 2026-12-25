@@ -4,7 +4,16 @@ from collections import Counter
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, select
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    select,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
@@ -12,7 +21,19 @@ from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _utc_now
 
-STATES = ("CONFLICTED", "FAILED", "PENDING", "EXTRACTED", "VERIFIED", "MERGED", "EXCLUDED")
+STATES = (
+    "CONFLICTED",
+    "FAILED",
+    "PENDING",
+    "EXTRACTED",
+    "VERIFIED",
+    "MERGED",
+    "QUARANTINED",
+    "EXCLUDED",
+)
+
+
+EXPLICIT_LINK_PROTOCOLS = frozenset({"verify-v2", "verify-v3"})
 
 
 class Run(Base):
@@ -29,6 +50,9 @@ class Run(Base):
     target: Mapped[str] = mapped_column(String(256))
     frozen: Mapped[dict] = mapped_column(JSON)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
+    continuation_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     version: Mapped[int] = mapped_column(default=1)
     phase: Mapped[str] = mapped_column(String(32), default="discovered")
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
@@ -109,6 +133,9 @@ def coverage(db, run_id, *, before_routing=False):
     required_statements = 0
     recovery = None
     run = db.get(Run, run_id)
+    partial = bool(run and run.config.get("partial_quarantine_enabled") is True)
+    quarantined_statements = 0
+    substantive_merged = False
     missing_routes = False
     blocked = False
     rows = db.execute(
@@ -120,12 +147,19 @@ def coverage(db, run_id, *, before_routing=False):
         counts[status] += 1
         raw += len(mentions)
         distinct.update(r["fingerprint"] for r in rules)
+        assigned = {mid for link in rules for mid in link.get("mention_ids", [])}
+        if status == "QUARANTINED":
+            if not partial or not required or rules or not mentions:
+                blocked = True
+            if required:
+                quarantined_statements += len(mentions)
+                required_statements += len(mentions)
+            continue
         if status != "EXCLUDED" and (
             status != "MERGED" or not rules or any(r["status"] != "MERGED" for r in rules)
         ):
             blocked = True
         if required:
-            assigned = {mid for link in rules for mid in link.get("mention_ids", [])}
             required_statements += len(rules) + sum(
                 m.get("mention_id") not in assigned for m in mentions
             )
@@ -141,7 +175,7 @@ def coverage(db, run_id, *, before_routing=False):
                 if (
                     not destination
                     or (
-                        destination != "skip"
+                        destination not in ("skip", "review_blocker")
                         and not link.get("target_ref")
                         and run
                         and run.proposal_id
@@ -157,6 +191,7 @@ def coverage(db, run_id, *, before_routing=False):
                 if not kind:
                     blocked = True
                     continue
+                substantive_merged |= required and kind != "skip"
                 allowed = {
                     "process": {"process", "topic", "reuse"},
                     "scenario": {"scenario", "reuse"},
@@ -173,9 +208,20 @@ def coverage(db, run_id, *, before_routing=False):
                     kind,
                     {"rule", "reuse", "concept"} if kind == "definition" else {"rule", "reuse"},
                 )
+                allowed.add("review_blocker")
+                if kind in ("filter", "definition", "boundary"):
+                    allowed.add("metric")
+                variant = link.get("unbound_variant")
+                if (
+                    isinstance(variant, dict)
+                    and variant.get("definition")
+                    and link.get("unbound_identity")
+                ):
+                    allowed.add("pending_metrics")
+
                 if link.get("destination") not in allowed or not link.get("reason"):
                     blocked = True
-                elif link.get("target_ref") or link["destination"] == "skip":
+                elif link.get("target_ref") or destination in ("skip", "review_blocker"):
                     destinations[link["destination"]] += 1
         if required and status == "EXCLUDED":
             blocked = True
@@ -187,8 +233,15 @@ def coverage(db, run_id, *, before_routing=False):
         if not linked or linked.source != "manual":
             recovery = "历史迁移缺少去向，请重新分析并采纳预览。旧格式或基准失效时请重建任务"
             blocked = True
-    if not before_routing and required_statements != destinations.total():
-        if run and run.frozen.get("project_type") == "warehouse":
+    if counts["QUARANTINED"] and not substantive_merged:
+        blocked = True
+    if not before_routing:
+        routed = destinations.total() + (quarantined_statements if partial else 0)
+        if (
+            required_statements != routed
+            and run
+            and (counts["QUARANTINED"] or run.frozen.get("project_type") == "warehouse")
+        ):
             blocked = True
     total = counts.total()
     n = total - counts["EXCLUDED"]
@@ -198,6 +251,8 @@ def coverage(db, run_id, *, before_routing=False):
         recovery=recovery,
         required_statements=required_statements,
         routed_statements=destinations.total(),
+        quarantined_count=counts["QUARANTINED"],
+        quarantined_statements=quarantined_statements,
         destinations=dict(destinations),
         raw_mentions=raw,
         unique_sources=total,
@@ -213,7 +268,7 @@ def coverage(db, run_id, *, before_routing=False):
     )
 
 
-def _record(db, run, item, user_id):
+def _record(db, run, item, user_id, *, attempt_digest=None):
     item.updated_at = _utc_now()
     db.add(
         Decision(
@@ -221,15 +276,49 @@ def _record(db, run, item, user_id):
             fingerprint=item.fingerprint,
             version=run.version,
             status=item.status,
-            reason=item.reason,
+            reason=item.reason
+            if not attempt_digest
+            else f"{item.reason} · attempt_digest={attempt_digest}",
             rules=item.rules,
             user_id=user_id,
         )
     )
 
 
+def require_new_verification_policy(settings):
+    if (
+        settings is not None
+        and settings.stage2_verification_protocol == "legacy"
+        and "stage2_verification_protocol" in settings.model_fields_set
+    ):
+        raise AppError(
+            status_code=412, code="MODEL_POLICY_INVALID", message="新任务须启用独立语义核验"
+        )
+
+
 def gather(engine, settings, *, user_id, frozen, target):
     return gather_many(engine, settings, user_id=user_id, frozen=frozen, targets=[target])[target]
+
+
+def mention_context(mention):
+    """Project the same frozen context for extraction and subsequent ledger matching."""
+    context = {
+        key: mention.get(key)
+        for key in (
+            "mention_id",
+            "triage_category",
+            "mention_role",
+            "business_domain",
+            "applicable_scope",
+            "effective_from",
+            "effective_to",
+            "statement_type",
+        )
+    }
+    for key in ("object", "grain", "unit", "precision"):
+        if key in mention:
+            context[key] = mention[key]
+    return context
 
 
 def gather_many(engine, settings, *, user_id, frozen, targets):
@@ -237,17 +326,45 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
     from .evidence_identity import classify, evidence_fingerprint
     from .evidence_sources import iter_sources
 
+    require_new_verification_policy(settings)
     names = {t.strip().casefold(): t for t in targets}
     groups = {t: {} for t in targets}
     for mention, anchor, text in iter_sources(
-        engine, settings, user_id=user_id, frozen=frozen, target=targets
+        engine,
+        settings,
+        user_id=user_id,
+        frozen=frozen,
+        target=targets,
+        semantic_annotations=settings is None or settings.stage2_verification_protocol == "legacy",
     ):
         gathered = groups[names[mention["normalized_term"].strip().casefold()]]
         key = evidence_fingerprint(anchor, text)
-        status, reason = classify(mention, text)
-        if status == "EXCLUDED" and mention.get("triage_category") in (
-            "SCENARIO_CONTEXT",
-            "SKIP_DISTILL",
+        source_kind = mention.get("_source_kind")
+        if settings is not None and settings.stage2_verification_protocol == "semantic_v2":
+            status, reason = "PENDING", "核对原文与陈述去向"
+        else:
+            status, reason = classify(
+                mention,
+                text,
+                source_kind=source_kind,
+                table_header=mention.get("_table_header"),
+                section_title=mention.get("_section_title"),
+                next_line=mention.get("_next_line"),
+                variant_title=mention.get("_variant_title"),
+                source_titles=mention.get("_source_titles"),
+            )
+        if (
+            status == "EXCLUDED"
+            and source_kind
+            not in (
+                "NAVIGATION_PREVIEW",
+                "PROVENANCE",
+                "OBSERVED_DISTRIBUTION",
+                "FIELD_SOURCE",
+                "OVERVIEW_BOILERPLATE",
+                "VARIANT_BOILERPLATE",
+            )
+            and mention.get("triage_category") in ("SCENARIO_CONTEXT", "SKIP_DISTILL")
         ):
             status, reason = "PENDING", "核对背景或跳过依据"
             if not mention.get("statement_type"):
@@ -272,20 +389,7 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
         if item.status != status:
             item.status, item.reason, item.required = "CONFLICTED", "同一出处的提及分类不一致", True
         item.mentions.append(
-            {
-                k: mention.get(k)
-                for k in (
-                    "mention_id",
-                    "triage_category",
-                    "mention_role",
-                    "business_domain",
-                    "applicable_scope",
-                    "effective_from",
-                    "effective_to",
-                    "statement_type",
-                    "source_authority",
-                )
-            }
+            dict(mention_context(mention), source_authority=mention.get("source_authority"))
         )
     return groups
 
@@ -309,15 +413,25 @@ def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target
     """Attach verified evidence in the same transaction as any downstream outbox entry."""
     from .evidence_sources import reauthorize
 
+    require_new_verification_policy(settings)
     reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
     return attach_discovery(
-        db, gathered, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source
+        db,
+        gathered,
+        user_id=user_id,
+        task_id=task_id,
+        frozen=frozen,
+        target=target,
+        source=source,
+        settings=settings,
     )
 
 
-def attach_discovery(db, gathered, *, user_id, task_id, frozen, target, source):
+def attach_discovery(db, gathered, *, user_id, task_id, frozen, target, source, settings=None):
     """Caller holds the project lock and has reauthorized this frozen release."""
     run = create(db, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source)
+    if settings is not None and settings.stage2_partial_quarantine_enabled:
+        run.config = {"partial_quarantine_enabled": True}
     for item in gathered.values():
         item.run_id = run.run_id
         db.add(item)
@@ -374,7 +488,13 @@ def reviewed_runs(db, proposal, *, lock=False):
                 proposal.source != "manual"
                 and (
                     run.source != proposal.source
-                    or stats["routed_statements"] != stats["required_statements"]
+                    or stats["routed_statements"]
+                    + (
+                        stats["quarantined_statements"]
+                        if run.config.get("partial_quarantine_enabled")
+                        else 0
+                    )
+                    != stats["required_statements"]
                 )
             )
         ):
@@ -408,10 +528,15 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
     additions = set()
     for fingerprint, links in updates.items():
         item = db.get(Evidence, (live.run_id, fingerprint))
-        if not item or not item.required or item.status in ("CONFLICTED", "MERGED"):
+        if not item or not item.required or item.status in ("CONFLICTED", "MERGED", "QUARANTINED"):
             raise invalid()
         prior = {r["fingerprint"] for r in item.rules}
-        item.rules = _advance(live.target, item, links)
+        item.rules = _advance(
+            live.target,
+            item,
+            links,
+            explicit=live.config.get("protocol") in EXPLICIT_LINK_PROTOCOLS,
+        )
         additions.update(r["fingerprint"] for r in item.rules if r["fingerprint"] not in prior)
         item.status = min((r["status"] for r in item.rules), key=STATES.index)
         item.reason = next(r["reason"] for r in item.rules if r["status"] == item.status)
@@ -419,7 +544,7 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
             item.status, item.reason = "PENDING", "尚有同一出处的提及未关联规则"
         touched[fingerprint] = item
     db.flush()
-    if additions:
+    if additions and live.config.get("protocol") not in EXPLICIT_LINK_PROTOCOLS:
         _check_conflicts(db, live, touched, additions)
     live.version += 1
     live.updated_at = _utc_now()
@@ -428,13 +553,54 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
     db.flush()
 
 
+def consolidate(db, run, representatives, user_id):
+    from .evidence_identity import semantic_fingerprint
+
+    replacements = {
+        key: rule for key, rule in representatives.items() if semantic_fingerprint(rule) != key
+    }
+    if not replacements:
+        return
+    run.version += 1
+    for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED")):
+        if not any(link["fingerprint"] in replacements for link in row.rules):
+            continue
+        merged = {}
+        for link in row.rules:
+            key = link["fingerprint"]
+            if key in replacements:
+                rule = replacements[key]
+                key = semantic_fingerprint(rule)
+                link = dict(
+                    link,
+                    rule=rule.model_dump(),
+                    fingerprint=key,
+                    destination="metric_candidate" if rule.statement_type == "formula" else "rule",
+                )
+            if key in merged:
+                prior = merged[key]
+                evidence = []
+                for entry in prior.get("physical_evidence", []) + link.get("physical_evidence", []):
+                    if entry not in evidence:
+                        evidence.append(entry)
+                link = dict(
+                    link,
+                    mention_ids=sorted(set(link["mention_ids"]) | set(prior["mention_ids"])),
+                    physical_evidence=evidence,
+                )
+            merged[key] = link
+        row.rules = list(merged.values())
+        _record(db, run, row, user_id)
+    db.flush()
+
+
 def _missing_mentions(item):
     assigned = {key for link in item.rules for key in link["mention_ids"]}
     return any(m.get("mention_id") not in assigned for m in item.mentions)
 
 
-def _advance(target, item, links):
-    from .evidence_identity import Narrative, parse_statement, semantic_fingerprint
+def _advance(target, item, links, *, explicit=False):
+    from .evidence_identity import Narrative, parse_statement, semantic_fingerprint, statement_data
 
     if not links:
         raise invalid()
@@ -455,7 +621,8 @@ def _advance(target, item, links):
         matching = [
             m.get("mention_id")
             for m in item.mentions
-            if all(
+            if explicit
+            or all(
                 not m.get(k) or m[k].strip() == getattr(rule, k)
                 for k in ("business_domain", "applicable_scope")
             )
@@ -485,7 +652,12 @@ def _advance(target, item, links):
             mention_ids=ids,
             status=status,
             reason=reason,
-            rule=rule.model_dump(mode="json"),
+            rule=statement_data(rule),
+            **(
+                {"physical_evidence": entry["physical_evidence"]}
+                if "physical_evidence" in entry
+                else {}
+            ),
             destination=(
                 rule.statement_type
                 if isinstance(rule, Narrative)

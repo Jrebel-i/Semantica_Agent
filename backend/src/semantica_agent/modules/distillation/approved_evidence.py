@@ -192,52 +192,105 @@ def _sources(rev):
     return groups
 
 
-def ledger(db, pid, path, sha, overlays):
+def ledger(db, pid, path, sha, overlays, *, _memo=None, _visiting=None):
     """Replay only ancestors of this path. Never order concurrent reviews by wall clock."""
-    records = {}
-    file_digest = None
-    for rev, file, impact in reversed(list(_history(db, pid, path, sha, overlays))):
-        if file_digest != file["content_sha256"]:
-            doc = load_zone_c(path, file["yaml_content"])
-            assets = build_assets({path: doc}, include_yaml=False)
-            file_digest = file["content_sha256"]
-        groups = _sources(rev)
-        updated = {}
-        for ref, asset in assets.items():
-            if asset.kind == "knowledge":
-                rows = [s for s in impact["topic_evidence"] if s["knowledge_ref"] == ref]
-                old = Counter(signature(s) for _, _, s in records.values())
-                counts = Counter(map(signature, rows))
-                prior = {
-                    signature(s): entry
-                    for entry in records.values()
-                    for s in [entry[2]]
-                    if old[signature(s)] == counts[signature(s)] == 1
-                }
-                for s in rows:
-                    key = (ref, s["section_anchor"])
-                    sources = _ordered(s["source_evidence_refs"])
-                    previous = (
-                        records.get(key) if impact.get("evidence_only") else prior.get(signature(s))
-                    )
-                    owner = previous[0] if previous and previous[1] == sources else rev
-                    updated[key] = (owner, sources, s)
-            else:
-                key = (ref, None)
-                definition = digest(_own_payload(asset))
-                sources = _ordered(groups[""] + groups[ref])
-                prev = records.get(key)
-                if (
-                    prev
-                    and prev[2] == definition
-                    and ref not in impact["affected_entities"]
-                    and (not sources or prev[1] == sources)
-                ):
-                    updated[key] = prev
+    from .usecases import reviewed_files
+
+    memo = {} if _memo is None else _memo
+    visiting = set() if _visiting is None else _visiting
+    key_id = (path, sha)
+    if key_id in memo:
+        return memo[key_id]
+    if key_id in visiting:
+        return {}
+    visiting.add(key_id)
+    try:
+        records = {}
+        file_digest = None
+        for rev, file, impact in reversed(list(_history(db, pid, path, sha, overlays))):
+            if file_digest != file["content_sha256"]:
+                doc = load_zone_c(path, file["yaml_content"])
+                assets = build_assets({path: doc}, include_yaml=False)
+                file_digest = file["content_sha256"]
+            groups = _sources(rev)
+            owned_before = {
+                item for entry in records.values() for item in entry[1] if isinstance(item, str)
+            }
+            unresolved_str_refs = {
+                item for item in groups[""] if isinstance(item, str) and item not in owned_before
+            }
+            if unresolved_str_refs and not impact.get("evidence_only"):
+                _, bases = reviewed_files(rev)
+                for other_path, other_sha in bases.items():
+                    if other_path != path and other_sha:
+                        other_records = ledger(
+                            db, pid, other_path, other_sha, overlays, _memo=memo, _visiting=visiting
+                        )
+                        owned_before.update(
+                            item
+                            for entry in other_records.values()
+                            for item in entry[1]
+                            if isinstance(item, str)
+                        )
+                        if not (unresolved_str_refs - owned_before):
+                            break
+            updated = {}
+            for ref, asset in assets.items():
+                if asset.kind == "knowledge":
+                    rows = [s for s in impact["topic_evidence"] if s["knowledge_ref"] == ref]
+                    old = Counter(signature(s) for _, _, s in records.values())
+                    counts = Counter(map(signature, rows))
+                    prior = {
+                        signature(s): entry
+                        for entry in records.values()
+                        for s in [entry[2]]
+                        if old[signature(s)] == counts[signature(s)] == 1
+                    }
+                    for s in rows:
+                        key = (ref, s["section_anchor"])
+                        sources = _ordered(s["source_evidence_refs"])
+                        previous = (
+                            records.get(key)
+                            if impact.get("evidence_only")
+                            else prior.get(signature(s))
+                        )
+                        owner = previous[0] if previous and previous[1] == sources else rev
+                        updated[key] = (owner, sources, s)
                 else:
-                    updated[key] = (rev, sources, definition)
-        records = updated
-    return records
+                    key = (ref, None)
+                    definition = digest(_own_payload(asset))
+                    prev = records.get(key)
+                    if impact.get("evidence_only"):
+                        if groups[ref]:
+                            inherited = [
+                                item for item in groups[""] if prev is not None and item in prev[1]
+                            ]
+                            sources = _ordered(inherited + groups[ref])
+                        else:
+                            sources = []
+                    else:
+                        inherited = [
+                            item
+                            for item in groups[""]
+                            if not isinstance(item, str)
+                            or item not in owned_before
+                            or (prev is not None and item in prev[1])
+                        ]
+                        sources = _ordered(inherited + groups[ref])
+                    if (
+                        prev
+                        and prev[2] == definition
+                        and ref not in impact["affected_entities"]
+                        and (not sources or prev[1] == sources)
+                    ):
+                        updated[key] = prev
+                    else:
+                        updated[key] = (rev, sources, definition)
+            records = updated
+        memo[key_id] = records
+        return records
+    finally:
+        visiting.discard(key_id)
 
 
 def _labels(values):
@@ -291,13 +344,24 @@ def freeze(db, project, actor, files, impact, items, refs, conflicts, bindings):
         return
     require_permission(actor, "knowledge:assets", project_id=pid)
     require_permission(actor, "distill:manage", project_id=pid)
-    if refs or conflicts:
+    if conflicts or any(
+        ref.strip().partition("#")[0].partition("@")[0].startswith(("doc_", "doc:")) for ref in refs
+    ):
         raise stale()
     originals = Originals(db, pid)
     supplied = defaultdict(list)
+    manual_supplied = defaultdict(list)
     for item in items:
-        if item.get("source_type") != "zone_a" or not item.get("target_ref"):
+        if not item.get("target_ref"):
             raise stale()
+        if item.get("source_type") != "zone_a":
+            source = {k: v for k, v in item.items() if k != "evidence_id"}
+            group = supplied[item["target_ref"], None]
+            if source in group:
+                raise stale()
+            group.append(source)
+            manual_supplied[item["target_ref"], None].append(source)
+            continue
         try:
             span = SourceSpan(**{k: item.get(k) for k in SourceSpan.model_fields})
         except ValueError as exc:
@@ -310,8 +374,12 @@ def freeze(db, project, actor, files, impact, items, refs, conflicts, bindings):
         if source in group:
             raise stale()
         group.append(source)
+    if refs:
+        if not any(key[1] is None for key in supplied):
+            raise stale()
     requested = set(supplied) | {(b.knowledge_ref, b.section_anchor) for b in bindings}
     owners = set()
+    used_refs = set()
     for row in impact.get("topic_evidence", []):
         supplied[row["knowledge_ref"], row["section_anchor"]] = row["source_evidence_refs"]
     changes = []
@@ -323,6 +391,13 @@ def freeze(db, project, actor, files, impact, items, refs, conflicts, bindings):
                 owners.add((owner.proposal_id, owner.revision))
             if key not in supplied:
                 continue
+            if key[1] is None:
+                if any(src not in before for src in manual_supplied.get(key, ())):
+                    raise stale()
+                for ref in refs:
+                    if ref in before:
+                        supplied[key].append(ref)
+                        used_refs.add(ref)
             after = _ordered(supplied.pop(key))
             if not after:
                 raise stale()
@@ -338,7 +413,7 @@ def freeze(db, project, actor, files, impact, items, refs, conflicts, bindings):
                         removed=_labels([v for v in before if v not in after]),
                     )
                 )
-    if supplied:
+    if supplied or (set(refs) - used_refs):
         raise stale()
     if not changes:
         for row in impact.get("topic_evidence", []):

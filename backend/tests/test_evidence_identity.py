@@ -3,6 +3,7 @@
 import pytest
 
 from semantica_agent.modules.distillation.evidence_identity import (
+    Narrative,
     Rule,
     classify,
     conflicts,
@@ -135,6 +136,18 @@ RULE = dict(
 )
 
 
+def test_statement_schemas_forbid_even_null_extra_fields():
+    from pydantic import ValidationError
+
+    for model, fields in (
+        (Rule, RULE),
+        (Narrative, dict(target="M", assertion="说明", statement_type="skip")),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            model(**fields, extra_note=None)
+        assert [e["type"] for e in caught.value.errors()] == ["extra_forbidden"]
+
+
 def test_rule_identity_requires_verified_context_and_preserves_expression_details():
     source = Rule(**RULE)
     key = semantic_fingerprint(source)
@@ -181,6 +194,77 @@ def test_rule_identity_requires_verified_context_and_preserves_expression_detail
             Rule(**(RULE | change))
 
 
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "SUM(ax)",
+        "`SUM(ax)`",
+        "净额 = SUM(ax)",
+        "`净额 = SUM(ax)`",
+        *[
+            f"| {key} | {value} |"
+            for key in ("汇总方式", "聚合方式")
+            for value in ("SUM(ax)", "`SUM(ax)`")
+        ],
+    ],
+)
+def test_formula_wrappers_are_nonconflicting_but_distinct(surface):
+    left = Rule(
+        **dict(
+            RULE, formula="净额 = SUM(ax)", assertion="净额 = SUM(ax)", conditions=[], exceptions=[]
+        )
+    )
+    right = left.model_copy(update=dict(formula="SUM(ax)", assertion=surface))
+    assert not conflicts(left, right) and not conflicts(right, left)
+    assert semantic_fingerprint(left) != semantic_fingerprint(right)
+    for change in [
+        dict(unit="分"),
+        dict(grain="甲"),
+        dict(precision="1"),
+        dict(effective_from=None),
+        dict(exceptions=["不含乙"]),
+        dict(formula="SUM(bx)"),
+        *[
+            dict(assertion=s)
+            for s in [
+                "其他 = SUM(ax)",
+                "SUM(ax)，仅限甲",
+                "| 汇总方式 | SUM(ax) | 甲 |",
+                "| 描述 | SUM(ax) |",
+                "sum(ax)",
+                "SUM(ax)+1",
+                "净额 = `SUM(ax)`",
+            ]
+        ],
+    ]:
+        assert conflicts(left, right.model_copy(update=change))
+
+
+def test_formula_comparison_skips_distinct_rhs_and_reuses_validation(monkeypatch):
+    from semantica_agent.modules.distillation import evidence_identity as identity
+
+    calls = []
+    validate = identity.valid_verbatim_aggregate
+
+    def counted(expression):
+        calls.append(expression)
+        return validate(expression)
+
+    monkeypatch.setattr(identity, "valid_verbatim_aggregate", counted)
+
+    def formula(text):
+        return Rule(**dict(RULE, formula=text, assertion=text, conditions=[], exceptions=[]))
+
+    left = formula("净额 = SUM(unique_amount)")
+    for i in range(10):
+        assert conflicts(left, formula(f"SUM(other_{i})"))
+    assert calls == []
+    right = formula("SUM(unique_amount)")
+    for _ in range(10):
+        assert not conflicts(left, right)
+    assert len(calls) <= 2
+
+
 def test_only_incompatible_assertions_sharing_a_window_and_subject_conflict():
     left = Rule(**RULE)
     for change in (
@@ -208,3 +292,234 @@ def test_only_incompatible_assertions_sharing_a_window_and_subject_conflict():
     ):
         right = Rule(**(RULE | change))
         assert not conflicts(left, right) and not conflicts(right, left)
+
+
+SKIP = dict(triage_category="SKIP_DISTILL", mention_role="note", statement_type="skip")
+
+
+def test_overview_restricted_scope_requires_unique_title_corroboration():
+    title = "特殊样本"
+    text = f"# 指标：{title}"
+    mention = dict(SKIP, normalized_term=title, applicable_scope=title, summary_claim=text)
+    for titles in ([], [title], [title, "其他样本"]):
+        result, _ = classify(
+            mention, text, source_kind="OVERVIEW_BOILERPLATE", source_titles=titles
+        )
+        assert (result == "EXCLUDED") == (titles == [title])
+    for change in (
+        dict(conditions=["仅甲"]),
+        dict(exceptions=["不含乙"]),
+        dict(effective_from="2025-01-01"),
+        dict(unresolved_terms=["甲"]),
+    ):
+        assert (
+            classify(
+                mention | change, text, source_kind="OVERVIEW_BOILERPLATE", source_titles=[title]
+            )[0]
+            == "PENDING"
+        )
+
+
+def test_overview_h1_excluded_from_required_evidence(monkeypatch):
+    from semantica_agent.modules.distillation import evidence_ledger, evidence_sources
+
+    text = "# 指标：M"
+    mention = dict(
+        SKIP, normalized_term="M", summary_claim="指标：M", _source_kind="OVERVIEW_BOILERPLATE"
+    )
+    monkeypatch.setattr(
+        evidence_sources, "iter_sources", lambda *a, **kw: [(mention, ANCHOR, text)]
+    )
+    groups = evidence_ledger.gather_many(None, None, user_id="u", frozen={}, targets=["M"])
+    (item,) = groups["M"].values()
+    assert item.status == "EXCLUDED" and not item.required
+    for title in ("## 指标：M", "前缀 # 指标：M", "# 指标：N"):
+        assert classify(mention, title, source_kind="OVERVIEW_BOILERPLATE")[0] == "PENDING"
+    for change in (
+        dict(conditions=["仅工作日"]),
+        dict(applicable_scope="仅限甲类"),
+        dict(effective_to="2026-01-01"),
+    ):
+        assert classify(mention | change, text, source_kind="OVERVIEW_BOILERPLATE")[0] == "PENDING"
+
+
+def test_two_column_field_source_requires_exact_skip_mention():
+    row = "| col_a | db.tbl_a |"
+    context = dict(source_kind="FIELD_SOURCE", table_header="| 字段 | 来源表 |")
+    mention = dict(SKIP, summary_claim=row)
+    assert classify(mention, row, **context)[0] == "EXCLUDED"
+    for key in ("statement_type", "mention_role", "summary_claim", "triage_category"):
+        assert classify(dict(mention, **{key: None}), row, **context)[0] == "PENDING"
+
+
+def test_classify_excludes_verified_field_source_overview_and_untruncated_preview_only():
+    nav_header = "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 | 查询次数 |"
+    nav_row = "| [variant_001](variant_001.md) | fp_12345678 | `sum` | SUM(col_a) | — | dim_a | 4 |"
+    skip_base = {
+        "triage_category": "SKIP_DISTILL",
+        "mention_role": "note",
+        "statement_type": "skip",
+        "business_domain": "测试域",
+        "applicable_scope": "测试范围",
+        "effective_from": None,
+        "effective_to": None,
+    }
+    assert (
+        classify(
+            skip_base | {"summary_claim": nav_row},
+            nav_row,
+            source_kind="NAVIGATION_PREVIEW",
+            table_header=nav_header,
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "改写后的导航行"},
+            nav_row,
+            source_kind="NAVIGATION_PREVIEW",
+            table_header=nav_header,
+        )[0]
+        == "PENDING"
+    )
+
+    field_header = "| 字段 | 来源表 | 用途 |"
+    field_row = "| col_a | db.tbl_a | — |"
+    assert (
+        classify(
+            skip_base | {"summary_claim": field_row},
+            field_row,
+            source_kind="FIELD_SOURCE",
+            table_header=field_header,
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "- `db.tbl_a`"},
+            "- `db.tbl_a`",
+            source_kind="FIELD_SOURCE",
+            section_title="涉及表",
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "- `db.tbl_a` 仅限国内"},
+            "- `db.tbl_a` 仅限国内",
+            source_kind="FIELD_SOURCE",
+            section_title="涉及表",
+        )[0]
+        == "PENDING"
+    )
+
+    for text, next_line in (
+        ("## 筛选值分布（多值组合 = 口径不固定，编排器需验证）", None),
+        ("## 来源（查询次数累计，消歧③频率排序数据源）", None),
+        ("| 维度 | 可拆 | 来源 | 限制 |", "|---|---|---|---|"),
+    ):
+        assert (
+            classify(
+                skip_base | {"summary_claim": text},
+                text,
+                source_kind="VARIANT_BOILERPLATE",
+                next_line=next_line,
+            )[0]
+            == "EXCLUDED"
+        )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "| 维度 | 可拆 | 来源 | 限制 |"},
+            "| 维度 | 可拆 | 来源 | 限制 |",
+            source_kind="VARIANT_BOILERPLATE",
+            next_line="| 普通行 | a | b | c |",
+        )[0]
+        == "PENDING"
+    )
+    for text in (
+        "# 口径变体：样本额(暂)",
+        "- variant_id: `001`",
+        "- 业务指标名: `样本额(暂)`",
+        "- 指标组: `样本额(暂)`",
+    ):
+        assert (
+            classify(
+                skip_base | {"summary_claim": text, "applicable_scope": "样本额(暂)"},
+                text,
+                source_kind="VARIANT_BOILERPLATE",
+                variant_title="样本额(暂)",
+                source_titles=["样本额(暂)"],
+            )[0]
+            == "EXCLUDED"
+        )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "- variant_id: `001`", "applicable_scope": "样本额(暂)"},
+            "- variant_id: `001`",
+            source_kind="VARIANT_BOILERPLATE",
+            variant_title=None,
+            source_titles=["样本额(暂)"],
+        )[0]
+        == "PENDING"
+    )
+    assert (
+        classify(
+            skip_base
+            | {"summary_claim": "- 业务指标名: `样本额(暂)`", "applicable_scope": "样本额(暂)"},
+            "- 业务指标名: `样本额(暂)`",
+            source_kind="VARIANT_BOILERPLATE",
+            variant_title="另一指标",
+            source_titles=["样本额(暂)"],
+        )[0]
+        == "PENDING"
+    )
+    prop_row = "| 物理字段 | `col_a` |"
+    assert (
+        classify(
+            skip_base | {"summary_claim": prop_row, "applicable_scope": "特殊样本"},
+            prop_row,
+            source_kind="FIELD_SOURCE",
+            table_header="| 项目 | 口径 |",
+            source_titles=["特殊样本"],
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": prop_row, "applicable_scope": "特殊样本"},
+            prop_row,
+            source_kind="FIELD_SOURCE",
+            table_header="| 项目 | 口径 |",
+            source_titles=[],
+        )[0]
+        == "PENDING"
+    )
+
+    overview_text = (
+        "## 消歧提示\n- 同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": overview_text},
+            overview_text,
+            source_kind="OVERVIEW_BOILERPLATE",
+        )[0]
+        == "EXCLUDED"
+    )
+    for bad in ("# 指标：仅限国内", "# 指标：有效到", "# 指标：有效结束"):
+        assert (
+            classify(
+                skip_base | {"summary_claim": bad},
+                bad,
+                source_kind="OVERVIEW_BOILERPLATE",
+            )[0]
+            == "PENDING"
+        )
+    assert (
+        classify(
+            skip_base | {"summary_claim": overview_text, "effective_from": "2026-01-01"},
+            overview_text,
+            source_kind="OVERVIEW_BOILERPLATE",
+        )[0]
+        == "PENDING"
+    )

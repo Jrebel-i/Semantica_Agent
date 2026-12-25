@@ -15,7 +15,7 @@ from sqlalchemy import ColumnElement, Engine, and_, func, or_, select, true, upd
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from semantica_agent.config import Settings
+from semantica_agent.config import Settings, synthesis_lease_seconds, zone_a_active_horizon_seconds
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -412,10 +412,23 @@ def renew_job_lease(
     now: datetime | None = None,
 ) -> bool:
     """Extend lease_until only if the caller still owns the current active lease."""
-    ts = _utc_now(now)
-    new_until = ts + timedelta(seconds=lease_seconds)
     session_factory = create_session_factory(engine)
     with session_factory() as session:
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        row = session.get(BackgroundJob, job_id, with_for_update=True, populate_existing=True)
+        ts = _utc_now(now)
+        if (
+            row is None
+            or row.state != "running"
+            or row.lease_token != lease_token
+            or row.attempt != attempt
+            or row.lease_until is None
+            or _utc_now(row.lease_until) <= ts
+        ):
+            return False
+        prior_until = _utc_now(row.lease_until)
+        new_until = ts + timedelta(seconds=lease_seconds)
         res = session.execute(
             update(BackgroundJob)
             .where(
@@ -426,9 +439,13 @@ def renew_job_lease(
                 BackgroundJob.lease_until > ts,
             )
             .values(lease_until=new_until, updated_at=ts)
+            .execution_options(synchronize_session=False)
         )
+        if res.rowcount != 1 or _utc_now(now) >= prior_until:
+            session.rollback()
+            return False
         session.commit()
-        return res.rowcount == 1
+        return True
 
 
 @contextmanager
@@ -614,10 +631,16 @@ def run_claimed_job(
         assert settings is not None
         registry[row.kind] = lambda job: business.execute(engine, settings, job, migration_client)
 
-    if row.kind in ("synthesis", "distillation.regenerate", "query.execute", "feedback.draft"):
+    if row.kind == "synthesis":
+        timeout = settings.zone_a_migration_timeout_seconds if settings else 0
+        lease_seconds = max(lease_seconds, synthesis_lease_seconds(timeout))
+    if row.kind in ("distillation.regenerate", "query.execute", "feedback.draft"):
         lease_seconds = max(lease_seconds, 120)
     if row.kind == "evaluation.case":
         lease_seconds = max(lease_seconds, 360)
+    if row.kind == "zone_a.migrate" and settings is not None:
+        horizon = zone_a_active_horizon_seconds(settings.zone_a_migration_timeout_seconds)
+        lease_seconds = max(lease_seconds, horizon)
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
         return "not_claimed"
@@ -635,7 +658,7 @@ def run_claimed_job(
         )
         return "failed"
 
-    if claimed.kind == "zone_a.migrate":
+    if claimed.kind in ("zone_a.migrate", "synthesis"):
         # Generation and verification can each outlive the original claim.
         with job_heartbeat(engine, claimed, lease_seconds):
             outcome = handler(claimed)
@@ -796,11 +819,15 @@ def scan_and_recover_jobs(
             continue
 
         with session_factory() as session:
+            terminal_run = None
             if row.kind == "synthesis":
-                from semantica_agent.modules.distillation.synthesis_worker import exhausted
+                from semantica_agent.modules.distillation.synthesis_worker import (
+                    exhausted,
+                    on_terminal,
+                )
 
                 # Run before job, as in the interactive pause and worker paths.
-                exhausted(session, row, ts)
+                terminal_run = exhausted(session, row, ts, settings=settings)
             res = session.execute(
                 update(BackgroundJob)
                 .where(
@@ -821,6 +848,10 @@ def scan_and_recover_jobs(
             if res.rowcount != 1:
                 session.rollback()
                 continue
+            if terminal_run is not None:
+                on_terminal(
+                    session, terminal_run, settings, terminal_run.user_id, inline_worker=False
+                )
             if row.kind == "query.execute":
                 from semantica_agent.modules.query.execution import Execution, audit
 

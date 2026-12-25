@@ -24,6 +24,7 @@ from native_adp_helpers import (
     data,
     native_files,
     prepare,
+    with_order_grain,
 )
 from sqlalchemy import select
 from test_mapping_physical import _tables
@@ -80,7 +81,7 @@ def test_native_publication(warehouse, adp):
     prepare(warehouse)
     state = client.app.state
     repo = state.settings.resolved_zone_c_git_root / "proj_dw"
-    adp[MODEL] = adp[MODEL].replace("demo.air.", "hive.air_dw.")
+    adp[MODEL] = with_order_grain(adp[MODEL]).replace("demo.air.", "hive.air_dw.")
     files = [{"operation": "create", "file_path": p, "yaml_content": y} for p, y in adp.items()]
     preview = data(client.post(ZONE + "/validate-batch", json={"files": files}))
     assert preview["valid"], preview
@@ -449,7 +450,9 @@ def test_closed_ai_context(adp, key, form):
 @pytest.mark.parametrize("field", ["date", "decimal", "integer", "pay_amount"])
 @pytest.mark.parametrize("physical", ["BIGINT", "STRING"])
 def test_numeric_column_type(adp, field, physical):
-    adp[MODEL] = adp[MODEL].replace("pay_amount", field).replace("demo.air.", "hive.air.")
+    adp[MODEL] = (
+        with_order_grain(adp[MODEL]).replace("pay_amount", field).replace("demo.air.", "hive.air.")
+    )
     result = preview(adp)
     assert result.valid, result.issues
     assets = build_assets({f.file_path: f.structured_doc for f in result.prepared_files})
@@ -459,6 +462,7 @@ def test_numeric_column_type(adp, field, physical):
                 table_name="hive.air.eligible_orders",
                 column_name=name,
                 seq_no=i,
+                grain=["order_no"],
                 data_type=physical if name == "paid_cny" else "STRING",
             )
             for i, name in enumerate(("order_no", "paid_cny", "client_os"), 1)

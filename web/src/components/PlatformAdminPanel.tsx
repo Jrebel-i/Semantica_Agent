@@ -29,6 +29,7 @@ import {
   type AgentRunnerItem,
   type InfraServiceItem,
   type ModelCapabilityItem,
+  modelSlotError,
   type PlatformSkConfigData,
 } from '../lib/operationsApi';
 import { AccessibleModal } from './AccessibleModal';
@@ -101,6 +102,7 @@ function PlatformConfiguration({
   const [baseUrl, setBaseUrl] = useState('');
   const [distillModel, setDistillModel] = useState<string|null>(null);
   const [verifyModel, setVerifyModel] = useState<string|null>(null);
+  const [secondaryVerifyModel, setSecondaryVerifyModel] = useState<string|null>(null);
   const configGeneration=useRef(0);
   const [platformSecretAction, setPlatformSecretAction] = useState<SecretAction>('keep');
   const [platformApiKey, setPlatformApiKey] = useState('');
@@ -120,7 +122,7 @@ function PlatformConfiguration({
 
   const {deny,denied}=useOperationAccess(onUnauthorized);
   useUnsavedChanges(!denied && !!(oldPassword || newPassword || confirmPassword || platformSecretAction!=='keep' ||
-    (platformConfig && (baseUrl!==platformConfig.base_url || distillModel!==null || verifyModel!==null))));
+    (platformConfig && (baseUrl!==platformConfig.base_url || distillModel!==null || verifyModel!==null || secondaryVerifyModel!==null))));
   const infraExit = useDraftDismissal(!denied && !!editingService && !!(editEndpoint || editParamsJson!=='{}' || editSecretAction!=='keep'),savingInfra,()=>{
     setEditingService(null);setEditAccessSecret('');setEditEndpoint('');setEditParamsJson('{}');
   });
@@ -129,6 +131,7 @@ function PlatformConfiguration({
     setBaseUrl(cfg.base_url);
     setDistillModel(null);
     setVerifyModel(null);
+    setSecondaryVerifyModel(null);
     setPlatformSecretAction('keep');
     setPlatformApiKey('');
   }, []);
@@ -275,6 +278,16 @@ function PlatformConfiguration({
       return;
     }
     if(savingPlatformSk || !platformConfig) return;
+    const slots = {
+      default_distill_model: (distillModel ?? platformConfig.default_distill_model ?? '').trim(),
+      default_verify_model: (verifyModel ?? platformConfig.default_verify_model ?? '').trim(),
+      secondary_verify_model: (secondaryVerifyModel ?? platformConfig.secondary_verify_model ?? '').trim(),
+    };
+    const problem = modelSlotError(slots);
+    if (problem) {
+      setBanner({ kind: 'error', text: problem });
+      return;
+    }
     const epoch=++configGeneration.current;
     setSavingPlatformSk(true);
     setBanner(null);
@@ -282,8 +295,7 @@ function PlatformConfiguration({
       base_url: baseUrl.trim(),
       api_key: platformSecretAction === 'replace' ? platformApiKey.trim() : null,
       secret_action: platformSecretAction,
-      default_distill_model: (distillModel ?? platformConfig.default_distill_model ?? '').trim(),
-      default_verify_model: (verifyModel ?? platformConfig.default_verify_model ?? '').trim(),
+      ...slots,
       expected_version: platformConfig?.version ?? null,
     });
     if (deny(res) || epoch!==configGeneration.current) return;
@@ -539,7 +551,20 @@ function PlatformConfiguration({
             />
             {platformConfig?.default_verify_model && <p>当前 · {modelLabel(platformConfig.default_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setVerifyModel('')}>清除校验模型</button></p>}
           </div>
+          <div>
+            <label htmlFor="plat-secondary-verify-model" className="block text-[12px] font-medium">默认核验模型 2（可选）</label>
+            <input id="plat-secondary-verify-model" data-testid="input-platform-secondary-verify-model"
+              type="text" maxLength={128} disabled={savingPlatformSk} value={secondaryVerifyModel ?? ''}
+              onChange={e => setSecondaryVerifyModel(e.target.value)}
+              placeholder={secondaryVerifyModel === null && platformConfig?.secondary_verify_model ? '保留当前模型' : '留空不启用第二核验模型'}
+              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]" />
+            {platformConfig?.secondary_verify_model && <p>当前 · {modelLabel(platformConfig.secondary_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={() => setSecondaryVerifyModel('')}>清除核验模型 2</button></p>}
+          </div>
         </div>
+        {platformConfig?.verification_policy && <span className="inline-flex rounded-full bg-[var(--paper)] px-3 py-1 text-xs">
+          语义核验策略：独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 {platformConfig.verification_policy.quorum_required} 票
+          {platformConfig.verification_policy.stage1_protocol && `（当前协议：阶段一 ${platformConfig.verification_policy.stage1_protocol} / 阶段二 ${platformConfig.verification_policy.stage2_protocol}）`}
+        </span>}
 
         {platformSecretAction === 'replace' && (
           <div>

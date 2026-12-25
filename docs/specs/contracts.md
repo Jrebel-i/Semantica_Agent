@@ -106,7 +106,7 @@ S17.5 的证据事件与固定发布回读见下文。
 - 数仓项目在同一文件入口接收 `knowledge/<domain>/<topic_key>.md`。域和主题键各自匹配 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`，按 `knowledge:<domain>__<topic_key>` 定位。首个 `#` 标题供展示。沿用 `yaml_content` 传递 Markdown 原文，`normalized_yaml` 原样返回，`structured_doc` 只作服务端派生的预览。删除旧路径用 `operation=delete`，同批新增新路径并更新全部引用。
 - 概念的 `annotations.semantica`、场景、待绑定指标及正式指标的 SEMANTICA 扩展支持 `knowledge_refs[]`。仅允许 `ref` 和 `purpose`（`background` 或 `explanation`）。整树核对存在性及条目内唯一性。`entities` 支持 `entity_kind=knowledge`，详情列出反向引用。场景列表支持按专题 `target_ref` 过滤。阅读引用不授予 SQL 执行资格。
 - S11 创建提案和修订草稿可传 `topic_bindings[]`。每项传 `knowledge_ref`、`section_anchor`、`content_sha256`，以及非空 `source_evidence_refs[]`，每处填写 `doc_id`、`version_id`、`start_line`、`end_line`。服务端从项目已确认快照核对版本、解析器、章节、原文行和摘要。行号从 1 开始，含首尾。`impact_summary.topic_evidence` 按修订保存证据。仅原有证据与标题路径、段落摘要唯一对应时自动迁移。缺证或有歧义的段落标记 `needs_rebind`，须重绑后送审。
-- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读见 S17.8。
+- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读见 S17.8。配置自动审批时，符合全部证据、依赖和权限校验的生成提案可按策略确认专题披露并原子进入获批与提交队列，人工入口仍要求明确确认。
 
 ### S17.5 同一 Git 提交的证据发布 · #124
 
@@ -123,14 +123,22 @@ S17.5 的证据事件与固定发布回读见下文。
 
 业务文档沿用 S16 的 `full`、`incremental`、`selected` 预览及发起接口。目标范围决定要迁移的术语，取证仍限同一项目的授权冻结发布。数仓任务保留逐目标的预算、检查点和独立核验，最后一个完成的目标在项目锁内归并同批候选。单篇确认、迁移、审批、发布与获得取数资格分别判断。
 
+- S04 单篇迁移和 S16 跨篇归并分别选择核验策略。策略版本与模型线协议独立。S04 的 `semantic_v2` 新计划使用 `stage1-semantic-v3`，由一个主模型生成，一至两个独立模型按 `all_required` 核对每个来源的覆盖和语义等价。每个模型先盲读再按自己的清单审计，多片另作整篇审计。技术缺陷与 `business_questions` 分列，未决项禁止同步。
+- S04 按连续来源和容量分片，不按文档格式、标题、领域词汇或业务样例定制提示、分片或核验。只读上下文不计入覆盖。程序按来源和行区间或预登记指针恢复冻结原文，确定性生成提及、候选、问题和义务编号，逐来源登记去向。每条提及恰有一个覆盖关联，义务逐项处置，别名仅限请求内的当前来源。
+- S04 协议优先取冻结锚点的内部版本，再查历史语义和旧版检查点，未冻结任务才取当前策略。历史 v2 已完成成果原样可读。未完成的 v2 任务须先对账未知调用，再显式重新规划为 v3。不得补发 v2 请求或按 v3 解释 v2 回执。新任务禁止显式选用 `legacy`，保留未配置时的兼容默认值。成功回执除清除未证实物理映射回显并同步更新约束摘要（不改变节点、计划与请求身份）外不可改写，仅按匹配的计划及请求身份复用。
+- S16 未配置时保留兼容默认值，显式选用 `legacy` 时禁止新建、启动未冻结执行和重新分析，返回 HTTP 412 `MODEL_POLICY_INVALID`。`semantic_v2` 新执行使用 `verify-v3` 和 `semantic-v14`，行为版本为 `stage2-wave-e-v1`。`target` 保留冻结身份，公开名称优先采用经安全检查且由全部指定核验者（不少于两位）共同确认的 `display_label`。`source_evidence_refs` 只引用本来源的私有原文，不替代业务陈述或授权绑定。`physical_evidence` 仅限公式陈述，每条至多一份；省略的物理公式或筛选引用仅从原文内可独立回证的物理 SQL 片段收集限制，不以周边散文污染运行级限制。每个必核来源由所有指定核验模型先独立盲读（含来源派生已登记字面量 `literals`、不含候选或提及），再按各自清单逐项核查，修复后仍需全员复核。任务发现阶段按授权冻结证据确定性分诊靶点（过滤纯物理/纯导航项并审计留痕，保留需安全展示名的实质语义靶点）。提示、取证和核验不依赖文档格式、标题、领域词表或来源风险关键词。不同单位的关系交给独立核验或人工审校。
+- S16 只按冻结来源内的行区间或预登记指针恢复引文、公式和筛选依据。程序确定性生成规则及义务编号、分组和覆盖关系。`u`、`r`、`o` 别名分别指向提及、规则和义务，仅在本次请求的当前来源内有效。历史 `verify-v2` 成果保留原有显式关联，可照常读取和审批。配置不兼容的未完成执行须先对账未知请求，再走重新分析流程。REST 和 MCP 契约不变。
+- S04 持久化来源局部细分决定及子请求身份，恢复时沿原树复用成功回执。新计划按 `obligation-patch-v1` 修复，已冻结的 `replacement-v1` 按原协议恢复。同片阻断、核验不完整或物理安全拒绝仅冻结相应来源，其他可修复来源仍可独立修复。全部修复子请求共享首轮目标、原提取、清单、初始票及依赖摘要和唯一一轮额度。只允许修改明确授权的记录，合并保留原阻断及失败单元。所有原核验模型按各自原盲读清单复核实际变更及必要依赖（含变更问题的双方），未受影响的票保持不变。复核不再触发修复，未决阻断禁止整篇暂存和同步。
+- 逐请求冻结模型、角色、阶段、输入摘要及调用编号，恢复仅复用匹配的成功回执。单篇每次尝试至多重试一次已确认的无效 JSON，未知结果先对账再传 `reconciled_call_id`。跨篇按配置的批次额度与续扫上限调度，自动续扫不得绕过对账或权限复核。
 - S04 生成和核验按 `statement_type` 区分 `process`、`definition`、`formula`、`exception` / `boundary`、`reference`、`skip`，明确的场景成员关系用 `scenario`。S16 对说明类只核对原文、范围和类别。否定、条件、公式不能借跳过或仅引用消失。确认跳过须有已确认来源和两阶段一致结果，无需生成资产。
 - `GET /distillation/{project_id}/synthesis-runs/{synthesis_run_id}` 和任务执行列表的 `coverage` 新增 `required_statements`、`routed_statements` 与 `destinations`。原分母和核实率按出处统计。一处多条陈述分别计数，同一条陈述在不同原文出现时保留每处依据。
 - 原 `GET .../synthesis-runs/{synthesis_run_id}/evidence` 和新增 `GET /distillation/{project_id}/synthesis-reviews/{proposal_id}?expected_revision=1&page=1&page_size=20` 均返回 `SynthesisEvidencePage`。前者按执行版本读取，后者只查当前审校修订，`version` 为修订号，过期返回 409。需要当前项目 `distill:manage`、`knowledge:assets`、`ask:chat` 和冻结来源授权，响应 `no-store`。未成稿的分歧在执行证据中核对。
 - `rules[]` 保留指纹、状态和理由，增加 `destination`、`target_ref`、`paragraph`、`proposal_id`、`scope`、`effective_from`、`effective_to`、`conflict_quote` 与 `alternatives[]`。仅业务分歧返回冲突陈述，双方按 `anchor` 追溯。已发布对照项含 `ref`、`path`、`definition`。缺证、格式、调用或预算失败不作为双方口径。`process`、`metric_candidate` 为归并中间状态。终态包括 `topic`、`rule`、`concept`、`scenario`、`metric`、`pending_metrics`、`unassigned`、`reuse`、`reference`、`skip`，`conflict` 需审校。待归属提案单独保存，沿用 S17.3，待绑定标明不能取数。
 - `coverage.recovery` 为可空的恢复提示。历史迁移 `MERGED` 链接缺少去向、应有的目标标识或结构化语义摘要时，`blocked=true`，执行详情 `blocker` 同步提示。审批返回 HTTP 409 和 `SYNTHESIS_REANALYSIS_REQUIRED`。按执行版本调用 `reanalyze` 后，需在原提案显式采纳新预览。原生候选无法恢复或其他目标的冻结发布已变时，重新发起完整迁移。旧记录不自动补造去向。
-- 同一术语、同一物理位置的陈述按规范化摘要及出现次数核对，顺序不影响结果。否定、条件、例外和生效限定不可归为背景或跳过。有效期按闭区间比较，不交叠的同名口径可分别登记。匹配规则和场景时采用业务内容及成员集合，复用人工标识。正式指标核对表达式、单位、适用范围、过滤及变体，不能证明绑定的 SQL 公式留在执行阻断项，不写进待绑定条目。
+- 在 `semantic_v2` 策略下，独立核验允许等价表述和拆合，不要求规范化陈述出现次数或规则指纹相同。冻结的 `legacy` 任务沿用原规则。审批仍精确复验冻结内容、指纹、证据和清单。否定、条件、例外和生效限定不可归为背景或跳过。有效期按闭区间比较，不交叠的同名口径可分别登记。匹配规则和场景时采用业务内容及成员集合，复用人工标识。正式指标核对表达式、单位、适用范围、过滤及变体。固定快照已确认仅缺来源表、公式或固定筛选所需物理列、粒度列或 B 区粒度候选时，可保留为无执行资格的待绑定指标，业务公式使用安全占位说明并关联专题证据。其他未证明绑定的 SQL 或显式粒度冲突仍留在执行阻断项，客户可见内容不得泄露物理名称或原始路径。
 - 审批重新核对每个结构化目标的冻结语义摘要、专题段落内容及原文版本行范围。单目标重新分析使用同修订、同冻结发布的其他有效目标共同规划，采纳预览时同步推进其余目标的修订号。未采纳前保留原稿和原依据。
 - 本体根 `annotations.semantica.rules[]` 为闭合的非公式规则。必填 `ref=rule:<domain>__<key>`、`display_name`、`description`、`scope`、非空 `concept_refs`，可选 `conditions`、`exceptions`、ISO 日期 `effective_from`、`effective_to`。整树检查标识、概念引用和日期顺序。仅在有明确逻辑字段、既有数据集与映射且通过 B 区校验时新增绑定或正式聚合候选。专题按 S17.4 绑定段落，来源位置不写入 C 区。十个 MCP 工具的输入输出保持不变。
+- 维护者批准的 Plan B P0 例外仅适用于经固定 B 区快照证明的单源 SQL 变体。C 区为空时可直接生成 `semantic_models/` 候选，不虚构本体或映射。成稿和审批均须通过 `analyze()` 的 `sql_eligible` 校验。证明不足时仅生成无文件的只审阻断提案，禁止批准或执行。元数据缺失回退只在快照有效、来源与表达式语法、筛选、碰撞和其他独立校验全部通过，且阻断严格限于缺来源表、公式或固定筛选所需物理列、粒度列或 B 区粒度候选时生成本体待绑定指标和专题。该指标不生成语义模型、映射或物理绑定，且公开内容不得包含客户专属名称、路径或物理细节。仅缺 B 区粒度证明且 `grain_candidates_json=[]` 时降为 `pending_metrics`，`sql_eligible=false`，公开内容不含任何物理细节。数据集未声明粒度也无取数资格。固定候选非空时须声明并精确匹配，显式冲突或非法粒度始终进入只审阻断。
 
 ### S17.7 来源撤回与逐项恢复 · #126
 
@@ -368,6 +376,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 上表保留 §2.8 的通道设计基线。#32 已合入的[队列路由](../../backend/src/semantica_agent/modules/distillation/router.py)在 `/distillation/{project_id}` 下提供 `GET /items`、`POST /proposals`、`GET /items/{proposal_id}` 及同一提案的 `PATCH /draft`、`POST /decide`、`POST /reopen`。按 `source` 区分来源。通道适配复用同一授权与修订用例。客户端以当前 OpenAPI 为准，基线计数不代表已实现的路由数。
 
+`SEMANTICA_DISTILLATION_REQUIRE_MANUAL_APPROVAL` 映射到 `distillation_require_manual_approval`，默认值为 `false`。关闭人工审批要求时，完整校验通过的生成提案会在同一事务中进入 `approved`、`zone_c_commit` outbox 和 `ZoneCCommitRun`。专题按策略确认披露并记录自动审批审计语句。阻断、冲突、歧义、只审阻断、待归属指标、纯证据、手工、重开或编辑提案仍保持 `pending_review`。设置为 `true` 时保留完整人工审校流程。
+
 [跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)由 S04 提供原文锚点，S11 维护不可变修订与裁决，S06 做整批校验和 Git 写入，S07 固定发布内的依赖，S08 按发布检索。#77、#62 同步核对保存和批准的并发字段、证据与冲突详情、前端类型和错误响应。内部工具与提及索引不改变 §3 的 MCP 输入输出。
 
 #106 保留审批时的 `base_c_commit`，提交记录中的 `parent_commit_sha` 表示实际父提交。项目 HEAD 前移时，仅在逐路径基准、依赖及反向影响、必要证据与物理快照均可复核且未变时允许提交。发生冲突返回 409，保留原修订。旧版未提交的审批缺少依赖摘要，需保存新修订并重新审校。旧版已经写入 Git 的中断提交仍可在原父提交、签审摘要与完整文件树一致时补记。
@@ -383,6 +393,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 - 获批并发布后从 `GET /knowledge/{project_id}/zone-c/published` 的 `evidence_manifest[]` 按 `proposal_id` 和 `revision` 核对当前可见资产。十项 MCP 工具不变，A/B 只读，后台模型调用仅用平台凭据。
 
 ### [S16](16-scalable-knowledge-synthesis.md) · 主动迁移与续扫
+
+Wave F 沿用发起参数。范围预检与文档鉴权（F5）、分块归并（F1）、安全同名标签（F4）和数仓终态聚合（F3）默认生效。取消后由工作进程聚合已归并目标。隔离开关仅由部署配置，默认关闭（3B）。A 区返回 `partial_quarantine`、`quarantined_count` 和 `quarantined_sources`，虚构映射阻断整篇（2A）。Stage 2（F2-B）支持按 `QUARANTINED` 筛选，`coverage.quarantined_count` 计入分母，核实和归并分子不变。提案保留 `required=false`、`status=QUARANTINED` 的只读来源项，参与去重并要求人工批准（1B）。
 
 以下 REST 扩展已纳入 OpenAPI 和前端类型，保留原 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
 
@@ -420,7 +432,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
 | PUT | `/admin/password` | `admin:platform` |
-| PUT | `/admin/platform-sk` | `admin:platform` |
+| GET、PUT | `/admin/platform-sk` | `admin:platform`，三个模型槽位为 `default_distill_model`、`default_verify_model`、`secondary_verify_model`。第二核验槽依赖第一槽，非空槽互异。PUT 按 `expected_version` 更新，凭据按 `secret_action` 处理。两者均返回 `verification_policy`，含两阶段协议、主模型、核验模型列表、独立数量、所需通过数、就绪状态、阻断原因和策略摘要，不回显明文密钥 |
 | GET | `/admin/agent-runners` | `admin:platform` |
 | POST | `/admin/agent-runners` | `admin:platform` |
 | PATCH | `/admin/agent-runners/{agent_id}` | `admin:platform` |
@@ -430,6 +442,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/admin/infra/services/{service_id}/healthcheck` | `admin:platform` |
 | GET | `/admin/audit-logs` | `admin:platform` |
 | GET | `/admin/audit-logs/export` | `admin:platform` |
+
+部署可通过 `SEMANTICA_LLM_ESCALATION_*` 可选配置按阶段限额的二级升级主模型（支持多协议按需回退，且在限额允许时修复轮优先直连升级模型），并在模型预算中通过可选 `omit_temperature` 适配不接受 `temperature=0` 的网关模型，配置纳入冻结策略与计划摘要；未配置时保持既有行为，且任何情况下均不替代独立核验模型的 `all_required` 裁决。业务规则与公开内容仅拦截敏感凭据、A 区内部路径/链接及 NUL，不再拦截原文中真实出现的物理表名、列名或 SQL 表达式。
 
 审计列表和导出共享精确筛选 `request_id`、`category`（`query` 或 `iam`）、`actor_user_id`、`project_id`、`action`、`outcome`、`target_id`。可选 `keyword` 匹配编号、动作、类别与结果。翻页和导出沿用首页返回的 `cutoff`，记录数变化时返回 409 和 `AUDIT_SNAPSHOT_CHANGED`。列表 `page` 从 1 开始，`page_size` 默认 20，最多 100。响应附本实例的 `traces_dropped`。导出为 UTF-8 CSV，包含筛选后的全部行，超过 10,000 行返回 422 和 `AUDIT_EXPORT_LIMIT`。两端均禁止缓存，均不返回会话号、原因原文及用户名。
 

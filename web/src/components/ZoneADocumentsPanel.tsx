@@ -68,6 +68,13 @@ const STATUS_FILTERS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'failed', label: '迁移失败' },
 ];
 
+function partialSync(item: { partial_quarantine?: boolean; quarantined_count?: number }, status: string, stage?: string | null) {
+  const count = item.quarantined_count ?? 0;
+  if (!item.partial_quarantine || count <= 0) return null;
+  const label = status === 'synced' ? '部分同步' : stage ?? statusLabel(status);
+  return `${label} · 已隔离 ${count} 条`;
+}
+
 function statusLabel(status: string): string {
   return STATUS_FILTERS.find((s) => s.id === status)?.label ?? status;
 }
@@ -864,24 +871,40 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               已废弃
             </span>
           )}
-          {item.migration_status === 'synced' ? (
-            <span data-testid={`badge-status-${item.doc_id}`} className="sr-only">
-              v{item.latest_version_number} · 已同步
-            </span>
-          ) : (
-            <span
-              data-testid={`badge-status-${item.doc_id}`}
-              className={`shrink-0 text-[11px] font-medium ${
-                item.migration_status === 'failed'
-                  ? 'text-[var(--danger)]'
-                  : item.migration_status === 'migrating'
-                    ? 'text-[var(--accent)]'
-                    : 'text-[var(--warning)]'
-              }`}
-            >
-              {statusLabel(item.migration_status)}
-            </span>
-          )}
+          {(() => {
+            const partialLabel = partialSync(item, item.migration_status);
+            if (partialLabel) {
+              return (
+                <span
+                  data-testid={`badge-status-${item.doc_id}`}
+                  className="shrink-0 text-[11px] font-medium text-[var(--warning)]"
+                >
+                  {partialLabel}
+                </span>
+              );
+            }
+            if (item.migration_status === 'synced') {
+              return (
+                <span data-testid={`badge-status-${item.doc_id}`} className="sr-only">
+                  v{item.latest_version_number} · 已同步
+                </span>
+              );
+            }
+            return (
+              <span
+                data-testid={`badge-status-${item.doc_id}`}
+                className={`shrink-0 text-[11px] font-medium ${
+                  item.migration_status === 'failed'
+                    ? 'text-[var(--danger)]'
+                    : item.migration_status === 'migrating'
+                      ? 'text-[var(--accent)]'
+                      : 'text-[var(--warning)]'
+                }`}
+              >
+                {statusLabel(item.migration_status)}
+              </span>
+            );
+          })()}
         </button>
       </div>
     );
@@ -1425,8 +1448,20 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]">
                       <span data-testid="doc-detail-migration-status">
-                        <StatusBadge tone={statusTone(docDetail.active_version.migration_status)}>
-                          {migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}
+                        <StatusBadge
+                          tone={
+                            partialSync(docDetail, docDetail.active_version.migration_status)
+                              ? 'amber'
+                              : statusTone(docDetail.active_version.migration_status)
+                          }
+                        >
+                          {partialSync(
+                            docDetail,
+                            docDetail.active_version.migration_status,
+                            migrationLabel,
+                          ) ??
+                            migrationLabel ??
+                            statusLabel(docDetail.active_version.migration_status)}
                         </StatusBadge>
                       </span>
                       {docDetail.is_deprecated && (

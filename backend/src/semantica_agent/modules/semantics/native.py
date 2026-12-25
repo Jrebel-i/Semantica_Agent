@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -125,7 +126,9 @@ class Binding(Closed):
 
 
 class Segment(Closed):
-    ref: Annotated[str, Field(pattern=r"^segment:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$")]
+    ref: Annotated[
+        str, Field(pattern=r"^segment:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
+    ]
     display_name: Label
     dataset: Name
     filter_predicate: Text
@@ -222,9 +225,14 @@ class PendingMetric(Closed):
     @field_validator("business_formula")
     @classmethod
     def business_only(cls, value):
+        cleaned = "".join(
+            "" if unicodedata.category(ch) in ("Cf", "Cc") and not ch.isspace() else ch
+            for ch in unicodedata.normalize("NFKC", value)
+        )
+        normalized = re.sub(r"\s+", " ", cleaned)
         if re.search(
             r"[`;]|--|/\*|[a-z_]\w*\s*\.\s*[a-z_]|[a-z_]\w*\s*\(|\b(?:select|from|where|join|union|insert|update|delete|drop|case|when|group\s+by)\b|[a-z]+_\w+",
-            value,
+            normalized,
             re.I | re.ASCII,
         ):
             raise ValueError("业务公式不能包含 SQL 或物理表列")
@@ -307,7 +315,7 @@ class Pair(Closed):
 
 
 class JoinData(Versioned):
-    ref: Annotated[str, Field(pattern=r"^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$")]
+    ref: Annotated[str, Field(pattern=r"^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)]
     partition_alignment: Pair | None = None
     is_default_join: bool
     quality_report_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None

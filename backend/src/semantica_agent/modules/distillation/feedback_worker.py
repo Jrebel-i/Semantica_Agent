@@ -3,6 +3,7 @@
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.modules.documents.snapshots import preload_evidence
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -10,7 +11,12 @@ from semantica_agent.modules.jobs.usecases import JobExecutionOutcome, complete_
 
 from . import investigation
 from .feedback import Feedback, check_scan_sources, invalid, project_lock
-from .usecases import _register_draft, _resolve_frozen_project_context
+from .usecases import (
+    _maybe_auto_approve_in_session,
+    _register_draft,
+    _resolve_frozen_project_context,
+    _zone_a_anchors,
+)
 
 
 def _investigate(engine, settings, job, row):
@@ -86,6 +92,32 @@ def execute_feedback(engine, settings, job):
     except (AppError, TimeoutError, OSError):
         result = investigation.InvestigationResult("SOURCE_UNAVAILABLE")
     with Session(engine) as db, db.begin():
+        preload_ok = True
+        if (
+            result.status == "RESOLVED"
+            and result.proposal is not None
+            and settings
+            and not settings.distillation_require_manual_approval
+        ):
+            docs = {
+                doc_id
+                for doc_id, _ in _zone_a_anchors(
+                    result.proposal.evidence_refs,
+                    [item.model_dump() for item in result.proposal.evidence_items],
+                    [conflict.model_dump() for conflict in result.proposal.conflicts],
+                )
+            }
+            docs.update(anchor.doc_id for anchor in result.evidence if anchor.doc_id)
+            docs.update(
+                span.doc_id
+                for binding in result.proposal.topic_bindings
+                for span in binding.source_evidence_refs
+                if span.doc_id
+            )
+            try:
+                preload_evidence(db, job.project_id, docs)
+            except AppError:
+                preload_ok = False
         lease = db.get(BackgroundJob, job.job_id, with_for_update=True)
         if (
             lease.state != "running"
@@ -121,18 +153,32 @@ def execute_feedback(engine, settings, job):
             budget=result.budget,
         )
         row.status = result.status
+        created_proposal_id = None
         if initial.details != row.details:
             row.status = "UNRESOLVED"
             details["remaining"] = ["补证期间收到新反馈，请重新核对。"]
         elif result.proposal:
             try:
                 with db.begin_nested():
-                    details["proposal_id"] = _draft(db, job, row, result)
+                    created_proposal_id = _draft(db, job, row, result)
+                    details["proposal_id"] = created_proposal_id
             except (AppError, ValueError):
                 row.status = "SOURCE_UNAVAILABLE"
                 details["remaining"] = ["证据基准或候选校验未通过，请复核。"]
         row.details = details
         db.flush()
+        if result.status == "RESOLVED" and created_proposal_id and preload_ok:
+            project = db.get(Project, job.project_id)
+            actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
+            _maybe_auto_approve_in_session(
+                db,
+                project=project,
+                actor=actor,
+                proposal_id=created_proposal_id,
+                request_id=job.job_id,
+                settings=settings,
+                ts=_utc_now(),
+            )
         db.expunge(lease)  # The conditional SQL update owns the final lease check.
         outcome = {"item_id": key, "status": row.status}
         if not complete_in_session(

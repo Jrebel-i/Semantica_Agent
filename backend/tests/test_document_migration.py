@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
@@ -184,6 +185,62 @@ def test_markdown_parser_v2_fences_hints_tables_and_soft_anchors() -> None:
     assert any(w["code"] == "UNCLOSED_CODE_FENCE" for w in parsed.parser_warnings)
 
 
+def test_migration_timeout_boundaries(monkeypatch):
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+
+    from semantica_agent.modules.documents.usecases import _call_is_active
+
+    monkeypatch.delenv("SEMANTICA_ZONE_A_MIGRATION_TIMEOUT_SECONDS", raising=False)
+    assert Settings(_env_file=None).zone_a_migration_timeout_seconds == 180
+    for value in (29, 901):
+        with pytest.raises(ValidationError):
+            Settings(zone_a_migration_timeout_seconds=value)
+    now = datetime.now(UTC)
+    for value in (30, 180, 600, 900):
+        settings = Settings(zone_a_migration_timeout_seconds=value)
+        for stage in ("generating", "verifying"):
+            task = SimpleNamespace(
+                stage=stage, outstanding_call_id="call", batch_plan_sha256="plan", updated_at=now
+            )
+            end = now + timedelta(seconds=value + 60)
+            assert _call_is_active(task, end - timedelta(seconds=1), timeout_seconds=value)
+            assert not _call_is_active(task, end, timeout_seconds=value)
+            task.batch_plan_sha256 = None
+            assert not _call_is_active(task, now, timeout_seconds=value)
+        assert settings.zone_a_migration_timeout_seconds == value
+
+
+def test_migration_lease_matches_heartbeat(migrated_settings_factory, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from semantica_agent.modules.jobs import usecases as jobs
+
+    settings, _ = migrated_settings_factory()
+    job = SimpleNamespace(kind="zone_a.migrate", state="queued", job_id="job", attempt=1)
+    job.lease_token = "lease"
+    session = Mock()
+    session.get.return_value = job
+    monkeypatch.setattr(jobs, "create_session_factory", lambda engine: lambda: nullcontext(session))
+    claim = Mock(return_value=job)
+    heartbeat = Mock(side_effect=lambda *args: nullcontext())
+    monkeypatch.setattr(jobs, "claim_job", claim)
+    monkeypatch.setattr(jobs, "job_heartbeat", heartbeat)
+    monkeypatch.setattr(jobs, "complete_job", lambda *args, **kwargs: True)
+    for timeout, lease, expected in ((180, 30, 240), (600, 30, 660), (600, 800, 800)):
+        settings.zone_a_migration_timeout_seconds = timeout
+        handler = Mock(return_value=jobs.JobExecutionOutcome(status="succeeded"))
+        outcome = jobs.run_claimed_job(
+            None, job.job_id, handlers={job.kind: handler}, settings=settings, lease_seconds=lease
+        )
+        assert outcome == "succeeded"
+        assert claim.call_args.kwargs["lease_seconds"] == expected
+        heartbeat.assert_called_with(None, job, expected)
+
+
 def test_dual_model_migration_checkpoints_warnings_stale_guard_and_l03(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
@@ -207,7 +264,9 @@ def test_dual_model_migration_checkpoints_warnings_stale_guard_and_l03(
         engine.dispose()
 
     fake_client = _FakeDualModelClient()
+    settings.zone_a_migration_timeout_seconds = 600
     app = create_app(settings)
+    assert app.state.zone_a_migration_client._timeout == 600
     app.state.zone_a_migration_client = fake_client
 
     with TestClient(app) as client:
@@ -381,6 +440,7 @@ def test_dual_model_migration_checkpoints_warnings_stale_guard_and_l03(
         # Retry + resume v2 cleanly without re-calling Generate (generate_calls stays 2)!
         # Note: v2 reuses persisted Stage 1 checkpoint (advancing published_version_id to v2),
         # while fabricate_physical_mapping/force_temporal_warning hit fresh v3 next.
+        settings.zone_a_migration_timeout_seconds = 180
         fake_client.fail_verify = False
         fake_client.fabricate_physical_mapping = True
         fake_client.force_temporal_warning = True

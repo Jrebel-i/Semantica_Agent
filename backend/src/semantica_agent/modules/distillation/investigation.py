@@ -15,6 +15,17 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.llm_protocol import (
+    decode_response,
+    extract_raw_text_from_envelope,
+    extract_usage_from_envelope,
+    inspect_request,
+    is_policy_refusal_envelope,
+    is_truncated_envelope,
+    normalize_endpoint_url,
+    parse_envelope_object,
+    safe_utf8_byte_len,
+)
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PLATFORM_LLM_SK,
@@ -29,6 +40,7 @@ from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCFile
 from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.request_budget import BudgetError, ModelBudget
+from semantica_agent.semantic_audit.diagnostics import extract_usage_metrics
 
 from . import frozen_sources, paged_tools, synthesis
 from .native_plan import native_concept
@@ -68,6 +80,8 @@ def _deadline(conn, timeout):
         expired.set()
         with suppress(OSError):
             sock.shutdown(SHUT_RDWR)
+        with suppress(OSError):
+            sock.close()
 
     remaining = end - monotonic()
     if remaining <= 0:
@@ -89,11 +103,236 @@ def _deadline(conn, timeout):
         timer.join()
 
 
+def _safe_protocol_headers(extra_headers):
+    reserved = {"authorization", "x-api-key", "content-type", "x-request-id"}
+    result = {}
+    for name, value in (extra_headers or {}).items():
+        if name.lower() in reserved:
+            raise ValueError(f"reserved transport header {name}")
+        result[name] = value
+    return result
+
+
+class PolicyRejectionResponse(synthesis.InvalidResponse):
+    pass
+
+
 class HttpInvestigator:
     """Only the configured gateway receives Platform SK. Never follow redirects."""
 
-    def __init__(self, attempt=None):
+    def __init__(
+        self,
+        attempt=None,
+        *,
+        wire_limit: int = 65_536,
+        semantic=False,
+        metrics=None,
+        split_capacity: bool = False,
+        harvest=None,
+    ):
+        self.harvest = harvest
+        self.split_capacity = split_capacity
+        self.semantic = semantic
+        self.metrics = metrics
         self.attempt = attempt
+        self.wire_limit = wire_limit
+
+    def _harvest_complete(self, doc):
+        if self.harvest is None:
+            return
+        choices = doc.get("choices") if isinstance(doc, dict) else None
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            return
+        try:
+            content = _extract_json_object(
+                choices[0]["message"]["content"], stage="generate", semantic=self.semantic
+            )
+        except (DualModelCallError, AttributeError, KeyError, IndexError, TypeError, ValueError):
+            return
+        self.harvest(content)
+
+    def _harvest_raw_envelope(self, protocol, raw_bytes: bytes, *, semantic: bool) -> bool:
+        if self.harvest is None or not raw_bytes:
+            return False
+        raw_text = extract_raw_text_from_envelope(protocol, raw_bytes)
+        if not raw_text:
+            return False
+        try:
+            parsed = _extract_json_object(raw_text, stage="generate", semantic=semantic)
+        except (DualModelCallError, ValueError):
+            return False
+        if isinstance(parsed, dict):
+            self.harvest(parsed)
+            return True
+        return False
+
+    def _check_content_byte_limit(self, text, limit: int | None) -> None:
+        if limit is None:
+            return
+        byte_len = safe_utf8_byte_len(text)
+        if byte_len is not None and byte_len > limit:
+            if self.split_capacity:
+                raise synthesis.OutputCapacityError("content_bytes")
+            raise synthesis.ResponseBudgetError("模型响应超过配置的字节上限")
+
+    def _account_raw_usage(
+        self,
+        protocol,
+        raw: bytes,
+        request: bytes,
+        max_tokens: int,
+        *,
+        overrun_only: bool = False,
+    ) -> None:
+        envelope_usage = extract_usage_from_envelope(protocol, raw, input_bound=len(request))
+        if envelope_usage is None:
+            return
+        if self.metrics is not None:
+            self.metrics.update(extract_usage_metrics(envelope_usage, wire_bytes=len(raw)))
+        if self.attempt:
+            if overrun_only and not (
+                envelope_usage.get("prompt_tokens", 0) > len(request)
+                or envelope_usage.get("completion_tokens", 0) > max_tokens
+            ):
+                return
+            try:
+                self.attempt.account(synthesis.Answer({}, envelope_usage), len(request), max_tokens)
+            except BudgetError as budget_exc:
+                raise synthesis.ResponseBudgetError(str(budget_exc)) from budget_exc
+
+    def complete_protocol(
+        self,
+        *,
+        base_url,
+        model,
+        api_key,
+        request,
+        timeout,
+        protocol,
+        auth_mode=None,
+        extra_headers=None,
+        response_byte_limit=None,
+        connection_factory=None,
+        anthropic_version=None,
+    ):
+        request_info = inspect_request(protocol, request)
+        max_tokens = request_info["max_output_tokens"]
+        endpoint_path = (
+            "/v1/messages"
+            if protocol == "anthropic_messages"
+            else ("/responses" if protocol == "openai_responses" else "/chat/completions")
+        )
+        endpoint = normalize_endpoint_url(base_url, endpoint_path)
+        parsed = urlsplit(endpoint)
+        if response_byte_limit is None:
+            response_byte_limit = self.wire_limit
+        elif type(response_byte_limit) is not int or response_byte_limit < 0:
+            raise ValueError("response_byte_limit must be a non-negative integer")
+        factory = connection_factory or (
+            http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        )
+        conn = factory(parsed.hostname, parsed.port, timeout=timeout)
+        prepared_headers = _safe_protocol_headers(extra_headers)
+        prepared_headers.update(
+            {"Content-Type": "application/json", "X-Request-ID": self.attempt.job_id}
+            if self.attempt
+            else {"Content-Type": "application/json"}
+        )
+        if protocol == "anthropic_messages":
+            version_keys = [k for k in prepared_headers if k.lower() == "anthropic-version"]
+            if version_keys:
+                if any(not str(prepared_headers[k] or "").strip() for k in version_keys):
+                    raise ValueError("anthropic_version is required")
+            else:
+                if not anthropic_version or not str(anthropic_version).strip():
+                    raise ValueError("anthropic_version is required")
+                prepared_headers["anthropic-version"] = str(anthropic_version).strip()
+        if auth_mode == "x_api_key":
+            prepared_headers["x-api-key"] = api_key
+            prepared_headers.pop("Authorization", None)
+        else:
+            prepared_headers["Authorization"] = f"Bearer {api_key}"
+            prepared_headers.pop("x-api-key", None)
+
+        raw = b""
+        try:
+            with _deadline(conn, timeout):
+                conn.request("POST", parsed.path, request, headers=prepared_headers)
+                with conn.getresponse() as response:
+                    if response.status in (408, 504):
+                        raise TimeoutError
+                    if response.status != 200:
+                        raise ValueError
+                    raw = response.read(self.wire_limit + 1)
+                    if len(raw) > self.wire_limit:
+                        self._harvest_raw_envelope(protocol, raw, semantic=True)
+                        self._account_raw_usage(
+                            protocol, raw, request, max_tokens, overrun_only=True
+                        )
+                        if is_policy_refusal_envelope(protocol, raw):
+                            raise PolicyRejectionResponse("模型因策略或内容过滤拒绝响应")
+                        if self.split_capacity:
+                            raise synthesis.OutputCapacityError("wire_bytes")
+                        raise synthesis.ResponseBudgetError("模型响应超过传输上限")
+        finally:
+            conn.close()
+        harvested_raw = self._harvest_raw_envelope(protocol, raw, semantic=True)
+        try:
+            decoded = decode_response(protocol, raw)
+        except ValueError as exc:
+            self._account_raw_usage(protocol, raw, request, max_tokens)
+            if is_policy_refusal_envelope(protocol, raw):
+                raise PolicyRejectionResponse("模型因策略或内容过滤拒绝响应") from exc
+            if is_truncated_envelope(protocol, raw):
+                if self.split_capacity:
+                    raise synthesis.OutputCapacityError("finish_length") from exc
+                raise synthesis.ResponseBudgetError("模型响应触发长度截断") from exc
+            raw_text = extract_raw_text_from_envelope(protocol, raw)
+            self._check_content_byte_limit(raw_text, response_byte_limit)
+            raise synthesis.InvalidResponse("网关响应结构无效") from exc
+        parsed_content = None
+        parse_error = None
+        if decoded.raw_text:
+            try:
+                parsed_content = _extract_json_object(
+                    decoded.raw_text, stage="generate", semantic=True
+                )
+            except (DualModelCallError, ValueError) as exc:
+                parse_error = exc
+        usage = {
+            "prompt_tokens": decoded.input_tokens,
+            "completion_tokens": decoded.output_tokens,
+            "reasoning_tokens": decoded.reasoning_tokens,
+        }
+        if self.harvest is not None and parsed_content is not None and not harvested_raw:
+            self.harvest(parsed_content)
+        if self.metrics is not None:
+            self.metrics.update(
+                extract_usage_metrics(
+                    usage,
+                    finish_reason=decoded.finish_reason,
+                    wire_bytes=decoded.wire_bytes,
+                    content_bytes=decoded.content_bytes,
+                )
+            )
+        if self.attempt:
+            try:
+                self.attempt.account(
+                    synthesis.Answer(parsed_content or {}, usage), len(request), max_tokens
+                )
+            except BudgetError as exc:
+                raise synthesis.ResponseBudgetError(str(exc)) from exc
+        if decoded.content_bytes > response_byte_limit:
+            if self.split_capacity:
+                raise synthesis.OutputCapacityError("content_bytes")
+            raise synthesis.ResponseBudgetError("模型响应超过配置的字节上限")
+        if decoded.truncated or decoded.output_tokens > max_tokens:
+            if self.split_capacity:
+                raise synthesis.OutputCapacityError("finish_length")
+            raise synthesis.ResponseBudgetError("模型响应触发长度截断")
+        if parse_error is not None or not decoded.raw_text or parsed_content is None:
+            raise synthesis.InvalidResponse("模型内容不是有效 JSON 对象")
+        return synthesis.Answer(parsed_content, usage)
 
     def complete(self, *, base_url, model, api_key, request, timeout):
         url = urlsplit(base_url)
@@ -126,30 +365,119 @@ class HttpInvestigator:
                         raise TimeoutError
                     if response.status != 200:
                         raise ValueError
-                    raw = response.read(65537)
-                    if len(raw) > 65536:
-                        raise BudgetError
-                    doc = json.loads(raw)
-                    if self.attempt:
-                        # A rejected completion can still incur a charge.
-                        self.attempt.account(
-                            synthesis.Answer({}, doc.get("usage") or {}),
-                            len(request),
-                            json.loads(request)["max_tokens"],
-                        )
-                    choice = doc["choices"][0]
-                    if choice.get("finish_reason") == "length":
-                        raise BudgetError
-                    if choice.get("finish_reason") != "stop":
-                        raise ValueError
-                    if (doc.get("usage") or {}).get("completion_tokens", 0) > json.loads(request)[
-                        "max_tokens"
-                    ]:
-                        raise BudgetError
-                    return synthesis.Answer(
-                        _extract_json_object(choice["message"]["content"], stage="generate"),
-                        doc.get("usage") or {},
+                    raw = response.read(self.wire_limit + 1)
+                    if len(raw) > self.wire_limit:
+                        self._harvest_raw_envelope("openai_chat", raw, semantic=self.semantic)
+                        try:
+                            wire_max_tokens = json.loads(request).get("max_tokens")
+                        except (ValueError, AttributeError):
+                            wire_max_tokens = None
+                        if type(wire_max_tokens) is int and wire_max_tokens > 0:
+                            self._account_raw_usage(
+                                "openai_chat", raw, request, wire_max_tokens, overrun_only=True
+                            )
+                        if is_policy_refusal_envelope("openai_chat", raw):
+                            raise PolicyRejectionResponse("模型因策略或内容过滤拒绝响应")
+                        if self.split_capacity:
+                            raise synthesis.OutputCapacityError("wire_bytes")
+                        raise synthesis.ResponseBudgetError("模型响应超过传输上限")
+                    try:
+                        doc = parse_envelope_object(raw)
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise synthesis.InvalidResponse("网关响应不是有效 JSON") from exc
+                    choices = doc.get("choices")
+                    first_choice = (
+                        choices[0]
+                        if isinstance(choices, list)
+                        and len(choices) == 1
+                        and isinstance(choices[0], dict)
+                        else None
                     )
+                    if first_choice is not None:
+                        self._harvest_complete(doc)
+                    raw_finish = first_choice.get("finish_reason") if first_choice else None
+                    raw_msg = first_choice.get("message") if first_choice else None
+                    raw_content = raw_msg.get("content") if isinstance(raw_msg, dict) else None
+                    content_byte_limit = getattr(self, "_response_byte_limit", None)
+                    policy_refused = bool(
+                        (
+                            isinstance(raw_finish, str)
+                            and raw_finish in {"content_filter", "refusal"}
+                        )
+                        or (isinstance(raw_msg, dict) and raw_msg.get("refusal") is not None)
+                    )
+                    usage = doc.get("usage")
+                    if usage is not None and not isinstance(usage, dict):
+                        if policy_refused:
+                            raise PolicyRejectionResponse("模型因策略或内容过滤拒绝响应")
+                        if raw_finish == "length":
+                            if self.split_capacity:
+                                raise synthesis.OutputCapacityError("finish_length")
+                            raise synthesis.ResponseBudgetError("模型响应触发长度截断")
+                        self._check_content_byte_limit(raw_content, content_byte_limit)
+                        raise synthesis.InvalidResponse("网关用量字段无效")
+                    usage = usage or {}
+                    max_tokens = json.loads(request)["max_tokens"]
+                    effective_usage = (
+                        extract_usage_from_envelope("openai_chat", raw, input_bound=len(request))
+                        or {}
+                    )
+                    if self.metrics is not None:
+                        self.metrics.update(
+                            extract_usage_metrics(effective_usage, wire_bytes=len(raw))
+                        )
+                    if self.attempt:
+                        try:
+                            self.attempt.account(
+                                synthesis.Answer({}, effective_usage),
+                                len(request),
+                                max_tokens,
+                            )
+                        except BudgetError as exc:
+                            raise synthesis.ResponseBudgetError(str(exc)) from exc
+                    elif effective_usage.get(
+                        "completion_tokens", 0
+                    ) > max_tokens or effective_usage.get("prompt_tokens", 0) > len(request):
+                        raise synthesis.ResponseBudgetError("模型输出超出预留上限")
+                    if first_choice is None:
+                        raise synthesis.InvalidResponse("网关响应缺少候选结果")
+                    choice = first_choice
+                    finish_reason = raw_finish
+                    if self.metrics is not None:
+                        self.metrics.update(
+                            extract_usage_metrics(effective_usage, finish_reason=finish_reason)
+                        )
+                    if policy_refused:
+                        raise PolicyRejectionResponse("模型因策略或内容过滤拒绝响应")
+                    if finish_reason == "length":
+                        if self.split_capacity:
+                            raise synthesis.OutputCapacityError("finish_length")
+                        raise synthesis.ResponseBudgetError("模型响应触发长度截断")
+                    if finish_reason != "stop":
+                        raise synthesis.InvalidResponse("模型结束状态异常")
+                    self._check_content_byte_limit(raw_content, content_byte_limit)
+                    raw_completion = (
+                        usage["completion_tokens"]
+                        if "completion_tokens" in usage
+                        else usage.get("output_tokens", 0)
+                    )
+                    if raw_completion is not None and (
+                        type(raw_completion) is not int or raw_completion < 0
+                    ):
+                        raise synthesis.InvalidResponse("网关输出用量计数无效")
+                    try:
+                        content = _extract_json_object(
+                            choice["message"]["content"], stage="generate", semantic=self.semantic
+                        )
+                    except (
+                        DualModelCallError,
+                        AttributeError,
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                    ) as exc:
+                        raise synthesis.InvalidResponse("模型内容不是有效 JSON 对象") from exc
+                    return synthesis.Answer(content, effective_usage)
         finally:
             conn.close()
 
@@ -200,9 +528,11 @@ class _Platform:
     version: int
     key: str = field(repr=False)
     window: ModelBudget
+    disable_thinking: bool = False
+    wire_limit: int = 65_536
 
 
-def _platform(engine, settings, *, verify=False):
+def _platform(engine, settings, *, verify=False, stage2=False):
     with create_session_factory(engine)() as db:
         cfg = db.get(PlatformModelConfig, "default")
         if not cfg:
@@ -219,13 +549,39 @@ def _platform(engine, settings, *, verify=False):
         owner_id="platform",
         purpose=PURPOSE_PLATFORM_LLM_SK,
     ).secret
-    return _Platform(url, model, version, key, settings.platform_model_budgets[model])
+    budget = settings.platform_model_budgets[model]
+    effective_budget = (
+        budget
+        if stage2
+        else budget.model_copy(
+            update={
+                "synthesis_output": None,
+                "synthesis_response_bytes": None,
+                "synthesis_reduce_bytes": None,
+            }
+        )
+    )
+    return _Platform(
+        url,
+        model,
+        version,
+        key,
+        effective_budget,
+        model in settings.zone_a_disable_thinking_models,
+        max(65_536, 2 * budget.response_byte_limit) if stage2 else 65_536,
+    )
 
 
 def _ask(client, config, budget, data, attempt):
     _check_data(data, config.key)
     window = config.window
-    request = synthesis.serialize(window, config.model, _SYSTEM, data)
+    request = synthesis.serialize(
+        window,
+        config.model,
+        _SYSTEM,
+        data,
+        disable_thinking=config.disable_thinking,
+    )
     timeout = min(30, budget.left())
     with attempt.model(
         budget.rounds + 1, len(request), window.output_reserve, timeout
@@ -352,7 +708,15 @@ def investigate(
                 raise BudgetError
             before = budget.calls
             try:
-                loaded = len(synthesis.serialize(config.window, config.model, _SYSTEM, data))
+                loaded = len(
+                    synthesis.serialize(
+                        config.window,
+                        config.model,
+                        _SYSTEM,
+                        data,
+                        disable_thinking=config.disable_thinking,
+                    )
+                )
                 pool = synthesis.Round(config.window, loaded=loaded)
             except BudgetError:
                 # Keep one local evidence page for the reviewer. Nothing enters a model request.

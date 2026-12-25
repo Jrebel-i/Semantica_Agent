@@ -43,6 +43,7 @@ def seed_b1(engine, uid, n, *, issued_type="BIGINT"):
                     database_name=db,
                     table_name=table,
                     column_name=col,
+                    grain=ds["nonportable_extensions"][0]["data"]["grain"],
                     seq_no=10001 if col == "day_num" else i,
                     data_type=issued_type
                     if col == "issue_ticket_cnt"
@@ -89,6 +90,7 @@ def seed_b1(engine, uid, n, *, issued_type="BIGINT"):
                     query_policy="queryable",
                     columns_json=json.dumps(t.columns),
                     partition_columns_json=json.dumps(t.partition_columns),
+                    grain_candidates_json=json.dumps(t.grain_candidates),
                     b1_ossie_yaml=t.b1_ossie_yaml,
                     b1_sha256=t.b1_sha256,
                     schema_core_hash=t.schema_core_hash,

@@ -1,17 +1,39 @@
 """Read each S04 mention in a pinned S07 release before S11 classification."""
 
 import json
+import posixpath
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import islice
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.documents import notices, references
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
+from semantica_agent.modules.documents.review import (
+    is_clean_overview_boilerplate,
+    is_clean_variant_boilerplate,
+)
 from semantica_agent.modules.documents.snapshots import (
     _last_event,
     current_snapshot_ref,
     verified_payload,
+)
+from semantica_agent.modules.documents.statements import (
+    corroborated_metric_titles,
+    is_anti_pattern_row,
+    is_clean_field_source_row,
+    is_clean_navigation_preview_row,
+    is_clean_table_source_line,
+    observed_distribution_for_span,
+    provenance_section_lines,
+    table_header_for_row,
+    two_column_headers,
+    unfenced_rows,
+    variant_header_titles,
 )
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
@@ -135,14 +157,42 @@ def _original(mention, meta, data):
     return anchor, text
 
 
-def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None, rank=None):
+_pinned = ContextVar("synthesis_pinned_view", default=None)
+
+
+@contextmanager
+def pin_sources(engine, user_id, frozen, *, pinned_view):
+    token = _pinned.set((engine, user_id, frozen, pinned_view))
+    try:
+        yield
+    finally:
+        _pinned.reset(token)
+
+
+def _iter_sources(
+    engine,
+    settings,
+    *,
+    cutoff,
+    user_id,
+    frozen,
+    target,
+    mention_ids=None,
+    rank=None,
+    semantic_annotations: bool = False,
+    pinned_view=None,
+):
     """Keep repeated anchors and all triage categories. Never hold a session over a yield."""
     pid = frozen["project_id"]
-    with Session(engine) as db:
-        cutoff = _last_event(db, pid)
-        reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
-    actual, view = frozen_sources._read(
-        engine, settings, pid, user_id, frozen["release_id"], frozen["backend"]
+    pin = _pinned.get()
+    if pinned_view is None and pin and pin[0] is engine and pin[1] == user_id and pin[2] is frozen:
+        pinned_view = pin[3]
+    actual, view = (
+        (frozen, pinned_view)
+        if pinned_view is not None
+        else frozen_sources._read(
+            engine, settings, pid, user_id, frozen["release_id"], frozen["backend"]
+        )
     )
     terms = {t.strip().casefold() for t in ([target] if isinstance(target, str) else target)}
     if actual != frozen or not view.a_recall_enabled or not terms or "" in terms:
@@ -154,8 +204,19 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         and (mention_ids is None or m["mention_id"] in mention_ids)
         and m["normalized_term"].strip().casefold() in terms
     )
+    frozen_by_path: dict[str, tuple[str, dict]] = {}
+    if semantic_annotations:
+        for fdoc_id, fmeta in view.manifest["documents"].items():
+            fpath = (fmeta.get("file_path") or "").removeprefix("quick_base/")
+            if fpath:
+                frozen_by_path[fpath] = (fdoc_id, fmeta)
+    frozen_texts: dict[str, str] = {}
     originals = {}
+    section_titles: dict[str, str] = {}
     data = None
+    preview_lines: set[int] = set()
+    prov_lines: set[int] = set()
+    corroborated_titles: list[str] = []
     for mention in sorted(
         items,
         key=lambda m: (
@@ -171,17 +232,77 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         meta = view.manifest["documents"].get(doc_id)
         if mention["project_id"] != pid or not meta or meta["version_id"] != mention["version_id"]:
             raise frozen_sources._unavailable()
-        with Session(engine) as db:
-            # Every S04 change appends an event, including withdraw then restore.
-            # Compare its watermark per row without rebuilding the full A snapshot.
-            _authorized_project(db, user_id, frozen, settings)
-            if _last_event(db, pid) != cutoff:
-                raise _stale()
-            if data is None or data["doc_id"] != doc_id:
+        if data is None or data["doc_id"] != doc_id:
+            with Session(engine) as db:
+                _authorized_project(db, user_id, frozen, settings)
+                if _last_event(db, pid) != cutoff:
+                    raise _stale()
                 data = verified_payload(
                     db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
                 )
                 originals = {m["mention_id"]: m for m in data["mentions"]}
+                if semantic_annotations:
+                    section_titles = {
+                        s["section_id"]: s.get("title", "")
+                        for s in (data.get("sections") or [])
+                        if isinstance(s, dict) and s.get("section_id")
+                    }
+                    prov_lines = provenance_section_lines(data["lines"])
+                    titles = corroborated_metric_titles(data["lines"])
+                    corroborated_titles = sorted(titles)
+                    variants = variant_header_titles(data["lines"], titles)
+                    visible = {n for n, _ in unfenced_rows(data["lines"])}
+                    headers = two_column_headers(data["lines"])
+                    doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
+                    folder = posixpath.dirname(doc_path) if doc_path else ""
+                    link_paths: dict[str, int] = {}
+                    for row in data["lines"]:
+                        for link in references.LINK.findall(row["text"]):
+                            resolved = posixpath.normpath(posixpath.join(folder, link))
+                            if resolved.startswith(("/", "../")) or "%" in resolved:
+                                continue
+                            link_paths.setdefault(resolved, row["line_no"])
+                            if len(link_paths) >= 16:
+                                break
+                        if len(link_paths) >= 16:
+                            break
+                    link_facts = []
+                    for resolved, number in link_paths.items():
+                        target_entry = frozen_by_path.get(resolved)
+                        if (
+                            not target_entry
+                            or target_entry[0] == doc_id
+                            or not 1 <= number <= len(data["lines"])
+                        ):
+                            continue
+                        target_doc_id, target_meta = target_entry
+                        target_text = frozen_texts.get(target_doc_id)
+                        if target_text is None:
+                            target_payload = verified_payload(
+                                db,
+                                pid,
+                                target_doc_id,
+                                target_meta["version_id"],
+                                target_meta["snapshot_sha256"],
+                            )
+                            target_text = target_payload["normalized_text"]
+                            frozen_texts[target_doc_id] = target_text
+                        link_facts.append(
+                            dict(
+                                reason="link_exists",
+                                line=number,
+                                path=resolved,
+                                version=target_meta["version_id"],
+                                **references._extension(
+                                    data["lines"][number - 1]["text"], target_text
+                                ),
+                            )
+                        )
+                    preview_lines = {
+                        note["start_line"]
+                        for note in notices.collect(data["lines"], link_facts, [])
+                        if note.get("code") == "NAVIGATION_PREVIEW"
+                    }
         original = originals.get(mention["mention_id"])
         if (
             not original
@@ -189,6 +310,176 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         ):
             raise frozen_sources._unavailable()
         anchor, text = _original(mention, meta, data)
+        if not semantic_annotations:
+            yield mention, anchor, text
+            continue
+        source_kind = None
+        header_text = None
+        next_line = None
+        section_title = section_titles.get(anchor["section_id"])
+        if anchor.get("start_offset") is None and anchor.get("end_offset") is None:
+            header_text = table_header_for_row(data["lines"], anchor["start_line"])
+            span_rows = data["lines"][anchor["start_line"] - 1 : anchor["end_line"]]
+            if anchor["start_line"] == anchor["end_line"] and anchor["start_line"] < len(
+                data["lines"]
+            ):
+                next_line = data["lines"][anchor["start_line"]]["text"]
+            nonempty_span = [
+                line
+                for line in range(anchor["start_line"], anchor["end_line"] + 1)
+                if data["lines"][line - 1]["text"].strip()
+            ]
+            if anchor.get("start_line") == anchor.get(
+                "end_line"
+            ) in preview_lines and is_clean_navigation_preview_row(text, header_text):
+                source_kind = "NAVIGATION_PREVIEW"
+            elif anchor["start_line"] == anchor["end_line"] and is_anti_pattern_row(
+                text, header_text
+            ):
+                header_text = headers.get(anchor["start_line"])
+                source_kind = None
+            elif nonempty_span and all(line in prov_lines for line in nonempty_span):
+                source_kind = "PROVENANCE"
+            elif anchor["start_line"] == anchor["end_line"] and (
+                is_clean_field_source_row(text, header_text)
+                or is_clean_table_source_line(text, section_title)
+            ):
+                source_kind = "FIELD_SOURCE"
+            elif is_clean_overview_boilerplate(span_rows, text):
+                source_kind = "OVERVIEW_BOILERPLATE"
+            elif anchor["start_line"] == anchor[
+                "end_line"
+            ] in visible and is_clean_variant_boilerplate(
+                span_rows,
+                text,
+                next_line=next_line,
+                variant_title=variants.get(anchor["start_line"]),
+            ):
+                source_kind = "VARIANT_BOILERPLATE"
+            elif observed_distribution_for_span(
+                data["lines"], anchor["start_line"], anchor["end_line"]
+            )[0]:
+                source_kind = "OBSERVED_DISTRIBUTION"
+                if header_text is None and len(span_rows) <= 2:
+                    start = anchor["start_line"] - 1
+                    header_text = "\n".join(r["text"] for r in data["lines"][start : start + 2])
+        if source_kind:
+            mention = dict(
+                mention,
+                _source_kind=source_kind,
+                _table_header=(
+                    header_text
+                    if source_kind
+                    in ("NAVIGATION_PREVIEW", "OBSERVED_DISTRIBUTION", "FIELD_SOURCE")
+                    else None
+                ),
+                _section_title=section_title if source_kind == "FIELD_SOURCE" else None,
+                _next_line=next_line if source_kind == "VARIANT_BOILERPLATE" else None,
+                _variant_title=(
+                    variants.get(anchor["start_line"])
+                    if source_kind == "VARIANT_BOILERPLATE"
+                    else None
+                ),
+                _source_titles=(
+                    corroborated_titles
+                    if source_kind
+                    in ("FIELD_SOURCE", "VARIANT_BOILERPLATE", "OVERVIEW_BOILERPLATE")
+                    and anchor["start_line"] == anchor["end_line"] in visible
+                    and corroborated_titles
+                    else None
+                ),
+            )
+        elif anchor["start_line"] == anchor["end_line"]:
+            extra: dict = {}
+            if header_text:
+                extra["_table_header"] = header_text
+            if (
+                corroborated_titles
+                and anchor["start_line"] in visible
+                and anchor.get("start_offset") is None
+                and anchor.get("end_offset") is None
+                and (
+                    mention.get("statement_type"),
+                    mention.get("mention_role"),
+                    mention.get("triage_category"),
+                )
+                == ("reference", "context", "SCENARIO_CONTEXT")
+            ):
+                extra["_source_titles"] = corroborated_titles
+            if extra:
+                mention = dict(mention, **extra)
         yield mention, anchor, text
+
+
+def iter_sources(
+    engine,
+    settings,
+    *,
+    user_id,
+    frozen,
+    target,
+    mention_ids=None,
+    rank=None,
+    semantic_annotations: bool = False,
+    pinned_view=None,
+    _limit=None,
+):
+    pid = frozen["project_id"]
     with Session(engine) as db:
+        cutoff = _last_event(db, pid)
         reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
+    completed = False
+    try:
+        sources = _iter_sources(
+            engine,
+            settings,
+            cutoff=cutoff,
+            user_id=user_id,
+            frozen=frozen,
+            target=target,
+            mention_ids=mention_ids,
+            rank=rank,
+            semantic_annotations=semantic_annotations,
+            pinned_view=pinned_view,
+        )
+        yield from islice(sources, _limit)
+        completed = True
+    except GeneratorExit:
+        completed = True
+        raise
+    finally:
+        try:
+            with Session(engine) as db:
+                reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
+                if _last_event(db, pid) != cutoff:
+                    raise _stale()
+        except Exception:
+            if completed:
+                raise
+
+
+def read_one_source(engine, settings, **kwargs):
+    rows = list(iter_sources(engine, settings, _limit=1, **kwargs))
+    return rows[0] if rows else None
+
+
+def enrich_authorized_occurrences(engine, settings, *, user_id, frozen, terms, pinned_view=None):
+    authorized = []
+    for mention, anchor, text in iter_sources(
+        engine,
+        settings,
+        user_id=user_id,
+        frozen=frozen,
+        target=terms,
+        semantic_annotations=True,
+        pinned_view=pinned_view,
+    ):
+        authorized.append(
+            dict(
+                mention,
+                text=text,
+                _anchor=anchor,
+                _source_kind=mention.get("_source_kind"),
+            )
+        )
+    return authorized

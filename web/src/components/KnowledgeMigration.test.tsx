@@ -71,7 +71,7 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'new');
   await user.click(button('保存平台模型'));
-  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:''}]);
+  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:'',secondary_verify_model:''}]);
   expect(screen.queryByText('开始迁移')).toBeNull();
   expect(screen.getByRole('tabpanel',{name:'迁移任务'})).toHaveTextContent('目录/定义.md');
   await user.click(button('预览范围'));
@@ -140,6 +140,77 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
   expect(button('开始迁移')).toBeEnabled();
 });
 
+it('核对模型 2 校验独立性和预算，支持保存及清空，并对敏感后缀脱敏保护',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  let config:Record<string,unknown>={version:1,base_url:'https://gateway.invalid',bound:true,default_distill_model:'primary',default_verify_model:'',
+    secondary_verify_model:'',
+    verification_policy:{stage1_protocol:'legacy',stage2_protocol:'semantic_v2',independent_verifier_count:0,quorum_required:0,semantic_v2_ready:false,blockers:[]},
+    model_budgets:['primary','first','second'].map(model=>({model,input_limit:5000}))};
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(!url.endsWith('/admin/platform-sk')) return reply(page);
+    if(init.method==='PUT'){
+      const body=JSON.parse(String(init.body));
+      writes.push(body);
+      config={...config,...body,version:(config.version as number)+1};
+    }
+    return reply(config);
+  });
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  const second=await screen.findByLabelText('核对模型 2（可选）');
+  expect(screen.getByText(/至少需要一个独立核验模型/)).toBeVisible();
+  await user.type(second,'first');
+  expect(screen.getByText(/请先配置第一个核验模型/)).toBeVisible();
+  expect(button('保存平台模型')).toBeDisabled();
+  await user.type(screen.getByLabelText('核对模型'),'first');
+  expect(screen.getByText(/不能重复/)).toBeVisible();
+  expect(button('保存平台模型')).toBeDisabled();
+  await user.clear(second);
+  await user.type(second,'missing');
+  expect(screen.getByText(/核对模型 2缺少可用预算/)).toBeVisible();
+  await user.clear(second);
+  await user.type(second,'second');
+  await user.click(button('保存平台模型'));
+  expect(await screen.findByText(/版本 2.*核对 2 second/)).toBeVisible();
+  await user.clear(second);
+  await user.click(button('保存平台模型'));
+  expect(writes).toEqual([
+    expect.objectContaining({expected_version:1,default_verify_model:'first',secondary_verify_model:'second'}),
+    expect.objectContaining({expected_version:2,default_verify_model:'first',secondary_verify_model:''}),
+  ]);
+});
+
+it('legacy 协议不因核对模型 2 缺预算阻塞，且受保护模型标识不回显到 DOM',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  const config={version:2,base_url:'https://gateway.invalid',bound:true,
+    default_distill_model:'primary',default_verify_model:'first',secondary_verify_model:'protected#secret-tag',
+    verification_policy:{stage1_protocol:'legacy',stage2_protocol:'legacy',independent_verifier_count:2,quorum_required:2,semantic_v2_ready:false,blockers:['protected#secret-tag 缺少可用的模型预算']},
+    model_budgets:[{model:'primary',input_limit:5000},{model:'first',input_limit:5000,audit_input_limit:0}]};
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(url.endsWith('/admin/platform-sk')){
+      if(init.method==='PUT'){
+        const body=JSON.parse(String(init.body));
+        writes.push(body);
+        return reply({...config,...body,version:3});
+      }
+      return reply(config);
+    }
+    return reply(url.endsWith('/preview')?preview:page);
+  });
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  expect(await screen.findByText(/版本 2.*核对 2 protected/)).toBeVisible();
+  expect(document.body).not.toHaveTextContent('secret-tag');
+  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('');
+  expect(button('预览范围')).toBeEnabled();
+  await user.clear(screen.getByLabelText('推理模型'));
+  await user.type(screen.getByLabelText('推理模型'),'primary-2');
+  await user.click(button('保存平台模型'));
+  expect(writes).toEqual([expect.objectContaining({default_distill_model:'primary-2',secondary_verify_model:'protected#secret-tag'})]);
+});
+
 it('平台配置版本冲突保留输入，撤权移除模型与预览且不再读取管理接口',async()=>{
   const user=userEvent.setup();
   let adminRequests=0;
@@ -157,10 +228,13 @@ it('平台配置版本冲突保留输入，撤权移除模型与预览且不再�
   expect(await screen.findByText(/未配置推理模型/)).toBeVisible();
   expect(button('预览范围')).toBeDisabled();
   await user.type(screen.getByLabelText('推理模型'),'model-1');
+  await user.type(screen.getByLabelText('核对模型'),'first');
+  await user.type(screen.getByLabelText('核对模型 2（可选）'),'second');
   await user.click(button('保存平台模型'));
   expect(await screen.findByText(/平台配置版本已变化/)).toBeVisible();
   await user.click(button('重新读取平台配置'));
   expect(await screen.findByText(/版本 3.*server-model/)).toBeVisible();
+  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('second');
   expect(screen.getByLabelText('推理模型')).toHaveValue('model-1');
   await user.click(button('迁移任务'));
   await user.click(button('返回范围选择'));
@@ -305,6 +379,22 @@ it('从全量预览进入无提案的概念，续扫提交当前版本，并发�
   ]);
 });
 
+it.each([['synced', '部分同步'], ['migrating', '迁移中']])('列表和详情按 %s 显示隔离数量', async (status, label) => {
+  const doc = { project_id:'kb', doc_id:'partial', folder_path:'规则', filename:'部分.md',
+    migration_status:status, latest_version_number:1, partial_quarantine:true, quarantined_count:2 };
+  const version = {version_id:'v1', version_number:1, migration_status:status, content_sha256:'a'.repeat(64), parser_version:'v1'};
+  vi.stubGlobal('fetch', async (url:string) => {
+    if (url.includes('/tree?')) return reply({...page,project_id:'kb',folders:[],items:[doc],status_counts:{all:1}});
+    if (url.includes('/documents/partial')) return reply({...doc,active_version:version,versions:[version],
+      sections:[],lines:[{line_no:1,text:'范围'}],mentions:[],verification_diffs:[]});
+    return reply(page);
+  });
+  render(<ZoneADocumentsPanel project={project}/>);
+  expect(await screen.findByTestId('badge-status-partial')).toHaveTextContent(`${label} · 已隔离 2 条`);
+  expect(await screen.findByTestId('doc-detail-migration-status')).toHaveTextContent(`${label} · 已隔离 2 条`);
+  if (status === 'migrating') expect(screen.queryByText(/部分同步/)).toBeNull();
+});
+
 it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点',async()=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
@@ -328,6 +418,7 @@ it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点'
 
   await user.click(await screen.findByRole('button',{name:/全量.*task1/}));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
+  expect(await screen.findByRole('option',{name:/已隔离/})).toHaveValue('QUARANTINED');
   expect(screen.queryByLabelText('排除理由')).toBeNull();
   await user.click(await screen.findByRole('button',{name:'核对原文'}));
   expect(await screen.findByText(/本段仅作示例/)).toBeVisible();

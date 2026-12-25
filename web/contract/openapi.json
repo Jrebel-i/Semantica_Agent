@@ -15272,7 +15272,8 @@
               "CONFLICTED",
               "UNRESOLVED",
               "BUDGET_EXHAUSTED",
-              "SOURCE_UNAVAILABLE"
+              "SOURCE_UNAVAILABLE",
+              "QUARANTINED"
             ],
             "title": "Status",
             "type": "string"
@@ -16132,6 +16133,61 @@
       "PlatformModelBudgetData": {
         "description": "Deployment-provided background model limits, independent of editable SK settings.",
         "properties": {
+          "audit_input_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Input Limit"
+          },
+          "audit_output": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Output"
+          },
+          "audit_output_reserve": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Output Reserve"
+          },
+          "audit_response_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Response Bytes"
+          },
+          "audit_target_input": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Target Input"
+          },
           "count_method": {
             "const": "utf8_bytes",
             "title": "Count Method",
@@ -16245,9 +16301,16 @@
             "title": "Model Budgets",
             "type": "array"
           },
+          "secondary_verify_model": {
+            "title": "Secondary Verify Model",
+            "type": "string"
+          },
           "updated_at_utc": {
             "title": "Updated At Utc",
             "type": "string"
+          },
+          "verification_policy": {
+            "$ref": "#/components/schemas/VerificationPolicyData"
           },
           "version": {
             "title": "Version",
@@ -16259,6 +16322,8 @@
           "base_url",
           "default_distill_model",
           "default_verify_model",
+          "secondary_verify_model",
+          "verification_policy",
           "model_budgets",
           "version",
           "updated_at_utc"
@@ -20624,6 +20689,16 @@
             "title": "Merged",
             "type": "integer"
           },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_statements": {
+            "default": 0,
+            "title": "Quarantined Statements",
+            "type": "integer"
+          },
           "raw_mentions": {
             "title": "Raw Mentions",
             "type": "integer"
@@ -20724,6 +20799,7 @@
               "EXTRACTED",
               "VERIFIED",
               "MERGED",
+              "QUARANTINED",
               "CONFLICTED",
               "EXCLUDED",
               "FAILED"
@@ -20894,6 +20970,7 @@
               "EXTRACTED",
               "VERIFIED",
               "MERGED",
+              "QUARANTINED",
               "CONFLICTED",
               "EXCLUDED",
               "FAILED"
@@ -21804,6 +21881,12 @@
             ],
             "title": "Expected Version"
           },
+          "secondary_verify_model": {
+            "default": "",
+            "maxLength": 128,
+            "title": "Secondary Verify Model",
+            "type": "string"
+          },
           "secret_action": {
             "default": "keep",
             "enum": [
@@ -22339,6 +22422,73 @@
           "plan_summary"
         ],
         "title": "ValidationResult",
+        "type": "object"
+      },
+      "VerificationPolicyData": {
+        "properties": {
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blockers",
+            "type": "array"
+          },
+          "independent_verifier_count": {
+            "title": "Independent Verifier Count",
+            "type": "integer"
+          },
+          "policy_digest": {
+            "title": "Policy Digest",
+            "type": "string"
+          },
+          "primary_model": {
+            "title": "Primary Model",
+            "type": "string"
+          },
+          "quorum_required": {
+            "title": "Quorum Required",
+            "type": "integer"
+          },
+          "semantic_v2_ready": {
+            "title": "Semantic V2 Ready",
+            "type": "boolean"
+          },
+          "stage1_protocol": {
+            "enum": [
+              "legacy",
+              "semantic_v2"
+            ],
+            "title": "Stage1 Protocol",
+            "type": "string"
+          },
+          "stage2_protocol": {
+            "enum": [
+              "legacy",
+              "semantic_v2"
+            ],
+            "title": "Stage2 Protocol",
+            "type": "string"
+          },
+          "verifier_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Verifier Models",
+            "type": "array"
+          }
+        },
+        "required": [
+          "stage1_protocol",
+          "stage2_protocol",
+          "primary_model",
+          "verifier_models",
+          "independent_verifier_count",
+          "quorum_required",
+          "semantic_v2_ready",
+          "blockers",
+          "policy_digest"
+        ],
+        "title": "VerificationPolicyData",
         "type": "object"
       },
       "VerifiedMcpServiceAccount": {
@@ -23098,6 +23248,11 @@
             "title": "Parser Warnings",
             "type": "array"
           },
+          "partial_quarantine": {
+            "default": false,
+            "title": "Partial Quarantine",
+            "type": "boolean"
+          },
           "pending_verification_items": {
             "items": {
               "additionalProperties": true,
@@ -23120,6 +23275,19 @@
               }
             ],
             "title": "Published Version Id"
+          },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Quarantined Sources",
+            "type": "array"
           },
           "requires_human_review": {
             "default": true,
@@ -23256,6 +23424,11 @@
             "title": "Migration Status",
             "type": "string"
           },
+          "partial_quarantine": {
+            "default": false,
+            "title": "Partial Quarantine",
+            "type": "boolean"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
@@ -23270,6 +23443,19 @@
               }
             ],
             "title": "Published Version Id"
+          },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Quarantined Sources",
+            "type": "array"
           },
           "title": {
             "title": "Title",
@@ -23442,9 +23628,27 @@
             ],
             "title": "Outstanding Call Id"
           },
+          "partial_quarantine": {
+            "default": false,
+            "title": "Partial Quarantine",
+            "type": "boolean"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
+          },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Quarantined Sources",
+            "type": "array"
           },
           "requires_human_review": {
             "default": true,
@@ -31326,6 +31530,7 @@
                     "EXTRACTED",
                     "VERIFIED",
                     "MERGED",
+                    "QUARANTINED",
                     "CONFLICTED",
                     "EXCLUDED",
                     "FAILED"

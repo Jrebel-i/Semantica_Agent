@@ -7,20 +7,53 @@ from threading import Lock
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
 
-def serialize(window: ModelBudget, model: str, system: str, data: dict) -> bytes:
-    request = json.dumps(
-        dict(
-            model=model,
-            temperature=0,
-            max_tokens=window.output_reserve,
-            messages=[
-                dict(role="system", content=system),
-                dict(role="user", content=json.dumps(data, ensure_ascii=False)),
-            ],
-        ),
-        ensure_ascii=False,
-    ).encode()
-    window.check_synthesis(request)
+class InvalidResponse(ValueError):
+    """The gateway returned a payload that failed validation."""
+
+
+class OutputCapacityError(InvalidResponse):
+    def __init__(self, reason: str):
+        if reason not in ("finish_length", "content_bytes", "wire_bytes"):
+            raise ValueError("INVALID_CAPACITY_REASON")
+        self.reason = reason
+        super().__init__("MODEL_OUTPUT_CAPACITY")
+
+
+class ResponseBudgetError(BudgetError, InvalidResponse):
+    """A received response exceeded its reserved budget."""
+
+
+class PreDispatchError(BudgetError):
+    """A request failed deterministic preflight or reservation before dispatch."""
+
+
+def serialize(
+    window: ModelBudget,
+    model: str,
+    system: str,
+    data: dict,
+    *,
+    disable_thinking: bool = False,
+    audit: bool = False,
+) -> bytes:
+    body = dict(
+        model=model,
+        **({} if window.omit_temperature else {"temperature": 0}),
+        max_tokens=window.audit_output_reserve if audit else window.output_reserve,
+        response_format={"type": "json_object"},
+        messages=[
+            dict(role="system", content=system),
+            dict(role="user", content=json.dumps(data, ensure_ascii=False)),
+        ],
+    )
+    if disable_thinking:
+        body["thinking"] = {"type": "disabled"}
+    request = json.dumps(body, ensure_ascii=False).encode()
+    if audit:
+        if len(request) > window.audit_input_limit:
+            raise BudgetError("审计请求超出后台模型可用输入")
+    else:
+        window.check_synthesis(request)
     return request
 
 
@@ -81,8 +114,20 @@ class Attempt:
                 self.ledger.settle(key, input_tokens=0, output_tokens=0)
 
     @contextmanager
-    def model(self, n, inputs, outputs, timeout, *, batches=0):
+    def model(
+        self,
+        n,
+        inputs,
+        outputs,
+        timeout,
+        batches=0,
+        *,
+        fail_version=None,
+        admit=None,
+        wait_concurrency=False,
+    ):
         key = f"{self.job_id}/model/{n}"
+        self._model_key = key
         self._actual = {}
         if self.ledger:
             timeout = min(
@@ -94,23 +139,71 @@ class Attempt:
                     input_tokens=inputs,
                     output_tokens=outputs,
                     timeout=timeout,
+                    fail_version=fail_version,
+                    admit=admit,
+                    wait_concurrency=wait_concurrency,
                 ),
             )
+        budget_failed = False
         try:
             yield timeout
+        except OutputCapacityError:
+            if self.ledger:
+                try:
+                    self.ledger.left()
+                except (BudgetError, TimeoutError) as deadline:
+                    budget_failed = True
+                    raise ResponseBudgetError(str(deadline)) from deadline
+            raise
+        except BudgetError:
+            budget_failed = True
+            raise
         finally:
             if self.ledger:
-                self.ledger.settle(key, **self._actual)
+                actual = self._actual.pop(key, {})
+                try:
+                    if fail_version is None:
+                        self.ledger.settle(key, **actual)
+                    else:
+                        self.ledger.settle(
+                            key, **actual, fail_version=fail_version if budget_failed else None
+                        )
+                except BudgetError:
+                    if actual:
+                        self._actual[key] = actual
+                    raise
 
     def account(self, response, inputs, outputs):
         if not isinstance(response, Answer):
             return
+        from .budget_ledger import _MAX_AMOUNT
+
         used = response.usage.get("prompt_tokens")
         generated = response.usage.get("completion_tokens")
-        if type(used) is int and type(generated) is int and used > 0 and generated > 0:
-            self._actual = dict(input_tokens=used, output_tokens=generated)
-            if used > inputs or generated > outputs:
-                raise BudgetError("网关用量超出核准的计数上界")
+        in_int = type(used) is int and used > 0
+        out_int = type(generated) is int and generated > 0
+        in_rep = in_int and used <= _MAX_AMOUNT
+        out_rep = out_int and generated <= _MAX_AMOUNT
+        in_over = in_int and used > inputs
+        out_over = out_int and generated > outputs
+        unbounded = (in_over and not in_rep) or (out_over and not out_rep)
+        if in_rep and out_rep:
+            self._actual[self._model_key] = dict(input_tokens=used, output_tokens=generated)
+        elif in_over or out_over:
+            known_in = used if in_over and in_rep else None
+            known_out = generated if out_over and out_rep else None
+            settlement: dict = {}
+            if known_in is not None:
+                settlement["input_tokens"] = known_in
+            if known_out is not None:
+                settlement["output_tokens"] = known_out
+            if known_in is not None or known_out is not None:
+                settlement["allow_partial_overrun"] = True
+            if unbounded:
+                settlement["force_overrun"] = True
+            self._actual[self._model_key] = settlement
+        if in_over or out_over:
+            raise BudgetError("网关用量超出核准的计数上界")
 
     def summary(self, model, window):
         if not self.ledger:

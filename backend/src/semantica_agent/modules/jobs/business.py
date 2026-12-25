@@ -170,7 +170,10 @@ def execute(
             result = execute_zone_a_migration_task(
                 engine,
                 settings,
-                migration_client or HttpPlatformDualModelClient(),
+                migration_client
+                or HttpPlatformDualModelClient(
+                    timeout_seconds=settings.zone_a_migration_timeout_seconds
+                ),
                 job.project_id,
                 job.payload["task_id"],
                 actor=actor,

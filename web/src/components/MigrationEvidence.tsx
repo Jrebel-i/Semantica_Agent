@@ -6,7 +6,7 @@ import {Pager} from './MigrationProgress';
 import {field,useMigration,type Access,type Run,type Schema} from './useMigration';
 
 const states={PENDING:'未读',EXTRACTED:'已提取',VERIFIED:'已核实',MERGED:'已归并',
-  CONFLICTED:'冲突',EXCLUDED:'已排除',FAILED:'失败'};
+  CONFLICTED:'冲突',QUARANTINED:'已隔离',EXCLUDED:'已排除',FAILED:'失败'};
 type Props={access:Access;run:Run;path:string;refresh:()=>void};
 type Evidence=Schema['SynthesisEvidenceItem'];
 

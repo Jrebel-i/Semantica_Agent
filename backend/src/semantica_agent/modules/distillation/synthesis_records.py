@@ -1,21 +1,224 @@
 """S16 durable operations and the last trusted result of each immutable model input."""
 
+import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from hashlib import sha256
+from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, select
+from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
+from semantica_agent.core import llm_protocol
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.request_budget import BudgetError
+from semantica_agent.semantic_audit import planning
+from semantica_agent.semantic_audit.diagnostics import (
+    classify_validation_error,
+    format_diagnostic_fields,
+)
 
-from . import semantic_extract, semantic_reduce
+from . import budget_ledger, semantic_extract, semantic_reduce
 from .evidence_identity import Rule, parse_statement
 from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
-from .semantic_batches import encoded, request_id
+from .semantic_batches import (
+    InvalidResponse,
+    PolicyRejectionResponse,
+    PreDispatchAppError,
+    PreDispatchError,
+    ResponseBudgetError,
+    encoded,
+    request_id,
+)
+from .synthesis import OutputCapacityError
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CallOutcome:
+    kind: Literal["verified", "split", "terminal_invalid"]
+    result: dict | None = None
+    cached: bool = False
+    reason: str | None = None
+    node_digest: str | None = None
+    children: tuple[dict, ...] = ()
+
+
+@dataclass(frozen=True)
+class NodeCallSpec:
+    call: dict
+    node: planning.RequestNode
+    plan_digest: str
+    harvest: Callable[[object], set[str]] | None = None
+
+    def __post_init__(self):
+        if (
+            self.node.depth != len(self.node.path)
+            or set(self.node.path) - {"L", "R"}
+            or self.call["inputs"] != [item.source_id for item in self.node.owned]
+        ):
+            raise invalid()
+
+    @property
+    def node_digest(self):
+        return planning.node_digest(self.plan_digest, self.node)
+
+    @property
+    def split_children(self):
+        node = self.node
+        halves = planning.bisect_items(node.owned)
+        position = int("1" + node.path.replace("L", "0").replace("R", "1"), 2)
+        if (
+            not halves
+            or node.depth >= planning.MAX_SPLIT_DEPTH
+            or 2 * position + 1 > planning.MAX_TREE_NODES
+        ):
+            return ()
+        planning.verify_subdivision_disjoint(node.owned, *halves)
+        return tuple(
+            dict(path=node.path + side, inputs=[item.source_id for item in half])
+            for side, half in zip("LR", halves, strict=True)
+        )
+
+
+def _continues_escalation(attempts, index):
+    if index == 0:
+        return False
+    parent, attempt = attempts[index - 1 : index + 1]
+    return (
+        attempt.get("tier") == "escalation"
+        and parent.get("outcome") == "escalate_validation"
+        and parent.get("request") == attempt.get("parent_request")
+        and parent.get("escalation_fingerprint") == attempt.get("escalation_fingerprint")
+    )
+
+
+def _continues_validation_retry(attempts, index):
+    if index == 0:
+        return False
+    parent, attempt = attempts[index - 1 : index + 1]
+    return (
+        attempt.get("tier") is None
+        and attempt.get("outcome") != "retry_validation"
+        and parent.get("outcome") == "retry_validation"
+        and not parent.get("budget_error")
+        and not parent.get("reconciled")
+        and isinstance(parent.get("request"), str)
+        and bool(parent["request"].strip())
+    )
+
+
+def _recorded_outcome(row, spec):
+    extract_attempt_restricted_identifiers(row.attempts)
+    if not row.attempts:
+        if row.state == "rejected":
+            raise invalid()
+        return None
+    seen_extract_versions = set()
+    for index, attempt in enumerate(row.attempts):
+        if "job" not in attempt:
+            raise invalid()
+        owner_job = attempt["job"]
+        if owner_job is not None and (not isinstance(owner_job, str) or not owner_job.strip()):
+            raise invalid()
+        if owner_job is None and "request" not in attempt:
+            if (
+                len(row.attempts) != 1
+                or row.request_ids
+                or "version" in attempt
+                or "restricted_identifiers" not in attempt
+            ):
+                raise invalid()
+            if row.state == "verified" and set(attempt) == {"job", "restricted_identifiers"}:
+                return None
+            if attempt.get("outcome") != "split":
+                raise invalid()
+        else:
+            if (
+                not isinstance(attempt.get("request"), str)
+                or not attempt["request"].strip()
+                or type(attempt.get("version")) is not int
+                or attempt.get("fenced_dispatch") is not True
+                or type(attempt.get("count_map_batch")) is not bool
+            ):
+                raise invalid()
+            if row.stage == "extract":
+                ver = attempt["version"]
+                if (
+                    ver not in seen_extract_versions
+                    and attempt["count_map_batch"] is not True
+                    and not _continues_escalation(row.attempts, index)
+                    and not _continues_validation_retry(row.attempts, index)
+                ):
+                    raise invalid()
+                seen_extract_versions.add(ver)
+    marker = row.attempts[-1]
+    kind = marker.get("outcome")
+    if kind == "escalate_validation":
+        if (
+            row.state != "rejected"
+            or row.result != {}
+            or row.checksum != digest({})
+            or marker.get("budget_error")
+            or marker.get("reconciled")
+            or "children" in marker
+        ):
+            raise invalid()
+        return None
+    if kind not in ("split", "terminal_invalid"):
+        if (
+            row.state == "rejected"
+            and not marker.get("budget_error")
+            and not marker.get("reconciled")
+        ):
+            if kind is None:
+                raise invalid()
+            same_ver = sum(
+                1
+                for a in row.attempts
+                if a.get("version") == marker.get("version")
+                and not a.get("reconciled")
+                and not a.get("budget_error")
+            )
+            if same_ver >= planning.MAX_VALIDATION_ATTEMPTS_PER_NODE or str(
+                marker.get("error_reason", "")
+            ).startswith("output_limit:"):
+                raise invalid()
+        if (
+            kind not in (None, "retry_validation")
+            or "children" in marker
+            or "node_digest" in marker
+        ):
+            raise invalid()
+        return None
+    children = spec.split_children
+    if (
+        row.state != "rejected"
+        or (kind == "split") != bool(children)
+        or row.result != {}
+        or row.checksum != digest({})
+        or marker.get("node_digest") != spec.node_digest
+        or marker.get("children", []) != list(children)
+        or marker.get("reason")
+        not in ("finish_length", "wire_bytes", "content_bytes", "invalid_response")
+        or marker.get("budget_error")
+        or row.inputs != [item.source_id for item in spec.node.owned]
+    ):
+        raise invalid()
+    return CallOutcome(
+        kind,
+        cached=True,
+        reason=marker["reason"],
+        node_digest=spec.node_digest,
+        children=children,
+    )
 
 
 class Operation(Base):
@@ -43,64 +246,617 @@ class BatchRecord(Base):
     state: Mapped[str] = mapped_column(String(16))
     result: Mapped[dict] = mapped_column(JSON, default=dict)
     checksum: Mapped[str] = mapped_column(String(64), default="")
+    group_digest: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    candidate_digest: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    protocol_version: Mapped[str] = mapped_column(
+        String(32), default="legacy", server_default="legacy"
+    )
+    role: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    repair_round: Mapped[int] = mapped_column(default=0, server_default="0")
+    request_ids: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
     attempts: Mapped[list] = mapped_column(JSON, default=list)
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
-def uncertain():
+def uncertain(receipts=()):
     return AppError(
         status_code=409,
         code="SYNTHESIS_USAGE_UNCERTAIN",
+        data={"unconfirmed_request_ids": [key for key, _ in receipts]} if receipts else None,
         message="有请求未确认落盘，请先核对网关用量。重试可能重复计费",
     )
 
 
-def pending_requests(db, run):
+def has_sent_batches(db, run_id: str) -> bool:
+    return (
+        db.scalar(select(BatchRecord.digest).filter_by(run_id=run_id, state="sent").limit(1))
+        is not None
+    )
+
+
+def has_durable_job_progress(db, run_id: str, job_id: str) -> bool:
+    rows = db.execute(select(BatchRecord.state, BatchRecord.attempts).filter_by(run_id=run_id))
+    return any(
+        attempt.get("job") == job_id and (state == "verified" or attempt.get("outcome") == "split")
+        for state, attempts in rows
+        for attempt in attempts or ()
+    )
+
+
+def budget_failure_kind(db, run: Run) -> str | None:
+    version = run.version
+    failures = db.execute(
+        select(BatchRecord.attempts, BatchRecord.usage).where(
+            BatchRecord.run_id == run.run_id,
+            BatchRecord.state.in_(("rejected", "retry")),
+        )
+    )
+    kind = None
+    for attempts, usage in failures:
+        if any(a.get("budget_error") and a.get("version") == version for a in attempts):
+            return "response"
+        if (usage or {}).get("pre_dispatch_budget_version") == version:
+            kind = "pre_dispatch"
+    if budget_ledger.concept_failed_version(db, run.project_id, run.task_id, run.run_id) == version:
+        return "pre_dispatch"
+    return kind
+
+
+def extract_attempt_restricted_identifiers(attempts, *, strict: bool = True) -> set[str]:
+    if not isinstance(attempts, list):
+        if strict:
+            raise invalid()
+        return set()
+    found = set()
+    for att in attempts:
+        if not isinstance(att, dict):
+            if strict:
+                raise invalid()
+            continue
+        if "restricted_identifiers" in att:
+            raw_ids = att["restricted_identifiers"]
+            if not isinstance(raw_ids, list) or not all(
+                isinstance(x, str) and x.strip() for x in raw_ids
+            ):
+                if strict:
+                    raise invalid()
+                continue
+            found.update(raw_ids)
+    return found
+
+
+def eligible_ancestor_run_ids(db, run: Run) -> list[str]:
+    ancestor_ids = []
+    seen = set()
+    cur = run
+    while cur is not None and cur.run_id not in seen:
+        seen.add(cur.run_id)
+        ancestor_ids.append(cur.run_id)
+        if not cur.previous_id:
+            break
+        parent = db.get(Run, cur.previous_id)
+        if (
+            parent is None
+            or parent.project_id != run.project_id
+            or parent.target != run.target
+            or parent.proposal_id != run.proposal_id
+            or parent.source != run.source
+            or parent.frozen != run.frozen
+        ):
+            break
+        cur = parent
+    return ancestor_ids
+
+
+def _raise_budget_failure(kind: str) -> None:
+    if kind == "response":
+        raise ResponseBudgetError("模型响应超过配置的字节上限")
+    raise PreDispatchError("预检或预算预留不足")
+
+
+def _expected_request_ids(run_id: str, stage: str, token: str) -> list[str]:
+    stages = ("map", "verify") if stage == "map" else (stage,)
+    return [request_id(run_id, token, s) for s in stages]
+
+
+def _restored_unsent_request_ids(run_id: str, stage: str, state: str, attempts: list) -> list[str]:
+    if state == "retry" and attempts:
+        last = attempts[-1]
+        if isinstance(last, dict) and last.get("reconciled"):
+            token = last.get("request")
+            if isinstance(token, str) and token.strip():
+                return _expected_request_ids(run_id, stage, token)
+    return []
+
+
+def _has_valid_inheritance_provenance(db, run: Run, stage: str, record_digest: str) -> bool:
+    if not run.previous_id:
+        return False
+    cur = run
+    seen = {run.run_id}
+    while cur.previous_id and cur.previous_id not in seen:
+        parent = db.get(Run, cur.previous_id)
+        if (
+            parent is None
+            or parent.project_id != run.project_id
+            or parent.target != run.target
+            or parent.proposal_id != run.proposal_id
+            or parent.source != run.source
+            or parent.frozen != run.frozen
+            or parent.config != run.config
+        ):
+            return False
+        seen.add(parent.run_id)
+        prior = db.get(BatchRecord, (parent.run_id, stage, record_digest))
+        if prior is not None and prior.state == "verified":
+            if prior.request_ids or (
+                prior.attempts
+                and any(isinstance(a, dict) and "request" in a for a in prior.attempts)
+            ):
+                _validate_record_receipts(
+                    db,
+                    parent,
+                    prior.stage,
+                    prior.digest,
+                    prior.state,
+                    prior.request_ids,
+                    prior.attempts,
+                )
+                return True
+        cur = parent
+    return False
+
+
+def _validate_record_receipts(
+    db, run: Run, stage: str, record_digest: str, state: str, request_ids, attempts
+) -> int:
+    if stage == "map_plan":
+        if attempts or request_ids:
+            raise invalid()
+        return 0
+    if not isinstance(attempts, list) or not isinstance(request_ids, list):
+        raise invalid()
+    used = 0
+    pending_parent = None
+    seen_tokens = set()
+    has_local = False
+    for index, attempt in enumerate(attempts):
+        if not isinstance(attempt, dict):
+            raise invalid()
+        token = attempt.get("request")
+        if token is not None:
+            if not isinstance(token, str) or not token.strip() or token in seen_tokens:
+                raise invalid()
+            seen_tokens.add(token)
+            has_local = True
+        if pending_parent is not None:
+            if (
+                attempt.get("tier") != "escalation"
+                or attempt.get("parent_request") != pending_parent.get("request")
+                or attempt.get("escalation_fingerprint")
+                != pending_parent.get("escalation_fingerprint")
+            ):
+                raise invalid()
+            used += 1
+            pending_parent = None
+        elif (
+            stage == "repair"
+            and attempt.get("tier") == "escalation"
+            and attempt.get("parent_request") == "direct_repair"
+            and not any(a.get("version") == attempt.get("version") for a in attempts[:index])
+        ):
+            used += 1
+        elif "tier" in attempt or "parent_request" in attempt:
+            raise invalid()
+        if (
+            attempt.get("outcome") == "retry_validation"
+            and index > 0
+            and attempts[index - 1].get("outcome") == "retry_validation"
+        ):
+            raise invalid()
+        if attempt.get("outcome") == "escalate_validation":
+            if not token or attempt.get("budget_error") or attempt.get("reconciled"):
+                raise invalid()
+            pending_parent = attempt
+    if pending_parent is not None:
+        if state != "rejected":
+            raise invalid()
+        used += 1
+    if state == "verified":
+        if has_local or request_ids:
+            if not attempts:
+                raise invalid()
+            last = attempts[-1]
+            last_token = last.get("request")
+            if (
+                not isinstance(last_token, str)
+                or not last_token.strip()
+                or last.get("outcome") is not None
+                or last.get("budget_error")
+                or last.get("reconciled")
+                or request_ids != _expected_request_ids(run.run_id, stage, last_token)
+            ):
+                raise invalid()
+        elif not _has_valid_inheritance_provenance(db, run, stage, record_digest):
+            raise invalid()
+    elif state == "rejected":
+        if not attempts:
+            raise invalid()
+        if request_ids:
+            last_token = attempts[-1].get("request")
+            if (
+                not isinstance(last_token, str)
+                or not last_token.strip()
+                or request_ids != _expected_request_ids(run.run_id, stage, last_token)
+            ):
+                raise invalid()
+        elif has_local and attempts[-1].get("outcome") in {"split", "terminal_invalid"}:
+            raise invalid()
+    elif state == "retry":
+        if request_ids:
+            if not attempts:
+                raise invalid()
+            last = attempts[-1]
+            last_token = last.get("request")
+            if (
+                not isinstance(last_token, str)
+                or not last_token.strip()
+                or not last.get("reconciled")
+                or request_ids != _expected_request_ids(run.run_id, stage, last_token)
+            ):
+                raise invalid()
+        elif (
+            attempts
+            and attempts[-1].get("reconciled")
+            and attempts[-1].get("fenced_dispatch") is True
+        ):
+            raise invalid()
+    elif state == "sent":
+        if not attempts:
+            raise invalid()
+        last = attempts[-1]
+        last_token = last.get("request")
+        if not isinstance(last_token, str) or not last_token.strip():
+            raise invalid()
+        if last.get("fenced_dispatch") is True and request_ids != _expected_request_ids(
+            run.run_id, stage, last_token
+        ):
+            raise invalid()
+    else:
+        raise invalid()
+    return used
+
+
+def _is_provably_unsent(
+    record: BatchRecord, receipt_ids: set[str], run_id: str | None = None
+) -> bool:
+    if not (
+        record.attempts
+        and record.attempts[-1].get("fenced_dispatch") is True
+        and record.request_ids
+    ):
+        return False
+    token = record.attempts[-1].get("request")
+    if not isinstance(token, str) or not token.strip():
+        return False
+    expected = _expected_request_ids(run_id or record.run_id, record.stage, token)
+    if record.request_ids != expected:
+        return False
+    return receipt_ids.isdisjoint(expected)
+
+
+def _sent_receipts(db, run: Run, records):
     from .budget_ledger import _Reservation
 
-    rows = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent"))
-    for row in rows:
-        if not row.attempts:
-            continue
-        token = row.attempts[-1]["request"]
-        for stage in ("map", "verify") if row.stage == "map" else (row.stage,):
-            key = request_id(run.run_id, token, stage)
+    for row in records:
+        keys = list(row.request_ids or [])
+        if row.attempts and isinstance(row.attempts[-1], dict):
+            token = row.attempts[-1].get("request")
+            if isinstance(token, str) and token.strip():
+                derived = _expected_request_ids(run.run_id, row.stage, token)
+                for key in derived:
+                    if key not in keys:
+                        keys.append(key)
+        for key in keys:
             receipt = db.get(_Reservation, (run.project_id, run.task_id, f"{key}/model/1"))
             if receipt:
                 yield key, receipt.status
 
 
-def reconcile(db, run, *, ack):
-    receipts = list(pending_requests(db, run))
-    if any(status == "reserved" for _, status in receipts):
-        raise uncertain()
-    records = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent"))
+def _refresh_iam(db) -> None:
+    from semantica_agent.modules.iam.models import IamRole, IamUser
+    from semantica_agent.modules.projects.models import ProjectMember
+
+    for obj in list(db.identity_map.values()):
+        if isinstance(obj, (IamRole, IamUser, ProjectMember)):
+            db.expire(obj)
+
+
+def uncertain_summary(db, run: Run) -> tuple[int, list[str]]:
+    records = list(db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent")))
+    request_ids = [key for key, _ in _sent_receipts(db, run, records)]
+    receipt_ids = set(request_ids)
+    uncertain = sum(not _is_provably_unsent(record, receipt_ids) for record in records)
+    return uncertain, request_ids
+
+
+def unconfirmed_request_ids(db, run_id):
+    return uncertain_summary(db, db.get(Run, run_id))[1]
+
+
+def preload_registered_call(db, *, run) -> None:
+    from .synthesis_locks import prepare
+
+    prior = db.scalar(select(Run).filter_by(run_id=run.run_id, project_id=run.project_id))
+    if prior is None:
+        return
+    ids = {prior.proposal_id} if prior.proposal_id else set()
+    prepare(db, prior.project_id, ids)
+
+
+def _check_platform_snapshot(db, policy) -> None:
+    if policy is None:
+        return
+    from semantica_agent.modules.credentials.models import Credential
+    from semantica_agent.modules.credentials.usecases import PURPOSE_PLATFORM_LLM_SK
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    cfg = db.get(PlatformModelConfig, "default", populate_existing=True)
+    if cfg is None or cfg.version != policy.config_version:
+        raise BudgetError("平台模型配置已变化")
+    expected_first = policy.verifiers[0].model if policy.verifiers else ""
+    expected_second = policy.verifiers[1].model if len(policy.verifiers) > 1 else ""
+    actual_first = cfg.default_verify_model or ""
+    actual_second = cfg.secondary_verify_model or ""
+    if (
+        (cfg.base_url or "").strip().rstrip("/") != policy.base_url.strip().rstrip("/")
+        or (cfg.default_distill_model or "") != policy.primary.model
+        or (actual_first or cfg.default_distill_model or "") != expected_first
+        or (policy.protocol_version == "semantic_v2" and actual_second != expected_second)
+    ):
+        raise BudgetError("平台模型配置已变化")
+    cred_row = db.scalar(
+        select(Credential)
+        .where(
+            Credential.owner_type == "platform",
+            Credential.owner_id == "platform",
+            Credential.purpose == PURPOSE_PLATFORM_LLM_SK,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if cred_row is None:
+        raise BudgetError("平台模型配置已变化")
+    if policy.credential_fingerprint:
+        live_fp = sha256(
+            f"{cred_row.credential_id}:{cred_row.version}:{cred_row.ciphertext_b64}".encode()
+        ).hexdigest()
+        if live_fp != policy.credential_fingerprint:
+            raise BudgetError("平台模型配置已变化")
+
+
+def call_admitter(
+    *,
+    run,
+    job,
+    key,
+    token,
+    req_id,
+    settings=None,
+    check_pause=False,
+    policy=None,
+    check_policy=None,
+):
+    def admit(db):
+        return admit_registered_call(
+            db,
+            run=run,
+            job=job,
+            key=key,
+            token=token,
+            req_id=req_id,
+            settings=settings,
+            check_pause=check_pause,
+            policy=policy,
+        )
+
+    if settings is not None:
+        admit.preload = lambda db: preload_registered_call(db, run=run)
+    if check_policy is not None:
+        admit.check_policy = check_policy
+    return admit
+
+
+def admit_registered_call(
+    db, *, run, job, key, token, req_id, settings=None, check_pause=False, policy=None
+):
+    from semantica_agent.modules.documents.snapshots import has_preloaded_evidence
+
+    from .synthesis_locks import lock_run
+    from .synthesis_worker import _lost, pause_requested, require_active_lease
+
+    already_preloaded = has_preloaded_evidence(db, run.project_id)
+    live_run = lock_run(
+        db, run.run_id, pid=run.project_id, preflight=settings is not None and not already_preloaded
+    )
+    if (
+        live_run is None
+        or live_run.version != run.version
+        or (job is not None and live_run.phase != "queued")
+    ):
+        raise _lost() if job else invalid()
+    lease_row = require_active_lease(db, job, live_run)[0] if job is not None else None
+    if check_pause and job is not None and pause_requested(db, live_run):
+        raise _AdmitPauseRequested()
+    _check_platform_snapshot(db, policy)
+    user_id = (job.user_id if job else live_run.user_id) if settings is not None else None
+    if settings is not None:
+        reauthorize(db, user_id=user_id, frozen=live_run.frozen, settings=settings)
+        verify_run_origin(db, live_run, user_id)
+    rec = (
+        db.get(BatchRecord, key, with_for_update=True, populate_existing=True)
+        if key is not None
+        else None
+    )
+    if (
+        rec is None
+        or rec.state != "sent"
+        or not rec.attempts
+        or rec.attempts[-1].get("request") != token
+        or req_id not in (rec.request_ids or [])
+    ):
+        raise _lost() if job else invalid()
+    kind = budget_failure_kind(db, live_run)
+    if kind is not None:
+        _raise_budget_failure(kind)
+    if lease_row is None and settings is None and policy is None:
+        return None
+
+    def recheck(now):
+        if lease_row is not None and (
+            not lease_row.lease_until or _as_utc(lease_row.lease_until) <= now
+        ):
+            raise _lost()
+        _check_platform_snapshot(db, policy)
+        if settings is not None:
+            _refresh_iam(db)
+            reauthorize(db, user_id=user_id, frozen=live_run.frozen, settings=settings)
+            if lease_row is not None and (
+                not lease_row.lease_until
+                or _as_utc(lease_row.lease_until) <= budget_ledger._utc_now()
+            ):
+                raise _lost()
+
+    recheck.lease_until = (
+        _as_utc(lease_row.lease_until)
+        if lease_row is not None and lease_row.lease_until is not None
+        else None
+    )
+    recheck.on_lease_lost = _lost
+    return recheck
+
+
+def pending_requests(db, run):
+    rows = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent"))
+    yield from _sent_receipts(db, run, rows)
+
+
+def reconcile(db, run, *, ack, bounded: bool = False):
+    task_key = (run.project_id, run.task_id)
+    if db.get_bind().dialect.name != "sqlite":
+        use_timeout = bounded and budget_ledger._ADMIT_LOCK_TIMEOUT_MS > 0
+        if use_timeout:
+            db.execute(
+                text("SELECT set_config('lock_timeout', :timeout, true)"),
+                {"timeout": f"{budget_ledger._ADMIT_LOCK_TIMEOUT_MS}ms"},
+            )
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
+            {"key": repr(task_key)},
+        )
+        if use_timeout:
+            db.execute(text("SELECT set_config('lock_timeout', '0', true)"))
+    budget_ledger._expire(db, task_key, _utc_now())
+    records = list(db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent")))
     for record in records:
+        _validate_record_receipts(
+            db, run, record.stage, record.digest, record.state, record.request_ids, record.attempts
+        )
+    receipts = list(_sent_receipts(db, run, records))
+    if any(status == "reserved" for _, status in receipts):
+        raise uncertain(receipts)
+    receipt_ids = {key for key, _ in receipts}
+    for record in records:
+        if _is_provably_unsent(record, receipt_ids, run.run_id):
+            record.attempts = record.attempts[:-1]
+            pending = record.attempts and record.attempts[-1].get("outcome") in {
+                "escalate_validation",
+                "retry_validation",
+            }
+            record.state = "rejected" if pending or _version_attempts(record, run) else "retry"
+            record.request_ids = _restored_unsent_request_ids(
+                run.run_id, record.stage, record.state, record.attempts
+            )
+            continue
         if not ack:
-            raise uncertain()
+            raise uncertain(receipts)
         record.state = "retry"
+        if record.attempts:
+            record.attempts = [
+                *record.attempts[:-1],
+                {**record.attempts[-1], "reconciled": True},
+            ]
+    db.flush()
 
 
 def digest(value):
     return sha256(encoded(value)).hexdigest()
 
 
-def configuration(models):
-    return dict(
-        models=[dict(model=m.model, version=m.version, budget=m.window.version) for m in models],
+def configuration(
+    models,
+    *,
+    policy=None,
+    settings=None,
+    partition_caps="default",
+    reducer_revision=semantic_reduce.REDUCER_REVISION,
+):
+    config = dict(
+        models=[
+            dict(
+                model=m.model,
+                version=m.version,
+                budget=m.window.version,
+                **({"disable_thinking": True} if getattr(m, "disable_thinking", False) else {}),
+            )
+            for m in models
+        ],
         prompt=digest([semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM]),
-        rules="semantic-v1",
+        rules="semantic-v9",
         schema=digest(
             [semantic_extract.BatchSemanticExtract.model_json_schema(), Rule.model_json_schema()]
         ),
     )
+    if policy and policy.protocol_version == "semantic_v2":
+        from semantica_agent.semantic_audit.wire import GROUNDING_VERSION
+
+        from . import semantic_verify
+
+        config.update(
+            rules=semantic_verify.RULES_V3,
+            behavior_revision=semantic_verify.STAGE2_BEHAVIOR_REVISION,
+            planner=planning.PLANNER_VERSION,
+            calibration={
+                ("primary" if i == 0 else f"verifier_{i}"): {
+                    stage: semantic_verify.calibration(model, stage).signature()
+                    for stage in (("extract", "repair") if i == 0 else ("inventory", "audit"))
+                }
+                for i, model in enumerate(models)
+            },
+            protocol=semantic_verify.PROTOCOL_V3,
+            grounding=GROUNDING_VERSION,
+            policy_digest=policy.policy_digest,
+            prompt=digest(semantic_verify.PROMPTS),
+            schema=digest([schema.model_json_schema() for schema in semantic_verify.SCHEMAS]),
+        )
+        if policy.escalation:
+            config["escalation"] = policy.escalation.config_fingerprint
+        if partition_caps == "default":
+            config["partition_caps"] = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
+        elif partition_caps is not None:
+            config["partition_caps"] = dict(partition_caps)
+    if settings is not None and settings.stage2_partial_quarantine_enabled is True:
+        config["partial_quarantine_enabled"] = True
+    if reducer_revision is not None:
+        config["reducer_revision"] = reducer_revision
+        config["reducer_limits"] = dict(semantic_reduce.REDUCER_LIMITS)
+    return config
 
 
 def authorize(db, run, settings, job):
     if job:
-        from .synthesis_worker import guard
+        from .synthesis_worker import _lease_seconds, guard
 
-        guard(db, job, run)
+        guard(db, job, run, lease_seconds=_lease_seconds(settings))
     user_id = job.user_id if job else run.user_id
     reauthorize(db, user_id=user_id, frozen=run.frozen, settings=settings)
     verify_run_origin(db, run, user_id)
@@ -125,6 +881,35 @@ def verify_run_origin(db, run, user_id, *, latest=False):
         )
 
 
+def _version_attempts(row, run):
+    return sum(
+        1 for a in row.attempts if a.get("version") == run.version and not a.get("reconciled")
+    )
+
+
+class _ParallelPauseDefer(Exception):
+    pass
+
+
+class _AdmitPauseRequested(Exception):
+    pass
+
+
+class _ParallelValidationFailure(Exception):
+    def __init__(self, original):
+        super().__init__(original)
+        self.original = original
+
+
+class StaleExecutionConfig(BudgetError):
+    def __init__(self):
+        super().__init__("执行配置已过期，请重新分析")
+
+
+class StaleMapPlan(StaleExecutionConfig):
+    pass
+
+
 class Journal:
     """Reconcile missing receipts before retrying a model request."""
 
@@ -132,45 +917,353 @@ class Journal:
         self.factory = create_session_factory(calls.engine)
         self.calls = calls
         self.job = job
-        self.config = configuration(calls.models)
-        self.remaining = 6
+        from . import semantic_verify
+
+        self.config = configuration(calls.models, policy=calls.policy, settings=calls.settings)
+        self.partition_caps = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
+        self.remaining = calls.settings.synthesis_map_batches_per_job
+        self.progressed = False
+        self.on_pause = None
         self.active = None
         self.ordinal = 0
-        with self.factory.begin() as db:
-            run = self.lock(db)
-            reconcile(db, run, ack=False)
-            run.config = self.config
-            calls.usage = run.usage
-            if job:
-                # A redelivery of the same job does not replenish its allowance.
-                rows = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, stage="map"))
-                self.remaining -= sum(a["job"] == job.job_id for row in rows for a in row.attempts)
+        self.max_parallel = budget_ledger._CONCEPT.concurrency
+        from threading import Event, Lock
 
-    def lock(self, db):
+        self._state_lock = Lock()
+
+        from sqlalchemy.exc import DBAPIError
+
+        attempts = budget_ledger._ADMIT_MAX_ATTEMPTS if job is not None else 1
+        retry_wait = Event()
+        for attempt in range(attempts):
+            try:
+                with self.factory.begin() as db:
+                    run = self.lock(db, check_config=False)
+                    stages = set(
+                        db.scalars(
+                            select(BatchRecord.stage).filter_by(run_id=run.run_id).distinct()
+                        )
+                    )
+                    existing_config = run.config or {}
+                    if existing_config == {"partial_quarantine_enabled": True}:
+                        if self.config.get("partial_quarantine_enabled") is not True:
+                            raise StaleExecutionConfig()
+                        existing_config = {}
+                    if not existing_config and stages:
+                        raise StaleExecutionConfig()
+                    reducer_revision = semantic_reduce.REDUCER_REVISION
+                    if existing_config and existing_config.get("reducer_revision") is None:
+                        reducer_revision = None
+                        if not calls.policy or calls.policy.protocol_version != "semantic_v2":
+                            self.config = configuration(
+                                calls.models,
+                                policy=calls.policy,
+                                settings=calls.settings,
+                                reducer_revision=None,
+                            )
+                    if calls.policy and calls.policy.protocol_version == "semantic_v2":
+                        if existing_config:
+                            if "partition_caps" in existing_config:
+                                raw_caps = existing_config["partition_caps"]
+                                if not (
+                                    isinstance(raw_caps, dict)
+                                    and set(raw_caps) == set(semantic_verify.DEFAULT_PARTITION_CAPS)
+                                    and all(type(v) is int and v >= 1 for v in raw_caps.values())
+                                ):
+                                    raise StaleExecutionConfig()
+                                self.partition_caps = dict(raw_caps)
+                                self.config = configuration(
+                                    calls.models,
+                                    policy=calls.policy,
+                                    settings=calls.settings,
+                                    partition_caps=self.partition_caps,
+                                    reducer_revision=reducer_revision,
+                                )
+                            else:
+                                self.partition_caps = dict(semantic_verify.LEGACY_PARTITION_CAPS)
+                                self.config = configuration(
+                                    calls.models,
+                                    policy=calls.policy,
+                                    settings=calls.settings,
+                                    partition_caps=None,
+                                    reducer_revision=reducer_revision,
+                                )
+                            if (
+                                stages
+                                and "map_plan" not in stages
+                                and (
+                                    "planner" not in existing_config
+                                    or "calibration" not in existing_config
+                                )
+                            ):
+                                raise StaleMapPlan()
+                            existing_config = {
+                                "planner": self.config["planner"],
+                                "calibration": self.config["calibration"],
+                                **existing_config,
+                            }
+                            if not stages:
+                                for field in ("behavior_revision", "rules"):
+                                    existing_config[field] = self.config[field]
+                    if reducer_revision is None and "reducer_revision" in existing_config:
+                        self.config["reducer_revision"] = None
+                    if existing_config and existing_config != self.config:
+                        raise StaleExecutionConfig()
+                    reconcile(db, run, ack=False, bounded=job is not None)
+                    self._budget_failed = budget_failure_kind(db, run)
+                    concept_scope = db.get(
+                        budget_ledger._Scope,
+                        (run.project_id, run.task_id, run.run_id, ""),
+                    )
+                    task_scope = db.get(
+                        budget_ledger._Scope,
+                        (run.project_id, run.task_id, "", ""),
+                    )
+                    concept_limit = (
+                        concept_scope.limits["concurrency"]
+                        if concept_scope
+                        else budget_ledger._CONCEPT.concurrency
+                    )
+                    task_limit = (
+                        task_scope.limits["concurrency"]
+                        if task_scope
+                        else budget_ledger._TASK.concurrency
+                    )
+                    wave_cap = (
+                        min(2, task_limit)
+                        if task_scope is not None and task_limit <= 4
+                        else budget_ledger._CONCEPT.concurrency
+                    )
+                    self.max_parallel = max(1, min(wave_cap, concept_limit, task_limit))
+                    run.config = self.config
+                    calls.run.config = self.config
+                    calls.usage = run.usage
+                    if job:
+                        rows = db.execute(
+                            select(BatchRecord.stage, BatchRecord.attempts).filter_by(
+                                run_id=run.run_id
+                            )
+                        )
+                        for stage, attempts in rows:
+                            if stage not in ("map", "extract"):
+                                continue
+                            seen_versions = set()
+                            for index, entry in enumerate(attempts):
+                                if not isinstance(entry, dict) or "job" not in entry:
+                                    raise invalid()
+                                owner_job = entry["job"]
+                                if owner_job is not None and (
+                                    not isinstance(owner_job, str) or not owner_job.strip()
+                                ):
+                                    raise invalid()
+                                if owner_job is None and "request" not in entry:
+                                    continue
+                                counted = entry.get(
+                                    "count_map_batch", True if stage == "map" else None
+                                )
+                                if type(counted) is not bool:
+                                    raise invalid()
+                                if stage == "extract":
+                                    ver = entry.get("version")
+                                    if type(ver) is not int:
+                                        raise invalid()
+                                    if (
+                                        ver not in seen_versions
+                                        and counted is not True
+                                        and not _continues_escalation(attempts, index)
+                                        and not _continues_validation_retry(attempts, index)
+                                    ):
+                                        raise invalid()
+                                    seen_versions.add(ver)
+                                if owner_job == job.job_id:
+                                    self.remaining -= int(counted)
+                    break
+            except DBAPIError as exc:
+                if (
+                    job is not None
+                    and getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03"
+                ):
+                    if attempt + 1 < attempts:
+                        retry_wait.wait(budget_ledger._ADMIT_RETRY_DELAY)
+                        continue
+                    raise TimeoutError("Budget lock wait exceeded") from exc
+                raise
+
+    def lock(self, db, *, check_config: bool = True):
         expected = self.calls.run
+        from semantica_agent.modules.documents.snapshots import (
+            bind_preloaded_evidence,
+            capture_preloaded_evidence,
+            has_preloaded_evidence,
+        )
+
         from .synthesis_locks import lock_run
 
-        run = lock_run(db, expected.run_id)
+        already_preloaded = has_preloaded_evidence(db, expected.project_id)
+        if db.get_bind().dialect.name == "sqlite" and not already_preloaded:
+            with self.factory() as pre_db:
+                preload_registered_call(pre_db, run=expected)
+                preloaded = capture_preloaded_evidence(pre_db)
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            bind_preloaded_evidence(db, preloaded)
+            already_preloaded = preloaded is not None
+        run = lock_run(db, expected.run_id, preflight=not already_preloaded)
         if not run or run.version != expected.version or run.phase != expected.phase:
             raise invalid()
         authorize(db, run, self.calls.settings, self.job)
-        if run.config and run.config != self.config:
-            raise BudgetError("执行配置已过期，请重新分析")
+        if check_config and run.config != self.config:
+            raise StaleExecutionConfig()
         return run
 
+    def _pause(self, db, run):
+        from .synthesis_worker import pause_at_checkpoint
+
+        if not pause_at_checkpoint(db, self.job, run):
+            return False
+        if self.on_pause:
+            self.on_pause(db, run)
+        return True
+
+    def load_or_save_map_plan(self, roots=None):
+        with self.factory.begin() as db:
+            run = self.lock(db)
+            key = digest([run.frozen, self.config, run.target, planning.PLANNER_VERSION])
+            rows = list(
+                db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, stage="map_plan"))
+            )
+            if len(rows) > 1:
+                raise invalid()
+            if not rows and roots is None:
+                if (
+                    "planner" in self.config
+                    and db.scalar(
+                        select(BatchRecord.digest)
+                        .filter_by(run_id=run.run_id, stage="extract", protocol_version="verify-v3")
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    raise invalid()
+                return None
+            if rows:
+                row = rows[0]
+                if (
+                    row.digest != key
+                    or row.state != "verified"
+                    or row.protocol_version != "verify-v3"
+                    or row.role != ""
+                    or row.repair_round != 0
+                    or row.attempts != []
+                    or row.request_ids != []
+                    or not isinstance(row.result, dict)
+                    or row.checksum != digest(row.result)
+                    or row.result.get("version") != planning.PLANNER_VERSION
+                    or (roots is not None and roots != row.result.get("roots"))
+                ):
+                    raise invalid()
+                roots = row.result.get("roots")
+            if not isinstance(roots, list):
+                raise invalid()
+            inputs = []
+            for root in roots:
+                if (
+                    not isinstance(root, dict)
+                    or not isinstance(root.get("inputs"), list)
+                    or not root["inputs"]
+                    or not all(isinstance(k, str) and k for k in root["inputs"])
+                    or not isinstance(root.get("request_sha256"), str)
+                    or root.get("root_id") != digest([root["inputs"], root["request_sha256"]])
+                ):
+                    raise invalid()
+                inputs.extend(root["inputs"])
+            if len(set(inputs)) != len(inputs) or (rows and row.inputs != inputs):
+                raise invalid()
+            if not rows:
+                result = dict(version=planning.PLANNER_VERSION, roots=roots)
+                db.add(
+                    BatchRecord(
+                        run_id=run.run_id,
+                        stage="map_plan",
+                        digest=key,
+                        ordinal=0,
+                        inputs=inputs,
+                        state="verified",
+                        protocol_version="verify-v3",
+                        role="",
+                        repair_round=0,
+                        attempts=[],
+                        request_ids=[],
+                        result=result,
+                        checksum=digest(result),
+                    )
+                )
+            return roots
+
+    def _run_escalation_count(self, db, run, *, limit=None):
+        used = 0
+        rows = db.execute(
+            select(
+                BatchRecord.stage,
+                BatchRecord.digest,
+                BatchRecord.state,
+                BatchRecord.request_ids,
+                BatchRecord.attempts,
+            )
+            .filter_by(run_id=run.run_id)
+            .execution_options(yield_per=32)
+        )
+        for stage, rec_digest, state, request_ids, attempts in rows:
+            used += _validate_record_receipts(
+                db, run, stage, rec_digest, state, request_ids, attempts
+            )
+            if limit is not None and used >= limit:
+                return used
+        return used
+
     def begin(self, stage, requests, inputs):
-        self.ordinal += 1
         key = (
             self.calls.run.run_id,
             stage,
             digest([self.calls.run.frozen, self.config, [sha256(r).hexdigest() for r in requests]]),
         )
+        stages = ("map", "verify") if stage == "map" else (stage,)
+        token = uuid4().hex
+        ids = [request_id(key[0], token, s) for s in stages]
+        cached, _ = self._begin(key, inputs, token, ids, stage == "map")
+        if cached is None:
+            self.active = (key, token)
+            self.calls.token = token
+            self.calls.active_key = key
+            self.calls.dispatched = False
+        return cached
+
+    def _begin(
+        self,
+        key,
+        inputs,
+        token,
+        ids,
+        count_map_batch,
+        *,
+        validation_retry=False,
+        retry_error=None,
+        _parallel=False,
+        validate_prior=None,
+        can_inherit: Callable[[dict], bool] | None = None,
+        node_spec=None,
+        fallback_request=None,
+        fallback_fits=False,
+        **metadata,
+    ):
+        stage = key[1]
+        dispatch = {}
+        esc = self.calls.policy.escalation if fallback_request is not None else None
+        cached_result = None
         with self.factory.begin() as db:
             run = self.lock(db)
-            if self.job:
-                from .synthesis_worker import check_next_batch
-
-                check_next_batch(db, self.job, run)
+            with self._state_lock:
+                self.ordinal += 1
+                ordinal = self.ordinal
             row = db.get(BatchRecord, key)
             if not row and run.previous_id:
                 parent = db.get(Run, run.previous_id)
@@ -184,92 +1277,803 @@ class Journal:
                     and parent.config == self.config
                 ):
                     prior = db.get(BatchRecord, (parent.run_id, stage, key[2]))
-                    if prior and prior.state == "verified" and prior.inputs == inputs:
-                        if digest(prior.result) != prior.checksum:
-                            raise invalid()
-                        # Keep the original billing and attempts on the parent only.
+                    if (
+                        prior
+                        and node_spec
+                        and (
+                            prior.inputs != inputs
+                            or any(getattr(prior, k) != v for k, v in metadata.items())
+                        )
+                    ):
+                        raise invalid()
+                    if prior and node_spec:
+                        self._validate_tiers(db, parent, prior, esc, fallback_request)
+                    split = _recorded_outcome(prior, node_spec) if prior and node_spec else None
+                    if split and split.kind == "split":
+                        inherited = dict(
+                            outcome="split",
+                            reason=split.reason,
+                            children=list(split.children),
+                            node_digest=split.node_digest,
+                            job=None,
+                            restricted_identifiers=sorted(
+                                extract_attempt_restricted_identifiers(prior.attempts)
+                            ),
+                        )
                         db.add(
                             BatchRecord(
                                 run_id=run.run_id,
                                 stage=stage,
                                 digest=key[2],
-                                ordinal=self.ordinal,
+                                ordinal=ordinal,
                                 inputs=inputs,
-                                state="verified",
-                                result=prior.result,
-                                checksum=prior.checksum,
+                                state="rejected",
+                                result={},
+                                checksum=digest({}),
+                                attempts=[inherited],
+                                **metadata,
                             )
                         )
-                        return prior.result
+                        return split, False
+                    if (
+                        prior
+                        and prior.state == "verified"
+                        and prior.inputs == inputs
+                        and all(getattr(prior, k) == v for k, v in metadata.items())
+                    ):
+                        if digest(prior.result) != prior.checksum:
+                            raise invalid()
+                        inherited_attempts = []
+                        if stage in ("extract", "repair"):
+                            prior_ids = extract_attempt_restricted_identifiers(
+                                prior.attempts, strict=True
+                            )
+                            try:
+                                if validate_prior is not None:
+                                    validate_prior(prior.result)
+                                else:
+                                    from . import semantic_verify
+
+                                    parsed_prior = (
+                                        semantic_verify.BatchSemanticExtractV2.model_validate(
+                                            prior.result
+                                        )
+                                    )
+                                    semantic_verify._batch_restricted(parsed_prior)
+                            except (TypeError, ValueError, KeyError, IndexError) as exc:
+                                raise invalid() from exc
+                            if prior_ids:
+                                inherited_attempts = [
+                                    {"job": None, "restricted_identifiers": sorted(prior_ids)}
+                                ]
+                        elif validate_prior is not None:
+                            try:
+                                validate_prior(prior.result)
+                            except (TypeError, ValueError, KeyError, IndexError) as exc:
+                                raise invalid() from exc
+                        if (
+                            prior.run_id == run.run_id
+                            or can_inherit is None
+                            or can_inherit(prior.result)
+                        ):
+                            db.add(
+                                BatchRecord(
+                                    run_id=run.run_id,
+                                    stage=stage,
+                                    digest=key[2],
+                                    ordinal=ordinal,
+                                    inputs=inputs,
+                                    state="verified",
+                                    result=prior.result,
+                                    checksum=prior.checksum,
+                                    attempts=inherited_attempts,
+                                    **metadata,
+                                )
+                            )
+                            return prior.result, False
             if row:
-                if row.inputs != inputs:
+                if row.inputs != inputs or any(getattr(row, k) != v for k, v in metadata.items()):
                     raise invalid()
+                if node_spec:
+                    self._validate_tiers(db, run, row, esc, fallback_request)
+                outcome = _recorded_outcome(row, node_spec) if node_spec else None
+                if row.state == "verified" or (outcome and outcome.kind == "split"):
+                    if self.job and any(a.get("job") == self.job.job_id for a in row.attempts):
+                        with self._state_lock:
+                            self.progressed = True
+                if outcome:
+                    return outcome, False
                 if row.state == "verified":
                     if digest(row.result) != row.checksum:
                         raise invalid()
-                    return row.result
-                if row.state == "sent":
-                    raise uncertain()
-            else:
-                row = BatchRecord(
-                    run_id=key[0],
-                    stage=stage,
-                    digest=key[2],
-                    inputs=inputs,
-                    ordinal=self.ordinal,
-                    attempts=[],
+                    cached_result = row.result
+            if cached_result is None:
+                with self._state_lock:
+                    budget_failed = self._budget_failed
+                if budget_failed:
+                    if retry_error is not None:
+                        if _parallel:
+                            raise _ParallelValidationFailure(retry_error) from retry_error
+                        raise retry_error
+                    _raise_budget_failure(budget_failed)
+                if self.job:
+                    from .synthesis_worker import (
+                        Paused,
+                        check_next_batch,
+                        pause_requested,
+                    )
+
+                    if pause_requested(db, run):
+                        if _parallel:
+                            if retry_error is not None:
+                                raise _ParallelValidationFailure(retry_error) from retry_error
+                            raise _ParallelPauseDefer()
+                        if self._pause(db, run):
+                            db.commit()
+                            raise Paused
+                        if retry_error is not None:
+                            raise retry_error
+                        check_next_batch(db, self.job, run)
+                if row:
+                    if row.state == "sent":
+                        raise uncertain()
+                    if (
+                        node_spec
+                        and row.attempts
+                        and row.attempts[-1].get("outcome") == "retry_validation"
+                    ):
+                        count_map_batch = False
+                    if validation_retry and row.state == "rejected":
+                        if any(
+                            a.get("budget_error")
+                            for a in row.attempts
+                            if a.get("version") == run.version
+                        ):
+                            with self._state_lock:
+                                self._budget_failed = "response"
+                            raise ResponseBudgetError("模型响应超过配置的字节上限")
+                        attempts = _version_attempts(row, run)
+                        if node_spec and row.attempts[-1].get("outcome") == "escalate_validation":
+                            if (
+                                not esc
+                                or self._run_escalation_count(db, run, limit=esc.stage2_run_cap + 1)
+                                > esc.stage2_run_cap
+                            ):
+                                raise invalid()
+                            count_map_batch = False
+                            dispatch = self._fallback_fields(
+                                esc, fallback_request, row.attempts[-1]
+                            )
+                        elif attempts >= 2:
+                            raise InvalidResponse("模型响应未通过校验")
+                        if attempts == 1:
+                            count_map_batch = False
+                else:
+                    row = BatchRecord(
+                        run_id=key[0],
+                        stage=stage,
+                        digest=key[2],
+                        inputs=inputs,
+                        ordinal=ordinal,
+                        attempts=[],
+                        **metadata,
+                    )
+                    db.add(row)
+                if (
+                    not dispatch
+                    and node_spec
+                    and stage == "repair"
+                    and metadata.get("role") == "primary"
+                    and esc
+                    and fallback_request is not None
+                    and fallback_fits
+                    and not any(a.get("version") == run.version for a in row.attempts)
+                    and self._run_escalation_count(db, run, limit=esc.stage2_run_cap)
+                    < esc.stage2_run_cap
+                ):
+                    count_map_batch = False
+                    dispatch = self._fallback_fields(
+                        esc, fallback_request, {"request": "direct_repair"}
+                    )
+                if count_map_batch:
+                    with self._state_lock:
+                        if self.remaining <= 0:
+                            raise BatchLimit
+                        self.remaining -= 1
+                row.state = "sent"
+                row.request_ids = ids
+                row.attempts = [
+                    *row.attempts,
+                    dict(
+                        job=self.job.job_id if self.job else None,
+                        generation=self.job.attempt if self.job else 0,
+                        version=run.version,
+                        request=token,
+                        count_map_batch=count_map_batch,
+                        fenced_dispatch=True,
+                        **dispatch,
+                    ),
+                ]
+        if cached_result is not None:
+            if validate_prior is not None:
+                try:
+                    validate_prior(cached_result)
+                except (TypeError, ValueError, KeyError, IndexError) as exc:
+                    raise invalid() from exc
+            return cached_result, False
+        return "escalate" if dispatch else None, count_map_batch
+
+    @staticmethod
+    def _fallback_fields(esc, request, parent):
+        return dict(
+            tier="escalation",
+            model=esc.model,
+            protocol=esc.protocol,
+            escalation_request_sha256=sha256(request).hexdigest(),
+            parent_request=parent["request"],
+            escalation_fingerprint=esc.config_fingerprint,
+            input_upper=len(request),
+            output_reserved=esc.window.output_reserve,
+        )
+
+    def _validate_tiers(self, db, run, row, esc, request):
+        _validate_record_receipts(
+            db, run, row.stage, row.digest, row.state, row.request_ids, row.attempts
+        )
+        parent = None
+        versions = set()
+        for index, attempt in enumerate(row.attempts):
+            if parent:
+                if not esc or request is None:
+                    raise invalid()
+                expected = self._fallback_fields(esc, request, parent)
+                if (
+                    not expected.items() <= attempt.items()
+                    or attempt.get("count_map_batch") is not False
+                    or attempt.get("version") in versions
+                ):
+                    raise invalid()
+                versions.add(attempt.get("version"))
+                parent = None
+            elif (
+                attempt.get("tier") == "escalation"
+                and row.stage == "repair"
+                and attempt.get("parent_request") == "direct_repair"
+            ):
+                if not esc or request is None:
+                    raise invalid()
+                expected = self._fallback_fields(esc, request, {"request": "direct_repair"})
+                if (
+                    not expected.items() <= attempt.items()
+                    or attempt.get("count_map_batch") is not False
+                    or attempt.get("version") in versions
+                ):
+                    raise invalid()
+                versions.add(attempt.get("version"))
+            if attempt.get("outcome") == "escalate_validation":
+                if (
+                    not esc
+                    or request is None
+                    or index == 0
+                    or (
+                        row.attempts[index - 1].get("outcome") != "retry_validation"
+                        and sum(
+                            1
+                            for a in row.attempts[: index + 1]
+                            if a.get("version") == attempt.get("version")
+                            and not a.get("reconciled")
+                            and not a.get("budget_error")
+                        )
+                        < planning.MAX_VALIDATION_ATTEMPTS_PER_NODE
+                    )
+                    or attempt.get("escalation_model") != esc.model
+                    or attempt.get("escalation_fingerprint") != esc.config_fingerprint
+                    or attempt.get("version") in versions
+                ):
+                    raise invalid()
+                parent = attempt
+
+    def _abort_unsent(
+        self,
+        key,
+        token,
+        *,
+        count_map_batch=False,
+        validation_retry=False,
+        mark_budget_failed=True,
+    ):
+        if not validation_retry:
+            self.calls.active_key = None
+        with self.factory.begin() as db:
+            run = self.lock(db)
+            if mark_budget_failed:
+                with self._state_lock:
+                    self._budget_failed = self._budget_failed or "pre_dispatch"
+            row = db.get(BatchRecord, key)
+            if not row or row.state != "sent" or not row.attempts:
+                return
+            if row.attempts[-1]["request"] != token:
+                return
+            row.state = (
+                "rejected"
+                if validation_retry
+                and (
+                    row.attempts[-1].get("tier") == "escalation"
+                    or _version_attempts(row, run) > 1
+                    or (
+                        len(row.attempts) > 1
+                        and row.attempts[-2].get("outcome") == "retry_validation"
+                    )
                 )
-                db.add(row)
-            if stage == "map":
-                if self.remaining <= 0:
-                    raise BatchLimit
-                self.remaining -= 1
-            row.state = "sent"
-            token = uuid4().hex
-            row.attempts = [
-                *row.attempts,
-                dict(
-                    job=self.job.job_id if self.job else None,
-                    generation=self.job.attempt if self.job else 0,
-                    version=run.version,
-                    request=token,
-                ),
-            ]
-            self.active = (key, token)
-            self.calls.token = token
-        return None
+                else "retry"
+            )
+            row.attempts = row.attempts[:-1]
+            row.request_ids = _restored_unsent_request_ids(
+                run.run_id, row.stage, row.state, row.attempts
+            )
+            if mark_budget_failed:
+                row.usage = {**(row.usage or {}), "pre_dispatch_budget_version": run.version}
+            if count_map_batch:
+                with self._state_lock:
+                    self.remaining += 1
 
     def complete(self, result, *, valid):
-        key, token = self.active
+        self.calls.active_key = None
+        self._complete(*self.active, result, valid=valid, pause=True)
+        self.active = None
+
+    def _complete(
+        self,
+        key,
+        token,
+        result,
+        *,
+        valid,
+        pause,
+        allow_retry=True,
+        grounded=None,
+        error_reason=None,
+        metrics=None,
+        node_spec=None,
+        capacity_reason=None,
+        sensitive=False,
+        fallback_fits=True,
+    ):
+        from .synthesis_worker import (
+            Paused,
+            check_guard_lease,
+            pause_requested,
+        )
+
         self.calls.check()
         with self.factory.begin() as db:
             run = self.lock(db)
+            with self.calls._usage_lock:
+                usage = dict(self.calls.usage)
             row = db.get(BatchRecord, key)
             if row.state != "sent" or row.attempts[-1]["request"] != token:
                 raise invalid()
             row.state = "verified" if valid else "rejected"
+            with self._state_lock:
+                if not valid and not allow_retry:
+                    self._budget_failed = "response"
+                budget_failed = self._budget_failed
+            attempt_patch = {}
+            outcome = None
+            exhausted = (
+                node_spec
+                and not valid
+                and allow_retry
+                and (
+                    capacity_reason
+                    or row.attempts[-1].get("tier") == "escalation"
+                    or (
+                        len(row.attempts) > 1
+                        and row.attempts[-2].get("outcome") == "retry_validation"
+                    )
+                    or _version_attempts(row, run) >= planning.MAX_VALIDATION_ATTEMPTS_PER_NODE
+                )
+            )
+            esc = self.calls.policy.escalation if exhausted else None
+            escalate = bool(
+                esc
+                and fallback_fits
+                and capacity_reason is None
+                and not sensitive
+                and error_reason not in {"physical_leak", "sensitive_content"}
+                and not budget_failed
+                and row.role == "primary"
+                and row.stage in {"extract", "repair"}
+                and not any(
+                    a.get("tier") == "escalation" and a.get("version") == run.version
+                    for a in row.attempts
+                )
+                and self._run_escalation_count(db, run, limit=esc.stage2_run_cap)
+                < esc.stage2_run_cap
+            )
+            if escalate:
+                attempt_patch.update(
+                    outcome="escalate_validation",
+                    escalation_model=esc.model,
+                    escalation_fingerprint=esc.config_fingerprint,
+                )
+            elif exhausted:
+                children = node_spec.split_children
+                reason = capacity_reason or "invalid_response"
+                outcome = CallOutcome(
+                    "split" if children else "terminal_invalid",
+                    reason=reason,
+                    node_digest=node_spec.node_digest,
+                    children=children,
+                )
+                attempt_patch.update(
+                    outcome=outcome.kind, reason=reason, node_digest=outcome.node_digest
+                )
+                if children:
+                    attempt_patch["children"] = list(children)
+            elif node_spec and not valid and allow_retry:
+                attempt_patch["outcome"] = "retry_validation"
+            if metrics:
+                attempt_patch["usage"] = dict(metrics)
+            if not valid and error_reason is not None:
+                attempt_patch["error_reason"] = error_reason
+            if not valid and not allow_retry:
+                attempt_patch["budget_error"] = True
+            if grounded:
+                attempt_patch["restricted_identifiers"] = sorted(
+                    value
+                    for value in grounded
+                    if not self.calls.policy.escalation or self.calls.policy.key not in value
+                )
+            if attempt_patch:
+                row.attempts = [*row.attempts[:-1], {**row.attempts[-1], **attempt_patch}]
             row.result = result if valid else {}
             row.checksum = digest(row.result)
-            run.usage = row.usage = self.calls.usage
-            paused = False
+            run.usage = row.usage = usage
+            pause_pending = bool(self.job and pause_requested(db, run))
+            paused = pause and pause_pending and self._pause(db, run)
+            can_retry = (
+                not valid
+                and allow_retry
+                and not budget_failed
+                and not paused
+                and not pause_pending
+                and _version_attempts(row, run) == 1
+            )
             if self.job:
-                from .synthesis_worker import Paused, pause_at_checkpoint
-
-                paused = pause_at_checkpoint(db, self.job, run)
-        self.active = None
+                db.flush()
+                check_guard_lease(db, self.job)
+        if valid or (outcome and outcome.kind == "split"):
+            with self._state_lock:
+                self.progressed = True
         if paused:
             raise Paused
+        if escalate:
+            return False if pause_pending else "escalate"
+        return outcome or can_retry
+
+    def run_node(self, spec: NodeCallSpec, *, _parallel=False) -> CallOutcome:
+        result = self.run_call(**spec.call, node_spec=spec, _parallel=_parallel)
+        if isinstance(result, CallOutcome):
+            return result
+        answer, cached = result
+        return CallOutcome("verified", result=answer, cached=cached, node_digest=spec.node_digest)
+
+    def run_call(
+        self,
+        stage,
+        request_bytes,
+        inputs,
+        *,
+        model_spec,
+        group_digest="",
+        candidate_digest="",
+        protocol_version="semantic_v2",
+        role="",
+        repair_round=0,
+        count_map_batch=False,
+        validate=None,
+        validate_cached=None,
+        can_inherit: Callable[[dict], bool] | None = None,
+        grounded_collector=None,
+        _parallel=False,
+        node_spec=None,
+    ):
+        run = self.calls.run
+        self.calls.preflight_request(model_spec, stage, request_bytes)
+        metadata = dict(
+            group_digest=group_digest,
+            candidate_digest=candidate_digest,
+            protocol_version=protocol_version,
+            role=role,
+            repair_round=repair_round,
+        )
+        key = (
+            run.run_id,
+            stage,
+            digest(
+                [
+                    run.frozen,
+                    self.config,
+                    stage,
+                    protocol_version,
+                    role,
+                    repair_round,
+                    group_digest,
+                    candidate_digest,
+                    sha256(request_bytes).hexdigest(),
+                    *(
+                        [node_spec.node_digest]
+                        if node_spec and (node_spec.node.path or "planner" in self.config)
+                        else []
+                    ),
+                ]
+            ),
+        )
+
+        fallback_request = None
+        fallback_fits = False
+        esc = self.calls.policy.escalation if node_spec else None
+        if esc and esc.stage2_run_cap and role == "primary" and stage in {"extract", "repair"}:
+            info = llm_protocol.inspect_request("openai_chat", request_bytes)
+            fallback_request = esc.prepare(
+                info["system_prompt"], info["user_content"], esc.window.output_reserve
+            ).body_bytes
+            try:
+                esc.window.check_synthesis(fallback_request)
+                fallback_fits = True
+            except BudgetError:
+                fallback_fits = False
+        retry_error = None
+        while True:
+            token = uuid4().hex
+            req_id = request_id(run.run_id, token, stage)
+            admit = call_admitter(
+                run=run,
+                job=self.job,
+                key=key,
+                token=token,
+                req_id=req_id,
+                settings=self.calls.settings,
+                check_pause=True,
+                policy=self.calls.policy,
+                check_policy=self.calls.check_policy,
+            )
+            validate_prior = (
+                validate_cached
+                if validate_cached is not None
+                else (
+                    (lambda ans: validate(ans, set()))
+                    if grounded_collector is not None
+                    else validate
+                )
+                if validate is not None
+                else None
+            )
+            cached, count_map_batch = self._begin(
+                key,
+                inputs,
+                token,
+                [req_id],
+                count_map_batch,
+                validation_retry=True,
+                retry_error=retry_error,
+                _parallel=_parallel,
+                validate_prior=validate_prior,
+                can_inherit=can_inherit,
+                node_spec=node_spec,
+                fallback_request=fallback_request,
+                fallback_fits=fallback_fits,
+                **metadata,
+            )
+            dispatch = cached == "escalate" and esc is not None
+            if isinstance(cached, CallOutcome):
+                return cached
+            if cached is not None and not dispatch:
+                return cached, True
+            received = False
+            metrics = {}
+            attempt_grounded = set()
+            options = {"escalation": esc} if dispatch else {}
+            if node_spec:
+                options["split_capacity"] = True
+                if node_spec.harvest:
+                    options["harvest"] = lambda answer, found=attempt_grounded: found.update(
+                        node_spec.harvest(answer)
+                    )
+            from .synthesis_worker import Paused
+
+            try:
+                result, received = self.calls.invoke_request(
+                    model_spec,
+                    stage,
+                    fallback_request if dispatch else request_bytes,
+                    key=req_id,
+                    batches=int(count_map_batch),
+                    admit=admit,
+                    metrics=metrics,
+                    **options,
+                )
+                if validate:
+                    if grounded_collector is not None:
+                        validated = validate(result, attempt_grounded)
+                    else:
+                        validated = validate(result)
+                    if validated is not None:
+                        result = validated
+            except _AdmitPauseRequested:
+                self._abort_unsent(
+                    key,
+                    token,
+                    count_map_batch=count_map_batch,
+                    validation_retry=True,
+                    mark_budget_failed=False,
+                )
+                if _parallel:
+                    if retry_error is not None:
+                        raise _ParallelValidationFailure(retry_error) from retry_error
+                    raise _ParallelPauseDefer() from None
+                from .synthesis_worker import check_next_batch
+
+                with self.factory.begin() as db:
+                    live = self.lock(db)
+                    paused = self._pause(db, live)
+                    if not paused and retry_error is None:
+                        check_next_batch(db, self.job, live)
+                if paused:
+                    raise Paused from None
+                if retry_error is not None:
+                    raise retry_error from None
+                continue
+            except PreDispatchError:
+                self._abort_unsent(
+                    key, token, count_map_batch=count_map_batch, validation_retry=True
+                )
+                raise
+            except PreDispatchAppError as exc:
+                self._abort_unsent(
+                    key,
+                    token,
+                    count_map_batch=count_map_batch,
+                    validation_retry=True,
+                    mark_budget_failed=False,
+                )
+                raise exc.original from None
+            except (TypeError, ValueError, KeyError, IndexError, InvalidResponse) as exc:
+                if dispatch and received and node_spec.harvest:
+                    attempt_grounded.update(node_spec.harvest(result))
+                is_budget = isinstance(exc, BudgetError)
+                if attempt_grounded and grounded_collector is not None:
+                    grounded_collector(attempt_grounded)
+                if received or isinstance(exc, InvalidResponse):
+                    error_reason = classify_validation_error(exc)
+                    payload = dict(
+                        run_id=run.run_id,
+                        stage=stage,
+                        role=role,
+                        model=esc.model if dispatch else model_spec.model,
+                        error_reason=error_reason,
+                        **metrics,
+                    )
+                    logger.warning(
+                        "Semantic model attempt rejected %s",
+                        format_diagnostic_fields(payload),
+                        extra=payload,
+                    )
+                    can_retry = self._complete(
+                        key,
+                        token,
+                        {},
+                        valid=False,
+                        error_reason=error_reason,
+                        pause=not _parallel and not is_budget,
+                        allow_retry=not is_budget,
+                        grounded=attempt_grounded or None,
+                        metrics=metrics,
+                        node_spec=node_spec,
+                        sensitive=isinstance(exc, PolicyRejectionResponse),
+                        fallback_fits=fallback_fits,
+                        capacity_reason=exc.reason
+                        if isinstance(exc, OutputCapacityError)
+                        else None,
+                    )
+                    if isinstance(can_retry, CallOutcome):
+                        return can_retry
+                    if can_retry:
+                        retry_error = exc
+                        count_map_batch = False
+                        continue
+                    if _parallel and not is_budget:
+                        raise _ParallelValidationFailure(exc) from exc
+                raise
+            if attempt_grounded and grounded_collector is not None:
+                grounded_collector(attempt_grounded)
+            self._complete(
+                key,
+                token,
+                result,
+                valid=True,
+                pause=not _parallel,
+                grounded=attempt_grounded or None,
+                metrics=metrics,
+            )
+            return result, False
+
+    def run_nodes_parallel(self, specs: list[NodeCallSpec]) -> list[CallOutcome]:
+        return self._wave([dict(spec=s) for s in specs], self.run_node)
+
+    def run_calls_parallel(self, specs):
+        return self._wave(specs, self.run_call)
+
+    def _wave(self, specs, invoke):
+        if len(specs) <= 1:
+            return [invoke(**spec) for spec in specs]
+        workers = min(len(specs), max(1, getattr(self, "max_parallel", 2)))
+        if workers <= 1:
+            return [invoke(**spec) for spec in specs]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(invoke, **spec, _parallel=True) for spec in specs]
+        results = []
+        validation_error = None
+        pause_deferred = False
+        fatal_errors = []
+        for future in futures:
+            error = future.exception()
+            if error is None:
+                results.append(future.result())
+            elif isinstance(error, _ParallelPauseDefer):
+                pause_deferred = True
+            elif isinstance(error, _ParallelValidationFailure):
+                if validation_error is None:
+                    validation_error = error.original
+            else:
+                fatal_errors.append(error)
+        if fatal_errors:
+            for error in fatal_errors:
+                if isinstance(error, AppError) and error.code != "SYNTHESIS_USAGE_UNCERTAIN":
+                    raise error
+            for kind in (ResponseBudgetError, BudgetError, TimeoutError, AppError):
+                for error in fatal_errors:
+                    if isinstance(error, kind):
+                        raise error
+            raise fatal_errors[0]
+        if self.job:
+            from .synthesis_worker import Paused
+
+            with self.factory.begin() as db:
+                paused = self._pause(db, self.lock(db))
+            if paused:
+                raise Paused
+        if pause_deferred:
+            raise uncertain()
+        if validation_error is not None:
+            raise validation_error
+        return results
 
     def extract(self, batch, extract):
+        self.calls.preflight_request(self.calls.models[0], "map", batch.generate)
+        self.calls.preflight_request(self.calls.models[1], "verify", batch.verify)
         cached = self.begin("map", [batch.generate, batch.verify], [s["id"] for s in batch.sources])
         if cached is not None:
             return {k: [parse_statement(v) for v in values] for k, values in cached.items()}, {}
         try:
             rules, issues = extract(batch, self.calls.run.target, self.calls)
-        except (TypeError, ValueError, KeyError, IndexError):
+        except PreDispatchError:
+            if not self.calls.dispatched:
+                self._abort_unsent(*self.active, count_map_batch=True)
+                self.active = None
+            raise
+        except PreDispatchAppError as exc:
+            if not self.calls.dispatched:
+                self._abort_unsent(*self.active, count_map_batch=True, mark_budget_failed=False)
+                self.active = None
+            raise exc.original from None
+        except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
             if self.calls.received:
                 self.complete({}, valid=False)
             raise
+        finally:
+            self.calls.active_key = None
         data = {k: [v.model_dump() for v in values] for k, values in rules.items()}
         self.complete(data, valid=not issues)
         return rules, issues
@@ -277,11 +2081,28 @@ class Journal:
     def reduce(self, stage, request):
         import json
 
+        self.calls.preflight_request(self.calls.models[0], stage, request)
         keys = list(json.loads(json.loads(request)["messages"][1]["content"])["rules"])
         cached = self.begin(stage, [request], keys)
         if cached is not None:
             return cached
-        result = self.calls(stage, request)
+        try:
+            result = self.calls(stage, request)
+        except PreDispatchError:
+            self._abort_unsent(*self.active)
+            self.active = None
+            raise
+        except PreDispatchAppError as exc:
+            if not self.calls.dispatched:
+                self._abort_unsent(*self.active, mark_budget_failed=False)
+                self.active = None
+            raise exc.original from None
+        except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
+            if self.calls.received:
+                self.complete({}, valid=False)
+            raise
+        finally:
+            self.calls.active_key = None
         self.complete(result, valid=result == {"review": []})
         return result
 

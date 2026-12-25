@@ -8012,7 +8012,7 @@ export interface components {
              * @default UNRESOLVED
              * @enum {string}
              */
-            status: "RESOLVED" | "CONFLICTED" | "UNRESOLVED" | "BUDGET_EXHAUSTED" | "SOURCE_UNAVAILABLE";
+            status: "RESOLVED" | "CONFLICTED" | "UNRESOLVED" | "BUDGET_EXHAUSTED" | "SOURCE_UNAVAILABLE" | "QUARANTINED";
             /**
              * Target Ref
              * @default
@@ -8320,6 +8320,16 @@ export interface components {
          * @description Deployment-provided background model limits, independent of editable SK settings.
          */
         PlatformModelBudgetData: {
+            /** Audit Input Limit */
+            audit_input_limit?: number | null;
+            /** Audit Output */
+            audit_output?: number | null;
+            /** Audit Output Reserve */
+            audit_output_reserve?: number | null;
+            /** Audit Response Bytes */
+            audit_response_bytes?: number | null;
+            /** Audit Target Input */
+            audit_target_input?: number | null;
             /**
              * Count Method
              * @constant
@@ -8368,8 +8378,11 @@ export interface components {
             masked_key?: string | null;
             /** Model Budgets */
             model_budgets: components["schemas"]["PlatformModelBudgetData"][];
+            /** Secondary Verify Model */
+            secondary_verify_model: string;
             /** Updated At Utc */
             updated_at_utc: string;
+            verification_policy: components["schemas"]["VerificationPolicyData"];
             /** Version */
             version: number;
         };
@@ -10024,6 +10037,16 @@ export interface components {
             merge_rate: number | null;
             /** Merged */
             merged: number;
+            /**
+             * Quarantined Count
+             * @default 0
+             */
+            quarantined_count: number;
+            /**
+             * Quarantined Statements
+             * @default 0
+             */
+            quarantined_statements: number;
             /** Raw Mentions */
             raw_mentions: number;
             /** Recovery */
@@ -10058,7 +10081,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
+            status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "QUARANTINED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
         };
         /** SynthesisEvidencePage */
         SynthesisEvidencePage: {
@@ -10109,7 +10132,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
+            status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "QUARANTINED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
             /** Target Ref */
             target_ref?: string | null;
         };
@@ -10456,6 +10479,11 @@ export interface components {
             /** Expected Version */
             expected_version?: number | null;
             /**
+             * Secondary Verify Model
+             * @default
+             */
+            secondary_verify_model: string;
+            /**
              * Secret Action
              * @default keep
              * @enum {string}
@@ -10637,6 +10665,33 @@ export interface components {
             plan_summary: components["schemas"]["PlanSummary"];
             /** Valid */
             valid: boolean;
+        };
+        /** VerificationPolicyData */
+        VerificationPolicyData: {
+            /** Blockers */
+            blockers: string[];
+            /** Independent Verifier Count */
+            independent_verifier_count: number;
+            /** Policy Digest */
+            policy_digest: string;
+            /** Primary Model */
+            primary_model: string;
+            /** Quorum Required */
+            quorum_required: number;
+            /** Semantic V2 Ready */
+            semantic_v2_ready: boolean;
+            /**
+             * Stage1 Protocol
+             * @enum {string}
+             */
+            stage1_protocol: "legacy" | "semantic_v2";
+            /**
+             * Stage2 Protocol
+             * @enum {string}
+             */
+            stage2_protocol: "legacy" | "semantic_v2";
+            /** Verifier Models */
+            verifier_models: string[];
         };
         /**
          * VerifiedMcpServiceAccount
@@ -10927,6 +10982,11 @@ export interface components {
             parser_warnings?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * Partial Quarantine
+             * @default false
+             */
+            partial_quarantine: boolean;
             /** Pending Verification Items */
             pending_verification_items?: {
                 [key: string]: unknown;
@@ -10935,6 +10995,15 @@ export interface components {
             project_id: string;
             /** Published Version Id */
             published_version_id?: string | null;
+            /**
+             * Quarantined Count
+             * @default 0
+             */
+            quarantined_count: number;
+            /** Quarantined Sources */
+            quarantined_sources?: {
+                [key: string]: unknown;
+            }[];
             /**
              * Requires Human Review
              * @default true
@@ -10995,10 +11064,24 @@ export interface components {
              * @enum {string}
              */
             migration_status: "synced" | "migrating" | "verify_warning" | "pending" | "failed";
+            /**
+             * Partial Quarantine
+             * @default false
+             */
+            partial_quarantine: boolean;
             /** Project Id */
             project_id: string;
             /** Published Version Id */
             published_version_id?: string | null;
+            /**
+             * Quarantined Count
+             * @default 0
+             */
+            quarantined_count: number;
+            /** Quarantined Sources */
+            quarantined_sources?: {
+                [key: string]: unknown;
+            }[];
             /** Title */
             title: string;
             /** Updated At Utc */
@@ -11054,8 +11137,22 @@ export interface components {
             legacy_baseline: boolean;
             /** Outstanding Call Id */
             outstanding_call_id?: string | null;
+            /**
+             * Partial Quarantine
+             * @default false
+             */
+            partial_quarantine: boolean;
             /** Project Id */
             project_id: string;
+            /**
+             * Quarantined Count
+             * @default 0
+             */
+            quarantined_count: number;
+            /** Quarantined Sources */
+            quarantined_sources?: {
+                [key: string]: unknown;
+            }[];
             /**
              * Requires Human Review
              * @default true
@@ -15061,7 +15158,7 @@ export interface operations {
     list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get: {
         parameters: {
             query?: {
-                status?: ("PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED") | null;
+                status?: ("PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "QUARANTINED" | "CONFLICTED" | "EXCLUDED" | "FAILED") | null;
                 page?: number;
                 page_size?: number;
                 expected_version?: number | null;

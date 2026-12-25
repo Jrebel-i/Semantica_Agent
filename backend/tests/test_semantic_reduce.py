@@ -167,6 +167,158 @@ def test_formula_dependency_requires_covered_interval_and_verified_context(formu
     assert reduce({"formula": [rule], "verified": [covered]})[1] == {}
 
 
+@pytest.mark.parametrize(
+    "formula", ["SUM(za.ax)", "净额 = SUM(za.ax)", "SUM(za.ax)/NULLIF(SUM(zb.bx),0)"]
+)
+def test_verified_sql_operands_need_no_business_definition(formula):
+    r = claim(statement_type="formula", formula=formula, assertion=formula)
+    assert reduce({"s": [r]}) == ({semantic_fingerprint(r): r}, {})
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "za.ax+1",
+        "AGG(za.ax)",
+        "其他 = SUM(za.ax)",
+        "SUM(za.ax)+${甲}",
+        "SUM(ax) /* ${甲} */",
+        "${未闭合",
+        "${ }",
+        "SUM(CASE WHEN ax = '${甲}' THEN bx ELSE 0 END)",
+    ],
+)
+def test_dotted_or_explicit_unverified_dependencies_still_block(formula):
+    assert "s" in reduce({"s": [claim(statement_type="formula", formula=formula)]})[1]
+
+
+@pytest.mark.parametrize(
+    "rhs",
+    [
+        "a . b + 1",
+        "a..b + 1",
+        "AGG(a . b)",
+        "a．b + 1",
+        "a．．b + 1",
+        "AGG(a．b)",
+        "a1.2 * x",
+        "a1．2 * x",
+        "a1 .2 * x",
+        "a .25 * x",
+        "1 .25 * x",
+        "(a) .25 * x",
+        "[a] .25 * x",
+        "a[1] .25 * x",
+        "x * .25 [a]",
+        "x * .25 a",
+        "x * (.25) a",
+        "x * (.25) [a]",
+        "x * .25 THEN",
+        "x * 25 THEN",
+        "x * 25 [a]",
+        "x * 2 ** 3",
+        "x * .25 + END",
+        "x * .25 # THEN",
+        "x * 25 + WITH",
+        "x * 25 + EXCEPT",
+        "x * 25 + INTERVAL",
+        "x * 25 + 1e999",
+        "x * 25 + (x)()",
+        "x * 25 + 1/0",
+        "x * 25 + 0/0",
+        "x * 25 + 损坏(x,)",
+        "x * 25 + 1e9_9",
+        "x * 25 + WITH(x)",
+        "x * 25 + 1/(0^2)",
+        "x * 25 + 损坏(α)",
+        "x * 25 + 1/((1e100) % 3)",
+        "x * 25 + 1/((1e30+1)-1e30-1)",
+        "x * 25 + 1/((1000000000000000000000000000001)-1000000000000000000000000000000-1)",
+        "x * 25 + 1/(9007199254740993.0-9007199254740992-1)",
+        "x * 25 + 1/(0.10000000000000001*100000000000000000-10000000000000001)",
+        "x * 25 + 1/" + "+" * 1100 + "1",
+        "x * 25 + " + "1" + "0" * 309,
+        "x (.25)",
+        "1.2.3 * x",
+        "1.2e-3.4 * x",
+        ".a",
+        "a.",
+        "SUM(a . b)",
+    ],
+)
+def test_malformed_dotted_dependencies_block(rhs):
+    text = "订单金额 = " + rhs
+    r = claim(target="订单金额", statement_type="formula", formula=text, assertion=text)
+    assert "s" in reduce({"s": [r]})[1]
+
+
+@pytest.mark.parametrize(
+    "rhs",
+    [
+        "0.01 * x",
+        ".25 * x",
+        "x × .25",
+        "x ÷ .25",
+        "x − .25",
+        "1.2e-3 * x",
+        "1.5 * x / 100.0",
+        "SUM(a.col)",
+        "SUM(a.x) / NULLIF(SUM(b.y), 0)",
+        "SUM(CASE WHEN a.x = 'A..B' THEN a.y ELSE 0 END)",
+        "SUM(CASE WHEN a.x = '...' THEN a.y ELSE 0 END)",
+        "SUM(CASE WHEN a.x = '…' THEN a.y ELSE 0 END)",
+        "SUM(CASE WHEN a.x = 'Ａ..Ｂ' THEN a.y ELSE 0 END)",
+    ],
+)
+def test_decimal_and_verified_aggregate_dependencies_pass(rhs):
+    text = "订单金额 = " + rhs
+    r = claim(target="订单金额", statement_type="formula", formula=text, assertion=text)
+    assert not reduce({"s": [r]})[1]
+
+
+def test_wrapper_equivalence_keeps_origins_and_model_readback():
+    a = claim(
+        statement_type="formula", formula="SUM(za.ax)", assertion="| 汇总方式 | `SUM(za.ax)` |"
+    )
+    b = claim(statement_type="formula", formula="净额 = SUM(za.ax)", assertion="净额 = SUM(za.ax)")
+    pair = {"a": [a], "b": [b]}
+    assert reduce(pair, invoke=lambda *_: {"review": []}) == (
+        {semantic_fingerprint(r): r for r in (a, b)},
+        {},
+    )
+    assert set(reduce(pair, invoke=lambda *_: {"review": [semantic_fingerprint(a)]})[1]) == {"a"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(object="主体乙"),
+        dict(applicable_scope="范围乙"),
+        dict(grain="样本粒度乙"),
+        dict(conditions=["仅样本乙"]),
+        dict(exceptions=["不含样本乙"]),
+    ],
+)
+def test_explicit_reference_requires_all_definition_constraints(change):
+    formula = claim(statement_type="formula", formula="${样本甲} + 1")
+    dep = claim(target="样本甲", **change)
+    assert set(reduce({"f": [formula], "d": [dep]})[1]) == {"f"}
+
+
+def test_verified_rhs_does_not_suppress_dotted_business_target():
+    formula = claim(
+        target="sample.term", statement_type="formula", formula="sample.term = SUM(za.ax)"
+    )
+    assert set(reduce({"f": [formula]})[1]) == {"f"}
+
+
+def test_equivalent_wrappers_keep_numeric_conflicts():
+    sql = "SUM(CASE WHEN (ax > 3) AND (ax < 2) THEN bx ELSE 0 END)"
+    a = claim(statement_type="formula", formula=sql, assertion=f"| 汇总方式 | `{sql}` |")
+    b = claim(statement_type="formula", formula=sql, assertion=f"{a.target} = {sql}")
+    assert set(reduce({"a": [a], "b": [b]})[1]) == {"a", "b"}
+
+
 def test_model_can_only_request_readback_and_never_rewrite():
     a, b = claim(conditions=["会员"]), claim(conditions=["游客"])
     key = semantic_fingerprint(a)
@@ -177,6 +329,75 @@ def test_model_can_only_request_readback_and_never_rewrite():
     rules, blocked = reduce({"a": [a], "both": [a, b], "b": [b]}, invoke=flag)
     assert rules == {semantic_fingerprint(b): b}
     assert set(blocked) == {"a", "both"}
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("运费计入订单金额", "退款不计入订单金额"),
+        ("运费计入订单金额中", "退款不计入订单金额中"),
+        ("订单金额中税费排除", "税金计入"),
+    ],
+)
+def test_distinct_subjects_do_not_conflict(first, second):
+    def item(text, kind="definition"):
+        return claim(target="订单金额", statement_type=kind, assertion=text + "。")
+
+    for sources in (
+        {"a": [item(first + "，" + second)]},
+        {"a": [item(first)], "b": [item(second, "filter")]},
+    ):
+        rules, blocked = reduce(sources)
+        assert not blocked and len(rules) == len(sources)
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("退款计入订单金额", "订单金额中退款排除"),
+        ("退款计入订单金额中", "订单金额中退款排除"),
+        ("退款计入订单金额中", "在订单金额中退款排除"),
+        ("退款计入订单金额中", "在订单金额中退款不计入"),
+        ("退款计入订单金额中", "其中在订单金额中退款排除"),
+        ("退款计入订单金额中", "退款应从订单金额中排除"),
+        ("退款计入订单金额中", "但是退款应从订单金额中排除"),
+        ("退款计入订单金额中", "对于退款应从订单金额中排除"),
+        ("退款计入订单金额中", "退款不得计入订单金额"),
+        ("退款计入订单金额中", "退款不应该计入订单金额"),
+        ("订单金额按含税价计算", "订单金额不含税"),
+        ("订单金额按含税价计算", "订单金额不应当含税"),
+        ("订单金额按含税价计算", "订单金额不允许含税"),
+        ("订单金额按含税价计算", "订单金额不应当再含税"),
+        ("订单金额按含税价计算", "订单金额不得按含税价计算"),
+        ("订单金额按含税价计算", "订单金额不应再按含税价计算"),
+        ("订单金额按含税价计算", "订单金额不得采用含税价计算"),
+        ("订单金额按含税价计算", "订单金额不能使用含税价计算"),
+        ("退款计入订单金额中", "退款不得再计入订单金额"),
+        ("退款计入订单金额中", "退款不得被计入订单金额"),
+        ("退款被计入订单金额", "退款不得被计入订单金额"),
+        ("退款应被计入订单金额", "退款不得被计入订单金额"),
+        ("退款可以计入订单金额", "退款不得计入订单金额"),
+        ("退款可被计入订单金额", "退款不得被计入订单金额"),
+        ("退款计入订单金额", "退款严禁计入订单金额"),
+        ("退款能够计入订单金额", "退款不能够计入订单金额"),
+        ("退款计入订单金额", "退款不许计入订单金额"),
+        ("退款计入订单金额", "退款绝不计入订单金额"),
+        ("退款计入订单金额", "退款绝对不计入订单金额"),
+        ("退款计入订单金额", "退款坚决不计入订单金额"),
+        ("退款计入订单金额", "退款一概不计入订单金额"),
+        ("退款计入订单金额内", "退款在订单金额内排除"),
+        ("在订单金额中计入退款", "订单金额中退款排除"),
+        ("订单金额中退款计入", "退款不计入订单金额"),
+        ("订单金额中税费排除", "税费计入订单金额"),
+        ("订单金额中税费排除", "税费计入订单金额中"),
+    ],
+)
+def test_same_subject_conflicts_in_either_order(first, second):
+    a = claim(target="订单金额", assertion=first + "。")
+    b = claim(target="订单金额", statement_type="filter", assertion=second + "。")
+    assert set(reduce({"a": [a], "b": [b]})[1]) == {"a", "b"}
+    combined = claim(target="订单金额", assertion=f"{first}，{second}。")
+    assert set(reduce({"a": [combined]})[1]) == {"a"}
 
 
 def test_mixed_negative_clauses_do_not_hide_tax_basis():
@@ -191,6 +412,8 @@ def test_dependency_with_extra_unmet_conditions_does_not_confirm_a_formula():
     price = claim(target="票价", conditions=["渠道=线上"])
     calc = claim(statement_type="formula", formula="${票价} * 0.8")
     assert set(reduce({"definition": [price], "formula": [calc]})[1]) == {"formula"}
+    matched = claim(target="票价")
+    assert not reduce({"definition": [matched], "formula": [calc]})[1]
 
 
 def test_splitting_does_not_break_connected_periods_or_merge_disjoint_ones():
@@ -242,3 +465,18 @@ def test_disjoint_numeric_bounds_fail_within_and_across_rules():
     assert set(reduce({"a": [a], "b": [b]})[1]) == {"a", "b"}
     assert reduce({"a": [claim(conditions=["金额≥10", "金额<5"])]})[1]
     assert not reduce({"a": [claim(conditions=["金额≥10", "金额≤10"])]})[1]
+
+
+def test_configured_reduce_partition_allows_larger_connected_group():
+    sources = {str(i): [claim(conditions=[f"城市{i}"])] for i in range(32)}
+    expanded = ModelBudget(
+        window=262144,
+        output=65536,
+        margin=8192,
+        target_input=64000,
+        synthesis_output=16000,
+        synthesis_response_bytes=131072,
+        synthesis_reduce_bytes=48000,
+    )
+    rules, blocked = reduce(sources, window=expanded, invoke=lambda *_: {"review": []})
+    assert not blocked and len(rules) == 32

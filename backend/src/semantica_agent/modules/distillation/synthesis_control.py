@@ -15,7 +15,7 @@ from semantica_agent.modules.projects.models import Project
 
 from . import budget_ledger
 from . import evidence_ledger as ledger
-from .evidence_sources import iter_sources, reauthorize
+from .evidence_sources import read_one_source, reauthorize
 from .frozen_sources import freeze_sources
 
 
@@ -64,7 +64,7 @@ def _changed(run):
     )
 
 
-def _available(db, run):
+def budget_available(db, run):
     # S01 does not spend model quota. The dispatcher atomically reserves the
     # exact request later. Reject an already exhausted parent before enqueuing.
     for concept in ("", run.run_id):
@@ -76,11 +76,12 @@ def _available(db, run):
         try:
             budget_ledger._remaining([row], _utc_now())
         except TimeoutError:
-            raise _exhausted() from None
+            return False
         if row.usage["overruns"] or any(
             row.usage[k] >= row.limits[k] for k in budget_ledger._USAGE
         ):
-            raise _exhausted()
+            return False
+    return True
 
 
 def _exhausted():
@@ -101,10 +102,17 @@ def project_lock(db, pid, uid, *, locked=False):
 
 
 def _check(db, settings, pid, rid, uid, action, body):
+    from semantica_agent.modules.documents.snapshots import has_preloaded_evidence
+
     from .synthesis_locks import lock_run
     from .synthesis_records import Operation
 
-    run = lock_run(db, rid, pid=pid, preflight=action == "resume")
+    run = lock_run(
+        db,
+        rid,
+        pid=pid,
+        preflight=action == "resume" and not has_preloaded_evidence(db, pid),
+    )
     project_lock(db, pid, uid, locked=run is not None)
     if not run or run.frozen.get("project_id") != pid:
         raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
@@ -134,9 +142,11 @@ def _check(db, settings, pid, rid, uid, action, body):
     if (
         run.version != body.expected_version
         or action not in actions(visible_phase(db, run))
-        or (body.retry_uncertain and action != "resume")
+        or (body.retry_uncertain and action not in ("resume", "reanalyze"))
     ):
         raise _changed(run)
+    if action == "reanalyze" or (action == "resume" and not run.config):
+        ledger.require_new_verification_policy(settings)
     return run, None
 
 
@@ -153,12 +163,28 @@ def _latest(db, pid):
     return row
 
 
+def enqueue(db, run, user_id):
+    return submit_job_in_session(
+        db,
+        SubmitJobInput(
+            project_id=run.project_id,
+            kind="synthesis",
+            dedupe_key=f"{run.run_id}:{run.version}",
+            input_version=str(run.version),
+            payload=dict(run_id=run.run_id, version=run.version),
+        ),
+        user_id=user_id,
+    )
+
+
 def _transition(db, run, user_id, action, *, retry_uncertain=False):
     if action == "resume":
         from .synthesis_records import reconcile
 
         reconcile(db, run, ack=retry_uncertain)
-        _available(db, run)
+        if not budget_available(db, run):
+            raise _exhausted()
+        run.continuation_count = 0
     if run.phase == "queued":
         from .synthesis_worker import active_batch_job, cancel
 
@@ -178,18 +204,7 @@ def _transition(db, run, user_id, action, *, retry_uncertain=False):
         run.phase = "paused" if action == "pause" else "cancelled"
     else:
         run.phase = "queued"
-        job = submit_job_in_session(
-            db,
-            SubmitJobInput(
-                project_id=run.project_id,
-                kind="synthesis",
-                dedupe_key=f"{run.run_id}:{run.version}",
-                input_version=str(run.version),
-                payload=dict(run_id=run.run_id, version=run.version),
-            ),
-            user_id=user_id,
-        )
-        job_id = job.job_id
+        job_id = enqueue(db, run, user_id).job_id
     return SynthesisControlResult(
         synthesis_run_id=run.run_id,
         version=run.version,
@@ -234,7 +249,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
         elif first:
             from .evidence_identity import evidence_fingerprint
 
-            sources = iter_sources(
+            source = read_one_source(
                 engine,
                 settings,
                 user_id=user_id,
@@ -242,19 +257,32 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
                 target=original.target,
                 mention_ids={m["mention_id"] for m in first.mentions},
             )
-            source = next(sources, None)
             if not source or evidence_fingerprint(source[1], source[2]) != first.fingerprint:
                 raise ledger.invalid()
+    preloaded = None
+    if action in ("resume", "reanalyze") and engine.dialect.name == "sqlite":
+        from semantica_agent.modules.documents.snapshots import capture_preloaded_evidence
+
+        from .synthesis_records import preload_registered_call
+
+        with factory() as pre_db:
+            preload_registered_call(pre_db, run=original)
+            preloaded = capture_preloaded_evidence(pre_db)
     with factory.begin() as db:
         if db.get_bind().dialect.name == "sqlite":
+            from semantica_agent.modules.documents.snapshots import bind_preloaded_evidence
+
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            bind_preloaded_evidence(db, preloaded)
         run, replay = _check(db, *args)
         if replay:
             return replay
         if action == "reanalyze":
+            from .synthesis_records import reconcile
             from .synthesis_tasks import register_reanalysis
 
             reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
+            reconcile(db, run, ack=body.retry_uncertain)
             previous = run
             previous.version += 1
             previous.updated_at = _utc_now()
@@ -273,6 +301,10 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
             run.revision = previous.revision
             register_reanalysis(db, run)
         result = _transition(db, run, user_id, action, retry_uncertain=body.retry_uncertain)
+        if action == "cancel":
+            from .synthesis_worker import on_terminal
+
+            on_terminal(db, run, settings, user_id, inline_worker=False)
         db.add(
             Operation(
                 id=uuid4().hex,

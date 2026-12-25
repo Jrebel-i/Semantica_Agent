@@ -97,3 +97,113 @@ def test_unknown_model_usage_keeps_reserved_amount_and_blocks_replay():
     with attempt.tool(1):
         pass
     assert store.items["job/tool/1"]["settled"] == dict(input_tokens=0, output_tokens=0)
+
+
+def test_opt_in_synthesis_profile_preserves_legacy_version_and_validates_bounds():
+    import hashlib
+
+    legacy = ModelBudget(window=200000, output=32000, margin=1000)
+    expected_legacy = hashlib.sha256(
+        b"s16-v1:utf8_bytes:40000:8000:"
+        b'{"window":200000,"output":32000,"margin":1000,"target_input":40000}'
+    ).hexdigest()
+    assert legacy.version == expected_legacy
+    assert not legacy.configured_synthesis
+    assert legacy.response_byte_limit == 65_536
+    assert legacy.reduce_payload_limit == 12_000
+
+    configured = ModelBudget(
+        window=262144,
+        output=65536,
+        margin=8192,
+        target_input=64000,
+        synthesis_output=16000,
+        synthesis_response_bytes=131072,
+        synthesis_reduce_bytes=48000,
+    )
+    assert configured.configured_synthesis
+    assert configured.output_reserve == 16000
+    assert configured.response_byte_limit == 131072
+    assert configured.reduce_payload_limit == 48000
+    assert configured.input_limit == 64000
+    assert (
+        configured.version
+        == hashlib.sha256(
+            b"s16-v2:utf8_bytes:64000:16000:131072:48000:"
+            b'{"window":262144,"output":65536,"margin":8192,"target_input":64000,'
+            b'"synthesis_output":16000,"synthesis_response_bytes":131072,"synthesis_reduce_bytes":48000}'
+        ).hexdigest()
+    )
+    assert not configured.configured_audit
+    assert configured.audit_output_reserve == 16000
+    assert configured.audit_response_byte_limit == 131072
+    audit = ModelBudget(
+        **configured.model_dump(exclude_none=True),
+        audit_output=1024,
+        audit_response_bytes=12000,
+        audit_target_input=9000,
+    )
+    assert audit.configured_audit and audit.audit_input_limit == 9000
+    assert (
+        audit.version
+        == hashlib.sha256(
+            (
+                "s16-v3:utf8_bytes:64000:16000:131072:48000:9000:1024:12000:"
+                + audit.model_dump_json(exclude={"omit_temperature"})
+            ).encode()
+        ).hexdigest()
+    )
+    assert (
+        ModelBudget(window=4000, output=3000, margin=500, audit_output=1000).audit_input_limit
+        == 2500
+    )
+    for change in (
+        dict(audit_output=32001),
+        dict(output=500, audit_output=501),
+        dict(audit_response_bytes=1048577),
+        dict(audit_target_input=64001),
+    ):
+        with pytest.raises(ValueError):
+            ModelBudget(**(dict(window=90000, output=40000, margin=1000) | change))
+
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=8000, margin=1000, synthesis_output=16000)
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=65536, margin=1000, synthesis_output=32001)
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=65536, margin=1000, synthesis_response_bytes=1_048_577)
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=65536, margin=1000, synthesis_reduce_bytes=64_001)
+
+
+def test_omit_temperature_budget_and_serialization():
+    import json
+
+    from semantica_agent.modules.distillation import synthesis
+    from semantica_agent.modules.documents.migrator import (
+        serialize_request,
+        serialize_semantic_request,
+    )
+
+    base = ModelBudget(window=200000, output=32000, margin=8192)
+    omitted = ModelBudget(window=200000, output=32000, margin=8192, omit_temperature=True)
+    assert base.version != omitted.version
+
+    s1_base = json.loads(
+        serialize_semantic_request(
+            model="model-a", budget=base, system_prompt="sys", payload={"k": 1}
+        )
+    )
+    s1_omitted = json.loads(
+        serialize_semantic_request(
+            model="model-a", budget=omitted, system_prompt="sys", payload={"k": 1}
+        )
+    )
+    assert s1_base["temperature"] == 0 and "temperature" not in s1_omitted
+
+    legacy_omitted = json.loads(serialize_request("generate", "model-a", omitted, lines=[]))
+    assert "temperature" not in legacy_omitted
+
+    s2_base = json.loads(synthesis.serialize(base, "model-a", "sys", {"k": 1}))
+    s2_omitted = json.loads(synthesis.serialize(omitted, "model-a", "sys", {"k": 1}))
+    assert s2_base["temperature"] == 0 and "temperature" not in s2_omitted

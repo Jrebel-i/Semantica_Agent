@@ -568,6 +568,75 @@ def test_http_infra_health_checker_live_probes() -> None:
         thread.join(timeout=2)
 
 
+def test_platform_slots_preserve_omissions_and_serialize_updates(migrated_settings_factory):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    settings, _ = migrated_settings_factory()
+    admin = _seed_user(settings, user_id="ops", username="ops", role_id="admin")
+    url = "/api/v1/admin/platform-sk"
+    slots = dict(
+        default_distill_model="primary",
+        default_verify_model="first",
+        secondary_verify_model="second",
+    )
+    with TestClient(create_app(settings), headers=admin) as client:
+        assert client.put(url, json=slots).status_code == 200
+        saved = client.put(url, json={}).json()["data"]
+        for field, value in slots.items():
+            assert saved[field] == value
+            assert client.put(url, json={field: None}).status_code == 422
+        assert saved["verification_policy"]["independent_verifier_count"] == 2
+        for change in [
+            dict(default_verify_model=" "),
+            dict(default_verify_model="primary"),
+            dict(secondary_verify_model=" first "),
+            dict(default_distill_model="second"),
+        ]:
+            response = client.put(url, json=change)
+            assert response.status_code == 422 and response.json()["code"] == "VALIDATION_ERROR"
+        gate = Barrier(2)
+
+        def update(name):
+            gate.wait(timeout=10)
+            return client.put(
+                url, json=dict(expected_version=saved["version"], secondary_verify_model=name)
+            )
+
+        with ThreadPoolExecutor(2) as pool:
+            responses = list(pool.map(update, ["left", "right"]))
+        assert sorted((r.status_code, r.json()["code"]) for r in responses) == [
+            (200, "OK"),
+            (409, "CONFIG_VERSION_CONFLICT"),
+        ]
+        for field in reversed(slots):
+            assert client.put(url, json={field: ""}).json()["data"][field] == ""
+
+
+def test_omitted_base_url_preserves_non_default_approved_gateway(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    settings, _ = migrated_settings_factory()
+    alt_gateway = "https://alt-gateway.internal.corp/v1"
+    settings = settings.model_copy(
+        update={"approved_litellm_base_urls": f"{settings.default_litellm_base_url},{alt_gateway}"}
+    )
+    admin = _seed_user(settings, user_id="ops-gw", username="ops-gw", role_id="admin")
+    url = "/api/v1/admin/platform-sk"
+    with TestClient(create_app(settings), headers=admin) as client:
+        first = client.put(
+            url,
+            json={"base_url": alt_gateway, "default_distill_model": "gen-1"},
+        )
+        assert first.status_code == 200
+        assert first.json()["data"]["base_url"] == alt_gateway
+        second = client.put(url, json={"default_verify_model": "ver-1"})
+        assert second.status_code == 200
+        assert second.json()["data"]["base_url"] == alt_gateway
+        assert second.json()["data"]["default_distill_model"] == "gen-1"
+        assert second.json()["data"]["default_verify_model"] == "ver-1"
+
+
 def test_admin_sees_deployed_model_limits_and_read_only_budget_versions(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
@@ -589,6 +658,11 @@ def test_admin_sees_deployed_model_limits_and_read_only_budget_versions(
             "margin": 1024,
             "target_input": 40000,
             "input_limit": 26880,
+            "audit_output": None,
+            "audit_output_reserve": None,
+            "audit_response_bytes": None,
+            "audit_target_input": None,
+            "audit_input_limit": None,
             "version": settings.platform_model_budgets["qwen-max"].version,
         }
         forged = client.put(
