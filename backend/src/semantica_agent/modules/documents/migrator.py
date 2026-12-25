@@ -11,11 +11,21 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+from contextlib import contextmanager, suppress
+from socket import SHUT_RDWR
+from threading import Event, Thread, Timer
+from time import monotonic
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 import sqlglot
 from sqlglot import exp
 
+from semantica_agent.core.llm_protocol import (
+    decode_response,
+    normalize_endpoint_url,
+    prepare_request,
+)
 from semantica_agent.request_budget import ModelBudget
 from semantica_agent.semantic_audit.diagnostics import (
     extract_usage_metrics,
@@ -609,7 +619,8 @@ class DualModelCallError(RuntimeError):
         code: str,
         message: str,
         diagnostic: dict | None = None,
-        capacity_reason: Literal["finish_length", "content_bytes", "wire_bytes"] | None = None,
+        capacity_reason: Literal["finish_length", "content_bytes", "response_bytes", "wire_bytes"]
+        | None = None,
     ) -> None:
         super().__init__(message)
         self.capacity_reason = capacity_reason
@@ -856,6 +867,79 @@ def serialize_semantic_request(
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def _safe_extra_headers(extra_headers: dict[str, str] | None) -> dict[str, str]:
+    if not extra_headers:
+        return {}
+    reserved = {"authorization", "x-api-key", "content-type", "x-request-id"}
+    result = {}
+    for name, value in extra_headers.items():
+        if name.lower() in reserved:
+            raise ValueError(f"reserved transport header {name}")
+        result[name] = value
+    return result
+
+
+@contextmanager
+def _protocol_deadline(conn, timeout):
+    end = monotonic() + timeout
+    expired = Event()
+    connect_error: list[BaseException] = []
+    connected = Event()
+
+    def _close_sock(sock_obj):
+        if sock_obj is None:
+            return
+        with suppress(OSError, AttributeError):
+            sock_obj.shutdown(SHUT_RDWR)
+        with suppress(OSError, AttributeError):
+            sock_obj.close()
+
+    def do_connect():
+        try:
+            conn.connect()
+        except BaseException as exc:
+            connect_error.append(exc)
+        finally:
+            if expired.is_set():
+                _close_sock(getattr(conn, "sock", None))
+                with suppress(OSError, AttributeError):
+                    conn.close()
+            connected.set()
+
+    connector = Thread(target=do_connect, name="migration-protocol-connect", daemon=True)
+    connector.start()
+    remaining = end - monotonic()
+    if remaining <= 0 or not connected.wait(remaining):
+        expired.set()
+        _close_sock(getattr(conn, "sock", None))
+        with suppress(OSError, AttributeError):
+            conn.close()
+        raise TimeoutError
+    connector.join()
+    if connect_error:
+        raise connect_error[0]
+    sock = getattr(conn, "sock", None)
+
+    def interrupt():
+        expired.set()
+        _close_sock(sock)
+
+    remaining = end - monotonic()
+    if remaining <= 0:
+        interrupt()
+        raise TimeoutError
+    timer = Timer(remaining, interrupt)
+    timer.name = "migration-protocol-deadline"
+    timer.start()
+    try:
+        yield
+        if expired.is_set() or monotonic() >= end:
+            raise TimeoutError
+    finally:
+        timer.cancel()
+        timer.join()
+
+
 class HttpPlatformDualModelClient:
     """OpenAI-compatible `/chat/completions` client exclusively using Platform SK."""
 
@@ -911,6 +995,168 @@ class HttpPlatformDualModelClient:
             wire_limit=wire_limit,
             response_byte_limit=response_byte_limit,
         )
+
+    def call_protocol_stage(
+        self,
+        *,
+        stage: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        budget: ModelBudget,
+        call_id: str,
+        system_prompt: str,
+        payload: dict[str, Any],
+        protocol: Literal["openai_chat", "openai_responses", "anthropic_messages"],
+        disable_thinking: bool = False,
+        audit: bool = False,
+        wire_limit: int | None = None,
+        response_byte_limit: int | None = None,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        auth_mode: Literal["bearer", "x_api_key"] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        thinking_mode: Literal["adaptive", "disabled"] | None = None,
+        anthropic_version: str | None = None,
+        execution: dict | None = None,
+        connection_factory=None,
+    ) -> dict[str, Any]:
+        if response_byte_limit is None:
+            response_byte_limit = (
+                budget.audit_response_byte_limit if audit else budget.response_byte_limit
+            )
+        elif type(response_byte_limit) is not int or response_byte_limit < 0:
+            raise ValueError("response_byte_limit must be a non-negative integer")
+        if wire_limit is None:
+            wire_limit = (
+                max(65_536, 2 * response_byte_limit)
+                if audit and budget.configured_audit
+                else 65_536
+            )
+        elif type(wire_limit) is not int or wire_limit < 0:
+            raise ValueError("wire_limit must be a non-negative integer")
+        user_content = json.dumps(
+            dict(payload, **({"execution": execution} if execution is not None else {})),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        prepared = prepare_request(
+            protocol=protocol,
+            model=model,
+            system_prompt=system_prompt,
+            user_content=user_content,
+            max_output_tokens=budget.audit_output_limit if audit else budget.output,
+            reasoning_effort=reasoning_effort,
+            auth_mode=auth_mode,
+            anthropic_version=anthropic_version,
+            thinking_mode=thinking_mode,
+            disable_thinking=disable_thinking,
+            json_object_mode=protocol == "openai_chat",
+        )
+        (budget.check_audit if audit else budget.check)(prepared.body_bytes)
+        endpoint = normalize_endpoint_url(base_url, prepared.endpoint_path)
+        parsed = urlsplit(endpoint)
+        factory = connection_factory or (
+            http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        )
+        conn = factory(parsed.hostname, parsed.port, timeout=self._timeout)
+        safe_headers = _safe_extra_headers(extra_headers)
+        headers = dict(safe_headers)
+        headers.update(prepared.extra_headers)
+        headers.update(
+            {
+                "X-Request-ID": call_id,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            }
+        )
+        if prepared.auth_mode == "x_api_key":
+            headers["x-api-key"] = api_key
+            headers.pop("Authorization", None)
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
+            headers.pop("x-api-key", None)
+        raw_bytes = b""
+        metrics: dict[str, int | str] = {}
+
+        def report(reason: str, usage: dict[str, int | str] | None = None):
+            fields = dict(stage=stage, call_id=call_id, model=model, reason_tag=reason)
+            fields.update(usage or metrics)
+            logger_method = logger.info if reason == "ok" else logger.warning
+            logger_method(
+                "Semantic model response %s", format_diagnostic_fields(fields), extra=fields
+            )
+            return {"reason": reason, "usage": usage or metrics}
+
+        try:
+            with _protocol_deadline(conn, self._timeout):
+                conn.request("POST", parsed.path, prepared.body_bytes, headers=headers)
+                with conn.getresponse() as response:
+                    if response.status != 200:
+                        raise DualModelCallError(
+                            stage=stage,
+                            code="MIGRATION_MODEL_HTTP_ERROR",
+                            message=f"Platform model gateway HTTP {response.status} in {stage}",
+                        )
+                    raw_bytes = response.read(wire_limit + 1)
+                    if len(raw_bytes) > wire_limit:
+                        raise DualModelCallError(
+                            capacity_reason="wire_bytes",
+                            diagnostic=report("output_limit:wire_bytes"),
+                            stage=stage,
+                            code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                            message="模型响应体超过允许字节上限",
+                        )
+        except DualModelCallError:
+            raise
+        except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
+            raise DualModelCallError(
+                stage=stage,
+                code="MIGRATION_MODEL_UNREACHABLE",
+                message=f"Platform model gateway unreachable during {stage}: {type(exc).__name__}",
+            ) from exc
+        finally:
+            conn.close()
+        try:
+            decoded = decode_response(protocol, raw_bytes)
+            usage = {
+                "prompt_tokens": decoded.input_tokens,
+                "completion_tokens": decoded.output_tokens,
+                "reasoning_tokens": decoded.reasoning_tokens,
+            }
+            metrics = extract_usage_metrics(
+                usage,
+                finish_reason=decoded.finish_reason,
+                wire_bytes=decoded.wire_bytes,
+                content_bytes=decoded.content_bytes,
+            )
+            if decoded.content_bytes > response_byte_limit:
+                raise DualModelCallError(
+                    capacity_reason="response_bytes",
+                    diagnostic=report("output_limit:content_bytes"),
+                    stage=stage,
+                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                    message="模型输出超过允许字节上限",
+                )
+            if decoded.truncated or decoded.output_tokens > prepared.max_output_tokens:
+                raise DualModelCallError(
+                    capacity_reason="finish_length",
+                    diagnostic=report("output_limit:finish_reason_length"),
+                    stage=stage,
+                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                    message="模型输出达到长度上限，未采纳不完整结果",
+                )
+            reply = _extract_json_object(decoded.raw_text, stage=stage, semantic=True)
+        except DualModelCallError:
+            raise
+        except ValueError as exc:
+            raise DualModelCallError(
+                stage=stage,
+                code="MIGRATION_MODEL_INVALID_RESPONSE",
+                diagnostic=report("invalid_structure"),
+                message=f"Malformed completion envelope from Platform gateway during {stage}",
+            ) from exc
+        report("ok")
+        return reply
 
     def _chat_completion_json(
         self,

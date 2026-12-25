@@ -136,6 +136,17 @@ class Settings(BaseSettings):
     zone_a_navigation_context: bool = False
     zone_a_migration_timeout_seconds: int = Field(default=180, ge=30, le=900)
     zone_a_disable_thinking_models: set[str] = Field(default_factory=set)
+    llm_escalation_model: str | None = Field(default=None, min_length=1)
+    llm_escalation_protocol: (
+        Literal["openai_chat", "openai_responses", "anthropic_messages"] | None
+    ) = None
+    llm_escalation_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    llm_escalation_base_url: str | None = Field(default=None, min_length=1)
+    llm_escalation_auth_mode: Literal["bearer", "x_api_key"] | None = None
+    llm_escalation_anthropic_version: str | None = Field(default=None, min_length=1)
+    llm_escalation_thinking_mode: Literal["adaptive", "disabled"] | None = None
+    llm_escalation_stage1_task_cap: int = Field(default=0, ge=0, le=64)
+    llm_escalation_stage2_run_cap: int = Field(default=0, ge=0, le=64)
     zone_a_max_batch_bytes: int | None = Field(default=None, ge=1024)
     zone_a_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     zone_a_max_uncompressed_bytes: int = Field(
@@ -174,6 +185,69 @@ class Settings(BaseSettings):
     query_result_root: Path | None = None
     query_result_ttl_seconds: int = Field(default=86400, ge=60, le=2592000)
     zone_c_git_root: Path | None = None
+
+    @field_validator(
+        "llm_escalation_model",
+        "llm_escalation_base_url",
+        "llm_escalation_anthropic_version",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_escalation_optional_strings(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_escalation_config(self) -> "Settings":
+        if self.llm_escalation_base_url is not None:
+            parsed = urlparse(self.llm_escalation_base_url)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError("SEMANTICA_LLM_ESCALATION_BASE_URL must be a clean HTTP URL")
+        caps_enabled = bool(
+            self.llm_escalation_stage1_task_cap or self.llm_escalation_stage2_run_cap
+        )
+        option_enabled = any(
+            value is not None
+            for value in (
+                self.llm_escalation_protocol,
+                self.llm_escalation_reasoning_effort,
+                self.llm_escalation_base_url,
+                self.llm_escalation_auth_mode,
+                self.llm_escalation_anthropic_version,
+                self.llm_escalation_thinking_mode,
+            )
+        )
+        if self.llm_escalation_model is None:
+            if caps_enabled or option_enabled:
+                raise ValueError("LLM escalation options require a model")
+            return self
+        if self.llm_escalation_protocol is None:
+            raise ValueError("LLM escalation model and protocol are required when enabled")
+        if self.llm_escalation_protocol == "anthropic_messages":
+            if not self.llm_escalation_anthropic_version or self.llm_escalation_auth_mode is None:
+                raise ValueError("Anthropic escalation requires anthropic version and auth mode")
+            if self.llm_escalation_reasoning_effort is not None and (
+                self.llm_escalation_thinking_mode != "adaptive"
+            ):
+                raise ValueError("Anthropic reasoning effort requires adaptive thinking")
+        return self
+
+    @property
+    def escalation_enabled(self) -> bool:
+        return bool(
+            self.llm_escalation_model
+            and self.llm_escalation_protocol
+            and (self.llm_escalation_stage1_task_cap > 0 or self.llm_escalation_stage2_run_cap > 0)
+        )
 
     @field_validator(
         "credential_master_keys",
