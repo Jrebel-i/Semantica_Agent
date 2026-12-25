@@ -165,6 +165,9 @@ class Calls:
         self.token = ""
         self.active_key = None
         self.engine = engine
+        enabled = (run.config or {}).get("partial_quarantine_enabled") is True
+        if not enabled and settings.stage2_partial_quarantine_enabled:
+            settings = settings.model_copy(update={"stage2_partial_quarantine_enabled": False})
         self.settings = settings
         self.run = run
         self.client = client

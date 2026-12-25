@@ -378,6 +378,7 @@ class NativePlan:
         self.variant_domains = {}
         self.sql_variant_evidence = sql_variant_evidence or {}
         self.review_blockers: list[dict] = []
+        self.blocked_targets: set[str] = set()
         self.field_pairs: list[dict] = []
         self.sql_variant_refs: set[str] = set()
         self.unbound_variant_refs: set[str] = set()
@@ -1566,6 +1567,7 @@ class NativePlan:
             for b in blockers
         ]
         self.review_blockers.extend(diagnostics)
+        self.blocked_targets.update(c.statement.target for c in group)
         first = diagnostics[0]
         for c in group:
             c.route("review_blocker", "", f"[{first['code']}] {first['message']}")
@@ -1880,6 +1882,7 @@ class NativePlan:
                     restricted_identifiers=self.restricted_identifiers,
                 )
             )
+            self.blocked_targets.add(rule.target)
             self.review_blockers.append(
                 dict(
                     code=code,

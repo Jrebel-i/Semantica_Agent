@@ -30,6 +30,10 @@ from semantica_agent.semantic_audit.planning import (
     prediction_fits,
 )
 from semantica_agent.semantic_audit.policy import evaluate_quorum
+from semantica_agent.semantic_audit.quarantine import (
+    stage1_defect_codes,
+    valid_span,
+)
 from semantica_agent.semantic_audit.wire import (
     INVENTORY_LITERAL_GUIDANCE,
     AuditWireV3,
@@ -341,6 +345,7 @@ def plan_digest_v3(
     *,
     limits=None,
     repair_protocol=None,
+    partial_quarantine_enabled=False,
 ):
     knowledge = project_type == "knowledge_only"
     repair_protocol = repair_protocol or EXECUTION_V3["repair"]
@@ -412,6 +417,8 @@ def plan_digest_v3(
             for n, p in enumerate(pieces, 1)
         ],
     )
+    if partial_quarantine_enabled:
+        identity["partial_quarantine_enabled"] = True
     legacy_policy_digest = getattr(policy, "legacy_policy_digest", "")
     if legacy_replacement and legacy_policy_digest:
         identity["policy_digest"] = legacy_policy_digest
@@ -526,6 +533,7 @@ def prepare_plan(
         pieces,
         limits=stage1_limits(settings),
         repair_protocol="replacement-v1" if legacy_replacement else None,
+        partial_quarantine_enabled=getattr(settings, "zone_a_partial_quarantine_enabled", False),
     )
 
 
@@ -1385,6 +1393,7 @@ class Runner:
     warehouse_spans: dict[str, SpanUnit] = field(default_factory=dict, repr=False)
     leaf_ownership: dict[str, tuple[str, ...]] = field(default_factory=dict)
     extract_calls: int = 0
+    incomplete_repair: bool = field(default=False, init=False)
     _grounding_cache: dict[str, list] = field(default_factory=dict, init=False, repr=False)
     _grounding_version: int = field(default=0, init=False, repr=False)
 
@@ -1780,6 +1789,7 @@ class Runner:
                     or not descriptors()
                 ):
                     if local_failure and local_failure(exc):
+                        self.incomplete_repair = True
                         return []
                     raise
             except SplitNode:
@@ -3828,6 +3838,7 @@ def run_stage1_semantic_v3(
     version_id,
     defer_final_scrub: bool = False,
 ):
+    partial_quarantine_enabled = getattr(checkpoints, "partial_quarantine_enabled", False)
     if isinstance(checkpoints, Checkpoints):
         checkpoints.select_frozen_repair(
             lambda parser, content: plan_digest_v3(
@@ -3838,6 +3849,7 @@ def run_stage1_semantic_v3(
                 pieces,
                 limits=checkpoints.limits,
                 repair_protocol="replacement-v1",
+                partial_quarantine_enabled=checkpoints.partial_quarantine_enabled,
             )
         )
     runner = Runner(checkpoints, client, policy, version_id)
@@ -3852,12 +3864,97 @@ def run_stage1_semantic_v3(
         [
             w
             for w in parser_warnings
-            if w.get("severity") in ("error", "fatal") or w.get("text_loss") or w.get("unreadable")
+            if partial_quarantine_enabled
+            or w.get("severity") in ("error", "fatal")
+            or w.get("text_loss")
+            or w.get("unreadable")
         ],
         STAGE1_PROTOCOL_V3,
         group_spans,
         _cross_piece,
         defer_final_scrub=defer_final_scrub,
+        partial_quarantine_enabled=partial_quarantine_enabled,
+    )
+
+
+def _apply_quarantine(audited, generated, pieces, owners, verified, warnings):
+    receipt = audited["semantic_audit"]
+    diffs = audited["verification_diffs"]
+    pending = audited["pending_verification_items"]
+    codes = defaultdict(set)
+    messages = defaultdict(set)
+    for entry in chain(diffs, pending):
+        local = stage1_defect_codes(entry)
+        if not local:
+            return
+        key = entry["source_id"]
+        codes[key].update(local)
+        messages[key].add(entry.get("message") or entry.get("reason"))
+    if codes.keys() != {entry["source_id"] for entry in diffs}:
+        return
+    spans = {}
+    local_batches = set()
+    votes = receipt["verifier_verdicts"]
+    if not votes or len(votes) != receipt["quorum_required"]:
+        return
+    for number, _, outcome in pieces:
+        for span in outcome.spans:
+            key = span.source_id
+            accepted = key in outcome.decision.accepted_source_ids
+            if key in spans or (key in codes) == accepted:
+                return
+            for rows in votes.values():
+                verdict = rows.get(key, {}).get("verdict")
+                if verdict != "PASS" and (
+                    accepted or verdict not in ("FAIL_BLOCKING", "FAIL_REPAIRABLE")
+                ):
+                    return
+            spans[key] = span
+            if not accepted:
+                local_batches.add(number)
+    if not codes.keys() <= spans.keys() or warnings - local_batches:
+        return
+
+    def anchored(span, row):
+        return (
+            valid_span(row)
+            and row["section_id"] == span.section_id
+            and span.contains(
+                row["start_line"], row["end_line"], row.get("start_offset"), row.get("end_offset")
+            )
+        )
+
+    kept = {"mentions": [], "candidates": []}
+    for _, span, name, row in owners:
+        if name in kept:
+            if not anchored(span, row) or row.get("physical_mapping_blocked"):
+                return
+            if span.source_id not in codes:
+                kept[name].append(row)
+    remaining = []
+    for _, span, row in verified:
+        if not anchored(span, row):
+            return
+        if span.source_id not in codes:
+            remaining.append(row)
+    if not remaining:
+        return
+    sources = []
+    for key in sorted(codes):
+        source = spans[key].wire()
+        del source["text"]
+        source.update(codes=sorted(codes[key]), message="；".join(sorted(messages[key])))
+        sources.append(source)
+    for entry in chain(diffs, pending):
+        entry["quarantined"] = True
+    generated.update(kept)
+    receipt["mentions_full"] = kept["mentions"]
+    audited.update(
+        partial_quarantine=True,
+        quarantined_sources=sources,
+        final_status="migrating",
+        verified_mentions=remaining,
+        candidates=kept["candidates"],
     )
 
 
@@ -3872,6 +3969,7 @@ def finish_semantic(
     cross,
     *,
     defer_final_scrub: bool = False,
+    partial_quarantine_enabled: bool = False,
 ):
     checkpoints, policy = runner.checkpoints, runner.policy
     models = [v.model for v in policy.verifiers]
@@ -4319,11 +4417,14 @@ def finish_semantic(
                         generated_owners.append((number, span, name, row))
             summaries.append(_summary(number, spans, result))
             diffs.extend(blocked)
-            pending.extend(dict(reason=d["message"], source_id=d["source_id"]) for d in blocked)
             for d in blocked:
+                item = dict(reason=d["message"], source_id=d.get("source_id"))
+                if partial_quarantine_enabled and (local := stage1_defect_codes(d)):
+                    item["codes"] = sorted(local)
+                pending.append(item)
                 if d.get("message") == "已核验陈述包含未确认的物理信息，已拦截":
                     late_invalidated.add(d["source_id"])
-            rejected = {d["source_id"] for d in blocked}
+            rejected = {d.get("source_id") for d in blocked}
             for q in result.business_questions:
                 owners = frozenset(
                     s.source_id
@@ -4354,13 +4455,13 @@ def finish_semantic(
                             else d
                         ).model_dump(
                             exclude={"quote", "detail"}
-                            if any(b["source_id"] == key for b in blocked)
+                            if any(b.get("source_id") == key for b in blocked)
                             else None
                         )
                         for d in substantive
                     ]
                     codes = sorted({d.code for d in substantive})
-                    if not codes and not any(b["source_id"] == key for b in blocked):
+                    if not codes and not any(b.get("source_id") == key for b in blocked):
                         codes = ["SEMANTIC_AUDIT_FAILED"]
                     diffs.extend(
                         dict(
@@ -4510,6 +4611,8 @@ def finish_semantic(
         error.batch_number = runner.number
         error.call_id = getattr(checkpoints, "last_success_id", None)
         raise error from exc
+    question_block = partial_quarantine_enabled and bool(generated_questions)
+
     if "repair" in receipt:
         receipt["repair"]["blocking_sources"] = sorted(blocking_sources)
     receipt.update(
@@ -4554,6 +4657,12 @@ def finish_semantic(
         pending_verification_items=pending,
         semantic_audit=receipt,
     )
+    if question_block or (
+        partial_quarantine_enabled and getattr(runner, "incomplete_repair", False)
+    ):
+        audited["final_status"] = "verify_warning"
+    elif partial_quarantine_enabled and diffs and not invalidated:
+        _apply_quarantine(audited, generated, audited_pieces, generated_owners, verified, warnings)
     if not defer_final_scrub and isinstance(checkpoints, Checkpoints):
         checkpoints.apply_final_redaction()
     return generated, audited, warnings, pieces, policy

@@ -580,6 +580,10 @@ def uncertain_summary(db, run: Run) -> tuple[int, list[str]]:
     return uncertain, request_ids
 
 
+def unconfirmed_request_ids(db, run_id):
+    return uncertain_summary(db, db.get(Run, run_id))[1]
+
+
 def preload_registered_call(db, *, run) -> None:
     from .synthesis_locks import prepare
 
@@ -788,7 +792,14 @@ def digest(value):
     return sha256(encoded(value)).hexdigest()
 
 
-def configuration(models, *, policy=None, partition_caps="default"):
+def configuration(
+    models,
+    *,
+    policy=None,
+    settings=None,
+    partition_caps="default",
+    reducer_revision=semantic_reduce.REDUCER_REVISION,
+):
     config = dict(
         models=[
             dict(
@@ -833,6 +844,11 @@ def configuration(models, *, policy=None, partition_caps="default"):
             config["partition_caps"] = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
         elif partition_caps is not None:
             config["partition_caps"] = dict(partition_caps)
+    if settings is not None and settings.stage2_partial_quarantine_enabled is True:
+        config["partial_quarantine_enabled"] = True
+    if reducer_revision is not None:
+        config["reducer_revision"] = reducer_revision
+        config["reducer_limits"] = dict(semantic_reduce.REDUCER_LIMITS)
     return config
 
 
@@ -903,7 +919,7 @@ class Journal:
         self.job = job
         from . import semantic_verify
 
-        self.config = configuration(calls.models, policy=calls.policy)
+        self.config = configuration(calls.models, policy=calls.policy, settings=calls.settings)
         self.partition_caps = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
         self.remaining = calls.settings.synthesis_map_batches_per_job
         self.progressed = False
@@ -929,8 +945,22 @@ class Journal:
                         )
                     )
                     existing_config = run.config or {}
+                    if existing_config == {"partial_quarantine_enabled": True}:
+                        if self.config.get("partial_quarantine_enabled") is not True:
+                            raise StaleExecutionConfig()
+                        existing_config = {}
                     if not existing_config and stages:
                         raise StaleExecutionConfig()
+                    reducer_revision = semantic_reduce.REDUCER_REVISION
+                    if existing_config and existing_config.get("reducer_revision") is None:
+                        reducer_revision = None
+                        if not calls.policy or calls.policy.protocol_version != "semantic_v2":
+                            self.config = configuration(
+                                calls.models,
+                                policy=calls.policy,
+                                settings=calls.settings,
+                                reducer_revision=None,
+                            )
                     if calls.policy and calls.policy.protocol_version == "semantic_v2":
                         if existing_config:
                             if "partition_caps" in existing_config:
@@ -945,12 +975,18 @@ class Journal:
                                 self.config = configuration(
                                     calls.models,
                                     policy=calls.policy,
+                                    settings=calls.settings,
                                     partition_caps=self.partition_caps,
+                                    reducer_revision=reducer_revision,
                                 )
                             else:
                                 self.partition_caps = dict(semantic_verify.LEGACY_PARTITION_CAPS)
                                 self.config = configuration(
-                                    calls.models, policy=calls.policy, partition_caps=None
+                                    calls.models,
+                                    policy=calls.policy,
+                                    settings=calls.settings,
+                                    partition_caps=None,
+                                    reducer_revision=reducer_revision,
                                 )
                             if (
                                 stages
@@ -969,6 +1005,8 @@ class Journal:
                             if not stages:
                                 for field in ("behavior_revision", "rules"):
                                     existing_config[field] = self.config[field]
+                    if reducer_revision is None and "reducer_revision" in existing_config:
+                        self.config["reducer_revision"] = None
                     if existing_config and existing_config != self.config:
                         raise StaleExecutionConfig()
                     reconcile(db, run, ack=False, bounded=job is not None)
@@ -998,6 +1036,7 @@ class Journal:
                     )
                     self.max_parallel = max(1, min(wave_cap, concept_limit, task_limit))
                     run.config = self.config
+                    calls.run.config = self.config
                     calls.usage = run.usage
                     if job:
                         rows = db.execute(

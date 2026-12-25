@@ -65,6 +65,14 @@ S04 在 #34 按原行号解析 Markdown 并独立核验提及，#39 核对只读
 - [ ] 文档阅读器显示分片进度、失败阶段、原文锚点及重试。覆盖恰好满窗、核验比生成更长、单行大表、跨片例外、重启、切项目、旧版回读和纯知识项目。按 S04-A1–A4 与 L03 验收，L14 复测极端输入。
 - [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
 
+### Wave F2-A 条款与来源隔离（决策 2A、3B）
+
+部署开关 `SEMANTICA_ZONE_A_PARTIAL_QUARANTINE_ENABLED` 默认关闭，沿用整篇阻断规则和原计划摘要、快照字节。开启时，v3 计划摘要和 `_execution` 冻结 `partial_quarantine_enabled=true`。Stage 2 由独立开关 `SEMANTICA_STAGE2_PARTIAL_QUARANTINE_ENABLED` 控制，默认关闭。
+
+全部必要核验完成后，只有绑定单一 `source_id` 且所有缺陷码均在 K1 白名单内的来源可隔离。白名单为 `MISSING_OBLIGATION`、`FORMULA_OR_UNIT_DRIFT`、`NEGATION_INVERSION`、`SCOPE_OR_PERIOD_DRIFT`、`UNSUPPORTED_CLAIM`、`CLASSIFICATION_LOSS` 和 `UNRESOLVED_REFERENCE`。过滤前的任何业务问题、解析警告、跨片缺陷、编造映射 `FABRICATED_MAPPING_BLOCKED`、安全问题及核验不完整均阻断整篇。提及或候选跨越隔离边界，或剥离后没有通过 `all_required` 的提及，也不得暂存。
+
+差异和待核实项保留 `quarantined=true`。原文不变，生成结果、完整提及和快照候选剥离隔离来源的提及与候选。快照复查坐标不相交，写入 `partial_coverage=true` 和 `quarantined_sources`，仍经清单交付和确认才同步。树列表、任务及版本详情从核验记录派生 `partial_quarantine`、`quarantined_count` 和 `quarantined_sources`（来源编号、章节、行号、偏移、缺陷码和消息），以区分部分同步与完整同步。
+
 ## [ADR 0002](../adr/0002-pg-hybrid-retrieval.md) · PostgreSQL 检索与知识治理
 
 ### S04.5 按发布版本管理 A 区冷启动、持续治理与冻结归档 · [#107](https://github.com/Jrebel-i/Semantica_Agent/issues/107)

@@ -379,6 +379,22 @@ it('从全量预览进入无提案的概念，续扫提交当前版本，并发�
   ]);
 });
 
+it.each([['synced', '部分同步'], ['migrating', '迁移中']])('列表和详情按 %s 显示隔离数量', async (status, label) => {
+  const doc = { project_id:'kb', doc_id:'partial', folder_path:'规则', filename:'部分.md',
+    migration_status:status, latest_version_number:1, partial_quarantine:true, quarantined_count:2 };
+  const version = {version_id:'v1', version_number:1, migration_status:status, content_sha256:'a'.repeat(64), parser_version:'v1'};
+  vi.stubGlobal('fetch', async (url:string) => {
+    if (url.includes('/tree?')) return reply({...page,project_id:'kb',folders:[],items:[doc],status_counts:{all:1}});
+    if (url.includes('/documents/partial')) return reply({...doc,active_version:version,versions:[version],
+      sections:[],lines:[{line_no:1,text:'范围'}],mentions:[],verification_diffs:[]});
+    return reply(page);
+  });
+  render(<ZoneADocumentsPanel project={project}/>);
+  expect(await screen.findByText(`v1 · ${label} · 已隔离 2 条`)).toBeVisible();
+  expect(await screen.findByText(`状态：${label} · 已隔离 2 条`)).toBeVisible();
+  if (status === 'migrating') expect(screen.queryByText(/部分同步/)).toBeNull();
+});
+
 it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点',async()=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
@@ -402,6 +418,7 @@ it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点'
 
   await user.click(await screen.findByRole('button',{name:/全量.*task1/}));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
+  expect(await screen.findByRole('option',{name:/已隔离/})).toHaveValue('QUARANTINED');
   expect(screen.queryByLabelText('排除理由')).toBeNull();
   await user.click(await screen.findByRole('button',{name:'核对原文'}));
   expect(await screen.findByText(/本段仅作示例/)).toBeVisible();

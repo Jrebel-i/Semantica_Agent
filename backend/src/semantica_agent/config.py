@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     job_default_max_attempts: int = Field(default=3, ge=1, le=10)
     build_strict_isolation: bool = False
     distillation_require_manual_approval: bool = False
+    zone_a_partial_quarantine_enabled: bool = False
+    stage2_partial_quarantine_enabled: bool = False
     auth_secret_key: str = Field(default=DEV_DEFAULT_AUTH_SECRET, min_length=32)
     session_ttl_seconds: int = Field(default=28800, ge=60, le=604800)
     static_dir: Path | None = None

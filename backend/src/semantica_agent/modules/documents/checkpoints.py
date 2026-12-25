@@ -598,6 +598,7 @@ class Checkpoints:
     last_success_id: str | None = None
     last_observed_id: str | None = None
     limits: dict = field(default_factory=stage1_limits)
+    partial_quarantine_enabled: bool = False
     _call_meta_cache: dict = field(default_factory=dict, init=False, repr=False)
 
     _final_redactor: Callable | None = field(default=None, init=False, repr=False)
@@ -1064,12 +1065,15 @@ class Checkpoints:
                 self.repair_protocol = "replacement-v1"
 
     def freeze_semantic_v3(self, pieces, generate_model, verify_model):
+        execution = dict(EXECUTION_V3, repair=self.repair_protocol)
+        if self.partial_quarantine_enabled:
+            execution["partial_quarantine_enabled"] = True
         self._freeze(
             pieces,
             generate_model,
             verify_model,
             semantic=True,
-            execution=dict(EXECUTION_V3, repair=self.repair_protocol),
+            execution=execution,
         )
 
     def mark_batch_stage(self, number: int, stage: str) -> None:

@@ -15,7 +15,7 @@ from semantica_agent.modules.projects.models import Project
 
 from . import budget_ledger
 from . import evidence_ledger as ledger
-from .evidence_sources import iter_sources, reauthorize
+from .evidence_sources import read_one_source, reauthorize
 from .frozen_sources import freeze_sources
 
 
@@ -249,7 +249,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
         elif first:
             from .evidence_identity import evidence_fingerprint
 
-            sources = iter_sources(
+            source = read_one_source(
                 engine,
                 settings,
                 user_id=user_id,
@@ -257,7 +257,6 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
                 target=original.target,
                 mention_ids={m["mention_id"] for m in first.mentions},
             )
-            source = next(sources, None)
             if not source or evidence_fingerprint(source[1], source[2]) != first.fingerprint:
                 raise ledger.invalid()
     preloaded = None
@@ -302,6 +301,10 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
             run.revision = previous.revision
             register_reanalysis(db, run)
         result = _transition(db, run, user_id, action, retry_uncertain=body.retry_uncertain)
+        if action == "cancel":
+            from .synthesis_worker import on_terminal
+
+            on_terminal(db, run, settings, user_id, inline_worker=False)
         db.add(
             Operation(
                 id=uuid4().hex,

@@ -175,15 +175,26 @@ def _save(
     progressed=False,
     metadata=None,
     representatives=None,
+    reduce_blocked=None,
+    incomplete_batch=False,
 ):
     from .synthesis_control import budget_available, enqueue
-    from .synthesis_worker import finish, pause_requested
+    from .synthesis_worker import finish, on_terminal, pause_requested
 
     with create_session_factory(engine).begin() as db:
         from .synthesis_locks import lock_run
 
+        aggregate = (
+            run.source == "migration"
+            and not run.proposal_id
+            and run.frozen.get("project_type") == "warehouse"
+        )
         live = lock_run(
-            db, run.run_id, completing=True, completing_rules=rules, completing_metadata=metadata
+            db,
+            run.run_id,
+            completing=not aggregate,
+            completing_rules=rules,
+            completing_metadata=metadata,
         )
         if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()
@@ -244,6 +255,9 @@ def _save(
             if item.status == "CONFLICTED" and "PHYSICAL_LEAK" not in reason:
                 continue
             item.reason = reason
+            if item.status == "VERIFIED" and reduce_blocked and reduce_blocked.get(key) == reason:
+                ledger._record(db, live, item, user_id)
+                continue
             if metadata is not None and reason not in (
                 semantic_reduce._CONFLICT,
                 semantic_reduce._LIMIT,
@@ -256,6 +270,15 @@ def _save(
                 item.rules = [dict(link, status="CONFLICTED", reason=reason) for link in item.rules]
             ledger._record(db, live, item, user_id)
         db.flush()
+        has_sent = records.has_sent_batches(db, live.run_id)
+        if (
+            live.config.get("partial_quarantine_enabled") is True
+            and not (fatal_blocker or hit_batch_limit or has_sent or pausing or incomplete_batch)
+            and not records.unconfirmed_request_ids(db, live.run_id)
+        ):
+            from .synthesis_quarantine import quarantine_pending
+
+            quarantine_pending(db, live, user_id, issues)
         stats = ledger.coverage(db, live.run_id, before_routing=True)
         live.blocker = blocker or ("仍有来源或规则待核实" if stats["blocked"] else None)
         conflicted = stats["by_status"]["CONFLICTED"] and any(
@@ -268,7 +291,6 @@ def _save(
             live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
         live.phase = "blocked" if live.blocker else "merged"
         live.updated_at = _utc_now()
-        has_sent = records.has_sent_batches(db, live.run_id)
         can_auto_continue = (
             check_continuation
             and live.continuation_count < settings.synthesis_max_continuations
@@ -291,12 +313,7 @@ def _save(
         elif job:
             if pausing and not has_sent and not fatal_blocker:
                 live.phase = "paused"
-            if live.phase == "merged":
-                from .synthesis_draft import materialize
-
-                db.flush()
-                materialize(db, live, settings=settings, user_id=user_id)
-
+            on_terminal(db, live, settings, user_id)
             finish(db, job, live)
     return live
 
@@ -367,7 +384,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
-        if not run.config:
+        if not run.config or set(run.config) == {"partial_quarantine_enabled"}:
             ledger.require_new_verification_policy(settings)
         v2 = settings.stage2_verification_protocol == "semantic_v2"
         metadata = {} if v2 else None
@@ -434,8 +451,10 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
     calls = None
     blocker = None
     hit_batch_limit = False
+    incomplete_batch = False
     journal = None
 
+    reduce_blocked = None
     durable_leaks = {}
 
     def persist_leaks(db, live):
@@ -537,6 +556,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             except BudgetError:
                 raise
             except _FAILURES:
+                incomplete_batch = True
                 for k in needed:
                     issues.setdefault(k, "提取或独立核验不完整，请回读原文")
             else:
@@ -572,7 +592,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         blocker = str(exc)
     except BudgetError as exc:
         if isinstance(exc, semantic_reduce.ReduceBudgetError):
-            issues.update(exc.blocked)
+            reduce_blocked = exc.blocked
+            issues.update(reduce_blocked)
         blocker = "窗口、输出或累计预算不足，请核对未完成的批次"
     except AppError as exc:
         if exc.code not in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"):
@@ -592,10 +613,12 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             issues,
             blocker,
             job,
+            incomplete_batch=incomplete_batch,
             hit_batch_limit=hit_batch_limit and not blocker,
             progressed=bool(journal and journal.progressed),
             metadata=metadata,
             representatives=representatives,
+            reduce_blocked=reduce_blocked,
         )
     except AppError as exc:
         scrub_on_error(exc)

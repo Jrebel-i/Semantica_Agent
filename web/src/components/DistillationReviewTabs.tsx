@@ -166,6 +166,11 @@ const PENDING_STATUS_HINT: Record<string, { label: string; hint: string; cls: st
     hint: '后台检索达到轮次/时间上限，可缩小范围重试或人工核对',
     cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200',
   },
+  QUARANTINED: {
+    label: '已隔离',
+    hint: '该来源未入稿。核对隔离清单后可人工批准已核验内容。',
+    cls: 'bg-amber-500/15 text-amber-900',
+  },
   SOURCE_UNAVAILABLE: {
     label: '来源不可用 (SOURCE_UNAVAILABLE)',
     hint: '关联版本、索引或权限暂不可用，请修复来源后重试',
@@ -792,7 +797,7 @@ export function EvidenceConflictsTab({
           data-testid="distill-pending-items-section"
           className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3"
         >
-          <h4 className="text-base font-semibold">待核验必要项（任一阻塞状态禁止批准）</h4>
+          <h4 className="text-base font-semibold">{pendingItems.some(item => item.status === 'QUARANTINED') ? '待核验项与隔离来源' : '待核验必要项（任一阻塞状态禁止批准）'}</h4>
           {pendingItems.map((item, idx) => {
             const iid = String(item.item_id ?? `pnd_${idx}`);
             const st = PENDING_STATUS_HINT[String(item.status ?? 'UNRESOLVED')] ?? {
@@ -816,7 +821,7 @@ export function EvidenceConflictsTab({
                   </span>
                 </div>
                 <p className="text-[11px] text-[var(--muted)]">下一步：{st.hint}</p>
-                {!readOnly && (
+                {!readOnly && item.status !== 'QUARANTINED' && (
                   <div className="flex flex-wrap items-center gap-2">
                     <input
                       data-testid={`input-pending-note-${iid}`}

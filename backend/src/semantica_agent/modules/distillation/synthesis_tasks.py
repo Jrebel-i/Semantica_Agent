@@ -17,7 +17,7 @@ from semantica_agent.modules.operations.model_policy import read_policy_snapshot
 
 from . import evidence_ledger as ledger
 from . import frozen_sources
-from .evidence_sources import enrich_authorized_occurrences, reauthorize
+from .evidence_sources import enrich_authorized_occurrences, pin_sources, reauthorize
 from .models import DistillationProposal
 from .synthesis_control import _latest, _transition, project_lock
 from .synthesis_records import digest
@@ -98,8 +98,9 @@ def _dependency_identity(doc):
     return {key: doc.get(key) for key in ("version", "sha", "terms")}
 
 
-def _apply_target_triage(docs, mentions):
-    terms = {term for doc in docs.values() for term in doc["terms"]}
+def _apply_target_triage(docs, mentions, terms=None):
+    if terms is None:
+        terms = {term for doc in docs.values() for term in doc["terms"]}
     decisions = triage_targets(terms, mentions)
     local_ids: dict[tuple[str, str], list[str]] = {}
     for mention in mentions:
@@ -111,6 +112,8 @@ def _apply_target_triage(docs, mentions):
     for doc_id, doc in docs.items():
         entries = []
         for term in doc["terms"]:
+            if term not in decisions:
+                continue
             key = target_key(term)
             ids = sorted(set(local_ids.get((doc_id, term.casefold()), ())))
             entries.append(decisions[term].as_local_dict(key, ids))
@@ -160,7 +163,7 @@ def linked(db, pid, scope, frozen, user):
     return row
 
 
-def _select_targets(db, pid, scope, docs, frozen):
+def _selected_documents(db, pid, scope, docs):
     current = set(docs)
     if scope.mode == "selected":
         if scope.baseline_task_id is not None:
@@ -187,7 +190,15 @@ def _select_targets(db, pid, scope, docs, frozen):
         if scope.doc_ids or scope.folder_path is not None or scope.target:
             raise conflict()
         selected = current
+    return selected
+
+
+def _select_targets(db, pid, scope, docs, frozen, *, expected_docs=None):
+    selected = _selected_documents(db, pid, scope, docs)
+    if expected_docs is not None and selected != expected_docs:
+        raise conflict()
     if scope.mode == "incremental":
+        current = selected
         prior = db.scalar(select(Task).filter_by(task_id=scope.baseline_task_id, project_id=pid))
         if (
             not prior
@@ -257,19 +268,30 @@ def _preview_with_candidates(engine, settings, pid, user, scope):
         docs[mention["doc_id"]]["terms"].append(canonical.setdefault(term.casefold(), term))
     for doc in docs.values():
         doc["terms"] = sorted(set(doc["terms"]))
-    all_terms = sorted({term for doc in docs.values() for term in doc["terms"]})
+    with factory.begin() as db:
+        selected = _selected_documents(db, pid, scope, docs)
+    target = scope.target.strip().casefold() if scope.target else None
+    triage_terms = sorted(
+        {
+            term
+            for doc_id in selected
+            for term in docs[doc_id]["terms"]
+            if target is None or term.casefold() == target
+        }
+    )
     authorized_mentions = (
         enrich_authorized_occurrences(
             engine,
             settings,
             user_id=user,
             frozen=frozen,
-            terms=all_terms,
+            terms=triage_terms,
+            pinned_view=view,
         )
-        if all_terms
+        if triage_terms
         else []
     )
-    decisions = _apply_target_triage(docs, authorized_mentions)
+    decisions = _apply_target_triage(docs, authorized_mentions, triage_terms)
     with factory.begin() as db:
         from .synthesis_locks import prepare
 
@@ -278,13 +300,16 @@ def _preview_with_candidates(engine, settings, pid, user, scope):
             authorize(db, pid, user)
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
         linked(db, pid, scope, frozen, user)
-        count, targets, had_candidates = _select_targets(db, pid, scope, docs, frozen)
+        count, targets, had_candidates = _select_targets(
+            db, pid, scope, docs, frozen, expected_docs=selected
+        )
         policy = read_policy_snapshot(db, settings, lock_read=True, stage2=True)
     signature = digest(
         [
             user,
             frozen,
             scope.model_dump(include=set(MigrationScope.model_fields)),
+            sorted(selected),
             count,
             targets,
             TRIAGE_VERSION,
@@ -319,11 +344,11 @@ def _preview_with_candidates(engine, settings, pid, user, scope):
         input_limit=_TASK.input_tokens,
         output_limit=_TASK.output_tokens,
     )
-    return data, targets, docs, frozen, policy.policy_digest, had_candidates
+    return data, targets, docs, frozen, view, selected, policy.policy_digest, had_candidates
 
 
 def preview(engine, settings, pid, user, scope):
-    data, targets, docs, frozen, policy_digest, _ = _preview_with_candidates(
+    data, targets, docs, frozen, _, _, policy_digest, _ = _preview_with_candidates(
         engine, settings, pid, user, scope
     )
     return data, targets, docs, frozen, policy_digest
@@ -344,8 +369,8 @@ def start(engine, settings, pid, user, body):
         if existing:
             return MigrationReceipt(task_id=existing.task_id)
     ledger.require_new_verification_policy(settings)
-    info, targets, docs, frozen, policy_digest, had_candidates = _preview_with_candidates(
-        engine, settings, pid, user, body
+    info, targets, docs, frozen, view, selected, policy_digest, had_candidates = (
+        _preview_with_candidates(engine, settings, pid, user, body)
     )
     if info.preview_digest != body.preview_digest:
         raise conflict()
@@ -354,9 +379,10 @@ def start(engine, settings, pid, user, body):
             raise conflict()
         gathered = {}
     else:
-        gathered = ledger.gather_many(
-            engine, settings, user_id=user, frozen=frozen, targets=targets
-        )
+        with pin_sources(engine, user, frozen, pinned_view=view):
+            gathered = ledger.gather_many(
+                engine, settings, user_id=user, frozen=frozen, targets=targets
+            )
     with factory.begin() as db:
         from .synthesis_locks import prepare
 
@@ -369,7 +395,11 @@ def start(engine, settings, pid, user, body):
             return MigrationReceipt(task_id=existing.task_id)
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
         proposal = linked(db, pid, body, frozen, user)
-        if select_targets(db, pid, body, docs, frozen) != (info.target_documents, targets):
+        if _select_targets(db, pid, body, docs, frozen, expected_docs=selected) != (
+            info.target_documents,
+            targets,
+            had_candidates,
+        ):
             raise conflict()
         if (
             read_policy_snapshot(db, settings, lock_read=True, stage2=True).policy_digest
@@ -392,6 +422,7 @@ def start(engine, settings, pid, user, body):
             run = ledger.attach_discovery(
                 db,
                 items,
+                settings=settings,
                 user_id=user,
                 task_id=task.task_id,
                 frozen=frozen,

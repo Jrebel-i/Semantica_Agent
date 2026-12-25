@@ -394,6 +394,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 ### [S16](16-scalable-knowledge-synthesis.md) · 主动迁移与续扫
 
+Wave F 沿用发起参数。范围预检与文档鉴权（F5）、分块归并（F1）、安全同名标签（F4）和数仓终态聚合（F3）默认生效。取消后由工作进程聚合已归并目标。隔离开关仅由部署配置，默认关闭（3B）。A 区返回 `partial_quarantine`、`quarantined_count` 和 `quarantined_sources`，虚构映射阻断整篇（2A）。Stage 2（F2-B）支持按 `QUARANTINED` 筛选，`coverage.quarantined_count` 计入分母，核实和归并分子不变。提案保留 `required=false`、`status=QUARANTINED` 的只读来源项，参与去重并要求人工批准（1B）。
+
 以下 REST 扩展已纳入 OpenAPI 和前端类型，保留原 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
 
 | 操作 | 输入与结果 |

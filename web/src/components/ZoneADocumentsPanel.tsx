@@ -48,6 +48,13 @@ const STATUS_FILTERS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'failed', label: '迁移失败' },
 ];
 
+function partialSync(item: { partial_quarantine?: boolean; quarantined_count?: number }, status: string, stage?: string | null) {
+  const count = item.quarantined_count ?? 0;
+  if (!item.partial_quarantine || count <= 0) return null;
+  const label = status === 'synced' ? '部分同步' : stage ?? statusLabel(status);
+  return `${label} · 已隔离 ${count} 条`;
+}
+
 function statusLabel(status: string): string {
   return STATUS_FILTERS.find((s) => s.id === status)?.label ?? status;
 }
@@ -864,8 +871,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                               data-testid={`badge-status-${item.doc_id}`}
                               className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]"
                             >
-                              <StatusBadge tone={item.migration_status === 'synced' ? 'green' : item.migration_status === 'failed' ? 'danger' : 'neutral'}>
-                                v{item.latest_version_number} · {statusLabel(item.migration_status)}
+                              <StatusBadge tone={partialSync(item, item.migration_status) ? 'amber' : item.migration_status === 'synced' ? 'green' : item.migration_status === 'failed' ? 'danger' : 'neutral'}>
+                                v{item.latest_version_number} · {partialSync(item, item.migration_status) ?? statusLabel(item.migration_status)}
                               </StatusBadge>
                             </span>
                           </div>
@@ -1028,7 +1035,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[11px]">
                       <span data-testid="doc-detail-migration-status">
-                        <StatusBadge tone="neutral">状态：{migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}</StatusBadge>
+                        <StatusBadge tone={partialSync(docDetail, docDetail.active_version.migration_status) ? 'amber' : 'neutral'}>
+                          状态：{partialSync(docDetail, docDetail.active_version.migration_status, migrationLabel) ?? migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}
+                        </StatusBadge>
                       </span>
                       {docDetail.is_deprecated && (
                         <span

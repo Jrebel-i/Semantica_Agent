@@ -158,6 +158,46 @@ def span_tuple(item):
     return (item.doc_id, item.version_id, item.start_line, item.end_line)
 
 
+def publication_closed(db, runs, anchors=(), bindings=(), refs=()):
+    from semantica_agent.semantic_audit.quarantine import provenance_closed
+
+    ids = [r.run_id for r in runs]
+    quarantined = list(
+        db.scalars(
+            select(Evidence).where(Evidence.run_id.in_(ids), Evidence.status == "QUARANTINED")
+        )
+    )
+    if not quarantined:
+        return True
+    excluded = {row.fingerprint for row in quarantined}
+    by_doc = {}
+    for row in quarantined:
+        doc, version, left, right = span_tuple(row.anchor)
+        by_doc.setdefault(doc, []).append((version, left, right, row.fingerprint))
+    merged = list(
+        db.scalars(select(Evidence).where(Evidence.run_id.in_(ids), Evidence.status == "MERGED"))
+    )
+    published = {row.fingerprint for row in merged}
+    public_spans = {span_tuple(row.anchor) for row in merged}
+    for anchor in anchors:
+        data = anchor if isinstance(anchor, dict) else anchor.model_dump()
+        if data.get("source_type", "zone_a") == "zone_a":
+            published.add(data.get("evidence_id"))
+            public_spans.add(span_tuple(data))
+    for binding in bindings:
+        data = binding if isinstance(binding, dict) else binding.model_dump()
+        public_spans.update(span_tuple(s) for s in data["source_evidence_refs"])
+    for doc, version in _zone_a_anchors(list(refs), [], []):
+        public_spans.add((doc, version, None, None))
+    for doc, version, start, end in public_spans:
+        for qversion, left, right, fingerprint in by_doc.get(doc, ()):
+            if (not version or version == qversion) and (
+                start is None or end is None or left <= end and start <= right
+            ):
+                published.add(fingerprint)
+    return provenance_closed(published, excluded)
+
+
 def is_span_excluded(span, excluded_spans):
     if not excluded_spans:
         return False
@@ -364,6 +404,17 @@ def prepare_preview(
     if any(path in bases and base != bases[path] for path, base in result.base_commits.items()):
         raise stale()
     refs, items = _evidence(db, live, revision, extra_anchors=extra_anchors)
+    proposal = db.get(DistillationProposal, live.proposal_id)
+    planning_runs = [
+        live,
+        *(r for r in current_runs(db, proposal, lock=False) if r.run_id != live.run_id),
+    ]
+    bindings = [
+        *json.loads(revision.impact_summary_json).get("topic_evidence", []),
+        *(topic_bindings or ()),
+    ]
+    if not publication_closed(db, planning_runs, items, bindings, refs):
+        raise stale()
     if not _zone_a_anchors(
         refs, [item.model_dump() for item in items], json.loads(revision.conflicts_json)
     ):
@@ -382,6 +433,18 @@ def prepare_preview(
         **({"topic_bindings": topic_bindings} if topic_bindings else {}),
         summary_note="采纳知识归并预览",
     ).model_dump(mode="json", exclude_unset=True)
+    if any(r.config.get("partial_quarantine_enabled") is True for r in planning_runs):
+        from .synthesis_draft import quarantined_items
+        from .synthesis_router import _public_target, _run_restricted
+
+        restricted = _run_restricted(db, [r.run_id for r in planning_runs])
+        labels = {r.target: _public_target(db, r, restricted=restricted) for r in planning_runs}
+        items_by_id = {item["item_id"]: item for item in json.loads(revision.pending_items_json)}
+        for item in quarantined_items(
+            db, planning_runs, restricted=restricted, public_labels=labels
+        ):
+            items_by_id.setdefault(item["item_id"], item)
+        draft["pending_items"] = list(items_by_id.values())
     previous = db.scalar(
         select(SynthesisPreview).where(
             SynthesisPreview.run_id == live.run_id, SynthesisPreview.run_version == live.version

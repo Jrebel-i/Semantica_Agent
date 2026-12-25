@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
-import { getStructuredPrimaryFields } from './DistillationReviewTabs';
+import { EvidenceConflictsTab, getStructuredPrimaryFields } from './DistillationReviewTabs';
 
 type ProjectItem = components['schemas']['ProjectItem'];
 
@@ -349,6 +349,16 @@ describe('DistillationReviewFlow', () => {
     },
     15000,
   );
+
+  it('保留隔离来源并禁用状态编辑', () => {
+    render(<EvidenceConflictsTab evidenceRefs={[]} evidenceItems={[]} conflicts={[]} ambiguities={[]}
+      pendingItems={[{item_id:'qrn_1',status:'QUARANTINED',description:'一条来源',required:false}]}
+      clarificationDraft={{}} rationaleDraft="" nextRevision={2} submitting={false} readOnly={false}
+      onChangeClarification={vi.fn()} onChangeConflict={vi.fn()} onChangePendingItem={vi.fn()}
+      onChangeRationale={vi.fn()} onSaveEvidenceRevision={vi.fn()} />);
+    expect(screen.getByText('已隔离')).toBeVisible();
+    expect(screen.queryByTestId('select-pending-status-qrn_1')).toBeNull();
+  });
 
   it('disables returning to the list while a review submission is in flight', async () => {
     const user = userEvent.setup();

@@ -330,6 +330,7 @@ def lock_run(
     read=False,
     completing=False,
     preflight=True,
+    preload_only=False,
     completing_rules=None,
     completing_metadata=None,
 ):
@@ -346,7 +347,7 @@ def lock_run(
     target_refs = set()
     rows_by_target = defaultdict(list)
     rules_by_target: dict[str, dict[str, list[Rule]]] = defaultdict(lambda: defaultdict(list))
-    if completing:
+    if completing and preflight:
         task_runs = list(
             db.scalars(select(Run).where(Run.project_id == pid, Run.task_id == prior.task_id))
         )
@@ -418,6 +419,8 @@ def lock_run(
             )
             if reused_docs - docs:
                 prepare(db, pid, ids, documents=docs | reused_docs)
+    if preload_only:
+        return prior
     lock_scope(db, pid, ids, read=read)
     live = db.scalar(stmt.with_for_update(read=read).execution_options(populate_existing=True))
     if not live or live.project_id != pid or live.proposal_id != proposal_id:

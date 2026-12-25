@@ -1,6 +1,7 @@
 """Fence S16 checkpoints and completion with S01 worker leases."""
 
 from datetime import timedelta
+from hashlib import sha256
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -44,17 +45,125 @@ def _bound(row, payload, run):
     )
 
 
+def _barrier_key(task_id):
+    return "barrier:" + sha256(task_id.encode()).hexdigest()
+
+
+def _barrier_bound(row, payload, run):
+    return bool(
+        run
+        and row.kind == KIND
+        and row.idempotent
+        and row.user_id == run.user_id
+        and row.project_id == run.project_id == run.frozen.get("project_id")
+        and run.source == "migration"
+        and run.frozen.get("project_type") == "warehouse"
+        and payload == dict(run_id=run.run_id, barrier_task_id=run.task_id)
+        and row.dedupe_key in (_barrier_key(run.task_id), f"barrier:{run.run_id}")
+    )
+
+
 def ready(db, row, payload):
     rid = payload.get("run_id")
-    return isinstance(rid, str) and _bound(row, payload, db.get(Run, rid))
+    if not isinstance(rid, str):
+        return False
+    run = db.get(Run, rid)
+    return _bound(row, payload, run) or _barrier_bound(row, payload, run)
 
 
-def require_active_lease(db, job, run):
+def trigger_task_barrier(db, *, project_id, task_id, user_id, settings, inline_worker=False):
+    """Queue once in the terminal transition's project-locked transaction."""
+    from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
+
+    from .synthesis_draft import eligible_runs
+
+    eligible = eligible_runs(db, project_id, task_id)
+    if not eligible or eligible[0].frozen.get("project_type") != "warehouse":
+        return None
+    anchor = eligible[0]
+    try:
+        return submit_job_in_session(
+            db,
+            SubmitJobInput(
+                project_id=project_id,
+                kind=KIND,
+                dedupe_key=_barrier_key(task_id),
+                payload=dict(run_id=anchor.run_id, barrier_task_id=task_id),
+            ),
+            user_id=anchor.user_id,
+        ).job_id
+    except AppError as exc:
+        if exc.code != "JOB_ALREADY_ACTIVE":
+            raise
+        return exc.data["existing_job_id"]
+
+
+def on_terminal(db, run, settings, user_id, *, inline_worker=True):
+    from .synthesis_draft import _TERMINAL_PHASES, materialize
+
+    if run.phase not in _TERMINAL_PHASES:
+        return
+    if (
+        run.source != "migration"
+        or run.proposal_id
+        or run.frozen.get("project_type") != "warehouse"
+    ):
+        if inline_worker and run.phase == "merged":
+            materialize(db, run, settings=settings, user_id=user_id)
+        return
+    trigger_task_barrier(
+        db,
+        project_id=run.project_id,
+        task_id=run.task_id,
+        user_id=user_id,
+        settings=settings,
+        inline_worker=False,
+    )
+
+
+def _execute_barrier(engine, settings, job):
+    from semantica_agent.modules.documents.snapshots import (
+        bind_preloaded_evidence,
+        capture_preloaded_evidence,
+    )
+    from semantica_agent.modules.warehouse.publication import lock_project
+
+    from .synthesis_draft import eligible_runs, materialize
+
+    factory = create_session_factory(engine)
+    rid = job.payload["run_id"]
+    with factory() as pre:
+        if not _barrier_bound(job, job.payload, pre.get(Run, rid)):
+            raise _lost()
+        lock_run(pre, rid, pid=job.project_id, completing=True, preload_only=True)
+        evidence = capture_preloaded_evidence(pre)
+    with factory.begin() as db:
+        bind_preloaded_evidence(db, evidence)
+        lock_project(db, job.project_id)
+        anchor = lock_run(db, rid, pid=job.project_id, completing=True, preflight=False)
+        if not _barrier_bound(job, job.payload, anchor):
+            raise _lost()
+        runs = eligible_runs(db, job.project_id, anchor.task_id)
+        live = runs[0] if runs else None
+        if live and live is not anchor:
+            live = lock_run(db, live.run_id, pid=job.project_id, completing=True, preflight=False)
+        require_active_lease(db, job, anchor, barrier=True)
+        if live:
+            materialize(db, live, settings=settings, user_id=live.user_id)
+        if not complete_in_session(
+            db, job.job_id, job.lease_token, job.attempt, job.payload, _utc_now()
+        ):
+            raise _lost()
+    return JobExecutionOutcome(status="succeeded", result=job.payload)
+
+
+def require_active_lease(db, job, run, *, barrier=False):
+    bound = _barrier_bound if barrier else _bound
     row = db.get(BackgroundJob, job.job_id, with_for_update=True, populate_existing=True)
     now = _utc_now()
     if (
         not row
-        or not _bound(row, _safe_json_loads(row.payload_json) or {}, run)
+        or not bound(row, _safe_json_loads(row.payload_json) or {}, run)
         or row.user_id != job.user_id
         or row.state != "running"
         or row.attempt != job.attempt
@@ -188,22 +297,32 @@ def _block(run, reason, now):
     run.updated_at = now
 
 
-def exhausted(db, row, now):
+def exhausted(db, row, now, settings=None):
     """The scanner commits this change only if the same failed generation still owns the job."""
     payload = _safe_json_loads(row.payload_json) or {}
     rid = payload.get("run_id")
     if isinstance(rid, str):
         run = lock_run(db, rid, pid=row.project_id, preflight=False)
+        if _barrier_bound(row, payload, run):
+            return None
         if _bound(row, payload, run):
             _block(run, "任务重试次数已用尽，请核对检查点后续扫", now)
+            return run
 
 
 def _failed(db, job, code, message, settings=None):
     run = lock_run(db, job.payload["run_id"], pid=job.project_id, preflight=False)
+    if _barrier_bound(job, job.payload, run):
+        row, now = require_active_lease(db, job, run, barrier=True)
+        row.state = "failed" if row.attempt >= row.max_attempts else "pending_dispatch"
+        row.lease_token = row.lease_until = row.dispatched_at = None
+        row.error_code, row.error_message, row.updated_at = code, message, now
+        return JobExecutionOutcome(status="failed", error_code=code, error_message=message)
     guard(db, job, run, lease_seconds=_lease_seconds(settings))
     now = _utc_now()
     row = db.get(BackgroundJob, job.job_id)
     _block(run, message, now)
+    on_terminal(db, run, settings, run.user_id)
     row.state = "failed"
     row.lease_token = row.lease_until = None
     row.error_code = code
@@ -273,6 +392,15 @@ def _run(engine, settings, job, factory):
 
 def execute(engine, settings, job: ClaimedJob) -> JobExecutionOutcome:
     try:
+        if "barrier_task_id" in job.payload:
+            try:
+                return _execute_barrier(engine, settings, job)
+            except AppError as exc:
+                code, reason = _classify_app_error(exc)
+            except Exception:
+                code, reason = "SYNTHESIS_BARRIER_FAILED", "聚合出稿失败，请核对后重试"
+            with create_session_factory(engine).begin() as db:
+                return _failed(db, job, code, reason, settings)
         return _run(engine, settings, job, create_session_factory(engine))
     except (AppError, SQLAlchemyError):
         return JobExecutionOutcome(status="failed", error_code=LEASE_LOST)

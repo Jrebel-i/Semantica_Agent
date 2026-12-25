@@ -15272,7 +15272,8 @@
               "CONFLICTED",
               "UNRESOLVED",
               "BUDGET_EXHAUSTED",
-              "SOURCE_UNAVAILABLE"
+              "SOURCE_UNAVAILABLE",
+              "QUARANTINED"
             ],
             "title": "Status",
             "type": "string"
@@ -20688,6 +20689,16 @@
             "title": "Merged",
             "type": "integer"
           },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_statements": {
+            "default": 0,
+            "title": "Quarantined Statements",
+            "type": "integer"
+          },
           "raw_mentions": {
             "title": "Raw Mentions",
             "type": "integer"
@@ -20788,6 +20799,7 @@
               "EXTRACTED",
               "VERIFIED",
               "MERGED",
+              "QUARANTINED",
               "CONFLICTED",
               "EXCLUDED",
               "FAILED"
@@ -20958,6 +20970,7 @@
               "EXTRACTED",
               "VERIFIED",
               "MERGED",
+              "QUARANTINED",
               "CONFLICTED",
               "EXCLUDED",
               "FAILED"
@@ -23235,6 +23248,11 @@
             "title": "Parser Warnings",
             "type": "array"
           },
+          "partial_quarantine": {
+            "default": false,
+            "title": "Partial Quarantine",
+            "type": "boolean"
+          },
           "pending_verification_items": {
             "items": {
               "additionalProperties": true,
@@ -23257,6 +23275,19 @@
               }
             ],
             "title": "Published Version Id"
+          },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Quarantined Sources",
+            "type": "array"
           },
           "requires_human_review": {
             "default": true,
@@ -23393,6 +23424,11 @@
             "title": "Migration Status",
             "type": "string"
           },
+          "partial_quarantine": {
+            "default": false,
+            "title": "Partial Quarantine",
+            "type": "boolean"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
@@ -23407,6 +23443,19 @@
               }
             ],
             "title": "Published Version Id"
+          },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Quarantined Sources",
+            "type": "array"
           },
           "title": {
             "title": "Title",
@@ -23579,9 +23628,27 @@
             ],
             "title": "Outstanding Call Id"
           },
+          "partial_quarantine": {
+            "default": false,
+            "title": "Partial Quarantine",
+            "type": "boolean"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
+          },
+          "quarantined_count": {
+            "default": 0,
+            "title": "Quarantined Count",
+            "type": "integer"
+          },
+          "quarantined_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Quarantined Sources",
+            "type": "array"
           },
           "requires_human_review": {
             "default": true,
@@ -31463,6 +31530,7 @@
                     "EXTRACTED",
                     "VERIFIED",
                     "MERGED",
+                    "QUARANTINED",
                     "CONFLICTED",
                     "EXCLUDED",
                     "FAILED"

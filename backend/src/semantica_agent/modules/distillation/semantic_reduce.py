@@ -638,46 +638,61 @@ def _bounds(rule):
     return result
 
 
-def _normalized_formula_ast(formula):
+def _normalized_formula_ast(formula, *, strip_qualifiers=True, tiled=True):
     from sqlglot import exp, parse_one
 
     def strip_qualifier(node):
-        if isinstance(node, exp.Column):
+        if strip_qualifiers and isinstance(node, exp.Column):
             return exp.column(node.name.casefold())
         return node
 
-    return parse_one(formula, read="doris").transform(strip_qualifier)
+    try:
+        tree = parse_one(formula, read="doris").transform(strip_qualifier)
+        if not tiled:
+            return tree
+        for node in reversed(list(tree.walk())):
+            if isinstance(node, (exp.Add, exp.Mul)) and node.left.sql() > node.right.sql():
+                left, right = node.left, node.right
+                node.set("this", right)
+                node.set("expression", left)
+        return tree
+    except Exception:
+        return None
 
 
-def _proven_conflict(left, right):
-    if (
-        left.unit != right.unit
-        or left.conditions != right.conditions
-        or left.exceptions != right.exceptions
-        or left.effective_from != right.effective_from
-        or left.effective_to != right.effective_to
-    ):
+def _conflict_signature(rule, tiled):
+    return (
+        rule.unit,
+        *((rule.precision, rule.grain) if tiled else ()),
+        tuple(rule.conditions),
+        tuple(rule.exceptions),
+        rule.effective_from,
+        rule.effective_to,
+    )
+
+
+def _proven_conflict(left, right, *, tiled=True):
+    if _conflict_signature(left, tiled) != _conflict_signature(right, tiled):
         return False
-    if _disjoint(_bounds(left) | _bounds(right)):
+    if not tiled and _disjoint(_bounds(left) | _bounds(right)):
         return True
     formulas = [verified_aggregate_expression(r) for r in (left, right)]
-    if all(formulas):
-        return _normalized_formula_ast(formulas[0]) != _normalized_formula_ast(formulas[1])
-    return False
+    if tiled and any(
+        r.formula and not expr for r, expr in zip((left, right), formulas, strict=True)
+    ):
+        return False
+    parsed = [_normalized_formula_ast(expr, tiled=tiled) for expr in formulas if expr]
+    if any(tree is None for tree in parsed):
+        return False
+    return _disjoint(_bounds(left) | _bounds(right)) or (
+        len(parsed) == 2 and parsed[0] != parsed[1]
+    )
 
 
-def _bucket_proven_conflicts(part, rules) -> set[str]:
+def _bucket_proven_conflicts(part, rules, *, tiled=True) -> set[str]:
     buckets = defaultdict(list)
     for key in part:
-        rule = rules[key]
-        sig = (
-            rule.unit,
-            tuple(rule.conditions),
-            tuple(rule.exceptions),
-            rule.effective_from,
-            rule.effective_to,
-        )
-        buckets[sig].append(key)
+        buckets[_conflict_signature(rules[key], tiled)].append(key)
     conflicted = set()
     for keys in buckets.values():
         if len(keys) < 2:
@@ -687,8 +702,18 @@ def _bucket_proven_conflicts(part, rules) -> set[str]:
         for key in keys:
             rule = rules[key]
             expr = verified_aggregate_expression(rule)
+            if tiled and rule.formula and not expr:
+                continue
             if expr:
-                by_formula[_normalized_formula_ast(expr).sql(dialect="doris")].append(key)
+                ast_value = _normalized_formula_ast(expr, tiled=tiled)
+                if ast_value is None:
+                    continue
+                if not tiled:
+                    try:
+                        ast_value = ast_value.sql(dialect="doris")
+                    except Exception:
+                        continue
+                by_formula[ast_value].append(key)
             for bound in _bounds(rule):
                 by_lhs[bound[0]].append((key, bound))
         if len(by_formula) > 1:
@@ -715,26 +740,34 @@ class _ReduceWindowError(BudgetError):
     pass
 
 
-def _relations(journal, dimension, part, pairs, rules, origins):
-    from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
-
-    from .semantic_verify import _RELATION, PROTOCOL_V3, request
-    from .synthesis_records import digest, encoded
-
-    payload = dict(
+def _payload(dimension, part, pairs, rules, origins):
+    return dict(
         dimension=dimension,
         rules={k: statement_data(rules[k]) for k in part},
         source_ids={k: sorted(origins[k]) for k in part},
         pairs=pairs,
     )
+
+
+def _relations(journal, dimension, part, pairs, rules, origins, *, group_digest=None):
+    from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
+
+    from .semantic_verify import _RELATION, PROTOCOL_V3, request
+    from .synthesis_records import digest, encoded
+
+    payload = _payload(dimension, part, pairs, rules, origins)
     primary, *verifiers = journal.calls.models
     if len(pairs) > 128 or len(encoded(payload)) > primary.window.reduce_payload_limit:
         raise _ReduceWindowError(_LIMIT)
 
-    def validate(answer):
+    def checked_rows(answer):
         rows = ReduceRelationResponse.model_validate(answer).relations
         if [(r.left_id, r.right_id) for r in rows] != pairs:
             raise ValueError(_REVIEW)
+        return rows
+
+    def validate(answer):
+        checked_rows(answer)
         return answer
 
     def spec(i, model):
@@ -752,7 +785,7 @@ def _relations(journal, dimension, part, pairs, rules, origins):
             inputs=part,
             model_spec=model,
             role=f"verifier_{i}" if i else "primary",
-            group_digest=digest(part),
+            group_digest=group_digest or digest(part),
             candidate_digest=digest(payload),
             protocol_version=PROTOCOL_V3,
             validate=validate,
@@ -761,9 +794,11 @@ def _relations(journal, dimension, part, pairs, rules, origins):
     primary_spec = spec(0, primary)
     audits = [spec(i, m) for i, m in enumerate(verifiers, 1)]
     responses = [journal.run_call(**primary_spec), *journal.run_calls_parallel(audits)]
+    if len(responses) != len(journal.calls.models):
+        raise ValueError(_REVIEW)
     votes = defaultdict(set)
     for response, _ in responses:
-        for r in ReduceRelationResponse.model_validate(response).relations:
+        for r in checked_rows(response):
             votes[r.left_id, r.right_id].add(r.relation)
     compatible = frozenset({"EQUIVALENT", "COMPLEMENTARY", "DISTINCT_SCOPE", "DISTINCT_PERIOD"})
     return {
@@ -778,10 +813,249 @@ def _relations(journal, dimension, part, pairs, rules, origins):
     }
 
 
+REDUCER_REVISION = "reduce-tile-v1"
+MAX_REDUCE_SURVIVORS = 64
+MAX_REDUCE_TILES = 32
+REDUCER_LIMITS = dict(
+    max_survivors=MAX_REDUCE_SURVIVORS, max_tiles=MAX_REDUCE_TILES, per_pair_bytes=280
+)
+
+
+def _relation_capacity(journal):
+    models = journal.calls.models
+    capacities = [
+        (
+            min(
+                model.window.audit_output_reserve if index else model.window.output_reserve,
+                model.window.audit_response_byte_limit
+                if index
+                else model.window.response_byte_limit,
+            )
+            - 64
+        )
+        // REDUCER_LIMITS["per_pair_bytes"]
+        for index, model in enumerate(models)
+    ]
+    return min(128, *capacities), min(model.window.reduce_payload_limit for model in models)
+
+
+def _clusters(part, rules, relations, review):
+    from itertools import combinations
+
+    members = {key: {key} for key in part}
+    for (a, b), kind in relations.items():
+        if kind == "CONTRADICTORY":
+            review[a] = review[b] = _CONFLICT
+        elif kind == "INSUFFICIENT_EVIDENCE":
+            review.setdefault(a, _REVIEW)
+            review.setdefault(b, _REVIEW)
+        elif kind == "EQUIVALENT" and members[a] is not members[b]:
+            union = members[a] | members[b]
+            for key in union:
+                members[key] = union
+    result = {}
+    for key in part:
+        cluster = members[key]
+        if key != min(cluster):
+            continue
+        if any(review.get(k) == _CONFLICT for k in cluster):
+            review.update(dict.fromkeys(cluster, _CONFLICT))
+        elif (
+            cluster.intersection(review)
+            or len({(rules[k].effective_from, rules[k].effective_to) for k in cluster}) > 1
+            or any(
+                relations.get((a, b), relations.get((b, a))) != "EQUIVALENT"
+                for a, b in combinations(cluster, 2)
+            )
+        ):
+            for k in cluster:
+                review.setdefault(k, _REVIEW)
+        if cluster.intersection(review):
+            result.update({k: {k} for k in cluster})
+        else:
+            result[key] = cluster
+    return result
+
+
+def _matrix_blocks(survivors, origin_tile, pairs, fits):
+    by_origin = defaultdict(list)
+    for key in survivors:
+        by_origin[origin_tile[key]].append(key)
+    blocks = list(by_origin.values())
+    while True:
+        locations = {k: i for i, block in enumerate(blocks) for k in block}
+        pending = defaultdict(list)
+        for a, b in pairs:
+            pending[locations[a], locations[b]].append((a, b))
+        if len(pending) > MAX_REDUCE_TILES:
+            raise _ReduceWindowError(_LIMIT)
+        units = []
+        for (i, j), edges in pending.items():
+            keys = blocks[i] + blocks[j]
+            if fits(keys, edges):
+                units.append((i, j, keys, edges))
+                continue
+            index = max((i, j), key=lambda idx: len(blocks[idx]))
+            block = blocks[index]
+            if len(block) == 1:
+                raise _ReduceWindowError(_LIMIT)
+            mid = len(block) // 2
+            blocks[index : index + 1] = [block[:mid], block[mid:]]
+            break
+        else:
+            return units
+
+
+def _largest_pairs(dimension, part, pairs, rules, origins):
+    """Fixed-length fingerprints leave only the raw and JSON-escaped rule sizes variable."""
+    from .synthesis_records import encoded
+
+    sizes = {}
+    for key in part:
+        single = encoded(_payload(dimension, [key], [], rules, origins))
+        sizes[key] = len(single), len(encoded(single.decode()))
+    for index in (0, 1):
+        yield max(pairs, key=lambda pair: sizes[pair[0]][index] + sizes[pair[1]][index])
+
+
+def _tiled_relations(journal, dimension, part, pairs, rules, origins, review):
+    from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
+
+    from .semantic_verify import _RELATION, request
+    from .synthesis_records import digest, encoded
+
+    max_pairs, payload_limit = _relation_capacity(journal)
+    if max_pairs <= 0:
+        raise _ReduceWindowError(_LIMIT)
+
+    def fits(keys, edges):
+        if len(edges) > max_pairs:
+            return False
+        payload = _payload(dimension, keys, edges, rules, origins)
+        if len(encoded(payload)) > payload_limit:
+            return False
+        try:
+            for i, model in enumerate(journal.calls.models):
+                request(model, _RELATION, payload, ReduceRelationResponse, audit=bool(i))
+        except BudgetError:
+            return False
+        return True
+
+    if fits(part, pairs):
+        return _relations(journal, dimension, part, pairs, rules, origins)
+
+    for largest in _largest_pairs(dimension, part, pairs, rules, origins):
+        if not fits(list(largest), [largest]):
+            raise _ReduceWindowError(_LIMIT)
+
+    all_relations = {}
+    executed = 0
+
+    def execute(level, indices, keys, edges):
+        nonlocal executed
+        if not edges:
+            return {}
+        if executed >= MAX_REDUCE_TILES:
+            raise _ReduceWindowError(_LIMIT)
+        executed += 1
+        checkpoint = digest([REDUCER_REVISION, dimension, level, *indices, keys, edges])
+        votes = _relations(journal, dimension, keys, edges, rules, origins, group_digest=checkpoint)
+        if votes.keys() != set(edges):
+            raise ValueError(_REVIEW)
+        all_relations.update(votes)
+        return votes
+
+    incoming = defaultdict(list)
+    for a, b in pairs:
+        incoming[b].append(a)
+    tiles = []
+    tile, edges = [], []
+    for key in part:
+        candidate = tile + [key]
+        extended = edges + [(a, key) for a in incoming[key] if a in tile]
+        if tile and not fits(candidate, extended):
+            tiles.append((tile, sorted(edges)))
+            tile, edges = [key], []
+        else:
+            tile, edges = candidate, extended
+    tiles.append((tile, sorted(edges)))
+    if sum(bool(edges) for _, edges in tiles) > MAX_REDUCE_TILES:
+        raise _ReduceWindowError(_LIMIT)
+    origin_tile = {}
+    cluster_members = {}
+    for index, (tile, edges) in enumerate(tiles):
+        votes = execute("leaf", [index], tile, edges)
+        cluster_members.update(_clusters(tile, rules, votes, review))
+        origin_tile.update(dict.fromkeys(tile, index))
+    survivors = [k for k in part if k in cluster_members]
+    if len(survivors) > MAX_REDUCE_SURVIVORS:
+        raise _ReduceWindowError(_LIMIT)
+    cross_pairs = [
+        (a, b)
+        for a, b in pairs
+        if a in cluster_members and b in cluster_members and origin_tile[a] != origin_tile[b]
+    ]
+    if not cross_pairs:
+        return all_relations
+    if fits(survivors, cross_pairs):
+        execute("root", [], survivors, cross_pairs)
+        return all_relations
+
+    units = _matrix_blocks(survivors, origin_tile, cross_pairs, fits)
+    if executed + len(units) > MAX_REDUCE_TILES:
+        raise _ReduceWindowError(_LIMIT)
+    try:
+        for i, j, keys, edges in units:
+            execute("cross", [i, j], keys, edges)
+    except BudgetError:
+        _clusters(part, rules, all_relations, review)
+        raise
+    return all_relations
+
+
 class ReduceBudgetError(BudgetError):
     def __init__(self, blocked: dict[str, str]) -> None:
         super().__init__(_LIMIT)
         self.blocked = blocked
+
+
+def _pre_clusters(group, rules):
+    from .target_triage import is_safe_public_label
+
+    buckets = defaultdict(list)
+    clusters = {}
+    for key in group:
+        rule = rules[key]
+        tree = (
+            _normalized_formula_ast(rule.formula, strip_qualifiers=False) if rule.formula else None
+        )
+        if (rule.formula and tree is None) or (
+            rule.display_label
+            and not is_safe_public_label(rule.target, rule.display_label, require_distinct=False)
+        ):
+            clusters[key] = [key]
+            continue
+        signature = (
+            rule.statement_type,
+            unicodedata.normalize("NFC", rule.assertion.strip()),
+            tree,
+            rule.unit,
+            rule.precision,
+            rule.grain,
+            tuple(rule.conditions),
+            tuple(rule.exceptions),
+            rule.effective_from,
+            rule.effective_to,
+        )
+        buckets[signature].append(key)
+    for keys in buckets.values():
+        labels = {rules[k].display_label for k in keys if rules[k].display_label}
+        if len(labels) > 1:
+            clusters.update({k: [k] for k in keys})
+        else:
+            rep = min(keys, key=lambda k: (not rules[k].display_label, k))
+            clusters[rep] = keys
+    return clusters
 
 
 def reduce_rules_v2(by_source, *, journal):
@@ -802,18 +1076,35 @@ def reduce_rules_v2(by_source, *, journal):
             definitions[_context(rule)].append(rule)
     representatives = dict(rules)
     review = {}
+    config = getattr(getattr(journal.calls, "run", None), "config", None) or {}
+    tiled = config.get("reducer_revision") == REDUCER_REVISION
+    pre_clusters = {}
+    comparison_origins = {}
+    max_reductions = math.isqrt(2 * MAX_REDUCE_TILES * 128 * MAX_REDUCE_SURVIVORS)
+    max_part = max_reductions + MAX_REDUCE_SURVIVORS if tiled else 129
     budget_exceeded = False
     for (dimension, _), group in groups.items():
+        if tiled:
+            if budget_exceeded:
+                break
+            clusters = _pre_clusters(group, rules)
+            pre_clusters.update(clusters)
+            group = [k for k in group if k in clusters]
+            for rep, originals in clusters.items():
+                comparison_origins[rep] = set().union(*(origins[k] for k in originals))
         for part in _groups(group, rules):
+            if tiled and budget_exceeded:
+                break
             if len(part) < 2:
                 continue
             pairs = []
-            if len(part) > 129:
-                for key in _bucket_proven_conflicts(part, rules):
+            oversized = len(part) > max_part
+            if oversized:
+                for key in _bucket_proven_conflicts(part, rules, tiled=tiled):
                     review[key] = _CONFLICT
             else:
                 for a, b in _overlap_pairs(part, rules):
-                    if _proven_conflict(rules[a], rules[b]):
+                    if _proven_conflict(rules[a], rules[b], tiled=tiled):
                         review[a] = review[b] = _CONFLICT
                     else:
                         pairs.append((a, b))
@@ -822,11 +1113,18 @@ def reduce_rules_v2(by_source, *, journal):
             if budget_exceeded:
                 continue
             try:
-                if len(part) > 129:
+                if oversized:
                     raise _ReduceWindowError(_LIMIT)
+                if tiled:
+                    relations = _tiled_relations(
+                        journal, dimension, part, pairs, rules, comparison_origins, review
+                    )
+                    for rep, members in _clusters(part, rules, relations, review).items():
+                        for key in members:
+                            representatives[key] = rules[rep]
+                    continue
                 relations = _relations(journal, dimension, part, pairs, rules, origins)
             except _ReduceWindowError:
-                budget_exceeded = True
                 for key in part:
                     review.setdefault(key, _LIMIT)
                 continue
@@ -864,9 +1162,14 @@ def reduce_rules_v2(by_source, *, journal):
                         review.setdefault(k, _REVIEW)
                 elif not cluster.intersection(review):
                     representatives[key] = rules[min(cluster)]
+    for rep, originals in pre_clusters.items():
+        for key in originals:
+            representatives[key] = representatives[rep]
+            if rep in review:
+                review[key] = review[rep]
     blocked = {}
     for key, rule in rules.items():
-        if review.get(key) != _CONFLICT and _unresolved(rule, definitions):
+        if _unresolved(rule, definitions) and review.get(key) != _CONFLICT:
             review[key] = "UNRESOLVED_REFERENCE"
         if key in review:
             reason = review[key]

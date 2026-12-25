@@ -252,6 +252,8 @@ def build_verification_policy(
         disable_thinking,
         cred_bound,
     ]
+    if stage2 is not False and settings.stage2_partial_quarantine_enabled:
+        signature.append({"partial_quarantine_enabled": True})
     if settings.escalation_enabled:
         fingerprints = {}
         stages = (stage2,) if stage2 is not None else (False, True)

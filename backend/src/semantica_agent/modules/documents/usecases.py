@@ -128,6 +128,9 @@ class ZoneADocumentListItem(BaseModel):
     is_deprecated: bool = False
     is_frozen: bool = False
     latest_task_id: str | None = None
+    partial_quarantine: bool = False
+    quarantined_count: int = 0
+    quarantined_sources: list[dict[str, Any]] = Field(default_factory=list)
     updated_at_utc: str
 
 
@@ -282,6 +285,9 @@ class ZoneAMigrationTaskItem(BaseModel):
     legacy_baseline: bool = False
     stale_ignored: bool = False
     requires_human_review: bool = True
+    partial_quarantine: bool = False
+    quarantined_count: int = 0
+    quarantined_sources: list[dict[str, Any]] = Field(default_factory=list)
     error_code: str | None = None
     error_detail: str | None = None
     created_at_utc: str
@@ -326,6 +332,9 @@ class ZoneADocumentDetailData(BaseModel):
     pending_verification_items: list[dict[str, Any]] = Field(default_factory=list)
     mentions: list[ZoneAConceptMentionItem] = Field(default_factory=list)
     requires_human_review: bool = True
+    partial_quarantine: bool = False
+    quarantined_count: int = 0
+    quarantined_sources: list[dict[str, Any]] = Field(default_factory=list)
     candidate_manifest_sha256: str | None = None
     editable: bool = False
 
@@ -574,6 +583,23 @@ def get_zone_a_tree(
     total_pages = ceil(total / page_size) if total > 0 else 0
     start = (page - 1) * page_size
     page_items = filtered_docs[start : start + page_size]
+    task_ids = [d.latest_task_id for d in page_items if d.latest_task_id]
+    with session_factory() as session:
+        quarantine_by_task = (
+            {
+                key: _quarantine_fields(_safe_json_obj(raw, {}))
+                for key, raw in session.execute(
+                    select(
+                        ZoneAMigrationTask.task_id, ZoneAMigrationTask.verification_payload_json
+                    ).where(
+                        ZoneAMigrationTask.project_id == project_id,
+                        ZoneAMigrationTask.task_id.in_(task_ids),
+                    )
+                )
+            }
+            if task_ids
+            else {}
+        )
 
     return ZoneATreeData(
         project_id=project.project_id,
@@ -596,6 +622,7 @@ def get_zone_a_tree(
                 is_deprecated=bool(d.is_deprecated),
                 is_frozen=bool(d.is_frozen),
                 latest_task_id=d.latest_task_id,
+                **quarantine_by_task.get(d.latest_task_id, {}),
                 updated_at_utc=_format_utc(d.updated_at),
             )
             for d in page_items
@@ -1182,6 +1209,7 @@ def get_zone_a_document_detail(
         requires_human_review=(
             bool(version_task.requires_human_review) if version_task is not None else True
         ),
+        **_quarantine_fields(ver_payload),
         candidate_manifest_sha256=(
             version_task.candidate_manifest_sha256 if version_task is not None else None
         ),
@@ -1196,6 +1224,24 @@ def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return fallback
+
+
+def _quarantine_fields(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not payload.get("partial_quarantine"):
+        return {}
+    from semantica_agent.semantic_audit.quarantine import stage1_entry_quarantinable, valid_span
+
+    sources = payload.get("quarantined_sources")
+    if (
+        payload["partial_quarantine"] is not True
+        or not isinstance(sources, list)
+        or not sources
+        or not all(valid_span(s) and stage1_entry_quarantinable(s) for s in sources)
+    ):
+        raise snapshots._invalid()
+    return dict(
+        partial_quarantine=True, quarantined_count=len(sources), quarantined_sources=sources
+    )
 
 
 def _call_is_active(task: ZoneAMigrationTask, now: datetime, *, timeout_seconds: int = 180) -> bool:
@@ -1215,6 +1261,7 @@ def _serialize_task(
     row: ZoneAMigrationTask, *, timeout_seconds: int = 180
 ) -> ZoneAMigrationTaskItem:
     completed = _safe_json_obj(row.completed_stages_json, [])
+    verification = _safe_json_obj(row.verification_payload_json, {})
     outstanding = (
         None
         if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
@@ -1257,6 +1304,7 @@ def _serialize_task(
         legacy_baseline=bool(row.legacy_baseline),
         stale_ignored=bool(row.stale_ignored),
         requires_human_review=bool(row.requires_human_review),
+        **_quarantine_fields(verification),
         error_code=row.error_code,
         error_detail=row.error_detail,
         created_at_utc=_format_utc(row.created_at),
@@ -1286,13 +1334,11 @@ def list_zone_a_migration_tasks(
         if doc_id:
             filters.append(ZoneAMigrationTask.doc_id == doc_id)
         total = session.scalar(select(func.count(ZoneAMigrationTask.task_id)).where(*filters))
-        # Progress polling needs anchors for this page only, never model payloads.
         stmt = (
             select(ZoneAMigrationTask)
             .options(
                 selectinload(ZoneAMigrationTask.batches),
                 defer(ZoneAMigrationTask.generated_payload_json),
-                defer(ZoneAMigrationTask.verification_payload_json),
             )
             .where(*filters)
             .order_by(ZoneAMigrationTask.updated_at.desc(), ZoneAMigrationTask.task_id.asc())
@@ -1947,6 +1993,8 @@ def update_zone_a_document_flags(
         session.commit()
         session.refresh(doc)
         effective = _effective_versions(session, project_id)
+        task = session.get(ZoneAMigrationTask, doc.latest_task_id) if doc.latest_task_id else None
+        verification = _safe_json_obj(task.verification_payload_json if task else None, {})
         return ZoneADocumentListItem(
             doc_id=doc.doc_id,
             project_id=doc.project_id,
@@ -1962,6 +2010,7 @@ def update_zone_a_document_flags(
             is_deprecated=bool(doc.is_deprecated),
             is_frozen=bool(doc.is_frozen),
             latest_task_id=doc.latest_task_id,
+            **_quarantine_fields(verification),
             updated_at_utc=_format_utc(doc.updated_at),
         )
 
@@ -2412,7 +2461,12 @@ def execute_zone_a_migration_task(
                     legacy_replacement=legacy_replacement,
                 )
                 checkpoints = Checkpoints(
-                    session_factory, task_id, attempt, digest, limits=stage1_limits(settings)
+                    session_factory,
+                    task_id,
+                    attempt,
+                    digest,
+                    limits=stage1_limits(settings),
+                    partial_quarantine_enabled=settings.zone_a_partial_quarantine_enabled,
                 )
                 outcome = semantic_migration.run_stage1_semantic_v3(
                     checkpoints,

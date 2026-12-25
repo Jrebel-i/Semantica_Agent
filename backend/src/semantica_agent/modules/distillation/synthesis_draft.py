@@ -42,9 +42,10 @@ from .synthesis_preview import (
     is_inactive_doc,
     is_span_excluded,
     prepare_preview,
+    publication_closed,
     span_tuple,
 )
-from .target_triage import is_safe_public_label
+from .target_triage import _norm_text, is_safe_public_label
 from .topic_evidence import SourceSpan, freeze_topics
 from .usecases import (
     CreateProposalRequest,
@@ -146,6 +147,14 @@ def check_routes(db, proposal, runs):
         p: r.structured_doc for p, r in _load_baseline_file_records(db, proposal.project_id).items()
     }
     topics = verify_review_evidence(revision).get("topic_evidence", [])
+    if not publication_closed(
+        db,
+        runs,
+        json.loads(revision.evidence_items_json),
+        topics,
+        json.loads(revision.evidence_refs_json),
+    ):
+        raise invalid()
     changed_topics = set()
     for file in reviewed_files(revision)[0]:
         path = file["file_path"]
@@ -251,6 +260,49 @@ def check_routes(db, proposal, runs):
             )
             if any(ref not in analyzed or not analyzed[ref].sql_eligible for ref in physical_refs):
                 raise invalid()
+
+
+def quarantined_items(db, runs, *, restricted=(), public_labels=None):
+    targets = {run.run_id: run.target for run in runs}
+    restricted_names = {_norm_text(name).casefold() for name in restricted}
+    pending = {}
+    for row in db.scalars(
+        select(Evidence)
+        .where(Evidence.run_id.in_(targets), Evidence.required, Evidence.status == "QUARANTINED")
+        .order_by(Evidence.fingerprint)
+    ):
+        target = targets[row.run_id]
+        item_id = "qrn_" + digest(target, row.fingerprint)[:12]
+        label = _norm_text(target)
+        if label.casefold() in restricted_names or validate_public_content(
+            label, restricted_identifiers=restricted
+        ):
+            candidate = (public_labels or {}).get(target)
+            label = (
+                _norm_text(candidate)
+                if is_safe_public_label(label, candidate, restricted=restricted)
+                and _norm_text(candidate).casefold() not in restricted_names
+                else "待核实业务名称"
+            )
+        description = (
+            f"[QUARANTINED] {row.anchor['doc_id']} "
+            f"L{row.anchor['start_line']}-L{row.anchor['end_line']}: {row.reason}"
+        )
+        if validate_public_content(row.reason, restricted_identifiers=restricted) or (
+            label != _norm_text(target)
+            and _norm_text(target).casefold() in _norm_text(description).casefold()
+        ):
+            description = "[QUARANTINED] 来源已隔离，请核对证据台账"
+        entry = PendingVerificationItemInput(
+            item_id=item_id,
+            target_ref=label,
+            description=description[:512],
+            required=False,
+            status="QUARANTINED",
+        ).model_dump()
+        if pending.setdefault(item_id, entry) != entry:
+            raise invalid()
+    return [pending[k] for k in sorted(pending)]
 
 
 def _claims(db, runs):
@@ -697,6 +749,25 @@ def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
     )
 
 
+_ACTIVE_PHASES = frozenset({"discovered", "queued", "paused"})
+_TERMINAL_PHASES = frozenset({"merged", "blocked", "cancelled", "failed"})
+
+
+def eligible_runs(db, project_id, task_id):
+    db.flush()
+    siblings = list(
+        db.scalars(
+            select(Run)
+            .filter_by(project_id=project_id, task_id=task_id, source="migration")
+            .order_by(Run.target)
+            .execution_options(populate_existing=True)
+        )
+    )
+    if any(r.phase in _ACTIVE_PHASES or r.phase not in _TERMINAL_PHASES for r in siblings):
+        return []
+    return [r for r in siblings if r.phase == "merged" and not r.blocker and not r.proposal_id]
+
+
 def materialize(db, run, *, settings, user_id):
     db.flush()
     if db.info.get("synthesis_locked") != (db.get_transaction(), run.run_id):
@@ -716,15 +787,8 @@ def materialize(db, run, *, settings, user_id):
     warehouse = live.frozen["project_type"] == "warehouse"
     runs = [live]
     if warehouse and not live.proposal_id:
-        # The last completed target sees all committed peers under the project lock.
-        runs = list(
-            db.scalars(
-                select(Run)
-                .filter_by(project_id=live.project_id, task_id=live.task_id, source="migration")
-                .order_by(Run.target)
-            )
-        )
-        if any(r.phase != "merged" or r.blocker for r in runs):
+        runs = eligible_runs(db, live.project_id, live.task_id)
+        if not runs:
             return None
         if any(
             r.frozen != live.frozen
@@ -733,6 +797,20 @@ def materialize(db, run, *, settings, user_id):
             for r in runs
         ):
             raise invalid()
+    while runs:
+        offending = []
+        result = _materialize(db, live, runs, warehouse, offending, settings, user_id)
+        if not offending or not warehouse or live.proposal_id:
+            return result
+        runs = [r for r in runs if r not in offending]
+        if runs:
+            if db.get(Project, live.project_id) is None:
+                return None
+            live = runs[0]
+    return None
+
+
+def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
         proposal = db.scalar(
@@ -788,10 +866,11 @@ def materialize(db, run, *, settings, user_id):
     claims_by_target: dict[str, list] = defaultdict(list)
     for claim in claims.values():
         claims_by_target[claim.statement.target].append(claim)
-    offending = []
+    public_labels = {}
     for peer_run in planning_runs:
+        normalized_target = _norm_text(peer_run.target)
         needs_label = bool(
-            validate_public_content(peer_run.target, restricted_identifiers=restricted)
+            validate_public_content(normalized_target, restricted_identifiers=restricted)
         )
         peer_claims = claims_by_target.get(peer_run.target, ())
         if not needs_label:
@@ -799,9 +878,10 @@ def materialize(db, run, *, settings, user_id):
                 claim.statement.display_label is not None
                 and str(claim.statement.display_label).strip()
                 and not is_safe_public_label(
-                    peer_run.target,
+                    normalized_target,
                     claim.statement.display_label,
                     restricted=restricted,
+                    require_distinct=needs_label,
                 )
                 for claim in peer_claims
             ):
@@ -814,17 +894,19 @@ def materialize(db, run, *, settings, user_id):
             claim.statement.display_label.strip()
             for claim in peer_claims
             if is_safe_public_label(
-                peer_run.target,
+                normalized_target,
                 claim.statement.display_label,
                 restricted=restricted,
+                require_distinct=needs_label,
             )
         }
         canonical_label = next(iter(sorted(safe_labels)), None)
         if not canonical_label or any(
             not is_safe_public_label(
-                peer_run.target,
+                normalized_target,
                 claim.statement.display_label,
                 restricted=restricted,
+                require_distinct=needs_label,
             )
             or claim.statement.display_label.strip() != canonical_label
             for claim in peer_claims
@@ -833,6 +915,8 @@ def materialize(db, run, *, settings, user_id):
             peer_run.version += 1
             peer_run.updated_at = _utc_now()
             offending.append(peer_run)
+        else:
+            public_labels[peer_run.target] = canonical_label
     if offending:
         if warehouse and live.proposal_id and live.previous_id and live not in offending:
             live.phase, live.blocker = "blocked", "同提案其他目标的显示名称需要人工核对"
@@ -876,10 +960,30 @@ def materialize(db, run, *, settings, user_id):
         except ValueError as exc:
             if not warehouse and live.source == "migration":
                 raise invalid() from None
-            live.phase, live.blocker = (
-                "blocked",
-                str(exc)[:256] if type(exc) is ValueError else "候选格式错误，需复核原文",
-            )
+            failures = [(live, exc)]
+            if warehouse and not live.proposal_id and len(runs) > 1:
+                failures = []
+                for peer in runs:
+                    single = _claims(db, [peer])
+                    if texts:
+                        single = _separate_variants(single, texts)
+                    try:
+                        _build_plan(
+                            single,
+                            {peer.target.casefold(): excluded.get(peer.target.casefold(), set())},
+                        )
+                    except ValueError as error:
+                        failures.append((peer, error))
+                if not failures:
+                    failures = [(peer, exc) for peer in runs]
+            for peer, error in failures:
+                peer.phase = "blocked"
+                peer.blocker = (
+                    str(error)[:256] if type(error) is ValueError else "候选格式错误，需复核原文"
+                )
+                peer.version += 1
+                peer.updated_at = _utc_now()
+                offending.append(peer)
             return None
 
     built = _run_build(claims, initial_excluded)
@@ -899,6 +1003,24 @@ def materialize(db, run, *, settings, user_id):
         plan, changes = built
         final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
     if plan.review_blockers:
+        if warehouse and not live.proposal_id and 0 < len(plan.blocked_targets) < len(runs):
+            for peer in runs:
+                if peer.target in plan.blocked_targets:
+                    peer.phase = "blocked"
+                    peer.blocker = next(
+                        (
+                            c.reason[:256]
+                            for c in plan.claims
+                            if c.statement.target == peer.target
+                            and c.destination == "review_blocker"
+                        ),
+                        "目标规划未通过",
+                    )
+                    peer.version += 1
+                    peer.updated_at = _utc_now()
+                    offending.append(peer)
+            if offending:
+                return None
         first = plan.review_blockers[0]
         for claim in claims.values():
             if claim.destination in (
@@ -934,7 +1056,36 @@ def materialize(db, run, *, settings, user_id):
         extra_refs=reused_refs,
         excluded_map=final_excluded,
     )
-    _record_routes(db, runs, claims, user_id, plan)
+    fresh = [
+        a.model_dump()
+        for a in _anchors(
+            c
+            for c in claims.values()
+            if c.destination not in ("skip", "unassigned", "reference", "reuse")
+        )
+    ]
+    anchors = [*fresh, *reused_anchors]
+    if not publication_closed(db, planning_runs, anchors, plan.bindings, reused_refs):
+        for peer in runs:
+            peer.phase, peer.blocker = "blocked", "隔离来源与提案证据重叠，请重新分析"
+            peer.version += 1
+            peer.updated_at = _utc_now()
+        return None
+    if len(runs) > 1:
+        with db.begin_nested() as routes:
+            _record_routes(db, runs, claims, user_id, plan)
+            conflicts = [(peer, peer.blocker) for peer in runs if peer.blocker]
+            if 0 < len(conflicts) < len(runs):
+                routes.rollback()
+        if 0 < len(conflicts) < len(runs):
+            for peer, reason in conflicts:
+                peer.phase, peer.blocker = "blocked", reason[:256]
+                peer.version += 1
+                peer.updated_at = _utc_now()
+                offending.append(peer)
+            return None
+    else:
+        _record_routes(db, runs, claims, user_id, plan)
     if (
         len(planning_runs) > 1
         and live.proposal_id
@@ -1014,15 +1165,15 @@ def materialize(db, run, *, settings, user_id):
         files = [asdict(f) for f in result.prepared_files]
         bases, manifest, impact = result.base_commits, result.manifest_sha256, result.impact_summary
         freeze_topics(db, live.project_id, files, impact, plan.bindings, 1)
-    anchors = [
-        a.model_dump()
-        for a in _anchors(
-            c
-            for c in claims.values()
-            if c.destination not in ("skip", "unassigned", "reference", "reuse")
-        )
-    ]
-    anchors.extend(reused_anchors)
+    quarantined_pending = quarantined_items(
+        db, planning_runs, restricted=restricted, public_labels=public_labels
+    )
+    pending.extend(quarantined_pending)
+    summary = (
+        f"跨篇迁移（已核验入稿，隔离 {len(quarantined_pending)} 条待核实来源）"
+        if quarantined_pending
+        else "跨篇迁移，待人工核对"
+    )
     if reused_anchors and not impact["changed_keys"]:
         duplicate = approved_evidence.freeze(
             db, project, actor, files, impact, anchors, reused_refs, [], plan.bindings
@@ -1049,6 +1200,7 @@ def materialize(db, run, *, settings, user_id):
         if (
             json.loads(revision.evidence_items_json) != anchors
             or json.loads(revision.evidence_refs_json) != reused_refs
+            or json.loads(revision.pending_items_json) != pending
         ):
             continue
         previous = verify_review_evidence(revision)
@@ -1102,7 +1254,7 @@ def materialize(db, run, *, settings, user_id):
         ts=_utc_now(),
         source="migration",
         title=title,
-        summary="跨篇迁移，待人工核对",
+        summary=summary,
         prepared_files=files,
         base_commits=bases,
         manifest_sha256=manifest,

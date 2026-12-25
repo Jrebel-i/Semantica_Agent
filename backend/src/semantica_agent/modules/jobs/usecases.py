@@ -819,11 +819,15 @@ def scan_and_recover_jobs(
             continue
 
         with session_factory() as session:
+            terminal_run = None
             if row.kind == "synthesis":
-                from semantica_agent.modules.distillation.synthesis_worker import exhausted
+                from semantica_agent.modules.distillation.synthesis_worker import (
+                    exhausted,
+                    on_terminal,
+                )
 
                 # Run before job, as in the interactive pause and worker paths.
-                exhausted(session, row, ts)
+                terminal_run = exhausted(session, row, ts, settings=settings)
             res = session.execute(
                 update(BackgroundJob)
                 .where(
@@ -844,6 +848,10 @@ def scan_and_recover_jobs(
             if res.rowcount != 1:
                 session.rollback()
                 continue
+            if terminal_run is not None:
+                on_terminal(
+                    session, terminal_run, settings, terminal_run.user_id, inline_worker=False
+                )
             if row.kind == "query.execute":
                 from semantica_agent.modules.query.execution import Execution, audit
 

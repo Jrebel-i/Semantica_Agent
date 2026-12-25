@@ -2,6 +2,9 @@
 
 import json
 import posixpath
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import islice
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -154,24 +157,42 @@ def _original(mention, meta, data):
     return anchor, text
 
 
-def iter_sources(
+_pinned = ContextVar("synthesis_pinned_view", default=None)
+
+
+@contextmanager
+def pin_sources(engine, user_id, frozen, *, pinned_view):
+    token = _pinned.set((engine, user_id, frozen, pinned_view))
+    try:
+        yield
+    finally:
+        _pinned.reset(token)
+
+
+def _iter_sources(
     engine,
     settings,
     *,
+    cutoff,
     user_id,
     frozen,
     target,
     mention_ids=None,
     rank=None,
     semantic_annotations: bool = False,
+    pinned_view=None,
 ):
     """Keep repeated anchors and all triage categories. Never hold a session over a yield."""
     pid = frozen["project_id"]
-    with Session(engine) as db:
-        cutoff = _last_event(db, pid)
-        reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
-    actual, view = frozen_sources._read(
-        engine, settings, pid, user_id, frozen["release_id"], frozen["backend"]
+    pin = _pinned.get()
+    if pinned_view is None and pin and pin[0] is engine and pin[1] == user_id and pin[2] is frozen:
+        pinned_view = pin[3]
+    actual, view = (
+        (frozen, pinned_view)
+        if pinned_view is not None
+        else frozen_sources._read(
+            engine, settings, pid, user_id, frozen["release_id"], frozen["backend"]
+        )
     )
     terms = {t.strip().casefold() for t in ([target] if isinstance(target, str) else target)}
     if actual != frozen or not view.a_recall_enabled or not terms or "" in terms:
@@ -211,13 +232,11 @@ def iter_sources(
         meta = view.manifest["documents"].get(doc_id)
         if mention["project_id"] != pid or not meta or meta["version_id"] != mention["version_id"]:
             raise frozen_sources._unavailable()
-        with Session(engine) as db:
-            # Every S04 change appends an event, including withdraw then restore.
-            # Compare its watermark per row without rebuilding the full A snapshot.
-            _authorized_project(db, user_id, frozen, settings)
-            if _last_event(db, pid) != cutoff:
-                raise _stale()
-            if data is None or data["doc_id"] != doc_id:
+        if data is None or data["doc_id"] != doc_id:
+            with Session(engine) as db:
+                _authorized_project(db, user_id, frozen, settings)
+                if _last_event(db, pid) != cutoff:
+                    raise _stale()
                 data = verified_payload(
                     db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
                 )
@@ -390,11 +409,61 @@ def iter_sources(
             if extra:
                 mention = dict(mention, **extra)
         yield mention, anchor, text
+
+
+def iter_sources(
+    engine,
+    settings,
+    *,
+    user_id,
+    frozen,
+    target,
+    mention_ids=None,
+    rank=None,
+    semantic_annotations: bool = False,
+    pinned_view=None,
+    _limit=None,
+):
+    pid = frozen["project_id"]
     with Session(engine) as db:
+        cutoff = _last_event(db, pid)
         reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
+    completed = False
+    try:
+        sources = _iter_sources(
+            engine,
+            settings,
+            cutoff=cutoff,
+            user_id=user_id,
+            frozen=frozen,
+            target=target,
+            mention_ids=mention_ids,
+            rank=rank,
+            semantic_annotations=semantic_annotations,
+            pinned_view=pinned_view,
+        )
+        yield from islice(sources, _limit)
+        completed = True
+    except GeneratorExit:
+        completed = True
+        raise
+    finally:
+        try:
+            with Session(engine) as db:
+                reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
+                if _last_event(db, pid) != cutoff:
+                    raise _stale()
+        except Exception:
+            if completed:
+                raise
 
 
-def enrich_authorized_occurrences(engine, settings, *, user_id, frozen, terms):
+def read_one_source(engine, settings, **kwargs):
+    rows = list(iter_sources(engine, settings, _limit=1, **kwargs))
+    return rows[0] if rows else None
+
+
+def enrich_authorized_occurrences(engine, settings, *, user_id, frozen, terms, pinned_view=None):
     authorized = []
     for mention, anchor, text in iter_sources(
         engine,
@@ -403,6 +472,7 @@ def enrich_authorized_occurrences(engine, settings, *, user_id, frozen, terms):
         frozen=frozen,
         target=terms,
         semantic_annotations=True,
+        pinned_view=pinned_view,
     ):
         authorized.append(
             dict(

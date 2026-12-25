@@ -76,6 +76,7 @@ PendingVerificationStatus = Literal[
     "UNRESOLVED",
     "BUDGET_EXHAUSTED",
     "SOURCE_UNAVAILABLE",
+    "QUARANTINED",
 ]
 
 
@@ -3001,6 +3002,8 @@ def _maybe_auto_approve_in_session(
 ):
     if settings is None or settings.distillation_require_manual_approval:
         return False
+    from semantica_agent.semantic_audit.quarantine import blocks_auto_approval
+
     session.flush()
     proposal = session.scalar(
         select(DistillationProposal)
@@ -3050,6 +3053,8 @@ def _maybe_auto_approve_in_session(
         x for x in _parse_json_list(current_rev.pending_items_json) if isinstance(x, dict)
     ]
     conflicts = [x for x in _parse_json_list(current_rev.conflicts_json) if isinstance(x, dict)]
+    if blocks_auto_approval(pending_items):
+        return False
     ambiguities = _revision_ambiguities(current_rev, proposal)
     clarifications = _revision_clarifications(current_rev, proposal)
     total, _, _, _, _ = _compute_blocking_counts(

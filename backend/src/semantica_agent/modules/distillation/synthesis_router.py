@@ -102,6 +102,8 @@ class SynthesisCoverage(BaseModel):
     denominator: int
     verified: int
     merged: int
+    quarantined_count: int = 0
+    quarantined_statements: int = 0
     verification_rate: float | None
     merge_rate: float | None
     by_status: dict[str, int]
@@ -267,7 +269,7 @@ def run_detail(db, run, *, restricted=None):
 
 
 EvidenceStatus = Literal[
-    "PENDING", "EXTRACTED", "VERIFIED", "MERGED", "CONFLICTED", "EXCLUDED", "FAILED"
+    "PENDING", "EXTRACTED", "VERIFIED", "MERGED", "QUARANTINED", "CONFLICTED", "EXCLUDED", "FAILED"
 ]
 
 

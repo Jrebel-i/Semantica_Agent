@@ -248,12 +248,18 @@ def classify_target(target, occurrences) -> TargetTriageDecision:
     )
 
 
-def is_safe_public_label(target: str, label: str | None, *, restricted: Iterable[str] = ()) -> bool:
+def is_safe_public_label(
+    target: str,
+    label: str | None,
+    *,
+    restricted: Iterable[str] = (),
+    require_distinct: bool = True,
+) -> bool:
     value = _norm_text(str(label or ""))
     target_value = _norm_text(str(target))
     return bool(
         value
-        and value.casefold() != target_value.casefold()
+        and (not require_distinct or value.casefold() != target_value.casefold())
         and not validate_public_content(value, restricted_identifiers=restricted)
     )
 
