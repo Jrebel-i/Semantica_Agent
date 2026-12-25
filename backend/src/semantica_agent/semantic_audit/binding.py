@@ -8,10 +8,14 @@ from decimal import Decimal
 
 from .contracts import AuditDefect, ObligationItem
 from .grounding import (
+    _CALENDAR_PARTS,
     _COMPARISON,
     _extract_calls,
     _facts,
     _strip_assignment,
+    extract_calendar_date_list,
+    extract_calendar_dates,
+    extract_numeric_facts,
     parse_formula_ast,
     structured_defects,
 )
@@ -218,6 +222,14 @@ def _strip_outer_parens(expr):
     return expr
 
 
+def _canonical_calendar_date(value: str) -> str | None:
+    match = _CALENDAR_PARTS.fullmatch(value)
+    if not match:
+        return None
+    year, _, month, day = match.groups()
+    return f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+
+
 def _scan_left_operand(text, pos):
     i = pos
     while i > 0 and text[i - 1] in " \t":
@@ -282,6 +294,9 @@ def _scan_left_operand(text, pos):
         re.sub(r"[ \t]+", "", text[j:end]).replace("（", "(").replace("）", ")")
     )
     raw = _strip_outer_parens(_LEADING_PROSE_PREFIX.sub("", raw))
+    canonical_date = _canonical_calendar_date(raw) if raw else None
+    if canonical_date is not None:
+        return canonical_date
     if not raw or (_NUMERIC_TOKEN.match(raw) and not _DATE.fullmatch(raw)):
         return ""
     return raw
@@ -414,7 +429,10 @@ def _symbolic_comparisons(text):
             continue
         has_raw = True
         rhs = rhs_raw.rstrip(".").casefold()
-        if _NUMERIC_TOKEN.match(rhs) and not _DATE.fullmatch(rhs):
+        canonical_date = _canonical_calendar_date(rhs)
+        if canonical_date is not None:
+            rhs = canonical_date
+        elif _NUMERIC_TOKEN.match(rhs) and not _DATE.fullmatch(rhs):
             continue
         subj = _scan_left_operand(cleaned, match.start()).rstrip(".").casefold()
         is_call = bool(_CALL_OPERAND.fullmatch(rhs))
@@ -756,8 +774,34 @@ def _reference_preserved(original, literal, text):
     return bool(compact) and _contains_term(compact, _clean_phrase(text))
 
 
+_ALPHANUM_CODE_LITERAL = re.compile(r"^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_./-]+$")
+
+
+def _alphanumeric_code_literal(literal: str) -> str | None:
+    stripped = literal.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"', "`"}:
+        stripped = stripped[1:-1].strip()
+    if not stripped or _DATE.fullmatch(stripped) or extract_calendar_dates(stripped):
+        return None
+    if _ALPHANUM_CODE_LITERAL.fullmatch(stripped):
+        return stripped
+    return None
+
+
+def _contains_code_literal(code: str, text: str) -> bool:
+    if not code:
+        return False
+    return bool(
+        re.search(
+            rf"(?<![A-Za-z0-9_])(?<![A-Za-z0-9_][.-]){re.escape(code)}(?![A-Za-z0-9_]|[.-][A-Za-z0-9_])",
+            text,
+            re.I,
+        )
+    )
+
+
 def _numbers(text):
-    return {(Decimal(n), u) for n, u in _NUMBER.findall(_DATE.sub(" ", text))}
+    return extract_numeric_facts(text)
 
 
 _QUALIFIED_OPERAND = re.compile(
@@ -781,17 +825,27 @@ def _constraint_text(claims, excluded, evidence):
     return _normalize("\n".join(values))
 
 
-_START = re.compile(r"(?:自|从)\s*\d{4}-\d\d-\d\d|起|开始|生效|\b(?:since|from|starting)\b", re.I)
+_START = re.compile(
+    r"(?:自|从)\s*\d{4}[/-]\d{1,2}[/-]\d{1,2}|起|开始|生效|\b(?:since|from|starting)\b", re.I
+)
 _END = re.compile(r"截至|截止|至.*止|\b(?:until|through|before|effective\s+to)\b", re.I)
 _HISTORICAL = re.compile(r"历史|曾经|已下线|\b(?:historical|formerly|previously)\b", re.I)
 _CURRENT = re.compile(r"当前|现行|目前|\b(?:current(?:ly)?|now)\b", re.I)
 
 
+def _normalize_interval(interval):
+    start, end = interval
+    return (
+        (_canonical_calendar_date(start) or start) if isinstance(start, str) else start,
+        (_canonical_calendar_date(end) or end) if isinstance(end, str) else end,
+    )
+
+
 def claim_intervals(claims):
-    intervals = {c.interval for c in claims}
+    intervals = {_normalize_interval(c.interval) for c in claims}
     for c in claims:
         if c.statement_type == "boundary":
-            dates = _DATE.findall(c.assertion)
+            dates = extract_calendar_date_list(c.assertion)
             if len(dates) == 2:
                 intervals.add(tuple(dates))
     return intervals
@@ -810,25 +864,26 @@ def _period_preserved(original, claims, text):
         and not _CURRENT.search(text)
     ):
         return False
-    dates = _DATE.findall(original)
+    dates = extract_calendar_date_list(original)
     if len(dates) == 2:
         return tuple(dates) in claim_intervals(claims)
     if len(dates) != 1:
-        return not dates or set(dates) <= set(_DATE.findall(text))
+        return not dates or set(dates) <= set(extract_calendar_date_list(text))
     date = dates[0]
     for i, marker in enumerate((_START, _END)):
         if marker.search(original):
             return any(
-                c.interval[i] == date
+                _normalize_interval(c.interval)[i] == date
                 or (
                     c.statement_type == "boundary"
-                    and date in c.assertion
+                    and date in extract_calendar_date_list(c.assertion)
                     and marker.search(c.assertion)
                 )
                 for c in claims
             )
     return any(
-        date in c.interval or (c.statement_type == "boundary" and date in c.assertion)
+        date in _normalize_interval(c.interval)
+        or (c.statement_type == "boundary" and date in extract_calendar_date_list(c.assertion))
         for c in claims
     )
 
@@ -836,7 +891,7 @@ def _period_preserved(original, claims, text):
 def _subjects(text, comparison):
     subjects = set()
     for m in _COMPARISON.finditer(text):
-        if (m[1], Decimal(m[2]), m[3]) == comparison:
+        if (m[1], Decimal(m[2]), m[3] or "") == comparison:
             subject = re.search(r"[\w.]+$", text[: m.start()].rsplit("\n", 1)[-1].rstrip())
             if subject:
                 subjects.add(subject[0].casefold())
@@ -849,10 +904,12 @@ def _comparisons_preserved(
     expected = _facts(literal)[0]
     orig_facts = _facts(original)[0]
     cand_facts = _facts(text)[0]
-    if not expected:
+    if not expected and not _alphanumeric_code_literal(literal):
         candidates = {fact for fact in orig_facts if not numbers or fact[1:] in numbers}
         if len(candidates) == 1 or (single_claim and not literal and candidates):
             expected = candidates
+    if orig_facts and cand_facts and not cand_facts <= orig_facts:
+        return False
     if not expected <= cand_facts:
         return False
     if not literal and orig_facts and combined_text and not orig_facts <= _facts(combined_text)[0]:
@@ -924,7 +981,7 @@ def _positive_clause_inverted(original, literal, statements, linked_claims):
 
     orig_clean = _clean_phrase(original) if positive_only else ""
     orig_sym_pos = _symbolic_comparisons(original) if positive_only else []
-    orig_dates_pos = _DATE.findall(original) if positive_only else ()
+    orig_dates_pos = extract_calendar_date_list(original) if positive_only else ()
 
     def exception_steals_phrase(claim):
         if not positive_only:
@@ -1089,17 +1146,40 @@ def validate_semantic_binding(
         ):
             return defect("MISSING_OBLIGATION")
     literal_numbers = _numbers(literal)
+    literal_dates = extract_calendar_dates(literal)
+    literal_code = None if literal_numbers or literal_dates else _alphanumeric_code_literal(literal)
     src = (
-        literal if literal_numbers or _extract_calls(literal) or _DATE.search(literal) else original
+        literal
+        if literal_numbers
+        or literal_dates
+        or literal_code
+        or _extract_calls(literal)
+        or _DATE.search(literal)
+        else original
     )
     if required and not excluded:
         statements = _normalize(_claims_affirmative(linked_claims))
         if _positive_clause_inverted(original, literal, statements, linked_claims):
             return defect("NEGATION_INVERSION")
     if (
-        kind == "PERIOD" or (_DATE.search(literal) and len(_DATE.findall(original)) == 2)
+        kind == "PERIOD"
+        or (literal_dates and len(extract_calendar_dates(original)) == 2)
+        or (_DATE.search(literal) and len(_DATE.findall(original)) == 2)
     ) and not _period_preserved(original, linked_claims, text):
         return defect("TEMPORAL_DRIFT")
+    src_calendar_dates = extract_calendar_dates(src)
+    original_calendar_dates = extract_calendar_dates(original)
+    cand_calendar_dates = extract_calendar_dates(text)
+    if (
+        (literal_dates or kind == "PERIOD")
+        and src_calendar_dates
+        and not src_calendar_dates <= cand_calendar_dates
+    ) or (
+        original_calendar_dates
+        and cand_calendar_dates
+        and not cand_calendar_dates <= original_calendar_dates
+    ):
+        return defect("TEMPORAL_DRIFT" if kind == "PERIOD" else "FORMULA_OR_UNIT_DRIFT")
     if kind == "UNIT" and literal and not _NUMBER.fullmatch(literal):
         if literal not in {c.unit for c in linked_claims} and not (
             not any(ch.isalnum() for ch in literal) and literal in text
@@ -1150,6 +1230,8 @@ def validate_semantic_binding(
             else (value, unit)
             for value, unit in literal_numbers
         }
+    if literal_code and not _contains_code_literal(literal_code, text):
+        return defect("FORMULA_OR_UNIT_DRIFT")
     if literal_numbers or (
         len(numbers) == 1
         and kind in {"FORMULA", "CONDITION", "FILTER", "PERIOD", "UNIT", "BOUNDARY", "FACT"}
@@ -1201,7 +1283,7 @@ def validate_semantic_binding(
                 orig_sym,
                 _symbolic_comparisons(affirmative_text),
                 cand_num_ops,
-                orig_dates=_DATE.findall(evidence.text),
+                orig_dates=extract_calendar_date_list(evidence.text),
             ):
                 return defect("FORMULA_OR_UNIT_DRIFT")
     if (

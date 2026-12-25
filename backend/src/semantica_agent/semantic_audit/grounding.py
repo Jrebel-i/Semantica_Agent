@@ -6,16 +6,55 @@ import sqlglot
 from sqlglot import exp
 
 from .contracts import AuditDefect
-from .public_text import has_sensitive_content, unsafe_business_formula, unsafe_public_text
+from .public_text import (
+    _CALENDAR_DATE,
+    _HYPHEN_CODE,
+    has_sensitive_content,
+    unsafe_business_formula,
+    unsafe_public_text,
+)
 
-_COMPARISON = re.compile(r"(>=|<=|!=|<>|>|<|=)\s*([+-]?\d+(?:\.\d+)?)\s*(%?)")
+_COMPARISON = re.compile(
+    r"(>=|<=|!=|<>|>|<|=)\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))"
+    r"(?![/-]\d{1,2}[/-]\d{1,2})"
+    r"(?:(?:\s*(%))|(?![A-Za-z0-9_]|\.\d|\.[A-Za-z_]))"
+)
 _INTERVAL = re.compile(
     r"(\d{4}-\d\d-\d\d)\s*(?:至|到|through|to|and|\.{2,}|[-—–~,/])\s*(\d{4}-\d\d-\d\d)", re.I
 )
-_CALL_TOKEN = re.compile(r"(?<![\w.])(?:(not)\s+)?([\w.]+)\s*\(|[(),]", re.I)
+_CALL_TOKEN = re.compile(
+    r"(?<![\w.])(?:(not)\s+)?((?:[^\W\d_]|_)[\w.]*)\s*\(|[(),]",
+    re.I,
+)
 
 
 _FORMULA_TOKEN = re.compile(r"\d{4}-\d\d-\d\d|\d+(?:\.\d+)?%?|\w+(?:\.\w+)*|\S")
+_SCI_NOTATION = re.compile(
+    r"(?<![A-Za-z0-9_.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)[eE][+-]?\d+(?![A-Za-z0-9_])"
+)
+_NUMERIC_FACT = re.compile(
+    r"(?<![A-Za-z0-9_.])([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:(?:\s*(%))|(?![A-Za-z0-9_]|\.\d|\.[A-Za-z_]))"
+)
+_CALENDAR_PARTS = re.compile(r"(?<!\d)(\d{4})([/-])(0?[1-9]|1[0-2])\2(0?[1-9]|[12]\d|3[01])(?!\d)")
+
+
+def extract_calendar_date_list(text: str) -> list[str]:
+    return [
+        f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+        for year, _, month, day in _CALENDAR_PARTS.findall(text)
+    ]
+
+
+def extract_calendar_dates(text: str) -> set[tuple[int, int, int]]:
+    return {
+        (int(year), int(month), int(day)) for year, _, month, day in _CALENDAR_PARTS.findall(text)
+    }
+
+
+def extract_numeric_facts(text: str) -> set[tuple[Decimal, str]]:
+    cleaned = _HYPHEN_CODE.sub(" ", _CALENDAR_DATE.sub(" ", text))
+    cleaned = _SCI_NOTATION.sub(" ", cleaned)
+    return {(Decimal(value), unit or "") for value, unit in _NUMERIC_FACT.findall(cleaned)}
 
 
 def _strip_assignment(text: str) -> str:
@@ -111,6 +150,7 @@ def _canonical_arg(value):
 
 
 def _extract_calls(text):
+    text = unicodedata.normalize("NFKC", text)
     calls = set()
     stack = []
     for token in _CALL_TOKEN.finditer(text):
@@ -136,7 +176,9 @@ def validate_quote(source, quote):
 
 def _facts(text):
     text = unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
-    comparisons = {(op, Decimal(value), unit) for op, value, unit in _COMPARISON.findall(text)}
+    comparisons = {
+        (op, Decimal(value), unit or "") for op, value, unit in _COMPARISON.findall(text)
+    }
     calls = {
         (neg, name, tuple(parse_formula_ast(arg) or ("raw", arg) for arg in args))
         for neg, name, args in _extract_calls(text)
@@ -173,6 +215,15 @@ def structured_defects(text, candidate, *, intervals=None, allow_subset=False):
             drift = first == -1 or candidate.find(end, first + len(start)) == -1
         if drift:
             codes.append("TEMPORAL_DRIFT")
+    before_dates = extract_calendar_dates(text)
+    after_dates = extract_calendar_dates(candidate)
+    if (
+        "TEMPORAL_DRIFT" not in codes
+        and before_dates
+        and after_dates
+        and (not after_dates <= before_dates if allow_subset else not before_dates <= after_dates)
+    ):
+        codes.append("FORMULA_OR_UNIT_DRIFT")
     return [AuditDefect(code=code, severity="SUBSTANTIVE") for code in dict.fromkeys(codes)]
 
 

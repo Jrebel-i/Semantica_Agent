@@ -20,9 +20,32 @@ _QPART = (
     r"|\[[^\]\r\n]{0,128}(?u:\w)[^\]\r\n]{0,128}\])"
 )
 _ANYPART = rf"(?:{_QPART}|{_IDENTIFIER})"
-_UNARY = r"(?:[+-~][ \t]*)*"
+_UNARY_SIGN = r"[+~-]"
+_UNARY = rf"(?:{_UNARY_SIGN}[ \t]*)*"
 _ARITH_LHS = rf"(?:\b{_IDENTIFIER}|{_QPART}|\d|\))"
 _ARITH_RHS = rf"(?:\d+|\.\d+|\b{_IDENTIFIER}|{_QPART}|\()"
+_ARITH_OPERAND = (
+    rf"(?:{_QPART}|\b{_IDENTIFIER}(?:[ \t]*\.[ \t]*{_IDENTIFIER})+"
+    rf"|\b{_IDENTIFIER}|\d+(?:\.\d+)?|\.\d+|\([^()\r\n]{{1,128}}\))"
+)
+_BINARY_ARITHMETIC = re.compile(
+    rf"(?P<left>{_ARITH_OPERAND})[ \t]*"
+    rf"(?P<op>[+*/^&|]|<<|>>|<=>|-)[ \t]*"
+    rf"(?P<unary>{_UNARY})"
+    rf"(?P<right>{_ARITH_OPERAND}|\()",
+    re.I | re.ASCII,
+)
+_BINARY_ARITHMETIC_ONLY = re.compile(
+    rf"(?P<left>{_ARITH_OPERAND})[ \t]*"
+    rf"(?P<op>[+*/^&-])[ \t]*"
+    rf"(?P<unary>{_UNARY})"
+    rf"(?P<right>{_ARITH_OPERAND}|\()",
+    re.I | re.ASCII,
+)
+_UNARY_EXPRESSION = re.compile(
+    rf"(?<![\w])(?:{_UNARY_SIGN}[ \t]*){{2,}}(?:{_ARITH_OPERAND}|\()",
+    re.I | re.ASCII,
+)
 _QUALIFIED_SQL_REF = re.compile(
     rf"{_ANYPART}[ \t]*\.[ \t]*{_ANYPART}"
     rf'|{_IDENTIFIER}[`"\]]\.[ \t]*[`"\[]?{_IDENTIFIER}'
@@ -35,11 +58,11 @@ _SQL_MARKERS = re.compile(
     rf"\b(?:LIKE|ILIKE|RLIKE|REGEXP|BETWEEN|IS\s+(?:NOT\s+)?(?:NULL|TRUE|FALSE|UNKNOWN)|ISNULL|NOTNULL|CASE\s+WHEN)\b"
     rf"|\bNOT\s*(?:\(|[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]*\b)"
     rf"|\b{_IDENTIFIER}\s*\("
-    rf"|{_ARITH_LHS}[ \t]*[+\-*/^&][ \t]*(?:[+-~][ \t]*{_UNARY}{_ARITH_RHS}|\.\d)"
+    rf"|{_ARITH_LHS}[ \t]*[+*/^&][ \t]*(?:{_UNARY}{_ARITH_RHS}|\.\d)"
     rf"|{_ARITH_LHS}[ \t]*(?:&|<<|>>|<=>)[ \t]*{_UNARY}{_ARITH_RHS}"
     rf"|~[ \t]*(?:{_QPART}|\b{_IDENTIFIER}|\d|\()"
-    rf"|{_QPART}[ \t]*[+\-*/^&][ \t]*{_UNARY}{_ARITH_RHS}"
-    rf"|{_ARITH_LHS}[ \t]*[+\-*/^&][ \t]*{_UNARY}{_QPART}"
+    rf"|{_QPART}[ \t]*[+*/^&][ \t]*{_UNARY}{_ARITH_RHS}"
+    rf"|{_ARITH_LHS}[ \t]*[+*/^&][ \t]*{_UNARY}{_QPART}"
     rf"|{_ARITH_LHS}[ \t]*%[ \t]*{_UNARY}{_ARITH_RHS}"
     rf"|{_ARITH_LHS}[ \t]+(?:DIV|MOD)[ \t]+{_UNARY}{_ARITH_RHS}",
     re.I | re.ASCII,
@@ -64,6 +87,7 @@ _NON_CJK_SPAN = re.compile(
 )
 _SPAN_SPLIT = re.compile(r"[,;:|!?]+")
 _ABBREV_SLASH = re.compile(r"^[A-Z]/[A-Z]$")
+_ABBREV_SLASH_TOKEN = re.compile(r"(?<![A-Za-z0-9_])[A-Z]/[A-Z](?![A-Za-z0-9_])")
 _HYPHEN_CODE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}|(?:UTF|ISO)-\d+)(?![A-Za-z0-9_])",
     re.ASCII,
@@ -293,8 +317,8 @@ def _candidate_sql_fragments(normalized: str):
     sources = list(_NON_CJK_SPAN.findall(normalized))
     sources.extend(_extract_inline_code_spans(normalized))
     for span in sources:
-        candidates = [span]
-        if any(sep in span for sep in ",;:|!?"):
+        candidates = _SPAN_SPLIT.split(span) if _is_md_framed_row(span) else [span]
+        if any(sep in span for sep in ",;:|!?") and not _is_md_framed_row(span):
             candidates.extend(_SPAN_SPLIT.split(span))
         for raw_part in candidates:
             part = _trim_unbalanced_enclosures(raw_part)
@@ -312,14 +336,121 @@ def _candidate_sql_fragments(normalized: str):
                     yield item
 
 
-def contains_sql_predicate_or_expression(text: str) -> bool:
-    normalized = _HYPHEN_CODE.sub(
-        " ",
-        _CALENDAR_DATE.sub(" ", unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)),
+def _md_pipe_columns(line: str) -> int:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return 0
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return stripped.count("|") + 1
+
+
+def _is_md_framed_row(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        len(stripped) >= 3
+        and stripped.startswith("|")
+        and stripped.endswith("|")
+        and stripped.count("|") >= 2
     )
+
+
+def _is_md_table_delim(line: str) -> bool:
+    stripped = line.strip()
+    if "|" not in stripped or "-" not in stripped:
+        return False
+    inner = stripped.removeprefix("|").removesuffix("|")
+    cells = inner.split("|")
+    if len(cells) < 2:
+        return False
+    for cell in cells:
+        token = cell.strip()
+        if token.startswith(":"):
+            token = token[1:]
+        if token.endswith(":"):
+            token = token[:-1]
+        if len(token) < 2 or any(ch != "-" for ch in token):
+            return False
+    return True
+
+
+def _markdown_table_lines(text: str) -> set[int]:
+    lines = text.splitlines()
+    col_counts = [_md_pipe_columns(line) for line in lines]
+    table_lines: set[int] = set()
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if _is_md_framed_row(line):
+            table_lines.add(idx)
+        if not _is_md_table_delim(line):
+            idx += 1
+            continue
+        cols = col_counts[idx]
+        if cols < 2:
+            idx += 1
+            continue
+        table_lines.add(idx)
+        if idx > 0 and col_counts[idx - 1] == cols:
+            table_lines.add(idx - 1)
+        pos = idx + 1
+        while pos < total and col_counts[pos] == cols:
+            table_lines.add(pos)
+            pos += 1
+        idx = pos
+    return table_lines
+
+
+def _mask_markdown_table_pipes(text: str) -> str:
+    if "|" not in text:
+        return text
+    table_lines = _markdown_table_lines(text)
+    if not table_lines:
+        return text
+    lines = text.splitlines(keepends=True)
+    return "".join(
+        line.replace("|", " ") if idx in table_lines else line for idx, line in enumerate(lines)
+    )
+
+
+def _normalize_public_prose(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)
+    normalized = _CALENDAR_DATE.sub(" ", normalized)
+    normalized = _HYPHEN_CODE.sub(" ", normalized)
+    return _ABBREV_SLASH_TOKEN.sub(" ABBREV ", normalized)
+
+
+def _contains_binary_arithmetic(normalized: str, *, arithmetic_only: bool = False) -> bool:
+    scanned = _mask_markdown_table_pipes(normalized)
+    pattern = _BINARY_ARITHMETIC_ONLY if arithmetic_only else _BINARY_ARITHMETIC
+    for match in pattern.finditer(scanned):
+        operator = match.group("op")
+        left = match.group("left")
+        right = match.group("right")
+        unary = match.group("unary")
+        if operator == "/" and _ABBREV_SLASH.fullmatch(match.group(0).strip()):
+            continue
+        if operator == "-" and not (
+            unary
+            or re.search(r"[\d_]", left)
+            or re.search(r"[\d_]", right)
+            or any(ch in left + right for ch in '`"[]().')
+            or re.search(r"[ \t]-[ \t]", match.group(0))
+        ):
+            continue
+        return True
+    return False if arithmetic_only else bool(_UNARY_EXPRESSION.search(scanned))
+
+
+def contains_sql_predicate_or_expression(text: str) -> bool:
+    normalized = _normalize_public_prose(text)
     if (
         bool(_SQL_CLAUSE_OR_OP.search(normalized))
         or bool(_SQL_MARKERS.search(normalized))
+        or _contains_binary_arithmetic(normalized)
         or contains_sql_qualified_ref(text)
         or _parses_as_physical_sql(normalized)
     ):
@@ -328,10 +459,10 @@ def contains_sql_predicate_or_expression(text: str) -> bool:
 
 
 def contains_sql_arithmetic(text: str) -> bool:
-    normalized = _CALENDAR_DATE.sub(
-        " ", unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)
+    normalized = _normalize_public_prose(text)
+    return bool(_FILTER_ARITH_SQL.search(normalized)) or _contains_binary_arithmetic(
+        normalized, arithmetic_only=True
     )
-    return bool(_FILTER_ARITH_SQL.search(normalized))
 
 
 def unsafe_public_text(text: str) -> bool:
