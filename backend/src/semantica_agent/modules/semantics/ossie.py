@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from semantica_agent._vendor.ossie.validation import validate
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import database_session
 from semantica_agent.modules.builds.views import ReleaseView
 from semantica_agent.modules.projects.models import Project
 
@@ -70,14 +70,12 @@ class OssieReport(BaseModel):
 
 
 def _invalid():
-    return AppError(
-        status_code=409, code="OSSIE_MODEL_INVALID", message="发布文件、引用或 Ossie 校验不通过"
-    )
+    return AppError.conflict("OSSIE_MODEL_INVALID", "发布文件、引用或 Ossie 校验不通过")
 
 
 def _published_tree(engine, settings, view):
     manifest = view.manifest
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         repo = _resolve_git_adapter(
             engine,
             session.get(Project, view.project_id),
@@ -92,9 +90,7 @@ def _published_tree(engine, settings, view):
             raise ValueError("release digest mismatch")
         docs = {p: load_zone_c(p, text) for p, text in raw.items()}
     except (AppError, OSError, ValueError, StrictYamlError) as exc:
-        raise AppError(
-            status_code=503, code="RELEASE_UNAVAILABLE", message="无法核验固定发布文件"
-        ) from exc
+        raise AppError.unavailable("RELEASE_UNAVAILABLE", "无法核验固定发布文件") from exc
     if next(native.validate_tree(docs, "warehouse"), None):
         raise _invalid()
     return docs
@@ -316,9 +312,7 @@ def export(engine, settings, view: ReleaseView, scope: Scope):
         ):
             raise RuntimeError("incompatible validator")
     except (RuntimeError, OSError, ValueError) as exc:
-        raise AppError(
-            status_code=503, code="OSSIE_VALIDATOR_UNAVAILABLE", message="目标校验器不可用"
-        ) from exc
+        raise AppError.unavailable("OSSIE_VALIDATOR_UNAVAILABLE", "目标校验器不可用") from exc
     docs = _published_tree(engine, settings, view)
     manifest = view.manifest
     items = build_assets(docs, include_yaml=False)

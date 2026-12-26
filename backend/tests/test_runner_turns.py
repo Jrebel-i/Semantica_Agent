@@ -1,22 +1,45 @@
+import io
+import json
+
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from test_chat_runs import BODY, events, setup
 from test_chat_sessions import chat as chat
 from test_chat_sessions import data
+from test_cli_bridge import answer
 from test_personal_model_pool import GENERAL, RUNNERS, choose
 
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.chat.cli_bridge import read_text
 from semantica_agent.modules.chat.models import ChatRun
 
+RUNNERS_BY_FAMILY = [
+    ("pi", "pi_rpc"),
+    ("claude", "anthropic_claude"),
+    ("codex", "openai_codex"),
+    ("team", "pi_rpc"),
+]
 
-@pytest.mark.parametrize(
-    "agent,family",
-    [
-        ("pi", "pi_rpc"),
-        ("claude", "anthropic_claude"),
-        ("codex", "openai_codex"),
-        ("team", "pi_rpc"),
-    ],
-)
+
+@given(st.lists(st.text(min_size=1, max_size=12), min_size=1, max_size=10), st.integers(0, 9))
+def test_only_single_candidate_deltas_can_finish(parts, position):
+    frames = [answer(part, None) for part in parts]
+    end = answer("") + b"data: [DONE]\n"
+    emitted = []
+    assert read_text(io.BytesIO(b"".join(frames) + end), emitted.append) == "".join(parts)
+    assert emitted == parts
+    index = position % len(frames)
+    frame = json.loads(frames[index][6:])
+    frame["choices"].append(dict(frame["choices"][0], index=1))
+    frames[index] = b"data: " + json.dumps(frame).encode() + b"\n\n"
+    emitted.clear()
+    with pytest.raises(ValueError):
+        read_text(io.BytesIO(b"".join(frames) + end), emitted.append)
+    assert emitted == parts[:index]
+
+
+@pytest.mark.parametrize("agent,family", RUNNERS_BY_FAMILY)
 def test_runner_turn(chat, agent, family):
     client, runtime, path = setup(chat)
     if agent == "team":
@@ -99,15 +122,7 @@ def test_unapproved_build_or_missing_cancel_preserves_previous(chat):
     assert client.post(API, json=KB).status_code == 422
 
 
-@pytest.mark.parametrize(
-    "agent,family",
-    [
-        ("pi", "pi_rpc"),
-        ("codex", "openai_codex"),
-        ("claude", "anthropic_claude"),
-        ("team", "pi_rpc"),
-    ],
-)
+@pytest.mark.parametrize("agent,family", RUNNERS_BY_FAMILY)
 def test_pod_version_and_cancellation(agent, family):
     from dataclasses import replace
 

@@ -1,6 +1,7 @@
 """Compare complete output expressions and mandatory predicates, never rendered substrings."""
 
 import re
+from collections import defaultdict
 from datetime import date
 
 import sqlglot
@@ -226,17 +227,15 @@ class Review:
         sources = set(self.mapping.items[metric]["sources"])
         for dependency in data.get("expression_dependencies", []):
             sources.update(self._bindings(dependency))
+        supported = set(data.get("supported_dimensions", []))
+        supported.difference_update(data.get("unsupported_dimensions", []))
         for ref in sources:
             if not ref.startswith("binding:") or ref not in self.mapping.items:
                 continue
             binding = self.mapping.items[ref]["payload"]
             concept = binding["concept_ref"]
             role = data.get("dimension_roles", {}).get(concept)
-            if (
-                concept in data.get("supported_dimensions", [])
-                and concept not in data.get("unsupported_dimensions", [])
-                and (not role or role == binding.get("role_alias", "default"))
-            ):
+            if concept in supported and (not role or role == binding.get("role_alias", "default")):
                 yield ref
 
     def _origins(self, ref):
@@ -269,27 +268,35 @@ class Review:
                     selection=True,
                 )
         grouped, filtered = self._dimensions()
+        dimensions = grouped | filtered
+        visible = dimensions | actual
         for ref in selected:
             # A selected binding can itself prove a dimension through its required
             # predicate. Only count fields used by that binding, never a segment.
-            if not self._origins(ref) <= grouped | filtered | actual | proved_fields.get(
-                ref, set()
-            ):
+            if not self._origins(ref) <= visible | proved_fields.get(ref, set()):
                 raise ValueError("查询未使用选定维度")
         # A role-only query has no metric from which to inherit other dimensions.
         for metric in metrics or {None}:
             allowed = set(self._bindings(metric)) if metric else selected
             if not selected <= allowed:
                 raise ValueError("指标不支持所选维度或角色")
-            for origin in grouped | filtered:
-                matches = {ref for ref in allowed if origin in self._origins(ref)}
+            if not dimensions:
+                continue
+            # Keep all matching bindings so ambiguity cannot depend on iteration order.
+            by_origin = defaultdict(list)
+            for ref in allowed:
+                keys = self._origins(ref)
+                for origin in keys:
+                    by_origin[origin].append((ref, keys))
+            for origin in dimensions:
+                matches = by_origin[origin]
                 if len(matches) != 1:
                     raise ValueError("维度未绑定、角色不匹配或有歧义")
-                ref = matches.pop()
+                ref, keys = matches[0]
                 binding = self.mapping.payload(ref)
                 if binding.get("role_alias") and ref not in selected:
                     raise ValueError("须明确选择分组角色")
-                if not self._origins(ref) <= (grouped if origin in grouped else filtered):
+                if not keys <= (grouped if origin in grouped else filtered):
                     raise ValueError("复合维度缺少完整键")
                 if predicate := binding.get("filter_predicate"):
                     self.filters(

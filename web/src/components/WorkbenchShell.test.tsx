@@ -1,53 +1,49 @@
+import { askControl } from '../test/askSettings';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
-async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
-  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
-    await user.click(await screen.findByRole('button', { name: '问数设置' }));
-  }
-}
-async function askControl(user: ReturnType<typeof userEvent.setup>, label: string) {
-  await ensureAskSettings(user);
-  return screen.getByLabelText(label);
-}
 
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function defaultSessionResponse() {
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess_test',
-    data: {
-      session_id: 'sess_test_1',
-      expires_at_utc: '2026-12-14T20:00:00Z',
-      user: {
-        user_id: 'usr_test_1',
-        username: 'ops-admin',
-        display_name: '平台管理员',
-        auth_method: 'password',
-        status: 'active',
-        role_id: 'admin',
-        role_name: '平台管理员',
-        permissions: ['ask:chat', 'admin:platform'],
-      },
-      authorized_projects: [],
-      credential_status: {
-        litellm_sk_bound: false,
-        litellm_sk_masked: null,
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
-      },
+function defaultSessionResponse(authMethod = 'password') {
+  return activeSessionResponse('req_sess_test', {
+    session_id: 'sess_test_1',
+    user: {
+      user_id: 'usr_test_1', username: 'ops-admin', display_name: '平台管理员',
+      auth_method: authMethod,
+      role_id: 'admin', role_name: '平台管理员',
+      permissions: ['ask:chat', 'admin:platform'],
     },
   });
+}
+
+function testWebBuild() {
+  return {
+    app_version: '0.1.0', git_sha: 'abc1234', build_id: '0.1.0+abc1234', bundle_hash: 'hash12345678',
+    built_at: '2026-12-14T00:00:00Z', entry_files: [],
+  };
+}
+
+const migration = '0004_identity_and_sessions';
+const version = {
+  app_version: '0.1.0', git_sha: 'abc1234', build_id: '0.1.0+abc1234', migration_head: migration,
+  web_build: testWebBuild(), build_aligned: true, alignment_status: 'aligned', alignment_reason: 'ok',
+  server_time_utc: '2026-12-14T00:00:00Z',
+};
+const ready = {
+  status: 'ready', ready: true, checks: { database: 'ok', migrations: 'ok' },
+  migration_head: migration, expected_migration_head: migration, detail: 'All required dependencies are ready',
+  checked_at_utc: '2026-12-14T00:00:00Z',
+};
+
+function stubEmptyWorkspace(status: (url: string) => Response, method = 'password') {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/api/v1/auth/session')) return defaultSessionResponse(method);
+    if (url.includes('/api/v1/projects')) return okResponse('req_proj_list', { items: [], total: 0 });
+    return status(url);
+  }));
 }
 
 describe('WorkbenchShell & App integration', () => {
@@ -55,14 +51,7 @@ describe('WorkbenchShell & App integration', () => {
     window.localStorage.clear();
     window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
     document.documentElement.classList.remove('dark');
-    window.__SEMANTICA_BUILD__ = {
-      app_version: '0.1.0',
-      git_sha: 'abc1234',
-      build_id: '0.1.0+abc1234',
-      bundle_hash: 'hash12345678',
-      built_at: '2026-12-14T00:00:00Z',
-      entry_files: [],
-    };
+    window.__SEMANTICA_BUILD__ = testWebBuild();
   });
 
   afterEach(() => {
@@ -74,68 +63,9 @@ describe('WorkbenchShell & App integration', () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/p/air-dw/knowledge/semantics');
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation((input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(defaultSessionResponse());
-        }
-        if (url.includes('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_proj_list',
-              data: { items: [], total: 0 },
-            }),
-          );
-        }
-        if (url.includes('/api/v1/system/version')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_ver_1',
-              data: {
-                app_version: '0.1.0',
-                git_sha: 'abc1234',
-                build_id: '0.1.0+abc1234',
-                migration_head: '0004_identity_and_sessions',
-                web_build: {
-                  app_version: '0.1.0',
-                  git_sha: 'abc1234',
-                  build_id: '0.1.0+abc1234',
-                  bundle_hash: 'hash12345678',
-                  built_at: '2026-12-14T00:00:00Z',
-                  entry_files: [],
-                },
-                build_aligned: true,
-                alignment_status: 'aligned',
-                alignment_reason: 'ok',
-                server_time_utc: '2026-12-14T00:00:00Z',
-              },
-            }),
-          );
-        }
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'ready',
-            request_id: 'req_ready_1',
-            data: {
-              status: 'ready',
-              ready: true,
-              checks: { database: 'ok', migrations: 'ok' },
-              migration_head: '0004_identity_and_sessions',
-              expected_migration_head: '0004_identity_and_sessions',
-              detail: 'All required dependencies are ready',
-              checked_at_utc: '2026-12-14T00:00:00Z',
-            },
-          }),
-        );
-      }),
-    );
+    stubEmptyWorkspace(url => url.includes('/api/v1/system/version')
+      ? okResponse('req_ver_1', version)
+      : okResponse('req_ready_1', ready, 'ready'));
 
     render(<App />);
 
@@ -413,60 +343,11 @@ describe('WorkbenchShell & App integration', () => {
     expect(screen.queryByText('原项目')).toBeNull();
   });
 
-  it('opens mobile drawer, closes on Escape, and restores focus to trigger button', async () => {
+  it.each(['password', 'dingtalk'])('cycles focus in the mobile drawer and announces %s on both sidebars', async method => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/');
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation((input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(defaultSessionResponse());
-        }
-        if (url.includes('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_proj_list',
-              data: { items: [], total: 0 },
-            }),
-          );
-        }
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'ok',
-            request_id: 'req_ok',
-            data: {
-              app_version: '0.1.0',
-              git_sha: 'abc1234',
-              build_id: '0.1.0+abc1234',
-              migration_head: '0004_identity_and_sessions',
-              web_build: {
-                app_version: '0.1.0',
-                git_sha: 'abc1234',
-                build_id: '0.1.0+abc1234',
-                bundle_hash: 'hash12345678',
-                built_at: '2026-12-14T00:00:00Z',
-                entry_files: [],
-              },
-              build_aligned: true,
-              alignment_status: 'aligned',
-              alignment_reason: 'ok',
-              server_time_utc: '2026-12-14T00:00:00Z',
-              status: 'ready',
-              ready: true,
-              checks: { database: 'ok', migrations: 'ok' },
-              expected_migration_head: '0004_identity_and_sessions',
-              detail: 'ready',
-              checked_at_utc: '2026-12-14T00:00:00Z',
-            },
-          }),
-        );
-      }),
-    );
+    stubEmptyWorkspace(() => okResponse('req_ok', { ...version, ...ready, detail: 'ready' }, 'ok'), method);
 
     render(<App />);
 
@@ -475,6 +356,10 @@ describe('WorkbenchShell & App integration', () => {
 
     const drawer = screen.getByTestId('mobile-nav-drawer');
     expect(drawer).toHaveAttribute('aria-modal', 'true');
+    for (const sidebar of [screen.getByTestId('desktop-sidebar'), drawer]) {
+      const label = method === 'password' ? '账号密码登录' : '钉钉登录';
+      expect(within(sidebar).getByText(label)).toHaveClass('sr-only');
+    }
     const nav = within(drawer);
     const first = nav.getByRole('link', { name: 'Semantica' });
     const last = nav.getByRole('button', { name: '退出登录' });
@@ -486,6 +371,15 @@ describe('WorkbenchShell & App integration', () => {
     await user.tab();
     expect(first).toHaveFocus();
 
+    const controls = Array.from(drawer.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)'));
+    for (const shift of [false, true]) {
+      for (let i = 1; i <= controls.length; i++) {
+        await user.tab({ shift });
+        const index = shift ? controls.length - i : i % controls.length;
+        expect(controls[index]).toHaveFocus();
+      }
+    }
+
     await user.keyboard('{Escape}');
     expect(screen.queryByTestId('mobile-nav-drawer')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
@@ -496,90 +390,18 @@ describe('WorkbenchShell & App integration', () => {
     window.history.pushState({}, '', '/');
 
     let readyAttempt = 0;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation((input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(defaultSessionResponse());
-        }
-        if (url.includes('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_proj_list',
-              data: { items: [], total: 0 },
-            }),
-          );
-        }
-        if (url.includes('/api/v1/system/version')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_ver_2',
-              data: {
-                app_version: '0.1.0',
-                git_sha: 'abc1234',
-                build_id: '0.1.0+abc1234',
-                migration_head: '0004_identity_and_sessions',
-                web_build: {
-                  app_version: '0.1.0',
-                  git_sha: 'abc1234',
-                  build_id: '0.1.0+abc1234',
-                  bundle_hash: 'hash12345678',
-                  built_at: '2026-12-14T00:00:00Z',
-                  entry_files: [],
-                },
-                build_aligned: true,
-                alignment_status: 'aligned',
-                alignment_reason: 'ok',
-                server_time_utc: '2026-12-14T00:00:00Z',
-              },
-            }),
-          );
-        }
-        readyAttempt += 1;
-        if (readyAttempt === 1) {
-          return Promise.resolve(
-            jsonResponse(
-              {
-                code: 'SERVICE_NOT_READY',
-                message: 'Database dependency check failed',
-                request_id: 'req_ready_fail_1',
-                data: {
-                  status: 'not_ready',
-                  ready: false,
-                  checks: { database: 'unreachable', migrations: 'unknown' },
-                  migration_head: null,
-                  expected_migration_head: '0004_identity_and_sessions',
-                  detail: 'Database dependency check failed',
-                  checked_at_utc: '2026-12-14T00:00:00Z',
-                },
-              },
-              503,
-            ),
-          );
-        }
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'ready',
-            request_id: 'req_ready_ok_2',
-            data: {
-              status: 'ready',
-              ready: true,
-              checks: { database: 'ok', migrations: 'ok' },
-              migration_head: '0004_identity_and_sessions',
-              expected_migration_head: '0004_identity_and_sessions',
-              detail: 'All required dependencies are ready',
-              checked_at_utc: '2026-12-14T00:00:00Z',
-            },
-          }),
-        );
-      }),
-    );
+    stubEmptyWorkspace(url => {
+      if (url.includes('/api/v1/system/version')) return okResponse('req_ver_2', version);
+      if (++readyAttempt === 1) return jsonResponse({
+        code: 'SERVICE_NOT_READY', message: 'Database dependency check failed', request_id: 'req_ready_fail_1',
+        data: {
+          status: 'not_ready', ready: false, checks: { database: 'unreachable', migrations: 'unknown' },
+          migration_head: null, expected_migration_head: migration, detail: 'Database dependency check failed',
+          checked_at_utc: '2026-12-14T00:00:00Z',
+        },
+      }, 503);
+      return okResponse('req_ready_ok_2', ready, 'ready');
+    });
 
     render(<App />);
 
@@ -608,80 +430,42 @@ describe('WorkbenchShell & App integration', () => {
         const url = String(input);
         if (url.includes('/api/v1/auth/session')) {
           sessionCalls += 1;
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_sess_multi',
-              data: {
-                session_id: 'sess_multi_1',
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                user: {
-                  user_id: 'usr_member_1',
-                  username: 'member-1',
-                  display_name: '项目成员',
-                  auth_method: 'password',
-                  status: 'active',
-                  role_id: 'user',
-                  role_name: '项目成员',
-                  permissions: ['ask:chat', 'personal:workspace'],
-                },
-                authorized_projects: [
-                  { project_id: 'proj_a', effective_permissions: ['ask:chat', 'personal:workspace'] },
-                  { project_id: 'proj_b', effective_permissions: projectBGrants },
-                ],
-                credential_status: {
-                  litellm_sk_bound: true,
-                  litellm_sk_masked: 'sk-***',
-                  dtb_dev_key_bound: false,
-                  dtb_dev_key_masked: null,
-                },
-              },
-            }),
-          );
+          return Promise.resolve(activeSessionResponse('req_sess_multi', {
+            session_id: 'sess_multi_1',
+            user: {
+              user_id: 'usr_member_1', username: 'member-1', display_name: '项目成员',
+              role_id: 'user', role_name: '项目成员',
+              permissions: ['ask:chat', 'personal:workspace'],
+            },
+            authorized_projects: [
+              { project_id: 'proj_a', effective_permissions: ['ask:chat', 'personal:workspace'] },
+              { project_id: 'proj_b', effective_permissions: projectBGrants },
+            ],
+            credential_status: {
+              litellm_sk_bound: true,
+              litellm_sk_masked: 'sk-***',
+            },
+          }));
         }
         if (url.includes('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_proj_multi',
-              data: {
-                items: [
-                  { project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' },
-                  { project_id: 'proj_b', name: '项目乙', type: 'warehouse', status: 'active' },
-                ],
-                total: 2,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_proj_multi', {
+            items: [
+              { project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' },
+              { project_id: 'proj_b', name: '项目乙', type: 'warehouse', status: 'active' },
+            ],
+            total: 2,
+          }));
         }
         if (url.includes('/api/v1/chat/sessions?')) {
-          return Promise.resolve(
-            jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_hist_ok', data: { items: [], total: 0, total_pages: 1 } }),
-          );
+          return Promise.resolve(okResponse('req_hist_ok', { items: [], total: 0, total_pages: 1 }, 'ok'));
         }
         if (url.includes('/api/v1/me/agent-model-bindings')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'ok',
-              request_id: 'req_models',
-              data: { bound: true, runners: [] },
-            }),
-          );
+          return Promise.resolve(okResponse('req_models', { bound: true, runners: [] }, 'ok'));
         }
         if (url.includes('/api/v1/me/skills')) {
-          return Promise.resolve(jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_skills', data: { items: [] } }));
+          return Promise.resolve(okResponse('req_skills', { items: [] }, 'ok'));
         }
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'ok',
-            request_id: 'req_ok',
-            data: { ready: true, build_aligned: true, items: [] },
-          }),
-        );
+        return Promise.resolve(okResponse('req_ok', { ready: true, build_aligned: true, items: [] }, 'ok'));
       }),
     );
 
@@ -714,17 +498,10 @@ describe('WorkbenchShell & App integration', () => {
           return Promise.resolve(defaultSessionResponse());
         }
         if (url.includes('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_proj_retry',
-              data: {
-                items: [{ project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' }],
-                total: 1,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_proj_retry', {
+            items: [{ project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' }],
+            total: 1,
+          }));
         }
         if (url.includes('/api/v1/chat/sessions?')) {
           historyCalls += 1;
@@ -733,13 +510,9 @@ describe('WorkbenchShell & App integration', () => {
               jsonResponse({ code: 'CHAT_FORBIDDEN', message: '暂无权读取历史', request_id: 'req_hist_403' }, 403),
             );
           }
-          return Promise.resolve(
-            jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_hist_ok', data: { items: [], total: 0, total_pages: 1 } }),
-          );
+          return Promise.resolve(okResponse('req_hist_ok', { items: [], total: 0, total_pages: 1 }, 'ok'));
         }
-        return Promise.resolve(
-          jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_ok', data: { ready: true, build_aligned: true, items: [] } }),
-        );
+        return Promise.resolve(okResponse('req_ok', { ready: true, build_aligned: true, items: [] }, 'ok'));
       }),
     );
 

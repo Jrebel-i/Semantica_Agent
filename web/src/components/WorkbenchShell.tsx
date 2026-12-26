@@ -80,9 +80,11 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const close = () => setDialog(null);
   const leaveNav = () => { close(); setDrawer(false); };
   const search = () => { setQuery(''); setDialog('search'); };
-  const matches = (label: string) => label.toLowerCase().includes(query.trim().toLowerCase());
-  const results = nav.all.filter(item => matches(item.label) || nav.groups.some(group => group.items.includes(item) && matches(group.label)));
-  const conversations = sessions.filter(item => matches(item.title));
+  const term = query.trim().toLowerCase();
+  const matches = (label: string) => label.toLowerCase().includes(term);
+  const results = dialog === 'search' ? nav.all.filter(item =>
+    matches(item.label) || nav.groups.some(group => group.items.includes(item) && matches(group.label))) : [];
+  const conversations = dialog === 'search' ? sessions.filter(item => matches(item.title)) : [];
 
   useEffect(() => setOpenGroup(currentGroup?.label), [currentGroup?.label]);
   useLayoutEffect(() => {
@@ -226,7 +228,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     </div>
     <AccessibleModal open={dialog === 'projects'} title="切换项目" onClose={close}>
       <div data-testid="project-switcher-menu">
-        {projects.map(p => <button className="workbench-nav" key={p.project_id} data-testid={`project-option-${p.project_id}`}
+        {dialog === 'projects' && projects.map(p => <button className="workbench-nav" key={p.project_id} data-testid={`project-option-${p.project_id}`}
           aria-current={activeProject?.project_id === p.project_id ? 'page' : undefined} onClick={() => switchTo(p)}>
           <span className="min-w-0 flex-1">{p.name} · {p.project_id}</span><small>{projectType(p)}</small>
         </button>)}

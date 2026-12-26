@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -57,9 +58,7 @@ def _sample(n):
         lines.append(f"{domain}域，区域 {region}，{start} 至 {end}。")
         lines.append(f"GMV 按已支付订单的{tax}金额（元）逐日汇总。")
         if n == 3:
-            lines.extend(
-                ["核对范围见附录。" * 64] * 50 + ["但不得计入已全额退款的订单。"]
-            )
+            lines.extend(["核对范围见附录。" * 64] * 50 + ["但不得计入已全额退款的订单。"])
         if n == 4:
             lines.extend(["## 附录", "仅对试营业期，排除内部试用单。"])
         rule = {
@@ -89,9 +88,7 @@ def _sample(n):
         lines.append("重复转引第一份口径的标题：GMV。")
     data = ("\n".join(lines) + "\n").encode()
     mentions = [
-        {"line": i, "offset": line.index("GMV")}
-        for i, line in enumerate(lines, 1)
-        if "GMV" in line
+        {"line": i, "offset": line.index("GMV")} for i, line in enumerate(lines, 1) if "GMV" in line
     ]
     return (
         {
@@ -119,8 +116,7 @@ def _corpus():
 
 def _encode(gold):
     return (
-        json.dumps(gold, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        + "\n"
+        json.dumps(gold, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
     ).encode()
 
 
@@ -135,16 +131,21 @@ def freeze(path):
     return gold
 
 
+def _matches(source, expected):
+    # One extra byte detects every append without loading an oversized replacement.
+    with open(source, "rb") as stream:
+        return stream.read(len(expected) + 1) == expected
+
+
 def verify(path):
     gold, files = _corpus()
-    folder = path / "markdown"
-    if (path / "gold.json").read_bytes() != _encode(gold) or {
-        p.name for p in folder.iterdir()
-    } != set(files):
+    with os.scandir(path / "markdown") as entries:
+        sources = {entry.name: entry for entry in entries}
+    if not _matches(path / "gold.json", _encode(gold)) or sources.keys() != files.keys():
         raise ValueError("Input list or annotations changed")
     for name, data in files.items():
-        source = folder / name
-        if source.is_symlink() or not source.is_file() or source.read_bytes() != data:
+        source = sources[name]
+        if not source.is_file(follow_symlinks=False) or not _matches(source, data):
             raise ValueError("Markdown changed")
     return gold
 

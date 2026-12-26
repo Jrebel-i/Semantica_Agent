@@ -4,11 +4,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 
-from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.request_context import (
-    extract_bearer_token,
     get_request_id,
-    get_trace_id,
+    reply,
 )
 from semantica_agent.modules.documents.snapshots import ConfirmSnapshot, SnapshotHistory
 from semantica_agent.modules.documents.usecases import (
@@ -31,24 +30,12 @@ from semantica_agent.modules.documents.usecases import (
     upload_zone_a_documents,
     zone_a_snapshots,
 )
-from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import request_identity, require_actor
 
-router = APIRouter(tags=["zone-a-documents"])
-
-
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
+router = APIRouter(prefix="/api/v1/knowledge/{project_id}/zone-a", tags=["zone-a-documents"])
 
 
-@router.get(
-    "/api/v1/knowledge/{project_id}/zone-a/tree",
-    response_model=ApiEnvelope[ZoneATreeData],
-)
+@router.get("/tree")
 def get_knowledge_zone_a_tree(
     request: Request,
     project_id: str,
@@ -59,7 +46,7 @@ def get_knowledge_zone_a_tree(
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
 ) -> ApiEnvelope[ZoneATreeData]:
     """Return nested folder tree, 5-state summary counts, and paginated documents."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = get_zone_a_tree(
         request.app.state.engine,
         project_id,
@@ -70,48 +57,23 @@ def get_knowledge_zone_a_tree(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-a/folders",
-    status_code=201,
-    response_model=ApiEnvelope[ZoneAFolderNode],
-)
+@router.post("/folders", status_code=201)
 def post_knowledge_zone_a_folder(
     request: Request,
     project_id: str,
     payload: CreateFolderInput,
 ) -> ApiEnvelope[ZoneAFolderNode]:
     """Create nested folder hierarchy under Zone A repository."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = create_zone_a_folder(
-        request.app.state.engine,
-        project_id,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, project_id, payload, **request_identity(request)
     )
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "created")
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-a/documents",
-    response_model=ApiEnvelope[ZoneABatchUploadData],
-)
+@router.post("/documents")
 async def post_knowledge_zone_a_documents(
     request: Request,
     project_id: str,
@@ -119,34 +81,19 @@ async def post_knowledge_zone_a_documents(
     folder_path: Annotated[str, Form()] = "",
 ) -> ApiEnvelope[ZoneABatchUploadData]:
     """Batch upload Markdown, PDF, or Word documents into a Zone A directory."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    identity = request_identity(request)
     files_data: list[tuple[str, bytes]] = []
     for f in files:
         raw = await f.read()
         files_data.append((f.filename or "", raw))
+    state = request.app.state
     data = upload_zone_a_documents(
-        request.app.state.engine,
-        request.app.state.settings,
-        project_id,
-        files_data,
-        folder_path=folder_path,
-        actor=actor,
-        request_id=request_id,
+        state.engine, state.settings, project_id, files_data, folder_path=folder_path, **identity
     )
-    return make_envelope(
-        code="OK",
-        message="processed",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "processed")
 
 
-@router.get(
-    "/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}",
-    response_model=ApiEnvelope[ZoneADocumentDetailData],
-)
+@router.get("/documents/{doc_id}")
 def get_knowledge_zone_a_document(
     request: Request,
     project_id: str,
@@ -157,7 +104,7 @@ def get_knowledge_zone_a_document(
     end_line: Annotated[int | None, Query(ge=1)] = None,
 ) -> ApiEnvelope[ZoneADocumentDetailData]:
     """Read immutable versioned document original with section anchors and line numbers."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = get_zone_a_document_detail(
         request.app.state.engine,
         project_id,
@@ -169,19 +116,10 @@ def get_knowledge_zone_a_document(
         start_line=start_line,
         end_line=end_line,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.get(
-    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks",
-    response_model=ApiEnvelope[PaginatedData[ZoneAMigrationTaskItem]],
-)
+@router.get("/migration-tasks")
 def get_knowledge_zone_a_migration_tasks(
     request: Request,
     project_id: str,
@@ -191,7 +129,7 @@ def get_knowledge_zone_a_migration_tasks(
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
 ) -> ApiEnvelope[PaginatedData[ZoneAMigrationTaskItem]]:
     """Paginate Zone A migration tasks for a project."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = list_zone_a_migration_tasks(
         request.app.state.engine,
         project_id,
@@ -202,19 +140,10 @@ def get_knowledge_zone_a_migration_tasks(
         page_size=page_size,
         settings=request.app.state.settings,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry",
-    response_model=ApiEnvelope[ZoneAMigrationTaskItem],
-)
+@router.post("/migration-tasks/{task_id}/retry")
 def post_retry_zone_a_migration_task(
     request: Request,
     project_id: str,
@@ -222,7 +151,7 @@ def post_retry_zone_a_migration_task(
     reconciled_call_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> ApiEnvelope[ZoneAMigrationTaskItem]:
     """Retry a failed Zone A migration task cleanly."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     request_id = get_request_id(request)
     data = retry_zone_a_migration_task(
         request.app.state.engine,
@@ -233,49 +162,29 @@ def post_retry_zone_a_migration_task(
         request_id=request_id,
         settings=request.app.state.settings,
     )
-    return make_envelope(
-        code="OK",
-        message="retried",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "retried")
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/run",
-    response_model=ApiEnvelope[ZoneAMigrationTaskItem],
-)
+@router.post("/migration-tasks/{task_id}/run")
 def post_run_zone_a_migration_task(
     request: Request,
     project_id: str,
     task_id: str,
 ) -> ApiEnvelope[ZoneAMigrationTaskItem]:
     """Execute or checkpoint-resume dual-model migration for a Zone A task."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    state = request.app.state
     data = execute_zone_a_migration_task(
-        request.app.state.engine,
-        request.app.state.settings,
-        request.app.state.zone_a_migration_client,
+        state.engine,
+        state.settings,
+        state.zone_a_migration_client,
         project_id,
         task_id,
-        actor=actor,
-        request_id=request_id,
+        **request_identity(request),
     )
-    return make_envelope(
-        code="OK",
-        message="executed",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "executed")
 
 
-@router.patch(
-    "/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags",
-    response_model=ApiEnvelope[ZoneADocumentListItem],
-)
+@router.patch("/documents/{doc_id}/flags")
 def patch_zone_a_document_flags(
     request: Request,
     project_id: str,
@@ -283,26 +192,13 @@ def patch_zone_a_document_flags(
     payload: UpdateDocumentFlagsInput,
 ) -> ApiEnvelope[ZoneADocumentListItem]:
     """Update independent `is_deprecated` / `is_frozen` flags without altering migration status."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = update_zone_a_document_flags(
-        request.app.state.engine,
-        project_id,
-        doc_id,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, project_id, doc_id, payload, **request_identity(request)
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")
 
 
-@router.post("/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/confirm")
+@router.post("/migration-tasks/{task_id}/confirm")
 def confirm_document_snapshot(
     request: Request, project_id: str, task_id: str, payload: ConfirmSnapshot
 ) -> ApiEnvelope[ZoneAMigrationTaskItem]:
@@ -312,25 +208,13 @@ def confirm_document_snapshot(
         project_id,
         task_id,
         payload.manifest_sha256,
-        actor=_require_actor(request),
+        actor=require_actor(request),
         request_id=request_id,
     )
-    return make_envelope(
-        code="OK",
-        message="confirmed",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "confirmed")
 
 
-@router.get("/api/v1/knowledge/{project_id}/zone-a/snapshots")
+@router.get("/snapshots")
 def list_document_snapshots(request: Request, project_id: str) -> ApiEnvelope[SnapshotHistory]:
-    data = zone_a_snapshots(request.app.state.engine, project_id, actor=_require_actor(request))
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    data = zone_a_snapshots(request.app.state.engine, project_id, actor=require_actor(request))
+    return reply(request, data)

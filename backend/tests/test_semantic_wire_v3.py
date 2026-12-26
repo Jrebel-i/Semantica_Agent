@@ -201,7 +201,8 @@ def test_wire_independently_grounds_mixed_identifiers(field):
         ) == {"秘密金额"}
 
 
-def test_repeated_blank_lines_inventory_replay_and_repair():
+@pytest.mark.parametrize("first,blanks", [(1, 2), (1, 3), (7, 1), (9, 4)])
+def test_repeated_blank_lines_inventory_replay_and_repair(first, blanks):
     from types import SimpleNamespace
 
     from semantica_agent.modules.distillation.semantic_wire import (
@@ -210,13 +211,14 @@ def test_repeated_blank_lines_inventory_replay_and_repair():
     )
     from semantica_agent.semantic_audit.contracts import AuditDefect
 
-    s = frozen_source("a\n\n\nb", first=1)
+    s = frozen_source("a" + "\n" * (blanks + 1) + "b", first=first)
+    lines = [first + blanks, first + blanks + 1]
     key = s["id"]
     wire = InventoryWireV3(
         inventories=[
             dict(
                 source_id=key,
-                obligations=[dict(evidence=dict(lines=[3, 4]), kind="FACT", polarity="REQUIRED")],
+                obligations=[dict(evidence=dict(lines=lines), kind="FACT", polarity="REQUIRED")],
             )
         ]
     )
@@ -228,11 +230,12 @@ def test_repeated_blank_lines_inventory_replay_and_repair():
     defect = AuditDefect(code="MISSING_OBLIGATION", severity="SUBSTANTIVE", quote="\nb")
     decision = SimpleNamespace(defects_by_source={key: [defect]}, repair_hints_by_source={key: []})
     assert repair_payload(replay, [s], {}, decision)["defects"][key][0]["evidence"] == {
-        "lines": [3, 4]
+        "lines": lines
     }
 
 
-def test_merge_collision_preserves_claim_pointer_and_compact_payload():
+@pytest.mark.parametrize("first,count", [(7, 1), (1, 2), (11, 3)])
+def test_merge_collision_preserves_claim_pointer_and_compact_payload(first, count):
     from test_evidence_ledger import rule
 
     from semantica_agent.modules.distillation.semantic_verify import (
@@ -244,10 +247,13 @@ def test_merge_collision_preserves_claim_pointer_and_compact_payload():
         candidate_payload,
     )
 
-    sources = [frozen_source("a"), frozen_source("b")]
+    # The serialized ID contains both line numbers, so a collision shares the range.
+    lines = [first, first + count - 1]
+    sources = [frozen_source("\n".join([text] * count), first=first) for text in ("a", "b")]
+    quotes = {s["id"]: s["text"] for s in sources}
     parts = [
         materialize_stage2_extract_v3(
-            "有效订单", [s], dict(claims=[dict(source_id=s["id"], lines=[7, 7], rule=rule())])
+            "有效订单", [s], dict(claims=[dict(source_id=s["id"], lines=lines, rule=rule())])
         )
         for s in sources
     ]
@@ -259,12 +265,13 @@ def test_merge_collision_preserves_claim_pointer_and_compact_payload():
         Stage2EvidenceIndex(sources), sources, merged.subset([s["id"] for s in sources]), [], None
     )
     assert len(set(c.id for c in merged.core_definitions)) == 2
+    assert len(rows) == len(quotes) and {r["id"] for r in rows} == set(quotes)
     for row in rows:
         claim = row["claims"][0]
-        assert (
-            claim["lines"] == [7, 7]
-            and anchors[row["id"], aliases[row["id"]]["r1"]].start_line == 7
-        )
+        assert claim["lines"] == lines
+        anchor = anchors[row["id"], aliases[row["id"]]["r1"]]
+        assert [anchor.start_line, anchor.end_line] == lines
+        assert anchor.text == quotes[row["id"]]
         assert {"target", "statement_type", "assertion"} <= claim["rule"].keys()
         assert not {"formula", "effective_to", "conditions", "exceptions"} & claim["rule"].keys()
 
@@ -360,6 +367,11 @@ def test_stage2_explicit_links_survive_ledger_and_review(kb, protocol):
                 for i, r in enumerate(rows)
             }
             ledger.change(db, live, updates, user_id=uid, expected_version=version)
+            for row in rows:
+                db.refresh(row)
+                (link,) = row.rules
+                assert row.status == link["status"] == status
+                assert link["mention_ids"] == [m["mention_id"] for m in row.mentions]
         assert not ledger.coverage(db, live.run_id)["blocked"]
         assert all(row.status == "MERGED" for row in rows)
 

@@ -6,8 +6,8 @@ from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import Engine, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import Engine, select, text, true
+from sqlalchemy.orm import Session, aliased
 
 from semantica_agent.config import Settings
 from semantica_agent.core import llm_protocol
@@ -17,7 +17,7 @@ from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PLATFORM_LLM_SK,
     _validate_approved_gateway,
-    resolve_credential_secret,
+    resolve_credential_row,
 )
 from semantica_agent.request_budget import ModelBudget
 
@@ -128,8 +128,8 @@ def _escalation(settings, url, slots, *, stage2):
     disabled = model in settings.zone_a_disable_thinking_models
     effort = settings.llm_escalation_reasoning_effort
     if not protocol or model in slots or (protocol == "anthropic_messages" and disabled and effort):
-        raise AppError(
-            status_code=412, code="MODEL_POLICY_INVALID", message="升级模型配置无效或与现有模型重复"
+        raise AppError.precondition_failed(
+            "MODEL_POLICY_INVALID", "升级模型配置无效或与现有模型重复"
         )
     window = _effective_budget(settings, model, stage2=stage2)
     stage_fits = bool(
@@ -137,9 +137,7 @@ def _escalation(settings, url, slots, *, stage2):
         and (window.input_limit > 0 if stage2 else window.window > window.output + window.margin)
     )
     if not stage_fits:
-        raise AppError(
-            status_code=412, code="MODEL_WINDOW_UNKNOWN", message="升级模型缺少可用的模型预算"
-        )
+        raise AppError.precondition_failed("MODEL_WINDOW_UNKNOWN", "升级模型缺少可用的模型预算")
     gateway = _validate_approved_gateway(settings.llm_escalation_base_url or url, settings)
     wire = max(65_536, 2 * window.response_byte_limit)
     options = (
@@ -174,15 +172,19 @@ def read_policy_snapshot(
     stmt = select(PlatformModelConfig).filter_by(config_id="default")
     if lock_read:
         stmt = stmt.with_for_update(read=True)
-    cfg = db.scalar(stmt)
-    bound = (
-        db.scalar(
-            select(Credential.credential_id).filter_by(
-                owner_type="platform", owner_id="platform", purpose=PURPOSE_PLATFORM_LLM_SK
-            )
-        )
-        is not None
+    config = aliased(PlatformModelConfig, stmt.subquery())
+    credential = select(Credential.credential_id).filter_by(
+        owner_type="platform", owner_id="platform", purpose=PURPOSE_PLATFORM_LLM_SK
     )
+    # The binding can exist before platform setup. Keep the one-row result in that case
+    # and lock only the actual config row inside the subquery.
+    binding = select(credential.exists().label("bound")).subquery()
+    cfg, bound = db.execute(
+        select(config, binding.c.bound)
+        .select_from(binding)
+        .outerjoin(config, true())
+        .execution_options(populate_existing=True)
+    ).one()
     return build_verification_policy(cfg, cred_bound=bound, settings=settings, stage2=stage2)
 
 
@@ -307,9 +309,7 @@ def resolve_model_policy(
             protocol == "semantic_v2"
             and (not budget.input_limit or (role != "primary" and not budget.audit_input_limit))
         ):
-            raise AppError(
-                status_code=412, code="MODEL_WINDOW_UNKNOWN", message=f"{role} 缺少可用的模型预算"
-            )
+            raise AppError.precondition_failed("MODEL_WINDOW_UNKNOWN", f"{role} 缺少可用的模型预算")
         response_limit = (
             budget.audit_response_byte_limit
             if protocol == "semantic_v2" and role != "primary" and budget.configured_audit
@@ -333,7 +333,7 @@ def resolve_model_policy(
             select(PlatformModelConfig).filter_by(config_id="default").with_for_update(read=True)
         )
         if not cfg or not cfg.default_distill_model:
-            raise AppError(status_code=412, code="MODEL_POLICY_INVALID", message="未配置生成模型")
+            raise AppError.precondition_failed("MODEL_POLICY_INVALID", "未配置生成模型")
         primary, first, second = (
             cfg.default_distill_model,
             cfg.default_verify_model,
@@ -342,10 +342,8 @@ def resolve_model_policy(
         if protocol == "semantic_v2":
             problem = slot_error(primary, first, second)
             if problem or not first:
-                raise AppError(
-                    status_code=412,
-                    code="MODEL_POLICY_INVALID",
-                    message=problem or "至少需要一个独立核验模型",
+                raise AppError.precondition_failed(
+                    "MODEL_POLICY_INVALID", problem or "至少需要一个独立核验模型"
                 )
         url = _validate_approved_gateway(cfg.base_url, settings)
         generator = spec("primary", primary)
@@ -357,28 +355,16 @@ def resolve_model_policy(
             if protocol == "semantic_v2"
             else None
         )
-        key = resolve_credential_secret(
-            engine,
+        credential, row = resolve_credential_row(
+            db,
             settings,
-            db=db,
             owner_type="platform",
             owner_id="platform",
             purpose=PURPOSE_PLATFORM_LLM_SK,
-        ).secret
-        cred_row = db.scalar(
-            select(Credential).where(
-                Credential.owner_type == "platform",
-                Credential.owner_id == "platform",
-                Credential.purpose == PURPOSE_PLATFORM_LLM_SK,
-            )
         )
-        cred_fp = (
-            sha256(
-                f"{cred_row.credential_id}:{cred_row.version}:{cred_row.ciphertext_b64}".encode()
-            ).hexdigest()
-            if cred_row is not None
-            else ""
-        )
+        cred_fp = sha256(
+            f"{row.credential_id}:{row.version}:{row.ciphertext_b64}".encode()
+        ).hexdigest()
         legacy_digest = ""
         if escalation:
             base = settings.model_copy(
@@ -392,7 +378,7 @@ def resolve_model_policy(
         return ResolvedModelPolicy(
             url,
             cfg.version,
-            key,
+            credential.secret,
             generator,
             tuple(verifiers),
             quorum,

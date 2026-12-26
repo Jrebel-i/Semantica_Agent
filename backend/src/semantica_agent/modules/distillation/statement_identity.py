@@ -173,9 +173,11 @@ def same_metric(rule, asset, scope, assets):
             return False
     _, expression = split_top_level_assignment(rule.formula)
     try:
-        return all(
-            parse(expression, d, "formula") == parse(p["expression"]["sql"], d, "expression")
-            for d in DIALECTS
-        )
+        for dialect in DIALECTS:
+            formula = parse(expression, dialect, "formula")
+            sql = p["expression"]["sql"]
+            if expression != sql and formula != parse(sql, dialect, "expression"):
+                return False
+        return True
     except Invalid:
         return False

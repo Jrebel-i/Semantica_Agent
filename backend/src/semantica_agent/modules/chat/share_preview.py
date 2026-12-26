@@ -11,15 +11,16 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 
 from . import journal
-from .models import ChatEvent, RunEvent, SharePreview
+from .models import SharePreview
 
 _POLICY = "chat-share-v1"
+_C_REF = re.compile(r"(?:metric|concept|entity|topic):[\w.-]+")
+# Field order is part of the v1 preview digest.
+_VISIBILITY = ("ref", "id", "doc_id", "version_id", "share_detail_refs", "quarantine_reasons")
 
 
 def unsafe():
-    return AppError(
-        status_code=422, code="CHAT_SHARE_UNSAFE", message="本轮没有可安全分享的完整摘要"
-    )
+    return AppError.invalid("CHAT_SHARE_UNSAFE", "本轮没有可安全分享的完整摘要")
 
 
 def _physical(data):
@@ -49,13 +50,9 @@ def _visible(db, run, settings):
         )
     ):
         raise unsafe()
-    events = []
-    for row in db.scalars(
-        select(ChatEvent)
-        .where(ChatEvent.run_id == run.run_id, ChatEvent.seq <= run.seq)
-        .order_by(ChatEvent.seq)
-    ):
-        data = row.payload
+    events = journal.stored_events(db, run)
+    for event in events:
+        data = event.data
         # Reject physical intent even if public_summary later removes an obsolete plan.
         if (
             _physical(data)
@@ -66,7 +63,6 @@ def _visible(db, run, settings):
             )
         ):
             raise unsafe()
-        events.append(RunEvent(event=row.event, data=data))
     return journal.visible_events(db, run, events, settings=settings, for_share=True)
 
 
@@ -102,6 +98,17 @@ def _limitations(fields):
         yield from (label for label in allowed if label in fields.get("reason", ""))
 
 
+def _choice(options, key):
+    if not isinstance(key, str) or not key or not isinstance(options, list):
+        raise unsafe()
+    if not all(isinstance(o, dict) for o in options):
+        raise unsafe()
+    matches = [o for o in options if o.get("key") == key]
+    if len(matches) != 1 or _physical(matches[0]):
+        raise unsafe()
+    return matches[0]
+
+
 def _summarize(events, run):
     names = {}
     visibility = []
@@ -124,23 +131,12 @@ def _summarize(events, run):
                 ref = c.get("ref")
                 if not isinstance(ref, str):
                     continue
-                if c["zone"] == "C" and not re.fullmatch(
-                    r"(?:metric|concept|entity|topic):[\w.-]+", ref
-                ):
+                if c["zone"] == "C" and not _C_REF.fullmatch(ref):
                     continue
                 visible.add(ref)
                 if c.get("share_redacted"):
                     raise unsafe()
-                visibility.append(
-                    [
-                        ref,
-                        c.get("id"),
-                        c.get("doc_id"),
-                        c.get("version_id"),
-                        c.get("share_detail_refs"),
-                        c.get("quarantine_reasons"),
-                    ]
-                )
+                visibility.append([c.get(field) for field in _VISIBILITY])
                 if c["zone"] == "C":
                     # Legacy excerpts cannot prove which limitations were mandatory.
                     name = c.get("display_name")
@@ -173,42 +169,30 @@ def _summarize(events, run):
     refs = list(plan["target_refs"]) if plan else list(names)
     if selected:
         selected_key = selected.get("selected_option_key")
-        option = next((o for o in options if o.get("key") == selected_key), None)
-        if not option or option.get("evidence_ref") not in visible or _physical(option):
+        card = run.clarification
+        if not isinstance(card, dict) or card.get("selected") != selected_key:
             raise unsafe()
-        card = run.clarification if isinstance(run.clarification, dict) else None
-        if card is None or card.get("selected") != selected_key:
+        option = _choice(options, selected_key)
+        card_option = _choice(card.get("options"), selected_key)
+        ref = option.get("evidence_ref")
+        if not isinstance(ref, str) or ref != card_option.get("evidence_ref"):
             raise unsafe()
-        card_options = card.get("options")
-        if not isinstance(card_options, list):
-            raise unsafe()
-        card_option = next(
-            (o for o in card_options if isinstance(o, dict) and o.get("key") == selected_key),
-            None,
-        )
-        if card_option is None or _physical(card_option):
-            raise unsafe()
-        selected_c_refs = [option["evidence_ref"]]
-        raw_selected_refs = card_option.get("selected_refs")
-        if raw_selected_refs is not None:
-            if not isinstance(raw_selected_refs, list):
+        if not plan:
+            refs = []
+        refs.append(ref)
+        extra = card_option.get("selected_refs")
+        if extra is not None:
+            if not isinstance(extra, list) or not all(isinstance(r, str) for r in extra):
                 raise unsafe()
-            for item_ref in raw_selected_refs:
-                if not isinstance(item_ref, str):
-                    raise unsafe()
-                if re.fullmatch(r"(?:metric|concept|entity|topic):[\w.-]+", item_ref):
-                    if item_ref not in visible:
-                        raise unsafe()
-                    selected_c_refs.append(item_ref)
-        selected_c_refs = list(dict.fromkeys(selected_c_refs))
-        refs = list(dict.fromkeys([*refs, *selected_c_refs])) if plan else selected_c_refs
+            refs.extend(r for r in extra if _C_REF.fullmatch(r))
+        if not set(refs) <= visible:
+            raise unsafe()
         scope = [option.get("title") or option.get("label"), *scope]
-        restrictions.extend(_limitations(selected))
-        restrictions.extend(_limitations(option))
-        restrictions.extend(_limitations(card_option))
+        for fields in (selected, option, card_option):
+            restrictions.extend(_limitations(fields))
     if legacy_restricted and not plan and not selected:
         restrictions.append("暂不可取数")
-    for ref in refs:
+    for ref in dict.fromkeys(refs):
         restrictions.extend(by_ref.get(ref, []))
     labels = scope or list(names.values())
     if not labels or (run.clarification and not selected):

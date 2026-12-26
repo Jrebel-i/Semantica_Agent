@@ -478,5 +478,20 @@ def test_configured_reduce_partition_allows_larger_connected_group():
         synthesis_response_bytes=131072,
         synthesis_reduce_bytes=48000,
     )
-    rules, blocked = reduce(sources, window=expanded, invoke=lambda *_: {"review": []})
+    payloads = []
+
+    def accept(_, request):
+        payloads.append(json.loads(request)["messages"][1]["content"].encode())
+        return {"review": []}
+
+    rules, blocked = reduce(sources, window=expanded, invoke=accept)
     assert not blocked and len(rules) == 32
+    (payload,) = payloads
+    for offset in (-1, 0, 1):
+        payloads.clear()
+        window = expanded.model_copy(update={"synthesis_reduce_bytes": len(payload) + offset})
+        accepted, pending = reduce(sources, window=window, invoke=accept)
+        if offset < 0:
+            assert not payloads and not accepted and pending.keys() == sources.keys()
+        else:
+            assert payloads == [payload] and accepted == rules and not pending

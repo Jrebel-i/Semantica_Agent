@@ -7,6 +7,7 @@ import unicodedata
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import cache
 
 from pydantic import ValidationError
 
@@ -398,10 +399,30 @@ class NativePlan:
         for path, doc in self.docs.items():
             if path.startswith("ontology/"):
                 self.owners[path] = doc
-        self.assets = build_assets(docs, include_yaml=False)
+        self._index_assets(docs)
         for asset in self.assets.values():
             for name in _aliases(asset):
                 self.names[name].append(asset)
+
+    def _index_assets(self, docs):
+        self.assets = build_assets(docs, include_yaml=False)
+        # A generated concept belongs only to targets proved by rules that actually cite it.
+        self._concept_scopes = {
+            ref: [] for ref in self.assets if re.fullmatch(r"concept:[^:]+__c[0-9a-f]{20}", ref)
+        }
+        for item in self.assets.values():
+            if item.kind != "rule":
+                continue
+            refs = item.payload.get("concept_refs", ())
+            raw = item.payload.get("scope") or ""
+            if not isinstance(refs, (list, tuple)) or not isinstance(raw, str):
+                # Imported YAML may predate validation. Defer membership and parse errors to lookup.
+                self._concept_scopes = dict.fromkeys(self._concept_scopes)
+                break
+            if parsed := _parse_scope(raw):
+                for ref in refs:
+                    if isinstance(ref, str) and ref in self._concept_scopes:
+                        self._concept_scopes[ref].append(parsed[:3])
 
     def owner(self, domain):
         matches = [
@@ -426,64 +447,82 @@ class NativePlan:
             stable_variant_metric_ref(domain, "x", opaque=True).split(":")[1].split("__")[0],
         }
 
-    def _metric_matches_frozen_target(self, asset, target: str, domain: str | None) -> bool:
-        if asset.kind not in ("metric", "pending_metric"):
-            return False
-        if domain:
-            prefix = asset.ref.split(":")[1].split("__")[0]
-            if (
-                prefix not in self._domain_prefixes(domain)
-                and self.variant_domains.get(asset.ref) != domain
-            ):
-                return False
-        metric_part = asset.ref.split("__", 1)[-1]
-        no_v = re.sub(r"_(?:v[0-9a-f]{4,}|s[0-9a-f]{16,})$", "", metric_part)
-        target_hash12 = hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
-        key = target.casefold()
-        undated = digest(key)
-        expected_parts = {f"m{undated[:20]}"}
-        scope_raw = (
-            asset.payload.get("scope")
-            if asset.kind == "pending_metric"
-            else (asset.payload.get("description") or "").splitlines()[-1]
-            if (asset.payload.get("description") or "").strip()
-            else ""
-        )
-        parsed = _parse_scope(scope_raw or "")
-        if parsed is not None:
-            _, _, app_scope, eff_from, eff_to = parsed
-            expected_parts.add(f"m{digest(undated, app_scope)[:20]}")
-            if eff_from or eff_to:
-                dated = digest(key, eff_from, eff_to)
-                expected_parts.add(f"m{dated[:20]}")
-                expected_parts.add(f"m{digest(dated, app_scope)[:20]}")
-        return (
-            metric_part in expected_parts
-            or no_v.endswith("_" + target_hash12)
-            or no_v == f"m_{target_hash12}"
-        )
+    def _metric_matcher(self, target: str, domain: str | None):
+        # Imported assets need not be valid. Keep scope parsing behind the metric/domain checks.
+        prefixes = identity = None
+        expected = {}
 
-    def _concept_belongs_to_target(self, asset, target_text: str) -> bool:
-        if not re.fullmatch(r"concept:[^:]+__c[0-9a-f]{20}", asset.ref):
-            return True
-        known = self._concept_targets.get(asset.ref)
-        if known is not None:
-            return known == target_text.casefold()
-        if asset.ref.endswith(f"__c{digest(target_text)[:20]}"):
-            return True
-        linked_scopes = []
-        for item in self.assets.values():
-            if item.kind == "rule" and asset.ref in item.payload.get("concept_refs", ()):
-                parsed = _parse_scope(item.payload.get("scope") or "")
-                if parsed is not None:
-                    linked_scopes.append((parsed[0], parsed[1], parsed[2]))
-        if linked_scopes:
-            return any(
-                asset.ref
-                == f"concept:{_domain(dom)}__c{digest(dom, target_text.casefold(), obj, scp)[:20]}"
-                for dom, obj, scp in linked_scopes
-            )
-        return False
+        def matches(asset):
+            nonlocal prefixes, identity
+            if asset.kind not in ("metric", "pending_metric"):
+                return False
+            if domain:
+                prefix = asset.ref.split(":")[1].split("__")[0]
+                if prefixes is None:
+                    prefixes = self._domain_prefixes(domain)
+                if prefix not in prefixes and self.variant_domains.get(asset.ref) != domain:
+                    return False
+            part = asset.ref.split("__", 1)[-1]
+            base = re.sub(r"_(?:v[0-9a-f]{4,}|s[0-9a-f]{16,})$", "", part)
+            if identity is None:
+                suffix = "_" + hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
+                key = target.casefold()
+                identity = suffix, key, digest(key)
+            suffix, key, undated = identity
+            if asset.kind == "pending_metric":
+                raw = asset.payload.get("scope")
+            else:
+                desc = asset.payload.get("description") or ""
+                raw = desc.splitlines()[-1] if desc.strip() else ""
+            parsed = _parse_scope(raw or "")
+            window = parsed and parsed[2:]
+            if window not in expected:
+                parts = {f"m{undated[:20]}"}
+                if window:
+                    scope, start, end = window
+                    parts.add(f"m{digest(undated, scope)[:20]}")
+                    if start or end:
+                        dated = digest(key, start, end)
+                        parts.add(f"m{dated[:20]}")
+                        parts.add(f"m{digest(dated, scope)[:20]}")
+                expected[window] = parts
+            return part in expected[window] or base.endswith(suffix)
+
+        return matches
+
+    def _concept_matcher(self, target: str):
+        folded = target.casefold()
+        legacy = f"__c{digest(target)[:20]}"
+
+        @cache
+        def generated(domain, obj, scope):
+            key = digest(domain, folded, obj, scope)[:20]
+            return f"concept:{_domain(domain)}__c{key}"
+
+        def belongs(asset):
+            ref = asset.ref
+            if ref not in self._concept_scopes:
+                return True
+            known = self._concept_targets.get(ref)
+            if known is not None:
+                return known == folded
+            if ref.endswith(legacy):
+                return True
+            scopes = self._concept_scopes[ref]
+            if scopes is None:
+                scopes = [
+                    parsed[:3]
+                    for item in self.assets.values()
+                    if item.kind == "rule"
+                    and ref in item.payload.get("concept_refs", ())
+                    and (parsed := _parse_scope(item.payload.get("scope") or ""))
+                ]
+            for scope in scopes:
+                if ref == generated(*scope):
+                    return True
+            return False
+
+        return belongs
 
     def matches(self, r, kinds, *, ignore_window=False):
         _, owner = self.owner(r.business_domain)
@@ -650,18 +689,17 @@ class NativePlan:
             return _UNBOUND_BUSINESS_FORMULA
         return r.assertion
 
-    def _expected_metric_refs(self, r):
-        key = r.target.casefold()
+    def _metric_refs(self, key, domain, r):
         suffix = (
             digest(key, r.effective_from, r.effective_to)
             if r.effective_from or r.effective_to
             else digest(key)
         )
-        domain = _domain(r.business_domain)
-        return {
-            f"metric:{domain}__m{suffix[:20]}",
-            f"metric:{domain}__m{digest(suffix, r.applicable_scope)[:20]}",
-        }
+        prefix = f"metric:{_domain(domain)}__m"
+        return prefix + suffix[:20], prefix + digest(suffix, r.applicable_scope)[:20]
+
+    def _expected_metric_refs(self, r):
+        return set(self._metric_refs(r.target.casefold(), r.business_domain, r))
 
     def _metric_identity_compatible(self, asset, r):
         expected = self._expected_metric_refs(r)
@@ -692,7 +730,16 @@ class NativePlan:
             return False
         if stored_text == formula:
             return True
-        return bool(stored_lhs) and stored_rhs.strip() == rule_rhs.strip()
+        # A verbatim business equation may end a sentence. Keep its published text intact.
+        return bool(stored_lhs) and (
+            stored_rhs == rule_rhs
+            or (
+                allow_business_equation
+                and bool(rule_rhs)
+                and not formula.endswith("。")
+                and stored == formula + "。"
+            )
+        )
 
     def _draft_definition(self, r, concepts, concept_ref):
         keys = {r.target.strip().casefold(), _public_name(r).strip().casefold()}
@@ -753,8 +800,9 @@ class NativePlan:
             r.display_label and r.display_label.strip().casefold() != r.target.strip().casefold()
         )
         concepts = self.matches(r, {"concept"})
+        belongs = self._concept_matcher(r.target)
         if r.statement_type != "definition":
-            concepts = [c for c in concepts if self._concept_belongs_to_target(c, r.target)]
+            concepts = [c for c in concepts if belongs(c)]
         if not concepts:
             if concept_ref in self.assets and self.assets[concept_ref].kind == "concept":
                 concepts = [self.assets[concept_ref]]
@@ -765,35 +813,18 @@ class NativePlan:
                     for a in self.assets.values()
                     if a.kind == "concept"
                     and a.ref.startswith(f"concept:{dom_prefix}__c")
-                    and self._concept_belongs_to_target(a, r.target)
+                    and belongs(a)
                 ]
         if len(concepts) > 1:
             return claim.conflict(concepts, restricted=self.restricted_identifiers)
-        if concepts and (
-            (
-                r.statement_type == "definition"
-                and re.fullmatch(r"concept:[^:]+__c[0-9a-f]{20}", concepts[0].ref)
-                and concepts[0].ref != concept_ref
-            )
-            or (
-                is_labeled
-                and concepts[0].ref != concept_ref
-                and (
-                    (
-                        re.fullmatch(r"concept:[^:]+__c[0-9a-f]{20}", concepts[0].ref)
-                        and not (
-                            r.statement_type != "definition"
-                            and self._concept_belongs_to_target(concepts[0], r.target)
-                        )
-                    )
-                    or (
-                        not re.fullmatch(r"concept:[^:]+__c[0-9a-f]{20}", concepts[0].ref)
-                        and concepts[0].name.casefold() != r.target.casefold()
-                    )
-                )
-            )
-        ):
-            return claim.conflict(concepts, restricted=self.restricted_identifiers)
+        if concepts and concepts[0].ref != concept_ref:
+            # Non-definition generated matches have already passed the target check.
+            if concepts[0].ref in self._concept_scopes:
+                incompatible = r.statement_type == "definition"
+            else:
+                incompatible = is_labeled and concepts[0].name.casefold() != r.target.casefold()
+            if incompatible:
+                return claim.conflict(concepts, restricted=self.restricted_identifiers)
         draft = self._draft_definition(r, concepts, concept_ref)
         if draft:
             owner, concept_ref = draft
@@ -845,34 +876,20 @@ class NativePlan:
             )
         target_names = {r.target.casefold(), _public_name(r).casefold()}
         if not any(c["annotations"]["semantica"]["ref"] == concept_ref for c in owner["ontology"]):
-            same_target = [
-                c
-                for c in owner["ontology"]
-                if (
-                    self._concept_targets.get(
-                        c.get("annotations", {}).get("semantica", {}).get("ref")
-                    )
-                    == r.target.casefold()
-                )
-                or (
-                    c.get("annotations", {}).get("semantica", {}).get("display_name", "").casefold()
-                    in target_names
-                    and self._concept_targets.get(
-                        c.get("annotations", {}).get("semantica", {}).get("ref"),
-                        r.target.casefold(),
-                    )
-                    == r.target.casefold()
-                    and (
-                        c.get("annotations", {}).get("semantica", {}).get("ref") not in self.assets
-                        or self._concept_belongs_to_target(
-                            self.assets[c["annotations"]["semantica"]["ref"]], r.target
-                        )
-                    )
-                )
-            ]
+            same_target = []
+            for item in owner["ontology"]:
+                data = item.get("annotations", {}).get("semantica", {})
+                ref = data.get("ref")
+                known = self._concept_targets.get(ref)
+                if known == r.target.casefold() or (
+                    data.get("display_name", "").casefold() in target_names
+                    and known is None
+                    and (ref not in self.assets or belongs(self.assets[ref]))
+                ):
+                    same_target.append(item)
             if r.statement_type != "definition" and len(same_target) > 1:
                 raise ValueError("目标归属概念不唯一，请核对定义与适用范围")
-            if r.statement_type != "definition" and len(same_target) == 1:
+            if r.statement_type != "definition" and same_target:
                 concept_ref = same_target[0]["annotations"]["semantica"]["ref"]
                 entry = _business_entry(r, concept_ref)
             else:
@@ -902,31 +919,28 @@ class NativePlan:
         claim.route("rule", entry["ref"], "本体概念与结构化业务规则，保留条件及例外")
 
     def _resolve_metric_refs(self, name: str, rule, metrics: dict[str, str]) -> set[str]:
-        frozen_refs = {
-            asset.ref
-            for asset in self.assets.values()
-            if self._metric_matches_frozen_target(asset, name, rule.business_domain)
-            and (not isinstance(rule, Rule) or applicable(rule, asset))
+        matches = self._metric_matcher(name, rule.business_domain)
+        frozen = {
+            a.ref
+            for a in self.assets.values()
+            if matches(a) and (not isinstance(rule, Rule) or applicable(rule, a))
         }
         if name.casefold() in metrics:
-            frozen_refs.add(metrics[name.casefold()])
-        matched_assets = self.matches(
+            frozen.add(metrics[name.casefold()])
+        aliases = self.matches(
             rule.model_copy(update={"target": name, "display_label": None}),
             {"metric", "pending_metric"},
         )
-        refs = set(frozen_refs)
-        for asset in matched_assets:
-            if (
-                frozen_refs
-                and re.search(
-                    r"__(?:m[0-9a-f]{20}|.*_[0-9a-f]{12}(?:_(?:v[0-9a-f]{4,}|s[0-9a-f]{16,}))?)$",
-                    asset.ref,
-                )
-                and not self._metric_matches_frozen_target(asset, name, rule.business_domain)
-            ):
-                continue
-            refs.add(asset.ref)
-        return refs
+        return frozen | {
+            a.ref
+            for a in aliases
+            if not frozen
+            or not re.search(
+                r"__(?:m[0-9a-f]{20}|.*_[0-9a-f]{12}(?:_(?:v[0-9a-f]{4,}|s[0-9a-f]{16,}))?)$",
+                a.ref,
+            )
+            or matches(a)
+        }
 
     def dependencies(self, rule, metrics):
         # Match only operands. A name on the left of '=' is never a dependency.
@@ -959,9 +973,6 @@ class NativePlan:
             raise ValueError("公式不能引用自身")
         return sorted(found)
 
-    def _asset_applicable_scope(self, asset, rule):
-        return asset_applicable_scope(asset, rule)
-
     def _metric_matches(self, rule):
         candidates = {a.ref: a for a in self.matches(rule, {"metric", "pending_metric"})}
         for ref in self._expected_metric_refs(rule):
@@ -970,7 +981,7 @@ class NativePlan:
                 candidates.setdefault(asset.ref, asset)
         result = []
         for asset in candidates.values():
-            asset_scope = self._asset_applicable_scope(asset, rule)
+            asset_scope = asset_applicable_scope(asset, rule)
             if asset_scope is None or asset_scope == rule.applicable_scope:
                 result.append(asset)
         return result
@@ -1028,11 +1039,10 @@ class NativePlan:
                 return
             if self.formal(r, owner, ref):
                 return claim.route("metric", ref, "已核对逻辑字段与 B 区来源，正式指标候选仍须审批")
-        candidate_formula = self._public_formula_text(r, allow_business_equation=not is_structured)
         business_formula = (
-            candidate_formula
+            r.assertion
             if self._pending_formula_matches(
-                candidate_formula, r, allow_business_equation=not is_structured
+                r.assertion, r, allow_business_equation=not is_structured
             )
             else _UNBOUND_BUSINESS_FORMULA
         )
@@ -1048,6 +1058,10 @@ class NativePlan:
             entry["unit"] = r.unit
         public = [entry["display_name"], entry["scope"], r.unit, entry["pending_reason"]]
         try:
+            if not is_structured and business_formula == _UNBOUND_BUSINESS_FORMULA:
+                # Added prose must not turn unbound SQL into a harmless-looking placeholder.
+                _, rhs = split_top_level_assignment(r.formula)
+                PendingMetric.model_validate(dict(entry, business_formula=rhs))
             PendingMetric.model_validate(entry)
             if validate_public_content(
                 public, restricted_identifiers=self.restricted_identifiers
@@ -1234,16 +1248,11 @@ class NativePlan:
                 corroborating[id(c)] = others
                 r = c.statement
                 matches = self._metric_matches(r)
-                suffix = (
-                    digest(key, r.effective_from, r.effective_to)
-                    if r.effective_from or r.effective_to
-                    else digest(key)
-                )
-                legacy = f"metric:{_domain(domain)}__m{suffix[:20]}"
+                legacy, scoped = self._metric_refs(key, domain, r)
                 if len(matches) == 1 and self._metric_identity_compatible(matches[0], r):
                     ref = matches[0].ref
                 elif len(scopes) > 1 or legacy in self.assets:
-                    ref = f"metric:{_domain(domain)}__m{digest(suffix, r.applicable_scope)[:20]}"
+                    ref = scoped
                 else:
                     ref = legacy
                 rhs[id(c)] = split_top_level_assignment(r.formula or "")[1]
@@ -1376,6 +1385,41 @@ class NativePlan:
         )
         return self.docs[path]
 
+    def _variant_ref(self, domain, target, filters=None, *, scope=None):
+        opaque = validate_public_content(
+            [domain, target], restricted_identifiers=self.restricted_identifiers
+        )
+        return stable_variant_metric_ref(
+            domain, target, filters, variant_scope=scope, opaque=bool(opaque)
+        )
+
+    def _variant_topic(self, path, topic, reused, *, required=False):
+        previous = self.docs.get(path)
+        if previous is None:
+            if not required or path in self.docs:
+                return topic
+        elif previous == topic or (reused and _topic_sections_match(previous, topic)):
+            return previous
+        raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
+
+    def _bind_variant(self, topic, section, spans, *, by_section):
+        anchor = section["section_anchor"]
+        for old in self.bindings:
+            if old.knowledge_ref == topic["ref"] and (
+                not by_section or old.section_anchor == anchor
+            ):
+                spans.update({tuple(s.model_dump().values()): s for s in old.source_evidence_refs})
+                self.bindings.remove(old)
+                break
+        self.bindings.append(
+            TopicBinding(
+                knowledge_ref=topic["ref"],
+                section_anchor=anchor,
+                content_sha256=section["content_sha256"],
+                source_evidence_refs=[spans[key] for key in sorted(spans)],
+            )
+        )
+
     def _mount_unbound_variant(self, candidate, ref, filters, blockers):
         rule = candidate.claim.statement
         evidence = candidate.evidence
@@ -1491,43 +1535,17 @@ class NativePlan:
             raise VariantConflict(
                 "METRIC_CONFLICT", "同一业务变体待绑定定义不一致", "pending_metrics"
             )
-        prior_topic = self.docs.get(topic_path)
-        topic_same = (
-            prior_topic is None
-            or prior_topic == topic
-            or (existing_same and _topic_sections_match(prior_topic, topic))
-        )
-        if not topic_same or (existing and topic_path not in self.docs):
-            raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
-        if prior_topic is not None:
-            topic = prior_topic
+        prior = self._variant_topic(topic_path, topic, existing_same, required=bool(existing))
+        if prior is not topic:
+            topic = prior
             sections = dict(zip(paragraphs, topic["sections"], strict=True))
         if not existing:
             pending.append(entry)
         if topic_path not in self.before:
             self.docs[topic_path] = topic
         for role, section in sections.items():
-            anchor = section["section_anchor"]
-            previous = next(
-                (
-                    b
-                    for b in self.bindings
-                    if b.knowledge_ref == topic["ref"] and b.section_anchor == anchor
-                ),
-                None,
-            )
-            if previous:
-                self.bindings.remove(previous)
-                spans[role].extend(previous.source_evidence_refs)
             unique = {tuple(s.model_dump().values()): s for s in spans[role]}
-            self.bindings.append(
-                TopicBinding(
-                    knowledge_ref=topic["ref"],
-                    section_anchor=anchor,
-                    content_sha256=section["content_sha256"],
-                    source_evidence_refs=[unique[k] for k in sorted(unique)],
-                )
-            )
+            self._bind_variant(topic, section, unique, by_section=True)
         for claim in group:
             role = roles[id(claim)]
             section = sections[role]
@@ -1543,15 +1561,7 @@ class NativePlan:
         self.variant_domains[ref] = rule.business_domain
 
     def _review_variant(self, group, evidence, blockers):
-        opaque = bool(
-            validate_public_content(
-                [evidence.domain, evidence.metric_name],
-                restricted_identifiers=self.restricted_identifiers,
-            )
-        )
-        ref = stable_variant_metric_ref(
-            evidence.domain, evidence.metric_name, evidence.filter_predicates, opaque=opaque
-        )
+        ref = self._variant_ref(evidence.domain, evidence.metric_name, evidence.filter_predicates)
         self._block_claims(group, ref, blockers)
 
     def _block_claims(self, group, ref, blockers):
@@ -1605,32 +1615,10 @@ class NativePlan:
             dataset["metrics"].append(metric)
         if topic:
             topic_path, doc = topic
-            prior_topic = self.docs.get(topic_path)
-            topic_compatible = (
-                prior_topic is None
-                or prior_topic == doc
-                or (reused_existing and _topic_sections_match(prior_topic, doc))
-            )
-            if not topic_compatible:
-                raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
-            if prior_topic is not None:
-                doc = prior_topic
+            doc = self._variant_topic(topic_path, doc, reused_existing)
             section = doc["sections"][0]
             if spans:
-                previous = next((b for b in self.bindings if b.knowledge_ref == doc["ref"]), None)
-                if previous:
-                    spans.update(
-                        {tuple(s.model_dump().values()): s for s in previous.source_evidence_refs}
-                    )
-                    self.bindings.remove(previous)
-                self.bindings.append(
-                    TopicBinding(
-                        knowledge_ref=doc["ref"],
-                        section_anchor=section["section_anchor"],
-                        content_sha256=section["content_sha256"],
-                        source_evidence_refs=[spans[k] for k in sorted(spans)],
-                    )
-                )
+                self._bind_variant(doc, section, spans, by_section=False)
             if topic_path not in self.before:
                 self.docs[topic_path] = doc
             for c in group[1:]:
@@ -1781,13 +1769,7 @@ class NativePlan:
         for candidate, proof in verified:
             ev = candidate.evidence
             filters = proof.admitted.required_filters if proof.admitted else proof.rewritten_filters
-            opaque = bool(
-                validate_public_content(
-                    [ev.domain, ev.metric_name],
-                    restricted_identifiers=self.restricted_identifiers,
-                )
-            )
-            legacy = stable_variant_metric_ref(ev.domain, ev.metric_name, filters, opaque=opaque)
+            legacy = self._variant_ref(ev.domain, ev.metric_name, filters)
             by_legacy_ref[legacy].append((candidate, proof, filters))
         for legacy, items in sorted(by_legacy_ref.items()):
             scopes = {c.claim.statement.applicable_scope for c, _, _ in items}
@@ -1796,25 +1778,15 @@ class NativePlan:
             ):
                 rule = candidate.claim.statement
                 group = candidate.claims
-                opaque = bool(
-                    validate_public_content(
-                        [rule.business_domain, rule.target],
-                        restricted_identifiers=self.restricted_identifiers,
-                    )
-                )
-                scoped = stable_variant_metric_ref(
-                    rule.business_domain,
-                    rule.target,
-                    filters,
-                    variant_scope=rule.applicable_scope,
-                    opaque=opaque,
+                scoped = self._variant_ref(
+                    rule.business_domain, rule.target, filters, scope=rule.applicable_scope
                 )
                 prior = self.assets.get(legacy)
                 ref = legacy
                 if scoped in self.assets or len(scopes) > 1:
                     ref = scoped
                 if prior:
-                    prior_scope = self._asset_applicable_scope(prior, rule)
+                    prior_scope = asset_applicable_scope(prior, rule)
                     ref = scoped if prior_scope and prior_scope != rule.applicable_scope else legacy
                 binding = proof.admitted
                 if binding is None and structured_evidence(candidate.claim):
@@ -1850,7 +1822,7 @@ class NativePlan:
                         code=exc.code, message=str(exc), location=exc.location
                     )
                     self._block_claims(group, ref, [blocker])
-        self.assets = build_assets(self.docs, include_yaml=False)
+        self._index_assets(self.docs)
         for ref in sorted(self.sql_variant_refs | self.unbound_variant_refs):
             asset = self.assets[ref]
             for name in _aliases(asset):
@@ -1876,23 +1848,14 @@ class NativePlan:
             else:
                 continue
             claim.route("review_blocker", "", f"[{code}] {message}")
-            opaque_target = bool(
-                validate_public_content(
-                    [rule.business_domain or "unassigned", rule.target],
-                    restricted_identifiers=self.restricted_identifiers,
-                )
-            )
+            target_ref = self._variant_ref(rule.business_domain or "unassigned", rule.target)
             self.blocked_targets.add(rule.target)
             self.review_blockers.append(
                 dict(
                     code=code,
                     location="assertion",
                     message=message,
-                    target_ref=stable_variant_metric_ref(
-                        rule.business_domain or "unassigned",
-                        rule.target,
-                        opaque=opaque_target,
-                    ),
+                    target_ref=target_ref,
                 )
             )
         if not self.review_blockers:
@@ -1917,7 +1880,7 @@ class NativePlan:
             self.owners = {
                 path: doc for path, doc in self.docs.items() if path.startswith("ontology/")
             }
-            self.assets = build_assets(self.docs, include_yaml=False)
+            self._index_assets(self.docs)
             self.field_pairs.clear()
             return []
         return self._changes()
@@ -1965,8 +1928,9 @@ class NativePlan:
                         and _topic_domain_ok(a)
                     ):
                         hits_by_ref[a.ref] = a
+                metric_matches = self._metric_matcher(s.target, s.business_domain)
                 for a in self.assets.values():
-                    if not self._metric_matches_frozen_target(a, s.target, s.business_domain):
+                    if not metric_matches(a):
                         continue
                     for kref in a.payload.get("knowledge_refs", ()):
                         k = self.assets.get(kref.get("ref")) if isinstance(kref, dict) else None

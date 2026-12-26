@@ -5,8 +5,9 @@ import {ClarificationCard} from './ClarificationCard';
 import {TicketVote} from './TicketVote';
 import {ChatCorrection} from './ChatCorrection';
 import {ShareMessage} from './ChatShares';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { Turn } from '../lib/chatRun';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { TextFeed } from './useChatRuns';
+import { isPaused, type Turn } from '../lib/chatRun';
 import { AccessibleModal } from './AccessibleModal';
 
 const failures = new Map([
@@ -17,15 +18,25 @@ const failures = new Map([
   ['RUN_INTERRUPTED','本轮已中断，请重新提问。'],
 ]);
 
-type QueryAccess={showEvidence:(id:string,trigger:HTMLButtonElement)=>void; warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
-export function ChatTranscript({turns,...access}: {turns: Turn[]} & QueryAccess) {
-  return turns.map(turn=><ChatTurn key={turn.run_id} turn={turn} {...access} />);
+type QueryAccess={live?:TextFeed; showEvidence:(id:string,trigger:HTMLButtonElement)=>void; warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
+export function ChatTranscript({turns,live,...access}: {turns: Turn[]} & QueryAccess) {
+  return turns.map(turn=><ChatTurn key={turn.run_id} turn={turn} live={live?.latest.run_id===turn.run_id?live:undefined} {...access} />);
 }
 
-function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:Turn} & QueryAccess) {
+function StreamingText({feed}:{feed:TextFeed}) {
+  const [answer,render]=useState(feed.latest.answer);
+  useLayoutEffect(()=>{
+    feed.render=render;
+    render(feed.latest.answer);
+    return ()=>{delete feed.render};
+  },[feed]);
+  return answer;
+}
+
+const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archived,showEvidence}: {turn:Turn} & QueryAccess) {
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-[16px_16px_3px_16px] bg-[var(--tint)] px-4 py-2.5 text-[15px]">{turn.content}</p>
-    <ClarificationCard turn={turn}/>
+    {(turn.clarification || isPaused(turn)) && <ClarificationCard turn={turn}/>}
     {!!turn.mounted?.length && <p className="text-[var(--muted)]">本轮已挂载 · {turn.mounted.join('、')}</p>}
     <div className="flex items-center gap-2 text-[15px]">
       <span className="grid size-[25px] shrink-0 place-items-center rounded-[7px] bg-[var(--primary)] text-white" aria-hidden="true">
@@ -45,7 +56,7 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:T
         </div>)}
       </div>
     </details>
-    <p className="whitespace-pre-wrap text-[15px] leading-[1.85]">{turn.answer}</p>
+    <p className="whitespace-pre-wrap text-[15px] leading-[1.85]">{live?<StreamingText feed={live}/>:turn.answer}</p>
     {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
     {turn.gapReason && <p role="alert" className="break-words font-medium">{turn.gapReason}</p>}
     {warehouse && turn.status==='completed' && turn.sql && !turn.is_evaluation && !turn.gapId && !turn.awaitingClarification &&
@@ -66,7 +77,7 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:T
       </div>
     )}
   </article>;
-}
+});
 
 export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
   const [overlay,setOverlay] = useState(()=>window.innerWidth<=1120);

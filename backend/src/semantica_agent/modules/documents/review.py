@@ -10,6 +10,7 @@ from .statements import (
     ROUTE_CONTRACT,
     VARIANT_METRIC,
     VARIANT_TITLE,
+    MarkdownTables,
     _wave4_exploratory_filter_abbreviation,
     corroborated_metric_titles,
     exploratory_filter_table_row,
@@ -23,7 +24,6 @@ from .statements import (
     mask_metric_subject,
     narrative_restricted,
     table_cells,
-    table_header_for_row,
     two_column_headers,
     unfenced_rows,
     variant_header_titles,
@@ -617,6 +617,7 @@ def template_guidance(
     positions = {key: [] for key in ("概览标题", "生成横幅", "对比表头", "固定消歧提示")}
     sql_hints = sql_template_hints(lines)
     tables = observed_distribution_tables(lines)
+    headers = MarkdownTables(lines).headers if not historical else {}
     distribution_lines = [table["start_line"] for table in tables]
     navigation, provenance, parameters = [], [], []
     exploratory_filter_lines, conditional_restriction_lines = [], []
@@ -648,11 +649,12 @@ def template_guidance(
             )
             positions[key].append(line_no)
         if not historical:
+            if _WAVE4_CONDITIONAL_RESTRICTION.search(text):
+                conditional_restriction_lines.append(line_no)
+            header = headers.get(line_no)
             if policy == "wave3":
-                if wave3_exploratory_filter_table_row(text, table_header_for_row(lines, line_no)):
+                if wave3_exploratory_filter_table_row(text, header):
                     exploratory_filter_lines.append(line_no)
-                if _WAVE4_CONDITIONAL_RESTRICTION.search(text):
-                    conditional_restriction_lines.append(line_no)
             else:
                 if re.match(r"#{2,6}[ \t]", text):
                     h2_seen += 1
@@ -670,7 +672,6 @@ def template_guidance(
                     [line], text, next_line=lines[n]["text"] if n < len(lines) else None
                 ):
                     variant_lines.append(line_no)
-                header = table_header_for_row(lines, line_no)
                 if is_property_source_header(header) and is_clean_field_source_row(text, header):
                     property_lines.append(line_no)
                 pair = exploratory_filter_table_row(text, header)
@@ -680,8 +681,6 @@ def template_guidance(
                         pair[0]
                     ):
                         long_filter_lines.append(line_no)
-                if _WAVE4_CONDITIONAL_RESTRICTION.search(text):
-                    conditional_restriction_lines.append(line_no)
         if text.startswith("#"):
             metadata = bool(_SOURCE_SECTION.fullmatch(text))
         if _LINK.search(text) and ("..." in text or "…" in text):

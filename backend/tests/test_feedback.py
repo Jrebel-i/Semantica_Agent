@@ -1,5 +1,7 @@
 """S11 source registration via Web and CLI, against a real local publication."""
 
+from itertools import permutations
+
 from test_agent_runners_and_probes import _seed_user
 from test_chat_runs import BODY, events, setup
 from test_chat_sessions import chat as chat
@@ -23,7 +25,8 @@ def test_correction_is_bound_to_owner_and_release(chat):
     peer = _seed_user(chat[1], user_id="peer", username="peer", role_id="admin")
     assert client.post(url, json=payload, headers=peer).status_code == 404
     receipt = data(client.post(url, json=payload))
-    assert data(client.post(url, json=payload)) == receipt
+    for order in permutations(payload.items()):
+        assert data(client.post(url, json=dict(order))) == receipt
     assert receipt["channel"] == "correction" and receipt["auto_draft_triggered"]
     items = data(client.get(ROOT + "/correction/items"))["items"]
     assert len(items) == 1 and items[0]["trigger_count"] == 1
@@ -43,7 +46,11 @@ def test_gap_requires_search_and_replay_is_stable(chat):
     assert report(candidate_b_tables=["warehouse.orders"])["isError"]
     receipt = report()["structuredContent"]
     assert receipt["status"] == "open" and receipt["auto_draft_triggered"]
-    assert report()["structuredContent"] == receipt
+    for order in permutations(GAP.items()):
+        assert (
+            call(client, h, "report_knowledge_gap", MCP, **dict(order))["structuredContent"]
+            == receipt
+        )
     items = data(client.get(ROOT + "/gaps/items"))["items"]
     assert len(items) == 1 and items[0]["trigger_count"] == 1
     assert items[0]["item_id"] == receipt["gap_id"]

@@ -24,11 +24,7 @@ def digest(value):
 
 
 def stale():
-    return AppError(
-        status_code=409,
-        code="EVIDENCE_BASE_CHANGED",
-        message="定义或已审证据已变化，请核对后重新送审",
-    )
+    return AppError.conflict("EVIDENCE_BASE_CHANGED", "定义或已审证据已变化，请核对后重新送审")
 
 
 def approvals(db, pid):
@@ -424,10 +420,8 @@ def freeze(db, project, actor, files, impact, items, refs, conflicts, bindings):
                 if current != source:
                     raise stale()
         if len(owners) != 1:
-            raise AppError(
-                status_code=409,
-                code="EVIDENCE_MULTIPLE_OWNERS",
-                message="目标依据分属多份审批，请按审批修订分别核对",
+            raise AppError.conflict(
+                "EVIDENCE_MULTIPLE_OWNERS", "目标依据分属多份审批，请按审批修订分别核对"
             )
         proposal_id, revision = owners.pop()
         proposal = db.get(DistillationProposal, proposal_id)

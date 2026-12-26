@@ -3,38 +3,26 @@ export type ApiOutcomeKind = 'ok' | 'unauthorized' | 'forbidden' | 'validation_e
 export const RECHECK_ACCESS_EVENT = 'semantica:recheck-access';
 export const AUTH_TOKEN_STORAGE_KEY = 'semantica_access_token';
 
-export function getStoredAccessToken(): string | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
+// Restricted contexts may reject both localStorage access and individual operations.
+function withTokenStorage<T>(operation: (storage: Storage) => T): T | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)?.trim();
-    return token || null;
+    return operation(window.localStorage);
   } catch {
     return null;
   }
+}
+
+export function getStoredAccessToken(): string | null {
+  return withTokenStorage(store => store.getItem(AUTH_TOKEN_STORAGE_KEY)?.trim() || null);
 }
 
 export function setStoredAccessToken(token: string): void {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  try {
-    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
-  } catch {
-    // Ignore storage failures in restricted contexts.
-  }
+  withTokenStorage(store => store.setItem(AUTH_TOKEN_STORAGE_KEY, token));
 }
 
 export function clearStoredAccessToken(): void {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  try {
-    window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-  } catch {
-    // Ignore storage failures in restricted contexts.
-  }
+  withTokenStorage(store => store.removeItem(AUTH_TOKEN_STORAGE_KEY));
 }
 
 export interface ValidationFieldError {
@@ -74,14 +62,18 @@ export class RequestGenerationGuard {
   private generation = 0;
   private activeController: AbortController | null = null;
 
-  next(): { generation: number; signal: AbortSignal } {
-    if (this.activeController) {
-      this.activeController.abort();
-    }
-    this.generation += 1;
-    const controller = new AbortController();
+  private replace(controller: AbortController | null) {
+    const previous = this.activeController;
+    const generation = ++this.generation;
     this.activeController = controller;
-    return { generation: this.generation, signal: controller.signal };
+    // Abort listeners run synchronously and can start the next generation.
+    previous?.abort();
+    return generation;
+  }
+
+  next(): { generation: number; signal: AbortSignal } {
+    const controller = new AbortController();
+    return { generation: this.replace(controller), signal: controller.signal };
   }
 
   isCurrent(generation: number): boolean {
@@ -89,11 +81,7 @@ export class RequestGenerationGuard {
   }
 
   abort(): void {
-    this.generation += 1;
-    if (this.activeController) {
-      this.activeController.abort();
-      this.activeController = null;
-    }
+    this.replace(null);
   }
 }
 
@@ -105,6 +93,12 @@ export interface ApiRequestOptions {
   signal?: AbortSignal;
   includeAuth?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+}
+
+export function reportUnauthorized(res: ApiResult<unknown>, notify: ApiRequestOptions['onUnauthorized']) {
+  if (res.kind !== 'unauthorized') return false;
+  notify?.({ code: res.code, message: res.message, requestId: res.requestId });
+  return true;
 }
 
 function extractFieldErrors(data: unknown): ValidationFieldError[] {
@@ -124,6 +118,25 @@ function extractFieldErrors(data: unknown): ValidationFieldError[] {
     }));
 }
 
+type QueryFields = Record<string, string | number | null | undefined>;
+
+// Optional filters omit empty values. Pass a string when zero is a meaningful value.
+export function querySuffix(fields: QueryFields): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(fields)) {
+    if (value) params.set(key, String(value));
+  }
+  return params.size ? `?${params}` : '';
+}
+
+export function pageQuery(params: { page?: number; pageSize?: number }, defaultSize: number, filters: QueryFields) {
+  return querySuffix({
+    ...filters,
+    page: String(params.page ?? 1),
+    page_size: String(params.pageSize ?? defaultSize),
+  });
+}
+
 export function apiRequest<T>(
   path: string,
   options: ApiRequestOptions = {},
@@ -131,15 +144,31 @@ export function apiRequest<T>(
   return request<T>(path, options);
 }
 
+export function apiGet<T>(path: string, signal?: AbortSignal): Promise<ApiResult<T>> {
+  return apiRequest<T>(path, { method: 'GET', signal });
+}
+
+export function apiWrite<T>(method: 'POST' | 'PUT' | 'PATCH', path: string, body: unknown): Promise<ApiResult<T>> {
+  return apiRequest<T>(path, { method, body });
+}
+
+function mediaType(response: Response) {
+  return response.headers.get('Content-Type')?.split(';')[0];
+}
+
+async function verifiedBlob(response: Response, type: string, expected: string, signal?: AbortSignal, length?: number) {
+  const bytes = await response.arrayBuffer();
+  if (signal?.aborted || (length !== undefined && bytes.byteLength !== length)) return null;
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+  return signal?.aborted || actual !== expected ? null : new Blob([bytes], { type });
+}
+
 export function requestZip(path: string, signal: AbortSignal, expectedSha256: string): Promise<ApiResult<Blob>> {
   const options = { headers: { Accept: 'application/zip, application/json' }, signal, cache: 'no-store' as const };
-  return request(path, options, async (response) => {
-    if (response.headers.get('Content-Type')?.split(';')[0] !== 'application/zip' ||
-        response.headers.get('X-Archive-SHA256') !== expectedSha256) return null;
-    const bytes = await response.arrayBuffer();
-    const hash = await crypto.subtle.digest('SHA-256', bytes);
-    const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
-    return actual === expectedSha256 ? new Blob([bytes], { type: 'application/zip' }) : null;
+  return request(path, options, async response => {
+    if (mediaType(response) !== 'application/zip' || response.headers.get('X-Archive-SHA256') !== expectedSha256) return null;
+    return verifiedBlob(response, 'application/zip', expectedSha256);
   });
 }
 
@@ -214,98 +243,35 @@ async function request<T>(
         message: parsed?.message || '当前访问权限已失效，请重新核验。', requestId: parsed?.request_id || headerRequestId,
       } }));
     }
-    if (!parsed || typeof parsed.code !== 'string') {
-      const outcome: ApiResult<T> = {
-        kind: response.status === 401 ? 'unauthorized' : response.status === 403 ? 'forbidden' : 'error',
-        ok: false,
-        httpStatus: response.status,
-        code: 'INVALID_RESPONSE',
-        message: `服务端返回了非标准响应 (HTTP ${response.status})`,
-        requestId: headerRequestId,
-        data: null,
-        fieldErrors: [],
-      };
-      if (includeAuth && outcome.kind === 'unauthorized') {
-        clearStoredAccessToken();
-        onUnauthorized?.({
-          code: outcome.code,
-          message: outcome.message,
-          requestId: outcome.requestId,
-        });
-      }
-      return outcome;
+    const { status: httpStatus } = response;
+    const envelope = parsed && typeof parsed.code === 'string' ? parsed : null;
+    const code = envelope ? envelope.code : 'INVALID_RESPONSE';
+    const message = envelope ? envelope.message : `服务端返回了非标准响应 (HTTP ${httpStatus})`;
+    const requestId = envelope?.request_id || headerRequestId;
+    const data = envelope?.data ?? null;
+    let kind: ApiOutcomeKind = 'error';
+    if (httpStatus === 401) {
+      kind = 'unauthorized';
+      if (includeAuth) clearStoredAccessToken();
+      if (includeAuth || envelope) onUnauthorized?.({ code, message, requestId });
+    } else if (httpStatus === 403) {
+      kind = 'forbidden';
+    } else if (httpStatus === 422 && envelope) {
+      kind = 'validation_error';
+    } else if (response.ok && code === 'OK') {
+      kind = 'ok';
     }
-
-    const requestId = parsed.request_id || headerRequestId;
-    const data = (parsed.data ?? null) as T | null;
-
-    if (response.status === 401) {
-      if (includeAuth) {
-        clearStoredAccessToken();
-      }
-      onUnauthorized?.({ code: parsed.code, message: parsed.message, requestId });
-      return {
-        kind: 'unauthorized',
-        ok: false,
-        httpStatus: 401,
-        code: parsed.code,
-        message: parsed.message,
-        requestId,
-        data,
-        fieldErrors: [],
-      };
-    }
-
-    if (response.status === 403) {
-      return {
-        kind: 'forbidden',
-        ok: false,
-        httpStatus: 403,
-        code: parsed.code,
-        message: parsed.message,
-        requestId,
-        data,
-        fieldErrors: [],
-      };
-    }
-
-    if (response.status === 422) {
-      return {
-        kind: 'validation_error',
-        ok: false,
-        httpStatus: 422,
-        code: parsed.code,
-        message: parsed.message,
-        requestId,
-        data,
-        fieldErrors: extractFieldErrors(data),
-      };
-    }
-
-    if (response.ok && parsed.code === 'OK') {
-      const archiveSha256 = response.headers.get('X-Archive-SHA256');
-      return {
-        ...(archiveSha256 && { archiveSha256 }),
-        kind: 'ok',
-        ok: true,
-        httpStatus: response.status,
-        code: parsed.code,
-        message: parsed.message,
-        requestId,
-        data,
-        fieldErrors: [],
-      };
-    }
-
+    const archiveSha256 = kind === 'ok' && response.headers.get('X-Archive-SHA256');
     return {
-      kind: 'error',
-      ok: false,
-      httpStatus: response.status,
-      code: parsed.code,
-      message: parsed.message,
+      ...(archiveSha256 && { archiveSha256 }),
+      kind,
+      ok: kind === 'ok',
+      httpStatus,
+      code,
+      message,
       requestId,
       data,
-      fieldErrors: [],
+      fieldErrors: kind === 'validation_error' ? extractFieldErrors(data) : [],
     };
   } catch (error) {
     const aborted = (scoped && generation !== workspaceGeneration) || token !== getStoredAccessToken() ||
@@ -327,7 +293,7 @@ async function request<T>(
 export function requestEventStream(path:string, options:ApiRequestOptions) {
   return request<Response>(path, {
     ...options, cache:'no-store', headers:{Accept:'text/event-stream, application/json'},
-  }, async response=>response.headers.get('Content-Type')?.split(';')[0]==='text/event-stream'
+  }, async response=>mediaType(response) === 'text/event-stream'
     ? response : null);
 }
 
@@ -346,22 +312,18 @@ export function requestQueryExport(projectId:string,id:string,format:ExportForma
     const headers=response.headers;
     const expected=headers.get('X-Content-SHA256');
     const length=headers.get('Content-Length');
-    if(response.status!==200 || headers.get('Content-Type')?.split(';')[0]!==type ||
+    if(response.status!==200 || mediaType(response) !== type ||
       headers.get('Content-Disposition')!=='attachment; filename="'+filename+'"' ||
       headers.get('X-Query-Exec-Id')!==id || !expected || !/^[a-f0-9]{64}$/.test(expected) ||
       !length || !/^[1-9]\d*$/.test(length)) return null;
-    const bytes=await response.arrayBuffer();
-    if(signal.aborted || bytes.byteLength!==Number(length)) return null;
-    const hash=await crypto.subtle.digest('SHA-256',bytes);
-    const actual=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
-    if(signal.aborted || expected!==actual) return null;
-    return {filename,blob:new Blob([bytes],{type})};
+    const blob = await verifiedBlob(response, type, expected, signal, Number(length));
+    return blob ? { filename, blob } : null;
   });
 }
 
 export function requestAuditCsv(path:string,signal:AbortSignal){
   return request(path,{signal,cache:'no-store',headers:{Accept:'text/csv, application/json'}},async response=>{
-    if(response.status!==200 || response.headers.get('Content-Type')?.split(';')[0]!=='text/csv') return null;
+    if(response.status!==200 || mediaType(response) !== 'text/csv') return null;
     const file=await response.blob();
     return file.size?file:null;
   });

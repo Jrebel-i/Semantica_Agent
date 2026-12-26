@@ -38,17 +38,11 @@ def pending_history(session, project_id, refs):
     found = {}
     for commit, revision in session.execute(rows):
         if not revision or revision.manifest_sha256 != commit.manifest_sha256:
-            raise AppError(
-                status_code=409, code="ONTOLOGY_HISTORY_INVALID", message="无法核验本体历史审批修订"
-            )
+            raise AppError.conflict("ONTOLOGY_HISTORY_INVALID", "无法核验本体历史审批修订")
         files, _ = reviewed_files(revision)
         file = next((f for f in files if f["file_path"] == commit.file_path), None)
         if not file or file["content_sha256"] != commit.content_sha256:
-            raise AppError(
-                status_code=409,
-                code="ONTOLOGY_HISTORY_INVALID",
-                message="本体历史文件与审批摘要不符",
-            )
+            raise AppError.conflict("ONTOLOGY_HISTORY_INVALID", "本体历史文件与审批摘要不符")
         if file["operation"] == "delete":
             continue
         doc = load_strict_yaml(file["yaml_content"])

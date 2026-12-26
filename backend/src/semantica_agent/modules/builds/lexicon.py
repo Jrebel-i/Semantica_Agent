@@ -29,8 +29,9 @@ def terms(text: str, dictionary: list[str], version: str) -> list[str]:
 def compile_terms(dictionary: list[str], version: str) -> Callable[[str], list[str]]:
     """Index a single projection's vocabulary. Keep original positions for card hashing."""
     legacy = version == _LEGACY
+    vocabulary = tuple(dictionary)
     root: dict = {}
-    for position, term in enumerate(dictionary):
+    for position, term in enumerate(vocabulary):
         node = root
         for char in term if legacy else term.casefold():
             node = node.setdefault(char, {})
@@ -47,7 +48,7 @@ def compile_terms(dictionary: list[str], version: str) -> Callable[[str], list[s
                 if node is None:
                     break
                 positions.update(node.get(None, ()))
-        matches = [dictionary[i] for i in sorted(positions)]
+        matches = [vocabulary[i] for i in sorted(positions)]
         return terms(text, matches, version)
 
     return tokenize

@@ -11,6 +11,7 @@ from semantica_agent.modules.iam.usecases import _format_utc
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.promotions import dependencies_match, pending_history
 from semantica_agent.modules.warehouse.models import DtbPullBatch
+from semantica_agent.modules.warehouse.publication import BATCH_SUMMARY, scope_reset_since
 
 from .impacts import carry_pending, changes, entries, publication_proofs, save
 from .models import Build
@@ -21,15 +22,30 @@ def digest(manifest: str) -> str:
     return hashlib.sha256(manifest.encode()).hexdigest()
 
 
-def baseline(session: Session, pid: str, version: str) -> dict:
-    row = session.scalar(
-        select(Build).where(
-            Build.project_id == pid, Build.release_id == version, Build.stage == "published"
-        )
-    )
+def _verify(row):
     if not row or digest(row.manifest) != row.published_digest:
-        raise AppError(status_code=409, code="BUILD_BASE_INVALID", message="无法核验生效版本")
-    return json.loads(row.manifest)
+        raise AppError.conflict("BUILD_BASE_INVALID", "无法核验生效版本")
+    return row
+
+
+def verified_manifest(row) -> dict:
+    return json.loads(_verify(row).manifest)
+
+
+def published_row(session: Session, pid: str, version: str, *columns):
+    return session.execute(
+        select(Build.manifest, Build.published_digest, *columns).filter_by(
+            project_id=pid, release_id=version, stage="published"
+        )
+    ).first()
+
+
+def verified_release(session: Session, pid: str, version: str, *columns):
+    return _verify(published_row(session, pid, version, *columns))
+
+
+def baseline(session: Session, pid: str, version: str) -> dict:
+    return json.loads(verified_release(session, pid, version).manifest)
 
 
 def comparable(session: Session, previous: dict, candidate: dict) -> bool:
@@ -37,19 +53,10 @@ def comparable(session: Session, previous: dict, candidate: dict) -> bool:
         return False
     if not previous["b_version"]:
         return not candidate["b_version"]
-    old = session.get(DtbPullBatch, previous["b_version"])
+    old = session.get(DtbPullBatch, previous["b_version"], options=BATCH_SUMMARY)
     if not old or old.project_id != candidate["project_id"]:
         raise ValueError("Invalid base batch")
-    return not session.scalar(
-        select(DtbPullBatch.batch_id)
-        .where(
-            DtbPullBatch.project_id == old.project_id,
-            DtbPullBatch.created_at > old.created_at,
-            DtbPullBatch.scope_changed.is_(True),
-            DtbPullBatch.status == "succeeded",
-        )
-        .limit(1)
-    )
+    return not scope_reset_since(session, old)
 
 
 def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
@@ -109,9 +116,7 @@ def assess(
         or any(previous[k] != inputs[k] for k in ("parser_versions", "index_config"))
         or previous["templates"] != inputs["templates"]
     ):
-        raise AppError(
-            status_code=409, code="FULL_BUILD_REQUIRED", message="请先按当前范围和配置全量构建"
-        )
+        raise AppError.conflict("FULL_BUILD_REQUIRED", "请先按当前范围和配置全量构建")
     if not compatible:
         carry_pending(session, previous, inputs)
         _require_promotions(inputs, promotions)

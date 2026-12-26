@@ -6,11 +6,16 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import (
+    begin_read_snapshot,
+    begin_sqlite_write,
+    create_session_factory,
+    database_session,
+)
 from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_USER_LITELLM_SK,
@@ -18,7 +23,12 @@ from semantica_agent.modules.credentials.usecases import (
     resolve_credential_secret,
 )
 from semantica_agent.modules.iam.authz import require_permission
-from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
+from semantica_agent.modules.iam.usecases import (
+    SessionData,
+    _format_utc,
+    _utc_now,
+    record_actor_audit,
+)
 from semantica_agent.modules.operations.models import AgentRunner
 from semantica_agent.modules.operations.runners import (
     _is_runner_selectable,
@@ -60,15 +70,17 @@ class PersonalModelPool(BaseModel):
     runners: list[PersonalRunnerPool]
 
 
-def _credential(session: Session, user_id: str, *, lock: bool = False):
-    query = select(Credential).where(
-        Credential.owner_type == "user",
-        Credential.owner_id == user_id,
-        Credential.purpose == PURPOSE_USER_LITELLM_SK,
+def _credential_query(user_id: str):
+    return (
+        select(Credential)
+        .filter_by(owner_type="user", owner_id=user_id, purpose=PURPOSE_USER_LITELLM_SK)
+        .options(load_only(Credential.metadata_json))
     )
-    if lock:
-        if session.get_bind().dialect.name == "sqlite":
-            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def _credential(session: Session, user_id: str, *, lock: bool = False):
+    query = _credential_query(user_id)
+    if lock and not begin_sqlite_write(session):
         query = query.with_for_update()
     return session.scalar(query)
 
@@ -78,37 +90,20 @@ def _binding_ref(row: Credential) -> str:
     return json.loads(row.metadata_json).get("binding_ref", row.credential_id)
 
 
-def _catalog(session: Session, row: Credential | None, settings: Settings):
-    if row is None:
+def _catalog(row: Credential | None, catalog: PersonalModelCatalog | None, settings: Settings):
+    if row is None or catalog is None:
         return None, None
-    url = json.loads(row.metadata_json).get("base_url") or settings.default_litellm_base_url
-    catalog = session.get(PersonalModelCatalog, row.credential_id)
-    if (
-        url not in settings.parsed_approved_litellm_base_urls
-        or not catalog
-        or catalog.binding_ref != _binding_ref(row)
+    metadata = json.loads(row.metadata_json)
+    url = metadata.get("base_url") or settings.default_litellm_base_url
+    if url not in settings.parsed_approved_litellm_base_urls or catalog.binding_ref != metadata.get(
+        "binding_ref", row.credential_id
     ):
         return None, None
     return catalog, url
 
 
 def _stale():
-    return AppError(
-        status_code=409, code="MODEL_SYNC_STALE", message="个人密钥或同步任务已变化，请刷新模型列表"
-    )
-
-
-def _audit(session, actor, request_id, action, outcome="success"):
-    _record_audit(
-        session,
-        action=action,
-        outcome=outcome,
-        request_id=request_id,
-        now=_utc_now(None),
-        actor_user_id=actor.user.user_id,
-        actor_username=actor.user.username,
-        session_id=actor.session_id,
-    )
+    return AppError.conflict("MODEL_SYNC_STALE", "个人密钥或同步任务已变化，请刷新模型列表")
 
 
 def sync_personal_models(
@@ -152,19 +147,22 @@ def sync_personal_models(
 
     with factory.begin() as session:
         row = _credential(session, uid, lock=True)
-        catalog, _ = _catalog(session, row, settings)
+        catalog, _ = _catalog(
+            row, session.get(PersonalModelCatalog, row.credential_id) if row else None, settings
+        )
         if not catalog or catalog.sync_id != sync_id:
             raise _stale()
         catalog.sync_failed = models is None
         if models is not None:
             catalog.models_json = json.dumps(models)
             catalog.synced_at = _utc_now(None)
-        _audit(
+        record_actor_audit(
             session,
             actor,
-            request_id,
-            "personal_models_synced",
-            "failed" if models is None else "success",
+            request_id=request_id,
+            action="personal_models_synced",
+            outcome="failed" if models is None else "success",
+            now=_utc_now(None),
         )
     if models is None:
         raise AppError(
@@ -175,20 +173,35 @@ def sync_personal_models(
     return personal_models(engine, settings, actor=actor)
 
 
-def personal_models(engine: Engine, settings: Settings, *, actor: SessionData) -> PersonalModelPool:
+def personal_models(
+    engine: Engine,
+    settings: Settings,
+    *,
+    actor: SessionData,
+    selection=None,
+    registry_session: Session | None = None,
+) -> PersonalModelPool:
     require_permission(actor, "personal:workspace")
-    ready, caps = list_ready_runners_and_capabilities(engine, settings)
+    ready, caps = list_ready_runners_and_capabilities(
+        engine, settings, selection=selection, registry_session=registry_session
+    )
     uid = actor.user.user_id
-    with create_session_factory(engine)() as session:
-        cred = _credential(session, uid)
-        catalog, url = _catalog(session, cred, settings)
-        bindings = {
-            r.agent_id: json.loads(r.model_ids_json)
-            for r in session.scalars(
-                select(PersonalModelBinding).where(PersonalModelBinding.user_id == uid)
-            )
-        }
+    with database_session(engine) as session:
+        # A resync followed by a change of preference must not select a model from the old catalog.
+        begin_read_snapshot(session)
+        query = (
+            _credential_query(uid).add_columns(PersonalModelCatalog).outerjoin(PersonalModelCatalog)
+        )
+        cred, catalog = session.execute(query).one_or_none() or (None, None)
+        catalog, url = _catalog(cred, catalog, settings)
+        choices = select(PersonalModelBinding).filter_by(user_id=uid)
+        if selection is not None:
+            choices = choices.where(PersonalModelBinding.agent_id.in_(r.agent_id for r in ready))
+        bindings = {r.agent_id: json.loads(r.model_ids_json) for r in session.scalars(choices)}
     models = json.loads(catalog.models_json) if catalog else {}
+    if selection is not None:
+        # Chat and evaluation validate one model against the same catalog and saved choices.
+        models = {selection.model_id: models.get(selection.model_id, ())}
     fresh = {
         c.model_id: c
         for c in caps
@@ -252,29 +265,26 @@ def save_binding(
             or not _is_runner_selectable(runner)
             or not allowed(settings, runner.agent_id, active_build(runner))
         ):
-            raise AppError(
-                status_code=422, code="RUNNER_NOT_READY", message="运行器尚未就绪或已停用"
-            )
+            raise AppError.invalid("RUNNER_NOT_READY", "运行器尚未就绪或已停用")
         existing = session.get(PersonalModelBinding, (uid, change.agent_id))
         if ids:
             if not cred:
-                raise AppError(
-                    status_code=412,
-                    code="CREDENTIAL_MISSING_USER_LITELLM_SK",
-                    message="请先绑定个人模型密钥",
+                raise AppError.precondition_failed(
+                    "CREDENTIAL_MISSING_USER_LITELLM_SK", "请先绑定个人模型密钥"
                 )
-            catalog, _ = _catalog(session, cred, settings)
+            catalog, _ = _catalog(
+                cred, session.get(PersonalModelCatalog, cred.credential_id), settings
+            )
             models = json.loads(catalog.models_json) if catalog else {}
             # Retain a previously saved ID during a temporary loss of access.
             # personal_models still intersects every saved choice with the current catalog.
             saved = set(json.loads(existing.model_ids_json)) if existing else set()
-            if len(ids) != len(set(ids)) or any(
-                runner.protocol_family not in models.get(key, []) for key in set(ids) - saved
+            selected = set(ids)
+            if len(ids) != len(selected) or any(
+                runner.protocol_family not in models.get(key, []) for key in selected - saved
             ):
-                raise AppError(
-                    status_code=422,
-                    code="MODEL_NOT_AVAILABLE",
-                    message="所选模型重复、未授权或与运行器不兼容，请刷新",
+                raise AppError.invalid(
+                    "MODEL_NOT_AVAILABLE", "所选模型重复、未授权或与运行器不兼容，请刷新"
                 )
         if ids is None:
             if existing:
@@ -287,5 +297,12 @@ def save_binding(
                     user_id=uid, agent_id=change.agent_id, model_ids_json=json.dumps(ids)
                 )
             )
-        _audit(session, actor, request_id, "personal_models_selected")
+        record_actor_audit(
+            session,
+            actor,
+            request_id=request_id,
+            action="personal_models_selected",
+            outcome="success",
+            now=_utc_now(None),
+        )
     return personal_models(engine, settings, actor=actor)

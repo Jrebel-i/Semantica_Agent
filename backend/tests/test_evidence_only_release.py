@@ -172,11 +172,12 @@ def test_duplicate_owned_by_target(warehouse, sources):
     second = approve(client, propose(client, update, last))
     assert propose(client, update, bind([a]))["proposal_id"] == first["proposal_id"]
     assert propose(client, update, last)["proposal_id"] == second["proposal_id"]
-    res = client.post(
-        REVIEW + "/proposals",
-        json=dict(title="重复", files=update, topic_bindings=[bind([a]), last]),
-    )
-    assert res.status_code == 409 and res.json()["code"] == "EVIDENCE_MULTIPLE_OWNERS"
+    for bindings in ([bind([a]), last], [last, bind([a])]):
+        res = client.post(
+            REVIEW + "/proposals",
+            json=dict(title="重复", files=update, topic_bindings=bindings),
+        )
+        assert res.status_code == 409 and res.json()["code"] == "EVIDENCE_MULTIPLE_OWNERS"
 
 
 def test_repeat_metric_after_another_target_changed(warehouse, sources):
@@ -204,28 +205,65 @@ def test_repeat_metric_after_another_target_changed(warehouse, sources):
         evidence_base_sha256=catalog["evidence_base_sha256"],
         evidence_items=[dict(target_ref=other, **b)],
     )
-    approve(client, data(client.post(REVIEW + "/proposals", json=payload)))
+    replacement = approve(client, data(client.post(REVIEW + "/proposals", json=payload)))
     assert metric(client, a)["proposal_id"] == initial["proposal_id"]
+    endpoint = REVIEW + "/proposals"
+    update = dict(title="重复", files=files({MODEL: tree()[MODEL]}, "update"))
+    amount, field = dict(target_ref=GMV, **a), dict(target_ref=other, **b)
+    duplicate = data(client.post(endpoint, json=dict(update, evidence_items=[field])))
+    assert duplicate["proposal_id"] == replacement["proposal_id"]
+    for items in ([amount, field], [field, amount]):
+        response = client.post(endpoint, json=dict(update, evidence_items=items))
+        assert response.status_code == 409 and response.json()["code"] == "EVIDENCE_MULTIPLE_OWNERS"
 
 
 def test_pending_reviews_follow_release(warehouse, sources):
     from test_zone_a_policy import change
 
-    client = warehouse[0]
+    client, _, factory, _ = warehouse
     a, b = sources("原依据"), sources("新依据")
     commit(client, propose(client, [topic()], bind([a])))
     build_release(client)
-    approve(client, propose(client, [topic(operation="update")], bind([b])))
+    review = approve(client, propose(client, [topic(operation="update")], bind([b])))
     url = "/api/v1/builds/proj_dw/zone-a-policy"
-    pending = data(client.get(url))
-    assert (
-        pending["pending_reviews"] == 1
-        and client.post(url, json=change(pending)).status_code == 409
-    )
-    run(client)
-    done = data(client.get(url))
-    assert done["pending_reviews"] == 0 and not done["blockers"]
-    assert client.post(url, json=change(done)).is_success
+    for released in (False, False, True):
+        if released:
+            _check_uncovered_reviews(client, factory, url, run(client), review["proposal_id"])
+        snapshot = data(client.get(url))
+        assert snapshot["pending_reviews"] == int(not released)
+        response = client.post(url, json=change(snapshot))
+        if released:
+            assert not snapshot["blockers"] and response.is_success
+        else:
+            assert response.status_code == 409
+
+
+def _check_uncovered_reviews(client, factory, url, rid, proposal):
+    from test_zone_a_policy import change
+
+    from semantica_agent.modules.builds.policy import digest
+
+    with factory() as db:
+        manifest = db.scalar(select(Build.manifest).where(Build.release_id == rid))
+    record = json.loads(manifest)["evidence_coverage"][proposal]
+    assert type(record["revision"]) is int and record["revision"] == 1
+
+    def replace_manifest(text):
+        with factory.begin() as db:
+            build = db.scalar(select(Build).where(Build.release_id == rid))
+            build.manifest, build.published_digest = text, digest(text)
+
+    for coverage in (
+        *({proposal: dict(record, revision=value)} for value in (True, 1.0, "1", 2)),
+        {"other": record},
+        {proposal: None},
+        None,
+    ):
+        replace_manifest(json.dumps(dict(json.loads(manifest), evidence_coverage=coverage)))
+        snapshot = data(client.get(url))
+        response = client.post(url, json=change(snapshot))
+        assert (snapshot["pending_reviews"], response.status_code) == (1, 409), coverage
+    replace_manifest(manifest)
 
 
 def test_revoke_after_validation(warehouse, sources, monkeypatch):
@@ -239,6 +277,18 @@ def test_revoke_after_validation(warehouse, sources, monkeypatch):
     draft = metric(client, b)
     topic_draft = propose(client, [topic(operation="update")], bind([b]))
     headers = member(warehouse, "editor", "distill:manage")
+
+    def revisions():
+        from semantica_agent.modules.distillation.models import DistillationProposal as Proposal
+        from semantica_agent.modules.distillation.models import DistillationRevision as Revision
+
+        with factory() as db:
+            return (
+                set(db.execute(select(Proposal.proposal_id, Proposal.current_revision))),
+                set(db.scalars(select(Revision.revision_id))),
+            )
+
+    before = revisions()
 
     def grant(perms):
         with factory.begin() as db:
@@ -276,6 +326,10 @@ def test_revoke_after_validation(warehouse, sources, monkeypatch):
         grant(["distill:manage", "knowledge:assets"])
         response = client.request(method, REVIEW + path, json=body, headers=headers)
         assert response.status_code == 403, response.text
+        assert response.json()["code"] == "IAM_PERMISSION_DENIED"
+        with factory() as db:
+            assert json.loads(db.get(IamRole, "editor").permissions_json) == ["distill:manage"]
+        assert revisions() == before
 
 
 @pytest.mark.parametrize("patch", [False, True])

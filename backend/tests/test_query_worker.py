@@ -64,14 +64,75 @@ def restart(tmp_path):
     return engine
 
 
-def test_expired_lease_cannot_touch_authorization_or_query(restart):
+def test_expired_lease_cannot_touch_authorization_or_query(restart, monkeypatch):
+    """#61. A lease must be live both on entry and when the transaction commits."""
+    from datetime import timedelta
+
     from sqlalchemy.orm import Session
 
-    job = claim_job(restart, "job", lease_seconds=-1)
-    outcome = worker.execute(restart, None, job)
-    assert outcome.error_code == "QUERY_LEASE_LOST"
+    from semantica_agent.modules.iam.models import AuthAuditLog
+
+    job = claim_job(restart, "job")
+    end = job.lease_until
+    for offset in (0, 1, -1):
+        # A submitting job should be reconciled, but not by an expired attempt.
+        clock = iter((end + timedelta(microseconds=offset), end))
+        monkeypatch.setattr(worker, "_utc_now", lambda clock=clock: next(clock, end))
+        outcome = worker.execute(restart, None, job)
+        assert outcome.error_code == "QUERY_LEASE_LOST"
+        with Session(restart) as db:
+            assert db.get(Execution, "id").status == "submitting"
+            assert db.scalar(select(AuthAuditLog)) is None
+
+
+def test_exact_replay_precedes_the_newest_unresolved_attempt_in_its_own_scope(restart):
+    """#61. Compare the database lookup against every two-attempt state pair."""
+    from datetime import timedelta
+    from itertools import product
+    from types import SimpleNamespace
+
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.query.execution import Confirmation, _prior
+
+    payload = Confirmation(version="a" * 32, sha256="0" * 64)
+    validation = dict(**payload.model_dump(), sql="SELECT 1", dialect="Doris", checks={})
+    scope = dict(user_id="owner", project_id="project", slot="slot")
+    plan = SimpleNamespace(**scope, validation=validation)
+    active = ("queued", "submitting", "polling", "unknown")
+    states = (*active, "completed", "failed")
     with Session(restart) as db:
-        assert db.get(Execution, "id").status == "submitting"
+        older = db.get(Execution, "id")
+        later = older.created_at + timedelta(seconds=1)
+        newer = Execution(
+            **scope,
+            query_exec_id="next",
+            job_id="next",
+            version="b" * 32,
+            validation=dict(validation, version="b" * 32),
+            credential_digest="digest",
+            created_at=later,
+            updated_at=later,
+        )
+        db.add(newer)
+        for old, new, mode in product(states, states, ("same", "replay", *scope)):
+            older.status, newer.status = old, new
+            older.version = payload.version if mode == "replay" else "c" * 32
+            older.validation = dict(validation, version=older.version)
+            for field, value in scope.items():
+                setattr(newer, field, "foreign" if field == mode else value)
+            order = [old] if mode in scope else [new, old]
+            blocked = next((status for status in order if status in active), None)
+            if mode == "replay":
+                assert _prior(None, db, plan, payload).query_exec_id == older.query_exec_id
+            elif blocked:
+                with pytest.raises(AppError) as error:
+                    _prior(None, db, plan, payload)
+                expected = "QUERY_SUBMIT_UNKNOWN" if blocked == "unknown" else "QUERY_IN_PROGRESS"
+                assert error.value.code == expected
+            else:
+                assert _prior(None, db, plan, payload) is None
 
 
 def test_crash_after_committing_submit_intent_cannot_submit_again(restart):
@@ -255,7 +316,7 @@ def test_short_lease_before_dispatch_is_not_unknown(confirmed, monkeypatch):
         assert row.status == "failed" and row.error_code == "QUERY_LEASE_END"
 
 
-def test_only_polling_retries_after_a_transient_disconnect(confirmed):
+def _interrupted_poll(confirmed, interruptions, *, before_result=None):
     _, gateway, factory, run = confirmed
     calls = []
 
@@ -270,25 +331,74 @@ def test_only_polling_retries_after_a_transient_disconnect(confirmed):
             row = db.scalars(select(Execution)).one()
             assert (row.status, row.query_key) == ("polling", "saved")
         calls.append("poll")
-        if calls.count("poll") == 1:
+        if calls.count("poll") <= interruptions:
             raise DtbGatewayError(
                 category="poll_transient", code="DTB_GATEWAY_UNREACHABLE", message="hidden"
             )
+        if before_result:
+            before_result()
         return PollQueryResult(completed=True, progress=1, total_count=0, columns=["amount"])
 
     gateway.submit_personal_query = submit
     gateway.poll_query_result = poll
-    assert run() == "failed"
-    with factory() as db:
-        assert db.scalars(select(Execution)).one().status == "polling"
-        assert (
-            db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "query.execute")).state
-            == "pending_dispatch"
-        )
+    for _ in range(interruptions):
+        assert run() == "failed"
+        with factory() as db:
+            assert db.scalars(select(Execution)).one().status == "polling"
+            assert (
+                db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "query.execute")).state
+                == "pending_dispatch"
+            )
+    return calls
+
+
+@pytest.mark.parametrize("interruptions", (1, 2))
+def test_only_polling_retries_after_a_transient_disconnect(confirmed, interruptions):
+    _, _, factory, run = confirmed
+    calls = _interrupted_poll(confirmed, interruptions)
     assert run() == "succeeded"
-    assert calls == ["submit", "poll", "poll"]
+    assert calls == ["submit"] + ["poll"] * (interruptions + 1)
     with factory() as db:
         assert db.scalars(select(Execution)).one().row_count == 0
+
+
+@pytest.mark.parametrize("stage", ["resume", "collect"])
+def test_poll_retry_keeps_discovered_evidence_damage_after_failure(confirmed, stage):
+    from semantica_agent.modules.builds.models import RuntimeDisable
+    from semantica_agent.modules.builds.policy import baseline
+    from semantica_agent.modules.distillation.models import DistillationRevision
+
+    _, _, factory, run = confirmed
+
+    def damage():
+        with factory.begin() as db:
+            row = db.scalars(select(Execution)).one()
+            ref = row.validation["target_refs"][0]
+            view = baseline(db, row.project_id, row.release_id)
+            review = view["asset_reviews"][ref]
+            revision = db.scalars(
+                select(DistillationRevision).filter_by(
+                    project_id=row.project_id,
+                    proposal_id=review["proposal_id"],
+                    revision=review["revision"],
+                )
+            ).one()
+            revision.evidence_sha256 = "0" * 64
+
+    calls = _interrupted_poll(confirmed, 1, before_result=damage if stage == "collect" else None)
+    with factory() as db:
+        row = db.scalars(select(Execution)).one()
+        key = row.project_id, row.validation["target_refs"][0]
+        assert db.get(RuntimeDisable, key) is None
+    if stage == "resume":
+        damage()
+    assert run() == "failed" and run() == "not_claimed"
+    assert calls == ["submit", "poll"] + (["poll"] if stage == "collect" else [])
+    with factory() as db:
+        row = db.scalars(select(Execution)).one()
+        assert row.status == "failed" and row.error_code == "QUERY_PLAN_STALE"
+        assert not row.result_manifest
+        assert db.get(RuntimeDisable, key) is not None
 
 
 def test_missing_acknowledgement_is_never_resubmitted_or_echoed(confirmed):
@@ -349,13 +459,25 @@ def test_deadline_applies_across_restarts_before_any_new_outbound_call(confirmed
         assert db.scalars(select(Execution)).one().error_code == "DTB_QUERY_TIMEOUT"
 
 
-def test_malformed_submit_response_blocks_replay(confirmed):
+@pytest.mark.parametrize(
+    "reply", [None, SubmitQueryResult("invalid key"), SubmitQueryResult("q1", raw_status="403")]
+)
+def test_malformed_submit_response_blocks_replay(confirmed, reply):
     _, gateway, factory, run = confirmed
-    gateway.submit_personal_query = lambda **kw: None
+    calls = []
+
+    def submit(**kwargs):
+        calls.append("submit")
+        return reply
+
+    gateway.submit_personal_query = submit
+    gateway.poll_query_result = lambda **kw: calls.append("poll")
     assert run() == "needs_reconcile"
     assert run() == "not_claimed"
+    assert calls == ["submit"]
     with factory() as db:
-        assert db.scalars(select(Execution)).one().status == "unknown"
+        row = db.scalars(select(Execution)).one()
+        assert row.status == "unknown" and not row.query_key
 
 
 def test_idle_poll_is_bounded_by_the_wall_budget(confirmed, monkeypatch):

@@ -74,20 +74,26 @@ def stage2_reason_quarantinable(reason: object) -> bool:
     return False
 
 
-def valid_span(row: object) -> bool:
-    if not isinstance(row, dict) or not isinstance(row.get("section_id"), str):
+def valid_coordinates(start, end, left, right) -> bool:
+    """Closed, positive line numbers with optional half-open offsets on one line."""
+    if type(start) is not int or type(end) is not int or not 1 <= start <= end:
         return False
-    start, end = row.get("start_line"), row.get("end_line")
-    if (
-        not row["section_id"].strip()
-        or type(start) is not int
-        or type(end) is not int
-        or not 1 <= start <= end
-    ):
-        return False
-    left, right = row.get("start_offset"), row.get("end_offset")
     return (left is None and right is None) or (
         start == end and type(left) is int and type(right) is int and 0 <= left < right
+    )
+
+
+def valid_span(row: object) -> bool:
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("section_id"), str)
+        and bool(row["section_id"].strip())
+        and valid_coordinates(
+            row.get("start_line"),
+            row.get("end_line"),
+            row.get("start_offset"),
+            row.get("end_offset"),
+        )
     )
 
 

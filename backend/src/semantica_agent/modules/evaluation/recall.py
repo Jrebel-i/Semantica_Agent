@@ -1,6 +1,7 @@
 """Approved ticket projections are supplementary examples, never evidence grants."""
 
 from dataclasses import dataclass
+from functools import cached_property
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,10 +24,12 @@ class EvaluationExclusions:
     source_ids: frozenset[str]
     variants: frozenset[str]
 
+    @cached_property
+    def variant_keys(self):
+        return frozenset(variant_key(q) for q in self.variants)
+
     def excludes(self, ticket_id, question):
-        return ticket_id in self.source_ids or variant_key(question) in {
-            variant_key(q) for q in self.variants
-        }
+        return ticket_id in self.source_ids or variant_key(question) in self.variant_keys
 
 
 def _allowed(db, release, warehouse):
@@ -62,7 +65,7 @@ def _examples(db, release, query, top_k, evaluation):
         or project.status != "active"
         or project.project_type != release.manifest["policy"]["project_type"]
     ):
-        raise AppError(status_code=409, code="PROJECT_NOT_READY", message="项目不可用")
+        raise AppError.conflict("PROJECT_NOT_READY", "项目不可用")
     bind_recall(db, pid, release.release_id, release.storage_backend)
     scope = (
         Recall.project_id == pid,
@@ -80,7 +83,7 @@ def _examples(db, release, query, top_k, evaluation):
     if evaluation:
         candidates = candidates.where(
             Recall.ticket_id.not_in(evaluation.source_ids),
-            Recall.variant_key.not_in({variant_key(q) for q in evaluation.variants}),
+            Recall.variant_key.not_in(evaluation.variant_keys),
         )
     else:
         candidates = candidates.order_by((question == query.lower()).desc())
@@ -92,13 +95,15 @@ def _examples(db, release, query, top_k, evaluation):
     warehouse = project.project_type == "warehouse"
     visible, sql_refs, tables = _allowed(db, release, warehouse)
     ranked = []
+    word_set = set(words)
+    folded_query = query.casefold()
     for row in rows:
         if evaluation and evaluation.excludes(row.ticket_id, row.question):
             continue
         if not row.references or not set(row.references) <= visible:
             continue
-        overlap = len(set(words).intersection(tokens(row.question)))
-        exact = row.question.casefold() == query.casefold()
+        overlap = len(word_set.intersection(tokens(row.question)))
+        exact = row.question.casefold() == folded_query
         if overlap or exact:
             ranked.append((not exact, -overlap, row.ticket_id))
     ids = [ticket for _, _, ticket in sorted(ranked)[:top_k]]
@@ -148,10 +153,10 @@ def similar_tickets(engine, context, release, query, top_k):
             ) as db:
                 return _examples(db, release, query, top_k, evaluation)
         with Session(engine) as db, db.begin():
-            actor = resolve_job_actor(db, user_id=context.user_id, job_id="ticket_recall")
+            actor = resolve_job_actor(
+                db, user_id=context.user_id, job_id="ticket_recall", project_id=release.project_id
+            )
             require_permission(actor, "ask:chat", project_id=release.project_id)
             return _examples(db, release, query, top_k, evaluation)
     except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503, code="TICKET_RECALL_UNAVAILABLE", message="历史工单来源不可用"
-        ) from exc
+        raise AppError.unavailable("TICKET_RECALL_UNAVAILABLE", "历史工单来源不可用") from exc

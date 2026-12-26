@@ -10,8 +10,10 @@ import re
 import unicodedata
 import urllib.error
 import urllib.request
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from socket import SHUT_RDWR
 from threading import Event, Thread, Timer
 from time import monotonic
@@ -56,6 +58,7 @@ from .statements import (
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
+    MarkdownTables,
     _masked_subject,
     _wave4_exploratory_filter_abbreviation,
     _wave4_special_titles,
@@ -70,13 +73,11 @@ from .statements import (
     is_metric_title_scope,
     is_property_source_header,
     narrative_restricted,
-    observed_distribution_for_span,
     preserves_qualifiers,
     provenance_section_lines,
     restricted,
     statement_key,
     table_cells,
-    table_header_for_row,
     two_column_headers,
     unfenced_rows,
     validate_statement_route,
@@ -133,108 +134,73 @@ _IN_OPEN = re.compile(r"IN\s*\(", re.I)
 _BOOL_TRUTH_TEST = re.compile(r"\bIS\s+(?:NOT\s+)?(?:TRUE|FALSE|UNKNOWN)\b", re.I)
 
 
+def _after_quote(text: str, pos: int) -> int:
+    """Skip doubled delimiters and, inside string literals, escaped characters."""
+    quote = text[pos]
+    pos += 1
+    while pos < len(text):
+        if quote != "`" and text[pos] == "\\" and pos + 1 < len(text):
+            pos += 2
+        elif text[pos] == quote:
+            pos += 1
+            if pos == len(text) or text[pos] != quote:
+                break
+            pos += 1
+        else:
+            pos += 1
+    return pos
+
+
 def _strip_sql_comments_outside_quotes(text: str) -> str:
-    out: list[str] = []
-    index = 0
-    length = len(text)
-    in_quote = False
-    while index < length:
-        char = text[index]
-        if in_quote:
-            out.append(char)
-            if char == "\\" and index + 1 < length:
-                out.append(text[index + 1])
-                index += 2
-                continue
-            if char == "'":
-                if index + 1 < length and text[index + 1] == "'":
-                    out.append("'")
-                    index += 2
-                    continue
-                in_quote = False
-            index += 1
+    if "/*" not in text and "--" not in text:
+        return text
+    parts = []
+    start = pos = 0
+    while pos < len(text):
+        if text[pos] == "'":
+            pos = _after_quote(text, pos)
             continue
-        if char == "'":
-            in_quote = True
-            out.append(char)
-            index += 1
+        if text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            stop = len(text) if end == -1 else end + 2
+        elif text.startswith("--", pos):
+            end = text.find("\n", pos + 2)
+            stop = len(text) if end == -1 else end
+        else:
+            pos += 1
             continue
-        if text[index : index + 2] == "/*":
-            end = text.find("*/", index + 2)
-            out.append(" ")
-            index = length if end == -1 else end + 2
-            continue
-        if text[index : index + 2] == "--":
-            end = text.find("\n", index + 2)
-            out.append(" ")
-            index = length if end == -1 else end
-            continue
-        out.append(char)
-        index += 1
-    return "".join(out)
+        parts.extend((text[start:pos], " "))
+        start = pos = stop
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def _has_abbreviated_in(text: str) -> bool:
-    normalized = _strip_sql_comments_outside_quotes(unicodedata.normalize("NFKC", text))
-    index = 0
-    length = len(normalized)
-    in_quote = False
-    while index < length:
-        char = normalized[index]
-        if in_quote:
-            if char == "\\" and index + 1 < length:
-                index += 2
-                continue
-            if char == "'":
-                if index + 1 < length and normalized[index + 1] == "'":
-                    index += 2
-                    continue
-                in_quote = False
-            index += 1
+    text = unicodedata.normalize("NFKC", text)
+    if "(" not in text or ("⋯" not in text and text.count(".") < 3):
+        return False
+    text = _strip_sql_comments_outside_quotes(text)
+    pos = depth = dots = 0
+    while pos < len(text):
+        ch = text[pos]
+        if ch == "'":
+            pos = _after_quote(text, pos)
             continue
-        if char == "'":
-            in_quote = True
-            index += 1
-            continue
-        if (
-            index == 0 or not (normalized[index - 1].isalnum() or normalized[index - 1] == "_")
-        ) and (match := _IN_OPEN.match(normalized, index)):
+        if depth:
+            dots = dots + 1 if ch == "." else 0
+            if ch == "⋯" or dots == 3:
+                return True
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        elif (match := _IN_OPEN.match(text, pos)) and (
+            pos == 0 or not (text[pos - 1].isalnum() or text[pos - 1] == "_")
+        ):
             pos = match.end()
             depth = 1
-            inner_quote = False
-            unquoted_parts: list[str] = []
-            while pos < length and depth > 0:
-                ch = normalized[pos]
-                if inner_quote:
-                    if ch == "\\" and pos + 1 < length:
-                        pos += 2
-                        continue
-                    if ch == "'":
-                        if pos + 1 < length and normalized[pos + 1] == "'":
-                            pos += 2
-                            continue
-                        inner_quote = False
-                    pos += 1
-                    continue
-                if ch == "'":
-                    inner_quote = True
-                    pos += 1
-                    continue
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0:
-                        pos += 1
-                        break
-                unquoted_parts.append(ch)
-                pos += 1
-            unquoted = "".join(unquoted_parts)
-            if "..." in unquoted or "⋯" in unquoted:
-                return True
-            index = pos
             continue
-        index += 1
+        pos += 1
     return False
 
 
@@ -347,73 +313,35 @@ def _canonical_sql_predicate(fragment: str) -> tuple[str, bool] | None:
     return (tree.sql(dialect="doris"), sensitive)
 
 
-def _split_table_cells_quote_aware(text: str) -> list[str]:
-    stripped = text.strip()
-    if not (stripped.startswith("|") and stripped.endswith("|")):
-        return [stripped]
-    body = stripped[1:-1]
-    cells = []
-    start = 0
-    pos = 0
-    length = len(body)
-    while pos < length:
-        ch = body[pos]
-        if ch in ("'", '"', "`"):
-            quote = ch
-            pos += 1
-            while pos < length:
-                if quote != "`" and body[pos] == "\\" and pos + 1 < length:
-                    pos += 2
-                    continue
-                if body[pos] == quote:
-                    if pos + 1 < length and body[pos + 1] == quote:
-                        pos += 2
-                        continue
-                    pos += 1
-                    break
-                pos += 1
-            continue
-        if ch == "|":
-            cells.append(body[start:pos].strip())
-            start = pos + 1
-        pos += 1
-    cells.append(body[start:].strip())
-    return cells
-
-
-def _split_clauses_quote_aware(text: str) -> list[str]:
+def _split_outside_quotes(text: str, separators: str, *, nested: bool) -> list[str]:
     parts = []
-    start = 0
-    pos = 0
-    depth = 0
-    length = len(text)
-    while pos < length:
+    start = pos = depth = 0
+    while pos < len(text):
         ch = text[pos]
         if ch in ("'", '"', "`"):
-            quote = ch
-            pos += 1
-            while pos < length:
-                if quote != "`" and text[pos] == "\\" and pos + 1 < length:
-                    pos += 2
-                    continue
-                if text[pos] == quote:
-                    if pos + 1 < length and text[pos + 1] == quote:
-                        pos += 2
-                        continue
-                    pos += 1
-                    break
-                pos += 1
+            pos = _after_quote(text, pos)
             continue
-        if ch == "(":
+        if nested and ch == "(":
             depth += 1
-        elif ch == ")" and depth > 0:
+        elif depth and ch == ")":
             depth -= 1
-        elif depth == 0 and ch in (",", ";", "，", "；"):
+        elif not depth and ch in separators:
             parts.append(text[start:pos].strip())
             start = pos + 1
         pos += 1
     parts.append(text[start:].strip())
-    return [part for part in parts if part]
+    return parts
+
+
+def _split_table_cells_quote_aware(text: str) -> list[str]:
+    stripped = text.strip()
+    if not (stripped.startswith("|") and stripped.endswith("|")):
+        return [stripped]
+    return _split_outside_quotes(stripped[1:-1], "|", nested=False)
+
+
+def _split_clauses_quote_aware(text: str) -> list[str]:
+    return [part for part in _split_outside_quotes(text, ",;，；", nested=True) if part]
 
 
 def _extract_sql_predicates(text: str) -> list[tuple[str, bool]]:
@@ -425,61 +353,58 @@ def _extract_sql_predicates(text: str) -> list[tuple[str, bool]]:
     results = []
     for frag in fragments:
         item = _canonical_sql_predicate(frag)
+        if item and not item[0].startswith("RAW:"):
+            results.append(item)
+            continue
         if item is None:
             unquoted = _SQL_STRING_QUOTED.sub(" '' ", frag)
             if not re.search(r"[\u4e00-\u9fff]", unquoted):
                 continue
             if not (_SQL_PRED_HINT.search(frag) or _SQL_COMP_OP.search(unquoted)):
                 continue
-            extracted = []
-            if "`" in frag:
-                extracted = [
+        extracted = [
+            parsed
+            for span in re.findall(r"`([^`\r\n]+)`", frag)
+            if (parsed := _canonical_sql_predicate(span)) is not None
+            and (item is not None or not parsed[0].startswith("RAW:"))
+        ]
+        if item and not extracted:
+            clauses = _split_clauses_quote_aware(frag)
+            if len(clauses) > 1:
+                parsed_clauses = [
                     parsed
-                    for m in re.findall(r"`([^`\r\n]+)`", frag)
-                    if (parsed := _canonical_sql_predicate(m)) is not None
-                    and not parsed[0].startswith("RAW:")
+                    for clause in clauses
+                    if (parsed := _canonical_sql_predicate(clause)) is not None
                 ]
-            if not extracted:
-                extracted = [
-                    parsed
-                    for m in _SQL_EMBEDDED_SPAN.finditer(frag)
-                    if (parsed := _canonical_sql_predicate(m.group(0))) is not None
-                    and not parsed[0].startswith("RAW:")
-                ]
+                if not any(parsed[0].startswith("RAW:") for parsed in parsed_clauses):
+                    extracted = parsed_clauses
+        if not extracted and re.search(r"[\u4e00-\u9fff]", frag):
+            extracted = [
+                parsed
+                for m in _SQL_EMBEDDED_SPAN.finditer(frag)
+                if (parsed := _canonical_sql_predicate(m.group(0))) is not None
+                and not parsed[0].startswith("RAW:")
+            ]
+        if extracted:
             results.extend(extracted)
-            continue
-        if item[0].startswith("RAW:"):
-            extracted = []
-            if "`" in frag:
-                extracted = [
-                    parsed
-                    for m in re.findall(r"`([^`\r\n]+)`", frag)
-                    if (parsed := _canonical_sql_predicate(m)) is not None
-                ]
-            if not extracted:
-                clauses = _split_clauses_quote_aware(frag)
-                if len(clauses) > 1:
-                    parsed_clauses = [
-                        parsed
-                        for clause in clauses
-                        if (parsed := _canonical_sql_predicate(clause)) is not None
-                    ]
-                    if parsed_clauses and not any(
-                        parsed[0].startswith("RAW:") for parsed in parsed_clauses
-                    ):
-                        extracted = parsed_clauses
-            if not extracted and re.search(r"[\u4e00-\u9fff]", frag):
-                extracted = [
-                    parsed
-                    for m in _SQL_EMBEDDED_SPAN.finditer(frag)
-                    if (parsed := _canonical_sql_predicate(m.group(0))) is not None
-                    and not parsed[0].startswith("RAW:")
-                ]
-            if extracted:
-                results.extend(extracted)
-                continue
-        results.append(item)
+        elif item:
+            results.append(item)
     return results
+
+
+def _preserves_sql_predicates(source: str, summary: str, scope: str) -> bool:
+    def counts(text):
+        return Counter(sql for sql, _ in _extract_sql_predicates(text)) if text else Counter()
+
+    scoped = counts(scope)
+    if source == summary and not scoped:
+        return True
+    original = counts(source)
+    claimed = original if source == summary else counts(summary)
+    # Equal echoes can share occurrences. Distinct lists must partition the source.
+    if claimed == scoped:
+        return claimed <= original <= claimed + scoped
+    return original == claimed + scoped
 
 
 def _preserves_mention_qualifiers(
@@ -511,17 +436,23 @@ def _preserves_mention_qualifiers(
     applicable_scope = mention.get("applicable_scope")
     if not isinstance(applicable_scope, str):
         applicable_scope = ""
+    anchored = (
+        lines
+        and type(start_line) is int
+        and type(end_line) is int
+        and 1 <= start_line <= end_line <= len(lines)
+    )
     if wave5 and pair is None:
         full_source = original
-        if (
-            lines
-            and type(start_line) is int
-            and type(end_line) is int
-            and 1 <= start_line <= end_line <= len(lines)
-        ):
-            full_source = "\n".join(lines[ln - 1]["text"] for ln in range(start_line, end_line + 1))
-        stored_scope = applicable_scope.strip()[:128]
-        if len(applicable_scope.strip()) > 128 and (
+        if anchored:
+            full_source = (
+                lines[start_line - 1]["text"]
+                if start_line == end_line
+                else "\n".join(lines[ln - 1]["text"] for ln in range(start_line, end_line + 1))
+            )
+        stripped_scope = applicable_scope.strip()
+        stored_scope = stripped_scope[:128]
+        if len(stripped_scope) > 128 and (
             _has_abbreviated_in(applicable_scope)
             or _extract_sql_predicates(applicable_scope) != _extract_sql_predicates(stored_scope)
         ):
@@ -539,41 +470,20 @@ def _preserves_mention_qualifiers(
             value.strip() in abbrev_verbatim for value in (summary_claim, stored_scope)
         ):
             return False
-        orig_preds = _extract_sql_predicates(full_source)
-        sum_preds = _extract_sql_predicates(summary_claim)
-        scp_preds = _extract_sql_predicates(stored_scope)
-        orig_all = Counter(c for c, _ in orig_preds)
-        sum_all = Counter(c for c, _ in sum_preds)
-        scp_all = Counter(c for c, _ in scp_preds)
-        if (sum_all - orig_all) or (scp_all - orig_all):
-            return False
-        if sum_all and scp_all and sum_all != scp_all and ((sum_all + scp_all) - orig_all):
-            return False
-        if orig_all and (orig_all - (sum_all + scp_all)):
+        if not _preserves_sql_predicates(full_source, summary_claim, stored_scope):
             return False
     if not single_line:
-        contains_exploratory = False
-        if (
-            lines
-            and type(start_line) is int
-            and type(end_line) is int
-            and 1 <= start_line <= end_line <= len(lines)
-        ):
+        if anchored:
+            if headers is None:
+                headers = MarkdownTables(lines).headers
             for ln in range(start_line, end_line + 1):
-                row_header = (
-                    headers.get(ln) if headers is not None else table_header_for_row(lines, ln)
-                )
-                if exploratory_filter_table_row(lines[ln - 1]["text"], row_header) is not None:
-                    contains_exploratory = True
-                    break
-        else:
-            for row_text in original.splitlines():
-                if exploratory_filter_table_row(row_text, header_text) is not None:
-                    contains_exploratory = True
-                    break
-        if contains_exploratory:
+                if exploratory_filter_table_row(lines[ln - 1]["text"], headers.get(ln)):
+                    return False
+        elif any(
+            exploratory_filter_table_row(row, header_text) is not None
+            for row in original.splitlines()
+        ):
             return False
-        return preserves_qualifiers(original, summary_claim, term=term)
     if pair is None:
         return preserves_qualifiers(original, summary_claim, term=term)
     predicate_cell, type_label = pair
@@ -855,6 +765,7 @@ def serialize_semantic_request(
     disable_thinking: bool = False,
     audit: bool = False,
     execution: dict | None = None,
+    legacy_no_response_format: bool = False,
 ) -> bytes:
     if execution is not None:
         payload = dict(payload, execution=execution)
@@ -862,7 +773,7 @@ def serialize_semantic_request(
         model=model,
         **({} if budget.omit_temperature else {"temperature": 0}),
         max_tokens=budget.audit_output_limit if audit else budget.output,
-        response_format={"type": "json_object"},
+        **({} if legacy_no_response_format else {"response_format": {"type": "json_object"}}),
         messages=[
             dict(role="system", content=system_prompt),
             dict(
@@ -948,6 +859,110 @@ def _protocol_deadline(conn, timeout):
         timer.join()
 
 
+def _transport_limits(budget, audit, wire_limit, response_byte_limit, *, strict):
+    if response_byte_limit is None:
+        response_byte_limit = (
+            budget.audit_response_byte_limit if audit else budget.response_byte_limit
+        )
+    elif strict and (type(response_byte_limit) is not int or response_byte_limit < 0):
+        raise ValueError("response_byte_limit must be a non-negative integer")
+    if wire_limit is None:
+        wire_limit = (
+            max(65_536, 2 * response_byte_limit) if audit and budget.configured_audit else 65_536
+        )
+    elif strict and (type(wire_limit) is not int or wire_limit < 0):
+        raise ValueError("wire_limit must be a non-negative integer")
+    return wire_limit, response_byte_limit
+
+
+def _gateway_http_error(stage, status):
+    return DualModelCallError(
+        stage=stage,
+        code="MIGRATION_MODEL_UNREACHABLE"
+        if status == 408 or status >= 500
+        else "MIGRATION_MODEL_HTTP_ERROR",
+        message=f"Platform model gateway HTTP {status} in {stage}",
+    )
+
+
+@dataclass
+class _ResponseAudit:
+    stage: str
+    call_id: str
+    model: str | None
+    max_tokens: int
+    input_bound: int
+    protocol: str = "openai_chat"
+    semantic: bool = True
+    metrics: dict = field(default_factory=dict, init=False)
+
+    def report(self, reason, usage=None):
+        if not self.semantic:
+            return None
+        usage = self.metrics if usage is None else usage
+        fields = dict(
+            stage=self.stage, call_id=self.call_id, model=self.model, reason_tag=reason, **usage
+        )
+        log = logger.info if reason == "ok" else logger.warning
+        log("Semantic model response %s", format_diagnostic_fields(fields), extra=fields)
+        return {"reason": reason, "usage": usage}
+
+    def check_usage(self, raw, usage, *, finish=None, content_bytes=None):
+        reported = extract_usage_metrics(
+            usage, finish_reason=finish, wire_bytes=len(raw), content_bytes=content_bytes
+        )
+        if (
+            reported.get("completion_tokens", 0) > self.max_tokens
+            or reported.get("prompt_tokens", 0) > self.input_bound
+        ):
+            raise DualModelCallError(
+                stage=self.stage,
+                code="MODEL_USAGE_OVERRUN",
+                diagnostic=self.report("usage_overrun", reported),
+                message="网关报告的用量超过授权预留",
+            )
+        return reported
+
+    def check_envelope(self, raw, *, cause=None):
+        usage = extract_usage_from_envelope(self.protocol, raw, input_bound=self.input_bound)
+        self.check_usage(raw, usage)
+        if is_policy_refusal_envelope(self.protocol, raw):
+            raise DualModelCallError(
+                stage=self.stage,
+                code="MIGRATION_MODEL_INVALID_RESPONSE",
+                diagnostic=self.report("policy_refusal"),
+                message=f"Platform model gateway refused completion during {self.stage}",
+            ) from cause
+
+    def check_wire(self, raw, limit):
+        if len(raw) > limit:
+            self.check_envelope(raw)
+            raise self.limit("wire_bytes")
+
+    def limit(self, reason):
+        if reason == "wire_bytes":
+            tag, message = "wire_bytes", "模型响应体超过允许字节上限"
+        elif reason == "finish_length":
+            tag, message = "finish_reason_length", "模型输出达到长度上限，未采纳不完整结果"
+        else:
+            tag, message = "content_bytes", "模型输出超过允许字节上限"
+        return DualModelCallError(
+            stage=self.stage,
+            code="MIGRATION_MODEL_OUTPUT_LIMIT",
+            capacity_reason=reason if self.semantic else None,
+            diagnostic=self.report("output_limit:" + tag),
+            message=message,
+        )
+
+    def malformed(self):
+        return DualModelCallError(
+            stage=self.stage,
+            code="MIGRATION_MODEL_INVALID_RESPONSE",
+            diagnostic=self.report("invalid_structure"),
+            message=f"Malformed completion envelope from Platform gateway during {self.stage}",
+        )
+
+
 class HttpPlatformDualModelClient:
     """OpenAI-compatible `/chat/completions` client exclusively using Platform SK."""
 
@@ -971,25 +986,32 @@ class HttpPlatformDualModelClient:
         response_byte_limit: int | None = None,
         execution: dict | None = None,
     ) -> dict[str, Any]:
-        if response_byte_limit is None:
-            response_byte_limit = (
-                budget.audit_response_byte_limit if audit else budget.response_byte_limit
-            )
-        if wire_limit is None:
-            wire_limit = (
-                max(65_536, 2 * response_byte_limit)
-                if audit and budget.configured_audit
-                else 65_536
-            )
-        body = serialize_semantic_request(
-            model=model,
-            budget=budget,
-            system_prompt=system_prompt,
-            payload=payload,
-            execution=execution,
-            disable_thinking=disable_thinking,
-            audit=audit,
+        return self._dispatch_semantic(
+            stage=stage,
+            base_url=base_url,
+            api_key=api_key,
+            call_id=call_id,
+            wire_limit=wire_limit,
+            response_byte_limit=response_byte_limit,
+            request=dict(
+                model=model,
+                budget=budget,
+                system_prompt=system_prompt,
+                payload=payload,
+                execution=execution,
+                disable_thinking=disable_thinking,
+                audit=audit,
+            ),
         )
+
+    def _dispatch_semantic(
+        self, *, stage, base_url, api_key, call_id, wire_limit, response_byte_limit, request
+    ):
+        budget, audit = request["budget"], request["audit"]
+        wire_limit, response_byte_limit = _transport_limits(
+            budget, audit, wire_limit, response_byte_limit, strict=False
+        )
+        body = serialize_semantic_request(**request)
         (budget.check_audit if audit else budget.check)(body)
         return self._complete(
             stage,
@@ -999,7 +1021,7 @@ class HttpPlatformDualModelClient:
             body,
             budget.audit_output_limit if audit else budget.output,
             semantic=True,
-            model=model,
+            model=request["model"],
             wire_limit=wire_limit,
             response_byte_limit=response_byte_limit,
         )
@@ -1029,20 +1051,9 @@ class HttpPlatformDualModelClient:
         connection_factory=None,
         prepared: PreparedLlmRequest | None = None,
     ) -> dict[str, Any]:
-        if response_byte_limit is None:
-            response_byte_limit = (
-                budget.audit_response_byte_limit if audit else budget.response_byte_limit
-            )
-        elif type(response_byte_limit) is not int or response_byte_limit < 0:
-            raise ValueError("response_byte_limit must be a non-negative integer")
-        if wire_limit is None:
-            wire_limit = (
-                max(65_536, 2 * response_byte_limit)
-                if audit and budget.configured_audit
-                else 65_536
-            )
-        elif type(wire_limit) is not int or wire_limit < 0:
-            raise ValueError("wire_limit must be a non-negative integer")
+        wire_limit, response_byte_limit = _transport_limits(
+            budget, audit, wire_limit, response_byte_limit, strict=True
+        )
         expected_output = budget.audit_output_limit if audit else budget.output
         effective_auth = auth_mode or "bearer"
         if prepared is None:
@@ -1092,8 +1103,7 @@ class HttpPlatformDualModelClient:
             http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         )
         conn = factory(parsed.hostname, parsed.port, timeout=self._timeout)
-        safe_headers = _safe_extra_headers(extra_headers)
-        headers = dict(safe_headers)
+        headers = _safe_extra_headers(extra_headers)
         headers.update(prepared.extra_headers)
         headers.update(
             {
@@ -1108,71 +1118,17 @@ class HttpPlatformDualModelClient:
         else:
             headers["Authorization"] = f"Bearer {api_key}"
             headers.pop("x-api-key", None)
-        raw_bytes = b""
-        metrics: dict[str, int | str] = {}
-
-        def report(reason: str, usage: dict[str, int | str] | None = None):
-            fields = dict(stage=stage, call_id=call_id, model=model, reason_tag=reason)
-            fields.update(usage or metrics)
-            logger_method = logger.info if reason == "ok" else logger.warning
-            logger_method(
-                "Semantic model response %s", format_diagnostic_fields(fields), extra=fields
-            )
-            return {"reason": reason, "usage": usage or metrics}
-
-        def check_overrun(usage_dict: dict[str, int] | None, *, finish=None, content_bytes=None):
-            reported = extract_usage_metrics(
-                usage_dict,
-                finish_reason=finish,
-                wire_bytes=len(raw_bytes),
-                content_bytes=content_bytes,
-            )
-            if reported.get("completion_tokens", 0) > prepared.max_output_tokens or reported.get(
-                "prompt_tokens", 0
-            ) > len(prepared.body_bytes):
-                raise DualModelCallError(
-                    stage=stage,
-                    code="MODEL_USAGE_OVERRUN",
-                    diagnostic=report("usage_overrun", reported),
-                    message="网关报告的用量超过授权预留",
-                )
-            return reported
-
+        audit_state = _ResponseAudit(
+            stage, call_id, model, prepared.max_output_tokens, len(prepared.body_bytes), protocol
+        )
         try:
             with _protocol_deadline(conn, self._timeout):
                 conn.request("POST", parsed.path, prepared.body_bytes, headers=headers)
                 with conn.getresponse() as response:
                     if response.status != 200:
-                        raise DualModelCallError(
-                            stage=stage,
-                            code="MIGRATION_MODEL_UNREACHABLE"
-                            if response.status == 408 or response.status >= 500
-                            else "MIGRATION_MODEL_HTTP_ERROR",
-                            message=f"Platform model gateway HTTP {response.status} in {stage}",
-                        )
+                        raise _gateway_http_error(stage, response.status)
                     raw_bytes = response.read(wire_limit + 1)
-                    if len(raw_bytes) > wire_limit:
-                        check_overrun(
-                            extract_usage_from_envelope(
-                                protocol, raw_bytes, input_bound=len(prepared.body_bytes)
-                            )
-                        )
-                        if is_policy_refusal_envelope(protocol, raw_bytes):
-                            raise DualModelCallError(
-                                stage=stage,
-                                code="MIGRATION_MODEL_INVALID_RESPONSE",
-                                diagnostic=report("policy_refusal"),
-                                message=f"Platform model gateway refused completion during {stage}",
-                            )
-                        raise DualModelCallError(
-                            capacity_reason="wire_bytes",
-                            diagnostic=report("output_limit:wire_bytes"),
-                            stage=stage,
-                            code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                            message="模型响应体超过允许字节上限",
-                        )
-        except DualModelCallError:
-            raise
+                    audit_state.check_wire(raw_bytes, wire_limit)
         except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
             raise DualModelCallError(
                 stage=stage,
@@ -1188,68 +1144,23 @@ class HttpPlatformDualModelClient:
                 "completion_tokens": decoded.output_tokens,
                 "reasoning_tokens": decoded.reasoning_tokens,
             }
-            metrics = check_overrun(
-                usage,
-                finish=decoded.finish_reason,
-                content_bytes=decoded.content_bytes,
+            audit_state.metrics = audit_state.check_usage(
+                raw_bytes, usage, finish=decoded.finish_reason, content_bytes=decoded.content_bytes
             )
             if decoded.content_bytes > response_byte_limit:
-                raise DualModelCallError(
-                    capacity_reason="response_bytes",
-                    diagnostic=report("output_limit:content_bytes"),
-                    stage=stage,
-                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                    message="模型输出超过允许字节上限",
-                )
+                raise audit_state.limit("response_bytes")
             if decoded.truncated:
-                raise DualModelCallError(
-                    capacity_reason="finish_length",
-                    diagnostic=report("output_limit:finish_reason_length"),
-                    stage=stage,
-                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                    message="模型输出达到长度上限，未采纳不完整结果",
-                )
+                raise audit_state.limit("finish_length")
             reply = _extract_json_object(decoded.raw_text, stage=stage, semantic=True)
-        except DualModelCallError:
-            raise
         except ValueError as exc:
-            check_overrun(
-                extract_usage_from_envelope(
-                    protocol, raw_bytes, input_bound=len(prepared.body_bytes)
-                )
-            )
-            if is_policy_refusal_envelope(protocol, raw_bytes):
-                raise DualModelCallError(
-                    stage=stage,
-                    code="MIGRATION_MODEL_INVALID_RESPONSE",
-                    diagnostic=report("policy_refusal"),
-                    message=f"Platform model gateway refused completion during {stage}",
-                ) from exc
+            audit_state.check_envelope(raw_bytes, cause=exc)
             if is_truncated_envelope(protocol, raw_bytes):
-                raise DualModelCallError(
-                    capacity_reason="finish_length",
-                    diagnostic=report("output_limit:finish_reason_length"),
-                    stage=stage,
-                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                    message="模型输出达到长度上限，未采纳不完整结果",
-                ) from exc
-            raw_text = extract_raw_text_from_envelope(protocol, raw_bytes)
-            raw_text_bytes = safe_utf8_byte_len(raw_text)
+                raise audit_state.limit("finish_length") from exc
+            raw_text_bytes = safe_utf8_byte_len(extract_raw_text_from_envelope(protocol, raw_bytes))
             if raw_text_bytes is not None and raw_text_bytes > response_byte_limit:
-                raise DualModelCallError(
-                    capacity_reason="response_bytes",
-                    diagnostic=report("output_limit:content_bytes"),
-                    stage=stage,
-                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                    message="模型输出超过允许字节上限",
-                ) from exc
-            raise DualModelCallError(
-                stage=stage,
-                code="MIGRATION_MODEL_INVALID_RESPONSE",
-                diagnostic=report("invalid_structure"),
-                message=f"Malformed completion envelope from Platform gateway during {stage}",
-            ) from exc
-        report("ok")
+                raise audit_state.limit("response_bytes") from exc
+            raise audit_state.malformed() from exc
+        audit_state.report("ok")
         return reply
 
     def _chat_completion_json(
@@ -1283,35 +1194,9 @@ class HttpPlatformDualModelClient:
         wire_limit=65_536,
         response_byte_limit=65_536,
     ):
-        metrics = {}
-
-        def report(reason, reported=None):
-            if not semantic:
-                return None
-            usage = metrics if reported is None else reported
-            payload = dict(stage=stage, call_id=call_id, model=model, reason_tag=reason, **usage)
-            log = logger.info if reason == "ok" else logger.warning
-            log("Semantic model response %s", format_diagnostic_fields(payload), extra=payload)
-            return {"reason": reason, "usage": usage}
-
-        def check_usage(usage, *, finish=None, content_bytes=None):
-            reported = extract_usage_metrics(
-                usage,
-                finish_reason=finish,
-                wire_bytes=len(raw_bytes),
-                content_bytes=content_bytes,
-            )
-            if reported.get("completion_tokens", 0) > max_tokens or (
-                semantic and reported.get("prompt_tokens", 0) > len(req_body)
-            ):
-                raise DualModelCallError(
-                    stage=stage,
-                    code="MODEL_USAGE_OVERRUN",
-                    diagnostic=report("usage_overrun", reported),
-                    message="网关报告的用量超过授权预留",
-                )
-            return reported
-
+        audit_state = _ResponseAudit(
+            stage, call_id, model, max_tokens, len(req_body), semantic=semantic
+        )
         endpoint = f"{base_url.rstrip('/')}/chat/completions"
         req = urllib.request.Request(
             endpoint,
@@ -1333,27 +1218,8 @@ class HttpPlatformDualModelClient:
                 )
                 raw_bytes = resp.read(wire_limit + 1) if semantic else resp.read()
                 if semantic:
-                    metrics = extract_usage_metrics(None, wire_bytes=len(raw_bytes))
-                if semantic and len(raw_bytes) > wire_limit:
-                    check_usage(
-                        extract_usage_from_envelope(
-                            "openai_chat", raw_bytes, input_bound=len(req_body)
-                        )
-                    )
-                    if is_policy_refusal_envelope("openai_chat", raw_bytes):
-                        raise DualModelCallError(
-                            stage=stage,
-                            code="MIGRATION_MODEL_INVALID_RESPONSE",
-                            diagnostic=report("policy_refusal"),
-                            message=f"Platform model gateway refused completion during {stage}",
-                        )
-                    raise DualModelCallError(
-                        capacity_reason="wire_bytes",
-                        diagnostic=report("output_limit:wire_bytes"),
-                        stage=stage,
-                        code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                        message="模型响应体超过允许字节上限",
-                    )
+                    audit_state.metrics = extract_usage_metrics(None, wire_bytes=len(raw_bytes))
+                    audit_state.check_wire(raw_bytes, wire_limit)
                 if (
                     content_length
                     and content_length.isascii()
@@ -1373,13 +1239,7 @@ class HttpPlatformDualModelClient:
                 stage=stage, code="MIGRATION_MODEL_INVALID_RESPONSE", message="响应编码无效"
             ) from exc
         except urllib.error.HTTPError as exc:
-            raise DualModelCallError(
-                stage=stage,
-                code="MIGRATION_MODEL_UNREACHABLE"
-                if exc.code == 408 or exc.code >= 500
-                else "MIGRATION_MODEL_HTTP_ERROR",
-                message=f"Platform model gateway HTTP {exc.code} in {stage}",
-            ) from exc
+            raise _gateway_http_error(stage, exc.code) from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise DualModelCallError(
                 stage=stage,
@@ -1390,75 +1250,55 @@ class HttpPlatformDualModelClient:
         try:
             outer = parse_envelope_object(raw_bytes) if semantic else json.loads(raw_resp)
             usage = outer.get("usage") or {}
-            normalized_usage = (
-                extract_usage_from_envelope("openai_chat", raw_bytes, input_bound=len(req_body))
-                if semantic
-                else None
-            )
             if semantic:
-                metrics = check_usage(normalized_usage)
-            choice = outer["choices"][0]
-            finish = choice.get("finish_reason")
+                # Reasoning-only records have no normalized input or output.
+                # check_usage still whitelists their non-negative token counts.
+                usage = (
+                    extract_usage_from_envelope("openai_chat", raw_bytes, input_bound=len(req_body))
+                    or usage
+                )
+            try:
+                choice = outer["choices"][0]
+                finish = choice.get("finish_reason")
+            except (KeyError, TypeError, IndexError, AttributeError):
+                # Usage overruns must take precedence even on malformed choices.
+                if semantic:
+                    audit_state.metrics = audit_state.check_usage(raw_bytes, usage)
+                raise
             limited = finish == "length"
             if not semantic:
                 limited = limited or usage.get("completion_tokens", 0) > max_tokens
             if semantic:
                 message = choice.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
-                content_bytes = None
-                if isinstance(content, str):
-                    try:
-                        content_bytes = len(content.encode("utf-8"))
-                    except UnicodeEncodeError:
-                        content_bytes = None
-                metrics = check_usage(normalized_usage, finish=finish, content_bytes=content_bytes)
-                if is_policy_refusal_envelope("openai_chat", raw_bytes) or (
+                content_bytes = safe_utf8_byte_len(content)
+                audit_state.metrics = audit_state.check_usage(
+                    raw_bytes, usage, finish=finish, content_bytes=content_bytes
+                )
+                if (len(outer["choices"]) == 1 and finish in ("content_filter", "refusal")) or (
                     isinstance(message, dict) and message.get("refusal") is not None
                 ):
                     raise ValueError("Model refused completion")
             if limited:
-                raise DualModelCallError(
-                    capacity_reason="finish_length" if semantic else None,
-                    diagnostic=report(
-                        "output_limit:finish_reason_length"
-                        if finish == "length"
-                        else "output_limit:completion_tokens"
-                    ),
-                    stage=stage,
-                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                    message="模型输出达到长度上限，未采纳不完整结果",
-                )
+                raise audit_state.limit("finish_length")
             if finish not in (None, "stop"):
                 raise ValueError("Incomplete model output")
             if semantic:
                 if content_bytes is None:
                     raise ValueError("Invalid completion content")
                 if content_bytes > response_byte_limit:
-                    raise DualModelCallError(
-                        capacity_reason="content_bytes",
-                        diagnostic=report("output_limit:content_bytes"),
-                        stage=stage,
-                        code="MIGRATION_MODEL_OUTPUT_LIMIT",
-                        message="模型输出超过允许字节上限",
-                    )
+                    raise audit_state.limit("content_bytes")
             else:
                 content = str(choice["message"]["content"])
-        except DualModelCallError:
-            raise
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
-            raise DualModelCallError(
-                stage=stage,
-                code="MIGRATION_MODEL_INVALID_RESPONSE",
-                diagnostic=report("invalid_structure"),
-                message=f"Malformed completion envelope from Platform gateway during {stage}",
-            ) from exc
+            raise audit_state.malformed() from exc
         try:
             reply = _extract_json_object(content, stage=stage, semantic=semantic)
         except DualModelCallError as exc:
-            exc.diagnostic = report("invalid_json")
+            exc.diagnostic = audit_state.report("invalid_json")
             raise
         if semantic:
-            report("ok")
+            audit_state.report("ok")
             return reply
         # Free-text concerns carry no authority. Keep each as a blocking warning,
         # leaving malformed items and all evidence to the strict validators.
@@ -1475,6 +1315,12 @@ class HttpPlatformDualModelClient:
 
     def verify_structured_candidates(self, **kwargs: Any) -> dict[str, Any]:
         return self._chat_completion_json(stage="verify", **kwargs)
+
+
+def _migration_digest(data):
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _normalize_anchor(
@@ -1495,7 +1341,7 @@ def _normalize_anchor(
         end_line = int(raw_item.get("end_line", start_line))
     except (TypeError, ValueError):
         errs.append("Non-integer start_line/end_line anchor")
-        return sec_id, 1, max(1, min(1, max_line)), errs
+        return sec_id, 1, 1, errs
     if max_line > 0 and (start_line < 1 or end_line > max_line or start_line > end_line):
         errs.append(
             f"Anchor [{start_line}, {end_line}] falls outside document lines [1, {max_line}]"
@@ -1507,17 +1353,14 @@ def _normalize_anchor(
     return sec_id, start_line, end_line, errs
 
 
-def _route(item):
-    return validate_statement_route(item)
-
-
-def _canonicalize_narrative_dates(item, lines, *, context=None):
+def _canonicalize_narrative_dates(item, tables, *, context=None):
+    lines = tables.lines
     if not isinstance(item, dict):
         return item
     if not item.get("effective_from") and not item.get("effective_to"):
         return item
     route, valid = validate_statement_route(item)
-    if not valid or route[2] not in ("process", "scenario", "reference", "skip"):
+    if not valid or route[2] not in NARRATIVE_TYPES:
         return item
     start, end = item.get("start_line"), item.get("end_line")
     if not (type(start) is int and type(end) is int and 1 <= start <= end <= len(lines)):
@@ -1538,7 +1381,7 @@ def _canonicalize_narrative_dates(item, lines, *, context=None):
         return item
     if context is not None:
         titles, variants, section_titles = context
-        header = table_header_for_row(lines, start)
+        header = tables.headers.get(start)
         if (
             (route[2] == "reference" and titles)
             or is_clean_overview_boilerplate(lines[start - 1 : end], claim)
@@ -1555,7 +1398,7 @@ def _canonicalize_narrative_dates(item, lines, *, context=None):
             claim,
             next_line=lines[start]["text"] if start < len(lines) else None,
         )
-        or is_property_source_header(table_header_for_row(lines, start))
+        or is_property_source_header(tables.headers.get(start))
         or (
             route[2] == "reference"
             and ("特殊" in original or "特殊" in str(item.get("applicable_scope")))
@@ -1581,29 +1424,33 @@ def _exact_row_diffs(lines, headers, generated, verified):
     if not required:
         return
     for stage, items in (("generate", generated), ("verify", verified)):
-        coverage = defaultdict(list)
+        starts, ends, exact = [], [], {}
         for item in items:
             if not isinstance(item, dict):
                 continue
             start, end = item.get("start_line"), item.get("end_line")
-            if type(start) is int and type(end) is int:
-                for n in range(max(1, start), min(end, len(lines)) + 1):
-                    if n in required:
-                        coverage[n].append(item)
+            if type(start) is int and type(end) is int and start <= end:
+                starts.append(start)
+                ends.append(end)
+                if start == end:
+                    exact[start] = item
+        starts.sort()
+        ends.sort()
         for n, (kind, route) in required.items():
-            matches = coverage[n]
-            if len(matches) == 1:
-                item = matches[0]
-                if (
-                    item.get("start_line") == item.get("end_line") == n
-                    and item.get("start_offset") is None
-                    and item.get("end_offset") is None
-                    and item.get("section_id") == lines[n - 1].get("section_id")
-                    and item.get("summary_claim") == lines[n - 1]["text"]
-                    and validate_statement_route(item, allow_defaults=False) == (route, True)
-                    and (kind != "PROPERTY_SOURCE" or not any(item.get(k) for k in _AUXILIARY))
-                ):
-                    continue
+            # Count closed intervals covering n without expanding every mentioned line.
+            matches = bisect_right(starts, n) - bisect_left(ends, n) if n >= 1 else 0
+            item = exact.get(n)
+            if (
+                matches == 1
+                and item is not None
+                and item.get("start_offset") is None
+                and item.get("end_offset") is None
+                and item.get("section_id") == lines[n - 1].get("section_id")
+                and item.get("summary_claim") == lines[n - 1]["text"]
+                and validate_statement_route(item, allow_defaults=False) == (route, True)
+                and (kind != "PROPERTY_SOURCE" or not any(item.get(k) for k in _AUXILIARY))
+            ):
+                continue
             prefix = "INVALID" if matches else "MISSING"
             yield dict(
                 code=f"{prefix}_{kind}",
@@ -1645,23 +1492,20 @@ def audit_dual_model_outputs(
         if isinstance(s, dict) and s.get("section_id")
     }
     context = (corroborated_titles, variants, section_titles) if wave5 else None
-    generated_payload = dict(generated_payload)
-    if isinstance(generated_payload.get("mentions"), list):
-        generated_payload["mentions"] = [
-            _canonicalize_narrative_dates(item, lines, context=context)
-            for item in generated_payload["mentions"]
-        ]
-    verification_payload = dict(verification_payload)
-    if isinstance(verification_payload.get("verified_mentions"), list):
-        verification_payload["verified_mentions"] = [
-            _canonicalize_narrative_dates(item, lines, context=context)
-            for item in verification_payload["verified_mentions"]
-        ]
+    tables = MarkdownTables(lines)
 
     def _list(payload: dict[str, Any], key: str) -> list[Any]:
         value = payload.get(key)
         return value if isinstance(value, list) else []
 
+    def mentions(payload, key):
+        return [
+            _canonicalize_narrative_dates(item, tables, context=context)
+            for item in _list(payload, key)
+        ]
+
+    proposed = mentions(generated_payload, "mentions")
+    raw_mentions = mentions(verification_payload, "verified_mentions")
     preview_lines = {
         n["start_line"]
         for n in (review_notices if isinstance(review_notices, list) else [])
@@ -1687,20 +1531,19 @@ def audit_dual_model_outputs(
             and 1 <= item["start_line"] <= len(lines)
             and is_clean_navigation_preview_row(
                 lines[item["start_line"] - 1]["text"],
-                table_header_for_row(lines, item["start_line"]),
+                tables.headers.get(item["start_line"]),
             )
         )
 
     verification_diffs: list[dict[str, Any]] = [
         dict(d) for d in _list(verification_payload, "verification_diffs") if isinstance(d, dict)
     ]
-    pending_items: list[dict[str, Any]] = []
-    for raw_pending in [
-        *_list(generated_payload, "pending_verification_items"),
-        *_list(verification_payload, "pending_verification_items"),
-    ]:
-        if isinstance(raw_pending, dict):
-            pending_items.append(dict(raw_pending))
+    pending_items = [
+        dict(item)
+        for payload in (generated_payload, verification_payload)
+        for item in _list(payload, "pending_verification_items")
+        if isinstance(item, dict)
+    ]
 
     # Surface parser warnings (e.g. unclosed code fence) cleanly in diffs when present.
     for pw in parser_warnings:
@@ -1718,54 +1561,48 @@ def audit_dual_model_outputs(
                 }
             )
 
-    raw_candidates = [
-        dict(c) for c in _list(generated_payload, "candidates") if isinstance(c, dict)
-    ]
-    sanitized_candidates: list[dict[str, Any]] = []
-    for idx, cand in enumerate(raw_candidates):
-        sec_id, start_line, end_line, anchor_errs = _normalize_anchor(
-            cand,
+    def checked_anchor(item, diff_id):
+        section, start, end, errors = _normalize_anchor(
+            item,
             lines=lines,
             valid_section_ids=valid_section_ids,
             default_section_id=default_sec,
         )
-        for err in anchor_errs:
+        anchor = dict(section_id=section, start_line=start, end_line=end)
+        for message in errors:
             verification_diffs.append(
-                {
-                    "diff_id": f"diff_cand_anchor_{idx}",
-                    "code": "ANCHOR_LINE_OUT_OF_RANGE",
-                    "severity": "warning",
-                    "section_id": sec_id,
-                    "start_line": start_line,
-                    "end_line": end_line,
-                    "message": err,
-                }
+                dict(
+                    diff_id=diff_id,
+                    code="ANCHOR_LINE_OUT_OF_RANGE",
+                    severity="warning",
+                    **anchor,
+                    message=message,
+                )
             )
+        return anchor, errors
 
-        cand_copy = dict(cand)
-        cand_copy["section_id"] = sec_id
-        cand_copy["start_line"] = start_line
-        cand_copy["end_line"] = end_line
-
-        # Block any unconfirmed or pure-knowledge physical table/column/predicate mapping!
+    physical_fields = ("proposed_table_ref", "proposed_column", "proposed_predicate")
+    raw_candidates = (c for c in _list(generated_payload, "candidates") if isinstance(c, dict))
+    sanitized_candidates: list[dict[str, Any]] = []
+    for idx, cand in enumerate(raw_candidates):
+        anchor, _ = checked_anchor(cand, f"diff_cand_anchor_{idx}")
+        cand_copy = dict(cand, **anchor)
         unconfirmed_refs: list[str] = []
-        for field_key in ("proposed_table_ref", "proposed_column", "proposed_predicate"):
+        for field_key in physical_fields:
             val = cand_copy.get(field_key)
             if isinstance(val, str) and val.strip():
                 if project_type == "knowledge_only" or val.strip().lower() not in lower_source:
                     unconfirmed_refs.append(f"{field_key}={val.strip()}")
 
         if unconfirmed_refs:
-            for k in ("proposed_table_ref", "proposed_column", "proposed_predicate"):
+            for k in physical_fields:
                 cand_copy.pop(k, None)
             cand_copy["physical_mapping_blocked"] = True
             pending_items.append(
                 {
                     "item_id": f"pend_map_{idx}",
                     "kind": "unconfirmed_physical_mapping",
-                    "section_id": sec_id,
-                    "start_line": start_line,
-                    "end_line": end_line,
+                    **anchor,
                     "reason": (
                         "Unconfirmed physical mapping stripped (cannot confirm in source "
                         f"or knowledge_only): {', '.join(unconfirmed_refs)}"
@@ -1777,9 +1614,7 @@ def audit_dual_model_outputs(
                     "diff_id": f"diff_fab_{idx}",
                     "code": "FABRICATED_MAPPING_BLOCKED",
                     "severity": "warning",
-                    "section_id": sec_id,
-                    "start_line": start_line,
-                    "end_line": end_line,
+                    **anchor,
                     "message": (
                         "Blocked unconfirmed physical mapping from candidate snapshot: "
                         f"{', '.join(unconfirmed_refs)}"
@@ -1791,7 +1626,6 @@ def audit_dual_model_outputs(
 
     # Only independent verification can authorize a mention. Missing output is
     # not equivalent to an explicit empty result.
-    raw_mentions = verification_payload.get("verified_mentions")
     required = ("verified_mentions", "verification_diffs", "pending_verification_items")
     if any(not isinstance(verification_payload.get(key), list) for key in required) or (
         verification_payload.get("truncated")
@@ -1808,61 +1642,52 @@ def audit_dual_model_outputs(
                 message="核验响应不完整，不能发布",
             )
         )
-    if not isinstance(raw_mentions, list):
-        raw_mentions = []
 
-    headers = two_column_headers(lines) if wave5 else {}
+    headers = two_column_headers(lines) if wave5 else tables.headers
     if wave5:
-        verification_diffs.extend(
-            _exact_row_diffs(lines, headers, _list(generated_payload, "mentions"), raw_mentions)
-        )
+        verification_diffs.extend(_exact_row_diffs(lines, headers, proposed, raw_mentions))
     generated = defaultdict(list)
-    for mention in _list(generated_payload, "mentions"):
+    for mention in proposed:
         if valid_mention(mention):
             generated[statement_key(mention)].append(mention)
-    checked = Counter(statement_key(m) for m in raw_mentions if valid_mention(m))
-    if Counter({k: len(v) for k, v in generated.items()}) != checked:
+    checked = [(m, statement_key(m) if valid_mention(m) else None) for m in raw_mentions]
+    if {k: len(v) for k, v in generated.items()} != Counter(k for _, k in checked if k is not None):
         verification_diffs.append(
             dict(code="MISSING_STATEMENT", message="独立核验遗漏生成阶段的陈述或改动了原文范围")
         )
+
+    def preserves(original, header, mention, term):
+        return _preserves_mention_qualifiers(
+            original, header, mention, term=term, lines=lines, headers=headers, policy=policy
+        )
+
+    def date(value):
+        return str(value).strip() if value not in (None, "") else None
+
     verified_mentions: list[dict[str, Any]] = []
-    for idx, m_raw in enumerate(raw_mentions):
+    for idx, (m_raw, key) in enumerate(checked):
         if not isinstance(m_raw, dict):
             continue
-        sec_id, start_line, end_line, anchor_errs = _normalize_anchor(
-            m_raw,
-            lines=lines,
-            valid_section_ids=valid_section_ids,
-            default_section_id=default_sec,
-        )
-        for err in anchor_errs:
-            verification_diffs.append(
-                {
-                    "diff_id": f"diff_ment_anchor_{idx}",
-                    "code": "ANCHOR_LINE_OUT_OF_RANGE",
-                    "severity": "warning",
-                    "section_id": sec_id,
-                    "start_line": start_line,
-                    "end_line": end_line,
-                    "message": err,
-                }
-            )
+        anchor, anchor_errs = checked_anchor(m_raw, f"diff_ment_anchor_{idx}")
 
-        if not valid_mention(m_raw):
+        if key is None:
             verification_diffs.append(dict(code="INVALID_MENTION", message="核验提及字段不完整"))
             continue
-        matches = generated.get(statement_key(m_raw))
+        sec_id = anchor["section_id"]
+        start_line, end_line = anchor["start_line"], anchor["end_line"]
+        matches = generated.get(key)
         prior = matches.pop() if matches else None
-        route, valid = _route(m_raw)
-        previous, prior_valid = _route(prior) if prior else (route, True)
+        route, valid = validate_statement_route(m_raw)
+        identical = prior == m_raw
+        previous, prior_valid = (
+            validate_statement_route(prior) if prior and not identical else (route, True)
+        )
         triage, role, statement = route
         if not valid or not prior_valid:
             verification_diffs.append(
                 dict(
                     code="INVALID_STATEMENT_ROUTE",
-                    section_id=sec_id,
-                    start_line=start_line,
-                    end_line=end_line,
+                    **anchor,
                     message="statement_type 无效或与 triage_category、mention_role 不符",
                 )
             )
@@ -1871,23 +1696,16 @@ def audit_dual_model_outputs(
             verification_diffs.append(
                 dict(code="STATEMENT_ROUTE_CHANGED", message="生成与独立核验的陈述分流不一致")
             )
-        eff_from = (
-            str(m_raw["effective_from"]).strip()
-            if m_raw.get("effective_from") not in (None, "")
-            else None
-        )
-        eff_to = (
-            str(m_raw["effective_to"]).strip()
-            if m_raw.get("effective_to") not in (None, "")
-            else None
-        )
+        eff_from = date(m_raw.get("effective_from"))
+        eff_to = date(m_raw.get("effective_to"))
         scope = str(m_raw.get("applicable_scope") or "").strip()
 
+        span_lines = lines[start_line - 1 : end_line] if not anchor_errs else []
         source_note = (
             not anchor_errs
             and not eff_from
             and not eff_to
-            and is_source_note(lines[start_line - 1 : end_line], m_raw["summary_claim"])
+            and is_source_note(span_lines, m_raw["summary_claim"])
         )
         if source_note:
             triage, role, statement = "SKIP_DISTILL", "note", "skip"
@@ -1899,9 +1717,7 @@ def audit_dual_model_outputs(
                     "diff_id": f"diff_temp_{idx}",
                     "code": "TEMPORAL_OR_SCOPE_AMBIGUOUS",
                     "severity": "warning",
-                    "section_id": sec_id,
-                    "start_line": start_line,
-                    "end_line": end_line,
+                    **anchor,
                     "message": (
                         "Discussion or temporal mention lacks unambiguous effective date/scope; "
                         "cannot overwrite active definitions"
@@ -1909,54 +1725,39 @@ def audit_dual_model_outputs(
                 }
             )
 
-        normalized_term = str(m_raw.get("normalized_term") or "").strip()[:256]
-        summary_claim = str(m_raw.get("summary_claim") or "").strip()
+        normalized_term = m_raw["normalized_term"].strip()[:256]
+        summary_claim = m_raw["summary_claim"].strip()
         if not anchor_errs:
-            original = "\n".join(line["text"] for line in lines[start_line - 1 : end_line])
+            original = "\n".join(line["text"] for line in span_lines)
             if start_line == end_line:
                 start, end = m_raw.get("start_offset"), m_raw.get("end_offset")
                 if isinstance(start, int) and isinstance(end, int):
                     original = original[start:end]
+            whole = m_raw.get("start_offset") is None and m_raw.get("end_offset") is None
+            whole_skip = statement == "skip" and whole
+            verbatim = summary_claim == original.strip()
             is_obs, obs_tokens = (
-                (
-                    observed_distribution_for_span(lines, start_line, end_line)
-                    if m_raw.get("start_offset") is None and m_raw.get("end_offset") is None
-                    else (False, frozenset())
-                )
-                if statement == "skip"
-                else (False, frozenset())
+                tables.observed(start_line, end_line) if whole_skip else (False, frozenset())
             )
             verified_preview = False
             verified_provenance = False
             header_text = (
-                table_header_for_row(lines, start_line)
-                if not wave5 or statement == "skip"
-                else None
+                tables.headers.get(start_line) if not wave5 or statement == "skip" else None
             )
-            nonempty_in_span = [
-                index
-                for index in range(start_line, end_line + 1)
-                if lines[index - 1]["text"].strip()
-            ]
             if statement == "skip" and start_line == end_line in preview_lines:
-                verified_preview = (
-                    _is_clean_preview_anchor(m_raw) and summary_claim == original.strip()
-                )
-            if (
-                statement == "skip"
-                and m_raw.get("start_offset") is None
-                and m_raw.get("end_offset") is None
-            ):
+                verified_preview = verbatim and _is_clean_preview_anchor(m_raw)
+            if whole_skip:
+                nonempty_in_span = [
+                    index
+                    for index in range(start_line, end_line + 1)
+                    if lines[index - 1]["text"].strip()
+                ]
                 verified_provenance = (
                     bool(nonempty_in_span)
                     and all(index in prov_lines for index in nonempty_in_span)
-                    and summary_claim == original.strip()
+                    and verbatim
                 )
-            whole_line = (
-                start_line == end_line
-                and m_raw.get("start_offset") is None
-                and m_raw.get("end_offset") is None
-            )
+            whole_line = whole and start_line == end_line
             scope_valid = not scope or not restricted(scope, reference=True)
             title_scope = (
                 whole_line
@@ -1993,7 +1794,7 @@ def audit_dual_model_outputs(
             verified_field_source = (
                 statement == "skip"
                 and whole_line
-                and summary_claim == original.strip()
+                and verbatim
                 and (
                     (
                         is_clean_field_source_row(original, header_text)
@@ -2005,21 +1806,15 @@ def audit_dual_model_outputs(
                 )
             )
             verified_overview = (
-                m_raw.get("start_offset") is None
-                and m_raw.get("end_offset") is None
+                whole
                 and not eff_from
                 and not eff_to
                 and (
                     (
                         statement == "skip"
-                        and is_clean_overview_boilerplate(
-                            lines[start_line - 1 : end_line], summary_claim, policy=policy
-                        )
+                        and is_clean_overview_boilerplate(span_lines, summary_claim, policy=policy)
                     )
-                    or (
-                        statement == "process"
-                        and is_clean_overview_tip(lines[start_line - 1 : end_line], summary_claim)
-                    )
+                    or (statement == "process" and is_clean_overview_tip(span_lines, summary_claim))
                 )
             )
             verified_structure = (
@@ -2030,7 +1825,7 @@ def audit_dual_model_outputs(
                 or verified_variant_boilerplate
             )
             clean_skip_evidence = statement == "skip" and (
-                source_note or verified_structure or (is_obs and summary_claim == original.strip())
+                source_note or verified_structure or (is_obs and verbatim)
             )
             protected_metadata = (
                 verified_field_source or verified_overview or verified_variant_boilerplate
@@ -2070,7 +1865,8 @@ def audit_dual_model_outputs(
                         invalid_metadata = True
                     summary_check = _masked_subject(summary_claim, title, historical=not wave5)
             narrative_invalid = (
-                not source_note
+                statement in NARRATIVE_TYPES
+                and not source_note
                 and not verified_structure
                 and (
                     (
@@ -2080,7 +1876,8 @@ def audit_dual_model_outputs(
                         )
                     )
                     or (
-                        not (is_obs and summary_claim == original.strip())
+                        not (is_obs and verbatim)
+                        and (is_obs or source_check != summary_check or bool(obs_tokens))
                         and narrative_restricted(
                             summary_check,
                             statement_type=statement,
@@ -2090,7 +1887,7 @@ def audit_dual_model_outputs(
                     )
                 )
             )
-            if statement in ("process", "skip", "scenario", "reference") and (
+            if statement in NARRATIVE_TYPES and (
                 narrative_invalid
                 or invalid_metadata
                 or (wave5 and prior and any(prior.get(k) for k in _AUXILIARY))
@@ -2108,54 +1905,33 @@ def audit_dual_model_outputs(
                 verification_diffs.append(
                     dict(
                         code="RESTRICTED_STATEMENT",
-                        section_id=sec_id,
-                        start_line=start_line,
-                        end_line=end_line,
+                        **anchor,
                         message="陈述含限定、例外或未决条件，须核实原文",
                     )
                 )
             term_for_qualifiers = None if statement in NARRATIVE_TYPES else normalized_term
-            prior_term = (
-                None
-                if not prior or previous[2] in NARRATIVE_TYPES
-                else str(prior.get("normalized_term") or "").strip()[:256]
-            )
+            # Matched statement keys already agree on the normalized term.
+            prior_term = None if previous[2] in NARRATIVE_TYPES else normalized_term
             clean_observed = (
                 statement == "skip"
                 and is_obs
-                and summary_claim == original.strip()
+                and verbatim
                 and (not prior or prior["summary_claim"].strip() == original.strip())
                 and not narrative_invalid
             )
+
             if not clean_observed and (
-                not _preserves_mention_qualifiers(
-                    original,
-                    header_text,
-                    m_raw,
-                    term=term_for_qualifiers,
-                    lines=lines,
-                    headers=headers if wave5 else None,
-                    policy=policy,
-                )
+                not preserves(original, header_text, m_raw, term_for_qualifiers)
                 or (
                     prior
-                    and not _preserves_mention_qualifiers(
-                        original,
-                        header_text,
-                        prior,
-                        term=prior_term,
-                        lines=lines,
-                        headers=headers if wave5 else None,
-                        policy=policy,
-                    )
+                    and (not identical or prior_term != term_for_qualifiers)
+                    and not preserves(original, header_text, prior, prior_term)
                 )
             ):
                 verification_diffs.append(
                     dict(
                         code="MISSING_QUALIFIER",
-                        section_id=sec_id,
-                        start_line=start_line,
-                        end_line=end_line,
+                        **anchor,
                         message="遗漏否定、例外或生效条件，请回读原文",
                     )
                 )
@@ -2172,32 +1948,18 @@ def audit_dual_model_outputs(
         unresolved_terms = [
             str(t).strip() for t in (m_raw.get("unresolved_terms") or []) if str(t).strip()
         ]
-        claim_sha = hashlib.sha256(
-            json.dumps(
-                {
-                    "section_id": sec_id,
-                    "start_line": start_line,
-                    "end_line": end_line,
-                    "start_offset": m_raw.get("start_offset"),
-                    "end_offset": m_raw.get("end_offset"),
-                    "normalized_term": normalized_term,
-                    "triage_category": triage,
-                    "summary_claim": summary_claim,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        identity = dict(
+            **anchor,
+            start_offset=m_raw.get("start_offset"),
+            end_offset=m_raw.get("end_offset"),
+            normalized_term=normalized_term,
+            triage_category=triage,
+        )
+        claim_sha = _migration_digest(dict(identity, summary_claim=summary_claim))
 
         verified_mentions.append(
             {
-                "section_id": sec_id,
-                "start_line": start_line,
-                "end_line": end_line,
-                "start_offset": m_raw.get("start_offset"),
-                "end_offset": m_raw.get("end_offset"),
-                "normalized_term": normalized_term,
-                "triage_category": triage,
+                **identity,
                 "mention_role": role,
                 "summary_claim": summary_claim,
                 "unresolved_terms": unresolved_terms,
@@ -2240,10 +2002,6 @@ def audit_dual_model_outputs(
         "candidates": sanitized_candidates,
         "mentions": verified_mentions,
     }
-    manifest_sha256 = hashlib.sha256(
-        json.dumps(manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
     return {
         "final_status": final_status,
         "requires_human_review": True,
@@ -2252,5 +2010,5 @@ def audit_dual_model_outputs(
         "verified_mentions": verified_mentions,
         "verification_diffs": verification_diffs,
         "pending_verification_items": pending_items,
-        "candidate_manifest_sha256": manifest_sha256,
+        "candidate_manifest_sha256": _migration_digest(manifest_payload),
     }

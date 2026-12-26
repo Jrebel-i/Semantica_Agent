@@ -79,6 +79,9 @@ def test_share_is_fixed_and_rechecks_access(chat):
     assert client.get(url + "?project_id=dw_alpha", headers=member).status_code == 404
     assert client.delete(url, headers=member).status_code == 404
     assert client.get(path, headers=member).status_code == 404
+    for title in ("已改名", "企" * 128):
+        assert data(client.patch(path, json={"title": title}))["title"] == title
+        assert data(client.get(url, headers=member)) == snapshot
     events(
         client.post(
             path + "/messages",
@@ -113,10 +116,18 @@ def test_clone_is_private_and_independent(chat):
         release_id=data(client.get(url))["release_id"],
     )
     private = API + "/" + copy["session_id"]
-    assert client.get(private, headers=owner).status_code == 404
+    for target, own, foreign in ((path, owner, member), (private, member, owner)):
+        assert client.get(target, headers=foreign).status_code == 404
+        rejected = client.patch(target, headers=foreign, json={"title": "other"})
+        assert rejected.status_code == 404
+        title = "原始会话" if target == path else "本人副本"
+        assert data(client.patch(target, headers=own, json={"title": title}))["title"] == title
+    renamed = data(client.get(private))
+    assert renamed["shared_summary"] == copy["shared_summary"]
+    assert renamed["title"] == "本人副本" and not renamed["runs"] and not renamed["shares"]
     data(client.delete(url, headers=owner))
     assert client.post(clone, json=config).status_code == 404
-    assert data(client.get(private)) == copy
+    assert data(client.get(private)) == renamed
 
     def check_copy(req):
         assert req.user_id == "peer" and not req.attachments and not req.skills
@@ -172,6 +183,12 @@ def test_preview_scope_safety_and_reverification(chat):
     peer = _seed_user(chat[1], user_id="peer", username="peer", role_id="admin")
     assert client.post(preview, json=body, headers=peer).status_code == 404
     assert client.post(preview + "?project_id=dw_alpha", json=body).status_code == 404
+    headers = {"X-Semantica-Project": "kb_gamma"}
+    for query in ("kb_gamma", " kb_gamma ", " "):
+        response = client.post(preview, params={"project_id": query}, headers=headers, json=body)
+        assert data(response)["preview_digest"] == share["preview_digest"]
+    conflict = client.post(preview + "?project_id=dw_alpha", headers=headers, json=body)
+    assert conflict.status_code == 400 and conflict.json()["code"] == "PROJECT_CONTEXT_CONFLICT"
     assert client.post(preview, json=dict(body, question_summary="自行填写")).status_code == 422
     assert (
         client.patch(path, json={"share": dict(share, question_summary="自行填写")}).status_code
@@ -188,6 +205,7 @@ def test_preview_scope_safety_and_reverification(chat):
     for fields in (
         dict(display_name="SELECT id FROM orders"),
         dict(display_name="https://example.org"),
+        *(dict(display_name=f"{key}：甲") for key in ("姓名", "工号", "账号", "客户编号")),
         dict(release_id="other"),
         dict(limitations=["分母为零" * 150]),
         dict(zone="A"),
@@ -406,6 +424,29 @@ def test_multi_ref_clarification_preserves_all_selected_restrictions(chat):
     preview = data(client.post(path + "/share-preview", json={"message_id": share["message_id"]}))
     assert "分母为零时不返回数值" in preview["answer_summary"]
     assert "暂不可取数" not in preview["answer_summary"]
+    # Both projections must identify exactly the same option and evidence. A mismatched
+    # event could otherwise silently replace the selected metric's restrictions.
+    with Session(client.app.state.engine) as db:
+        run = db.scalar(select(ChatRun))
+        card = run.clarification
+        event_key = (run.run_id, 4)
+        event = db.get(ChatEvent, event_key).payload
+    confirm = dict(share, preview_digest=preview["preview_digest"])
+    for source in (card, event):
+        first = source["options"][0]
+        other = dict(first, evidence_ref="metric:c")
+        for options in ([other], [first, other], [None, first], [], None):
+            with Session(client.app.state.engine) as db, db.begin():
+                run = db.scalar(select(ChatRun))
+                changed = dict(source, options=options)
+                run.clarification = changed if source is card else card
+                db.get(ChatEvent, event_key).payload = changed if source is event else event
+            res = client.post(path + "/share-preview", json={"message_id": share["message_id"]})
+            assert res.status_code == 422 and res.json()["code"] == "CHAT_SHARE_UNSAFE"
+            assert client.patch(path, json={"share": confirm}).status_code == 409
+    assert not data(client.get(path))["shares"]
+    with Session(client.app.state.engine) as db, db.begin():
+        db.get(ChatEvent, event_key).payload = event
     # Missing or incomplete persisted clarification cards and invisible selected_refs fail closed.
     for broken_card in (
         None,
@@ -439,18 +480,30 @@ def test_redacted_dependency_invalidates_preview_without_hiding_parent(chat, mon
     )
     body = {"message_id": share["message_id"]}
     preview = data(client.post(path + "/share-preview", json=body))
-    monkeypatch.setattr(
-        views, "_runtime_blocks", lambda *args, **kwargs: {"metric:dependency": ["已撤回"]}
-    )
-    parent = data(client.get(path))["runs"][0]["events"][2]["data"]["citations"][1]
-    assert parent["ref"] == "metric:orders" and "detail" not in parent
-    assert not {"share_redacted", "detail_refs", "share_detail_refs"} & parent.keys()
-    response = client.patch(
-        path, json={"share": dict(share, preview_digest=preview["preview_digest"])}
-    )
-    assert response.status_code == 409 and response.json()["code"] == "CHAT_SHARE_PREVIEW_STALE"
-    assert client.post(path + "/share-preview", json=body).json()["code"] == "CHAT_SHARE_UNSAFE"
-    assert data(client.get(path))["shares"] == []
+    dependency, other = "metric:dependency", "metric:other"
+    for blocked in ({other}, {dependency, other}, {dependency}, set()):
+        causes = dict.fromkeys(blocked, ["已撤回"])
+        monkeypatch.setattr(views, "_runtime_blocks", lambda *a, entries=causes, **kw: entries)
+        run = data(client.get(path))["runs"][0]
+        hit = run["events"][2]["data"]
+        replay = path + "/runs/" + run["run_id"] + "/events?after=2"
+        assert events(client.get(replay))[0] == hit
+        parent = hit["citations"][1]
+        assert parent["ref"] == "metric:orders"
+        assert not {"share_redacted", "detail_refs", "share_detail_refs"} & parent.keys()
+        candidate = client.post(path + "/share-preview", json=body)
+        if dependency in blocked:
+            assert "detail" not in parent and parent["excerpt"] == parent["ref"]
+            assert candidate.json()["code"] == "CHAT_SHARE_UNSAFE"
+            update = dict(share, preview_digest=preview["preview_digest"])
+            response = client.patch(path, json={"share": update})
+            assert (
+                response.status_code == 409
+                and response.json()["code"] == "CHAT_SHARE_PREVIEW_STALE"
+            )
+        else:
+            assert parent["detail"] == "私密详情" and data(candidate) == preview
+        assert data(client.get(path))["shares"] == []
 
 
 def test_physical_plan_marker_blocks_business_looking_question(chat):
@@ -467,7 +520,7 @@ def test_physical_plan_marker_blocks_business_looking_question(chat):
 
 
 def test_expired_and_disabled_owner(chat, monkeypatch):
-    from datetime import datetime
+    from datetime import datetime, timedelta
 
     from sqlalchemy import select
     from sqlalchemy.orm import Session
@@ -482,10 +535,14 @@ def test_expired_and_disabled_owner(chat, monkeypatch):
     response = client.get(url, headers=peer)
     expiry = datetime.fromisoformat(data(response)["expires_at"])
     assert response.headers["cache-control"] == "no-store"
+    for offset in (-1000, -1, 0, 1, 1000):
+        with monkeypatch.context() as context:
+            instant = expiry + timedelta(microseconds=offset)
+            context.setattr(shares, "_utc_now", lambda when=instant: when)
+            assert bool(data(client.get(path))["shares"]) == (offset < 0)
+            assert client.get(url, headers=peer).status_code == (200 if offset < 0 else 404)
     with monkeypatch.context() as context:
         context.setattr(shares, "_utc_now", lambda: expiry)
-        assert not data(client.get(path))["shares"]
-        assert client.get(url, headers=peer).status_code == 404
         assert (
             client.post(
                 url + "/clone",

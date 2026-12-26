@@ -155,7 +155,7 @@ it('restores unsaved edits and filters across channel changes and blocks stale a
   await user.click(screen.getByText('核对旧版人工稿'));
   expect(screen.getByText(/name: a1 changed/)).toBeVisible();
 });
-it('compares regeneration before adoption, never approves and can reset the initial draft',async()=>{
+it.each(['prev', 'review_2', 'p-42'])('only adopts the server preview %s and resets without approval',async previewId=>{
   const writes:unknown[]=[];
   let rev=1;
   const {user}=await start((path,body)=>{
@@ -163,7 +163,7 @@ it('compares regeneration before adoption, never approves and can reset the init
     if(path==='items/a') return reply(proposal('a','correction',rev));
     if(!body) return reply(null);
     writes.push([path,body]);
-    if(path.endsWith('re-reason')) return reply({revision:1,status:'ready',preview_id:'prev',
+    if(path.endsWith('re-reason')) return reply({revision:1,status:'ready',preview_id:previewId,
       draft:{expected_revision:1,files:[{file_path:'ontology/a.ontology.yaml',operation:'update',yaml_content:'name: revised'}],evidence_refs:['doc:2']}});
     return reply(proposal('a','correction',++rev));
   });
@@ -181,7 +181,7 @@ it('compares regeneration before adoption, never approves and can reset the init
   await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3'));
   expect(writes).toEqual([
     ['items/a/re-reason',{expected_revision:1,expert_hint:'核对口径'}],
-    ['items/a/draft',{preview_id:'prev',expected_revision:1}],
+    ['items/a/draft',{preview_id:previewId,expected_revision:1}],
     ['items/a/reset-draft',{expected_revision:2}],
   ]);
 });
@@ -222,6 +222,31 @@ it.each([
   expect(await screen.findByText('交付进度 · '+label)).toBeVisible();
   expect(screen.queryByText(/仅交付管理清单/)).toBeNull();
   expect(screen.queryByLabelText('已审阅整份修订，加入批量')).toBeNull();
+});
+it.each(['review-head','merged-head'])('clears failed delivery on refresh after a successful retry at %s',async buildCommit=>{
+  const item={...proposal('a'),status:'approved',committed_sha:'review-head',commit_status:'committed'};
+  let delivery:components['schemas']['RevisionDelivery']={
+    state:'failed',job_id:'failed-job',failure:'INDEX_FAILED',effective:false,
+    build_commit:buildCommit,current_commit:'old-head',current_release:'old-release',
+  };
+  const {user}=await start(path=>{
+    if(path.startsWith('items?')) return reply({items:[item],total:1});
+    return path==='items/a'?reply({...item,delivery}):reply(null,404);
+  });
+  const failed=await screen.findByRole('region',{name:'交付进度'});
+  expect(failed).toHaveTextContent('交付进度 · 构建失败');
+  expect(failed).toHaveTextContent('failed-job INDEX_FAILED');
+  expect(failed).toHaveTextContent('当前发布 · old-release old-head');
+
+  delivery={...delivery,state:'succeeded',job_id:'retry-job',failure:null,effective:true,
+    current_commit:buildCommit,current_release:'retry-release'};
+  await user.click(within(failed).getByRole('button',{name:'刷新交付状态'}));
+  expect(await screen.findByText('交付进度 · 已生效')).toBeVisible();
+  const active=screen.getByRole('region',{name:'交付进度'});
+  expect(active).toHaveTextContent('Git 提交 · review-head');
+  expect(active).toHaveTextContent('构建 · succeeded retry-job');
+  expect(active).toHaveTextContent('当前发布 · retry-release '+buildCommit);
+  expect(active).not.toHaveTextContent(/INDEX_FAILED|failed-job|old-release|构建失败/);
 });
 it('opens a gap under the question and keeps the same draft through wide and compact views',async()=>{
   const gap={channel:'gaps',item_id:'g1',proposal_id:'a',question:'如何计算订单',status:'RESOLVED',trigger_count:2,elapsed_ms:0};
@@ -423,12 +448,10 @@ it('reads the frozen file in both modes for a historical revision with the same 
 it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('跨篇归并沿用 %s 的人工稿修订，预览不落稿',async source=>{
   const item={...proposal('a',source,3),pending_items:[{item_id:'pending',description:'确认范围',status:'UNRESOLVED'}],
     conflicts:[{conflict_id:'c',status:'open',side_a:{source_ref:'a',claim:'包含'},side_b:{source_ref:'b',claim:'排除'}}]};
-  const writes:unknown[]=[];
-  const {user}=await start((path,body)=>{
+  const {user}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[item],total:1});
     if(path==='items/a') return reply(item);
     if(path==='synthesis-tasks/preview'){
-      writes.push(body);
       return reply({target_count:0,target_documents:0,evidence_documents:5,targets:[]});
     }
     if(path==='items/a/re-reason') return reply({revision:3,preview_id:'synth_a',status:'ready',
@@ -440,12 +463,14 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
   await user.type(screen.getByLabelText('指定概念'),'订单');
   await user.click(screen.getByText('预览范围'));
   expect(await screen.findByText('范围内没有可迁移的概念')).toBeVisible();
-  expect(writes).toEqual([{mode:'selected',proposal_id:'a',expected_revision:3,target:'订单'}]);
   await user.keyboard('{Escape}');
   expect(await screen.findByText('name: 归并结果')).toBeVisible();
   expect(screen.getByText(/doc2.*v2.*2–4/)).toBeVisible();
   expect(screen.getByText('冲突 1 · 待核实 1')).toBeVisible();
   expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3');
+  const writes=vi.mocked(fetch).mock.calls.filter(([,init])=>(init?.method ?? 'GET')!=='GET');
+  expect(writes).toEqual([[root+'synthesis-tasks/preview',expect.objectContaining({method:'POST'})]]);
+  expect(JSON.parse(String(writes[0][1]?.body))).toEqual({mode:'selected',proposal_id:'a',expected_revision:3,target:'订单'});
 });
 it('跨篇依据未完成时，单条和批量批准均不可用',async()=>{
   const item={...proposal('a','migration'),synthesis_blocked:true};

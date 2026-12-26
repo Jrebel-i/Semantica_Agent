@@ -53,7 +53,7 @@ def _investigate(engine, settings, job, row):
 
 def _draft(db, job, row, result):
     project = project_lock(db, job.project_id, job.user_id, "ask:chat")
-    actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
+    actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id)
     check_scan_sources(db, row)
     if job.payload.get("retry") or row.channel in {"conversation", "coldstart"}:
         require_permission(actor, "distill:manage", project_id=job.project_id)
@@ -83,7 +83,9 @@ def execute_feedback(engine, settings, job):
         db.expunge(initial)
     try:
         with Session(engine) as db:
-            actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
+            actor = resolve_job_actor(
+                db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
+            )
             require_permission(actor, "ask:chat", project_id=job.project_id)
             check_scan_sources(db, initial)
             if job.payload.get("retry") or initial.channel in {"conversation", "coldstart"}:
@@ -169,7 +171,9 @@ def execute_feedback(engine, settings, job):
         db.flush()
         if result.status == "RESOLVED" and created_proposal_id and preload_ok:
             project = db.get(Project, job.project_id)
-            actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
+            actor = resolve_job_actor(
+                db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
+            )
             _maybe_auto_approve_in_session(
                 db,
                 project=project,

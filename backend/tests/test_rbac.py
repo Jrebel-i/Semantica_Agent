@@ -4,68 +4,18 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from identity_helpers import login_admin, seed_admin, seed_user_headers
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
 from semantica_agent.modules.iam.permissions import ALL_PERMISSIONS
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
 from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 
-
-def _create_user_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    display_name: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sess_id = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=display_name,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("ValidPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sess_id,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    jwt_tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sess_id,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {jwt_tok}"}
+_create_user_headers = partial(seed_user_headers, password="ValidPass!2026")
 
 
 def test_grant_conflict_preserves_concurrently_added_project(migrated_settings_factory):
@@ -179,16 +129,7 @@ def test_nine_permissions_matrix_and_role_membership_intersection(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, _ = migrated_settings_factory()
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    admin_res = seed_admin(settings)
 
     maint_headers = _create_user_headers(
         settings,
@@ -213,12 +154,7 @@ def test_nine_permissions_matrix_and_role_membership_intersection(
     )
 
     with TestClient(create_app(settings)) as client:
-        login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert login.status_code == 200
-        admin_headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+        admin_headers = login_admin(client)
 
         # Create two isolated projects; maint_a only manages proj_alpha with role `maintainer`.
         assert (
@@ -319,16 +255,7 @@ def test_role_protection_escalation_guards_concurrent_members_and_instant_revoca
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, db_path = migrated_settings_factory()
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    admin_res = seed_admin(settings)
 
     maint_headers = _create_user_headers(
         settings,
@@ -346,11 +273,7 @@ def test_role_protection_escalation_guards_concurrent_members_and_instant_revoca
     )
 
     with TestClient(create_app(settings)) as client:
-        login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        admin_headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+        admin_headers = login_admin(client)
 
         # Built-in `admin` role cannot strip `admin:platform` or be disabled; custom role works.
         assert (

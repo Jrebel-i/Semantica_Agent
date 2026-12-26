@@ -13,6 +13,7 @@ export function GrantConfirmation({ review, busy, close, confirm, deny }: {
   deny: (response: { httpStatus: number; requestId: string | null }) => boolean;
 }) {
   const { user, roleId, projectIds, revoke } = review;
+  const selected = new Set(projectIds);
   const [previous, setPrevious] = useState<Map<string, string> | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -55,8 +56,8 @@ export function GrantConfirmation({ review, busy, close, confirm, deny }: {
       <p>{revoke ? '撤销后旧会话立即失效。重授须重新选择项目和角色，成员需重新登录。' :
         '以下项目角色将统一替换，未勾选的原项目将移除。只调整一个项目请返回「项目成员」。批准后请成员重新登录。'}</p>
       {error ? <p role="alert">{error}</p> : !previous ? <p role="status">正在核对项目角色…</p> :
-        <ul className="divide-y divide-[var(--line)]">{Array.from(new Set([...previous.keys(), ...projectIds]), id =>
-          <li key={id} className="py-2">{id} · {previous.get(id) ?? '未加入'} → {projectIds.includes(id) ? roleId : '移除'}</li>)}</ul>}
+        <ul className="divide-y divide-[var(--line)]">{Array.from(new Set([...previous.keys(), ...selected]), id =>
+          <li key={id} className="py-2">{id} · {previous.get(id) ?? '未加入'} → {selected.has(id) ? roleId : '移除'}</li>)}</ul>}
       <div className="flex flex-wrap justify-end gap-3">
         <button data-initial-focus disabled={busy} onClick={close}>取消</button>
         {previous && <button disabled={busy} className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white" onClick={()=>confirm(Object.fromEntries(previous))}>

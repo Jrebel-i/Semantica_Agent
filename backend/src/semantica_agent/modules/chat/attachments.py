@@ -20,9 +20,10 @@ from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.modules.workspace.models import PersonalSkill
 from semantica_agent.modules.workspace.packaging import normalize_skill_relpath
 
-from .pi_runner import turn_files
+from .pi_runner import context_sha256, turn_files
 
 MAX_FILE = 256 * 1024
+_CONTROLS = bytes(c for c in range(32) if c not in b"\r\n\t")
 
 
 class Draft(Base):
@@ -52,24 +53,15 @@ class Drafts(BaseModel):
 
 
 def invalid():
-    return AppError(
-        status_code=422, code="CHAT_ATTACHMENT_INVALID", message="附件格式、内容或名称不支持"
-    )
+    return AppError.invalid("CHAT_ATTACHMENT_INVALID", "附件格式、内容或名称不支持")
 
 
 def missing():
-    return AppError(
-        status_code=404, code="CHAT_ATTACHMENT_NOT_FOUND", message="本会话中不存在该附件"
-    )
-
-
-def active(chat):
-    if chat.lifecycle != "active":
-        raise AppError(status_code=409, code="CHAT_ARCHIVED", message="请先恢复会话")
+    return AppError.not_found("CHAT_ATTACHMENT_NOT_FOUND", "本会话中不存在该附件")
 
 
 def create(db, chat, name, content):
-    active(chat)
+    chat.require_active()
     if (
         not name
         or len(name) > 128
@@ -112,9 +104,7 @@ def require_vision(pool, config):
         if runner.agent_id == config.agent_runner and config.model_id in runner.selected_model_ids:
             if any(m.model_id == config.model_id and m.vision_supported for m in runner.models):
                 return
-    raise AppError(
-        status_code=422, code="CHAT_VISION_REQUIRED", message="请切换到支持图片的模型或移除图片"
-    )
+    raise AppError.invalid("CHAT_VISION_REQUIRED", "请切换到支持图片的模型或移除图片")
 
 
 def _png(blob):
@@ -189,7 +179,8 @@ def validated(name, content):
         text = content.decode("utf-8-sig")
     except UnicodeError:
         raise invalid() from None
-    if not text.strip() or any(ord(c) < 32 and c not in "\t\n\r" for c in text):
+    # UTF-8 multibyte sequences cannot contain an ASCII control byte.
+    if not text or text.isspace() or any(c in content for c in _CONTROLS):
         raise invalid()
     return media, content
 
@@ -224,16 +215,25 @@ def _skill_files(skill):
             raise ValueError
         return files
     except (ValueError, TypeError, KeyError, AttributeError):
-        raise AppError(
-            status_code=422,
-            code="CHAT_SKILL_INCOMPLETE",
-            message="请重新上传完整的 UTF-8 文本技能包",
+        raise AppError.invalid(
+            "CHAT_SKILL_INCOMPLETE", "请重新上传完整的 UTF-8 文本技能包"
         ) from None
 
 
-def consume(db, chat, actor, pool, payload):
-    from .sandbox import context_sha256
+def turn_metadata(files, skills, *, digests=False):
+    """Only the persisted manifest carries digests. Neither view contains file bodies."""
+    file_keys = ("attachment_id", "filename", "media_type", "size_bytes")
+    skill_keys = ("skill_id", "name", "version")
+    if digests:
+        file_keys += ("sha256",)
+        skill_keys += ("content_sha256",)
+    return dict(
+        attachments=[{k: row[k] for k in file_keys} for row in files],
+        skills=[{k: row[k] for k in skill_keys} for row in skills],
+    )
 
+
+def consume(db, chat, actor, pool, payload):
     ids = payload.attachments
     selected = payload.active_personal_skill_ids
     if len(ids) != len(set(ids)) or len(selected) != len(set(selected)):
@@ -242,14 +242,17 @@ def consume(db, chat, actor, pool, payload):
     if expected is not None and set(expected) != set(selected):
         raise invalid()
     attachments = []
-    skills = []
-    for aid in ids:
-        draft = db.scalar(
+    drafts = {}
+    if ids:
+        rows = db.scalars(
             select(Draft)
-            .where(Draft.session_id == chat.session_id, Draft.attachment_id == aid)
+            .where(Draft.session_id == chat.session_id, Draft.attachment_id.in_(ids))
+            .order_by(Draft.attachment_id)
             .with_for_update()
         )
-        if not draft:
+        drafts = {row.attachment_id: row for row in rows}
+    for aid in ids:
+        if not (draft := drafts.get(aid)):
             raise missing()
         if draft.media_type == "image/png":
             require_vision(pool, payload)
@@ -265,43 +268,46 @@ def consume(db, chat, actor, pool, payload):
             )
         )
         db.delete(draft)
+    skills = load_skills(db, chat, actor, selected, expected, attachments)
+    manifest = dict(
+        sha256=context_sha256(attachments, skills),
+        **turn_metadata(attachments, skills, digests=True),
+    )
+    return tuple(attachments), skills, manifest
+
+
+def load_skills(db, chat, actor, selected, expected, attachments=()):
+    """Lock and check selected versions before fetching their contents, including on resume."""
+    if not selected and not attachments:
+        return ()
+    skills = []
     if selected:
         require_permission(actor, "personal:workspace")
-        rows = db.execute(
-            select(PersonalSkill.skill_id, PersonalSkill.version, PersonalSkill.total_size_bytes)
+        selected_skills = (
+            select(PersonalSkill)
             .where(
                 PersonalSkill.owner_user_id == chat.owner_user_id,
                 PersonalSkill.enabled.is_(True),
                 PersonalSkill.skill_id.in_(selected),
             )
             .order_by(PersonalSkill.skill_id)
-            .with_for_update()
+        )
+        rows = db.execute(
+            selected_skills.with_only_columns(
+                PersonalSkill.skill_id, PersonalSkill.version, PersonalSkill.total_size_bytes
+            ).with_for_update()
         ).all()
         if len(rows) != len(selected):
-            raise AppError(
-                status_code=404, code="CHAT_SKILL_NOT_FOUND", message="本人已启用技能中不存在该项"
-            )
+            raise AppError.not_found("CHAT_SKILL_NOT_FOUND", "本人已启用技能中不存在该项")
         if sum(skill.total_size_bytes for skill in rows) > MAX_FILE:
             raise AppError(
                 status_code=413, code="CHAT_SKILL_LIMIT", message="技能合计不能超过 256 KiB"
             )
         if expected is not None and any(expected[s.skill_id] != s.version for s in rows):
-            raise AppError(
-                status_code=409, code="CHAT_SKILL_CHANGED", message="技能版本已变化，请重新选择"
-            )
-        owned = db.scalars(
-            select(PersonalSkill)
-            .where(
-                PersonalSkill.owner_user_id == chat.owner_user_id,
-                PersonalSkill.skill_id.in_(selected),
-                PersonalSkill.enabled.is_(True),
-            )
-            .order_by(PersonalSkill.skill_id)
-        ).all()
+            raise AppError.conflict("CHAT_SKILL_CHANGED", "技能版本已变化，请重新选择")
+        owned = db.scalars(selected_skills).all()
         if [(s.skill_id, s.version) for s in owned] != [(s.skill_id, s.version) for s in rows]:
-            raise AppError(
-                status_code=409, code="CHAT_SKILL_CHANGED", message="技能版本已变化，请重新选择"
-            )
+            raise AppError.conflict("CHAT_SKILL_CHANGED", "技能版本已变化，请重新选择")
         for skill in owned:
             skills.append(
                 dict(
@@ -315,20 +321,8 @@ def consume(db, chat, actor, pool, payload):
     try:
         turn_files(attachments, skills)
     except (KeyError, ValueError, TypeError):
-        raise AppError(
-            status_code=422, code="CHAT_INPUT_INVALID", message="附件或技能包无法安全装配"
-        ) from None
-    manifest = dict(
-        sha256=context_sha256(attachments, skills),
-        attachments=[
-            {k: row[k] for k in ("attachment_id", "filename", "media_type", "size_bytes", "sha256")}
-            for row in attachments
-        ],
-        skills=[
-            {k: row[k] for k in ("skill_id", "name", "version", "content_sha256")} for row in skills
-        ],
-    )
-    return tuple(attachments), tuple(skills), manifest
+        raise AppError.invalid("CHAT_INPUT_INVALID", "附件或技能包无法安全装配") from None
+    return tuple(skills)
 
 
 class UploadRoute(APIRoute):

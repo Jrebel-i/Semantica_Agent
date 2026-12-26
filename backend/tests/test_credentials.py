@@ -5,16 +5,17 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from identity_helpers import login_admin, seed_admin
+from identity_helpers import seed_user_headers as _seed_user_headers
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_db_engine, create_session_factory
+from semantica_agent.db.engine import create_db_engine
 from semantica_agent.modules.credentials.crypto import (
     derive_kek,
     derive_signed_link_subkey,
@@ -26,59 +27,6 @@ from semantica_agent.modules.credentials.usecases import (
     PURPOSE_USER_LITELLM_SK,
     resolve_credential_secret,
 )
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
-
-
-def _seed_user_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    display_name: str,
-    role_id: str = "user",
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=display_name,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    token = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {token}"}
 
 
 def test_four_credential_classes_isolation_no_fallback_and_validation(
@@ -95,16 +43,7 @@ def test_four_credential_classes_isolation_no_fallback_and_validation(
             ),
         }
     )
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    admin_res = seed_admin(settings)
 
     user_a_headers = _seed_user_headers(
         settings, user_id="usr_cred_a", username="alice", display_name="艾丽斯"
@@ -114,12 +53,7 @@ def test_four_credential_classes_isolation_no_fallback_and_validation(
     )
 
     with TestClient(create_app(settings)) as client:
-        login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert login.status_code == 200
-        admin_headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+        admin_headers = login_admin(client)
 
         # Create one warehouse and one knowledge_only project.
         assert (
@@ -342,16 +276,7 @@ def test_aead_tampering_cross_owner_swap_rotation_resumption_and_zero_plaintext(
         "kek-material-version-one-111", "v1"
     )
 
-    engine = create_db_engine(v1_settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    seed_admin(v1_settings)
 
     user_a = _seed_user_headers(
         v1_settings, user_id="usr_swap_a", username="swapa", display_name="用户甲"
@@ -368,11 +293,7 @@ def test_aead_tampering_cross_owner_swap_rotation_resumption_and_zero_plaintext(
     ]
 
     with TestClient(create_app(v1_settings)) as client:
-        admin_tok = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        ).json()["data"]["access_token"]
-        admin_h = {"Authorization": f"Bearer {admin_tok}"}
+        admin_h = login_admin(client)
 
         assert (
             client.put(
@@ -520,23 +441,34 @@ def test_aead_tampering_cross_owner_swap_rotation_resumption_and_zero_plaintext(
         }
     )
     with TestClient(create_app(dual_kek_settings)) as rot_client:
-        admin_tok = rot_client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        ).json()["data"]["access_token"]
-        admin_h = {"Authorization": f"Bearer {admin_tok}"}
+        admin_h = login_admin(rot_client)
 
-        part1 = rot_client.post(
-            "/api/v1/admin/credentials/rotate",
-            headers=admin_h,
-            json={"target_key_version": "v2", "max_items": 2},
-        )
+        from sqlalchemy import event
+
+        from semantica_agent.modules.credentials.models import Credential
+
+        loaded = 0
+
+        def count_load(row, context):
+            nonlocal loaded
+            loaded += 1
+
+        event.listen(Credential, "load", count_load)
+        try:
+            part1 = rot_client.post(
+                "/api/v1/admin/credentials/rotate",
+                headers=admin_h,
+                json={"target_key_version": "v2", "max_items": 2},
+            )
+        finally:
+            event.remove(Credential, "load", count_load)
         assert part1.status_code == 200
         d1 = part1.json()["data"]
         assert d1["status"] == "interrupted"
         assert d1["total_count"] == 4
         assert d1["rotated_count"] == 2
         assert d1["remaining_count"] == 2
+        assert loaded == d1["verified_count"] == d1["rotated_count"]
         run_id = d1["run_id"]
 
         # Mid-rotation: BOTH v1 and v2 rows decrypt cleanly without disruption!

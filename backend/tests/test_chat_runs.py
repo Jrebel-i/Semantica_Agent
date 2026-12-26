@@ -1,12 +1,16 @@
 """Exercise persisted chat through the authenticated API, with a local pi transport."""
 
 import json
+from itertools import pairwise, product
 
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from test_build_incremental import execute, submit
 from test_chat_sessions import API, KB, data
 from test_chat_sessions import chat as chat
 from test_document_migration import _FakeDualModelClient
-from test_document_snapshots import publish_version
+from test_document_snapshots import publish_version, put_migration_models
 from test_zone_b_publication import warehouse as warehouse
 
 
@@ -38,19 +42,7 @@ def setup(chat):
     client, settings = chat
     from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
 
-    data(
-        client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                base_url="https://litellm-gateway.internal.corp/v1",
-                api_key=PLAT_LITELLM_SECRET,
-                secret_action="replace",
-                default_distill_model="qwen-plus",
-                default_verify_model="qwen-max",
-                expected_version=1,
-            ),
-        )
-    )
+    data(put_migration_models(client, api_key=PLAT_LITELLM_SECRET))
     publish(client, settings)
     runtime = Pi()
     client.app.state.chat_sandbox = runtime
@@ -90,7 +82,10 @@ def test_persist_before_push_and_replay_only_new_frames(chat):
     assert frames[2]["citations"][0]["release_id"] == pi.requests[0].release_id
     assert "有效订单" in frames[2]["citations"][0]["detail"]
     assert frames[3]["delta"] + frames[4]["delta"] == "已出票且非测试单。"
-    assert events(client.get(path + "/runs/" + run["run_id"] + "/events?after=3")) == frames[3:]
+    replay = path + "/runs/" + run["run_id"] + "/events"
+    for cursor in range(len(frames) + 1):
+        assert events(client.get(replay, params={"after": cursor})) == frames[cursor:]
+    assert client.get(replay, params={"after": len(frames) + 1}).status_code == 409
     assert events(client.post(path + "/messages", json=BODY)) == frames
     assert len(pi.requests) == 1
 
@@ -179,6 +174,119 @@ def test_never_stream_split_sql_or_unretrieved_output(chat):
     assert "message.delta" not in result.text and "private_table" not in client.get(path).text
 
 
+def test_word_boundaries_do_not_depend_on_runner_chunks(chat):
+    client, pi, path = setup(chat)
+    text = "指标 SELECTION 与 updated_at。"
+
+    def answer(req, chunks):
+        yield {"type": "ready"}
+        yield {"type": "search"}
+        for part in chunks:
+            yield {"type": "text", "text": part}
+        yield {"type": "completed"}
+
+    for i, parts in enumerate(([text], ["指标 SELECT", "ION 与 update", "d_at。"], list(text))):
+        pi.stream = lambda req, chunks=parts: answer(req, chunks)
+        response = client.post(path + "/messages", json=dict(BODY, client_request_id=str(i)))
+        frames = events(response)
+        assert "run.completed" in response.text, frames[-1]
+        assert "".join(frame.get("delta", "") for frame in frames) == text
+        replay = path + "/runs/" + frames[0]["run_id"] + "/events"
+        assert events(client.get(replay)) == frames
+
+
+def test_split_unvalidated_words_never_reach_text():
+    from semantica_agent.modules.chat.producer import _AnswerText
+
+    words = "SELECT With insert update delete drop alter create merge truncate ```".split()
+    separators = ("", " ", "汉", "`")
+    edges = (*separators, "x", "ſ", "_", "a" * 10)
+    for word in words:
+        for mask in range(1 << (len(word) - 1)):
+            cuts = [i for i in range(1, len(word)) if mask & (1 << (i - 1))]
+            parts = [word[a:b] for a, b in pairwise([0, *cuts, len(word)])]
+            for left, right in product(edges, repeat=2):
+                blocked = word == "```" or (left in separators and right in separators)
+                answer = _AnswerText()
+                emitted = ""
+                try:
+                    for part in (left, *parts, right):
+                        emitted += answer.add(part)
+                    emitted += answer.finish()
+                except ValueError:
+                    assert blocked and word not in emitted
+                else:
+                    assert not blocked and emitted == left + word + right
+
+
+@given(
+    st.lists(
+        st.sampled_from(["SELECT", "ED", "truncate", "x", " ", "ſ", "`", "。", ""]), max_size=16
+    ),
+    st.integers(1, 12),
+)
+@example(["nselect`xx", "!"], 10)
+def test_chunking_matches_whole_answer(parts, width):
+    import re
+
+    from semantica_agent.modules.chat.producer import _AnswerText
+
+    source = "".join(parts)
+    answer = _AnswerText()
+
+    def stream():
+        for start in range(0, len(source), width):
+            yield answer.add(source[start : start + width])
+        yield answer.finish()
+
+    if re.search(r"(?i)(?<![a-z0-9_])(?:select|truncate)(?![a-z0-9_])|```", source):
+        with pytest.raises(ValueError):
+            list(stream())
+    else:
+        assert "".join(stream()) == source
+
+
+@given(st.lists(st.sampled_from(["", "foo", "7", "_", " ", "\r", "\n", "汉", "."]), max_size=20))
+@example(["foo\n", "bar。"])
+@example(["foo", "\n", "", "after", "\n", "final!"])
+@example(["foo\n", "\n", "bar\n\n", "word", "\n", ""])
+def test_text_deltas_keep_the_journal_word_and_newline_boundaries(parts):
+    import re
+
+    from semantica_agent.modules.chat.producer import _AnswerText
+
+    answer = _AnswerText()
+    pending = ""
+    for text in parts:
+        pending += text
+        suffix = re.search(r"[a-zA-Z0-9_`]+$", pending)
+        end = suffix.start() if suffix else len(pending)
+        assert answer.add(text) == pending[:end]
+        pending = pending[end:]
+    assert answer.finish() == pending
+
+
+@given(
+    st.sampled_from(
+        "select with insert update delete drop alter create merge truncate ```".split()
+    ),
+    st.sampled_from(["", " ", "\n", "\n\n", "\r\n", "。"]),
+    st.integers(0, 8),
+)
+@example("select", "", 0)
+@example("select", "\n", 6)
+def test_rejected_answer_preserves_the_preceding_committed_prefix(word, separator, cut):
+    from semantica_agent.modules.chat.producer import _AnswerText
+
+    answer = _AnswerText()
+    assert answer.add("前文foo\n") == "前文"
+    with pytest.raises(ValueError):
+        assert answer.add(word[:cut]) == ("foo\n" if 0 < cut < len(word) else "")
+        assert answer.add("") == ""
+        assert answer.add(word[cut:] + separator) == ""
+        answer.finish()
+
+
 def test_default_runtime_unavailable_no_local_fallback(chat):
     client, _ = chat
     client.app.state.chat_sandbox = None
@@ -204,12 +312,15 @@ def test_retrieval_failure_does_not_create_false_gap(chat, monkeypatch):
     )
 
 
-def test_revocation_after_search_rejects_late_frames(chat):
+@pytest.mark.parametrize("earlier", [0, 1, 2])
+def test_revocation_after_search_rejects_late_frames(chat, earlier):
     client, pi, path = setup(chat)
 
     def revoke(req):
         yield {"type": "ready"}
         yield {"type": "search"}
+        for _ in range(earlier):
+            yield {"type": "text", "text": "已确认。"}
         data(client.patch("/api/v1/projects/kb_gamma", json={"status": "archived"}))
         yield {"type": "text", "text": "不应显示"}
         yield {"type": "completed"}
@@ -217,34 +328,25 @@ def test_revocation_after_search_rejects_late_frames(chat):
     pi.stream = revoke
     response = client.post(path + "/messages", json=BODY)
     assert events(response)[-1]["code"] == "ACCESS_REVOKED"
+    assert [f["delta"] for f in events(response) if "delta" in f] == ["已确认。"] * earlier
     assert "不应显示" not in response.text
 
 
 def test_validated_sql_uses_persisted_answer_slot(warehouse):
-    from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier
+    from native_query_helpers import chat_path
     from test_build_sources import prepare_warehouse
     from test_join_proofs import JOIN, QUEUE, approved, release
     from test_mcp_metadata import cli
-    from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
     from test_query_grain import LEFT, SQL
 
     SQL += " AND d.os_platform_code = 'android'"
 
     client = warehouse[0]
     state = client.app.state
-    state.personal_model_gateway = PersonalGateway()
-    from test_agent_runners_and_probes import runner_catalog
-
-    state.settings.chat_sandbox = runner_catalog()
-    state.agent_runner_verifier = FakeRunnerVerifier()
-    data(client.get(RUNNERS))
-    data(client.post(RUNNERS + "/pi/verify", json={"candidate_image_digest": DIGEST_PI_V1}))
-    bind(client)
-    data(client.post(SYNC))
+    path = chat_path(client)
     prepare_warehouse(warehouse)
     digest, proof = approved(client)
     release(warehouse)
-    state.chat_sandbox = Pi()
 
     def generate(req):
         yield {"type": "ready"}
@@ -253,7 +355,6 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
         yield {"type": "completed"}
 
     state.chat_sandbox.stream = generate
-    path = API + "/" + data(client.post(API, json=dict(KB, project_id="proj_dw")))["session_id"]
     response = client.post(
         path + "/messages",
         json=dict(BODY, content="按安卓端统计 metric:air__ticket_count", dialect="Presto"),
@@ -265,7 +366,9 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     vote = path + "/messages/" + frames[0]["message_id"] + "/upvote-ticket"
     from sqlalchemy import select
 
+    from semantica_agent.modules.chat.journal import history
     from semantica_agent.modules.chat.models import ChatEvent
+    from semantica_agent.modules.evaluation.models import Ticket
 
     with warehouse[2].begin() as db:
         event = db.scalar(select(ChatEvent).where(ChatEvent.event == "sql.validated"))
@@ -275,6 +378,13 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     with warehouse[2].begin() as db:
         db.scalar(select(ChatEvent).where(ChatEvent.event == "sql.validated")).payload = original
     receipt = data(client.post(vote))
+    assert data(client.get(path))["runs"][0]["ticket"] == receipt
+    for field in ("project_id", "message_id", "voter_id"):
+        with warehouse[2]() as db:
+            setattr(db.get(Ticket, receipt["ticket_id"]), field, "other")
+            db.flush()
+            (run,) = history(db, frames[0]["session_id"], settings=state.settings)
+            assert run.run_id == frames[0]["run_id"] and run.ticket is None
     ticket = data(client.post("/api/v1/tickets/proj_dw/" + receipt["ticket_id"] + "/approve"))
     assert ticket["verified_dialect"] == "Presto" and ticket["verified_sql"].startswith(
         "【仅展示】"

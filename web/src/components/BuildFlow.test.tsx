@@ -1,3 +1,4 @@
+import { projectFixture } from '../test/projectFixtures';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -36,13 +37,7 @@ function page(items: BuildItem[] = [], current: BuildItem | null = null,
 
 function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true,
   tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only', permissions = ['builds:manage'], path = `/p/${id}/builds/${tab}`) {
-  const project: ProjectItem = {
-    storage_backend: 'postgresql',
-    project_id: id, type, name: id, status, description: '', b_table_count: 0,
-    created_at_utc: created, updated_at_utc: created, dtb_pull_configured: false,
-    git_repo_url: '', members_version: 1,
-    provision_state: { postgresql: 'done' },
-  };
+  const project = projectFixture({ project_id: id, type, status, name: id }, created);
   return (
     <MemoryRouter>
       <WorkbenchView

@@ -1,27 +1,22 @@
+import { catalogWarehouse } from '../test/projectFixtures';
 import { ScenarioPanel, ScenarioReverse } from './ScenarioPanel';
 import { AssignOntology, ScenarioDelivery } from './ScenarioReview';
 import { entries, withEntries, type Manifest } from './ScenarioForm';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
-import { cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { createMemoryRouter, Link, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { UnsavedChanges } from './UnsavedChanges';
 import { NativeEditor } from './NativeModels';
 import { MappingEditor } from './MappingEditor';
-import ledger from '../test/mapping-ledger.json';
+import ledger from '../test/mapping-ledger';
 import type { MappingLedger } from '../lib/semanticsApi';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
-const project: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw', name: '航线数仓', type: 'warehouse', status: 'active',
-  description: '', dtb_pull_configured: true, b_table_count: 3, members_version: 1,
-  git_repo_url: '',
-  created_at_utc: '', updated_at_utc: '', provision_state: { postgresql: 'done' },
-};
+const project = catalogWarehouse();
 
 function panel(overrides: Partial<ProjectItem> = {}) {
   return <MemoryRouter><ZoneCSemanticsPanel project={{ ...project, ...overrides }} /></MemoryRouter>;
@@ -202,9 +197,12 @@ it('pins searches, pagination, topic and metric detail, restoring keyboard focus
   expect(await screen.findByText('场景搜索 · 全项目')).toBeVisible();
   expect(screen.getByText(ontologyPath)).toBeVisible();
   await user.type(await screen.findByRole('searchbox'), '票务{Enter}');
-  await user.click(await screen.findByRole('button', {name:'下一页'}));
-  const listUrl = urls.at(-1)!.searchParams;
-  expect(Object.fromEntries(listUrl)).toMatchObject({search:'票务',page:'2',commit_sha:'c1',a_snapshot_ref:'a1'});
+  for (const page of ['2', '1', '2']) {
+    await user.click(await screen.findByRole('button', {name:page === '2' ? '下一页' : '上一页'}));
+    expect(await screen.findByText('第 ' + page + ' 页 · 共 11 项')).toBeVisible();
+    const listUrl = urls.at(-1)!.searchParams;
+    expect(Object.fromEntries(listUrl)).toMatchObject({search:'票务',page,commit_sha:'c1',a_snapshot_ref:'a1'});
+  }
   await user.click(await screen.findByRole('button', {name:/机票 ADP/}));
   expect(await screen.findByText('成交趋势如何？')).toBeVisible();
   expect(screen.getByText(/部分引用/)).toBeVisible();
@@ -221,19 +219,28 @@ it('pins searches, pagination, topic and metric detail, restoring keyboard focus
 });
 
 it('drops late replies on project changes and does not expose data on forbidden', async () => {
-  const user = userEvent.setup();
-  let reply!: (r:Response)=>void;
-  vi.stubGlobal('fetch', async (url:string) => {
-    if (url.includes('proj_other')) return Response.json({code:'FORBIDDEN',message:'不可显示'},{status:403});
-    if (url.includes('/scenarios')) return new Promise<Response>(resolve=>{reply=resolve;});
-    return response([]);
-  });
-  const view=render(panel());
-  await browseScenarios(user);
-  view.rerender(panel({project_id:'proj_other'}));
-  reply(response());
-  expect(await screen.findByText('无权浏览业务场景')).toBeVisible();
-  expect(screen.queryByText('机票 ADP')).toBeNull();
+  for (const status of [403, 200]) {
+    const user = userEvent.setup();
+    let reply!: (r:Response)=>void;
+    vi.stubGlobal('fetch', async (url:string) => {
+      if (url.includes('proj_other')) {
+        if (status === 403) return Response.json({code:'FORBIDDEN',message:'不可显示'},{status});
+        const next = await response([{...row,display_name:'新项目场景'}]).json();
+        return Response.json({...next,data:{...next.data,project_id:'proj_other'}});
+      }
+      if (url.includes('/scenarios')) return new Promise<Response>(resolve=>{reply=resolve;});
+      return response([]);
+    });
+    const view=render(panel());
+    await browseScenarios(user);
+    view.rerender(panel({project_id:'proj_other'}));
+    const current = status === 403 ? '无权浏览业务场景' : '新项目场景';
+    expect(await screen.findByText(current)).toBeVisible();
+    await act(async () => reply(response()));
+    expect(screen.getByText(current)).toBeVisible();
+    expect(screen.queryByText('机票 ADP')).toBeNull();
+    view.unmount();
+  }
 });
 
 it('rechecks access at the pinned revision before revealing a selected scenario', async () => {
@@ -250,12 +257,12 @@ it('rechecks access at the pinned revision before revealing a selected scenario'
   expect(screen.queryByText('成交趋势如何？')).toBeNull();
 });
 
-it('reverse lookup pins the exact topic and commit, retains failure state and restores the trigger', async () => {
+it.each([500, 502, 503])('reverse lookup keeps the exact topic and commit through %i and restores the trigger', async status => {
   const user = userEvent.setup();
   const calls: URL[] = [];
   vi.stubGlobal('fetch', async (url:string) => {
     calls.push(new URL(url,'http://local'));
-    return calls.length === 1 ? Response.json({code:'ERROR'},{status:500}) : response([]);
+    return calls.length === 1 ? Response.json({code:'ERROR'},{status}) : response([]);
   });
   render(<ScenarioReverse projectId="proj_dw" warehouse target="knowledge:air__guide" commit="c1" />);
   const trigger = screen.getByRole('button',{name:'查看所属场景'});
@@ -268,7 +275,7 @@ it('reverse lookup pins the exact topic and commit, retains failure state and re
   expect(trigger).toHaveFocus();
 });
 
-it.each([['c2', 'a1'], ['c1', 'a2']])('resets same-project navigation and rejects late data at %s %s', async (commit,snapshot) => {
+it.each([['c2', 'a1'], ['c1', 'a2'], ['c2', 'a2']])('resets same-project navigation and rejects late data at %s %s', async (commit,snapshot) => {
   let reply!: (r:Response)=>void;
   vi.stubGlobal('fetch', async (url:string) => {
     const query=new URL(url,'http://test').searchParams;

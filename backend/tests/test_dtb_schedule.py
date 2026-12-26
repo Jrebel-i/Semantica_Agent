@@ -1,6 +1,7 @@
 """Exercise the periodic DTB entry point against migrated storage and the fake gateway."""
 
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,15 +10,56 @@ from test_dtb_pull import PROJECT_PULL_SECRET, TEST_KEK, FakeDtbGatewayClient
 from test_zone_c_git_commit import _bootstrap_admin_headers, _create_project
 
 from semantica_agent.app import create_app
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.models import IamUser
 from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
 from semantica_agent.modules.warehouse.scheduler import latest_due_slot, run_due_pulls
-from semantica_agent.modules.warehouse.usecases import TriggerDtbPullInput, trigger_dtb_pull
+from semantica_agent.modules.warehouse.usecases import (
+    TriggerDtbPullInput,
+    compute_next_cron_utc,
+    cron_matches,
+    parse_cron_expr,
+    trigger_dtb_pull,
+)
 
 SLOT = datetime(2026, 12, 15, 18, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "zone,now,expr",
+    [
+        ("America/New_York", "2026-03-08T06:59:59Z", "30 2 * * *"),
+        ("America/New_York", "2026-11-01T05:31:00Z", "30 1 * * *"),
+        ("Australia/Lord_Howe", "2026-04-04T14:46:00Z", "45 1 * * *"),
+        ("Pacific/Apia", "2011-12-30T09:58:00Z", "0 0 * * *"),
+        ("Pacific/Kwajalein", "1969-09-30T12:59:00Z", "45 1 * * *"),
+        ("Africa/Monrovia", "1970-01-01T00:00:00Z", "0 0 * * *"),
+        ("Asia/Shanghai", "2026-01-01T01:00:00Z", "5,20 1,9 * * 7"),
+        ("Asia/Shanghai", "2026-01-01T01:00:00Z", "5,20,35 1,9 * * 7"),
+        ("UTC", "2026-01-01T00:00:00Z", "0 0 10 2 *"),
+        ("UTC", "2026-01-01T00:00:00Z", "1 0 10 2 *"),
+        ("UTC", "2026-01-01T01:59:59Z", "0 2 * * *"),
+        ("UTC", "2026-01-31T18:00:00Z", "0 23 29 2 *"),
+        ("UTC", "2028-01-31T18:00:00Z", "0 23 29 2 2"),
+        ("Asia/Kathmandu", "2026-01-31T18:02:00Z", "*/15 * * * *"),
+    ],
+)
+def test_next_slot_equals_earliest_real_utc_minute_across_calendar_transitions(zone, now, expr):
+    start = datetime.fromisoformat(now)
+    local = ZoneInfo(zone)
+    schedule = parse_cron_expr(expr)
+    for n in range(1, 40 * 24 * 60 + 1):
+        slot = start.replace(second=0) + timedelta(minutes=n)
+        if cron_matches(schedule, slot.astimezone(local)):
+            result = compute_next_cron_utc(expr, zone, now=start)
+            assert datetime.fromisoformat(result) == slot
+            break
+    else:
+        with pytest.raises(AppError, match="40 days"):
+            compute_next_cron_utc(expr, zone, now=start)
 
 
 @pytest.fixture
@@ -168,18 +210,34 @@ def test_missed_minutes_coalesce_to_latest_slot(cron, expected_offset):
     assert latest_due_slot(config, SLOT) == expected
 
 
-def test_resume_crashed_download_from_query_key(schedule):
+@pytest.mark.parametrize("stage", ["tables", "tasks"])
+def test_resume_crashed_download_from_query_key(schedule, stage):
     tick, sessions, gateway, _ = schedule
-    gateway.mode = "poll_pending"
-    tick(SLOT)
+    fetch = gateway.download_query_artifact
+
+    def interrupt(**kwargs):
+        artifact = fetch(**kwargs)
+        if kwargs["query_key"].startswith("qk_tbl") == (stage == "tables"):
+            raise InterruptedError("Worker stopped before persisting attachment")
+        return artifact
+
+    gateway.download_query_artifact = interrupt
+    assert tick(SLOT) == 1
     with sessions.begin() as session:
         batch = session.scalars(select(DtbPullBatch)).one()
-        batch.status = "downloading"
-        batch.current_stage = "download_tables"
+        assert batch.status == "downloading" and batch.current_stage == f"download_{stage}"
+        key = batch.table_query_key if stage == "tables" else batch.task_query_key
+        assert gateway.download_calls[-1] == key
         batch.execution_id = "crashed"
         batch.execution_until = SLOT + timedelta(seconds=45)
-    gateway.mode = "ok"
+    gateway.download_query_artifact = fetch
+    calls = list(gateway.download_calls)
+    tick(SLOT + timedelta(seconds=44))
+    assert gateway.download_calls == calls
+    tick(SLOT + timedelta(seconds=45))
     tick(SLOT + timedelta(minutes=1))
     with sessions() as session:
-        assert session.scalars(select(DtbPullBatch)).one().status == "succeeded"
+        batch = session.scalars(select(DtbPullBatch)).one()
+        assert batch.status == "succeeded"
+        assert gateway.download_calls == [batch.table_query_key, key, batch.task_query_key]
     assert len(gateway.submit_calls) == 2

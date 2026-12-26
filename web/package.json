@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
     "check:typecheck": "node scripts/check-typecheck.mjs",
-    "types:gen": "openapi-typescript contract/openapi.json -o src/api/schema.generated.ts",
+    "types:gen": "node scripts/check-contract.mjs --write",
     "check:contract": "node scripts/generate-ossie-contract.mjs --check && node scripts/check-contract.mjs",
     "test": "vitest run"
   },

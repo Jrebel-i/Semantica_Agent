@@ -50,6 +50,7 @@ def test_history_requires_an_explicit_field_with_current_mapping_even_in_ctes(re
 
 
 def test_sensitive_unsafe_or_ambiguous_input_is_rejected_without_echo(release, caplog):
+    caplog.set_level("DEBUG")
     for text in [
         "SHOW PRIVATE_CANARY",
         QUERY + "; SHOW PRIVATE_CANARY",
@@ -65,8 +66,8 @@ def test_sensitive_unsafe_or_ambiguous_input_is_rejected_without_echo(release, c
         with pytest.raises(ValueError) as failure:
             extract(text, "Presto", release)
         assert failure.value.__context__ is None
-        assert "PRIVATE_CANARY" not in str(failure.value) + caplog.text
-        assert "13800000000" not in str(failure.value) + caplog.text
+        for marker in ("PRIVATE_CANARY", "13800000000", "phone_number"):
+            assert marker not in str(failure.value) + caplog.text
 
 
 def test_history_requires_reviewed_join_keys_and_unambiguous_field_origins(warehouse):
@@ -91,9 +92,16 @@ def test_two_competing_approved_mappings_cannot_mint_one_candidate(release):
     other = "field:air_order.orders.alternate_amount"
     release["evidence"][other] = dict(release["evidence"][original])
     old = next(node for node in release["graph"] if node["id"] == original)
-    release["graph"].append({**old, "id": other})
-    with pytest.raises(ValueError):
-        extract(QUERY, "Presto", release)
+    duplicate = {**old, "id": other}
+    for dialect in ("Presto", "Doris"):
+        expected = extract(QUERY, dialect, release)
+        for graph in ([*release["graph"], duplicate], [duplicate, *release["graph"]]):
+            view = {**release, "graph": graph}
+            with pytest.raises(ValueError):
+                extract(QUERY, dialect, view)
+            for inactive in (original, other):
+                view["quarantine"] = {**release["quarantine"], inactive: ["已隔离"]}
+                assert extract(QUERY, dialect, view) == expected
 
 
 def test_optional_output_and_table_aliases_preserve_the_pattern_and_field_order(release):

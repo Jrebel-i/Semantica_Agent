@@ -3,6 +3,8 @@ from dataclasses import replace
 from secrets import token_hex
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from semantica_agent.modules.chat import sandbox
 
@@ -185,6 +187,18 @@ def test_split_sql_frame_and_echoed_model_grant(pod):
     assert frames == [{"type": "text", "text": "说明"}]
 
 
+@given(st.sets(st.integers(0, 98)))
+@example({5, 8})
+def test_frame_partition_preserves_text_and_one_sql(cuts):
+    source = "中文说明<sql>SELECT 1</sql>"
+    cuts = sorted({0, len(source), *(c % len(source) for c in cuts)})
+    chunks = (dict(text=source[a:b]) for a, b in zip(cuts, cuts[1:], strict=False))
+    *parts, sql = sandbox._frames(chunks, REQ, True)
+    assert all(frame["type"] == "text" for frame in parts)
+    assert "".join(frame["text"] for frame in parts) == "中文说明"
+    assert sql == {"type": "sql", "sql": "SELECT 1"}
+
+
 def test_real_pipe_protocol_with_local_pi_stub(tmp_path):
     import os
     import subprocess
@@ -251,8 +265,9 @@ def test_gateway_checks_active_build_and_turn_on_each_admission(monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
+    from semantica_agent.core.errors import AppError
     from semantica_agent.db import engine
-    from semantica_agent.modules.chat import grants
+    from semantica_agent.modules.chat import analysis, grants, router
 
     runner = SimpleNamespace(
         enabled=True,
@@ -267,13 +282,24 @@ def test_gateway_checks_active_build_and_turn_on_each_admission(monkeypatch):
         active_image_digest=IMAGE.partition("@")[2],
     )
     run = SimpleNamespace(**vars(REQ), content=REQ.question)
-    db = SimpleNamespace(get=lambda table, key: runner)
+    locks = []
+
+    def get_runner(table, key, *, with_for_update=False):
+        assert key == REQ.agent_runner
+        locks.append(with_for_update)
+        return runner
+
+    db = SimpleNamespace(get=get_runner)
     monkeypatch.setattr(engine, "create_session_factory", lambda e: lambda: nullcontext(db))
     monkeypatch.setattr(grants, "verify", lambda *args: run)
     runtime = sandbox.for_gateway(
         object(), context="test", namespace="sessions", app_namespace="app", image=IMAGE
     )
+    state = SimpleNamespace(settings=SimpleNamespace(chat_sandbox=runtime.settings))
+    assert router._build(db, state.settings, "pi")["image_digest"] == runner.active_image_digest
+    assert analysis._image(db, state) == IMAGE
     assert runtime.admit(REQ)
+    assert locks == [True, False, False]
     assert not runtime.admit(replace(REQ, release_id="v2"))
     scoped = replace(REQ, skills=(_skill(),))
     assert not runtime.admit(scoped)
@@ -282,8 +308,21 @@ def test_gateway_checks_active_build_and_turn_on_each_admission(monkeypatch):
     assert not runtime.admit(REQ)
     assert not runtime.admit(replace(scoped, skills=(_skill(**{"SKILL.md": "同名其他用户"}),)))
     run.context_manifest = None
-    runner.active_image_digest = "sha256:" + "b" * 64
-    assert not runtime.admit(REQ)
+    for field, value in (
+        ("enabled", False),
+        ("handshake_verified", False),
+        ("readiness_status", "pending"),
+        ("protocol_capabilities_json", "{}"),
+        ("active_version", "0.0.0"),
+        ("active_image_digest", "sha256:" + "b" * 64),
+    ):
+        with monkeypatch.context() as context:
+            context.setattr(runner, field, value)
+            with pytest.raises(AppError) as caught:
+                router._build(db, state.settings, "pi")
+            assert caught.value.code == "CHAT_RUNNER_UNAVAILABLE"
+            assert analysis._image(db, state) is None
+            assert not runtime.admit(REQ)
 
 
 def test_stop_during_last_rpc_frame_cannot_complete(pod):
@@ -311,7 +350,9 @@ def test_failed_create_does_not_delete_existing_pod(pod):
     assert not cluster.deleted
 
 
-def test_unknown_create_reconciles_only_owned_pod(pod):
+@pytest.mark.parametrize("analysis", [False, True])
+@pytest.mark.parametrize("ownership", ["current", "other", "unknown"])
+def test_unknown_create_reconciles_only_owned_pod(pod, ownership, analysis):
     runtime, cluster = pod
 
     def timeout(*args, **kwargs):
@@ -319,12 +360,29 @@ def test_unknown_create_reconciles_only_owned_pod(pod):
             cluster.call(*args, **kwargs)
             raise TimeoutError
         if args[:2] == ("get", "pod"):
+            if ownership != "current":
+                annotations = {"semantica.io/attempt": "another"} if ownership == "other" else {}
+                return {"metadata": {"annotations": annotations}}
             return cluster.created[0]
         return cluster.call(*args, **kwargs)
 
     runtime._call = timeout
+    with pytest.raises(TimeoutError if analysis else RuntimeError):
+        if analysis:
+            runtime.run_analysis("analysis", {}, None, lambda: IMAGE)
+        else:
+            next(runtime.stream(REQ))
+    expected = [cluster.created[0]["metadata"]["name"]] if ownership == "current" else []
+    assert cluster.deleted == expected
+
+
+@pytest.mark.parametrize("current", [None, "repo/pi@sha256:" + "b" * 64])
+def test_analysis_delivery_rechecks_original_image(pod, current):
+    runtime, cluster = pod
+    images = iter([IMAGE, current])
+    runtime.analysis_pipe = lambda *args: pytest.fail("stale image received the file")
     with pytest.raises(RuntimeError):
-        next(runtime.stream(REQ))
+        runtime.run_analysis("analysis", {}, None, lambda: next(images))
     assert cluster.deleted == [cluster.created[0]["metadata"]["name"]]
 
 

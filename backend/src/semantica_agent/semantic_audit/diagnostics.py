@@ -32,18 +32,6 @@ INVALID_TEMPORAL_ROUTE INCOMPLETE_TEMPORAL_ROUTE INVALID_PENDING INVALID_CLAIM_I
 INVALID_PATCH INVALID_CANDIDATE_COUNT MISSING_CLAIMS
 DUPLICATE_JSON_FIELD INVALID_JSON_CONSTANT""".split()
 )
-_PATCH_DIAGNOSTICS = frozenset(
-    {
-        "patch_target_coverage",
-        "patch_unauthorized_write",
-        "patch_conflicting_write",
-        "patch_conflicting_resolution",
-        "patch_duplicate_question",
-        "patch_invalid_attribution",
-        "patch_no_effect",
-    }
-)
-
 _PATCH_LEGACY_CODES = {
     "INVALID_TARGET_COVERAGE": "patch_target_coverage",
     "FORBIDDEN_WRITE": "patch_unauthorized_write",
@@ -56,6 +44,7 @@ _PATCH_LEGACY_CODES = {
     "NO_EFFECT": "patch_no_effect",
     "INEFFECTIVE_PATCH": "patch_no_effect",
 }
+_PATCH_DIAGNOSTICS = frozenset(_PATCH_LEGACY_CODES.values())
 
 
 _MESSAGES = {
@@ -195,9 +184,15 @@ def classify_validation_error(exc: Exception) -> str:
             loc = first["loc"]
             if first["type"] == "extra_forbidden":
                 loc = loc[:-1]
-            fields = [part for part in loc if part in _SCHEMA_FIELDS]
-            path = ":" + ".".join(fields) if fields else ""
-            return f"schema:{first['type']}{path}"[:64]
+            reason = f"schema:{first['type']}"
+            separator = ":"
+            for part in loc:
+                if part in _SCHEMA_FIELDS:
+                    if len(reason) + 1 + len(part) > 64:
+                        break
+                    reason += separator + part
+                    separator = "."
+            return reason
         return "validation_error:ValidationError"
     name = type(exc).__name__
     if name == "OutputCapacityError":

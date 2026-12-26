@@ -5,7 +5,6 @@ import time
 from typing import Literal
 
 from fastapi import Request
-from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
@@ -20,19 +19,17 @@ from semantica_agent.modules.projects.models import Project
 
 from . import execution, plans, result_store
 from .cli_plans import check_grant, router
-from .result_export import _chunks, quarantine
+from .result_export import PHYSICAL_NOTICE, download, quarantine
 
 
 def missing():
-    return AppError(
-        status_code=404, code="CLI_QUERY_NOT_FOUND", message="未找到当前会话的计划或结果"
-    )
+    return AppError.not_found("CLI_QUERY_NOT_FOUND", "未找到当前会话的计划或结果")
 
 
 def _session(request, pid):
     headers = request.headers
     if TURN_HEADER in headers or "origin" in headers or len(headers.getlist("mcp-session-id")) != 1:
-        raise AppError(status_code=403, code="CLI_SESSION_REQUIRED", message="需要原始 CLI 会话")
+        raise AppError.forbidden("CLI_SESSION_REQUIRED", "需要原始 CLI 会话")
     actor = authenticate(request, pid, "knowledge_and_query")
     return actor, hashlib.sha256(headers["mcp-session-id"].encode()).hexdigest()
 
@@ -82,9 +79,7 @@ def _verify(db, state, identity, key, stage):
     check_grant(db, plan, row)
     plans.verify_submission(db, state.settings, plan)
     if row.status != "completed":
-        raise AppError(
-            status_code=409, code=row.error_code or "QUERY_IN_PROGRESS", message="查询尚未完成"
-        )
+        raise AppError.conflict(row.error_code or "QUERY_IN_PROGRESS", "查询尚未完成")
     if not row.result_expires_at or _as_utc(row.result_expires_at) <= _utc_now():
         raise AppError(status_code=410, code="QUERY_RESULT_EXPIRED", message="个人结果已过期")
     if not row.result_manifest or row.result_manifest["rows"] != row.row_count:
@@ -134,7 +129,7 @@ def execute(request, pid, args):
             else execution.enqueue(db, live, marker)
         )
         key, job, status = row.query_exec_id, row.job_id, row.status
-    if status in ("queued", "polling", "submitting"):
+    if status in execution.IN_PROGRESS:
         run_claimed_job(state.engine, job, settings=state.settings)
         deadline = time.monotonic() + min(30, state.settings.dtb_pull_deadline_seconds)
         while time.monotonic() < deadline:
@@ -168,11 +163,7 @@ def execute(request, pid, args):
         m = row.result_manifest
         return dict(
             status="succeeded",
-            **(
-                {"notice": "仅核对物理数据，未核验业务口径"}
-                if v["request_type"] == "physical_check"
-                else {}
-            ),
+            **({"notice": PHYSICAL_NOTICE} if v["request_type"] == "physical_check" else {}),
             request_type=v["request_type"],
             target_refs=v["target_refs"],
             query_exec_id=key,
@@ -207,19 +198,7 @@ def workspace(
     try:
         if verified() != manifest:
             raise result_store.invalid()
-        size = stream.seek(0, 2)
-        stream.seek(0)
-        return StreamingResponse(
-            _chunks(stream),
-            media_type="text/csv" if format == "csv" else "application/vnd.apache.parquet",
-            headers={
-                "Content-Disposition": f'attachment; filename="{query_exec_id}.{format}"',
-                "X-Query-Exec-Id": query_exec_id,
-                "Content-Length": str(size),
-                "X-Content-SHA256": manifest[format],
-                "Cache-Control": "no-store",
-            },
-        )
+        return download(stream, query_exec_id, format, manifest[format], workspace=True)
     except BaseException:
         stream.close()
         raise

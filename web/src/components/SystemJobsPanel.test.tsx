@@ -1,22 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { deferredResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { SystemJobsPanel } from './SystemJobsPanel';
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 describe('SystemJobsPanel', () => {
   afterEach(() => {
@@ -35,22 +21,15 @@ describe('SystemJobsPanel', () => {
 
         if (method === 'POST' && url.endsWith('/api/v1/system/jobs/recover')) {
           recovered = true;
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'recovered',
-              request_id: 'req_recover_1',
-              data: {
-                dispatched_pending: 1,
-                requeued_expired: 0,
-                marked_needs_reconcile: 0,
-                marked_failed: 0,
-                executed_inline: 1,
-                recovered_job_ids: ['job_abc123'],
-                reconcile_job_ids: [],
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_recover_1', {
+            dispatched_pending: 1,
+            requeued_expired: 0,
+            marked_needs_reconcile: 0,
+            marked_failed: 0,
+            executed_inline: 1,
+            recovered_job_ids: ['job_abc123'],
+            reconcile_job_ids: [],
+          }, 'recovered'));
         }
 
         if (method === 'POST' && url.endsWith('/api/v1/system/jobs')) {
@@ -68,70 +47,56 @@ describe('SystemJobsPanel', () => {
         }
 
         if (url.includes('/api/v1/system/jobs/job_reconcile_1')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_job_detail',
-              data: {
-                job_id: 'job_reconcile_1',
-                project_id: 'air-dw',
-                kind: 'external.submit',
-                dedupe_key: 'ext-1',
-                state: 'needs_reconcile',
-                attempt: 1,
-                max_attempts: 3,
-                idempotent: false,
-                user_id: 'system',
-                input_version: 'v1',
-                lease_until_utc: null,
-                error_code: 'EXTERNAL_SUBMIT_UNKNOWN',
-                error_message: 'Unknown gateway response',
-                business_effect_count: 0,
-                dispatched_at_utc: '2026-12-14T00:00:00Z',
-                created_at_utc: '2026-12-14T00:00:00Z',
-                updated_at_utc: '2026-12-14T00:00:00Z',
-                payload: {},
-                result: null,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_job_detail', {
+            job_id: 'job_reconcile_1',
+            project_id: 'air-dw',
+            kind: 'external.submit',
+            dedupe_key: 'ext-1',
+            state: 'needs_reconcile',
+            attempt: 1,
+            max_attempts: 3,
+            idempotent: false,
+            user_id: 'system',
+            input_version: 'v1',
+            lease_until_utc: null,
+            error_code: 'EXTERNAL_SUBMIT_UNKNOWN',
+            error_message: 'Unknown gateway response',
+            business_effect_count: 0,
+            dispatched_at_utc: '2026-12-14T00:00:00Z',
+            created_at_utc: '2026-12-14T00:00:00Z',
+            updated_at_utc: '2026-12-14T00:00:00Z',
+            payload: {},
+            result: null,
+          }));
         }
 
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_jobs_list',
-            data: {
-              items: [
-                {
-                  job_id: 'job_abc123',
-                  project_id: 'air-dw',
-                  kind: 'system.noop',
-                  dedupe_key: 'dup-key',
-                  state: recovered ? 'succeeded' : 'pending_dispatch',
-                  attempt: recovered ? 1 : 0,
-                  max_attempts: 3,
-                  idempotent: true,
-                  user_id: 'system',
-                  input_version: 'v1',
-                  lease_until_utc: null,
-                  error_code: null,
-                  error_message: null,
-                  business_effect_count: recovered ? 1 : 0,
-                  dispatched_at_utc: null,
-                  created_at_utc: '2026-12-14T00:00:00Z',
-                  updated_at_utc: '2026-12-14T00:00:00Z',
-                },
-              ],
-              page: 1,
-              page_size: 5,
-              total: 1,
-              total_pages: 1,
+        return Promise.resolve(okResponse('req_jobs_list', {
+          items: [
+            {
+              job_id: 'job_abc123',
+              project_id: 'air-dw',
+              kind: 'system.noop',
+              dedupe_key: 'dup-key',
+              state: recovered ? 'succeeded' : 'pending_dispatch',
+              attempt: recovered ? 1 : 0,
+              max_attempts: 3,
+              idempotent: true,
+              user_id: 'system',
+              input_version: 'v1',
+              lease_until_utc: null,
+              error_code: null,
+              error_message: null,
+              business_effect_count: recovered ? 1 : 0,
+              dispatched_at_utc: null,
+              created_at_utc: '2026-12-14T00:00:00Z',
+              updated_at_utc: '2026-12-14T00:00:00Z',
             },
-          }),
-        );
+          ],
+          page: 1,
+          page_size: 5,
+          total: 1,
+          total_pages: 1,
+        }));
       }),
     );
 
@@ -257,8 +222,21 @@ describe('SystemJobsPanel', () => {
   });
 
   it('drops late project response when switching projects', async () => {
-    const reqA = deferred<Response>();
-    const reqB = deferred<Response>();
+    const reqA = deferredResponse();
+    const reqB = deferredResponse();
+    function projectJobs(project: 'a' | 'b', job_id: string) {
+      return okResponse('req_' + project, {
+        items: [{
+          job_id, project_id: 'proj-' + project, kind: 'system.noop', dedupe_key: project + '-key',
+          state: 'succeeded', attempt: 1, max_attempts: 3, idempotent: true,
+          user_id: 'system', input_version: 'v1', lease_until_utc: null,
+          error_code: null, error_message: null, business_effect_count: 1, dispatched_at_utc: null,
+          created_at_utc: '2026-12-14T00:00:00Z', updated_at_utc: '2026-12-14T00:00:00Z',
+        }],
+        page: 1, page_size: 5, total: 1, total_pages: 1,
+      });
+    }
+
 
     vi.stubGlobal(
       'fetch',
@@ -273,79 +251,13 @@ describe('SystemJobsPanel', () => {
     const { rerender } = render(<SystemJobsPanel projectId="proj-a" />);
     rerender(<SystemJobsPanel projectId="proj-b" />);
 
-    reqB.resolve(
-      jsonResponse({
-        code: 'OK',
-        message: 'success',
-        request_id: 'req_b',
-        data: {
-          items: [
-            {
-              job_id: 'job_b_only',
-              project_id: 'proj-b',
-              kind: 'system.noop',
-              dedupe_key: 'b-key',
-              state: 'succeeded',
-              attempt: 1,
-              max_attempts: 3,
-              idempotent: true,
-              user_id: 'system',
-              input_version: 'v1',
-              lease_until_utc: null,
-              error_code: null,
-              error_message: null,
-              business_effect_count: 1,
-              dispatched_at_utc: null,
-              created_at_utc: '2026-12-14T00:00:00Z',
-              updated_at_utc: '2026-12-14T00:00:00Z',
-            },
-          ],
-          page: 1,
-          page_size: 5,
-          total: 1,
-          total_pages: 1,
-        },
-      }),
-    );
+    reqB.resolve(projectJobs('b', 'job_b_only'));
 
     await waitFor(() => {
       expect(screen.getByText('job_b_only')).toBeInTheDocument();
     });
 
-    reqA.resolve(
-      jsonResponse({
-        code: 'OK',
-        message: 'success',
-        request_id: 'req_a',
-        data: {
-          items: [
-            {
-              job_id: 'job_stale_a',
-              project_id: 'proj-a',
-              kind: 'system.noop',
-              dedupe_key: 'a-key',
-              state: 'succeeded',
-              attempt: 1,
-              max_attempts: 3,
-              idempotent: true,
-              user_id: 'system',
-              input_version: 'v1',
-              lease_until_utc: null,
-              error_code: null,
-              error_message: null,
-              business_effect_count: 1,
-              dispatched_at_utc: null,
-              created_at_utc: '2026-12-14T00:00:00Z',
-              updated_at_utc: '2026-12-14T00:00:00Z',
-            },
-          ],
-          page: 1,
-          page_size: 5,
-          total: 1,
-          total_pages: 1,
-        },
-      }),
-    );
+    reqA.resolve(projectJobs('a', 'job_stale_a'));
 
     await waitFor(() => {
       expect(screen.getByText('job_b_only')).toBeInTheDocument();

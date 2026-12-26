@@ -1,6 +1,5 @@
-from pathlib import Path
 import sys
-
+from pathlib import Path
 
 MAX_AGENTS_BYTES = 16000
 

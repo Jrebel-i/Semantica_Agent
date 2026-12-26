@@ -15,11 +15,7 @@ from .usecases import EvidenceAnchorInput
 
 
 def _unavailable():
-    return AppError(
-        status_code=409,
-        code="FROZEN_SOURCE_UNAVAILABLE",
-        message="冻结证据不可用，请重新核对发布版本",
-    )
+    return AppError.conflict("FROZEN_SOURCE_UNAVAILABLE", "冻结证据不可用，请重新核对发布版本")
 
 
 def _read(engine, settings, project_id, user_id, release_id, backend, *, source_only=False):

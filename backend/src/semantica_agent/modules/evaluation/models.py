@@ -128,9 +128,7 @@ def bind_recall(db, project_id, release_id, backend):
         {"expected": expected},
     )
     if not ok:
-        raise AppError(
-            status_code=503, code="TICKET_SCOPE_UNAVAILABLE", message="工单隔离策略不可用"
-        )
+        raise AppError.unavailable("TICKET_SCOPE_UNAVAILABLE", "工单隔离策略不可用")
     db.execute(
         text("""SELECT set_config('semantica.project_id',:pid,true),
         set_config('semantica.release_id',:rid,true),

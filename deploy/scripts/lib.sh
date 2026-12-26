@@ -14,6 +14,20 @@ log_error() {
   printf '[semantica-release][ERROR] %s\n' "$*" >&2
 }
 
+# Callers supply ordered key/value pairs so quotes and multi-line values survive unchanged.
+write_release_report() {
+  "${PYTHON_BIN}" - "$@" <<'PYEOF'
+import json
+from pathlib import Path
+import sys
+
+payload = dict(zip(sys.argv[2::2], sys.argv[3::2], strict=True))
+if "previous_images" in payload:
+    payload.update(json.loads(payload.pop("previous_images")))
+Path(sys.argv[1]).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+PYEOF
+}
+
 require_env() {
   local missing=0
   local var_name
@@ -40,6 +54,23 @@ require_release_targets() {
     RUNNER_IMAGE_NAME
 }
 
+# Establish a single commit and run ID before invoking any remote commands.
+resolve_release_commit() {
+  TARGET_COMMIT="${TARGET_COMMIT:-HEAD}"
+  GIT_SHA_FULL="$(git -C "${REPO_ROOT}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
+  GIT_SHA_SHORT="$(git -C "${REPO_ROOT}" rev-parse --short=7 "${GIT_SHA_FULL}")"
+  RUN_ID="${RUN_ID:-$(date -u +%Y%m%d%H%M%S)-${GIT_SHA_SHORT}}"
+  REMOTE_DOCKER_CMD="${REMOTE_DOCKER_CMD:-sudo -n docker}"
+}
+
+# Read release metadata only from the resolved commit, including standalone commands.
+archive_release_inputs() {
+  local destination="$1"
+  shift
+  mkdir -p "${destination}"
+  git -C "${REPO_ROOT}" archive "${GIT_SHA_FULL}" backend/pyproject.toml "$@" | tar -x -C "${destination}"
+}
+
 require_safe_namespace() {
   local ns="$1"
   if [[ ! "${ns}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
@@ -63,81 +94,20 @@ validate_test_domain() {
 }
 
 validate_image_digest() {
-  local ref="$1"
-  local label="${2:-image}"
-  "${PYTHON_BIN}" - "${ref}" "${label}" <<'PYEOF'
-import re
-import sys
-
-ref = sys.argv[1].strip()
-label = sys.argv[2]
-match = re.fullmatch(r"([^\s]+)@(sha256:[0-9a-f]{64})", ref)
-if not match:
-    sys.stderr.write(
-        f"[semantica-release][ERROR] {label} '{ref}' must be pinned with @sha256:<64-hex>.\n"
-    )
-    sys.exit(1)
-
-repo_part = match.group(1)
-last_segment = repo_part.rsplit("/", 1)[-1]
-if ":" in last_segment or not last_segment:
-    sys.stderr.write(
-        f"[semantica-release][ERROR] {label} '{ref}' must not use mutable tags before @sha256.\n"
-    )
-    sys.exit(1)
-PYEOF
+  local ref="$1" label="${2:-image}" repo
+  if [[ ! "$ref" =~ ^[[:space:]]*([^[:space:]]+)@sha256:[0-9a-f]{64}[[:space:]]*$ ]]; then
+    log_error "$label '$ref' must be pinned with @sha256:<64-hex>."
+    return 1
+  fi
+  repo="${BASH_REMATCH[1]}"
+  if [[ -z "${repo##*/}" || "${repo##*/}" == *:* ]]; then
+    log_error "$label '$ref' must not use mutable tags before @sha256."
+    return 1
+  fi
 }
 
 resolve_expected_migration_head() {
-  local repo_root="$1"
-  "${PYTHON_BIN}" - "${repo_root}" <<'PYEOF'
-import ast
-from pathlib import Path
-import sys
-
-versions_dir = Path(sys.argv[1]) / "backend" / "migrations" / "versions"
-if not versions_dir.is_dir():
-    sys.stderr.write(f"[semantica-release][ERROR] Missing migrations dir: {versions_dir}\n")
-    sys.exit(1)
-
-revisions: set[str] = set()
-referenced_parents: set[str] = set()
-
-for py_file in sorted(versions_dir.glob("*.py")):
-    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    rev = None
-    down = None
-    for node in tree.body:
-        target_name = None
-        value_node = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target_name = node.targets[0].id
-            value_node = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            target_name = node.target.id
-            value_node = node.value
-        if target_name == "revision" and isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
-            rev = value_node.value
-        elif target_name == "down_revision" and value_node is not None:
-            val = ast.literal_eval(value_node)
-            down = val
-    if rev is None:
-        continue
-    revisions.add(rev)
-    if isinstance(down, str) and down:
-        referenced_parents.add(down)
-    elif isinstance(down, (tuple, list)):
-        referenced_parents.update(item for item in down if isinstance(item, str) and item)
-
-heads = sorted(revisions - referenced_parents)
-if len(heads) != 1:
-    sys.stderr.write(
-        f"[semantica-release][ERROR] Expected single Alembic head, found {len(heads)}: {heads}\n"
-    )
-    sys.exit(1)
-
-print(heads[0])
-PYEOF
+  "${PYTHON_BIN}" "$(dirname "${BASH_SOURCE[0]}")/migration_head.py" "$1"
 }
 
 read_app_version() {
@@ -165,6 +135,14 @@ run_remote_ssh() {
   local host="$1"
   local remote_cmd="$2"
   ssh -o BatchMode=yes -o ConnectTimeout="${SSH_CONNECT_TIMEOUT:-10}" "${host}" "${remote_cmd}"
+}
+
+run_cluster_kubectl() {
+  run_remote_ssh "${DEPLOY_HOST}" "kubectl --context '${CLUSTER_CONTEXT}' $1"
+}
+
+run_namespace_kubectl() {
+  run_cluster_kubectl "-n '${APP_NAMESPACE}' $1"
 }
 
 copy_remote_scp() {

@@ -196,7 +196,8 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
   const { payload = {}, kind, status, reverse_refs = [] } = asset;
   const layer = asset.file_path.startsWith('ontology/') ? 'ontology' : asset.file_path.startsWith('semantic_models/') ? 'semantic' : 'mapping';
   const direct = reverse_refs.filter(ref => byRef.get(ref)?.kind === 'metric');
-  const indirect = asset.affected_metrics?.filter(ref => !direct.includes(ref));
+  const directRefs = new Set(direct);
+  const indirect = asset.affected_metrics?.filter(ref => !directRefs.has(ref));
   const fields = kind === 'dataset' ? ledger.items.filter(i => i.kind === 'field' && i.dataset === asset.dataset) : [];
   const pair = (p: { from: string; to: string }) => `${payload.from}.${p.from} = ${payload.to}.${p.to}`;
   async function inspect(template: boolean) {
@@ -296,7 +297,7 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
               <div className="space-y-1">
                 <p>直接关联指标 · {direct.length}</p>
                 {links(direct)}
-                {reverse_refs.length > direct.length && links(reverse_refs.filter(ref => !direct.includes(ref)))}
+                {reverse_refs.length > direct.length && links(reverse_refs.filter(ref => !directRefs.has(ref)))}
               </div>
             </Fact>
             {!!indirect?.length && <Fact label="间接受影响">{links(indirect)}</Fact>}

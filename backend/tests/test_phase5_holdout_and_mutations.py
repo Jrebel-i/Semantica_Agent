@@ -1,6 +1,7 @@
 """Phase 5. Frozen synthetic evidence and local model replies, real semantic gates."""
 
 import json
+import re
 from collections import Counter
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -20,7 +21,7 @@ from test_semantic_reduce import claim
 from test_stage1_semantic_v2 import BUDGET, MODELS, compact_extract, fixture_spans, second
 from test_stage1_semantic_v2 import env as env
 
-from semantica_agent.modules.distillation import semantic_pipeline
+from semantica_agent.modules.distillation import semantic_pipeline, semantic_verify
 from semantica_agent.modules.distillation.evidence_identity import semantic_fingerprint
 from semantica_agent.modules.distillation.evidence_ledger import Evidence, discover
 from semantica_agent.modules.distillation.semantic_reduce import reduce_rules_v2
@@ -627,7 +628,7 @@ class MemoryCalls:
         self.stages[number] = stage
 
 
-def plan(doc, project="knowledge_only"):
+def plan(doc, project="knowledge_only", *, legacy=False):
     raw = doc.markdown.encode()
     parsed = parse_document_bytes(
         filename="holdout.md", raw_bytes=raw, max_upload_bytes=65536, max_uncompressed_bytes=65536
@@ -637,7 +638,14 @@ def plan(doc, project="knowledge_only"):
     settings = SimpleNamespace(zone_a_max_batch_bytes=1024 if doc.layout == "override" else None)
     digest = sha256(raw).hexdigest()
     pieces, signature = prepare_plan(
-        settings, POLICY, lines, sections, PARSER_VERSION, digest, project
+        settings,
+        POLICY,
+        lines,
+        sections,
+        PARSER_VERSION,
+        digest,
+        project,
+        legacy_replacement=legacy,
     )
     return pieces, signature, lines, sections, parsed.parser_warnings
 
@@ -1090,6 +1098,10 @@ def test_stage1_all_required():
     assert not audit["semantic_audit"]["repair_attempted"]
 
 
+SCIENTIFIC_ONLY = ("= 10e3", "= 10E+3", "= 10.5e-2")
+
+
+@pytest.mark.parametrize("protocol", ["obligation-patch-v1", "replacement-v1"])
 @pytest.mark.parametrize(
     "project,first,second_line,field,value",
     [
@@ -1099,14 +1111,16 @@ def test_stage1_all_required():
         ("warehouse", "gross", "= 10", "proposed_predicate", "= 10"),
         *(
             ("warehouse", expr, "net", "proposed_predicate", "= 10")
-            for expr in (">= 10", "= 10.5", "= 10e3")
+            for expr in (">= 10", "= 10.5", *SCIENTIFIC_ONLY, "= 10e3 and 25")
         ),
         ("knowledge_only", "sales_amount", "net", "proposed_column", "sales_amount"),
         ("knowledge_only", "retail_sales", "net", "proposed_table_ref", "retail_sales"),
         ("knowledge_only", "= 10", "net", "proposed_predicate", "= 10"),
     ],
 )
-def test_block_mapping_and_question_without_echo(project, first, second_line, field, value):
+def test_block_mapping_and_question_without_echo(
+    project, first, second_line, field, value, protocol
+):
     class Smuggle(Replies):
         def extract(self, spans):
             data = super().extract(spans)
@@ -1141,13 +1155,18 @@ def test_block_mapping_and_question_without_echo(project, first, second_line, fi
         f"Gross {first}\n\nNet {second_line}",
         (Fact("Gross", "毛额"), Fact("Net", "净额")),
     )
-    pieces, _, lines, _, warnings = plan(doc, project)
+    legacy = protocol == "replacement-v1"
+    calls = MemoryCalls()
+    calls.repair_protocol = protocol
+    pieces, _, lines, _, warnings = plan(doc, project, legacy=legacy)
     generated, audit, *_ = run_stage1_semantic_v3(
-        MemoryCalls(), Smuggle(doc), POLICY, pieces, project, lines, warnings, version_id="fixture"
+        calls, Smuggle(doc), POLICY, pieces, project, lines, warnings, version_id="fixture"
     )
     assert audit["final_status"] == "verify_warning"
     expected = ["FABRICATED_MAPPING_BLOCKED"] * 2
-    if field == "proposed_predicate":
+    # S04 Wave C (40b171e, cbacdd8) excludes scientific notation from numeric facts.
+    # The frozen replacement protocol still counts its digits. Both reject the partial predicate.
+    if field == "proposed_predicate" and (legacy or first not in SCIENTIFIC_ONLY):
         expected.append(MISSING)
     assert [d["code"] for d in audit["verification_diffs"]] == expected
     assert not audit["business_questions"] and not generated["business_questions"]
@@ -1203,6 +1222,21 @@ class Stage2Gateway(WireGateway):
     def respond(self, *, request, model, **kwargs):
         system, user = json.loads(request)["messages"]
         payload = json.loads(user["content"])
+        # Identify the stage from the supplied data independently of the instructions.
+        extract, inventory, audit, repair, relation = semantic_verify.PROMPTS
+        if "pairs" in payload:
+            expected = relation, "ReduceRelationResponse"
+        elif "defects" in payload:
+            expected = repair, "Stage2ExtractWireV3"
+        elif "own_inventory" in payload["sources"][0]:
+            expected = audit, "AuditWireV3"
+        elif "mentions" in payload["sources"][0]:
+            expected = extract, "Stage2ExtractWireV3"
+        else:
+            expected = inventory, "InventoryWireV3"
+        prompt, schema = system["content"].rsplit("\n", 1)
+        assert system["role"] == "system"
+        assert (prompt, json.loads(schema)["title"]) == expected
         if "ReduceRelationResponse" in system["content"]:
             return dict(
                 relations=[
@@ -1213,7 +1247,17 @@ class Stage2Gateway(WireGateway):
         sources = [dict(s, text=source_text(s)) for s in payload["sources"]]
         if "InventoryWireV3" in system["content"]:
             assert set(payload) == {"target", "sources"}
-            assert all(set(s) == {"id", "rows"} for s in payload["sources"])
+            # These fixtures contain only one line per source. Check every literal
+            # against the original text, independently of the production index.
+            for raw in payload["sources"]:
+                ((line, text),) = raw["rows"]
+                tokens = re.finditer(r"[<>]=|\d{4}-\d{2}-\d{2}|\d+(?:\.\d+)?%?", text)
+                literals = [
+                    [f"l{i}", line, token.start(), token.end(), token[0]]
+                    for i, token in enumerate(tokens, 1)
+                ]
+                assert set(raw) == ({"id", "rows", "literals"} if literals else {"id", "rows"})
+                assert raw.get("literals", []) == literals
             self.calls.extend((s["text"], "inventory", model) for s in sources)
             return dict(
                 inventories=[
@@ -1411,6 +1455,8 @@ def test_stage2_relation_split(relation):
 
         def run_call(self, *, request_bytes, validate, role, **kwargs):
             body = json.loads(request_bytes)
+            prompt, _ = body["messages"][0]["content"].rsplit("\n", 1)
+            assert prompt == semantic_verify.PROMPTS[-1]
             payload = json.loads(body["messages"][-1]["content"])
             self.votes[role] = relation if role == "verifier_2" else "EQUIVALENT"
             answer = dict(

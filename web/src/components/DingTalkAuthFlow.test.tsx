@@ -1,51 +1,12 @@
+import { managedWarehouse } from '../test/projectFixtures';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse, systemResponses } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
-import type { ProjectItem } from '../lib/projectsApi';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function versionAndReady(url: string) {
-  if (url.includes('/api/v1/system/version')) {
-    return jsonResponse({
-      code: 'OK',
-      message: 'success',
-      request_id: 'req_ver',
-      data: {
-        app_version: '0.1.0',
-        git_sha: 'abc1234',
-        build_id: '0.1.0+abc1234',
-        migration_head: '0007_dingtalk_oauth_and_identities',
-        web_build: null,
-        build_aligned: true,
-        alignment_status: 'aligned',
-        alignment_reason: 'ok',
-        server_time_utc: '2026-12-14T00:00:00Z',
-      },
-    });
-  }
-  return jsonResponse({
-    code: 'OK',
-    message: 'ready',
-    request_id: 'req_ready',
-    data: {
-      status: 'ready',
-      ready: true,
-      checks: { database: 'ok', migrations: 'ok' },
-      migration_head: '0007_dingtalk_oauth_and_identities',
-      expected_migration_head: '0007_dingtalk_oauth_and_identities',
-      detail: 'ready',
-      checked_at_utc: '2026-12-14T00:00:00Z',
-    },
-  });
-}
+const versionAndReady = systemResponses('0007_dingtalk_oauth_and_identities');
 
 describe('DingTalk OAuth login, pending isolation, and admin approval UI', () => {
   beforeEach(() => {
@@ -92,7 +53,9 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     expect(screen.getByTestId('login-error-box')).toHaveTextContent('req_dt_unconf');
   });
 
-  it.each(['switch', 'retry'])('scrubs pending callback and handles %s without replay', async mode => {
+  it.each(['switch', 'retry'].flatMap(mode =>
+    ['/', '/p/alpha/knowledge/documents?search=订单', '//other.invalid'].map(returnTo => ({ mode, returnTo })),
+  ))('scrubs pending callback and handles $mode without replay for $returnTo', async ({ mode, returnTo }) => {
     window.history.pushState({}, '', '/login/callback?authCode=code_pending_1&state=state_abc_1');
 
     vi.stubGlobal(
@@ -100,33 +63,26 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
       vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('/api/v1/auth/dingtalk/callback')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'pending',
-              request_id: 'req_cb_pending',
-              data: {
-                status: 'pending',
-                access_token: null,
-                token_type: null,
-                expires_in: null,
-                expires_at_utc: null,
-                session_id: null,
-                user: {
-                  user_id: 'usr_dt_1',
-                  username: 'dt_abcd123456',
-                  display_name: '钉钉待审成员',
-                  auth_method: 'dingtalk',
-                  status: 'pending',
-                  role_id: 'user',
-                  role_name: '待准入成员',
-                  permissions: [],
-                },
-                pending_reason: '账号已登记，等待平台管理员审批准入。',
-                return_to: '/',
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_cb_pending', {
+            status: 'pending',
+            access_token: null,
+            token_type: null,
+            expires_in: null,
+            expires_at_utc: null,
+            session_id: null,
+            user: {
+              user_id: 'usr_dt_1',
+              username: 'dt_abcd123456',
+              display_name: '钉钉待审成员',
+              auth_method: 'dingtalk',
+              status: 'pending',
+              role_id: 'user',
+              role_name: '待准入成员',
+              permissions: [],
+            },
+            pending_reason: '账号已登记，等待平台管理员审批准入。',
+            return_to: returnTo,
+          }, 'pending'));
         }
         return Promise.resolve(versionAndReady(url));
       }),
@@ -146,6 +102,10 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
       const url = String(input);
       if (url.includes('/auth/dingtalk/')) {
         oauthRequests.push(url);
+        if (oauthRequests.length === 3) {
+          // A same-page fragment lets jsdom perform the real location.replace.
+          return okResponse('req_retry', { authorize_url: '#fresh-authorization' });
+        }
         return jsonResponse({ code: 'AUTH_DINGTALK_UNAVAILABLE', message: '暂不可用' }, 503);
       }
       if (url.endsWith('/auth/session')) {
@@ -174,14 +134,24 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
       expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
       reload.unmount();
     }
-    expect(oauthRequests).toEqual(Array(2).fill('/api/v1/auth/dingtalk/start?return_to=%2F'));
+    const query = returnTo.startsWith('//') ? '' : `?return_to=${encodeURIComponent(returnTo)}`;
+    const start = `/api/v1/auth/dingtalk/start${query}`;
+    expect(oauthRequests).toEqual([start, start]);
+    render(<App />);
+    await waitFor(() => expect(window.location.hash).toBe('#fresh-authorization'));
+    expect(oauthRequests).toEqual([start, start, start]);
+    expect(window.location.search).toBe('');
+    expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
   });
 
-  it('explains revoked admission without retrying login or storing a session', async () => {
-    window.history.pushState({}, '', '/login/callback?authCode=revoked&state=old');
+  it.each(['authCode', 'code'])('explains revoked admission without retrying %s or storing a session', async key => {
+    const requestId = `req_revoked_${key}`;
+    const requests: string[] = [];
+    window.history.pushState({}, '', `/login/callback?${key}=revoked&state=old`);
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      if (String(input).includes('/auth/dingtalk/')) requests.push(String(input));
       if (String(input).includes('/auth/dingtalk/callback')) {
-        return jsonResponse({ code: 'AUTH_USER_DISABLED', message: 'disabled', request_id: 'req_revoked' }, 403);
+        return jsonResponse({ code: 'AUTH_USER_DISABLED', message: 'disabled', request_id: requestId }, 403);
       }
       return versionAndReady(String(input));
     });
@@ -189,7 +159,9 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     const error = await screen.findByTestId('dingtalk-callback-error');
     expect(error).toHaveTextContent('平台准入已撤销');
     expect(error).toHaveTextContent('联系平台管理员');
-    expect(error).toHaveTextContent('req_revoked');
+    expect(error).toHaveTextContent(requestId);
+    expect(requests).toEqual(['/api/v1/auth/dingtalk/callback']);
+    expect(window.location.search).toBe('');
     expect(localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
   });
 
@@ -230,104 +202,50 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
 
     // Now simulate approved DingTalk callback -> active JWT -> scoped workbench with proj_alpha only.
     window.history.pushState({}, '', '/login/callback?authCode=code_alice&state=state_active_1');
-    const alphaProj: ProjectItem = {
-      storage_backend: 'postgresql',
-      project_id: 'proj_alpha',
-      name: '数仓甲',
-      description: '',
-      type: 'warehouse',
-      default_dialect: 'Doris',
-      git_repo_url: '',
-      dtb_pull_configured: false,
-      status: 'active',
-      provision_state: { postgresql: 'done' },
-      last_error: null,
-      git_head: null,
-      b_table_count: 0,
-      members_version: 1,
-      created_at_utc: '2026-12-14T00:00:00Z',
-      updated_at_utc: '2026-12-14T00:00:00Z',
-      archived_at_utc: null,
-    };
+    const alphaProj = managedWarehouse('proj_alpha');
 
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('/api/v1/auth/dingtalk/callback')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'authenticated',
-              request_id: 'req_cb_ok',
-              data: {
-                status: 'active',
-                access_token: 'dt_jwt_active_alice',
-                token_type: 'Bearer',
-                expires_in: 28800,
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                session_id: 'sess_alice',
-                user: {
-                  user_id: 'usr_alice',
-                  username: 'dt_alice001',
-                  display_name: '艾丽斯',
-                  auth_method: 'dingtalk',
-                  status: 'active',
-                  role_id: 'user',
-                  role_name: '业务问数成员',
-                  permissions: ['ask:chat', 'personal:workspace'],
-                },
-                pending_reason: null,
-                return_to: '/',
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_cb_ok', {
+            status: 'active',
+            access_token: 'dt_jwt_active_alice',
+            token_type: 'Bearer',
+            expires_in: 28800,
+            expires_at_utc: '2026-12-14T20:00:00Z',
+            session_id: 'sess_alice',
+            user: {
+              user_id: 'usr_alice',
+              username: 'dt_alice001',
+              display_name: '艾丽斯',
+              auth_method: 'dingtalk',
+              status: 'active',
+              role_id: 'user',
+              role_name: '业务问数成员',
+              permissions: ['ask:chat', 'personal:workspace'],
+            },
+            pending_reason: null,
+            return_to: '/',
+          }, 'authenticated'));
         }
         if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_sess_alice',
-              data: {
-                session_id: 'sess_alice',
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                user: {
-                  user_id: 'usr_alice',
-                  username: 'dt_alice001',
-                  display_name: '艾丽斯',
-                  auth_method: 'dingtalk',
-                  status: 'active',
-                  role_id: 'user',
-                  role_name: '业务问数成员',
-                  permissions: ['ask:chat', 'personal:workspace'],
-                },
-                authorized_projects: [
-                  {
-                    project_id: 'proj_alpha',
-                    name: '数仓甲',
-                    effective_permissions: ['ask:chat', 'personal:workspace'],
-                  },
-                ],
-                credential_status: {
-                  litellm_sk_bound: false,
-                  litellm_sk_masked: null,
-                  dtb_dev_key_bound: false,
-                  dtb_dev_key_masked: null,
-                },
-              },
-            }),
-          );
+          return Promise.resolve(activeSessionResponse('req_sess_alice', {
+            session_id: 'sess_alice',
+            user: {
+              user_id: 'usr_alice', username: 'dt_alice001', display_name: '艾丽斯',
+              auth_method: 'dingtalk',
+              role_id: 'user', role_name: '业务问数成员',
+              permissions: ['ask:chat', 'personal:workspace'],
+            },
+            authorized_projects: [
+              { project_id: 'proj_alpha', name: '数仓甲', effective_permissions: ['ask:chat', 'personal:workspace'] },
+            ],
+          }));
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_projs_alice',
-              data: { items: [alphaProj], total: 1 },
-            }),
-          );
+          return Promise.resolve(okResponse('req_projs_alice', { items: [alphaProj], total: 1 }));
         }
         return Promise.resolve(versionAndReady(url));
       }),
@@ -348,30 +266,12 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     expect(screen.queryByTestId('project-option-proj_beta')).not.toBeInTheDocument();
   });
 
-  it('approves pending DingTalk user and revokes active user inside governance RBAC panel', async () => {
+  it.each([1, 2, 3])('approves, revokes and restores the DingTalk user on directory page %i', async lastPage => {
     const user = userEvent.setup();
     window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'jwt_admin');
     window.history.pushState({}, '', '/governance');
 
-    const projAlpha: ProjectItem = {
-      storage_backend: 'postgresql',
-      project_id: 'proj_alpha',
-      name: '数仓甲',
-      description: '',
-      type: 'warehouse',
-      default_dialect: 'Doris',
-      git_repo_url: '',
-      dtb_pull_configured: false,
-      status: 'active',
-      provision_state: { postgresql: 'done' },
-      last_error: null,
-      git_head: null,
-      b_table_count: 0,
-      members_version: 1,
-      created_at_utc: '2026-12-14T00:00:00Z',
-      updated_at_utc: '2026-12-14T00:00:00Z',
-      archived_at_utc: null,
-    };
+    const projAlpha = managedWarehouse('proj_alpha');
 
     let aliceStatus: 'pending' | 'active' | 'disabled' = 'pending';
     let aliceProjects: string[] = [];
@@ -383,140 +283,54 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
         const url = String(input);
         const method = (init?.method || 'GET').toUpperCase();
         if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_sess_admin',
-              data: {
-                session_id: 'sess_adm',
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                user: {
-                  user_id: 'usr_admin',
-                  username: 'ops-admin',
-                  display_name: '平台管理员',
-                  auth_method: 'password',
-                  status: 'active',
-                  role_id: 'admin',
-                  role_name: '平台管理员',
-                  permissions: ['ask:chat', 'iam:grant_users', 'admin:platform'],
-                },
-                authorized_projects: [
-                  {
-                    project_id: 'proj_alpha',
-                    name: '数仓甲',
-                    effective_permissions: ['ask:chat', 'iam:grant_users', 'admin:platform'],
-                  },
-                ],
-                credential_status: {
-                  litellm_sk_bound: false,
-                  litellm_sk_masked: null,
-                  dtb_dev_key_bound: false,
-                  dtb_dev_key_masked: null,
-                },
+          return Promise.resolve(activeSessionResponse('req_sess_admin', {
+            session_id: 'sess_adm',
+            user: {
+              user_id: 'usr_admin', username: 'ops-admin', display_name: '平台管理员',
+              role_id: 'admin', role_name: '平台管理员',
+              permissions: ['ask:chat', 'iam:grant_users', 'admin:platform'],
+            },
+            authorized_projects: [
+              {
+                project_id: 'proj_alpha', name: '数仓甲',
+                effective_permissions: ['ask:chat', 'iam:grant_users', 'admin:platform'],
               },
-            }),
-          );
+            ],
+          }));
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_p',
-              data: { items: [projAlpha], total: 1 },
-            }),
-          );
+          return Promise.resolve(okResponse('req_p', { items: [projAlpha], total: 1 }));
         }
         if (url.includes('/api/v1/iam/roles')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_r',
-              data: {
-                items: [
-                  {
-                    role_id: 'user',
-                    name: '业务问数成员',
-                    description: 'chat',
-                    permissions: ['ask:chat', 'personal:workspace'],
-                    is_builtin: true,
-                    enabled: true,
-                    version: 1,
-                    updated_at_utc: '2026-12-14T00:00:00Z',
-                  },
-                ],
-                permission_catalog: [],
+          return Promise.resolve(okResponse('req_r', {
+            items: [
+              {
+                role_id: 'user',
+                name: '业务问数成员',
+                description: 'chat',
+                permissions: ['ask:chat', 'personal:workspace'],
+                is_builtin: true,
+                enabled: true,
+                version: 1,
+                updated_at_utc: '2026-12-14T00:00:00Z',
               },
-            }),
-          );
+            ],
+            permission_catalog: [],
+          }));
         }
         if (url.includes('/api/v1/iam/users')) {
-          if (aliceStatus === 'disabled' && !url.includes('page=2')) {
-            return Promise.resolve(jsonResponse({
-              code: 'OK', message: 'success', request_id: 'req_local',
-              data: {
-                items: [{ user_id: 'local', auth_method: 'local', status: 'disabled' }],
-                page: 1, page_size: 1, total: 2, total_pages: 2,
-              },
+          const page = Number(new URL(url, location.href).searchParams.get('page') ?? 1);
+          const pages = aliceStatus === 'disabled' ? lastPage : 1;
+          const pagination = { page, page_size: 1, total: pages, total_pages: pages };
+          if (page < pages) {
+            return Promise.resolve(okResponse('req_local', {
+              items: [{ user_id: `local-${page}`, auth_method: 'local', status: 'disabled' }],
+              ...pagination,
             }));
           }
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_u',
-              data: {
-                items: [
-                  {
-                    user_id: 'usr_dt_alice',
-                    username: 'dt_alice01',
-                    display_name: '钉钉艾丽斯',
-                    auth_method: 'dingtalk',
-                    status: aliceStatus,
-                    role_id: 'user',
-                    role_name: '业务问数成员',
-                    dingtalk_corp_id: 'corp_allowed_1',
-                    authorized_projects: aliceProjects,
-                    created_at_utc: '2026-12-14T00:00:00Z',
-                    updated_at_utc: '2026-12-14T00:00:00Z',
-                  },
-                ],
-                page: 1,
-                page_size: 50,
-                total: 1,
-                total_pages: 1,
-              },
-            }),
-          );
-        }
-        if (url.includes('/api/v1/projects/proj_alpha/members')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_pm',
-              data: { project_id: 'proj_alpha', members_version: 1, items: aliceProjects.length ? [{user_id:'usr_dt_alice',role_id:'user',display_name:'钉钉艾丽斯'}] : [] },
-            }),
-          );
-        }
-        if (url.includes('/api/v1/iam/dingtalk-grants') && method === 'POST') {
-          const parsed = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-          grantPayloads.push(parsed);
-          if (grantPayloads.length === 3) {
-            return Promise.resolve(jsonResponse({ code: 'SERVICE_NOT_READY', message: '暂不可用' }, 503));
-          }
-          aliceStatus = parsed.status === 'disabled' ? 'disabled' : 'active';
-          aliceProjects = Array.isArray(parsed.authorized_projects)
-            ? parsed.authorized_projects.map(String)
-            : [];
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'updated',
-              request_id: 'req_grant_ok',
-              data: {
+          return Promise.resolve(okResponse('req_u', {
+            items: [
+              {
                 user_id: 'usr_dt_alice',
                 username: 'dt_alice01',
                 display_name: '钉钉艾丽斯',
@@ -529,8 +343,36 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
                 created_at_utc: '2026-12-14T00:00:00Z',
                 updated_at_utc: '2026-12-14T00:00:00Z',
               },
-            }),
-          );
+            ],
+            ...pagination,
+          }));
+        }
+        if (url.includes('/api/v1/projects/proj_alpha/members')) {
+          return Promise.resolve(okResponse('req_pm', { project_id: 'proj_alpha', members_version: 1, items: aliceProjects.length ? [{user_id:'usr_dt_alice',role_id:'user',display_name:'钉钉艾丽斯'}] : [] }));
+        }
+        if (url.includes('/api/v1/iam/dingtalk-grants') && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          grantPayloads.push(parsed);
+          if (grantPayloads.length === 3) {
+            return Promise.resolve(jsonResponse({ code: 'SERVICE_NOT_READY', message: '暂不可用' }, 503));
+          }
+          aliceStatus = parsed.status === 'disabled' ? 'disabled' : 'active';
+          aliceProjects = Array.isArray(parsed.authorized_projects)
+            ? parsed.authorized_projects.map(String)
+            : [];
+          return Promise.resolve(okResponse('req_grant_ok', {
+            user_id: 'usr_dt_alice',
+            username: 'dt_alice01',
+            display_name: '钉钉艾丽斯',
+            auth_method: 'dingtalk',
+            status: aliceStatus,
+            role_id: 'user',
+            role_name: '业务问数成员',
+            dingtalk_corp_id: 'corp_allowed_1',
+            authorized_projects: aliceProjects,
+            created_at_utc: '2026-12-14T00:00:00Z',
+            updated_at_utc: '2026-12-14T00:00:00Z',
+          }, 'updated'));
         }
         return Promise.resolve(versionAndReady(url));
       }),

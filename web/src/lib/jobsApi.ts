@@ -1,5 +1,6 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiRequest } from './apiClient';
+import { readSystem, type RequestOptions, type SystemPageOptions, type SystemReadOptions } from './systemApi';
 
 export type JobItem = components['schemas']['JobItem'];
 export type JobDetailItem = components['schemas']['JobDetailItem'];
@@ -8,67 +9,23 @@ export type SubmitJobInput = components['schemas']['SubmitJobInput'];
 export type RecoverySummary = components['schemas']['RecoverySummary'];
 export type JobState = JobItem['state'];
 
-export interface ListJobsParams {
-  projectId?: string | null;
+export interface ListJobsParams extends SystemPageOptions {
   state?: JobState | '';
-  page?: number;
-  pageSize?: number;
-  signal?: AbortSignal;
-  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
-export function fetchJobs(params: ListJobsParams = {}): Promise<ApiResult<PaginatedJobs>> {
-  const qs = new URLSearchParams();
-  if (params.projectId) {
-    qs.set('project_id', params.projectId);
-  }
-  if (params.state) {
-    qs.set('state', params.state);
-  }
-  qs.set('page', String(params.page ?? 1));
-  qs.set('page_size', String(params.pageSize ?? 5));
-
-  const headers: Record<string, string> = {};
-  if (params.projectId) {
-    headers['X-Semantica-Project'] = params.projectId;
-  }
-
-  return apiRequest<PaginatedJobs>(`/api/v1/system/jobs?${qs.toString()}`, {
-    headers,
-    signal: params.signal,
-    onUnauthorized: params.onUnauthorized,
+export function fetchJobs(params: ListJobsParams = {}) {
+  return readSystem<PaginatedJobs>('jobs', params, {
+    state: params.state,
+    page: String(params.page ?? 1),
+    page_size: String(params.pageSize ?? 5),
   });
 }
 
-export function fetchJobDetail(
-  jobId: string,
-  options: {
-    projectId?: string | null;
-    signal?: AbortSignal;
-    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
-  } = {},
-): Promise<ApiResult<JobDetailItem>> {
-  const qs = new URLSearchParams();
-  const headers: Record<string, string> = {};
-  if (options.projectId) {
-    qs.set('project_id', options.projectId);
-    headers['X-Semantica-Project'] = options.projectId;
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiRequest<JobDetailItem>(`/api/v1/system/jobs/${encodeURIComponent(jobId)}${suffix}`, {
-    headers,
-    signal: options.signal,
-    onUnauthorized: options.onUnauthorized,
-  });
+export function fetchJobDetail(jobId: string, options: SystemReadOptions = {}) {
+  return readSystem<JobDetailItem>(`jobs/${encodeURIComponent(jobId)}`, options);
 }
 
-export function submitJob(
-  payload: SubmitJobInput,
-  options: {
-    signal?: AbortSignal;
-    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
-  } = {},
-): Promise<ApiResult<JobDetailItem>> {
+export function submitJob(payload: SubmitJobInput, options: RequestOptions = {}) {
   return apiRequest<JobDetailItem>('/api/v1/system/jobs', {
     method: 'POST',
     body: payload,
@@ -78,13 +35,7 @@ export function submitJob(
   });
 }
 
-export function recoverJobs(
-  options: {
-    executeInline?: boolean;
-    signal?: AbortSignal;
-    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
-  } = {},
-): Promise<ApiResult<RecoverySummary>> {
+export function recoverJobs(options: RequestOptions & { executeInline?: boolean } = {}) {
   return apiRequest<RecoverySummary>('/api/v1/system/jobs/recover', {
     method: 'POST',
     body: { execute_inline: options.executeInline ?? true },

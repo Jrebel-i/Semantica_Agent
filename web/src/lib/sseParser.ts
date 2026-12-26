@@ -29,83 +29,92 @@ export interface SseParseResult {
 const KNOWN_EVENTS = new Set<string>(CONTRACT_SSE_EVENTS);
 
 export class ContractSseStreamDecoder {
-  private buffer = '';
+  private fragments: string[] = [];
+  private suffix = '';
   private decoder = new TextDecoder('utf-8');
+  private pending?: Uint8Array;
+  private used = 0;
 
   feedBytes(chunk: Uint8Array): SseParseResult {
-    const text = this.decoder.decode(chunk, { stream: true });
-    return this.feedText(text);
+    // UTF-8 encodes LF only as 0x0A. Without it no event can finish. Copy
+    // small fragments because the transport may reuse its buffer immediately.
+    if (this.used + chunk.length <= 8192 && !chunk.includes(10)) {
+      this.pending ??= new Uint8Array(8192);
+      this.pending.set(chunk, this.used);
+      this.used += chunk.length;
+      return { frames: [], errors: [] };
+    }
+    return this.consume(this.decodePending() + this.decoder.decode(chunk, { stream: true }));
   }
 
   feedText(chunk: string): SseParseResult {
-    // A transport chunk can split either CRLF in the SSE delimiter.
-    if (this.buffer.endsWith('\r') && chunk.startsWith('\n')) this.buffer = this.buffer.slice(0,-1);
-    this.buffer += chunk.replace(/\r\n/g, '\n');
-    return this.drainCompleteBlocks();
+    return this.consume(this.decodePending() + chunk);
   }
 
-  flush(): SseParseResult {
-    const tail = this.decoder.decode();
-    if (tail) {
-      this.buffer += tail.replace(/\r\n/g, '\n');
+  private decodePending() {
+    if (!this.used) return '';
+    const bytes = this.pending!.subarray(0, this.used);
+    this.used = 0;
+    return this.decoder.decode(bytes, { stream: true });
+  }
+
+  private consume(chunk: string): SseParseResult {
+    const result: SseParseResult = { frames: [], errors: [] };
+    if (this.suffix.endsWith('\r') && chunk.startsWith('\n')) this.suffix = this.suffix.slice(0, -1);
+    const text = this.suffix + chunk.replace(/\r\n/g, '\n');
+    let start = 0;
+    for (let end = text.indexOf('\n\n'); end !== -1; end = text.indexOf('\n\n', start)) {
+      this.emit(text.slice(start, end), result);
+      start = end + 2;
     }
-    const result = this.drainCompleteBlocks();
-    if (this.buffer.trim()) {
-      const parsed = parseSingleBlock(this.buffer);
-      this.buffer = '';
-      if ('frame' in parsed) {
-        result.frames.push(parsed.frame);
-      } else if ('error' in parsed) {
-        result.errors.push(parsed.error);
-      }
+    // The next delimiter needs at most the final two characters of this tail.
+    this.suffix = text.slice(start);
+    if (this.suffix.length > 1024) {
+      this.fragments.push(this.suffix.slice(0, -2));
+      this.suffix = this.suffix.slice(-2);
     }
     return result;
   }
 
-  private drainCompleteBlocks(): SseParseResult {
-    const frames: ParsedSseFrame[] = [];
-    const errors: Array<{ rawEvent: string; reason: string }> = [];
+  flush(): SseParseResult {
+    const result = this.consume(this.decodePending() + this.decoder.decode());
+    // A whitespace-only prefix still belongs to the next line on reuse.
+    if (!this.suffix.trim() && !this.fragments.some(part => part.trim())) return result;
+    this.emit(this.suffix, result);
+    this.suffix = '';
+    return result;
+  }
 
-    let delimiterIdx = this.buffer.indexOf('\n\n');
-    while (delimiterIdx !== -1) {
-      const block = this.buffer.slice(0, delimiterIdx);
-      this.buffer = this.buffer.slice(delimiterIdx + 2);
-      const parsed = parseSingleBlock(block);
-      if ('frame' in parsed) {
-        frames.push(parsed.frame);
-      } else if ('error' in parsed) {
-        errors.push(parsed.error);
-      }
-      delimiterIdx = this.buffer.indexOf('\n\n');
+  private emit(tail: string, result: SseParseResult) {
+    if (this.fragments.length) {
+      tail = this.fragments.join('') + tail;
+      this.fragments.length = 0;
     }
-
-    return { frames, errors };
+    const parsed = parseSingleBlock(tail);
+    if ('frame' in parsed) result.frames.push(parsed.frame);
+    else if ('error' in parsed) result.errors.push(parsed.error);
   }
 }
 
 function parseSingleBlock(
   block: string,
 ): { frame: ParsedSseFrame } | { error: { rawEvent: string; reason: string } } | Record<string, never> {
-  const lines = block.split('\n');
   let rawEvent = 'message';
-  const dataLines: string[] = [];
-
-  for (const line of lines) {
-    if (!line || line.startsWith(':')) {
-      continue;
+  let first: string | undefined;
+  let rest: string[] | undefined;
+  for (let start = 0; start < block.length;) {
+    const newline = block.indexOf('\n', start);
+    const end = newline < 0 ? block.length : newline;
+    if (block.startsWith('event:', start)) rawEvent = block.slice(start + 6, end).trim();
+    else if (block.startsWith('data:', start)) {
+      const value = block.slice(start + 5, end).trimStart();
+      if (first === undefined) first = value;
+      else (rest ??= [first]).push(value);
     }
-    if (line.startsWith('event:')) {
-      rawEvent = line.slice('event:'.length).trim();
-    } else if (line.startsWith('data:')) {
-      dataLines.push(line.slice('data:'.length).trimStart());
-    }
+    start = end + 1;
   }
-
-  if (dataLines.length === 0) {
-    return {};
-  }
-
-  const rawJson = dataLines.join('\n');
+  if (first === undefined) return {};
+  const rawJson = rest ? rest.join('\n') : first;
   try {
     const parsed = JSON.parse(rawJson) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

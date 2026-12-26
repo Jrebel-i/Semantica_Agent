@@ -195,17 +195,32 @@ def test_warehouse_deletions_follow_release_not_unpublished_pull(warehouse):
     job = client.post(url, json=FULL).json()["data"]["job_id"]
     state = client.app.state
     assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
-    gw.tables_rows[0]["grain"] = ["another_key"]
-    assert pull(client)["changed_tables"]
-    assert pull(client)["changed_tables"]
-    gw.tables_rows.pop()
-    assert pull(client)["failure_category"] == "deletion_limit_exceeded"
-    assert client.get(url).json()["data"]["current"]["b_version"] == first["batch_id"]
-
     from test_zone_b_publication import CONFIG
 
     from semantica_agent.core.errors import AppError
     from semantica_agent.modules.builds.views import read_release
+
+    # #42. Repeating, undoing or combining changes always compares to the published batch.
+    original = gw.tables_rows
+    names = [f"hive.{r['database_name']}.{r['table_name']}" for r in original]
+    for changed in (1, 1, 3, 2, 0):
+        gw.tables_rows = [
+            dict(row, grain=["another_key"]) if changed & (1 << i) else row
+            for i, row in enumerate(original)
+        ]
+        expected = [name for i, name in enumerate(names) if changed & (1 << i)]
+        assert pull(client)["changed_tables"] == sorted(expected)
+    for limit in (0, 1):
+        assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": limit}).is_success
+        for missing in range(len(original)):
+            gw.tables_rows = original[:missing] + original[missing + 1 :]
+            for _ in range(2):
+                reply = pull(client)
+                if limit:
+                    assert reply["deletion_candidates"] == [names[missing]]
+                else:
+                    assert reply["failure_category"] == "deletion_limit_exceeded"
+                assert client.get(url).json()["data"]["current"]["b_version"] == first["batch_id"]
 
     with factory() as session:
         uid = session.get(Project, "proj_dw").created_by
@@ -213,16 +228,12 @@ def test_warehouse_deletions_follow_release_not_unpublished_pull(warehouse):
         read_release(state.engine, state.settings, "proj_dw", user_id=uid).manifest["b_version"]
         == first["batch_id"]
     )
-    assert (
-        client.put(
-            BASE + "/config",
-            json={**CONFIG, "catalog_whitelist": ["hive.air_dw"], "confirm_scope_change": True},
-        ).status_code
-        == 200
-    )
-    with pytest.raises(AppError) as error:
-        read_release(state.engine, state.settings, "proj_dw", user_id=uid)
-    assert error.value.code == "BUILD_SCOPE_CHANGED"
+    for chosen in ("hive.air_dw", "hive.hotel_dw"):
+        body = {**CONFIG, "catalog_whitelist": [chosen], "confirm_scope_change": True}
+        assert client.put(BASE + "/config", json=body).is_success
+        with pytest.raises(AppError) as error:
+            read_release(state.engine, state.settings, "proj_dw", user_id=uid)
+        assert error.value.code == "BUILD_SCOPE_CHANGED"
 
 
 def test_preflight_rejects_changed_inputs_before_writing(workspace, monkeypatch):
@@ -236,9 +247,14 @@ def test_preflight_rejects_changed_inputs_before_writing(workspace, monkeypatch)
     )
     assert client.get(URL, headers=outsider).status_code == 403
     assert client.post(URL, json=FULL, headers=outsider).status_code == 403
-    job = client.post(URL, json=FULL).json()["data"]["job_id"]
-    with create_session_factory(engine).begin() as session:
-        session.get(Project, "proj_one").default_dialect = "Doris"
     monkeypatch.setattr(Indexes, "write_graph", lambda *_: pytest.fail("stale source sent"))
-    assert run_claimed_job(engine, job, settings=settings) == "failed"
-    assert client.get(URL).json()["data"]["current"] is None
+    for field, value in (
+        ("default_dialect", "Doris"),
+        ("default_dialect", "Presto"),
+        ("git_head", "a" * 40),
+    ):
+        job = client.post(URL, json=FULL).json()["data"]["job_id"]
+        with create_session_factory(engine).begin() as session:
+            setattr(session.get(Project, "proj_one"), field, value)
+        assert run_claimed_job(engine, job, settings=settings) == "failed"
+        assert client.get(URL).json()["data"]["current"] is None

@@ -62,7 +62,7 @@ class ChatSandboxSettings(BaseModel):
             raise ValueError("Runner image digests must be unique")
         return self
 
-    def resolve(self, agent_id, build):
+    def images(self) -> tuple[RunnerImage, ...]:
         default = RunnerImage(
             agent_id="pi",
             npm_package="@mariozechner/pi-coding-agent",
@@ -70,7 +70,10 @@ class ChatSandboxSettings(BaseModel):
             protocol_family="pi_rpc",
             image=self.image,
         )
-        for entry in (default, *self.runner_images):
+        return (default, *self.runner_images)
+
+    def resolve(self, agent_id, build):
+        for entry in self.images():
             if entry.agent_id == agent_id and entry.build() == build:
                 return entry.image
         return None

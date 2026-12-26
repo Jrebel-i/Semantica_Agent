@@ -18,6 +18,8 @@ from semantica_agent.modules.warehouse.gateway import (
     SubmitQueryResult,
 )
 
+from .result_input import check_completed
+
 
 class PersonalGateway(Protocol):
     def submit_personal_query(
@@ -86,16 +88,34 @@ def latest_partition_sql(fqn: str, columns: list[str], *, catalog_by_type: bool 
     )
 
 
+def _check_page(result):
+    check_completed(result)
+    if (
+        not result.inline_rows_valid
+        or result.total_count not in (None, len(result.rows))
+        or result.pages_expected not in (None, 1)
+    ):
+        raise ValueError("Incomplete personal query result")
+
+
+def submitted_key(result):
+    if (
+        not isinstance(result, SubmitQueryResult)
+        or result.raw_status != "200"
+        or not isinstance(result.query_key, str)
+        or not QUERY_KEY_PATTERN.fullmatch(result.query_key)
+    ):
+        raise ValueError("Invalid submission")
+    return result.query_key
+
+
 def resolve_latest(columns: list[str], result: PollQueryResult) -> dict[str, str]:
     """Accept one complete aggregate row, with every partition key in catalog order."""
+    _check_page(result)
     if (
-        not result.completed
-        or result.progress < 1
-        or result.truncated
-        or result.columns != ["partition_name"]
+        result.columns != ["partition_name"]
         or len(result.rows) != 1
-        or result.total_count not in (None, 1)
-        or (result.pages_expected, result.pages_received) not in ((None, None), (1, 1), (1, [1]))
+        or not isinstance(result.rows[0], dict)
         or set(result.rows[0]) != {"partition_name"}
     ):
         raise ValueError("Incomplete partition evidence")
@@ -158,13 +178,15 @@ def run_query(
                     data_source=source,
                     default_limit=limit,
                 )
-                if submitted.raw_status != "200" or not QUERY_KEY_PATTERN.fullmatch(
-                    submitted.query_key
-                ):
-                    raise ValueError("Invalid submission")
-                query_key = submitted.query_key
+                query_key = submitted_key(submitted)
                 continue
             result = client.poll_query_result(agent_key=key, query_key=query_key)
+            if not isinstance(result, PollQueryResult):
+                raise ValueError("Invalid polling result")
+            remaining = _remaining(deadline)
+            if result.completed:
+                _check_page(result)
+                return result
         except DtbGatewayError as exc:
             raise DtbGatewayError(
                 category=exc.category,
@@ -184,20 +206,4 @@ def run_query(
                 code="DTB_POLL_FAILED",
                 message="Personal query poll failed",
             ) from None
-        remaining = _remaining(deadline)
-        if result.completed:
-            if (
-                not result.inline_rows_valid
-                or not result.progress >= 1
-                or result.truncated
-                or result.total_count not in (None, len(result.rows))
-                or (result.pages_expected, result.pages_received)
-                not in ((None, None), (1, 1), (1, [1]))
-            ):
-                raise DtbGatewayError(
-                    category="business_error",
-                    code="DTB_POLL_FAILED",
-                    message="Incomplete personal query result",
-                )
-            return result
         time.sleep(min(remaining, settings.dtb_pull_poll_interval_seconds))

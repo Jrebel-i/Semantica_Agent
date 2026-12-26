@@ -102,9 +102,7 @@ class Decision(Base):
 
 
 def invalid():
-    return AppError(
-        status_code=409, code="SYNTHESIS_UNRESOLVED", message="来源、规则或执行版本尚未核实"
-    )
+    return AppError.conflict("SYNTHESIS_UNRESOLVED", "来源、规则或执行版本尚未核实")
 
 
 def create(db, *, user_id, task_id, frozen, target, source):
@@ -291,9 +289,7 @@ def require_new_verification_policy(settings):
         and settings.stage2_verification_protocol == "legacy"
         and "stage2_verification_protocol" in settings.model_fields_set
     ):
-        raise AppError(
-            status_code=412, code="MODEL_POLICY_INVALID", message="新任务须启用独立语义核验"
-        )
+        raise AppError.precondition_failed("MODEL_POLICY_INVALID", "新任务须启用独立语义核验")
 
 
 def gather(engine, settings, *, user_id, frozen, target):
@@ -475,9 +471,7 @@ def reviewed_runs(db, proposal, *, lock=False):
         )
         stats = coverage(db, run.run_id)
         if stats["recovery"]:
-            raise AppError(
-                status_code=409, code="SYNTHESIS_REANALYSIS_REQUIRED", message=stats["recovery"]
-            )
+            raise AppError.conflict("SYNTHESIS_REANALYSIS_REQUIRED", stats["recovery"])
         if (
             run.revision != proposal.current_revision
             or run.phase != "merged"

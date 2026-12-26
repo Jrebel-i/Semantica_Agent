@@ -4,9 +4,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
-from semantica_agent.core.request_context import extract_bearer_token, get_request_id, get_trace_id
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.core.envelope import ApiEnvelope
+from semantica_agent.core.request_context import (
+    get_request_id,
+    reply,
+)
+from semantica_agent.db.engine import database_session
 from semantica_agent.modules.builds.schemas import (
     BuildInput,
     BuildItem,
@@ -15,30 +18,13 @@ from semantica_agent.modules.builds.schemas import (
     RollbackPreview,
 )
 from semantica_agent.modules.builds.usecases import list_builds, submit_build
-from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import require_actor
 
 from .document_policy import PolicyChange, PolicyPreview, authorize
 from .document_policy import preview as policy_preview
 from .usecases import project_for
 
 router = APIRouter(prefix="/api/v1/builds/{project_id}", tags=["builds"])
-
-
-def _actor(request: Request):
-    state = request.app.state
-    return resolve_authenticated_session(
-        state.engine, state.settings, extract_bearer_token(request)
-    )
-
-
-def _reply(request: Request, data):
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
 
 
 @router.get("/jobs")
@@ -52,12 +38,12 @@ def history(
     cursor: Annotated[int, Query(ge=0)] = 0,
 ) -> ApiEnvelope[BuildPage]:
 
-    return _reply(
+    return reply(
         request,
         list_builds(
             request.app.state.engine,
             project_id,
-            _actor(request),
+            require_actor(request),
             page,
             page_size,
             settings=request.app.state.settings,
@@ -72,13 +58,13 @@ def history(
 def submit(request: Request, project_id: str, payload: BuildInput) -> ApiEnvelope[BuildItem]:
 
     state = request.app.state
-    return _reply(
+    return reply(
         request,
         submit_build(
             state.engine,
             state.settings,
             project_id,
-            _actor(request),
+            require_actor(request),
             payload,
             get_request_id(request),
         ),
@@ -89,14 +75,14 @@ def submit(request: Request, project_id: str, payload: BuildInput) -> ApiEnvelop
 def preview(request: Request, project_id: str, snapshot_id: str) -> ApiEnvelope[RollbackPreview]:
     from .rollback import rollback
 
-    return _reply(
+    return reply(
         request,
         rollback(
             request.app.state.engine,
             request.app.state.settings,
             project_id,
             snapshot_id,
-            _actor(request),
+            require_actor(request),
         ),
     )
 
@@ -107,14 +93,14 @@ def restore(
 ) -> ApiEnvelope[RollbackPreview]:
     from .rollback import rollback
 
-    return _reply(
+    return reply(
         request,
         rollback(
             request.app.state.engine,
             request.app.state.settings,
             project_id,
             snapshot_id,
-            _actor(request),
+            require_actor(request),
             expected=payload.expected_release_id,
             request_id=get_request_id(request),
         ),
@@ -123,10 +109,10 @@ def restore(
 
 @router.get("/zone-a-policy")
 def zone_a_preview(request: Request, project_id: str) -> ApiEnvelope[PolicyPreview]:
-    actor = _actor(request)
+    actor = require_actor(request)
     authorize(actor, project_id)
-    with create_session_factory(request.app.state.engine)() as session:
-        return _reply(request, policy_preview(session, project_for(session, project_id, actor)))
+    with database_session(request.app.state.engine) as session:
+        return reply(request, policy_preview(session, project_for(session, project_id, actor)))
 
 
 @router.post("/zone-a-policy")
@@ -134,8 +120,8 @@ def change_policy(
     request: Request, project_id: str, payload: PolicyChange
 ) -> ApiEnvelope[BuildItem]:
     state = request.app.state
-    actor = _actor(request)
-    return _reply(
+    actor = require_actor(request)
+    return reply(
         request,
         submit_build(
             state.engine,

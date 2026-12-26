@@ -89,10 +89,18 @@ def test_only_selected_versions_and_reviewed_targets_link_both_ways(kb):
 def test_inaccessible_active_snapshot_is_not_an_empty_project(kb):
     client, settings = kb
     publish_version(client, settings)
+    version = compile_project(client)["a_version"]
     root = settings.resolved_zone_a_snapshot_root
-    root.rename(root.with_name("offline"))
-    with pytest.raises((AppError, ValueError)):
-        compile_project(client)
+    offline = root.rename(root.with_name("offline"))
+    for empty_mount in (False, True):
+        if empty_mount:
+            root.mkdir(exist_ok=True)
+        with pytest.raises(AppError) as error:
+            compile_project(client)
+        assert error.value.status_code == 404 and error.value.code == "DOC_VERSION_NOT_FOUND"
+    root.rmdir()
+    offline.rename(root)
+    assert compile_project(client)["a_version"] == version
 
 
 def prepare_warehouse(warehouse, *, ticket_grain=None):
@@ -241,7 +249,8 @@ def test_releases_pin_selected_document_until_new_build(kb):
         assert "待审核" not in str(release.manifest)
 
 
-def test_standalone_scenarios_rejected_before_commit(kb):
+@pytest.mark.parametrize("name", ["air", "hotel", "sales_2026"])
+def test_standalone_scenarios_rejected_before_commit(kb, name):
     client, _ = kb
     before = compile_project(client)
     response = client.post(
@@ -249,7 +258,7 @@ def test_standalone_scenarios_rejected_before_commit(kb):
         json={
             "files": [
                 {
-                    "file_path": "scenarios/air.yaml",
+                    "file_path": f"scenarios/{name}.yaml",
                     "operation": "create",
                     "yaml_content": "layer: scenario\ntemplate_version: 1\nscenarios: []",
                 }

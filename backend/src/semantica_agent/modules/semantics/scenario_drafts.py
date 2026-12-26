@@ -8,15 +8,18 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import begin_sqlite_write, read_snapshot
 from semantica_agent.modules.distillation.models import DistillationProposal, DistillationRevision
 from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
+from semantica_agent.modules.projects.usecases import get_project_or_404
 
+from .baselines import current_files, load_documents
 from .mapping_types import build_assets
 from .models import ZoneCDraft, ZoneCFile
 from .native import ontology_data
@@ -27,7 +30,6 @@ from .usecases import (
 )
 from .validator import (
     load_strict_yaml,
-    load_zone_c,
     validate_zone_c_document,
     validate_zone_c_path,
 )
@@ -56,23 +58,15 @@ class ScenarioEditorData(BaseModel):
 
 
 def _invalid(message):
-    return AppError(status_code=422, code="SCENARIO_INPUT_INVALID", message=message)
+    return AppError.invalid("SCENARIO_INPUT_INVALID", message)
 
 
 def _conflict(current=None):
-    return AppError(
-        status_code=409,
-        code="REVISION_CONFLICT",
-        message="场景基准或修订已变化，请比较后重新加载",
+    return AppError.conflict(
+        "REVISION_CONFLICT",
+        "场景基准或修订已变化，请比较后重新加载",
         data={"current": _draft_to_summary(current).model_dump() if current else None},
     )
-
-
-def _files(session, pid):
-    return {
-        f.file_path: f
-        for f in session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == pid))
-    }
 
 
 def _pending(session, pid):
@@ -107,24 +101,22 @@ def _ref(rev):
 
 
 def _require_base(session, project, payload):
-    if payload.base_commit != (
-        project.git_head or "empty_tree"
-    ) or payload.a_snapshot_ref != current_snapshot_ref(session, project.project_id):
-        # Select the column directly, bypassing ORM rows cached before the project lock.
+    head = project.git_head or "empty_tree"
+    snapshot = current_snapshot_ref(session, project.project_id)
+    if payload.base_commit != head or payload.a_snapshot_ref != snapshot:
         latest = session.scalar(
             select(ZoneCFile.yaml_content).where(
                 ZoneCFile.project_id == project.project_id, ZoneCFile.file_path == payload.file_path
             )
         )
-        raise AppError(
-            status_code=409,
-            code="SEMANTIC_BASE_COMMIT_CONFLICT",
-            message="提交或文档版本已变化，请查看最新内容",
+        raise AppError.conflict(
+            "SEMANTIC_BASE_COMMIT_CONFLICT",
+            "提交或文档版本已变化，请查看最新内容",
             data={
                 "current": {
                     "yaml_content": latest or "",
-                    "base_commit": project.git_head or "empty_tree",
-                    "a_snapshot_ref": current_snapshot_ref(session, project.project_id),
+                    "base_commit": head,
+                    "a_snapshot_ref": snapshot,
                 }
             },
         )
@@ -132,10 +124,10 @@ def _require_base(session, project, payload):
 
 def editor_data(engine, pid, actor, ref, proposal_id):
     require_permission(actor, "knowledge:assets", project_id=pid)
-    with Session(engine) as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, pid, require_writable=False)
-        files = _files(session, pid)
-        docs = {path: load_zone_c(path, f.yaml_content) for path, f in files.items()}
+        files = current_files(session, pid, ordered=False)
+        docs = load_documents(files.values())
         assets = build_assets(docs, include_yaml=False)
         choices = [
             ScenarioChoice(ref=a.ref, name=a.name)
@@ -180,7 +172,7 @@ def editor_data(engine, pid, actor, ref, proposal_id):
             result.structured_doc = docs[result.file_path]
             result.yaml_content = files[result.file_path].yaml_content
             return result
-        raise AppError(status_code=404, code="SCENARIO_NOT_FOUND", message="场景或草稿不可用")
+        raise AppError.not_found("SCENARIO_NOT_FOUND", "场景或草稿不可用")
 
 
 def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id, now):
@@ -197,21 +189,28 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
         or bool(payload.expected_revision) != bool(payload.proposal_id)
     ):
         raise _invalid("请指定场景、基准提交、文档版本和草稿修订")
-    with Session(engine) as session, session.begin():
-        if engine.dialect.name == "sqlite":
-            session.execute(text("BEGIN IMMEDIATE"))
+    # Read the head, document snapshot and ontology together. A newer tree can
+    # make a valid edit look like an attempt to change another scenario.
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, pid, require_writable=True)
-        files = _files(session, pid)
-        docs = {p: load_zone_c(p, f.yaml_content) for p, f in files.items()}
+        _require_base(session, project, payload)
+        files = current_files(session, pid, ordered=False)
+        docs = load_documents(files.values())
         original = ontology_data(docs.get(path, {})).get("scenarios", [])
         exists = any(item["ref"] == ref for item in original)
-        _require_base(session, project, payload)
         if path not in files or (payload.operation == "create") == exists:
             raise _invalid("操作与场景基准不一致")
         doc, source, canonical = _prepare(project, payload, docs)
-        session.refresh(project, with_for_update=True)
+        baseline = files[path].yaml_content
+        file_commit = files[path].commit_sha
+
+    with Session(engine) as session, session.begin():
+        begin_sqlite_write(session)
+        project = get_project_or_404(session, pid, with_for_update=True)
         _require_zone_c_project(session, pid, require_writable=True)
-        fresh = resolve_job_actor(session, user_id=actor.user.user_id, job_id=actor.session_id)
+        fresh = resolve_job_actor(
+            session, user_id=actor.user.user_id, job_id=actor.session_id, project_id=pid
+        )
         require_permission(fresh, "knowledge:assets", project_id=pid)
         _require_base(session, project, payload)
         previous = None
@@ -246,7 +245,7 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
                 source="manual",
                 created_by=actor.user.user_id,
                 created_at=now,
-                base_commit=files[path].commit_sha if path in files else None,
+                base_commit=file_commit,
             )
             session.add(draft)
         draft.yaml_content = source
@@ -254,7 +253,6 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
         draft.content_sha256 = hashlib.sha256(source.encode()).hexdigest()
         draft.revision = payload.expected_revision + 1
         draft.updated_at = now
-        baseline = files[path].yaml_content if path in files else ""
         draft.diff_text = _diff(path, baseline, source)
         draft.commit_message = payload.commit_message or ref
         session.flush()
@@ -336,10 +334,9 @@ def _prepare(project, payload, docs):
     )
     if not result.valid:
         first = result.issues[0]
-        raise AppError(
-            status_code=422,
-            code=first.code,
-            message=f"{first.path} · {first.message}",
+        raise AppError.invalid(
+            first.code,
+            f"{first.path} · {first.message}",
             data={"issues": [i.to_dict() for i in result.issues]},
         )
     doc = result.structured_doc

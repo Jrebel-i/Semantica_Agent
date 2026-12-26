@@ -26,7 +26,7 @@ from semantica_agent.core.llm_protocol import (
     parse_envelope_object,
     safe_utf8_byte_len,
 )
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import database_session
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PLATFORM_LLM_SK,
     _validate_approved_gateway,
@@ -533,7 +533,7 @@ class _Platform:
 
 
 def _platform(engine, settings, *, verify=False, stage2=False):
-    with create_session_factory(engine)() as db:
+    with database_session(engine) as db:
         cfg = db.get(PlatformModelConfig, "default")
         if not cfg:
             raise ValueError
@@ -638,8 +638,8 @@ def investigate(
         from semantica_agent.modules.iam import authz
         from semantica_agent.modules.iam.usecases import resolve_job_actor
 
-        with create_session_factory(engine)() as db:
-            actor = resolve_job_actor(db, user_id=user_id, job_id=job_id)
+        with database_session(engine) as db:
+            actor = resolve_job_actor(db, user_id=user_id, job_id=job_id, project_id=project_id)
             for permission in ("distill:manage", "ask:chat"):
                 authz.require_permission(actor, permission, project_id=project_id)
 
@@ -1084,7 +1084,7 @@ def _mapping(stem, concept, items, selection):
 def _edit(engine, project_id, symbol, definition):
     """Replace only the matched, frozen definition. Keep all neighboring definitions."""
     path = symbol["path"]
-    with create_session_factory(engine)() as db:
+    with database_session(engine) as db:
         raw = db.scalar(
             select(ZoneCFile.yaml_content).where(
                 ZoneCFile.project_id == project_id, ZoneCFile.file_path == path

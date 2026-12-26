@@ -14,9 +14,27 @@ import {
   type ZoneBColumnDetail,
   type ZoneBLineageGraphData,
 } from '../lib/warehouseApi';
-import { RequestStateView, type RequestViewState } from './RequestStateView';
+import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
 
-type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
+
+export function ZoneBDiagnostics({ items, lineage }: {
+  items?: Record<string, unknown>[];
+  lineage?: boolean;
+}) {
+  if (!items?.length) return null;
+  return (
+    <div data-testid={lineage ? 'zone-b-lineage-diagnostics' : 'zone-b-diagnostics'}
+      className="space-y-1.5 rounded-[10px] bg-[var(--warm)] p-3.5 text-[12.5px]">
+      <div className="flex items-center gap-1.5 font-semibold text-[var(--warning)]">
+        <AlertTriangle className="h-4 w-4 shrink-0" />
+        <span>{lineage ? '血缘与静态解析诊断' : '解析与序号诊断'} ({items.length})</span>
+      </div>
+      <ul className="space-y-1 font-mono text-[11.5px] text-[var(--sub)]">
+        {items.map((diag, idx) => <li key={idx}>[{String(diag.code)}] {String(diag.message)}</li>)}
+      </ul>
+    </div>
+  );
+}
 
 export type LineageControls = { direction: 'upstream' | 'downstream' | 'both'; hops: number };
 
@@ -33,23 +51,6 @@ interface ZoneBLineagePanelProps {
   onJumpToTable: (tableFqn: string, column: string | null, nodeId: string) => void;
   onDenied: (res: ApiResult<unknown>) => void;
   onGraphReady: () => void;
-}
-
-function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
-  if (res.kind === 'forbidden' || res.httpStatus === 403) {
-    return {
-      kind: 'forbidden',
-      code: res.code,
-      message: res.message,
-      requestId: res.requestId,
-    };
-  }
-  return {
-    kind: 'error',
-    code: res.code,
-    message: res.message,
-    requestId: res.requestId,
-  };
 }
 
 export function ZoneBLineagePanel({
@@ -463,24 +464,7 @@ export function ZoneBLineagePanel({
             )}
           </div>
 
-          {(graph.diagnostics ?? []).length > 0 && (
-            <div
-              data-testid="zone-b-lineage-diagnostics"
-              className="space-y-1.5 rounded-[10px] bg-[var(--warm)] p-3.5 text-[12.5px]"
-            >
-              <div className="flex items-center gap-1.5 font-semibold text-[var(--warning)]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>血缘与静态解析诊断 ({(graph.diagnostics ?? []).length})</span>
-              </div>
-              <ul className="space-y-1 font-mono text-[11.5px] text-[var(--sub)]">
-                {(graph.diagnostics ?? []).map((diag, idx) => (
-                  <li key={idx}>
-                    [{String(diag.code)}] {String(diag.message)}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          <ZoneBDiagnostics items={graph.diagnostics} lineage />
         </div>
       )}
     </div>

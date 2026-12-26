@@ -4,114 +4,45 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
 from fastapi.testclient import TestClient
+from identity_helpers import create_project, login_admin, seed_admin
+from identity_helpers import seed_user_headers as _seed_user_headers
 from native_air import MAPPING, MODEL, ONTOLOGY, air_docs, reviewed
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.semantics.models import ZoneCDraft
-
-
-def _seed_user_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
 
 
 def test_zone_c_catalog_validation_drafts_and_native_import(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, db_path = migrated_settings_factory()
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    admin_res = seed_admin(settings)
 
     ordinary_h = _seed_user_headers(
         settings, user_id="usr_viewer", username="viewer", role_id="user"
     )
 
     with TestClient(create_app(settings)) as client:
-        tok = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        ).json()["data"]["access_token"]
-        admin_h = {"Authorization": f"Bearer {tok}"}
+        admin_h = login_admin(client)
 
         for pid, pname, ptype in (
             ("proj_dw", "数仓甲", "warehouse"),
             ("proj_kb", "纯知识丙", "knowledge_only"),
             ("proj_empty", "空目录测试", "warehouse"),
         ):
-            assert (
-                client.post(
-                    "/api/v1/projects",
-                    headers=admin_h,
-                    json={
-                        "id": pid,
-                        "name": pname,
-                        "type": ptype,
-                        "initial_members": [{"user_id": admin_res.user_id, "role_id": "admin"}],
-                    },
-                ).status_code
-                == 201
+            create_project(
+                client,
+                admin_h,
+                project_id=pid,
+                name=pname,
+                project_type=ptype,
+                admin_user_id=admin_res.user_id,
             )
 
         # RBAC: user lacking `knowledge:assets` receives 403

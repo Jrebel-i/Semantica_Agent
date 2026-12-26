@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
 from semantica_agent.modules.evaluation.models import TicketReceipt
 from semantica_agent.modules.iam.usecases import _as_utc
@@ -40,6 +41,10 @@ class ChatSession(Base):
     pinned: Mapped[bool] = mapped_column(default=False, server_default=false())
     lifecycle: Mapped[str] = mapped_column(String(16))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    def require_active(self):
+        if self.lifecycle != "active":
+            raise AppError.conflict("CHAT_ARCHIVED", "请先恢复会话")
 
 
 class ChatConfiguration(BaseModel):

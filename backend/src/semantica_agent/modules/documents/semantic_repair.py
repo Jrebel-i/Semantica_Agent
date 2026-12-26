@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -27,6 +28,8 @@ from .semantic_wire import (
     materialize_extract_v3,
     resolve_question_side,
 )
+
+_WRITABLE = ("mentions", "candidates", "questions")
 
 
 class PatchValidationError(ValueError):
@@ -108,9 +111,7 @@ class RepairPlan:
             tids = mapping.get(idx)
             if tids is not None and not (tids & unresolved_ids):
                 continue
-            if defect.claim_id and defect.claim_id not in valid_claim_ids:
-                defect = defect.model_copy(update={"claim_id": None})
-            result.append(defect)
+            result.append(fit_defect(defect, valid_claim_ids))
         return result
 
 
@@ -133,15 +134,27 @@ class PatchMergeResult:
     question_writers: tuple[tuple[str, str], ...] = ()
 
 
+def fit_defect(defect, valid_claim_ids):
+    if defect.claim_id and defect.claim_id not in valid_claim_ids:
+        return defect.model_copy(update={"claim_id": None})
+    return defect
+
+
 def digest(data):
     return sha256(canonical_bytes(data)).hexdigest()
 
 
+def _bounds(item):
+    return (item.start_line, item.start_offset or 0), (
+        item.end_line,
+        item.end_offset or float("inf"),
+    )
+
+
 def overlap(a, b):
-    return (a.start_line, a.start_offset or 0) < (b.end_line, b.end_offset or float("inf")) and (
-        b.start_line,
-        b.start_offset or 0,
-    ) < (a.end_line, a.end_offset or float("inf"))
+    left, right = _bounds(a)
+    other_left, other_right = _bounds(b)
+    return left < other_right and other_left < right
 
 
 def resolved(span, record):
@@ -174,6 +187,22 @@ def compact_claim(m):
     return {k: v for k, v in data.items() if v}
 
 
+def compact_candidate(candidate):
+    return dict(
+        lines=[candidate.start_line, candidate.end_line],
+        **candidate.model_dump(include={"term", "summary", *MAPPING_FIELDS}, exclude_none=True),
+    )
+
+
+def _pop_binding(entries, defect):
+    # Prefer matching detail, then claim, then the first entry in receipt order.
+    def priority(i):
+        _, detail, ids = entries[i]
+        return detail != defect.detail, defect.claim_id is not None and defect.claim_id not in ids
+
+    return entries.pop(min(range(len(entries)), key=priority))[0]
+
+
 def build_repair_plan(
     *, piece_number, spans, extraction, inventories, votes, decision, writable_source_ids, evidence
 ):
@@ -184,7 +213,10 @@ def build_repair_plan(
     )
     targets = {}
     defect_map = []
-    unresolved = extraction.unresolved_index()
+    unresolved = defaultdict(list)
+    for uid, item in extraction.unresolved_index().items():
+        unresolved[item.source_id].append((uid, item.reason))
+    parts = extraction.by_source([s for s in spans if s.source_id in writable])
     inventory_data = {}
     refs = {}
     for role, rows in inventories.items():
@@ -206,7 +238,7 @@ def build_repair_plan(
 
     def collect(span):
         key = span.source_id
-        part = extraction.subset([span])
+        part = parts[key]
         claims = {m.mention_id: m for m in part.mentions}
         span_questions = tuple(
             q
@@ -317,10 +349,9 @@ def build_repair_plan(
                 bound = True
             if not bound and vote.verdict == "FAIL_REPAIRABLE":
                 add(None, fallback=True)
-        for uid, u in unresolved.items():
-            if u.source_id == key:
-                tid = add("UNRESOLVED_REFERENCE", detail=u.reason, uid=uid, fallback=True)
-                handled["UNRESOLVED_REFERENCE", None].append((tid, u.reason, ()))
+        for uid, reason in unresolved[key]:
+            tid = add("UNRESOLVED_REFERENCE", detail=reason, uid=uid, fallback=True)
+            handled["UNRESOLVED_REFERENCE", None].append((tid, reason, ()))
         for idx, defect in enumerate(decision.defects_by_source[key]):
             if defect.severity != "SUBSTANTIVE":
                 continue
@@ -329,37 +360,12 @@ def build_repair_plan(
                 if source != key:
                     raise ValueError("FOREIGN_OBLIGATION")
                 tid = add(defect.code, mids, ref=refs[role, source, oid], detail=defect.detail)
-                defect_map.append((key, idx, (tid,)))
-                continue
-            pair = defect.code, defect.quote
-            if entries := handled[pair]:
-                pick = next(
-                    (
-                        i
-                        for i, (_, det, cids) in enumerate(entries)
-                        if det == defect.detail
-                        and (defect.claim_id is None or defect.claim_id in cids)
-                    ),
-                    next(
-                        (i for i, (_, det, _) in enumerate(entries) if det == defect.detail),
-                        next(
-                            (
-                                i
-                                for i, (_, _, cids) in enumerate(entries)
-                                if defect.claim_id is not None and defect.claim_id in cids
-                            ),
-                            0,
-                        ),
-                    ),
-                )
-                tid = entries.pop(pick)[0]
-                defect_map.append((key, idx, (tid,)))
-                continue
-            if defect.claim_id:
+            elif entries := handled[defect.code, defect.quote]:
+                tid = _pop_binding(entries, defect)
+            elif defect.claim_id:
                 tid = add(defect.code, (defect.claim_id,), detail=defect.detail)
-                defect_map.append((key, idx, (tid,)))
-                continue
-            tid = add(defect.code, detail=defect.detail, fallback=True)
+            else:
+                tid = add(defect.code, detail=defect.detail, fallback=True)
             defect_map.append((key, idx, (tid,)))
 
     for span in spans:
@@ -387,40 +393,89 @@ def build_repair_plan(
     )
 
 
+def _index_evidence(intervals, target, ordinal):
+    # Each half-open interval is a disjoint union segment. An incoming anchor
+    # can overlap only its predecessor and the following starts below its end.
+    hits = set()
+    for item in target.evidence:
+        left, right = _bounds(item)
+        if not intervals or intervals[-1][1] <= left:
+            intervals.append((left, right, ordinal))
+            continue
+        start = bisect_left(intervals, (left,))
+        if start and intervals[start - 1][1] > left:
+            start -= 1
+        end = start
+        while end < len(intervals) and intervals[end][0] < right:
+            a, b, owner = intervals[end]
+            left, right = min(left, a), max(right, b)
+            hits.add(owner)
+            end += 1
+        intervals[start:end] = [(left, right, ordinal)]
+    hits.discard(ordinal)
+    return hits
+
+
+def _connected_groups(entries, *, include_evidence=False):
+    groups, writers, owners = {}, {}, {}
+    evidence = defaultdict(list)
+    for entry in entries:
+        alias, target = entry
+        records = target.records
+        hits = {owners[writers[r]] for r in records if r in writers}
+        if include_evidence:
+            prior = _index_evidence(evidence[target.source_id], target, alias)
+            hits.update(owners[n] for n in prior)
+
+        # A joined group moves to the tail. Keep its members in the previous
+        # groups' order because component IDs and repair aliases depend on it.
+        ordered = [k for k in groups if k in hits] if len(hits) > 1 else list(hits)
+        key = ordered[0] if ordered else alias
+        group = groups.pop(key, [])
+        for old in ordered[1:]:
+            moved = groups.pop(old)
+            group.extend(moved)
+            for moved_alias, _ in moved:
+                owners[moved_alias] = key
+        for record in records:
+            writers[record] = alias
+        owners[alias] = key
+        group.append(entry)
+        groups[key] = group
+    return groups.values()
+
+
 def repair_components(plan, original, index):
-    groups = []
-    for target in plan.targets:
-        connected = [
-            group
-            for group in groups
-            if any(
-                t.records & target.records
-                or (
-                    t.source_id == target.source_id
-                    and any(overlap(a, b) for a in t.evidence for b in target.evidence)
-                )
-                for t in group
-            )
-        ]
-        groups = [g for g in groups if g not in connected] + [
-            [t for g in connected for t in g] + [target]
-        ]
+    if not plan.targets:
+        return []
     result = []
-    for group in groups:
-        records = frozenset().union(*(t.records for t in group))
-        sources = {t.source_id for t in group}
-        deps = tuple(
-            dict.fromkeys(
-                ev
-                for q in original.business_questions
-                if q.question_id in records
-                for ev in (index.full_line(q.left_line), index.full_line(q.right_line))
-                if ev.source_id not in sources
-            )
+    question_ids = {q.question_id for q in original.business_questions}
+    entries = enumerate(plan.targets)
+    groups = (
+        [entries] if len(plan.targets) == 1 else _connected_groups(entries, include_evidence=True)
+    )
+    for members in groups:
+        group = tuple(target for _, target in members)
+        records = (
+            frozenset(group[0].records)
+            if len(group) == 1
+            else frozenset().union(*(t.records for t in group))
         )
+        deps = ()
+        if not question_ids.isdisjoint(records):
+            sources = {t.source_id for t in group}
+            deps = tuple(
+                dict.fromkeys(
+                    ev
+                    for q in original.business_questions
+                    if q.question_id in records
+                    for ev in (index.full_line(q.left_line), index.full_line(q.right_line))
+                    if ev.source_id not in sources
+                )
+            )
         result.append(
             RepairComponent(
-                stable_id("component", [t.target_id for t in group]), tuple(group), records, deps
+                stable_id("component", [t.target_id for t in group]), group, records, deps
             )
         )
     return result
@@ -454,9 +509,11 @@ def mapping_entries(rejected):
         yield row, index, tuple("proposed_" + n for n in names)
 
 
-def repair_request(components, original, index):
+def repair_request(components, original, index, *, parts=None):
     targets = {f"t{i}": t for i, t in enumerate((t for c in components for t in c.targets), 1)}
-    keys = list(dict.fromkeys(t.source_id for t in targets.values()))
+    keys = dict.fromkeys(t.source_id for t in targets.values())
+    if parts is None:
+        parts = original.by_source([s for s in index.spans if s.source_id in keys])
     aliases = {}
     current = defaultdict(list)
     surviving_claims = set()
@@ -472,7 +529,7 @@ def repair_request(components, original, index):
         key = span.source_id
         if key not in keys:
             continue
-        part = original.subset([span])
+        part = parts[key]
         for m in part.mentions:
             if m.mention_id in records:
                 register("mentions", m.mention_id, key, compact_claim(m))
@@ -480,24 +537,7 @@ def repair_request(components, original, index):
                 surviving_claims.add(key)
         for c in part.candidates:
             if c.candidate_id in records:
-                register(
-                    "candidates",
-                    c.candidate_id,
-                    key,
-                    dict(
-                        lines=[c.start_line, c.end_line],
-                        **c.model_dump(
-                            include={
-                                "term",
-                                "summary",
-                                "proposed_table_ref",
-                                "proposed_predicate",
-                                "proposed_column",
-                            },
-                            exclude_none=True,
-                        ),
-                    ),
-                )
+                register("candidates", c.candidate_id, key, compact_candidate(c))
             else:
                 surviving_candidates.add(key)
     for q in original.business_questions:
@@ -575,7 +615,7 @@ def repair_request(components, original, index):
             readonly.append(dict(source_id=ev.source_id, rows=[[ev.start_line, ev.text]]))
     source_records = defaultdict(lambda: defaultdict(set))
     for row in rows:
-        for name in ("mentions", "candidates", "questions"):
+        for name in _WRITABLE:
             writable = row["writable_" + name]
             if writable:
                 row["permitted_operations"].extend(["replace_" + name, "remove_" + name])
@@ -586,24 +626,12 @@ def repair_request(components, original, index):
 
     write_groups = []
     by_scope = defaultdict(list)
-    for target_alias, target in targets.items():
-        if target.records:
-            by_scope[target.source_id, component_ids[target.target_id]].append(
-                (target_alias, target)
-            )
-    for (source_id, component_id), members in sorted(by_scope.items()):
-        connected_groups = []
-        for entry in members:
-            _, target = entry
-            hits = [
-                group
-                for group in connected_groups
-                if any(other.records & target.records for _, other in group)
-            ]
-            connected_groups = [g for g in connected_groups if g not in hits] + [
-                [item for g in hits for item in g] + [entry]
-            ]
-        for group in connected_groups:
+    for alias, t in targets.items():
+        by_scope[t.source_id, component_ids[t.target_id]].append((alias, t))
+    for (source_id, component_id), members in by_scope.items():
+        if len(members) < 2:
+            continue
+        for group in _connected_groups(members):
             if len(group) < 2:
                 continue
             group_targets = sorted((alias for alias, _ in group), key=alias_order)
@@ -612,7 +640,7 @@ def repair_request(components, original, index):
                 component_id=component_id,
                 target_ids=group_targets,
             )
-            for name in ("mentions", "candidates", "questions"):
+            for name in _WRITABLE:
                 field = "affected_" + name[:-1] + "_ids"
                 counts = Counter(rid for _, t in group for rid in getattr(t, field))
                 shared = sorted(
@@ -690,6 +718,13 @@ def repair_request(components, original, index):
     return payload, decode
 
 
+def _replacements(patch, name):
+    for alias in getattr(patch, "remove_" + name):
+        yield alias, None
+    for item in getattr(patch, "replace_" + name):
+        yield getattr(item, name[:-1] + "_id"), item.value
+
+
 @dataclass
 class Edits:
     replacements: dict
@@ -697,12 +732,7 @@ class Edits:
 
     def collect(self, patch, name, targets, aliases):
         allowed = {key for t in targets for key in getattr(t, "affected_" + name[:-1] + "_ids")}
-        changes = [(alias, None) for alias in getattr(patch, "remove_" + name)]
-        changes.extend(
-            (getattr(item, name[:-1] + "_id"), item.value)
-            for item in getattr(patch, "replace_" + name)
-        )
-        for alias, value in changes:
+        for alias, value in _replacements(patch, name):
             key = aliases.get(alias)
             if key not in allowed:
                 raise PatchValidationError("patch_unauthorized_write")
@@ -715,24 +745,31 @@ class Edits:
         return [v for v in self.replacements.values() if v is not None] + self.additions
 
     def apply(self, records, materialized, field, *, accept=None):
+        if not self.replacements and not self.additions and not materialized:
+            return list(records), {}, {}, []
         items = iter(materialized)
-        updated = {}
-        rejected = []
-        for key, value in self.replacements.items():
-            updated[key] = next(items) if value is not None else None
-        noop = {
-            getattr(r, field)
-            for r in records
-            if getattr(r, field) in updated
-            and updated[getattr(r, field)] is not None
-            and (
-                (accept is not None and not accept(updated[getattr(r, field)]))
-                or _signature(r, field) == _signature(updated[getattr(r, field)], field)
-            )
+        updated = {
+            key: next(items) if value is not None else None
+            for key, value in self.replacements.items()
         }
-        used = {
-            getattr(r, field) for r in records if getattr(r, field) not in self.replacements
-        } | noop
+        used, changes, rejected = set(), {}, []
+        for record in records:
+            key = getattr(record, field)
+            if key not in updated:
+                used.add(key)
+                continue
+            new = updated[key]
+            before = _signature(record, field)
+            if new is not None and accept is not None and not accept(new):
+                rejected.append((None, new))
+                after = before
+            else:
+                after = _signature(new, field) if new is not None else None
+                if before == after:
+                    new = record
+            if before == after:
+                used.add(key)
+            changes[key] = before, after, new
 
         def unique(item):
             key = getattr(item, field)
@@ -744,35 +781,18 @@ class Edits:
             return item if key == getattr(item, field) else item.model_copy(update={field: key})
 
         output = []
-        changes = {}
         for record in records:
             key = getattr(record, field)
-            if key not in updated:
+            if key not in changes or changes[key][0] == changes[key][1]:
                 output.append(record)
                 continue
-            new = updated[key]
-            before = _signature(record, field)
-            if new is not None and accept is not None and not accept(new):
-                rejected.append((None, new))
-                changes[key] = before, before, new
-                used.add(key)
-                output.append(record)
-                continue
-            after = _signature(new, field) if new is not None else None
+            before, after, new = changes[key]
             if new is None:
-                changes[key] = before, after, None
                 continue
-            if before == after:
-                new = record
-                used.add(key)
-            else:
-                if field == "question_id":
-                    new = new.model_copy(
-                        update={
-                            field: stable_id("q", new.question_id, new.model_dump(exclude={field}))
-                        }
-                    )
-                new = unique(new)
+            if field == "question_id":
+                qid = stable_id("q", new.question_id, new.model_dump(exclude={field}))
+                new = new.model_copy(update={field: qid})
+            new = unique(new)
             changes[key] = before, after, new
             output.append(new)
         additions = {}
@@ -801,18 +821,17 @@ def _signature(item, field):
 def _resolution_state(result, key):
     coverage = next(r for r in result.source_coverage if r.source_id == key)
     unresolved = {uid for uid, u in result.unresolved_index().items() if u.source_id == key}
-    reasons = Counter(u.reason for u in result.unresolved_items if u.source_id == key)
-    return coverage, unresolved, reasons
+    return coverage, unresolved
 
 
-def _changed_resolution(resolution, targets, before, after):
-    old, previous, _ = before
-    new, current, _ = after
+def _changed_resolution(resolution, target, before, after):
+    old, previous = before
+    new, current = after
     if resolution in ("KEEP", "UNRESOLVED"):
         return False
-    if any(uid in previous - current for t in targets for uid in t.unresolved_ids):
+    if (previous - current).intersection(target.unresolved_ids):
         return True
-    if previous or any(t.defect_codes for t in targets):
+    if previous or target.defect_codes:
         return False
     if resolution == "EXTRACTED":
         return old.disposition != resolution and new.disposition == resolution
@@ -879,10 +898,8 @@ def _resolved_targets(
     by_tid = {t.target_id: t for _, targets in rows for t in targets}
     for patch, targets in rows:
         modified = set()
-        for name in ("mention", "candidate", "question"):
-            ids = list(getattr(patch, f"remove_{name}s"))
-            ids.extend(getattr(r, name + "_id") for r in getattr(patch, f"replace_{name}s"))
-            for alias in ids:
+        for name in _WRITABLE:
+            for alias, _ in _replacements(patch, name):
                 rid = batch.aliases[alias]
                 old, new, item = changes[rid]
                 owners = [t for t in targets if rid in t.records]
@@ -893,17 +910,13 @@ def _resolved_targets(
                 for target in owners:
                     tid = target.target_id
                     if old != new:
-                        (touched_mentions if name == "mention" else touched_other)[tid].add(rid)
+                        (touched_mentions if name == "mentions" else touched_other)[tid].add(rid)
                         modified.add(tid)
-        for kind_name, values in (
-            ("mention", patch.add_mentions),
-            ("candidate", patch.add_candidates),
-            ("question", patch.add_questions),
-        ):
-            for value in values:
+        for name in _WRITABLE:
+            for value in getattr(patch, "add_" + name):
                 vid = id(value)
                 if vid in rejected_adds:
-                    if not [t for t in targets if _attributable(rejected_adds[vid], t.evidence)]:
+                    if not any(_attributable(rejected_adds[vid], t.evidence) for t in targets):
                         raise PatchValidationError("patch_invalid_attribution")
                     continue
                 item, _ = additions[vid]
@@ -912,12 +925,12 @@ def _resolved_targets(
                     raise PatchValidationError("patch_invalid_attribution")
                 for target in owners:
                     if not target.records or len(targets) == 1 or target.target_id in modified:
-                        (added_mentions if kind_name == "mention" else added_other)[
+                        (added_mentions if name == "mentions" else added_other)[
                             target.target_id
                         ].add(vid)
         before, after = resolutions[patch.source_id]
         for target in targets:
-            if _changed_resolution(patch.resolution, [target], before, after):
+            if _changed_resolution(patch.resolution, target, before, after):
                 resolved.add(target.target_id)
     source_removed = Counter(old for old, new, _ in changes.values() if old != new)
     source_added = Counter(
@@ -931,14 +944,15 @@ def _resolved_targets(
         {q.question_id: q for q in original.business_questions} if original is not None else {}
     )
     original_sigs = set()
-    if original is not None:
+    if original is not None and additions:
+        added_fields = {sig[0] for _, sig in additions.values()}
         for attr, field_name in (
             ("mentions", "mention_id"),
             ("candidates", "candidate_id"),
             ("business_questions", "question_id"),
         ):
-            for rec in getattr(original, attr):
-                original_sigs.add(_signature(rec, field_name))
+            if field_name in added_fields:
+                original_sigs.update(_signature(rec, field_name) for rec in getattr(original, attr))
     remaining_removed = source_removed - source_added
     remaining_added = source_added - source_removed
     eliminated = set()
@@ -967,27 +981,19 @@ def _resolved_targets(
         m_touched, o_touched = touched_mentions[tid], touched_other[tid]
         m_added, o_added = added_mentions[tid], added_other[tid]
         if "MISSING_OBLIGATION" in codes:
-            if m_added & effective_adds:
-                resolved.add(tid)
+            changed = m_added & effective_adds
         elif codes & _CLAIM_REPLACE_DEFECTS:
-            if m_touched & eliminated:
-                resolved.add(tid)
+            changed = m_touched & eliminated
         elif codes & _CLAIM_OMISSION_DEFECTS:
-            if (m_touched & eliminated) or (not m_touched and (m_added & effective_adds)):
-                resolved.add(tid)
-        elif "UNRESOLVED_REFERENCE" in codes:
-            if target.unresolved_ids:
-                continue
-            if target.affected_mention_ids:
-                if m_touched & eliminated:
-                    resolved.add(tid)
-            elif (m_touched | o_touched) & eliminated:
-                resolved.add(tid)
-            elif not (m_touched | o_touched) and ((m_added | o_added) & effective_adds):
-                resolved.add(tid)
-        elif (m_touched | o_touched) & eliminated:
-            resolved.add(tid)
-        elif not (m_touched | o_touched) and ((m_added | o_added) & effective_adds):
+            changed = m_touched & eliminated if m_touched else m_added & effective_adds
+        elif "UNRESOLVED_REFERENCE" in codes and target.unresolved_ids:
+            continue
+        elif "UNRESOLVED_REFERENCE" in codes and target.affected_mention_ids:
+            changed = m_touched & eliminated
+        else:
+            touched = m_touched | o_touched
+            changed = touched & eliminated if touched else (m_added | o_added) & effective_adds
+        if changed:
             resolved.add(tid)
     return resolved
 
@@ -998,8 +1004,20 @@ def _check_unique_questions(questions):
         raise PatchValidationError("patch_duplicate_question")
 
 
-def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_question_sources=()):
-    result = original.model_copy(deep=True)
+def _apply_batch(
+    original, batch, spans, version_id, *, tokens=(), dropped_question_sources=(), detached=False
+):
+    # Edits replaces entire record lists. Only these two lists change in place
+    # during coverage rebuild. Each batch must support rollback on rejection.
+    if detached:
+        result = original.model_copy(
+            update={
+                "source_coverage": list(original.source_coverage),
+                "unresolved_items": list(original.unresolved_items),
+            }
+        )
+    else:
+        result = original.model_copy(deep=True)
     index = EvidenceIndex(spans)
     patches = defaultdict(list)
     for patch in batch.patches:
@@ -1038,7 +1056,7 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
         if key not in patches:
             continue
         before = _resolution_state(original, key)
-        edits = {name: Edits({}, []) for name in ("mentions", "candidates", "questions")}
+        edits = {name: Edits({}, []) for name in _WRITABLE}
         resolved_ids = set()
         resolution = "KEEP"
         reasons = set()
@@ -1158,10 +1176,12 @@ def _apply_batch(original, batch, spans, version_id, *, tokens=(), dropped_quest
 
 
 def patch_changes(original, result, spans, *, writable=(), question_writers=None):
+    before_parts = original.by_source(spans)
+    after_parts = result.by_source(spans)
     touched = {
-        s.source_id
-        for s in spans
-        if digest(original.subset([s]).model_dump()) != digest(result.subset([s]).model_dump())
+        key
+        for key, part in before_parts.items()
+        if part.model_dump_json() != after_parts[key].model_dump_json()
     }
     before = {q.question_id: q for q in original.business_questions}
     after = {q.question_id: q for q in result.business_questions}
@@ -1227,6 +1247,7 @@ def apply_valid_patches(
                     version_id,
                     tokens=tokens,
                     dropped_question_sources=dropped_question_sources,
+                    detached=merged is not original,
                 )
                 ineffective_targets.update(
                     t.target_id

@@ -6,19 +6,22 @@ import hashlib
 import json
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from itertools import batched, product
 from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, event, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Engine, event, func, insert, select, update
+from sqlalchemy.orm import load_only
 
 from semantica_agent.config import Settings
+from semantica_agent.core.envelope import project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import begin_read_snapshot, create_session_factory, database_session
 from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PROJECT_DTB_PULL_KEY,
@@ -29,8 +32,8 @@ from semantica_agent.modules.iam.usecases import (
     SessionData,
     _as_utc,
     _format_utc,
-    _record_audit,
     _utc_now,
+    record_actor_audit,
 )
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse import publication
@@ -45,7 +48,9 @@ from semantica_agent.modules.warehouse.gateway import (
 )
 from semantica_agent.modules.warehouse.lineage_parser import (
     build_lineage_graph_view,
+    edge_fields,
     parse_zone_b_lineage,
+    unique_diagnostics,
 )
 from semantica_agent.modules.warehouse.models import (
     DtbPullBatch,
@@ -55,8 +60,9 @@ from semantica_agent.modules.warehouse.models import (
     ZoneBTaskSnapshot,
 )
 from semantica_agent.modules.warehouse.parser import (
-    normalize_table_coordinates,
     parse_zone_b_tables,
+    row_coordinates,
+    row_matches_scope,
 )
 
 PullBatchStatus = Literal[
@@ -68,7 +74,16 @@ PullBatchStatus = Literal[
     "needs_reconcile",
 ]
 
-_ACTIVE_PULL_STATUSES = ("submitted", "polling", "downloading", "needs_reconcile")
+_RUNNING_PULL_STATUSES = ("submitted", "polling", "downloading")
+_ACTIVE_PULL_STATUSES = (*_RUNNING_PULL_STATUSES, "needs_reconcile")
+
+
+def _validation_error(message: str) -> AppError:
+    return AppError.invalid("VALIDATION_ERROR", message)
+
+
+def _batch_not_found(message: str = "批次不存在") -> AppError:
+    return AppError.not_found("BATCH_NOT_FOUND", message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,15 +129,12 @@ def _parse_cron_field(
     return frozenset(allowed)
 
 
+@lru_cache(maxsize=128)
 def parse_cron_expr(expr: str) -> _CronSchedule:
     """Validate and parse a 5-field cron expression."""
     fields = expr.strip().split()
     if len(fields) != 5:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="Cron expression must have exactly 5 space-separated fields",
-        )
+        raise _validation_error("Cron expression must have exactly 5 space-separated fields")
     try:
         return _CronSchedule(
             minutes=_parse_cron_field(fields[0], min_val=0, max_val=59),
@@ -132,11 +144,7 @@ def parse_cron_expr(expr: str) -> _CronSchedule:
             weekdays=_parse_cron_field(fields[4], min_val=0, max_val=7, is_dow=True),
         )
     except ValueError as exc:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message=f"Invalid cron expression '{expr}': {exc}",
-        ) from exc
+        raise _validation_error(f"Invalid cron expression '{expr}': {exc}") from exc
 
 
 def validate_timezone(tz_name: str) -> ZoneInfo:
@@ -145,21 +153,48 @@ def validate_timezone(tz_name: str) -> ZoneInfo:
     try:
         return ZoneInfo(cleaned)
     except ZoneInfoNotFoundError as exc:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message=f"Unknown timezone '{tz_name}'",
-        ) from exc
+        raise _validation_error(f"Unknown timezone '{tz_name}'") from exc
 
 
-def cron_matches(schedule: _CronSchedule, local: datetime) -> bool:
+def _scheduled_day(schedule: _CronSchedule, local: datetime) -> bool:
     return (
         local.month in schedule.months
         and local.day in schedule.days
         and (local.weekday() + 1) % 7 in schedule.weekdays
+    )
+
+
+def cron_matches(schedule: _CronSchedule, local: datetime) -> bool:
+    return (
+        _scheduled_day(schedule, local)
         and local.hour in schedule.hours
         and local.minute in schedule.minutes
     )
+
+
+def _sparse_slot(schedule: _CronSchedule, tz: ZoneInfo, start: datetime) -> datetime | None:
+    """Enumerate scheduled wall minutes and verify the earliest real UTC occurrence."""
+    end = best = start + timedelta(days=40)
+    # UTC offsets are strictly less than one day. Include both boundary dates.
+    for offset in range(-1, 42):
+        day = start + timedelta(days=offset)
+        if day.date() > best.date() + timedelta(days=1):
+            break
+        if not _scheduled_day(schedule, day):
+            continue
+        # Both folds can be real. Historical offsets can include seconds, so map
+        # the endpoints of the local minute, rounding inward to UTC minutes.
+        for hour, minute, fold, second in product(
+            schedule.hours, schedule.minutes, (0, 1), (0, 59)
+        ):
+            wall = day.replace(hour=hour, minute=minute, second=second, tzinfo=tz, fold=fold)
+            slot = wall.astimezone(UTC)
+            if not second and slot.second:
+                slot += timedelta(minutes=1)
+            slot = slot.replace(second=0)
+            if start <= slot < best and cron_matches(schedule, slot.astimezone(tz)):
+                best = slot
+    return best if best < end else None
 
 
 def compute_next_cron_utc(expr: str, timezone_name: str, *, now: datetime | None = None) -> str:
@@ -167,16 +202,18 @@ def compute_next_cron_utc(expr: str, timezone_name: str, *, now: datetime | None
     schedule = parse_cron_expr(expr)
     tz = validate_timezone(timezone_name)
     base_utc = _utc_now(now).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    # Iterate real instants, skipping nonexistent local minutes on DST transitions.
-    for _ in range(40 * 24 * 60):
+    if len(schedule.hours) * len(schedule.minutes) <= 4 and 1 < base_utc.year < 9999:
         if cron_matches(schedule, base_utc.astimezone(tz)):
             return _format_utc(base_utc)
-        base_utc += timedelta(minutes=1)
-    raise AppError(
-        status_code=422,
-        code="VALIDATION_ERROR",
-        message=f"Cron expression '{expr}' has no trigger within 40 days",
-    )
+        if slot := _sparse_slot(schedule, tz, base_utc):
+            return _format_utc(slot)
+    else:
+        # Dense schedules normally hit within minutes.
+        for _ in range(40 * 24 * 60):
+            if cron_matches(schedule, base_utc.astimezone(tz)):
+                return _format_utc(base_utc)
+            base_utc += timedelta(minutes=1)
+    raise _validation_error(f"Cron expression '{expr}' has no trigger within 40 days")
 
 
 def compute_scope_hash(
@@ -204,16 +241,6 @@ def compute_scope_hash(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def row_matches_scope(catalog_name: str, database_name: str, whitelist: Sequence[str]) -> bool:
-    """Return True strictly when `(catalog_name, database_name)` falls inside whitelist."""
-    cat = catalog_name.strip()
-    db = database_name.strip()
-    if not cat or not db:
-        return False
-    fq_db = f"{cat}.{db}"
-    return cat in whitelist or fq_db in whitelist
-
-
 def verify_pagination_contiguous(
     pages_received: list[int] | int | None,
     pages_expected: int | None,
@@ -224,7 +251,7 @@ def verify_pagination_contiguous(
     if isinstance(pages_received, list):
         count = len(pages_received)
         return count == pages_expected and all(
-            page == idx for idx, page in enumerate(pages_received, 1)
+            type(page) is int and page == idx for idx, page in enumerate(pages_received, 1)
         ), count
     if type(pages_received) is int:
         return pages_received == pages_expected, pages_received
@@ -234,7 +261,7 @@ def verify_pagination_contiguous(
 def _verified_pages(
     poll: PollQueryResult, artifact: DownloadedArtifact
 ) -> tuple[bool, int, int | None]:
-    expected = {n for n in (poll.pages_expected, artifact.pages_expected) if n is not None}
+    expected = [n for n in (poll.pages_expected, artifact.pages_expected) if n is not None]
     reports = [v for v in (poll.pages_received, artifact.pages_received) if v is not None]
     if not expected and not reports:
         # Non-paginated metadata export. The SQL window covers the entire result
@@ -245,6 +272,7 @@ def _verified_pages(
             and poll.completed
             and not poll.truncated
             and not artifact.truncated
+            and type(poll.total_count) is type(artifact.total_count) is int
             and poll.total_count == artifact.total_count == size
             and all(
                 str(row.get("dtb_row_no")) == str(n) and str(row.get("dtb_row_count")) == str(size)
@@ -252,7 +280,7 @@ def _verified_pages(
             )
         ):
             return True, 1, 1
-    if len(expected) != 1 or not reports:
+    if not expected or not reports or not _matches_reported_totals(expected[0], *expected):
         return False, 0, None
     total = expected.pop()
     for report in reports:
@@ -317,12 +345,9 @@ class UpdateDtbPullConfigInput(BaseModel):
     sync_dim_index: bool = False
     dim_index_source: str | None = Field(default=None, max_length=128)
 
-    @field_validator("cron_expr", "timezone", "dim_index_source", mode="before")
-    @classmethod
-    def _strip_fields(cls, value: object) -> object:
-        if isinstance(value, str):
-            return value.strip()
-        return value
+    _strip_fields = field_validator("cron_expr", "timezone", "dim_index_source", mode="before")(
+        strip_text
+    )
 
 
 class TriggerDtbPullInput(BaseModel):
@@ -398,22 +423,19 @@ class DtbPullOverviewData(BaseModel):
     latest_succeeded_batch_id: str | None = None
 
 
-def _require_warehouse_project(session, project_id: str) -> Project:  # type: ignore[no-untyped-def]
+def _require_warehouse_project(
+    session, project_id: str, *, archived_message: str | None = None
+) -> Project:
     proj = session.scalar(select(Project).where(Project.project_id == project_id))
     if proj is None:
-        raise AppError(
-            status_code=404,
-            code="PROJECT_NOT_FOUND",
-            message=f"Project '{project_id}' was not found",
-        )
+        raise AppError.not_found("PROJECT_NOT_FOUND", f"Project '{project_id}' was not found")
     if proj.project_type != "warehouse":
-        raise AppError(
-            status_code=422,
-            code="PROJECT_NO_WAREHOUSE_ZONE",
-            message=(
-                f"Project '{project_id}' is knowledge_only and does not support Zone B DTB pulls"
-            ),
+        raise AppError.invalid(
+            "PROJECT_NO_WAREHOUSE_ZONE",
+            f"Project '{project_id}' is knowledge_only and does not support Zone B DTB pulls",
         )
+    if archived_message is not None and proj.status != "active":
+        raise AppError.conflict("PROJECT_ARCHIVED", archived_message)
     return proj
 
 
@@ -424,7 +446,7 @@ def _ensure_default_config(
     settings: Settings,
     ts: datetime,
 ) -> DtbPullConfig:
-    cfg = session.scalar(select(DtbPullConfig).where(DtbPullConfig.project_id == project_id))
+    cfg = session.get(DtbPullConfig, project_id)
     if cfg is not None:
         return cfg
     default_wl = ["hive"]
@@ -449,25 +471,35 @@ def _ensure_default_config(
     return cfg
 
 
-def _get_pull_key_status(session, project_id: str) -> tuple[bool, str | None]:  # type: ignore[no-untyped-def]
-    cred = session.scalar(
-        select(Credential).where(
-            Credential.owner_type == "project",
-            Credential.owner_id == project_id,
-            Credential.purpose == PURPOSE_PROJECT_DTB_PULL_KEY,
-        )
+def _project_pull_key(engine, settings, project_id):
+    """Manual and scheduled pulls always use the project credential."""
+    return resolve_credential_secret(
+        engine,
+        settings,
+        owner_type="project",
+        owner_id=project_id,
+        purpose=PURPOSE_PROJECT_DTB_PULL_KEY,
     )
-    if cred is None:
-        return False, None
-    return True, cred.masked_preview
+
+
+def _pull_key_preview(project_id: str):
+    return select(Credential.masked_preview).where(
+        Credential.owner_type == "project",
+        Credential.owner_id == project_id,
+        Credential.purpose == PURPOSE_PROJECT_DTB_PULL_KEY,
+    )
+
+
+def _source_allowed(cfg: DtbPullConfig, settings: Settings) -> bool:
+    return (
+        not cfg.sync_dim_index
+        or cfg.dim_index_source in settings.parsed_dtb_approved_dim_index_sources
+    )
 
 
 def _scope(cfg: DtbPullConfig, settings: Settings) -> tuple[list[str], bool]:
     try:
-        if (
-            cfg.sync_dim_index
-            and cfg.dim_index_source not in settings.parsed_dtb_approved_dim_index_sources
-        ):
+        if not _source_allowed(cfg, settings):
             return [], False
         raw = json.loads(cfg.catalog_whitelist_json)
         if not isinstance(raw, list) or not raw or not all(isinstance(entry, str) for entry in raw):
@@ -490,32 +522,22 @@ def _serialize_config(
     cfg: DtbPullConfig,
     settings: Settings,
     *,
-    pull_key_bound: bool,
     pull_key_masked: str | None,
     ts: datetime,
     archived: bool = False,
+    next_utc: str | None = None,
 ) -> DtbPullConfigItem:
     wl, valid_scope = _scope(cfg, settings)
-    next_utc = (
-        compute_next_cron_utc(cfg.cron_expr, cfg.timezone, now=ts)
-        if cfg.enabled and not archived
-        else None
-    )
-    return DtbPullConfigItem(
-        project_id=cfg.project_id,
-        enabled=cfg.enabled,
-        max_deletions=cfg.max_deletions,
+    if cfg.enabled and not archived and next_utc is None:
+        next_utc = compute_next_cron_utc(cfg.cron_expr, cfg.timezone, now=ts)
+    return project_row(
+        DtbPullConfigItem,
+        cfg,
         scope_approval_required=not valid_scope,
-        cron_expr=cfg.cron_expr,
-        timezone=cfg.timezone,
         next_trigger_at_utc=next_utc,
-        catalog_whitelist=[str(item) for item in wl],
-        include_lineage=cfg.include_lineage,
-        sync_dim_index=cfg.sync_dim_index,
-        dim_index_source=cfg.dim_index_source,
+        catalog_whitelist=wl,
         approved_dim_index_sources=list(settings.parsed_dtb_approved_dim_index_sources),
-        scope_hash=cfg.scope_hash,
-        pull_key_bound=pull_key_bound,
+        pull_key_bound=pull_key_masked is not None,
         pull_key_masked=pull_key_masked,
         gateway_base_url=settings.dtb_gateway_base_url,
         updated_at_utc=_format_utc(cfg.updated_at),
@@ -538,52 +560,53 @@ def _serialize_batch(row: DtbPullBatch) -> DtbPullBatchItem:
         ):
             raise ValueError
     except (ValueError, TypeError) as exc:
-        raise AppError(
-            status_code=409, code="DTB_DIFF_INVALID", message="批次差异记录损坏，请重新核对"
-        ) from exc
-    return DtbPullBatchItem(
-        batch_id=row.batch_id,
-        project_id=row.project_id,
-        trigger_mode=row.trigger_mode,
-        triggered_by_user_id=row.triggered_by_user_id,
-        status=row.status,  # type: ignore[arg-type]
-        current_stage=row.current_stage,
-        failure_stage=row.failure_stage,
-        failure_category=row.failure_category,
-        error_code=row.error_code,
-        error_message=row.error_message,
+        raise AppError.conflict("DTB_DIFF_INVALID", "批次差异记录损坏，请重新核对") from exc
+    return project_row(
+        DtbPullBatchItem,
+        row,
         catalog_whitelist=[str(x) for x in scope_obj.get("catalog_whitelist", [])],
         include_lineage=bool(scope_obj.get("include_lineage", True)),
-        scope_hash=row.scope_hash,
-        scope_changed=row.scope_changed,
-        deletion_inference_allowed=row.deletion_inference_allowed,
-        table_query_key=row.table_query_key,
-        task_query_key=row.task_query_key,
-        table_row_count=row.table_row_count,
-        table_expected_total=row.table_expected_total,
-        table_pages_received=row.table_pages_received,
-        table_pages_expected=row.table_pages_expected,
-        task_row_count=row.task_row_count,
-        task_expected_total=row.task_expected_total,
-        task_pages_received=row.task_pages_received,
-        task_pages_expected=row.task_pages_expected,
-        table_artifact_sha256=row.table_artifact_sha256,
-        table_artifact_bytes=row.table_artifact_bytes,
-        task_artifact_sha256=row.task_artifact_sha256,
-        task_artifact_bytes=row.task_artifact_bytes,
-        changed_table_count=row.changed_table_count,
         changed_tables=changes.get("changed", []),
         deletion_candidates=changes.get("removed", []),
-        manifest_sha256=row.manifest_sha256,
-        build_job_id=row.build_job_id,
         table_fqns=[str(x) for x in fqns],
         integrity_checks=DtbIntegrityChecks(**checks_obj),
-        snapshot_status=row.snapshot_status,
-        build_status=row.build_status,
         deadline_at_utc=_format_utc(row.deadline_at),
         started_at_utc=_format_utc(row.started_at),
         finished_at_utc=_format_utc(row.finished_at) if row.finished_at is not None else None,
     )
+
+
+def _history_page(session, cfg, page, size):
+    """Read global counters and a bounded page from one database snapshot."""
+    batch = DtbPullBatch
+    history = (
+        select(batch.batch_id, batch.status, batch.created_at)
+        .filter_by(project_id=cfg.project_id, scope_hash=cfg.scope_hash)
+        .cte()
+    )
+    h = history.c
+    ids = select(h.batch_id).order_by(h.created_at.desc(), h.batch_id.desc())
+    summary = (
+        select(
+            func.count().label("total"),
+            ids.where(h.status.in_(_ACTIVE_PULL_STATUSES))
+            .limit(1)
+            .scalar_subquery()
+            .label("active"),
+            ids.where(h.status == "succeeded").limit(1).scalar_subquery().label("latest"),
+            _pull_key_preview(cfg.project_id).scalar_subquery().label("preview"),
+        )
+        .select_from(history)
+        .subquery()
+    )
+    requested = ids.offset(min((page - 1) * size, 2**63 - 1)).limit(size)
+    # Preserve the summary for an empty history and for pages beyond the end.
+    return session.execute(
+        select(summary, batch)
+        .outerjoin_from(summary, batch, batch.batch_id.in_(requested))
+        .options(*publication.BATCH_SUMMARY)
+        .order_by(batch.created_at.desc(), batch.batch_id.desc())
+    ).all()
 
 
 def get_dtb_pull_overview(
@@ -602,35 +625,22 @@ def get_dtb_pull_overview(
     norm_page = max(1, page)
     norm_size = min(max(1, page_size), 100)
 
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
+    with database_session(
+        engine, "Database dependency unavailable while loading DTB pull overview"
+    ) as session:
+        begin_read_snapshot(session)
+        proj = _require_warehouse_project(session, project_id)
+        cfg = session.get(DtbPullConfig, project_id)
+        if cfg is None:
+            # Only the first visit needs a write. Recheck after any concurrent initialization.
+            session.rollback()
+            publication.lock_project(session, project_id)
             proj = _require_warehouse_project(session, project_id)
             cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
-            pull_bound, pull_masked = _get_pull_key_status(session, project_id)
-            rows = list(
-                session.scalars(
-                    select(DtbPullBatch)
-                    .where(
-                        DtbPullBatch.project_id == project_id,
-                        DtbPullBatch.scope_hash == cfg.scope_hash,
-                    )
-                    .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
-                ).all()
-            )
-            session.commit()
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while loading DTB pull overview",
-        ) from exc
+        rows = _history_page(session, cfg, norm_page, norm_size)
+        session.commit()
 
-    active_batch = next((r.batch_id for r in rows if r.status in _ACTIVE_PULL_STATUSES), None)
-    latest_ok = next((r.batch_id for r in rows if r.status == "succeeded"), None)
-    total = len(rows)
-    start = (norm_page - 1) * norm_size
-    sliced = [_serialize_batch(r) for r in rows[start : start + norm_size]]
+    total, active_batch, latest_ok, pull_masked, _ = rows[0]
     return DtbPullOverviewData(
         project_id=proj.project_id,
         project_name=proj.name,
@@ -638,12 +648,11 @@ def get_dtb_pull_overview(
         config=_serialize_config(
             cfg,
             settings,
-            pull_key_bound=pull_bound,
             pull_key_masked=pull_masked,
             ts=ts,
             archived=proj.status != "active",
         ),
-        items=sliced,
+        items=[_serialize_batch(batch) for *_, batch in rows if batch is not None],
         total=total,
         page=norm_page,
         page_size=norm_size,
@@ -667,143 +676,126 @@ def update_dtb_pull_config(
     try:
         cleaned_whitelist = normalize_scope_entries(payload.catalog_whitelist)
     except DtbGatewayError as exc:
-        raise AppError(status_code=422, code=exc.code, message=exc.message) from exc
+        raise AppError.invalid(exc.code, exc.message) from exc
 
     if not cleaned_whitelist:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="catalog_whitelist must include at least one catalog or catalog.database",
+        raise _validation_error(
+            "catalog_whitelist must include at least one catalog or catalog.database"
         )
     parse_cron_expr(payload.cron_expr)
     validate_timezone(payload.timezone)
 
     approved_sources = settings.parsed_dtb_approved_dim_index_sources
-    if payload.sync_dim_index:
-        source = (payload.dim_index_source or "").strip()
-        if not source or source not in approved_sources:
-            raise AppError(
-                status_code=422,
-                code="DIM_INDEX_SOURCE_NOT_APPROVED",
-                message=(
-                    "sync_dim_index can only be enabled with an approved enumeration/dimension "
-                    "index source configured by platform admin"
-                ),
-            )
+    source = (payload.dim_index_source or "").strip()
+    if payload.sync_dim_index and (not source or source not in approved_sources):
+        raise AppError.invalid(
+            "DIM_INDEX_SOURCE_NOT_APPROVED",
+            "sync_dim_index can only be enabled with an approved enumeration/dimension "
+            "index source configured by platform admin",
+        )
 
     ts = _utc_now(now)
-    if payload.enabled:
+    next_utc = (
         compute_next_cron_utc(payload.cron_expr, payload.timezone, now=ts)
+        if payload.enabled
+        else None
+    )
     new_scope_hash = compute_scope_hash(
         cleaned_whitelist,
         settings=settings,
         include_lineage=payload.include_lineage,
         sync_dim_index=payload.sync_dim_index,
-        dim_index_source=(payload.dim_index_source or "").strip(),
+        dim_index_source=source,
     )
 
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            publication.lock_project(session, project_id)
-            proj = _require_warehouse_project(session, project_id)
-            if proj.status != "active":
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_ARCHIVED",
-                    message=f"Project '{project_id}' is archived; DTB pull updates are suspended",
+    with database_session(
+        engine, "Database dependency unavailable while saving DTB pull config"
+    ) as session:
+        publication.lock_project(session, project_id)
+        proj = _require_warehouse_project(
+            session,
+            project_id,
+            archived_message=(
+                f"Project '{project_id}' is archived; DTB pull updates are suspended"
+            ),
+        )
+        cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
+        old_scope_hash = cfg.scope_hash
+        previous = publication.latest_success(session, project_id, summary=True)
+        if new_scope_hash != old_scope_hash and session.scalar(
+            select(DtbPullBatch.batch_id).where(
+                DtbPullBatch.project_id == project_id, DtbPullBatch.status == "needs_reconcile"
+            )
+        ):
+            raise AppError.conflict("BUILD_QUEUE_LOCKED", "请先核对提交结果未知的批次，再调整范围")
+        if (
+            (previous or not _scope(cfg, settings)[1])
+            and new_scope_hash != old_scope_hash
+            and not payload.confirm_scope_change
+        ):
+            raise AppError.conflict(
+                "SCOPE_CONFIRMATION_REQUIRED", "授权范围变更，需要确认后重新建立全量基线"
+            )
+        if old_scope_hash != new_scope_hash:
+            proj.b_table_count = 0
+            cfg.baseline_pending = previous is not None
+            # A worker using superseded scope must lose its right to commit immediately.
+            session.execute(
+                update(DtbPullBatch)
+                .where(
+                    DtbPullBatch.project_id == project_id,
+                    DtbPullBatch.status.in_(_RUNNING_PULL_STATUSES),
                 )
-            cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
-            old_scope_hash = cfg.scope_hash
-            previous = publication.latest_success(session, project_id)
-            if new_scope_hash != old_scope_hash and session.scalar(
-                select(DtbPullBatch.batch_id).where(
-                    DtbPullBatch.project_id == project_id, DtbPullBatch.status == "needs_reconcile"
+                .values(
+                    status="failed",
+                    snapshot_status="rejected",
+                    failure_stage="verify_integrity",
+                    failure_category="scope_changed",
+                    error_code="SCOPE_CHANGED",
+                    error_message="授权范围已变化",
+                    execution_id=None,
+                    execution_until=None,
+                    finished_at=ts,
+                    updated_at=ts,
                 )
-            ):
-                raise AppError(
-                    status_code=409,
-                    code="BUILD_QUEUE_LOCKED",
-                    message="请先核对提交结果未知的批次，再调整范围",
-                )
-            if (
-                (previous or not _scope(cfg, settings)[1])
-                and new_scope_hash != old_scope_hash
-                and not payload.confirm_scope_change
-            ):
-                raise AppError(
-                    status_code=409,
-                    code="SCOPE_CONFIRMATION_REQUIRED",
-                    message="授权范围变更，需要确认后重新建立全量基线",
-                )
-            if old_scope_hash != new_scope_hash:
-                proj.b_table_count = 0
-                cfg.baseline_pending = previous is not None
-                # A worker using superseded scope must lose its right to commit immediately.
-                session.execute(
-                    update(DtbPullBatch)
-                    .where(
-                        DtbPullBatch.project_id == project_id,
-                        DtbPullBatch.status.in_(("submitted", "polling", "downloading")),
-                    )
-                    .values(
-                        status="failed",
-                        snapshot_status="rejected",
-                        failure_stage="verify_integrity",
-                        failure_category="scope_changed",
-                        error_code="SCOPE_CHANGED",
-                        error_message="授权范围已变化",
-                        execution_id=None,
-                        execution_until=None,
-                        finished_at=ts,
-                        updated_at=ts,
-                    )
-                )
+            )
 
-            cfg.approved_scope_hash = new_scope_hash
-            cfg.max_deletions = payload.max_deletions
-            cfg.enabled = payload.enabled
-            cfg.cron_expr = payload.cron_expr
-            cfg.timezone = payload.timezone
-            cfg.catalog_whitelist_json = json.dumps(cleaned_whitelist)
-            cfg.include_lineage = payload.include_lineage
-            cfg.sync_dim_index = payload.sync_dim_index
-            cfg.dim_index_source = (payload.dim_index_source or "").strip() or None
-            cfg.scope_hash = new_scope_hash
-            cfg.updated_by_user_id = actor.user.user_id
-            cfg.updated_at = ts
+        cfg.approved_scope_hash = new_scope_hash
+        cfg.max_deletions = payload.max_deletions
+        cfg.enabled = payload.enabled
+        cfg.cron_expr = payload.cron_expr
+        cfg.timezone = payload.timezone
+        cfg.catalog_whitelist_json = json.dumps(cleaned_whitelist)
+        cfg.include_lineage = payload.include_lineage
+        cfg.sync_dim_index = payload.sync_dim_index
+        cfg.dim_index_source = source or None
+        cfg.scope_hash = new_scope_hash
+        cfg.updated_by_user_id = actor.user.user_id
+        cfg.updated_at = ts
 
-            action_name = (
-                "dtb_pull_scope_changed"
-                if old_scope_hash != new_scope_hash
-                else "dtb_pull_config_updated"
-            )
-            _record_audit(
-                session,
-                action=action_name,
-                outcome="success",
-                request_id=request_id,
-                now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"project={project_id};scope_hash={new_scope_hash[:12]}",
-            )
-            session.commit()
-            pull_bound, pull_masked = _get_pull_key_status(session, project_id)
-            return _serialize_config(
-                cfg,
-                settings,
-                pull_key_bound=pull_bound,
-                pull_key_masked=pull_masked,
-                ts=ts,
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while saving DTB pull config",
-        ) from exc
+        action_name = (
+            "dtb_pull_scope_changed"
+            if old_scope_hash != new_scope_hash
+            else "dtb_pull_config_updated"
+        )
+        record_actor_audit(
+            session,
+            actor,
+            action=action_name,
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            reason_code=f"project={project_id};scope_hash={new_scope_hash[:12]}",
+        )
+        saved = _serialize_config(
+            cfg,
+            settings,
+            pull_key_masked=session.scalar(_pull_key_preview(project_id)),
+            ts=ts,
+            next_utc=next_utc,
+        )
+        session.commit()
+        return saved
 
 
 def _mark_batch_failed(
@@ -832,35 +824,75 @@ def _mark_batch_failed(
     session.commit()
 
 
-def _verify_attachment_digest(
-    session: Any,
-    batch: DtbPullBatch,
-    artifact: DownloadedArtifact,
-    checks: DtbIntegrityChecks,
-    now: datetime | None,
-) -> bool:
-    if (
-        artifact.content_bytes
-        and hashlib.sha256(artifact.content_bytes).hexdigest() == artifact.sha256
-    ):
-        return True
-    checks.attachment_complete = False
+def _reject_changed_scope(session, batch, ts, message):
     _mark_batch_failed(
         session,
         batch,
         stage="verify_integrity",
-        category="artifact_digest_mismatch",
-        code="DTB_INTEGRITY_CHECK_FAILED",
-        message="Metadata attachment is empty or its SHA-256 digest does not match",
-        ts=_utc_now(now),
-        checks=checks,
+        category="scope_changed",
+        code="SCOPE_CHANGED",
+        message=message,
+        ts=ts,
     )
-    return False
+    return _serialize_batch(batch)
 
 
 def _matches_reported_totals(count: int, *totals: int | None) -> bool:
     # Poll and download may each omit the total, but at least one must attest it.
-    return {total for total in totals if total is not None} == {count}
+    supplied = [n for n in totals if n is not None]
+    return bool(supplied) and all(type(n) is int and n == count for n in supplied)
+
+
+_snapshot_json = json.JSONEncoder(ensure_ascii=False).encode
+
+
+@lru_cache(maxsize=8)
+def _snapshot_columns(model, record):
+    """Only the schema is shared across rows, never parsed data or encoded values."""
+    names = (f.name for f in fields(record))
+    return tuple(
+        (name, name + "_json" if hasattr(model, name + "_json") else name) for name in names
+    )
+
+
+def _snapshot_fields(model, parsed):
+    return {
+        dst: getattr(parsed, src) if src == dst else _snapshot_json(getattr(parsed, src))
+        for src, dst in _snapshot_columns(model, type(parsed))
+    }
+
+
+def _insert_snapshots(session, model, rows):
+    statement = insert(model).execution_options(render_nulls=True)
+    for group in batched(rows, 512):
+        session.execute(statement, list(group))
+
+
+def _save_lineage(session, snapshot, lineage):
+    # Foreign keys require tasks first. Keep both streams in the owning transaction.
+    ids = {t.task_identity_key: f"zbtsk_{uuid4().hex[:12]}" for t in lineage.tasks}
+    tasks = (
+        dict(
+            **snapshot,
+            snapshot_task_id=ids[t.task_identity_key],
+            **_snapshot_fields(ZoneBTaskSnapshot, t),
+        )
+        for t in lineage.tasks
+    )
+    _insert_snapshots(session, ZoneBTaskSnapshot, tasks)
+    edges = (
+        dict(
+            **snapshot,
+            edge_id=f"zbedg_{uuid4().hex[:12]}",
+            snapshot_task_id=ids.get(e.task_identity_key or ""),
+            **edge_fields(e),
+            proves_join_key_uniqueness=False,
+            proves_synonym_field=False,
+            proves_online_join=False,
+        )
+        for e in lineage.edges
+    )
+    _insert_snapshots(session, ZoneBLineageEdge, edges)
 
 
 def _advance_dtb_pull_batch(
@@ -878,23 +910,22 @@ def _advance_dtb_pull_batch(
     factory = create_session_factory(engine)
     ts = _utc_now(now)
     with factory.begin() as session:
-        batch = session.get(DtbPullBatch, batch_id)
-        if not batch:
-            raise AppError(status_code=404, code="BATCH_NOT_FOUND", message="批次不存在")
         execution_id = uuid4().hex
         until = ts + timedelta(seconds=45 + settings.dtb_pull_poll_interval_seconds)
         claimed = session.execute(
             update(DtbPullBatch)
             .where(
                 DtbPullBatch.batch_id == batch_id,
-                DtbPullBatch.status.in_(("submitted", "polling", "downloading")),
+                DtbPullBatch.status.in_(_RUNNING_PULL_STATUSES),
                 (DtbPullBatch.execution_until.is_(None)) | (DtbPullBatch.execution_until <= ts),
             )
             .values(execution_until=until, execution_id=execution_id)
             .execution_options(synchronize_session=False)
         )
         if not claimed.rowcount:
-            session.refresh(batch)
+            batch = session.get(DtbPullBatch, batch_id, options=publication.BATCH_SUMMARY)
+            if not batch:
+                raise _batch_not_found()
             return _serialize_batch(batch)
     try:
         return _execute_pull(
@@ -930,13 +961,13 @@ def _execute_pull(
     now: datetime | None = None,
 ) -> DtbPullBatchItem:
     """Execute submit -> persist key -> poll -> download -> integrity checks cleanly."""
-    session_factory = create_session_factory(engine)
     ts = _utc_now(now)
 
-    with session_factory() as session:
-        batch = session.scalar(select(DtbPullBatch).where(DtbPullBatch.batch_id == batch_id))
+    with database_session(engine) as session:
+        # Load persisted attachments only when resuming a batch that reaches staging.
+        batch = session.get(DtbPullBatch, batch_id, options=publication.BATCH_SUMMARY)
         if batch is None:
-            raise AppError(status_code=404, code="BATCH_NOT_FOUND", message="Batch not found")
+            raise _batch_not_found("Batch not found")
 
         def renew_lease():
             renewed = session.execute(
@@ -949,11 +980,7 @@ def _execute_pull(
                 .execution_options(synchronize_session=False)
             )
             if not renewed.rowcount:
-                raise AppError(
-                    status_code=409,
-                    code="DTB_LEASE_LOST",
-                    message="拉取任务已转交或授权范围发生变化",
-                )
+                raise AppError.conflict("DTB_LEASE_LOST", "拉取任务已转交或授权范围发生变化")
 
         # Fence every ORM flush, including failure and snapshot writes after a slow reply.
         @event.listens_for(session, "before_flush")
@@ -961,7 +988,7 @@ def _execute_pull(
             renew_lease()
 
         if batch.execution_id != execution_id:
-            raise AppError(status_code=409, code="DTB_LEASE_LOST", message="拉取任务已转交")
+            raise AppError.conflict("DTB_LEASE_LOST", "拉取任务已转交")
         scope_obj = _safe_json_loads(batch.scope_snapshot_json, {})
         cfg = session.get(DtbPullConfig, batch.project_id)
         whitelist, scope_valid = _scope(cfg, settings) if cfg else ([], False)
@@ -972,28 +999,10 @@ def _execute_pull(
             or scope_obj.get("catalog_whitelist") != whitelist
             or scope_obj.get("include_lineage") != cfg.include_lineage
         ):
-            _mark_batch_failed(
-                session,
-                batch,
-                stage="verify_integrity",
-                category="scope_changed",
-                code="SCOPE_CHANGED",
-                message="拉取范围无法核实",
-                ts=ts,
-            )
-            return _serialize_batch(batch)
-        _check_source(cfg, settings)
+            return _reject_changed_scope(session, batch, ts, "拉取范围无法核实")
         include_lineage = bool(scope_obj.get("include_lineage", True))
 
-        prev_succeeded = session.scalar(
-            select(DtbPullBatch)
-            .where(
-                DtbPullBatch.project_id == batch.project_id,
-                DtbPullBatch.status == "succeeded",
-                DtbPullBatch.batch_id != batch.batch_id,
-            )
-            .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
-        )
+        prev_succeeded = publication.latest_success(session, batch.project_id, summary=True)
         checks = DtbIntegrityChecks(**_safe_json_loads(batch.integrity_checks_json, {}))
 
         if batch.current_stage in {"submit_tables", "submit_tasks"}:
@@ -1004,108 +1013,109 @@ def _execute_pull(
             session.commit()
             return _serialize_batch(batch)
 
-        # --- Stage 1: Metadata Tables Query ---
-        if batch.table_artifact_sha256 is None:
-            if batch.table_query_key is None:
-                batch.current_stage = "submit_tables"
-                batch.updated_at = ts
+        def failed(stage, category, code, message, *, timestamp=None):
+            _mark_batch_failed(
+                session,
+                batch,
+                stage=stage,
+                category=category,
+                code=code,
+                message=message,
+                ts=timestamp or _utc_now(now),
+                checks=checks,
+            )
+            return _serialize_batch(batch)
+
+        # Both templates use the same persistent submit/poll/download protocol.
+        # Tables must pass their additional scope checks before task submission.
+        source = settings.dtb_gateway_default_data_source
+        for kind, build_sql in (
+            ("tables", build_metadata_tables_sql),
+            ("tasks", build_metadata_tasks_sql),
+        ):
+            tables = kind == "tables"
+            if tables:
+                if batch.table_artifact_sha256 is not None:
+                    continue
+                key = batch.table_query_key
+            else:
+                if not include_lineage or batch.task_artifact_sha256 is not None:
+                    continue
+                key = batch.task_query_key
+
+            if key is None:
+                batch.current_stage = f"submit_{kind}"
+                batch.updated_at = ts if tables else _utc_now(now)
                 session.commit()
                 try:
-                    sub_tables = gateway_client.submit_async_query(
+                    submitted = gateway_client.submit_async_query(
                         agent_key=agent_key,
-                        template_id="metadata_tables_v1",
-                        sql=build_metadata_tables_sql(
-                            whitelist, data_source=settings.dtb_gateway_default_data_source
-                        ),
+                        template_id=f"metadata_{kind}_v1",
+                        sql=build_sql(whitelist, data_source=source),
                         env_id=settings.dtb_gateway_env,
-                        data_source=settings.dtb_gateway_default_data_source,
+                        data_source=source,
                         default_limit=0,
                     )
                 except DtbGatewayError as exc:
-                    if exc.category == "submit_unknown":
-                        batch.status = "needs_reconcile"
-                        batch.current_stage = "submit_tables"
-                        batch.failure_stage = "submit_tables"
-                        batch.failure_category = "submit_unknown"
-                        batch.error_code = exc.code
-                        batch.error_message = exc.message
-                        batch.updated_at = ts
-                        _record_audit(
+                    stamp = ts if tables else _utc_now(now)
+                    if exc.category != "submit_unknown":
+                        return failed(
+                            batch.current_stage,
+                            exc.category,
+                            exc.code,
+                            exc.message,
+                            timestamp=stamp,
+                        )
+                    batch.status = "needs_reconcile"
+                    batch.failure_stage = batch.current_stage
+                    batch.failure_category = exc.category
+                    batch.error_code = exc.code
+                    batch.error_message = exc.message
+                    batch.updated_at = stamp
+                    if tables:
+                        record_actor_audit(
                             session,
+                            actor,
                             action="dtb_pull_submit_unknown",
                             outcome="needs_reconcile",
                             request_id=request_id,
                             now=ts,
-                            actor_user_id=actor.user.user_id,
-                            actor_username=actor.user.username,
-                            session_id=actor.session_id,
                             reason_code=f"batch={batch.batch_id}",
                         )
-                        session.commit()
-                        return _serialize_batch(batch)
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="submit_tables",
-                        category=exc.category,
-                        code=exc.code,
-                        message=exc.message,
-                        ts=ts,
-                        checks=checks,
-                    )
+                    session.commit()
                     return _serialize_batch(batch)
 
-                batch.table_query_key = sub_tables.query_key
+                key = submitted.query_key
+                if tables:
+                    batch.table_query_key = key
+                else:
+                    batch.task_query_key = key
                 batch.status = "polling"
-                batch.current_stage = "poll_tables"
-                batch.updated_at = ts
+                batch.current_stage = f"poll_{kind}"
+                batch.updated_at = ts if tables else _utc_now(now)
                 session.commit()
 
-            # Poll tables using persisted query_key (never re-submits on restart/resume)
-            poll_tables_res = None
+            poll = None
             for idx in range(settings.dtb_pull_max_sync_polls):
                 if idx:
                     renew_lease()
                     session.commit()
                 if _utc_now(now) > _as_utc(batch.deadline_at):
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="poll",
-                        category="deadline_exceeded",
-                        code="DTB_PULL_DEADLINE_EXCEEDED",
-                        message="DTB pull exceeded batch deadline while polling tables",
-                        ts=_utc_now(now),
-                        checks=checks,
+                    return failed(
+                        "poll",
+                        "deadline_exceeded",
+                        "DTB_PULL_DEADLINE_EXCEEDED",
+                        f"DTB pull exceeded batch deadline while polling {kind}",
                     )
-                    return _serialize_batch(batch)
                 try:
-                    poll_tables_res = gateway_client.poll_query_result(
-                        agent_key=agent_key,
-                        query_key=batch.table_query_key,
-                    )
+                    poll = gateway_client.poll_query_result(agent_key=agent_key, query_key=key)
                 except DtbGatewayError as exc:
-                    if exc.category == "poll_transient":
-                        batch.status = "polling"
-                        batch.current_stage = "poll_tables"
-                        batch.error_code = exc.code
-                        batch.error_message = exc.message
-                        batch.updated_at = _utc_now(now)
-                        session.commit()
-                        return _serialize_batch(batch)
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="poll",
-                        category=exc.category,
-                        code=exc.code,
-                        message=exc.message,
-                        ts=_utc_now(now),
-                        checks=checks,
-                    )
-                    return _serialize_batch(batch)
-
-                if poll_tables_res.completed:
+                    if exc.category != "poll_transient":
+                        return failed("poll", exc.category, exc.code, exc.message)
+                    batch.error_code = exc.code
+                    batch.error_message = exc.message
+                    break
+                if poll.completed:
                     break
                 if (
                     idx + 1 < settings.dtb_pull_max_sync_polls
@@ -1113,320 +1123,120 @@ def _execute_pull(
                 ):
                     time.sleep(settings.dtb_pull_poll_interval_seconds)
 
-            if poll_tables_res is None or not poll_tables_res.completed:
+            if poll is None or not poll.completed:
                 batch.status = "polling"
-                batch.current_stage = "poll_tables"
+                batch.current_stage = f"poll_{kind}"
                 batch.updated_at = _utc_now(now)
                 session.commit()
                 return _serialize_batch(batch)
 
             batch.status = "downloading"
-            batch.current_stage = "download_tables"
+            batch.current_stage = f"download_{kind}"
             batch.updated_at = _utc_now(now)
             session.commit()
-
             try:
-                dl_tables = gateway_client.download_query_artifact(
-                    agent_key=agent_key,
-                    query_key=batch.table_query_key,
-                    fmt="json",
+                artifact = gateway_client.download_query_artifact(
+                    agent_key=agent_key, query_key=key, fmt="json"
                 )
             except DtbGatewayError as exc:
-                _mark_batch_failed(
-                    session,
-                    batch,
-                    stage="download",
-                    category=exc.category,
-                    code=exc.code,
-                    message=exc.message,
-                    ts=_utc_now(now),
-                    checks=checks,
-                )
-                return _serialize_batch(batch)
+                return failed("download", exc.category, exc.code, exc.message)
 
-            if not _verify_attachment_digest(session, batch, dl_tables, checks, now):
-                return _serialize_batch(batch)
-            t_rows = dl_tables.rows
-            t_expected_total = (
-                dl_tables.total_count
-                if dl_tables.total_count is not None
-                else poll_tables_res.total_count
-            )
-            t_truncated = bool(dl_tables.truncated or poll_tables_res.truncated)
-            pages_ok, pages_cnt, t_pages_expected = _verified_pages(poll_tables_res, dl_tables)
-            batch.table_row_count = len(t_rows)
-            batch.table_expected_total = t_expected_total
-            batch.table_pages_received = pages_cnt
-            batch.table_pages_expected = t_pages_expected
-            batch.table_artifact_sha256 = dl_tables.sha256
-            batch.table_artifact_bytes = len(dl_tables.content_bytes)
-            batch.raw_tables_json = json.dumps(t_rows, ensure_ascii=False)
+            if not artifact.content_bytes or (
+                hashlib.sha256(artifact.content_bytes).hexdigest() != artifact.sha256
+            ):
+                checks.attachment_complete = False
+                return failed(
+                    "verify_integrity",
+                    "artifact_digest_mismatch",
+                    "DTB_INTEGRITY_CHECK_FAILED",
+                    "Metadata attachment is empty or its SHA-256 digest does not match",
+                )
+            rows = artifact.rows
+            count = len(rows)
+            total = artifact.total_count if artifact.total_count is not None else poll.total_count
+            if type(total) is not int:
+                total = None
+            truncated = bool(artifact.truncated or poll.truncated)
+            pages_ok, received, expected = _verified_pages(poll, artifact)
+            if tables:
+                batch.table_row_count = count
+                batch.table_expected_total = total
+                batch.table_pages_received = received
+                batch.table_pages_expected = expected
+                batch.table_artifact_sha256 = artifact.sha256
+                batch.table_artifact_bytes = len(artifact.content_bytes)
+                batch.raw_tables_json = _snapshot_json(rows)
+            else:
+                batch.task_row_count = count
+                batch.task_expected_total = total
+                batch.task_pages_received = received
+                batch.task_pages_expected = expected
+                batch.task_artifact_sha256 = artifact.sha256
+                batch.task_artifact_bytes = len(artifact.content_bytes)
+                batch.raw_tasks_json = _snapshot_json(rows)
             batch.updated_at = _utc_now(now)
 
-            # Verify table pagination, truncation, and expected total before proceeding
-            if not pages_ok:
+            if (
+                not pages_ok
+                or truncated
+                or not _matches_reported_totals(count, artifact.total_count, poll.total_count)
+            ):
                 checks.business_status_ok = True
                 checks.attachment_complete = True
-                checks.pagination_contiguous = False
-                _mark_batch_failed(
-                    session,
-                    batch,
-                    stage="verify_integrity",
-                    category="incomplete_pagination",
-                    code="DTB_INTEGRITY_CHECK_FAILED",
-                    message=(
-                        f"Table metadata pagination incomplete: received={pages_cnt}, "
-                        f"expected={t_pages_expected}"
-                    ),
-                    ts=_utc_now(now),
-                    checks=checks,
+                checks.pagination_contiguous = pages_ok
+                if not tables or pages_ok:
+                    checks.total_count_matched = False
+                if not tables:
+                    message = "Task metadata completeness or pagination verification failed"
+                elif not pages_ok:
+                    message = (
+                        f"Table metadata pagination incomplete: received={received}, "
+                        f"expected={expected}"
+                    )
+                else:
+                    message = (
+                        f"Table metadata completeness check failed: rows={count}, "
+                        f"expected_total={total}, truncated={truncated}"
+                    )
+                return failed(
+                    "verify_integrity",
+                    "truncated_or_count_mismatch" if pages_ok else "incomplete_pagination",
+                    "DTB_INTEGRITY_CHECK_FAILED",
+                    message,
                 )
-                return _serialize_batch(batch)
+            if not tables:
+                continue
 
-            total_ok = not t_truncated and _matches_reported_totals(
-                len(t_rows), dl_tables.total_count, poll_tables_res.total_count
-            )
-            if not total_ok:
-                checks.business_status_ok = True
-                checks.attachment_complete = True
-                checks.pagination_contiguous = True
-                checks.total_count_matched = False
-                _mark_batch_failed(
-                    session,
-                    batch,
-                    stage="verify_integrity",
-                    category="truncated_or_count_mismatch",
-                    code="DTB_INTEGRITY_CHECK_FAILED",
-                    message=(
-                        f"Table metadata completeness check failed: rows={len(t_rows)}, "
-                        f"expected_total={t_expected_total}, truncated={t_truncated}"
-                    ),
-                    ts=_utc_now(now),
-                    checks=checks,
-                )
-                return _serialize_batch(batch)
-
-            fqns: list[str] = []
-            seen_fqns: set[str] = set()
-            seen_columns: set[tuple[str, str]] = set()
-            for row in t_rows:
-                cat, db, tbl, fqn, _qualified = normalize_table_coordinates(
-                    str(row.get("catalog_name") or ""),
-                    str(row.get("database_name") or ""),
-                    str(row.get("table_fqn") or row.get("table_name") or ""),
-                )
-                if not cat or not db or not tbl or not row_matches_scope(cat, db, whitelist):
+            fqns = set()
+            seen_columns = set()
+            authorized = frozenset(whitelist)
+            for row in rows:
+                cat, db, tbl, fqn, _ = row_coordinates(row)
+                if not tbl or not row_matches_scope(cat, db, authorized):
                     checks.business_status_ok = True
                     checks.attachment_complete = True
                     checks.pagination_contiguous = True
                     checks.total_count_matched = True
                     checks.scope_authorized = False
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="verify_integrity",
-                        category="scope_violation",
-                        code="DTB_SCOPE_VIOLATION",
-                        message=(
-                            f"Received unauthorized or malformed table '{cat}.{db}.{tbl}' "
-                            f"outside whitelist {whitelist}"
-                        ),
-                        ts=_utc_now(now),
-                        checks=checks,
+                    return failed(
+                        "verify_integrity",
+                        "scope_violation",
+                        "DTB_SCOPE_VIOLATION",
+                        f"Received unauthorized or malformed table '{cat}.{db}.{tbl}' "
+                        f"outside whitelist {whitelist}",
                     )
-                    return _serialize_batch(batch)
                 column = (fqn, str(row.get("column_name") or "").strip())
                 if column in seen_columns:
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="verify_integrity",
-                        category="duplicate_column",
-                        code="DTB_INTEGRITY_CHECK_FAILED",
-                        message="同一表字段重复，请核对完整清单",
-                        ts=_utc_now(now),
-                        checks=checks,
+                    return failed(
+                        "verify_integrity",
+                        "duplicate_column",
+                        "DTB_INTEGRITY_CHECK_FAILED",
+                        "同一表字段重复，请核对完整清单",
                     )
-                    return _serialize_batch(batch)
                 seen_columns.add(column)
-                if fqn not in seen_fqns:
-                    seen_fqns.add(fqn)
-                    fqns.append(fqn)
-
+                fqns.add(fqn)
             batch.table_fqns_json = json.dumps(sorted(fqns))
             session.commit()
-
-        # --- Stage 2: Metadata Tasks Query (optional when include_lineage=True) ---
-        if include_lineage and batch.task_artifact_sha256 is None:
-            if batch.task_query_key is None:
-                batch.current_stage = "submit_tasks"
-                batch.updated_at = _utc_now(now)
-                session.commit()
-                try:
-                    sub_tasks = gateway_client.submit_async_query(
-                        agent_key=agent_key,
-                        template_id="metadata_tasks_v1",
-                        sql=build_metadata_tasks_sql(
-                            whitelist, data_source=settings.dtb_gateway_default_data_source
-                        ),
-                        env_id=settings.dtb_gateway_env,
-                        data_source=settings.dtb_gateway_default_data_source,
-                        default_limit=0,
-                    )
-                except DtbGatewayError as exc:
-                    if exc.category == "submit_unknown":
-                        batch.status = "needs_reconcile"
-                        batch.current_stage = "submit_tasks"
-                        batch.failure_stage = "submit_tasks"
-                        batch.failure_category = "submit_unknown"
-                        batch.error_code = exc.code
-                        batch.error_message = exc.message
-                        batch.updated_at = _utc_now(now)
-                        session.commit()
-                        return _serialize_batch(batch)
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="submit_tasks",
-                        category=exc.category,
-                        code=exc.code,
-                        message=exc.message,
-                        ts=_utc_now(now),
-                        checks=checks,
-                    )
-                    return _serialize_batch(batch)
-
-                batch.task_query_key = sub_tasks.query_key
-                batch.status = "polling"
-                batch.current_stage = "poll_tasks"
-                batch.updated_at = _utc_now(now)
-                session.commit()
-
-            poll_tasks_res = None
-            for idx in range(settings.dtb_pull_max_sync_polls):
-                if idx:
-                    renew_lease()
-                    session.commit()
-                if _utc_now(now) > _as_utc(batch.deadline_at):
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="poll",
-                        category="deadline_exceeded",
-                        code="DTB_PULL_DEADLINE_EXCEEDED",
-                        message="DTB pull exceeded batch deadline while polling tasks",
-                        ts=_utc_now(now),
-                        checks=checks,
-                    )
-                    return _serialize_batch(batch)
-                try:
-                    poll_tasks_res = gateway_client.poll_query_result(
-                        agent_key=agent_key,
-                        query_key=batch.task_query_key,
-                    )
-                except DtbGatewayError as exc:
-                    if exc.category == "poll_transient":
-                        batch.status = "polling"
-                        batch.current_stage = "poll_tasks"
-                        batch.error_code = exc.code
-                        batch.error_message = exc.message
-                        batch.updated_at = _utc_now(now)
-                        session.commit()
-                        return _serialize_batch(batch)
-                    _mark_batch_failed(
-                        session,
-                        batch,
-                        stage="poll",
-                        category=exc.category,
-                        code=exc.code,
-                        message=exc.message,
-                        ts=_utc_now(now),
-                        checks=checks,
-                    )
-                    return _serialize_batch(batch)
-
-                if poll_tasks_res.completed:
-                    break
-                if (
-                    idx + 1 < settings.dtb_pull_max_sync_polls
-                    and settings.dtb_pull_poll_interval_seconds > 0
-                ):
-                    time.sleep(settings.dtb_pull_poll_interval_seconds)
-
-            if poll_tasks_res is None or not poll_tasks_res.completed:
-                batch.status = "polling"
-                batch.current_stage = "poll_tasks"
-                batch.updated_at = _utc_now(now)
-                session.commit()
-                return _serialize_batch(batch)
-
-            batch.status = "downloading"
-            batch.current_stage = "download_tasks"
-            batch.updated_at = _utc_now(now)
-            session.commit()
-
-            try:
-                dl_tasks = gateway_client.download_query_artifact(
-                    agent_key=agent_key,
-                    query_key=batch.task_query_key,
-                    fmt="json",
-                )
-            except DtbGatewayError as exc:
-                _mark_batch_failed(
-                    session,
-                    batch,
-                    stage="download",
-                    category=exc.category,
-                    code=exc.code,
-                    message=exc.message,
-                    ts=_utc_now(now),
-                    checks=checks,
-                )
-                return _serialize_batch(batch)
-
-            if not _verify_attachment_digest(session, batch, dl_tasks, checks, now):
-                return _serialize_batch(batch)
-            k_rows = dl_tasks.rows
-            k_expected_total = (
-                dl_tasks.total_count
-                if dl_tasks.total_count is not None
-                else poll_tasks_res.total_count
-            )
-            k_truncated = bool(dl_tasks.truncated or poll_tasks_res.truncated)
-            k_pages_ok, k_pages_cnt, k_pages_expected = _verified_pages(poll_tasks_res, dl_tasks)
-            batch.task_row_count = len(k_rows)
-            batch.task_expected_total = k_expected_total
-            batch.task_pages_received = k_pages_cnt
-            batch.task_pages_expected = k_pages_expected
-            batch.task_artifact_sha256 = dl_tasks.sha256
-            batch.task_artifact_bytes = len(dl_tasks.content_bytes)
-            batch.raw_tasks_json = json.dumps(k_rows, ensure_ascii=False)
-            batch.updated_at = _utc_now(now)
-
-            if (
-                not k_pages_ok
-                or k_truncated
-                or not _matches_reported_totals(
-                    len(k_rows), dl_tasks.total_count, poll_tasks_res.total_count
-                )
-            ):
-                checks.business_status_ok = True
-                checks.attachment_complete = True
-                checks.pagination_contiguous = k_pages_ok
-                checks.total_count_matched = False
-                _mark_batch_failed(
-                    session,
-                    batch,
-                    stage="verify_integrity",
-                    category="incomplete_pagination"
-                    if not k_pages_ok
-                    else "truncated_or_count_mismatch",
-                    code="DTB_INTEGRITY_CHECK_FAILED",
-                    message="Task metadata completeness or pagination verification failed",
-                    ts=_utc_now(now),
-                    checks=checks,
-                )
-                return _serialize_batch(batch)
 
         # --- Stage 3: Finalize Readonly Staged Snapshot ---
         cur_fqns = set(_safe_json_loads(batch.table_fqns_json, []))
@@ -1440,17 +1250,17 @@ def _execute_pull(
             or cfg.scope_hash != batch.scope_hash
             or not _scope(cfg, settings)[1]
         ):
-            _mark_batch_failed(
-                session,
-                batch,
-                stage="verify_integrity",
-                category="scope_changed",
-                code="SCOPE_CHANGED",
-                message="项目状态或授权范围已变化，请重新拉取",
-                ts=_utc_now(now),
+            return _reject_changed_scope(
+                session, batch, _utc_now(now), "项目状态或授权范围已变化，请重新拉取"
             )
-            return _serialize_batch(batch)
         if batch.scope_changed:
+            if prev_succeeded and (batch.created_at, batch.batch_id) <= (
+                prev_succeeded.created_at,
+                prev_succeeded.batch_id,
+            ):
+                return _reject_changed_scope(
+                    session, batch, _utc_now(now), "新范围批次未排在旧基线之后，请核对时钟后重拉"
+                )
             prev_succeeded = None
 
         final_checks = DtbIntegrityChecks(
@@ -1467,14 +1277,14 @@ def _execute_pull(
         prev_batch_id: str | None = None
         if prev_succeeded is not None:
             prev_batch_id = prev_succeeded.batch_id
-            prev_rows = session.scalars(
-                select(ZoneBTableSnapshot).where(
-                    ZoneBTableSnapshot.project_id == batch.project_id,
-                    ZoneBTableSnapshot.batch_id == prev_batch_id,
+            table = ZoneBTableSnapshot
+            prev_rows = session.execute(
+                select(table.table_fqn, table.columns_json).filter_by(
+                    project_id=batch.project_id, batch_id=prev_batch_id
                 )
-            ).all()
+            )
             prev_tables_by_fqn = {
-                r.table_fqn: {"columns": _safe_json_loads(r.columns_json, [])} for r in prev_rows
+                name: {"columns": _safe_json_loads(columns, [])} for name, columns in prev_rows
             }
 
         parsed_tables = parse_zone_b_tables(
@@ -1491,42 +1301,16 @@ def _execute_pull(
             include_lineage=include_lineage,
         )
 
-        tables: list[ZoneBTableSnapshot] = []
+        snapshot = dict(project_id=batch.project_id, batch_id=batch.batch_id, created_at=end_ts)
+        tables = []
         for tbl_item in parsed_tables:
             bundle = lineage_result.table_bundles.get(tbl_item.table_fqn)
             tables.append(
                 ZoneBTableSnapshot(
+                    **snapshot,
+                    **_snapshot_fields(ZoneBTableSnapshot, tbl_item),
                     snapshot_table_id=f"zbt_{uuid4().hex[:12]}",
-                    project_id=batch.project_id,
-                    batch_id=batch.batch_id,
                     previous_batch_id=prev_batch_id,
-                    catalog_name=tbl_item.catalog_name,
-                    database_name=tbl_item.database_name,
-                    table_name=tbl_item.table_name,
-                    table_fqn=tbl_item.table_fqn,
-                    table_layer=tbl_item.table_layer,
-                    table_comment=tbl_item.table_comment,
-                    output_task_id=tbl_item.output_task_id,
-                    query_policy=tbl_item.query_policy,
-                    policy_reason=tbl_item.policy_reason,
-                    policy_evidence_json=json.dumps(tbl_item.policy_evidence, ensure_ascii=False),
-                    columns_json=json.dumps(tbl_item.columns, ensure_ascii=False),
-                    partition_columns_json=json.dumps(
-                        tbl_item.partition_columns, ensure_ascii=False
-                    ),
-                    unknown_seq_columns_json=json.dumps(
-                        tbl_item.unknown_seq_columns, ensure_ascii=False
-                    ),
-                    grain_candidates_json=json.dumps(tbl_item.grain_candidates, ensure_ascii=False),
-                    field_diffs_json=json.dumps(tbl_item.field_diffs, ensure_ascii=False),
-                    diagnostics_json=json.dumps(tbl_item.diagnostics, ensure_ascii=False),
-                    b1_ossie_yaml=tbl_item.b1_ossie_yaml,
-                    b1_sha256=tbl_item.b1_sha256,
-                    schema_core_hash=tbl_item.schema_core_hash,
-                    schema_meta_hash=tbl_item.schema_meta_hash,
-                    cross_table_candidates_json=json.dumps(
-                        tbl_item.cross_table_candidates, ensure_ascii=False
-                    ),
                     lineage_collected=bundle.lineage_collected if bundle else include_lineage,
                     lineage_hash=bundle.lineage_hash if bundle else None,
                     etl_ast_hash=bundle.etl_ast_hash if bundle else None,
@@ -1537,10 +1321,7 @@ def _execute_pull(
                     else tbl_item.b1_sha256,
                     b2_lineage_json=bundle.b2_lineage_json if bundle else "{}",
                     b3_etl_sql=bundle.b3_etl_sql if bundle else "",
-                    lineage_diagnostics_json=json.dumps(
-                        bundle.diagnostics if bundle else [], ensure_ascii=False
-                    ),
-                    created_at=end_ts,
+                    lineage_diagnostics_json=_snapshot_json(bundle.diagnostics if bundle else []),
                 )
             )
         try:
@@ -1553,94 +1334,20 @@ def _execute_pull(
             )
         except (ValueError, KeyError, TypeError, AppError) as exc:
             deletion = isinstance(exc, AppError)
-            _mark_batch_failed(
-                session,
-                batch,
-                stage="verify_integrity",
-                category="deletion_limit_exceeded" if deletion else "manifest_mismatch",
-                code=exc.code if deletion else "DTB_MANIFEST_INVALID",
-                message=exc.message if deletion else "批次清单核验失败",
-                ts=end_ts,
-                checks=checks,
+            return failed(
+                "verify_integrity",
+                "deletion_limit_exceeded" if deletion else "manifest_mismatch",
+                exc.code if deletion else "DTB_MANIFEST_INVALID",
+                exc.message if deletion else "批次清单核验失败",
+                timestamp=end_ts,
             )
-            return _serialize_batch(batch)
         session.add_all(tables)
         cfg.baseline_pending = False
         cfg.approved_scope_hash = cfg.scope_hash
 
-        snapshot_task_id_by_key: dict[str, str] = {}
-        for task_item in lineage_result.tasks:
-            st_id = f"zbtsk_{uuid4().hex[:12]}"
-            snapshot_task_id_by_key[task_item.task_identity_key] = st_id
-            session.add(
-                ZoneBTaskSnapshot(
-                    snapshot_task_id=st_id,
-                    project_id=batch.project_id,
-                    batch_id=batch.batch_id,
-                    source_system=task_item.source_system,
-                    source_project_name=task_item.source_project_name,
-                    task_id=task_item.task_id,
-                    version_id=task_item.version_id,
-                    task_identity_key=task_item.task_identity_key,
-                    task_name=task_item.task_name,
-                    task_type=task_item.task_type,
-                    dialect=task_item.dialect,
-                    parse_status=task_item.parse_status,
-                    output_table_raw=task_item.output_table_raw,
-                    output_table_fqn=task_item.output_table_fqn,
-                    upstream_task_ids_json=json.dumps(
-                        task_item.upstream_task_ids, ensure_ascii=False
-                    ),
-                    resolved_variables_json=json.dumps(
-                        task_item.resolved_variables, ensure_ascii=False
-                    ),
-                    unresolved_variables_json=json.dumps(
-                        task_item.unresolved_variables, ensure_ascii=False
-                    ),
-                    temp_views_json=json.dumps(task_item.temp_views, ensure_ascii=False),
-                    b3_statements_json=json.dumps(task_item.b3_statements, ensure_ascii=False),
-                    b3_redacted_sql=task_item.b3_redacted_sql,
-                    diagnostics_json=json.dumps(task_item.diagnostics, ensure_ascii=False),
-                    raw_static_hash=task_item.raw_static_hash,
-                    etl_ast_hash=task_item.etl_ast_hash,
-                    modified_time_raw=task_item.modified_time_raw,
-                    schedule_cron=task_item.schedule_cron,
-                    created_at=end_ts,
-                )
-            )
         session.flush()
-
-        for edge_item in lineage_result.edges:
-            session.add(
-                ZoneBLineageEdge(
-                    edge_id=f"zbedg_{uuid4().hex[:12]}",
-                    project_id=batch.project_id,
-                    batch_id=batch.batch_id,
-                    snapshot_task_id=snapshot_task_id_by_key.get(edge_item.task_identity_key or ""),
-                    edge_level=edge_item.edge_level,
-                    evidence_source=edge_item.evidence_source,
-                    source_raw_ref=edge_item.source_raw_ref,
-                    source_table_fqn=edge_item.source_table_fqn,
-                    source_column=edge_item.source_column,
-                    target_raw_ref=edge_item.target_raw_ref,
-                    target_table_fqn=edge_item.target_table_fqn,
-                    target_column=edge_item.target_column,
-                    expression_redacted=edge_item.expression_redacted,
-                    parse_status=edge_item.parse_status,
-                    source_resolution_status=edge_item.source_resolution_status,
-                    target_resolution_status=edge_item.target_resolution_status,
-                    resolution_warning=edge_item.resolution_warning,
-                    statement_index=edge_item.statement_index,
-                    proves_join_key_uniqueness=False,
-                    proves_synonym_field=False,
-                    proves_online_join=False,
-                    created_at=end_ts,
-                )
-            )
-
-        proj_row = session.get(Project, batch.project_id)
-        if proj_row is not None:
-            proj_row.b_table_count = len(parsed_tables)
+        _save_lineage(session, snapshot, lineage_result)
+        proj_row.b_table_count = len(parsed_tables)
 
         batch.integrity_checks_json = json.dumps(final_checks.model_dump())
         batch.status = "succeeded"
@@ -1652,15 +1359,13 @@ def _execute_pull(
         batch.snapshot_status = "staged_readonly"
         batch.finished_at = end_ts
         batch.updated_at = end_ts
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="dtb_pull_batch_succeeded",
             outcome="success",
             request_id=request_id,
             now=end_ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             reason_code=(
                 f"batch={batch.batch_id};tables={len(cur_fqns)};scope_changed={batch.scope_changed}"
             ),
@@ -1673,24 +1378,15 @@ def _check_schedule(cfg: DtbPullConfig, expected_config_at: datetime | None) -> 
     if expected_config_at is not None and (
         not cfg.enabled or _as_utc(cfg.updated_at) != _as_utc(expected_config_at)
     ):
-        raise AppError(status_code=409, code="SCHEDULE_SKIPPED", message="调度已暂停或配置已变更")
+        raise AppError.conflict("SCHEDULE_SKIPPED", "调度已暂停或配置已变更")
 
 
 def _check_source(cfg: DtbPullConfig, settings: Settings) -> list[str]:
-    if (
-        cfg.sync_dim_index
-        and cfg.dim_index_source not in settings.parsed_dtb_approved_dim_index_sources
-    ):
-        raise AppError(
-            status_code=422, code="DIM_INDEX_SOURCE_NOT_APPROVED", message="维值来源未获批准"
-        )
+    if not _source_allowed(cfg, settings):
+        raise AppError.invalid("DIM_INDEX_SOURCE_NOT_APPROVED", "维值来源未获批准")
     whitelist, valid_scope = _scope(cfg, settings)
     if not valid_scope:
-        raise AppError(
-            status_code=409,
-            code="SCOPE_CONFIRMATION_REQUIRED",
-            message="范围或来源无法核实，请重新核准",
-        )
+        raise AppError.conflict("SCOPE_CONFIRMATION_REQUIRED", "范围或来源无法核实，请重新核准")
     return whitelist
 
 
@@ -1711,129 +1407,94 @@ def trigger_dtb_pull(
     require_permission(actor, "builds:manage", project_id=project_id)
     ts = _utc_now(now)
 
-    session_factory = create_session_factory(engine)
     batch_id = f"dtb_{uuid4().hex[:12]}"
-    try:
-        with session_factory() as session:
-            publication.lock_project(session, project_id)
-            proj = _require_warehouse_project(session, project_id)
-            if proj.status != "active":
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_ARCHIVED",
-                    message=f"Project '{project_id}' is archived; DTB pull is paused",
-                )
-            cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
-            _check_schedule(cfg, expected_config_at)
-            whitelist = _check_source(cfg, settings)
-            active = session.scalar(
-                select(DtbPullBatch).where(
-                    DtbPullBatch.project_id == project_id,
-                    DtbPullBatch.status.in_(_ACTIVE_PULL_STATUSES),
-                )
-            )
-            if active and (
-                active.status == "needs_reconcile" or active.scope_hash != cfg.scope_hash
+    with database_session(
+        engine, "Database dependency unavailable while triggering DTB pull"
+    ) as session:
+        publication.lock_project(session, project_id)
+        _require_warehouse_project(
+            session,
+            project_id,
+            archived_message=f"Project '{project_id}' is archived; DTB pull is paused",
+        )
+        cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
+        _check_schedule(cfg, expected_config_at)
+        whitelist = _check_source(cfg, settings)
+        summaries = (
+            select(DtbPullBatch)
+            .options(*publication.BATCH_SUMMARY)
+            .filter_by(project_id=project_id)
+        )
+        active = session.scalar(summaries.where(DtbPullBatch.status.in_(_ACTIVE_PULL_STATUSES)))
+        if active and (active.status == "needs_reconcile" or active.scope_hash != cfg.scope_hash):
+            raise AppError.conflict("BUILD_QUEUE_LOCKED", "已有待核对或不同授权范围的拉取批次")
+        if scheduled_for is not None:
+            slot = _as_utc(scheduled_for)
+            if (
+                not cfg.enabled
+                or not expected_config_at
+                or slot > ts
+                or (cfg.last_scheduled_at and _as_utc(cfg.last_scheduled_at) >= slot)
             ):
-                raise AppError(
-                    status_code=409,
-                    code="BUILD_QUEUE_LOCKED",
-                    message="已有待核对或不同授权范围的拉取批次",
-                )
-            if scheduled_for is not None:
-                slot = _as_utc(scheduled_for)
-                if (
-                    not cfg.enabled
-                    or not expected_config_at
-                    or slot > ts
-                    or (cfg.last_scheduled_at and _as_utc(cfg.last_scheduled_at) >= slot)
-                ):
-                    raise AppError(
-                        status_code=409, code="SCHEDULE_SKIPPED", message="调度已处理或暂停"
-                    )
-                cfg.last_scheduled_at = slot
-            if not active and not cfg.baseline_pending:
-                # Coalesce overlapping manual and scheduled commands in either order.
-                start = (
-                    _as_utc(scheduled_for) if scheduled_for else ts.replace(second=0, microsecond=0)
-                )
-                active = session.scalar(
-                    select(DtbPullBatch).where(
-                        DtbPullBatch.project_id == project_id,
-                        DtbPullBatch.scope_hash == cfg.scope_hash,
-                        DtbPullBatch.trigger_mode == ("manual" if scheduled_for else "scheduled"),
-                        DtbPullBatch.created_at >= start,
-                        DtbPullBatch.created_at < start + timedelta(minutes=1),
-                        DtbPullBatch.status == "succeeded",
-                    )
-                )
-            if active:
-                session.commit()
-                return _serialize_batch(active)
-            # Strictly resolve Project Service Pull Key (zero fallback to user DTB Dev Key).
-            resolved_key = resolve_credential_secret(
-                engine,
-                settings,
-                owner_type="project",
-                owner_id=project_id,
-                purpose=PURPOSE_PROJECT_DTB_PULL_KEY,
-            )
-
-            prev_succeeded = session.scalar(
-                select(DtbPullBatch)
-                .where(
-                    DtbPullBatch.project_id == project_id,
+                raise AppError.conflict("SCHEDULE_SKIPPED", "调度已处理或暂停")
+            cfg.last_scheduled_at = slot
+        if not active and not cfg.baseline_pending:
+            # Coalesce overlapping manual and scheduled commands in either order.
+            start = _as_utc(scheduled_for) if scheduled_for else ts.replace(second=0, microsecond=0)
+            active = session.scalar(
+                summaries.where(
+                    DtbPullBatch.scope_hash == cfg.scope_hash,
+                    DtbPullBatch.trigger_mode == ("manual" if scheduled_for else "scheduled"),
+                    DtbPullBatch.created_at >= start,
+                    DtbPullBatch.created_at < start + timedelta(minutes=1),
                     DtbPullBatch.status == "succeeded",
                 )
-                .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
             )
-            scope_changed = cfg.baseline_pending or (
-                prev_succeeded is not None and prev_succeeded.scope_hash != cfg.scope_hash
-            )
-            scope_snapshot = {
-                "catalog_whitelist": whitelist,
-                "include_lineage": cfg.include_lineage,
-                "sync_dim_index": cfg.sync_dim_index,
-                "reason": payload.reason,
-                "max_deletions": cfg.max_deletions,
-                "dim_index_source": cfg.dim_index_source if cfg.sync_dim_index else None,
-            }
-            batch = DtbPullBatch(
-                batch_id=batch_id,
-                project_id=project_id,
-                trigger_mode="scheduled" if scheduled_for else "manual",
-                triggered_by_user_id=actor.user.user_id,
-                status="submitted",
-                current_stage="init",
-                scope_snapshot_json=json.dumps(scope_snapshot),
-                scope_hash=cfg.scope_hash,
-                scope_changed=scope_changed,
-                deletion_inference_allowed=False,
-                integrity_checks_json=json.dumps(DtbIntegrityChecks().model_dump()),
-                deadline_at=ts + timedelta(seconds=settings.dtb_pull_deadline_seconds),
-                started_at=ts,
-                created_at=ts,
-                updated_at=ts,
-            )
-            session.add(batch)
-            _record_audit(
-                session,
-                action="dtb_pull_triggered",
-                outcome="started",
-                request_id=request_id,
-                now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"project={project_id};batch={batch_id}",
-            )
+        if active:
             session.commit()
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while triggering DTB pull",
-        ) from exc
+            return _serialize_batch(active)
+        resolved_key = _project_pull_key(engine, settings, project_id)
+
+        prev_succeeded = publication.latest_success(session, project_id, summary=True)
+        scope_changed = cfg.baseline_pending or (
+            prev_succeeded is not None and prev_succeeded.scope_hash != cfg.scope_hash
+        )
+        scope_snapshot = {
+            "catalog_whitelist": whitelist,
+            "include_lineage": cfg.include_lineage,
+            "sync_dim_index": cfg.sync_dim_index,
+            "reason": payload.reason,
+            "max_deletions": cfg.max_deletions,
+            "dim_index_source": cfg.dim_index_source if cfg.sync_dim_index else None,
+        }
+        batch = DtbPullBatch(
+            batch_id=batch_id,
+            project_id=project_id,
+            trigger_mode="scheduled" if scheduled_for else "manual",
+            triggered_by_user_id=actor.user.user_id,
+            status="submitted",
+            current_stage="init",
+            scope_snapshot_json=json.dumps(scope_snapshot),
+            scope_hash=cfg.scope_hash,
+            scope_changed=scope_changed,
+            deletion_inference_allowed=False,
+            integrity_checks_json=json.dumps(DtbIntegrityChecks().model_dump()),
+            deadline_at=ts + timedelta(seconds=settings.dtb_pull_deadline_seconds),
+            started_at=ts,
+            created_at=ts,
+            updated_at=ts,
+        )
+        session.add(batch)
+        record_actor_audit(
+            session,
+            actor,
+            action="dtb_pull_triggered",
+            outcome="started",
+            request_id=request_id,
+            now=ts,
+            reason_code=f"project={project_id};batch={batch_id}",
+        )
+        session.commit()
 
     return _advance_dtb_pull_batch(
         engine,
@@ -1864,58 +1525,36 @@ def resume_dtb_pull_batch(
     require_permission(actor, "builds:manage", project_id=project_id)
     ts = _utc_now(now)
 
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        proj = _require_warehouse_project(session, project_id)
-        if proj.status != "active":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_ARCHIVED",
-                message=f"Project '{project_id}' is archived; DTB pull resume is suspended",
-            )
+    with database_session(engine) as session:
+        _require_warehouse_project(
+            session,
+            project_id,
+            archived_message=f"Project '{project_id}' is archived; DTB pull resume is suspended",
+        )
         batch = session.scalar(
-            select(DtbPullBatch).where(
-                DtbPullBatch.batch_id == batch_id,
-                DtbPullBatch.project_id == project_id,
-            )
+            select(DtbPullBatch)
+            .options(*publication.BATCH_SUMMARY)
+            .filter_by(batch_id=batch_id, project_id=project_id)
         )
         if batch is None:
-            raise AppError(
-                status_code=404,
-                code="BATCH_NOT_FOUND",
-                message=f"DTB pull batch '{batch_id}' was not found",
-            )
+            raise _batch_not_found(f"DTB pull batch '{batch_id}' was not found")
         cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
         _check_schedule(cfg, expected_config_at)
         if batch.status not in ("needs_reconcile", "failed", "succeeded"):
             if batch.scope_hash != cfg.scope_hash:
-                _mark_batch_failed(
-                    session,
-                    batch,
-                    stage="verify_integrity",
-                    category="scope_changed",
-                    code="SCOPE_CHANGED",
-                    message="授权范围已变更",
-                    ts=ts,
-                )
-                return _serialize_batch(batch)
+                return _reject_changed_scope(session, batch, ts, "授权范围已变更")
             _check_source(cfg, settings)
         if batch.scope_hash != cfg.scope_hash and batch.status != "needs_reconcile":
-            raise AppError(
-                status_code=404, code="BATCH_NOT_FOUND", message="当前授权范围内无该批次"
-            )
+            raise _batch_not_found("当前授权范围内无该批次")
         if batch.status in {"succeeded", "failed"}:
             return _serialize_batch(batch)
 
         if batch.status == "needs_reconcile":
             if payload.reconcile_action != "mark_failed_to_retry":
-                raise AppError(
-                    status_code=409,
-                    code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                    message=(
-                        "Batch submit outcome is unknown and cannot auto-resubmit blindly; "
-                        "reconcile explicitly before starting a new pull"
-                    ),
+                raise AppError.conflict(
+                    "DTB_SUBMIT_OUTCOME_UNKNOWN",
+                    "Batch submit outcome is unknown and cannot auto-resubmit blindly; "
+                    "reconcile explicitly before starting a new pull",
                 )
             _mark_batch_failed(
                 session,
@@ -1926,27 +1565,19 @@ def resume_dtb_pull_batch(
                 message="Operator confirmed unknown-submit reconciliation to unlock retry",
                 ts=ts,
             )
-            _record_audit(
+            record_actor_audit(
                 session,
+                actor,
                 action="dtb_pull_reconciled",
                 outcome="terminated",
                 request_id=request_id,
                 now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
                 reason_code=f"batch={batch_id};project={project_id}",
             )
             session.commit()
             return _serialize_batch(batch)
 
-    resolved_key = resolve_credential_secret(
-        engine,
-        settings,
-        owner_type="project",
-        owner_id=project_id,
-        purpose=PURPOSE_PROJECT_DTB_PULL_KEY,
-    )
+    resolved_key = _project_pull_key(engine, settings, project_id)
     return _advance_dtb_pull_batch(
         engine,
         settings,
@@ -2190,21 +1821,20 @@ def _resolve_target_succeeded_batch(
     batch_id: str | None,
 ) -> DtbPullBatch | None:
     cfg = session.get(DtbPullConfig, project_id)
-    query = select(DtbPullBatch).where(
-        DtbPullBatch.project_id == project_id, DtbPullBatch.status == "succeeded"
+    model = DtbPullBatch
+    query = (
+        select(model)
+        .options(load_only(model.batch_id, model.created_at, model.finished_at))
+        .filter_by(project_id=project_id, status="succeeded")
     )
     if cfg:
-        query = query.where(DtbPullBatch.scope_hash == cfg.scope_hash, not cfg.baseline_pending)
+        query = query.where(model.scope_hash == cfg.scope_hash, not cfg.baseline_pending)
     if batch_id is not None:
-        batch = session.scalar(query.where(DtbPullBatch.batch_id == batch_id))
+        batch = session.scalar(query.where(model.batch_id == batch_id))
         if not batch:
-            raise AppError(
-                status_code=404, code="BATCH_NOT_FOUND", message="当前授权范围内无该批次"
-            )
+            raise _batch_not_found("当前授权范围内无该批次")
         return batch
-    return session.scalar(
-        query.order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc()).limit(1)
-    )
+    return session.scalar(query.order_by(model.created_at.desc(), model.batch_id.desc()).limit(1))
 
 
 def get_zone_b_catalog_tree(
@@ -2218,17 +1848,12 @@ def get_zone_b_catalog_tree(
 ) -> ZoneBCatalogTreeData:
     """Return hierarchical Catalog -> Database -> Table directory without needing personal key."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    norm_policy = query_policy.strip().lower() if query_policy and query_policy.strip() else None
+    norm_policy = (query_policy or "").strip().lower() or None
     if norm_policy is not None and norm_policy not in {"queryable", "lineage_only"}:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="query_policy filter must be 'queryable' or 'lineage_only'",
-        )
-    search_needle = q.strip().lower() if q and q.strip() else ""
+        raise _validation_error("query_policy filter must be 'queryable' or 'lineage_only'")
+    search_needle = (q or "").strip().lower()
 
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
         _require_warehouse_project(session, project_id)
         target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
         if target_batch is None:
@@ -2243,20 +1868,26 @@ def get_zone_b_catalog_tree(
                 catalogs=[],
             )
 
-        rows = list(
-            session.scalars(
-                select(ZoneBTableSnapshot)
-                .where(
-                    ZoneBTableSnapshot.project_id == project_id,
-                    ZoneBTableSnapshot.batch_id == target_batch.batch_id,
-                )
-                .order_by(
-                    ZoneBTableSnapshot.catalog_name.asc(),
-                    ZoneBTableSnapshot.database_name.asc(),
-                    ZoneBTableSnapshot.table_name.asc(),
-                )
-            ).all()
-        )
+        table = ZoneBTableSnapshot
+        rows = session.execute(
+            select(
+                table.table_fqn,
+                table.catalog_name,
+                table.database_name,
+                table.table_name,
+                table.table_layer,
+                table.table_comment,
+                table.query_policy,
+                table.b1_sha256,
+                table.columns_json,
+                table.partition_columns_json,
+                table.unknown_seq_columns_json,
+                table.field_diffs_json,
+                table.diagnostics_json,
+            )
+            .filter_by(project_id=project_id, batch_id=target_batch.batch_id)
+            .order_by(table.catalog_name, table.database_name, table.table_name)
+        ).all()
 
     queryable_total = sum(1 for r in rows if r.query_policy == "queryable")
     lineage_total = sum(1 for r in rows if r.query_policy == "lineage_only")
@@ -2279,46 +1910,28 @@ def get_zone_b_catalog_tree(
             ):
                 continue
 
-        parts = _safe_json_loads(row.partition_columns_json, [])
-        unknowns = _safe_json_loads(row.unknown_seq_columns_json, [])
-        diffs = _safe_json_loads(row.field_diffs_json, [])
-        diags = _safe_json_loads(row.diagnostics_json, [])
-        entry = ZoneBCatalogTableEntry(
-            table_fqn=row.table_fqn,
-            catalog_name=row.catalog_name,
-            database_name=row.database_name,
-            table_name=row.table_name,
-            table_layer=row.table_layer,
-            table_comment=row.table_comment,
-            query_policy=row.query_policy,
+        entry = project_row(
+            ZoneBCatalogTableEntry,
+            row,
             column_count=len(cols),
-            partition_count=len(parts),
-            unknown_seq_count=len(unknowns),
-            diff_count=len(diffs),
-            diagnostic_count=len(diags),
-            b1_sha256=row.b1_sha256,
+            partition_count=len(_safe_json_loads(row.partition_columns_json, [])),
+            unknown_seq_count=len(_safe_json_loads(row.unknown_seq_columns_json, [])),
+            diff_count=len(_safe_json_loads(row.field_diffs_json, [])),
+            diagnostic_count=len(_safe_json_loads(row.diagnostics_json, [])),
         )
         cat_map.setdefault(row.catalog_name, {}).setdefault(row.database_name, []).append(entry)
 
     catalog_nodes: list[ZoneBCatalogNode] = []
-    for cat_name in sorted(cat_map):
-        db_nodes: list[ZoneBCatalogDatabaseNode] = []
-        cat_tbl_count = 0
-        for db_name in sorted(cat_map[cat_name]):
-            tbls = cat_map[cat_name][db_name]
-            cat_tbl_count += len(tbls)
-            db_nodes.append(
-                ZoneBCatalogDatabaseNode(
-                    database_name=db_name,
-                    table_count=len(tbls),
-                    tables=tbls,
-                )
-            )
+    for cat_name, databases in sorted(cat_map.items()):
+        db_nodes = [
+            ZoneBCatalogDatabaseNode(database_name=name, table_count=len(tables), tables=tables)
+            for name, tables in sorted(databases.items())
+        ]
         catalog_nodes.append(
             ZoneBCatalogNode(
                 catalog_name=cat_name,
                 database_count=len(db_nodes),
-                table_count=cat_tbl_count,
+                table_count=sum(node.table_count for node in db_nodes),
                 databases=db_nodes,
             )
         )
@@ -2335,6 +1948,44 @@ def get_zone_b_catalog_tree(
     )
 
 
+def _validated_fqn(table_fqn: str) -> str:
+    cleaned_fqn = table_fqn.strip()
+    fqn_parts = [p for p in cleaned_fqn.split(".") if p]
+    if len(fqn_parts) != 3 or "/" in cleaned_fqn or "\\" in cleaned_fqn:
+        raise AppError.invalid(
+            "ZONE_B_INVALID_FQN",
+            "table_fqn must be a valid 3-part 'catalog.database.table' identifier",
+        )
+    return cleaned_fqn
+
+
+def _require_snapshot_table(session, project_id, batch_id, fqn):
+    target = _resolve_target_succeeded_batch(session, project_id, batch_id)
+    if target is None:
+        raise AppError.not_found(
+            "ZONE_B_TABLE_NOT_FOUND",
+            f"No succeeded Zone B snapshot exists for project '{project_id}'",
+        )
+    row = session.scalar(
+        select(ZoneBTableSnapshot).filter_by(
+            project_id=project_id, batch_id=target.batch_id, table_fqn=fqn
+        )
+    )
+    if row is None:
+        raise AppError.not_found(
+            "ZONE_B_TABLE_NOT_FOUND", f"Table '{fqn}' was not found in snapshot '{target.batch_id}'"
+        )
+    return row
+
+
+def _json_objects(raw):
+    return [entry for entry in _safe_json_loads(raw, []) if isinstance(entry, dict)]
+
+
+def _json_strings(raw):
+    return [str(entry) for entry in _safe_json_loads(raw, [])]
+
+
 def get_zone_b_table_detail(
     engine: Engine,
     settings: Settings,
@@ -2346,54 +1997,19 @@ def get_zone_b_table_detail(
 ) -> ZoneBTableDetailData:
     """Inspect single-table B1 schema, partition classification, policy, diffs, and diagnostics."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    cleaned_fqn = table_fqn.strip()
-    fqn_parts = [p for p in cleaned_fqn.split(".") if p]
-    if len(fqn_parts) != 3 or "/" in cleaned_fqn or "\\" in cleaned_fqn:
-        raise AppError(
-            status_code=422,
-            code="ZONE_B_INVALID_FQN",
-            message="table_fqn must be a valid 3-part 'catalog.database.table' identifier",
-        )
-
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    cleaned_fqn = _validated_fqn(table_fqn)
+    with database_session(engine) as session:
         _require_warehouse_project(session, project_id)
         # The B1 YAML may contain approved values. Recheck their source on every read.
         cfg = session.get(DtbPullConfig, project_id)
         if not cfg or not _scope(cfg, settings)[1]:
-            raise AppError(
-                status_code=403, code="ZONE_B_SCOPE_DENIED", message="当前来源授权不可用"
-            )
-        target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
-        if target_batch is None:
-            raise AppError(
-                status_code=404,
-                code="ZONE_B_TABLE_NOT_FOUND",
-                message=f"No succeeded Zone B snapshot exists for project '{project_id}'",
-            )
-        row = session.scalar(
-            select(ZoneBTableSnapshot).where(
-                ZoneBTableSnapshot.project_id == project_id,
-                ZoneBTableSnapshot.batch_id == target_batch.batch_id,
-                ZoneBTableSnapshot.table_fqn == cleaned_fqn,
-            )
-        )
-        if row is None:
-            raise AppError(
-                status_code=404,
-                code="ZONE_B_TABLE_NOT_FOUND",
-                message=(
-                    f"Table '{cleaned_fqn}' was not found in snapshot '{target_batch.batch_id}'"
-                ),
-            )
+            raise AppError.forbidden("ZONE_B_SCOPE_DENIED", "当前来源授权不可用")
+        row = _require_snapshot_table(session, project_id, batch_id, cleaned_fqn)
 
-    raw_cols = _safe_json_loads(row.columns_json, [])
+    path = f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}"
     b2_doc = _safe_json_loads(row.b2_lineage_json, {})
     b2_edges = b2_doc.get("edges", []) if isinstance(b2_doc, dict) else []
     b2_tasks = b2_doc.get("tasks", []) if isinstance(b2_doc, dict) else []
-    lineage_diags = [
-        x for x in _safe_json_loads(row.lineage_diagnostics_json, []) if isinstance(x, dict)
-    ]
     has_self_cycle = any(
         isinstance(ed, dict)
         and ed.get("source_table_fqn") == ed.get("target_table_fqn") == row.table_fqn
@@ -2402,48 +2018,50 @@ def get_zone_b_table_detail(
     stmt_count = 0
     if b2_tasks:
         stmt_count = len([s for s in (row.b3_etl_sql or "").split("\n\n-- [") if s.strip()])
-    return ZoneBTableDetailData(
-        project_id=row.project_id,
-        batch_id=row.batch_id,
-        previous_batch_id=row.previous_batch_id,
-        catalog_name=row.catalog_name,
-        database_name=row.database_name,
-        table_name=row.table_name,
-        table_fqn=row.table_fqn,
-        table_layer=row.table_layer,
-        table_comment=row.table_comment,
-        output_task_id=row.output_task_id,
-        query_policy=row.query_policy,  # type: ignore[arg-type]
-        policy_reason=row.policy_reason,
-        policy_evidence=[str(x) for x in _safe_json_loads(row.policy_evidence_json, [])],
-        columns=[ZoneBColumnDetail(**c) for c in raw_cols if isinstance(c, dict)],
-        partition_columns=[str(x) for x in _safe_json_loads(row.partition_columns_json, [])],
-        unknown_seq_columns=[str(x) for x in _safe_json_loads(row.unknown_seq_columns_json, [])],
-        grain_candidates=[str(x) for x in _safe_json_loads(row.grain_candidates_json, [])],
-        field_diffs=[x for x in _safe_json_loads(row.field_diffs_json, []) if isinstance(x, dict)],
-        diagnostics=[x for x in _safe_json_loads(row.diagnostics_json, []) if isinstance(x, dict)],
-        cross_table_candidates=[
-            x for x in _safe_json_loads(row.cross_table_candidates_json, []) if isinstance(x, dict)
-        ],
-        b1_file_path=f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}.ossie.yaml",
-        b1_ossie_yaml=row.b1_ossie_yaml,
-        b1_sha256=row.b1_sha256,
-        schema_core_hash=row.schema_core_hash,
-        schema_meta_hash=row.schema_meta_hash,
-        lineage_collected=row.lineage_collected,
-        lineage_hash=row.lineage_hash,
-        etl_ast_hash=row.etl_ast_hash,
-        raw_static_hash=row.raw_static_hash,
+    return project_row(
+        ZoneBTableDetailData,
+        row,
+        policy_evidence=_json_strings(row.policy_evidence_json),
+        columns=_json_objects(row.columns_json),
+        partition_columns=_json_strings(row.partition_columns_json),
+        unknown_seq_columns=_json_strings(row.unknown_seq_columns_json),
+        grain_candidates=_json_strings(row.grain_candidates_json),
+        field_diffs=_json_objects(row.field_diffs_json),
+        diagnostics=_json_objects(row.diagnostics_json),
+        cross_table_candidates=_json_objects(row.cross_table_candidates_json),
+        b1_file_path=f"{path}.ossie.yaml",
         b2_edge_count=len(b2_edges) if isinstance(b2_edges, list) else 0,
         b3_statement_count=stmt_count,
         lineage_has_cycle=has_self_cycle,
-        lineage_diagnostics=lineage_diags,
-        b2_file_path=f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}.lineage.json",
-        b3_file_path=f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}.etl_task.sql",
+        lineage_diagnostics=_json_objects(row.lineage_diagnostics_json),
+        b2_file_path=f"{path}.lineage.json",
+        b3_file_path=f"{path}.etl_task.sql",
         personal_key_required=False,
         sampling_requires_personal_key=True,
         created_at_utc=_format_utc(row.created_at),
     )
+
+
+def _task_fields(row):
+    computed = dict(
+        upstream_task_ids=_json_strings(row.upstream_task_ids_json),
+        unresolved_variables=_json_strings(row.unresolved_variables_json),
+        resolved_variables={
+            str(k): str(v) for k, v in _safe_json_loads(row.resolved_variables_json, {}).items()
+        },
+        temp_views={
+            str(k): [str(v) for v in vs]
+            for k, vs in _safe_json_loads(row.temp_views_json, {}).items()
+            if isinstance(vs, list)
+        },
+        diagnostics=_json_objects(row.diagnostics_json),
+    )
+    for name in ZoneBTaskProjection.model_fields:
+        if name not in computed:
+            computed[name] = getattr(row, name)
+    # The graph collects statements separately from its task summaries.
+    computed["b3_statements"] = _json_objects(row.b3_statements_json)
+    return computed
 
 
 def get_zone_b_lineage_graph(
@@ -2459,157 +2077,67 @@ def get_zone_b_lineage_graph(
 ) -> ZoneBLineageGraphData:
     """Query 1-5 hop B2 lineage graph and redacted B3 ETL SQL for a table or specific column."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    cleaned_fqn = table_fqn.strip()
-    fqn_parts = [p for p in cleaned_fqn.split(".") if p]
-    if len(fqn_parts) != 3 or "/" in cleaned_fqn or "\\" in cleaned_fqn:
-        raise AppError(
-            status_code=422,
-            code="ZONE_B_INVALID_FQN",
-            message="table_fqn must be a valid 3-part 'catalog.database.table' identifier",
-        )
+    cleaned_fqn = _validated_fqn(table_fqn)
     norm_dir = direction.strip().lower()
     if norm_dir not in {"upstream", "downstream", "both"}:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="direction must be one of 'upstream', 'downstream', or 'both'",
-        )
+        raise _validation_error("direction must be one of 'upstream', 'downstream', or 'both'")
     if hops < 1 or hops > 5:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="hops must be between 1 and 5 inclusive",
-        )
-    norm_col = column_name.strip() if column_name and column_name.strip() else None
+        raise _validation_error("hops must be between 1 and 5 inclusive")
+    norm_col = (column_name or "").strip() or None
 
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
         _require_warehouse_project(session, project_id)
-        target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
-        if target_batch is None:
-            raise AppError(
-                status_code=404,
-                code="ZONE_B_TABLE_NOT_FOUND",
-                message=f"No succeeded Zone B snapshot exists for project '{project_id}'",
+        root_row = _require_snapshot_table(session, project_id, batch_id, cleaned_fqn)
+        scope = dict(project_id=project_id, batch_id=root_row.batch_id)
+        table = ZoneBTableSnapshot
+        if norm_col is not None and not any(
+            c.get("column_name") and str(c["column_name"]) == norm_col
+            for c in _json_objects(root_row.columns_json)
+        ):
+            raise AppError.not_found(
+                "ZONE_B_COLUMN_NOT_FOUND",
+                f"Column '{norm_col}' was not found on table '{cleaned_fqn}' "
+                f"in snapshot '{root_row.batch_id}'",
             )
-        all_tables = list(
-            session.scalars(
-                select(ZoneBTableSnapshot).where(
-                    ZoneBTableSnapshot.project_id == project_id,
-                    ZoneBTableSnapshot.batch_id == target_batch.batch_id,
-                )
-            ).all()
-        )
-        tables_by_fqn = {t.table_fqn: t for t in all_tables}
-        root_row = tables_by_fqn.get(cleaned_fqn)
-        if root_row is None:
-            raise AppError(
-                status_code=404,
-                code="ZONE_B_TABLE_NOT_FOUND",
-                message=(
-                    f"Table '{cleaned_fqn}' was not found in snapshot '{target_batch.batch_id}'"
-                ),
+
+        # Only the root supplies B1/B2/B3 bodies. A table walk never uses column
+        # edges, while a column walk can still consume unknown table evidence.
+        edge, task = ZoneBLineageEdge, ZoneBTaskSnapshot
+        edge_query = select(edge).filter_by(**scope)
+        task_query = select(task).filter_by(**scope)
+        metadata = select(table.table_fqn, table.table_layer, table.query_policy).filter_by(**scope)
+        if not norm_col:
+            edge_query = edge_query.where(edge.edge_level == "table")
+        if hops == 1:
+            edge_query = edge_query.where(
+                (edge.source_table_fqn == cleaned_fqn) | (edge.target_table_fqn == cleaned_fqn)
             )
-        if norm_col is not None:
-            raw_cols = _safe_json_loads(root_row.columns_json, [])
-            col_names = {
-                str(c.get("column_name"))
-                for c in raw_cols
-                if isinstance(c, dict) and c.get("column_name")
-            }
-            if norm_col not in col_names:
-                raise AppError(
-                    status_code=404,
-                    code="ZONE_B_COLUMN_NOT_FOUND",
-                    message=(
-                        f"Column '{norm_col}' was not found on table '{cleaned_fqn}' "
-                        f"in snapshot '{target_batch.batch_id}'"
-                    ),
-                )
+            adjacent = edge_query.subquery().c
+            metadata = metadata.where(
+                (table.table_fqn == cleaned_fqn)
+                | table.table_fqn.in_(select(adjacent.source_table_fqn))
+                | table.table_fqn.in_(select(adjacent.target_table_fqn))
+            )
+            needed = (task.output_table_fqn == cleaned_fqn) | task.snapshot_task_id.in_(
+                select(adjacent.snapshot_task_id)
+            )
+            if root_row.output_task_id:
+                needed |= task.task_id == root_row.output_task_id.strip()
+            task_query = task_query.where(needed)
+        tables_meta = {r.table_fqn: r for r in session.execute(metadata).mappings()}
+        task_rows = session.scalars(task_query).all()
+        edge_rows = session.scalars(edge_query).all()
 
-        task_rows = list(
-            session.scalars(
-                select(ZoneBTaskSnapshot).where(
-                    ZoneBTaskSnapshot.project_id == project_id,
-                    ZoneBTaskSnapshot.batch_id == target_batch.batch_id,
-                )
-            ).all()
-        )
-        edge_rows = list(
-            session.scalars(
-                select(ZoneBLineageEdge).where(
-                    ZoneBLineageEdge.project_id == project_id,
-                    ZoneBLineageEdge.batch_id == target_batch.batch_id,
-                )
-            ).all()
-        )
-
-    task_key_by_snapshot_id: dict[str, str] = {}
-    tasks_by_key: dict[str, dict[str, Any]] = {}
-    for tr in task_rows:
-        task_key_by_snapshot_id[tr.snapshot_task_id] = tr.task_identity_key
-        tasks_by_key[tr.task_identity_key] = {
-            "task_identity_key": tr.task_identity_key,
-            "source_system": tr.source_system,
-            "source_project_name": tr.source_project_name,
-            "task_id": tr.task_id,
-            "version_id": tr.version_id,
-            "task_name": tr.task_name,
-            "task_type": tr.task_type,
-            "dialect": tr.dialect,
-            "parse_status": tr.parse_status,
-            "output_table_raw": tr.output_table_raw,
-            "output_table_fqn": tr.output_table_fqn,
-            "upstream_task_ids": [str(x) for x in _safe_json_loads(tr.upstream_task_ids_json, [])],
-            "resolved_variables": {
-                str(k): str(v) for k, v in _safe_json_loads(tr.resolved_variables_json, {}).items()
-            },
-            "unresolved_variables": [
-                str(x) for x in _safe_json_loads(tr.unresolved_variables_json, [])
-            ],
-            "temp_views": {
-                str(k): [str(v) for v in vs]
-                for k, vs in _safe_json_loads(tr.temp_views_json, {}).items()
-                if isinstance(vs, list)
-            },
-            "raw_static_hash": tr.raw_static_hash,
-            "etl_ast_hash": tr.etl_ast_hash,
-            "modified_time_raw": tr.modified_time_raw,
-            "schedule_cron": tr.schedule_cron,
-            "b3_redacted_sql": tr.b3_redacted_sql,
-            "b3_statements": [
-                x for x in _safe_json_loads(tr.b3_statements_json, []) if isinstance(x, dict)
-            ],
-            "diagnostics": [
-                x for x in _safe_json_loads(tr.diagnostics_json, []) if isinstance(x, dict)
-            ],
-        }
-
+    task_key_by_snapshot_id = {t.snapshot_task_id: t.task_identity_key for t in task_rows}
+    tasks_by_key = {t.task_identity_key: _task_fields(t) for t in task_rows}
     edge_dicts = [
-        {
-            "edge_id": er.edge_id,
-            "task_identity_key": task_key_by_snapshot_id.get(er.snapshot_task_id or ""),
-            "edge_level": er.edge_level,
-            "evidence_source": er.evidence_source,
-            "source_raw_ref": er.source_raw_ref,
-            "source_table_fqn": er.source_table_fqn,
-            "source_column": er.source_column,
-            "target_raw_ref": er.target_raw_ref,
-            "target_table_fqn": er.target_table_fqn,
-            "target_column": er.target_column,
-            "expression_redacted": er.expression_redacted,
-            "parse_status": er.parse_status,
-            "source_resolution_status": er.source_resolution_status,
-            "target_resolution_status": er.target_resolution_status,
-            "resolution_warning": er.resolution_warning,
-            "statement_index": er.statement_index,
-        }
+        dict(
+            **edge_fields(er),
+            task_identity_key=task_key_by_snapshot_id.get(er.snapshot_task_id or ""),
+            edge_id=er.edge_id,
+        )
         for er in edge_rows
     ]
-    tables_meta = {
-        fqn: {"table_layer": row.table_layer, "query_policy": row.query_policy}
-        for fqn, row in tables_by_fqn.items()
-    }
     graph = build_lineage_graph_view(
         root_table_fqn=cleaned_fqn,
         root_column=norm_col,
@@ -2621,65 +2149,17 @@ def get_zone_b_lineage_graph(
         root_output_task_id=root_row.output_task_id,
     )
 
-    root_diags = [
-        x for x in _safe_json_loads(root_row.lineage_diagnostics_json, []) if isinstance(x, dict)
-    ]
-    merged_diags: list[dict[str, Any]] = []
-    seen_dk: set[str] = set()
-    for d in root_diags + graph["diagnostics"]:
-        dk = json.dumps(d, sort_keys=True, ensure_ascii=False)
-        if dk not in seen_dk:
-            seen_dk.add(dk)
-            merged_diags.append(d)
-
-    task_items = [
-        ZoneBTaskProjection(
-            task_identity_key=t["task_identity_key"],
-            source_system=t["source_system"],
-            source_project_name=t["source_project_name"],
-            task_id=t["task_id"],
-            version_id=t["version_id"],
-            task_name=t["task_name"],
-            task_type=t["task_type"],
-            dialect=t["dialect"],
-            parse_status=t["parse_status"],
-            output_table_raw=t["output_table_raw"],
-            output_table_fqn=t["output_table_fqn"],
-            upstream_task_ids=t["upstream_task_ids"],
-            resolved_variables=t["resolved_variables"],
-            unresolved_variables=t["unresolved_variables"],
-            temp_views=t["temp_views"],
-            raw_static_hash=t["raw_static_hash"],
-            etl_ast_hash=t["etl_ast_hash"],
-            modified_time_raw=t["modified_time_raw"],
-            schedule_cron=t["schedule_cron"],
-            b3_redacted_sql=t["b3_redacted_sql"],
-            diagnostics=t["diagnostics"],
-        )
-        for t in graph["tasks"]
-    ]
-    stmt_items = [ZoneBB3StatementItem(**s) for s in graph["b3_statements"]]
-
-    return ZoneBLineageGraphData(
-        project_id=project_id,
-        batch_id=target_batch.batch_id,
+    graph["diagnostics"] = unique_diagnostics(
+        _json_objects(root_row.lineage_diagnostics_json) + graph["diagnostics"]
+    )
+    return project_row(
+        ZoneBLineageGraphData,
+        root_row,
+        **graph,
         root_table_fqn=cleaned_fqn,
         root_column=norm_col,
-        direction=norm_dir,  # type: ignore[arg-type]
+        direction=norm_dir,
         hops=hops,
-        lineage_collected=root_row.lineage_collected,
-        has_cycle=graph["has_cycle"],
-        cycles=graph["cycles"],
-        lineage_hash=root_row.lineage_hash,
-        etl_ast_hash=root_row.etl_ast_hash,
-        raw_static_hash=root_row.raw_static_hash,
-        nodes=[ZoneBLineageNode(**n) for n in graph["nodes"]],
-        edges=[ZoneBLineageEdgeItem(**e) for e in graph["edges"]],
-        tasks=task_items,
-        b3_statements=stmt_items,
-        diagnostics=merged_diags,
-        b2_lineage_json=root_row.b2_lineage_json,
-        b3_etl_sql=root_row.b3_etl_sql,
         join_proof_disclaimer=(
             "B2/B3 加工血缘与脱敏 SQL 仅表示离线调度或 ETL 依赖，解析失败字段标为 unknown；"
             "两者均不能充当同义字段判定、主键唯一性或在线 JOIN 证明。"
@@ -2699,12 +2179,12 @@ def confirm_import(
 ) -> DtbPullBatchItem:
     require_permission(actor, "builds:manage", project_id=project_id)
     # Read and hash the mounted files before acquiring the write lock.
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         _require_warehouse_project(session, project_id)
         cfg = session.get(DtbPullConfig, project_id)
-        batch = session.get(DtbPullBatch, batch_id)
+        batch = session.get(DtbPullBatch, batch_id, options=publication.WITHOUT_EXPORTS)
         if not cfg or not batch or batch.project_id != project_id:
-            raise AppError(status_code=404, code="BATCH_NOT_FOUND", message="批次不存在")
+            raise _batch_not_found()
         _check_source(cfg, settings)
         verified = publication.check_delivery(
             session, settings.resolved_zone_a_snapshot_root / "zone_b", cfg, batch
@@ -2712,14 +2192,12 @@ def confirm_import(
     ts = _utc_now(None)
     with create_session_factory(engine).begin() as session:
         publication.lock_project(session, project_id)
-        project = _require_warehouse_project(session, project_id)
-        if project.status != "active":
-            raise AppError(status_code=409, code="PROJECT_ARCHIVED", message="归档项目暂停导入")
+        _require_warehouse_project(session, project_id, archived_message="归档项目暂停导入")
         cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
         _check_source(cfg, settings)
-        batch = session.get(DtbPullBatch, batch_id)
+        batch = session.get(DtbPullBatch, batch_id, options=publication.WITHOUT_EXPORTS)
         if not batch or batch.project_id != project_id:
-            raise AppError(status_code=404, code="BATCH_NOT_FOUND", message="批次不存在")
+            raise _batch_not_found()
         replay = bool(batch.build_job_id)
         publication.enqueue_verified(
             session,
@@ -2730,15 +2208,13 @@ def confirm_import(
             ts,
         )
         if not replay:
-            _record_audit(
+            record_actor_audit(
                 session,
+                actor,
                 action="dtb_snapshot_imported",
                 outcome="success",
                 request_id=request_id,
                 now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
                 reason_code=f"project={project_id};batch={batch_id}",
             )
         return _serialize_batch(batch)
@@ -2755,21 +2231,26 @@ def migration_columns(session, settings, project_id, tables, words):
     if not batch:
         return
     model = ZoneBTableSnapshot
-    rows = session.execute(
+    requested = {}
+    for table in tables:
+        requested.setdefault(table.rpartition(".")[2], set()).add(table)
+    query = (
         select(model.table_fqn, model.columns_json)
         .where(
             model.project_id == project_id,
             model.batch_id == batch.batch_id,
-            model.table_name.in_({t.split(".")[-1] for t in tables}),
+            model.table_name.in_(set(requested)),
         )
         .order_by(model.table_fqn)
-    ).all()
+    )
+    # A second matching catalog makes a short name ambiguous for the whole snapshot.
+    unique = {}
+    for fqn, raw in session.execute(query):
+        for name in requested.get(fqn.rpartition(".")[2], ()):
+            if name == fqn or fqn.endswith("." + name):
+                unique[name] = None if name in unique else raw
     for table in sorted(tables):
-        matches = [r for r in rows if r.table_fqn == table or r.table_fqn.endswith("." + table)]
-        if len(matches) != 1:
-            continue
-        columns = _safe_json_loads(matches[0].columns_json, [])
-        for col in columns or []:
+        for col in _safe_json_loads(unique.get(table), []) or []:
             if (
                 isinstance(col, dict)
                 and isinstance(col.get("column_name"), str)

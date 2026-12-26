@@ -3,50 +3,28 @@ import { PersonalMcpSaPanel } from './PersonalMcpSaPanel';
 import type { SessionData } from '../lib/authApi';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
 function sessionOk() {
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess',
-    data: {
-      session_id: 'sess_sa',
-      expires_at_utc: '2026-12-14T20:00:00Z',
-      user: {
-        user_id: 'usr_alice',
-        username: 'alice',
-        display_name: 'Alice',
-        auth_method: 'password',
-        status: 'active',
-        role_id: 'user',
-        role_name: '业务问数成员',
-        permissions: ['ask:chat', 'personal:workspace'],
+  return activeSessionResponse('req_sess', {
+    session_id: 'sess_sa',
+    user: {
+      user_id: 'usr_alice', username: 'alice', display_name: 'Alice',
+      role_id: 'user', role_name: '业务问数成员',
+      permissions: ['ask:chat', 'personal:workspace'],
+    },
+    authorized_projects: [
+      {
+        project_id: 'proj_dw', name: '数仓甲', type: 'warehouse', status: 'active',
+        effective_permissions: ['ask:chat', 'personal:workspace'],
       },
-      authorized_projects: [
-        {
-          project_id: 'proj_dw',
-          name: '数仓甲',
-          type: 'warehouse',
-          status: 'active',
-          effective_permissions: ['ask:chat', 'personal:workspace'],
-        },
-      ],
-      credential_status: {
-        litellm_sk_bound: true,
-        litellm_sk_masked: 'sk-••••1234',
-        litellm_base_url: 'https://gateway.example.org/v1',
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
-      },
+    ],
+    credential_status: {
+      litellm_sk_bound: true,
+      litellm_sk_masked: 'sk-••••1234',
+      litellm_base_url: 'https://gateway.example.org/v1',
     },
   });
 }
@@ -305,60 +283,45 @@ describe('PersonalMcpSaFlow integration', () => {
 
         if (path === '/api/v1/auth/session') return sessionOk();
         if (path === '/api/v1/projects') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_proj',
-            data: {
-              items: [
-                {
-                  project_id: 'proj_dw',
-                  name: '数仓甲',
-                  description: '',
-                  type: 'warehouse',
-                  default_dialect: 'Doris',
-                  git_repo_url: '',
-                  dtb_pull_configured: false,
-                  storage_backend: 'postgresql',
-                  status: 'active',
-                  provision_state: { postgresql: 'done' },
-                  b_table_count: 0,
-                  members_version: 1,
-                  created_at_utc: '2026-12-14T00:00:00Z',
-                  updated_at_utc: '2026-12-14T00:00:00Z',
-                },
-              ],
-              total: 1,
-            },
+          return okResponse('req_proj', {
+            items: [
+              {
+                project_id: 'proj_dw',
+                name: '数仓甲',
+                description: '',
+                type: 'warehouse',
+                default_dialect: 'Doris',
+                git_repo_url: '',
+                dtb_pull_configured: false,
+                storage_backend: 'postgresql',
+                status: 'active',
+                provision_state: { postgresql: 'done' },
+                b_table_count: 0,
+                members_version: 1,
+                created_at_utc: '2026-12-14T00:00:00Z',
+                updated_at_utc: '2026-12-14T00:00:00Z',
+              },
+            ],
+            total: 1,
           });
         }
         if (path === '/api/v1/me/credentials') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_creds',
-            data: {
-              litellm_sk_bound: true,
-              litellm_sk_masked: 'sk-••••1234',
-              litellm_base_url: 'https://gateway.example.org/v1',
-              dtb_dev_key_bound: false,
-              dtb_dev_key_masked: null,
-              approved_litellm_base_urls: ['https://gateway.example.org/v1'],
-            },
+          return okResponse('req_creds', {
+            litellm_sk_bound: true,
+            litellm_sk_masked: 'sk-••••1234',
+            litellm_base_url: 'https://gateway.example.org/v1',
+            dtb_dev_key_bound: false,
+            dtb_dev_key_masked: null,
+            approved_litellm_base_urls: ['https://gateway.example.org/v1'],
           });
         }
         if (path === '/api/v1/me/service-accounts' && method === 'GET') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_sa_list',
-            data: {
-              items: accounts,
-              total: accounts.length,
-              page: 1,
-              page_size: 5,
-              issuable_projects: [...issuableProjects, {...issuableProjects[0], project_id:'unauthorized'}],
-            },
+          return okResponse('req_sa_list', {
+            items: accounts,
+            total: accounts.length,
+            page: 1,
+            page_size: 5,
+            issuable_projects: [...issuableProjects, {...issuableProjects[0], project_id:'unauthorized'}],
           });
         }
         if (path === '/api/v1/me/service-accounts/verify' && method === 'POST') {
@@ -428,19 +391,14 @@ describe('PersonalMcpSaFlow integration', () => {
             target.status = 'revoked';
             target.revoked_at_utc = '2026-12-14T01:00:00Z';
           }
-          return jsonResponse({
-            code: 'OK',
-            message: 'revoked',
-            request_id: 'req_sa_revoke',
-            data: {
-              sa_id: saId,
-              client_id: String(target?.client_id ?? saId),
-              project_id: 'proj_dw',
-              status: 'revoked',
-              revoked_at_utc: '2026-12-14T01:00:00Z',
-              already_revoked: false,
-            },
-          });
+          return okResponse('req_sa_revoke', {
+            sa_id: saId,
+            client_id: String(target?.client_id ?? saId),
+            project_id: 'proj_dw',
+            status: 'revoked',
+            revoked_at_utc: '2026-12-14T01:00:00Z',
+            already_revoked: false,
+          }, 'revoked');
         }
         throw new Error(`Unexpected fetch: ${method} ${path}`);
       });

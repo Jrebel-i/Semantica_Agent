@@ -1,10 +1,13 @@
 """Separate immutable synthesis results from the revision under human review."""
 
 import json
+from bisect import bisect_right
+from functools import cache
+from itertools import accumulate
 from uuid import uuid4
 
 from sqlalchemy import JSON, ForeignKey, Index, String, UniqueConstraint, select
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, load_only, mapped_column
 
 from semantica_agent.db.base import Base
 from semantica_agent.modules.documents.snapshots import require_current_evidence
@@ -45,9 +48,9 @@ class SynthesisPreview(Base):
     adopted_revision: Mapped[int | None]
 
 
-def latest_preview(db, proposal):
-    return db.scalar(
-        select(SynthesisPreview)
+def _latest(proposal, *fields):
+    return (
+        select(*fields)
         .where(
             SynthesisPreview.project_id == proposal.project_id,
             SynthesisPreview.proposal_id == proposal.proposal_id,
@@ -57,6 +60,10 @@ def latest_preview(db, proposal):
         .execution_options(populate_existing=True)
         .limit(1)
     )
+
+
+def latest_preview(db, proposal):
+    return db.scalar(_latest(proposal, SynthesisPreview))
 
 
 def _signature(row, run, revision):
@@ -114,18 +121,26 @@ def excluded_evidence_spans(rows, included_spans):
     }
 
 
+@cache
+def _evidence_select(loaded, *fields):
+    if loaded:
+        return select(Evidence).options(load_only(Evidence.anchor, *fields))
+    return select(Evidence.fingerprint, Evidence.anchor, *fields)
+
+
+def _evidence_query(db, *fields):
+    # The review transaction may already own unflushed anchors. Preserve those objects.
+    loaded = any(isinstance(row, Evidence) for row in db.identity_map.values())
+    return _evidence_select(loaded, *fields), db.scalars if loaded else db.execute
+
+
 def merged_anchors(db, run, *, merged_rows=None):
-    anchors = (
-        list(merged_rows)
-        if merged_rows is not None
-        else list(
-            db.scalars(
-                select(Evidence)
-                .where(Evidence.run_id == run.run_id, Evidence.status == "MERGED")
-                .order_by(Evidence.fingerprint)
-            )
+    if merged_rows is None:
+        stmt, read = _evidence_query(db, Evidence.rules)
+        merged_rows = read(
+            stmt.filter_by(run_id=run.run_id, status="MERGED").order_by(Evidence.fingerprint)
         )
-    )
+    anchors = list(merged_rows)
     fresh = {}
     pure_skip_alignment = _pure_skip_alignment(run, anchors)
     for source in anchors:
@@ -158,27 +173,37 @@ def span_tuple(item):
     return (item.doc_id, item.version_id, item.start_line, item.end_line)
 
 
+def _line_index(spans):
+    groups = {}
+    for doc, version, start, end in spans:
+        groups.setdefault((doc, version), []).append((start, end))
+    for key, lines in groups.items():
+        starts, ends = zip(*sorted(lines), strict=True)
+        groups[key] = starts, tuple(accumulate(ends, max))
+    return groups
+
+
+def _covers(index, key, start, end):
+    """Some interval starts at or before start and ends at or after end."""
+    starts, furthest = index.get(key, ((), ()))
+    stop = bisect_right(starts, start)
+    return stop > 0 and furthest[stop - 1] >= end
+
+
 def publication_closed(db, runs, anchors=(), bindings=(), refs=()):
     from semantica_agent.semantic_audit.quarantine import provenance_closed
 
     ids = [r.run_id for r in runs]
-    quarantined = list(
-        db.scalars(
-            select(Evidence).where(Evidence.run_id.in_(ids), Evidence.status == "QUARANTINED")
-        )
-    )
+    stmt, read = _evidence_query(db)
+    stmt = stmt.where(Evidence.run_id.in_(ids))
+    quarantined = read(stmt.filter_by(status="QUARANTINED")).all()
     if not quarantined:
         return True
     excluded = {row.fingerprint for row in quarantined}
-    by_doc = {}
-    for row in quarantined:
-        doc, version, left, right = span_tuple(row.anchor)
-        by_doc.setdefault(doc, []).append((version, left, right, row.fingerprint))
-    merged = list(
-        db.scalars(select(Evidence).where(Evidence.run_id.in_(ids), Evidence.status == "MERGED"))
-    )
-    published = {row.fingerprint for row in merged}
-    public_spans = {span_tuple(row.anchor) for row in merged}
+    published, public_spans = set(), set()
+    for row in read(stmt.filter_by(status="MERGED")):
+        published.add(row.fingerprint)
+        public_spans.add(span_tuple(row.anchor))
     for anchor in anchors:
         data = anchor if isinstance(anchor, dict) else anchor.model_dump()
         if data.get("source_type", "zone_a") == "zone_a":
@@ -189,16 +214,23 @@ def publication_closed(db, runs, anchors=(), bindings=(), refs=()):
         public_spans.update(span_tuple(s) for s in data["source_evidence_refs"])
     for doc, version in _zone_a_anchors(list(refs), [], []):
         public_spans.add((doc, version, None, None))
-    for doc, version, start, end in public_spans:
-        for qversion, left, right, fingerprint in by_doc.get(doc, ()):
-            if (not version or version == qversion) and (
-                start is None or end is None or left <= end and start <= right
-            ):
-                published.add(fingerprint)
-    return provenance_closed(published, excluded)
+    if not provenance_closed(published, excluded):
+        return False
+    # An unversioned public reference covers all versions. Missing lines cover the document.
+    whole = {(d, v or None) for d, v, a, b in public_spans if a is None or b is None}
+    index = _line_index(
+        (d, v or None, a, b) for d, v, a, b in public_spans if a is not None and b is not None
+    )
+    for row in quarantined:
+        doc, version, left, right = span_tuple(row.anchor)
+        for key in ((doc, version), (doc, None)):
+            # Overlap is start <= right and end >= left, including both endpoints.
+            if key in whole or _covers(index, key, right, left):
+                return False
+    return True
 
 
-def is_span_excluded(span, excluded_spans):
+def is_span_excluded(span, excluded_spans, index=None):
     if not excluded_spans:
         return False
     coord = span_tuple(span) if not isinstance(span, tuple) else span
@@ -207,6 +239,8 @@ def is_span_excluded(span, excluded_spans):
     doc_id, version_id, start, end = coord
     if not isinstance(start, int) or not isinstance(end, int):
         return False
+    if index is not None:
+        return _covers(index, (doc_id, version_id), start, end)
     return any(
         ed == doc_id
         and ev == version_id
@@ -262,11 +296,8 @@ def _run_owned_target_refs(run, all_rows, revision):
 def _evidence(db, run, revision, extra_anchors=None):
     from semantica_agent.modules.documents.snapshots import _active
 
-    all_rows = list(
-        db.scalars(
-            select(Evidence).where(Evidence.run_id == run.run_id).order_by(Evidence.fingerprint)
-        )
-    )
+    stmt, read = _evidence_query(db, Evidence.rules, Evidence.status, Evidence.required)
+    all_rows = read(stmt.filter_by(run_id=run.run_id).order_by(Evidence.fingerprint)).all()
     merged_rows = [row for row in all_rows if row.status == "MERGED"]
     routed = any(
         "asset_identity" in link
@@ -275,11 +306,13 @@ def _evidence(db, run, revision, extra_anchors=None):
         for row in merged_rows
         for link in row.rules
     )
-    run_fresh = merged_anchors(db, run, merged_rows=merged_rows)
-    run_fresh_spans = {span_tuple(item) for item in run_fresh.values() if item.doc_id}
+    fresh = merged_anchors(db, run, merged_rows=merged_rows)
+    run_fresh_spans = {span_tuple(item) for item in fresh.values() if item.doc_id}
     excluded_spans = excluded_evidence_spans(all_rows, run_fresh_spans)
+    index = _line_index(
+        s for s in excluded_spans if isinstance(s[2], int) and isinstance(s[3], int)
+    )
     owned_refs = _run_owned_target_refs(run, all_rows, revision)
-    fresh = dict(run_fresh)
     fresh_keys = {
         identity for item in fresh.values() if (identity := _coord_identity(item)) is not None
     }
@@ -293,22 +326,34 @@ def _evidence(db, run, revision, extra_anchors=None):
     for item in fresh.values():
         if item.doc_id and item.version_id:
             versions.setdefault(item.doc_id, item.version_id)
-    for extra in extra_anchors or ():
-        item = EvidenceAnchorInput.model_validate(extra)
-        if item.source_type == "zone_a" and (
-            is_inactive_doc(item.doc_id, item.version_id, active, versions, run_versions)
-            or (
-                (item.target_ref or "") in owned_refs
-                and is_span_excluded(span_tuple(item), excluded_spans)
-            )
-        ):
-            continue
-        identity = _coord_identity(item)
-        if item.evidence_id in fresh or (identity is not None and identity in fresh_keys):
-            continue
+
+    def retained(anchors, *, prior):
+        for raw in anchors:
+            item = EvidenceAnchorInput.model_validate(raw)
+            if item.source_type == "zone_a":
+                if is_inactive_doc(item.doc_id, item.version_id, active, versions, run_versions):
+                    continue
+                if prior and routed and not item.target_ref:
+                    continue
+                whole = item.start_line is None and item.end_line is None
+                if (item.target_ref or "") in owned_refs and (
+                    is_span_excluded(span_tuple(item), excluded_spans, index)
+                    or (prior and whole and item.doc_id in run_versions)
+                ):
+                    continue
+            if item.evidence_id in fresh:
+                if prior and item != fresh[item.evidence_id]:
+                    raise stale()
+                continue
+            identity = _coord_identity(item)
+            if identity is not None:
+                if identity in fresh_keys:
+                    continue
+                fresh_keys.add(identity)
+            yield item
+
+    for item in retained(extra_anchors or (), prior=False):
         fresh[item.evidence_id] = item
-        if identity is not None:
-            fresh_keys.add(identity)
     refs = []
     for ref in json.loads(revision.evidence_refs_json):
         doc, sep, version = ref.strip().partition("#")[0].partition("@")
@@ -320,38 +365,7 @@ def _evidence(db, run, revision, extra_anchors=None):
             ):
                 continue
         refs.append(ref)
-    items = []
-    for prior in json.loads(revision.evidence_items_json):
-        item = EvidenceAnchorInput.model_validate(prior)
-        if item.source_type == "zone_a" and is_inactive_doc(
-            item.doc_id, item.version_id, active, versions, run_versions
-        ):
-            continue
-        if routed and item.source_type == "zone_a" and not item.target_ref:
-            continue
-        if (
-            item.source_type == "zone_a"
-            and (item.target_ref or "") in owned_refs
-            and (
-                is_span_excluded(span_tuple(item), excluded_spans)
-                or (
-                    item.doc_id in run_versions
-                    and item.start_line is None
-                    and item.end_line is None
-                )
-            )
-        ):
-            continue
-        identity = _coord_identity(item)
-        if item.evidence_id in fresh:
-            if item != fresh[item.evidence_id]:
-                raise stale()
-            continue
-        if identity is not None and identity in fresh_keys:
-            continue
-        items.append(item)
-        if identity is not None:
-            fresh_keys.add(identity)
+    items = retained(json.loads(revision.evidence_items_json), prior=True)
     return refs, [*items, *fresh.values()]
 
 
@@ -547,12 +561,13 @@ def _linked_runs(db, proposal, *, lock=True):
 
 def current_runs(db, proposal, *, lock=True):
     """Keep each original binding until an explicit adoption supersedes its lineage."""
-    return _active_runs(db, proposal, _linked_runs(db, proposal, lock=lock))
+    runs = _linked_runs(db, proposal, lock=lock)
+    return [runs[rid] for rid in _active_run_ids(db, proposal, runs)]
 
 
-def _active_runs(db, proposal, runs):
+def _active_run_ids(db, proposal, runs):
     if not runs:
-        return []
+        return set()
     active = {rid for rid, run in runs.items() if run.previous_id not in runs}
     adopted = db.scalars(
         select(SynthesisPreview.run_id)
@@ -577,7 +592,7 @@ def _active_runs(db, proposal, runs):
         active.add(rid)
     if not active:
         raise stale()
-    return [runs[rid] for rid in active]
+    return active
 
 
 def advance_review(db, proposal, prior_revision):
@@ -585,23 +600,29 @@ def advance_review(db, proposal, prior_revision):
     from .synthesis_worker import cancel
 
     runs = _linked_runs(db, proposal)
-    active = _active_runs(db, proposal, runs)
-    pending = latest_preview(db, proposal) if runs and proposal.source != "manual" else None
+    active = _active_run_ids(db, proposal, runs)
+    pending = None
+    if runs and proposal.source != "manual":
+        p = SynthesisPreview
+        pending = db.execute(
+            _latest(proposal, p.run_id, p.run_version, p.adopted_revision)
+        ).one_or_none()
     refresh = runs.get(pending.run_id) if pending and pending.adopted_revision is None else None
     if refresh and (
         refresh.phase != "merged"
-        or (refresh.version != pending.run_version and refresh not in active)
+        or (refresh.version != pending.run_version and refresh.run_id not in active)
     ):
         refresh = None
     for run in runs.values():
         if run.revision != prior_revision:
             continue
+        retained = run.run_id in active or run is refresh
         if run.phase == "queued":
             cancel(db, run)
             run.phase = "cancelled"
-        elif run not in active and run is not refresh:
+        elif not retained:
             continue
-        if run in active or run is refresh:
+        if retained:
             run.revision = prior_revision + 1
         run.version += 1
         run.updated_at = _utc_now()

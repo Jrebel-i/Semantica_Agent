@@ -9,67 +9,16 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from identity_helpers import login_admin, seed_admin
+from identity_helpers import seed_user_headers as _seed_user
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
+from semantica_agent.db.engine import create_db_engine
 from semantica_agent.modules.workspace.service_accounts import verify_mcp_service_account_token
 
 TEST_KEK = "v1:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
-
-
-def _seed_user(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-    status: str = "active",
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status=status,
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
 
 
 def test_service_account_lifecycle_bounds_and_revocation(
@@ -82,24 +31,10 @@ def test_service_account_lifecycle_bounds_and_revocation(
             "credential_active_key_version": "v1",
         }
     )
-    engine = create_db_engine(settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    seed_admin(settings)
 
     with TestClient(create_app(settings)) as client:
-        admin_login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert admin_login.status_code == 200
-        admin_h = {"Authorization": f"Bearer {admin_login.json()['data']['access_token']}"}
+        admin_h = login_admin(client)
 
         # Seed custom role with personal:workspace ONLY (lacks ask:chat)
         workspace_only_role = client.post(
@@ -164,100 +99,56 @@ def test_service_account_lifecycle_bounds_and_revocation(
         assert p_kb.status_code == 201
 
         # 1. Anti-escalation checks on issuance
+        def issue(headers, suffix, *, scope, project_id="proj_dw_a", expires_days=30):
+            return client.post(
+                "/api/v1/me/service-accounts",
+                headers=headers,
+                json={
+                    "project_id": project_id,
+                    "name_suffix": suffix,
+                    "scope": scope,
+                    "expires_days": expires_days,
+                },
+            )
+
+        def verify(secret, project_id, **options):
+            return client.post(
+                "/api/v1/me/service-accounts/verify",
+                headers={"Authorization": f"Bearer {secret}"},
+                json={"project_id": project_id, **options},
+            )
+
         # User lacks access to proj_dw_b
-        no_proj = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_b",
-                "name_suffix": "cli_b",
-                "scope": "knowledge_read",
-                "expires_days": 30,
-            },
-        )
+        no_proj = issue(alice_h, "cli_b", scope="knowledge_read", project_id="proj_dw_b")
         assert no_proj.status_code == 403
         assert no_proj.json()["code"] == "IAM_PERMISSION_DENIED"
 
         # Standard `user` cannot escalate to `retrieval_debug` or `admin:platform`
-        esc_debug = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "cli_dbg",
-                "scope": "retrieval_debug",
-                "expires_days": 30,
-            },
-        )
+        esc_debug = issue(alice_h, "cli_dbg", scope="retrieval_debug")
         assert esc_debug.status_code == 403
         assert esc_debug.json()["code"] == "IAM_PRIVILEGE_ESCALATION_DENIED"
 
-        esc_admin = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "cli_adm",
-                "scope": "admin:platform",
-                "expires_days": 30,
-            },
-        )
+        esc_admin = issue(alice_h, "cli_adm", scope="admin:platform")
         assert esc_admin.status_code == 403
         assert esc_admin.json()["code"] == "IAM_PRIVILEGE_ESCALATION_DENIED"
 
         # Custom role lacking ask:chat cannot even issue knowledge_read
-        charlie_esc = client.post(
-            "/api/v1/me/service-accounts",
-            headers=charlie_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "cli_c",
-                "scope": "knowledge_read",
-                "expires_days": 30,
-            },
-        )
+        charlie_esc = issue(charlie_h, "cli_c", scope="knowledge_read")
         assert charlie_esc.status_code == 403
         assert charlie_esc.json()["code"] == "IAM_PRIVILEGE_ESCALATION_DENIED"
 
         # knowledge_and_query rejected on knowledge_only project
-        kb_query = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_kb",
-                "name_suffix": "cli_kbq",
-                "scope": "knowledge_and_query",
-                "expires_days": 30,
-            },
-        )
+        kb_query = issue(alice_h, "cli_kbq", scope="knowledge_and_query", project_id="proj_kb")
         assert kb_query.status_code == 422
         assert kb_query.json()["code"] == "PROJECT_NO_WAREHOUSE_ZONE"
 
         # knowledge_and_query requires personal DTB Dev Key
-        no_dtb = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "cli_nodtb",
-                "scope": "knowledge_and_query",
-                "expires_days": 30,
-            },
-        )
+        no_dtb = issue(alice_h, "cli_nodtb", scope="knowledge_and_query")
         assert no_dtb.status_code == 412
         assert no_dtb.json()["code"] == "CREDENTIAL_DTB_KEY_MISSING"
 
         # 2. Issue valid knowledge_read SA for Alice on proj_dw_a
-        issued_alice = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "local_cli",
-                "scope": "knowledge_read",
-                "expires_days": 30,
-            },
-        )
+        issued_alice = issue(alice_h, "local_cli", scope="knowledge_read")
         assert issued_alice.status_code == 201
         alice_create_data = issued_alice.json()["data"]
         alice_sa = alice_create_data["service_account"]
@@ -270,16 +161,7 @@ def test_service_account_lifecycle_bounds_and_revocation(
         assert alice_secret not in alice_create_data["cli_command_template"]
 
         # Duplicate name_suffix triggers 409 conflict
-        dup_issue = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "local_cli",
-                "scope": "knowledge_read",
-                "expires_days": 30,
-            },
-        )
+        dup_issue = issue(alice_h, "local_cli", scope="knowledge_read")
         assert dup_issue.status_code == 409
         assert dup_issue.json()["code"] == "SA_NAME_CONFLICT"
 
@@ -312,40 +194,26 @@ def test_service_account_lifecycle_bounds_and_revocation(
         assert "<YOUR_MCP_SA_SECRET>" in list_body["issuable_projects"][0]["cli_command_template"]
 
         # 3. Verify positive call, cross-project rejection, invalid secret, and expiry
-        verify_ok = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {alice_secret}"},
-            json={"project_id": "proj_dw_a", "required_scope": "knowledge_read"},
-        )
+        verify_ok = verify(alice_secret, "proj_dw_a", required_scope="knowledge_read")
         assert verify_ok.status_code == 200
         assert verify_ok.json()["data"]["owner_username"] == "alice"
         assert verify_ok.json()["data"]["project_id"] == "proj_dw_a"
 
         # Cross-project access to proj_dw_b MUST fail
-        verify_cross_proj = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {alice_secret}"},
-            json={"project_id": "proj_dw_b"},
-        )
+        verify_cross_proj = verify(alice_secret, "proj_dw_b")
         assert verify_cross_proj.status_code == 403
         assert verify_cross_proj.json()["code"] == "MCP_SA_PROJECT_MISMATCH"
 
         # Scope escalation via verify MUST fail
-        verify_higher_scope = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {alice_secret}"},
-            json={"project_id": "proj_dw_a", "required_scope": "knowledge_and_query"},
+        verify_higher_scope = verify(
+            alice_secret, "proj_dw_a", required_scope="knowledge_and_query"
         )
         assert verify_higher_scope.status_code == 403
         assert verify_higher_scope.json()["code"] == "MCP_SA_SCOPE_INSUFFICIENT"
 
         # Tampered token rejected
         tampered = alice_secret[:-4] + ("abcd" if not alice_secret.endswith("abcd") else "wxyz")
-        verify_tampered = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {tampered}"},
-            json={"project_id": "proj_dw_a"},
-        )
+        verify_tampered = verify(tampered, "proj_dw_a")
         assert verify_tampered.status_code == 401
         assert verify_tampered.json()["code"] == "MCP_SA_INVALID"
 
@@ -390,11 +258,7 @@ def test_service_account_lifecycle_bounds_and_revocation(
         assert list_after_revoke.json()["data"]["items"][0]["status"] == "revoked"
 
         # New calls with revoked SA are immediately rejected
-        verify_revoked = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {alice_secret}"},
-            json={"project_id": "proj_dw_a"},
-        )
+        verify_revoked = verify(alice_secret, "proj_dw_a")
         assert verify_revoked.status_code == 401
         assert verify_revoked.json()["code"] == "MCP_SA_REVOKED"
 
@@ -407,25 +271,24 @@ def test_service_account_lifecycle_bounds_and_revocation(
         assert revoke_again.json()["data"]["already_revoked"] is True
 
         # 5. Maintainer issues `retrieval_debug` SA, then downgrade / removal / unbind / archive
-        issued_bob = client.post(
-            "/api/v1/me/service-accounts",
-            headers=bob_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "debug_cli",
-                "scope": "retrieval_debug",
-                "expires_days": 90,
-            },
-        )
+        issued_bob = issue(bob_h, "debug_cli", scope="retrieval_debug", expires_days=90)
         assert issued_bob.status_code == 201
         bob_secret = issued_bob.json()["data"]["client_secret"]
 
-        verify_bob_ok = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {bob_secret}"},
-            json={"project_id": "proj_dw_a", "required_scope": "retrieval_debug"},
-        )
-        assert verify_bob_ok.status_code == 200
+        # Verifying the same account must observe the owner's current status every time.
+        for status in ("active", "disabled", "active", "pending", "active"):
+            with client.app.state.engine.begin() as db:
+                db.exec_driver_sql(
+                    "UPDATE iam_users SET status = ? WHERE user_id = 'usr_bob'", (status,)
+                )
+            response = verify(bob_secret, "proj_dw_a", required_scope="retrieval_debug")
+            if status == "active":
+                assert response.status_code == 200
+            else:
+                assert (
+                    response.status_code == 403
+                    and response.json()["code"] == "MCP_SA_OWNER_INACTIVE"
+                )
 
         # Downgrade Bob on proj_dw_a from `maintainer` -> `user` (loses `retrieval:debug`)
         put_members = client.put(
@@ -441,11 +304,7 @@ def test_service_account_lifecycle_bounds_and_revocation(
         )
         assert put_members.status_code == 200
 
-        verify_bob_downgraded = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {bob_secret}"},
-            json={"project_id": "proj_dw_a"},
-        )
+        verify_bob_downgraded = verify(bob_secret, "proj_dw_a")
         assert verify_bob_downgraded.status_code == 403
         assert verify_bob_downgraded.json()["code"] == "MCP_SA_PERMISSION_DOWNGRADED"
 
@@ -457,34 +316,17 @@ def test_service_account_lifecycle_bounds_and_revocation(
         )
         assert bind_dtb.status_code == 200
 
-        issued_query_sa = client.post(
-            "/api/v1/me/service-accounts",
-            headers=alice_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "query_cli",
-                "scope": "knowledge_and_query",
-                "expires_days": 60,
-            },
-        )
+        issued_query_sa = issue(alice_h, "query_cli", scope="knowledge_and_query", expires_days=60)
         assert issued_query_sa.status_code == 201
         query_secret = issued_query_sa.json()["data"]["client_secret"]
 
-        verify_query_ok = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {query_secret}"},
-            json={"project_id": "proj_dw_a"},
-        )
+        verify_query_ok = verify(query_secret, "proj_dw_a")
         assert verify_query_ok.status_code == 200
 
         unbind_dtb = client.delete("/api/v1/me/credentials/dtb-dev-key", headers=alice_h)
         assert unbind_dtb.status_code == 200
 
-        verify_query_after_unbind = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {query_secret}"},
-            json={"project_id": "proj_dw_a"},
-        )
+        verify_query_after_unbind = verify(query_secret, "proj_dw_a")
         assert verify_query_after_unbind.status_code == 412
         assert verify_query_after_unbind.json()["code"] == "CREDENTIAL_DTB_KEY_MISSING"
 
@@ -499,25 +341,12 @@ def test_service_account_lifecycle_bounds_and_revocation(
         )
         assert remove_alice.status_code == 200
 
-        verify_alice_removed = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {query_secret}"},
-            json={"project_id": "proj_dw_a", "required_scope": "knowledge_read"},
-        )
+        verify_alice_removed = verify(query_secret, "proj_dw_a", required_scope="knowledge_read")
         assert verify_alice_removed.status_code == 403
         assert verify_alice_removed.json()["code"] == "MCP_SA_PERMISSION_DOWNGRADED"
 
         # Archive proj_dw_a -> Bob's active SA is rejected with MCP_SA_PROJECT_INACTIVE
-        bob_kr = client.post(
-            "/api/v1/me/service-accounts",
-            headers=bob_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "bob_read",
-                "scope": "knowledge_read",
-                "expires_days": 30,
-            },
-        )
+        bob_kr = issue(bob_h, "bob_read", scope="knowledge_read")
         assert bob_kr.status_code == 201
         bob_kr_secret = bob_kr.json()["data"]["client_secret"]
 
@@ -528,23 +357,10 @@ def test_service_account_lifecycle_bounds_and_revocation(
         )
         assert archive_a.status_code == 200
 
-        verify_archived = client.post(
-            "/api/v1/me/service-accounts/verify",
-            headers={"Authorization": f"Bearer {bob_kr_secret}"},
-            json={"project_id": "proj_dw_a"},
-        )
+        verify_archived = verify(bob_kr_secret, "proj_dw_a")
         assert verify_archived.status_code == 403
         assert verify_archived.json()["code"] == "MCP_SA_PROJECT_INACTIVE"
 
-        issue_on_archived = client.post(
-            "/api/v1/me/service-accounts",
-            headers=bob_h,
-            json={
-                "project_id": "proj_dw_a",
-                "name_suffix": "fail_arch",
-                "scope": "knowledge_read",
-                "expires_days": 30,
-            },
-        )
+        issue_on_archived = issue(bob_h, "fail_arch", scope="knowledge_read")
         assert issue_on_archived.status_code == 409
         assert issue_on_archived.json()["code"] == "PROJECT_ARCHIVED"

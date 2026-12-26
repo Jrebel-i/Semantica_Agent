@@ -8,7 +8,7 @@ from test_chat_sessions import data
 from test_join_proofs import report
 from test_mcp_metadata import URL, search_warehouse
 from test_native_scoped_metrics import PAIR_SQL, approved_pair
-from test_project_mcp import ACCOUNTS, call
+from test_project_mcp import ACCOUNTS, account, call
 from test_query_grain import SQL
 from test_query_sample import KEY
 from test_zone_b_publication import warehouse as warehouse
@@ -33,21 +33,7 @@ def setup(warehouse, monkeypatch):
     client, gateway, factory, _ = warehouse
     approved_pair(warehouse)
     data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
-    issued = data(
-        client.post(
-            ACCOUNTS,
-            json=dict(
-                project_id="proj_dw",
-                name_suffix="local",
-                scope="knowledge_and_query",
-                expires_days=30,
-            ),
-        )
-    )
-    token = {
-        "Authorization": "Bearer " + issued["client_secret"],
-        "Accept": "application/json, text/event-stream",
-    }
+    token, _ = account(client, "local", "proj_dw", scope="knowledge_and_query")
     headers = choose_cli(client, token)
     monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
     calls = []
@@ -120,15 +106,18 @@ def test_owner_must_confirm_exact_session_and_plan_before_download(ready):
     with factory() as db:
         assert db.scalars(select(Execution)).one().version == plan["plan_id"]
     path = "/api/v1/chat/queries/" + output["query_exec_id"] + "/workspace" + PID
-    for fmt in ("csv", "parquet"):
-        target = path + "&format=" + fmt
+    targets = {fmt: path + "&format=" + fmt for fmt in ("csv", "parquet")}
+    for fmt, target in targets.items():
+        assert ask()["structuredContent"] == output and len(calls) == 1
         assert client.get(target, headers=other).status_code == 404
         assert client.get(target).status_code in (401, 403)
         res = client.get(target, headers=h)
         assert res.status_code == 200
         assert hashlib.sha256(res.content).hexdigest() == output[fmt + "_sha256"]
     assert client.delete(ACCOUNTS + "/" + plan["sa_id"]).is_success
-    assert client.get(target, headers=h).status_code == 401
+    for target in targets.values():
+        assert client.get(target, headers=h).status_code == 401
+    assert len(calls) == 1
 
 
 def test_cli_disabled_metric_replay_and_raw_payment_sum_never_submit(ready):
@@ -162,12 +151,39 @@ def test_cli_disabled_metric_replay_and_raw_payment_sum_never_submit(ready):
     assert ask(sql=SELECT)["isError"] and ask()["isError"] and calls == []
 
 
-def test_revalidation_and_withdrawn_join_cannot_consume_confirmation(ready):
-    client, _, _, ask, calls, _ = ready
+def test_revalidation_and_withdrawn_join_cannot_consume_confirmation(ready, monkeypatch):
+    from test_join_proofs import JOIN
+
+    from semantica_agent.modules.query import plans
+
+    client, _, _, ask, calls, factory = ready
     confirm(client)
     assert ask("validate_sql")["structuredContent"]["valid"]
     assert ask()["isError"] and not calls
     confirm(client)
+    # #50, #121. Evidence can change after rechecking and before the locked submission.
+    current = plans.submission_scope
+    for change in ("direction", "keys", "batch"):
+        with monkeypatch.context() as patch:
+            checked = []
+
+            def drift(*args, change=change, checked=checked):
+                view = current(*args)
+                scope = view["join_proofs"][JOIN]["scope"]
+                if change == "direction":
+                    scope["tables"].reverse()
+                elif change == "keys":
+                    scope["keys"].clear()
+                else:
+                    scope["batch_id"] = "other"
+                checked.append(change)
+                return view
+
+            patch.setattr(plans, "submission_scope", drift)
+            assert ask()["isError"] and not calls
+            assert checked == [change]
+            with factory() as db:
+                assert db.scalar(select(Execution)) is None
     report(client, kind="sample")
     assert not data(client.get(PLANS + PID))["items"]
     assert ask()["isError"] and not calls
@@ -226,19 +242,8 @@ def test_cross_user_cannot_approve_or_fetch_another_session(ready):
     confirm(client)
     key = ask()["structuredContent"]["query_exec_id"]
     data(client.put(KEY, headers=peer, json=dict(dev_key=secrets.token_urlsafe(24))))
-    issued = data(
-        client.post(
-            ACCOUNTS,
-            headers=peer,
-            json=dict(
-                project_id="proj_dw",
-                name_suffix="peer",
-                scope="knowledge_and_query",
-                expires_days=30,
-            ),
-        )
-    )
-    stolen = {**h, "Authorization": "Bearer " + issued["client_secret"]}
+    other, _ = account(client, "peer", "proj_dw", scope="knowledge_and_query", headers=peer)
+    stolen = {**h, "Authorization": other["Authorization"]}
     target = "/api/v1/chat/queries/" + key + "/workspace" + PID + "&format=csv"
     assert client.get(target, headers=stolen).status_code == 404
     assert client.delete(URL, headers=h).status_code == 204
@@ -308,3 +313,85 @@ def test_damaged_result_is_not_replayed_or_reissued(ready):
     assert client.get(path, headers=h).status_code == 409
     with factory() as db:
         assert db.get(Execution, key).status == "failed"
+
+
+@pytest.mark.parametrize(
+    ("fmt", "first"),
+    [
+        ("csv", "before"),
+        ("parquet", "before"),
+        ("csv", "during"),
+        ("parquet", "during"),
+        ("csv", "listing"),
+    ],
+)
+def test_workspace_remembers_damaged_approval_even_when_read_is_denied(
+    ready, monkeypatch, fmt, first
+):
+    """The first observer may be the plan list or either side of the file integrity check."""
+    import json
+
+    from test_native_scoped_metrics import TOTAL
+
+    from semantica_agent.modules.builds.models import RuntimeDisable
+    from semantica_agent.modules.builds.policy import baseline
+    from semantica_agent.modules.distillation.models import DistillationRevision
+    from semantica_agent.modules.query import result_store
+
+    client, headers, _, ask, calls, factory = ready
+    plan = confirm(client)
+    result = ask()["structuredContent"]
+    url = "/api/v1/chat/queries/" + result["query_exec_id"] + "/workspace" + PID + "&format="
+    response = client.get(url + fmt, headers=headers)
+    assert response.status_code == 200
+    assert hashlib.sha256(response.content).hexdigest() == result[fmt + "_sha256"]
+    pid = "proj_dw"
+    with factory() as db:
+        view = baseline(db, pid, plan["plan_summary"]["release_id"])
+        record = next(r for r in view["evidence_manifest"] if r["entity_ref"] == TOTAL)
+        assert db.get(RuntimeDisable, (pid, TOTAL)) is None
+        revision_id = db.scalars(
+            select(DistillationRevision.revision_id).filter_by(
+                project_id=pid, proposal_id=record["proposal_id"], revision=record["revision"]
+            )
+        ).one()
+
+    def damage():
+        with factory.begin() as db:
+            revision = db.get(DistillationRevision, revision_id)
+            assert revision.evidence_sha256 == record["evidence_sha256"]
+            revision.evidence_sha256 = "0" * 64
+
+    def denied(extension):
+        response = client.get(url + extension, headers=headers)
+        assert response.status_code == 409 and response.json()["code"] == "QUERY_PLAN_STALE"
+        assert "X-Content-SHA256" not in response.headers and len(calls) == 1
+
+    if first == "during":
+        verify = result_store.verified_file
+
+        def damage_after_verification(*args):
+            stream = verify(*args)
+            damage()
+            return stream
+
+        with monkeypatch.context() as patch:
+            patch.setattr(result_store, "verified_file", damage_after_verification)
+            denied(fmt)
+    else:
+        damage()
+        if first == "listing":
+            assert data(client.get(PLANS + PID))["items"] == []
+        else:
+            denied(fmt)
+
+    # Restoring the raw field cannot take the place of a new approval.
+    with factory.begin() as db:
+        db.get(DistillationRevision, revision_id).evidence_sha256 = record["evidence_sha256"]
+        disabled = db.get(RuntimeDisable, (pid, TOTAL))
+    for extension in ("csv", "parquet"):
+        denied(extension)
+    assert disabled is not None
+    (reason,) = json.loads(disabled.reasons)
+    assert reason["cause_code"] == "evidence_damaged"
+    assert reason["approvals"] == [[record["proposal_id"], record["revision"]]]

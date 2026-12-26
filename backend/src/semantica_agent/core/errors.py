@@ -1,6 +1,6 @@
 """Centralized exception types and FastAPI error envelope handlers."""
 
-from typing import Any
+from typing import Any, Self
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +34,34 @@ class AppError(Exception):
         self.code = code
         self.message = message
         self.data = data
+
+    @classmethod
+    def unauthorized(cls, code: str, message: str) -> Self:
+        return cls(status_code=401, code=code, message=message)
+
+    @classmethod
+    def forbidden(cls, code: str, message: str) -> Self:
+        return cls(status_code=403, code=code, message=message)
+
+    @classmethod
+    def not_found(cls, code: str, message: str) -> Self:
+        return cls(status_code=404, code=code, message=message)
+
+    @classmethod
+    def conflict(cls, code: str, message: str, *, data: dict[str, Any] | None = None) -> Self:
+        return cls(status_code=409, code=code, message=message, data=data)
+
+    @classmethod
+    def precondition_failed(cls, code: str, message: str) -> Self:
+        return cls(status_code=412, code=code, message=message)
+
+    @classmethod
+    def invalid(cls, code: str, message: str, *, data: dict[str, Any] | None = None) -> Self:
+        return cls(status_code=422, code=code, message=message, data=data)
+
+    @classmethod
+    def unavailable(cls, code: str, message: str) -> Self:
+        return cls(status_code=503, code=code, message=message)
 
 
 def _error_response(

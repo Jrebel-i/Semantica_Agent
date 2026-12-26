@@ -4,13 +4,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.request_context import (
     extract_bearer_token,
-    get_request_id,
-    get_trace_id,
+    reply,
 )
-from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import request_identity, require_actor
 from semantica_agent.modules.workspace.model_pool import (
     PersonalModelPool,
     SetModelBinding,
@@ -50,60 +49,30 @@ from semantica_agent.modules.workspace.usecases import (
     upload_personal_skill_package,
 )
 
-router = APIRouter(tags=["personal-workspace"])
+router = APIRouter(prefix="/api/v1/me", tags=["personal-workspace"])
 
 
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-
-
-@router.get("/api/v1/me/skills", response_model=ApiEnvelope[PersonalSkillsListData])
+@router.get("/skills")
 def get_me_skills(request: Request) -> ApiEnvelope[PersonalSkillsListData]:
     """List personal Skills belonging strictly to the authenticated caller."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="platform")
     data = list_personal_skills(request.app.state.engine, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/me/skills",
-    status_code=201,
-    response_model=ApiEnvelope[PersonalSkillItem],
-)
+@router.post("/skills", status_code=201)
 def post_me_skills(
     request: Request,
     payload: CreatePersonalSkillInput,
 ) -> ApiEnvelope[PersonalSkillItem]:
     """Create a personal Skill online from `SKILL.md` text."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = create_personal_skill(
-        request.app.state.engine,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, payload, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "created")
 
 
-@router.post("/api/v1/me/skills/upload", response_model=ApiEnvelope[UploadPersonalSkillData])
+@router.post("/skills/upload")
 async def post_me_skills_upload(
     request: Request,
     files: Annotated[list[UploadFile], File()],
@@ -114,8 +83,7 @@ async def post_me_skills_upload(
     enabled: Annotated[bool, Form()] = True,
 ) -> ApiEnvelope[UploadPersonalSkillData]:
     """Preview or upload a single `SKILL.md`, directory upload, or `.zip` Skill package."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    identity = request_identity(request, view="platform")
     uploaded_items: list[tuple[str, bytes]] = []
     for idx, upload in enumerate(files):
         rel = (
@@ -125,122 +93,67 @@ async def post_me_skills_upload(
         )
         uploaded_items.append((rel, await upload.read()))
 
+    state = request.app.state
     data = upload_personal_skill_package(
-        request.app.state.engine,
-        request.app.state.settings,
+        state.engine,
+        state.settings,
         uploaded_items=uploaded_items,
         conflict_strategy=conflict_strategy,
         custom_name=custom_name,
         preview_only=preview_only,
         enabled=enabled,
-        actor=actor,
-        request_id=request_id,
+        **identity,
     )
-    return make_envelope(
-        code="OK",
-        message="preview" if preview_only else "uploaded",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "preview" if preview_only else "uploaded")
 
 
-@router.patch(
-    "/api/v1/me/skills/{skill_id}",
-    response_model=ApiEnvelope[PersonalSkillItem],
-)
+@router.patch("/skills/{skill_id}")
 def patch_me_skill(
     request: Request,
     skill_id: str,
     payload: UpdatePersonalSkillInput,
 ) -> ApiEnvelope[PersonalSkillItem]:
     """Update personal Skill content, description, or enabled state."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = update_personal_skill(
-        request.app.state.engine,
-        skill_id,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, skill_id, payload, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")
 
 
-@router.delete(
-    "/api/v1/me/skills/{skill_id}",
-    response_model=ApiEnvelope[DeletePersonalSkillData],
-)
+@router.delete("/skills/{skill_id}")
 def delete_me_skill(
     request: Request,
     skill_id: str,
 ) -> ApiEnvelope[DeletePersonalSkillData]:
     """Delete caller-owned personal Skill."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = delete_personal_skill(
-        request.app.state.engine,
-        skill_id,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, skill_id, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="deleted",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "deleted")
 
 
-@router.get("/api/v1/me/env-vars", response_model=ApiEnvelope[PersonalEnvVarsData])
+@router.get("/env-vars")
 def get_me_env_vars(request: Request) -> ApiEnvelope[PersonalEnvVarsData]:
     """Read caller's personal env vars (secret values stay encrypted and masked)."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="platform")
     data = list_personal_env_vars(request.app.state.engine, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.put("/api/v1/me/env-vars", response_model=ApiEnvelope[PersonalEnvVarsData])
+@router.put("/env-vars")
 def put_me_env_vars(
     request: Request,
     payload: PutPersonalEnvVarsInput,
 ) -> ApiEnvelope[PersonalEnvVarsData]:
     """Replace caller's personal env vars with strict reserved-name & secret-encryption gates."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    state = request.app.state
     data = put_personal_env_vars(
-        request.app.state.engine,
-        request.app.state.settings,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        state.engine, state.settings, payload, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")
 
 
-@router.get(
-    "/api/v1/me/service-accounts",
-    response_model=ApiEnvelope[ServiceAccountListData],
-)
+@router.get("/service-accounts")
 def get_me_service_accounts(
     request: Request,
     project_id: str | None = None,
@@ -250,7 +163,7 @@ def get_me_service_accounts(
     page_size: int = 10,
 ) -> ApiEnvelope[ServiceAccountListData]:
     """List paginated MCP service accounts owned strictly by the authenticated caller."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="projects")
     data = list_service_accounts(
         request.app.state.engine,
         actor=actor,
@@ -260,72 +173,36 @@ def get_me_service_accounts(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/me/service-accounts",
-    status_code=201,
-    response_model=ApiEnvelope[CreateServiceAccountData],
-)
+@router.post("/service-accounts", status_code=201)
 def post_me_service_accounts(
     request: Request,
     payload: CreateServiceAccountInput,
 ) -> ApiEnvelope[CreateServiceAccountData]:
     """Issue a project-scoped MCP SA and return the plaintext secret strictly ONCE."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = create_service_account(
         request.app.state.engine,
         payload,
-        actor=actor,
-        request_id=request_id,
+        **request_identity(request, project_id=payload.project_id),
     )
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "created")
 
 
-@router.delete(
-    "/api/v1/me/service-accounts/{sa_id}",
-    response_model=ApiEnvelope[RevokeServiceAccountData],
-)
+@router.delete("/service-accounts/{sa_id}")
 def delete_me_service_account(
     request: Request,
     sa_id: str,
 ) -> ApiEnvelope[RevokeServiceAccountData]:
     """Revoke a caller-owned MCP service account immediately."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = revoke_service_account(
-        request.app.state.engine,
-        sa_id,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, sa_id, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="revoked",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "revoked")
 
 
-@router.post(
-    "/api/v1/me/service-accounts/verify",
-    response_model=ApiEnvelope[VerifiedMcpServiceAccount],
-)
+@router.post("/service-accounts/verify")
 def post_me_service_account_verify(
     request: Request,
     payload: VerifyServiceAccountInput,
@@ -339,60 +216,45 @@ def post_me_service_account_verify(
         required_scope=payload.required_scope,
         required_permission=payload.required_permission,
     )
-    return make_envelope(
-        code="OK",
-        message="verified",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "verified")
 
 
-def _model_response(request: Request, data: PersonalModelPool) -> ApiEnvelope[PersonalModelPool]:
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
-
-
-@router.get("/api/v1/me/agent-model-bindings")
+@router.get("/agent-model-bindings")
 def get_personal_models(request: Request) -> ApiEnvelope[PersonalModelPool]:
     state = request.app.state
-    return _model_response(
-        request, personal_models(state.engine, state.settings, actor=_require_actor(request))
+    return reply(
+        request,
+        personal_models(
+            state.engine, state.settings, actor=require_actor(request, view="platform")
+        ),
     )
 
 
-@router.post("/api/v1/me/litellm/sync-models")
+@router.post("/litellm/sync-models")
 def post_personal_models(request: Request) -> ApiEnvelope[PersonalModelPool]:
     state = request.app.state
-    return _model_response(
+    return reply(
         request,
         sync_personal_models(
             state.engine,
             state.settings,
             state.personal_model_gateway,
-            actor=_require_actor(request),
-            request_id=get_request_id(request),
+            **request_identity(request, view="platform"),
         ),
     )
 
 
-@router.put("/api/v1/me/agent-model-bindings")
+@router.put("/agent-model-bindings")
 def put_personal_models(
     request: Request, payload: SetModelBinding
 ) -> ApiEnvelope[PersonalModelPool]:
     state = request.app.state
-    return _model_response(
+    return reply(
         request,
         save_binding(
             state.engine,
             state.settings,
             payload,
-            actor=_require_actor(request),
-            request_id=get_request_id(request),
+            **request_identity(request, view="platform"),
         ),
     )

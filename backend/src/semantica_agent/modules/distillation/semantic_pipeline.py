@@ -2,11 +2,12 @@
 
 import http.client
 from collections import Counter
+from itertools import batched
 
 from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.documents.migrator import DualModelCallError
 from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.request_budget import BudgetError
@@ -37,7 +38,7 @@ _FAILURES = (
 
 
 def _inputs(engine, settings, run, user_id):
-    with create_session_factory(engine)() as db:
+    with database_session(engine) as db:
         pending = [
             dict(id=row.fingerprint, anchor=row.anchor, mentions=row.mentions)
             for row in db.scalars(
@@ -121,7 +122,8 @@ def _extract(batch, target, calls):
         key = src["id"]
         if key in issues and issues[key] != semantic_extract.BATCH_CONFLICT:
             continue
-        left_keys = [semantic_extract.stage2_agreement_key(src, r) for r in primary[key]]
+        left = [semantic_extract.stage2_agreement(src, r) for r in primary[key]]
+        left_keys = [k for k, _ in left]
         right_keys = [semantic_extract.stage2_agreement_key(src, r) for r in checked[key]]
         if (
             not left_keys
@@ -131,13 +133,7 @@ def _extract(batch, target, calls):
         ):
             issues[key] = "独立核验未能复现全部规则"
         else:
-            canonical = [
-                semantic_extract.canonical_rule_for_agreement(src, r) for r in primary[key]
-            ]
-            if any(rule is None for rule in canonical):
-                issues[key] = "独立核验未能复现全部规则"
-            else:
-                verified[key] = canonical
+            verified[key] = [rule for _, rule in left]
     return verified, issues
 
 
@@ -158,6 +154,32 @@ def _links(rules, status, reason, metadata=None):
         ]
         for key, (values, mentions) in rules.items()
         if values
+    }
+
+
+def _apply_issue(item, reason, *, v2, deferred):
+    """Keep resumable rules and persist already decided conflicts across budget stops."""
+    item.reason = reason
+    if reason == semantic_reduce._CONFLICT:
+        if item.rules:
+            item.status = "CONFLICTED"
+            item.rules = [dict(link, status=item.status, reason=reason) for link in item.rules]
+    elif (
+        v2
+        and reason not in (semantic_reduce._LIMIT, semantic_reduce._BUDGET)
+        and not (deferred and item.status == "VERIFIED")
+    ):
+        item.status = "PENDING"
+        item.rules = []
+
+
+def _preload_evidence(db, run_id, rules, issues):
+    """Keep this run's evidence live across the three transitions and ledger.change lookups."""
+    stmt = select(ledger.Evidence).filter_by(run_id=run_id)
+    return {
+        row.fingerprint: row
+        for keys in batched(rules | issues, 500)
+        for row in db.scalars(stmt.where(ledger.Evidence.fingerprint.in_(keys)))
     }
 
 
@@ -217,6 +239,7 @@ def _save(
         check_continuation = (
             job is not None and hit_batch_limit and settings.synthesis_auto_continue
         )
+        evidence = _preload_evidence(db, live.run_id, rules, issues)
         newly_verified = False
         for status, reason in (
             ("EXTRACTED", "原文规则已提取"),
@@ -226,7 +249,7 @@ def _save(
             eligible = {}
             transitions = []
             for key, values in rules.items():
-                row = db.get(ledger.Evidence, (live.run_id, key))
+                row = evidence.get(key)
                 if row.status in ("CONFLICTED", "MERGED") or (
                     row.status == "VERIFIED" and status != "MERGED"
                 ):
@@ -251,25 +274,18 @@ def _save(
             ledger.consolidate(db, live, representatives, user_id)
         live.version += 1
         for key, reason in issues.items():
-            item = db.get(ledger.Evidence, (live.run_id, key))
+            item = evidence.get(key)
             if item.status == "CONFLICTED" and "PHYSICAL_LEAK" not in reason:
                 continue
-            item.reason = reason
-            if item.status == "VERIFIED" and reduce_blocked and reduce_blocked.get(key) == reason:
-                ledger._record(db, live, item, user_id)
-                continue
-            if metadata is not None and reason not in (
-                semantic_reduce._CONFLICT,
-                semantic_reduce._LIMIT,
-                semantic_reduce._BUDGET,
-            ):
-                item.status = "PENDING"
-                item.rules = []
-            if item.rules and reason == semantic_reduce._CONFLICT:
-                item.status = "CONFLICTED"
-                item.rules = [dict(link, status="CONFLICTED", reason=reason) for link in item.rules]
+            _apply_issue(
+                item,
+                reason,
+                v2=metadata is not None,
+                deferred=reduce_blocked is not None and reduce_blocked.get(key) == reason,
+            )
             ledger._record(db, live, item, user_id)
         db.flush()
+        del evidence
         has_sent = records.has_sent_batches(db, live.run_id)
         if (
             live.config.get("partial_quarantine_enabled") is True

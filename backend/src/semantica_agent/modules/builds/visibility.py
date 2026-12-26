@@ -13,12 +13,25 @@ def withdrawals(db, pid, docs):
         return {}
     event = ZoneASnapshotEvent
     earliest = min(meta.get("event_id", 0) for meta in docs.values())
-    rows = db.execute(
-        select(event.doc_id, func.max(event.event_id))
-        .where(event.project_id == pid, event.kind == "withdrawn", event.event_id > earliest)
-        .group_by(event.doc_id)
-    )
-    return {doc: last for doc, last in rows if doc in docs and last > docs[doc].get("event_id", 0)}
+    snapshot = db.info.get("impact_snapshot", {})
+    key = "withdrawals", pid
+    # A lower cutoff includes all events needed by a later cutoff. Refilter for each release.
+    if key not in snapshot or earliest < snapshot[key][0]:
+        rows = db.execute(
+            select(event.doc_id, func.max(event.event_id))
+            .where(event.project_id == pid, event.kind == "withdrawn", event.event_id > earliest)
+            .group_by(event.doc_id)
+        )
+        snapshot[key] = earliest, list(rows)
+    return {
+        doc: last
+        for doc, last in snapshot[key][1]
+        if doc in docs and last > docs[doc].get("event_id", 0)
+    }
+
+
+def recall_enabled(view):
+    return view.get("a_policy", {}).get("online_recall", True) is True
 
 
 def effective_recall(db, view, release_id=None):
@@ -26,7 +39,7 @@ def effective_recall(db, view, release_id=None):
     from .models import CurrentRelease
     from .policy import baseline
 
-    if view.get("a_policy", {}).get("online_recall", True) is not True:
+    if not recall_enabled(view):
         return False
     pid = view["project_id"]
     current = db.scalar(select(CurrentRelease.release_id).where(CurrentRelease.project_id == pid))
@@ -34,7 +47,7 @@ def effective_recall(db, view, release_id=None):
         return False
     if current == release_id:
         return True
-    return baseline(db, pid, current).get("a_policy", {}).get("online_recall", True) is True
+    return recall_enabled(baseline(db, pid, current))
 
 
 def source_failures(db, view, *, online_recall):
@@ -51,9 +64,12 @@ def source_failures(db, view, *, online_recall):
     if not records:
         return {}
     revoked = withdrawals(db, pid, docs)
-    owners = {r["proposal_id"] for r in records}
-    valid = set()
+    # A proposal has at most one approved revision. The files behind its anchors
+    # are outside the database snapshot and must still be verified for each release.
+    approved = db.info.get("impact_snapshot", {}).setdefault(("approvals", pid), {})
+    owners = {r["proposal_id"] for r in records} - approved.keys()
     if owners:
+        found = dict.fromkeys(owners)
         for rev in db.scalars(
             select(R)
             .join(
@@ -78,12 +94,16 @@ def source_failures(db, view, *, online_recall):
                 verify_review_evidence(rev)
             except AppError:
                 continue
-            valid.add((rev.proposal_id, rev.revision, rev.evidence_sha256))
+            found[rev.proposal_id] = rev.revision, rev.evidence_sha256
+        approved.update(found)
     failures = defaultdict(set)
     checked = {}
     for row in records:
         ref = row["entity_ref"]
-        if (row["proposal_id"], row["revision"], row["evidence_sha256"]) not in valid:
+        if type(row.get("revision")) is not int or approved[row["proposal_id"]] != (
+            row["revision"],
+            row["evidence_sha256"],
+        ):
             failures[ref].add(("evidence_damaged", row["evidence_sha256"]))
         for doc, version in row["anchors"]:
             if doc in revoked:
@@ -91,13 +111,14 @@ def source_failures(db, view, *, online_recall):
                 continue
             if not online_recall or doc not in docs and not row["section_anchor"]:
                 continue
-            if doc not in checked:
+            anchor = (doc, version)
+            if anchor not in checked:
                 try:
                     verified_payload(db, pid, doc, version, docs[doc]["snapshot_sha256"])
-                    checked[doc] = True
+                    checked[anchor] = True
                 except (KeyError, AppError):
-                    checked[doc] = False
-            if not checked[doc]:
+                    checked[anchor] = False
+            if not checked[anchor]:
                 failures[ref].add(("evidence_damaged", row["source_evidence_sha256"]))
     return failures
 

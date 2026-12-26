@@ -5,19 +5,17 @@ import sqlite3
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from identity_helpers import create_project, login_admin, seed_admin
+from identity_helpers import seed_user_headers as _seed_user_headers
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
+from semantica_agent.db.engine import create_session_factory
 
 
 def _build_pdf_bytes(pages: list[list[str]], *, compress: bool = True) -> bytes:
@@ -103,98 +101,31 @@ def _build_docx_bytes(
     return buf.getvalue()
 
 
-def _seed_user_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
-
-
 def test_zone_a_batch_import_formats_dedupe_rejections_and_versioned_reader(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, db_path = migrated_settings_factory()
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    admin_res = seed_admin(settings)
 
     ordinary_headers = _seed_user_headers(
         settings, user_id="usr_biz_doc", username="biz-doc", role_id="user"
     )
 
     with TestClient(create_app(settings)) as client:
-        tok = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        ).json()["data"]["access_token"]
-        admin_h = {"Authorization": f"Bearer {tok}"}
+        admin_h = login_admin(client)
 
         # Create BOTH a knowledge_only project (L03) and an isolated warehouse project.
         for pid, pname, ptype in (
             ("proj_kb", "纯知识甲", "knowledge_only"),
             ("proj_dw", "数仓乙", "warehouse"),
         ):
-            assert (
-                client.post(
-                    "/api/v1/projects",
-                    headers=admin_h,
-                    json={
-                        "id": pid,
-                        "name": pname,
-                        "type": ptype,
-                        "initial_members": [{"user_id": admin_res.user_id, "role_id": "admin"}],
-                    },
-                ).status_code
-                == 201
+            create_project(
+                client,
+                admin_h,
+                project_id=pid,
+                name=pname,
+                project_type=ptype,
+                admin_user_id=admin_res.user_id,
             )
 
         # Ordinary `user` lacking `knowledge:assets` cannot inspect or upload Zone A docs.
@@ -567,3 +498,67 @@ def test_duplicate_repairs_only_unhandled_migration_jobs(
     else:
         assert duplicate["job_id"] == item["job_id"]
         assert pending == []
+
+
+def test_each_interrupted_import_attempt_converges_to_one_job_on_replay(zone_a_client):
+    """#88. REST uploads and the underlying use case repair the same persisted task."""
+    import json
+    from itertools import product
+
+    from semantica_agent.modules.documents.usecases import upload_zone_a_documents
+    from semantica_agent.modules.iam.usecases import resolve_job_actor
+
+    client, db = zone_a_client
+    state = client.app.state
+    with create_session_factory(state.engine)() as session:
+        actor = resolve_job_actor(session, user_id="usr_jobs", job_id="import")
+    for attempt, missing, http_first in product((1, 2, 5), (False, True), (False, True)):
+        name = f"replay-{attempt}-{missing}-{http_first}.md"
+        body = ("# 出票口径规范\n出票口径按净额统计。\n" + name).encode()
+
+        def upload(http, name=name, body=body):
+            if http:
+                reply = client.post(
+                    f"{_ZONE_A}/documents", files={"files": (name, body, "text/markdown")}
+                )
+                reply.raise_for_status()
+                return reply.json()["data"]["items"][0]
+            return (
+                upload_zone_a_documents(
+                    state.engine,
+                    state.settings,
+                    "proj_jobs",
+                    [(name, body)],
+                    actor=actor,
+                    request_id="replay",
+                )
+                .items[0]
+                .model_dump()
+            )
+
+        item = upload(http_first)
+        task_id = item["task_id"]
+        db.execute(
+            "UPDATE zone_a_migration_tasks SET attempt_count=?, job_id=NULL WHERE task_id=?",
+            (attempt, task_id),
+        )
+        if missing:
+            db.execute("DELETE FROM background_jobs WHERE job_id=?", (item["job_id"],))
+        repaired = upload(not http_first)
+        for result in (repaired, upload(http_first), upload(not http_first)):
+            assert result["outcome"] == "duplicate"
+            for field in ("task_id", "version_id", "doc_id"):
+                assert result[field] == item[field]
+            assert result["job_id"] == repaired["job_id"]
+        assert (repaired["job_id"] == item["job_id"]) == (attempt == 1 and not missing)
+        version = "v1" if attempt == 1 else f"retry-{attempt}"
+        jobs = db.execute(
+            "SELECT j.job_id, j.payload_json, t.attempt_count, t.job_id "
+            "FROM background_jobs j JOIN zone_a_migration_tasks t "
+            "ON j.project_id=t.project_id AND j.dedupe_key=t.dedupe_key || ? "
+            "WHERE t.task_id=? AND j.input_version=? AND j.kind='zone_a.migrate'",
+            ("" if attempt == 1 else f":r{attempt}", task_id, version),
+        ).fetchall()
+        ((job_id, payload, count, linked),) = jobs
+        assert job_id == repaired["job_id"] == linked and count == attempt
+        assert json.loads(payload)["task_id"] == task_id

@@ -1,18 +1,9 @@
+import { ensureAskSettings, askText } from '../test/askSettings';
 import {act,render,screen,within,waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import {App} from '../App';
 import {AUTH_TOKEN_STORAGE_KEY} from '../lib/apiClient';
-async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
-  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
-    await user.click(await screen.findByRole('button', { name: '问数设置' }));
-  }
-}
-async function askText(user: ReturnType<typeof userEvent.setup>, matcher: RegExp) {
-  await ensureAskSettings(user);
-  return screen.getByText(matcher);
-}
-
 
 const root='/api/v1/chat/sessions';
 const msg=root+'/s1/messages/m1/';

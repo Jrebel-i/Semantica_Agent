@@ -1,5 +1,9 @@
 from decimal import Decimal
+from itertools import combinations_with_replacement, product
 
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from test_chat_sandbox import pod as pod
 from test_chat_sessions import data
 from test_query_execution import card as card
@@ -9,6 +13,8 @@ from test_query_worker import confirmed as confirmed
 
 
 def test_recreate_analysis_without_resubmission(card, confirmed, pod, monkeypatch, tmp_path):
+    from test_personal_model_pool import RUNNERS
+
     client, base, _, _ = card
     rows = [dict(name="somebody", amount=Decimal("1.25")) for _ in range(20)]
     rows.append(dict(name="private-name", amount=Decimal("100.00")))
@@ -29,11 +35,22 @@ def test_recreate_analysis_without_resubmission(card, confirmed, pod, monkeypatc
         raise RuntimeError("private error")
 
     runtime.analysis_pipe = fail
-    response = client.post(target)
-    assert response.status_code == 200, response.text
-    failed = data(response)
-    assert failed["status"] == "failed" and not failed["columns"] and "private" not in str(failed)
-    assert len(cluster.deleted) == 1
+    catalog = state.settings.chat_sandbox
+    alternatives = [entry for entry in catalog.runner_images if entry.agent_id == "pi"]
+    assert alternatives
+    for build in (None, *alternatives):
+        if build:
+            change = dict(
+                candidate_version=build.pinned_version,
+                candidate_image_digest=build.build()["image_digest"],
+            )
+            assert data(client.post(RUNNERS + "/pi/verify", json=change))["runner"]["selectable"]
+        failed = data(client.post(target))
+        assert failed["status"] == "failed" and not failed["columns"]
+        assert "private" not in str(failed)
+        image = build.image if build else catalog.image
+        assert cluster.created[-1]["spec"]["containers"][0]["image"] == image
+        assert len(cluster.deleted) == len(cluster.created)
 
     def analyse(name, header, stream):
         import json
@@ -54,7 +71,8 @@ def test_recreate_analysis_without_resubmission(card, confirmed, pod, monkeypatc
     assert "private-name" not in str(result)
     assert data(client.get(base + "/queries"))["executions"][0]["analysis"] == result
     assert data(client.post(target)) == result
-    assert len(cluster.created) == len(cluster.deleted) == 2
+    assert len(cluster.created) == len(cluster.deleted) == 2 + len(alternatives)
+    assert cluster.created[-1]["spec"]["containers"][0]["image"] == alternatives[-1].image
     assert all("private" not in str(p) for p in cluster.created)
     from semantica_agent.modules.query.execution import Execution
     from semantica_agent.modules.query.result_store import directory
@@ -131,8 +149,6 @@ def test_corrupt_parquet_does_not_reach_pod(card, confirmed, pod):
 
 
 def test_output_rejects_foreign_identity_counts_and_details():
-    import pytest
-
     from semantica_agent.modules.chat.analysis import _validate
 
     header = dict(query_exec_id="abcd", sha256="digest", total_rows=24)
@@ -149,6 +165,35 @@ def test_output_rejects_foreign_identity_counts_and_details():
             _validate(dict(header, columns=[{**stats, **change}]), header, dict(columns=["amount"]))
     with pytest.raises(ValueError):
         _validate(dict(header, columns=[stats], sha256="other"), header, dict(columns=["amount"]))
+
+
+def test_both_extrema_must_be_attainable_at_the_reported_count_and_sum():
+    from semantica_agent.modules.chat.analysis import _validate
+    from semantica_agent.modules.chat.analyze_result import _mean
+
+    domain = range(-2, 3)
+    for count in range(1, 5):
+        possible = {
+            (values[0], values[-1], sum(values))
+            for values in combinations_with_replacement(domain, count)
+        }
+        header = dict(query_exec_id="abcd", sha256="digest", total_rows=count)
+        for low, high, total in product(domain, domain, range(-2 * count, 2 * count + 1)):
+            column = dict(
+                name="amount",
+                count=count,
+                nulls=0,
+                min=str(low),
+                max=str(high),
+                sum=str(total),
+                mean=str(_mean(Decimal(total), count)),
+            )
+            try:
+                _validate(dict(header, columns=[column]), header, dict(columns=["amount"]))
+                accepted = True
+            except ValueError:
+                accepted = False
+            assert accepted == ((low, high, total) in possible), column
 
 
 def test_real_pipe_and_abandoned_attempt_recovery(card, confirmed, pod, tmp_path):
@@ -192,24 +237,31 @@ raise SystemExit(main(Path(sys.argv[1])))""",
     assert (tmp_path / "results" / (key + ".parquet")).is_file()
 
 
-def test_rounded_mean_may_fall_outside_exact_range():
+@given(st.integers(1, 3), st.integers(5, 76), st.sampled_from(["", "-"]))
+@example(1, 6, "")
+def test_rounded_mean_may_fall_outside_exact_range(digit, scale, sign):
     from semantica_agent.modules.chat.analysis import _validate
 
     header = dict(query_exec_id="abcd", sha256="digest", total_rows=3)
-    zeros = "0" * 75
+    whole = sign + str(digit) + "0" * 75
+    suffix = "." + "0" * (scale - 1)
+    bounds = sorted((whole + suffix + "1", whole + suffix + "2"), key=Decimal)
     c = dict(
         name="amount",
         count=3,
         nulls=0,
-        sum="3" + zeros + ".000004",
-        min="1" + zeros + ".000001",
-        max="1" + zeros + ".000002",
-        mean="1" + zeros,
+        sum=sign + str(digit * 3) + "0" * 75 + suffix + "4",
+        min=bounds[0],
+        max=bounds[1],
+        mean=whole,
     )
     _validate(dict(header, columns=[c]), header, dict(columns=["amount"]))
+    with pytest.raises(ValueError):
+        _validate(dict(header, columns=[dict(c, mean=bounds[0])]), header, dict(columns=["amount"]))
 
 
-def test_logout_during_analysis_allows_immediate_retry(card, confirmed, pod, monkeypatch):
+@pytest.mark.parametrize("returned", [False, True])
+def test_logout_during_analysis_allows_immediate_retry(card, confirmed, pod, monkeypatch, returned):
     from semantica_agent.core.errors import AppError
     from semantica_agent.modules.chat import analysis
 
@@ -220,11 +272,15 @@ def test_logout_during_analysis_allows_immediate_retry(card, confirmed, pod, mon
     runtime.image = client.app.state.settings.chat_sandbox.image
     client.app.state.chat_sandbox = runtime
 
-    def expired(request):
+    def expired(request, *, project_id):
+        assert project_id == "proj_dw"
         raise AppError(status_code=401, code="LOGIN_REQUIRED", message="请登录")
 
-    def logout(*args):
-        monkeypatch.setattr(analysis, "_actor", expired)
+    def logout(name, header, stream):
+        monkeypatch.setattr(analysis, "require_actor", expired)
+        if returned:
+            column = dict(count=1, nulls=0, sum=None, min=None, max=None, mean=None)
+            return dict(header, columns=[dict(column, name=k) for k in ("name", "amount")])
         raise RuntimeError
 
     with monkeypatch.context() as monkeypatch:

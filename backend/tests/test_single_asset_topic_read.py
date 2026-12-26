@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import yaml
 from native_adp_helpers import MODEL, ONTOLOGY, build_release, data, prepare
 from test_mcp_validation_parity import web_grant
@@ -83,13 +84,17 @@ def test_compact_topic_grant_for_three_hundred_paragraphs(warehouse, sources):
     assert len(text(result)) < 2048
     links = yaml.safe_load(text(result))["references"]
     assert len(links) == 1 and links[0]["section_count"] == 300
-    assert text(read(client, h, DOC, anchor="p300", start_line=601, end_line=601)) == paragraphs[-1]
+    for number in (1, 150, 300):
+        line = number * 2 + 1
+        section = read(client, h, DOC, anchor=f"p{number}", start_line=line, end_line=line)
+        assert text(section) == paragraphs[number - 1]
+        assert read(client, h, DOC, anchor=f"p{number}", start_line=line - 1)["isError"]
     assert read(client, h, DOC, anchor="p301")["isError"]
-    assert read(client, h, DOC, anchor="p300", start_line=600)["isError"]
     assert read(client, h, METRICS, anchor=GMV, start_line=1)["isError"]
 
 
-def test_frozen_old_release_remembers_first_damage(warehouse, sources):
+@pytest.mark.parametrize("field", ["impact_summary_json", "manifest_sha256", "evidence_sha256"])
+def test_frozen_old_release_remembers_first_damage(warehouse, sources, field):
     from native_adp_helpers import native_files
     from sqlalchemy import select
 
@@ -110,11 +115,16 @@ def test_frozen_old_release_remembers_first_damage(warehouse, sources):
     query = select(DistillationRevision).filter_by(proposal_id=prop["proposal_id"])
     with warehouse[2].begin() as db:
         row = db.scalar(query)
-        original = row.impact_summary_json
-        row.impact_summary_json = "{}"
+        original = getattr(row, field)
+        stale = (
+            "{}"
+            if field == "impact_summary_json"
+            else ("1" if original[0] == "0" else "0") + original[1:]
+        )
+        setattr(row, field, stale)
     assert GMV in text(read(client, h, METRICS, anchor=GMV))
     with warehouse[2].begin() as db:
-        db.scalar(query).impact_summary_json = original
+        setattr(db.scalar(query), field, original)
     assert read(client, h, DOC, anchor="p1")["isError"]
     assert not any(hit["entity_ref"] == REF for hit in search(client, h, REF, 8))
 
@@ -211,25 +221,30 @@ def test_web_scenario_follows_metric_and_topic_then_rechecks_history(
 
     from semantica_agent.modules.chat.models import ChatEvent
 
-    with warehouse[2].begin() as db:
-        event = db.scalar(
-            select(ChatEvent).filter_by(run_id=first[0]["run_id"], event="tool.result")
-        )
-        rows = [dict(c) for c in event.payload["citations"]]
-        parent = next(c for c in rows if c["ref"] == ADP)
-        assert GMV in parent["detail_refs"]
-        parent["detail"] = "按已审成交额计算"
-        event.payload = dict(event.payload, citations=rows)
+    def set_detail(label):
+        with warehouse[2].begin() as db:
+            event = db.scalar(
+                select(ChatEvent).filter_by(run_id=first[0]["run_id"], event="tool.result")
+            )
+            rows = [dict(c) for c in event.payload["citations"]]
+            parent = next(c for c in rows if c["ref"] == ADP)
+            assert GMV in parent["detail_refs"]
+            parent["detail"] = label
+            event.payload = dict(event.payload, citations=rows)
+
+    set_detail("按已审成交额计算")
     assert "按已审成交额计算" in str(events(client.get(replay)))
     next(c for c in warehouse[1].tables_rows if c["column_name"] == "paid_cny")["column_name"] = (
         "changed_amount"
     )
     _next(warehouse)
     monkeypatch.setattr(snapshots, "verified_payload", forbidden)
-    for history in [data(client.get(path))["runs"][0]["events"], events(client.get(replay))]:
-        rows = [c for f in history for c in f.get("data", f).get("citations", [])]
-        assert not any(c["ref"] == GMV and c.get("detail") for c in rows)
-        assert not next(c for c in rows if c["ref"] == ADP).get("detail")
+    for label in ("按已审成交额计算", citations[ADP]["detail"]):
+        set_detail(label)
+        for history in [data(client.get(path))["runs"][0]["events"], events(client.get(replay))]:
+            rows = [c for f in history for c in f.get("data", f).get("citations", [])]
+            assert not any(c["ref"] == GMV and c.get("detail") for c in rows)
+            assert not next(c for c in rows if c["ref"] == ADP).get("detail")
 
 
 def test_pinned_sections_and_revocation(warehouse, sources):
@@ -454,7 +469,8 @@ def test_web_turn_reads_one_chapter_and_filters_replay(warehouse, sources, monke
     )
 
 
-def test_evaluation_projects_visible_chapter_locations(warehouse, sources, monkeypatch):
+@pytest.mark.parametrize("line", [3, 7])
+def test_evaluation_projects_visible_chapter_locations(warehouse, sources, monkeypatch, line):
     from test_chat_runs import Pi
     from test_eval_runs import ROOT, START, approve, process
     from test_eval_runs import URL as CASES
@@ -464,7 +480,8 @@ def test_evaluation_projects_visible_chapter_locations(warehouse, sources, monke
 
     client = warehouse[0]
     span = sources("结算评测")
-    commit(client, propose(client, [topic()], bind([span])))
+    body = BODY.replace("\n\n", "\n" * (line - 1))
+    commit(client, propose(client, [topic(body)], bind([span])))
     rid = build_release(client)
     web_grant(client, warehouse[2], SimpleNamespace(release_id=rid, storage_backend="postgresql"))
     runtime = Pi()
@@ -489,7 +506,7 @@ def test_evaluation_projects_visible_chapter_locations(warehouse, sources, monke
     assert process(client) == "succeeded"
     item = data(client.get(report_url))["items"][0]
     assert item["recall"] == 1 and item["sources"] == [
-        dict(ref=REF, source_path=DOC, anchor="p1", start_line=3, end_line=3)
+        dict(ref=REF, source_path=DOC, anchor="p1", start_line=line, end_line=line)
     ]
     with monkeypatch.context() as patch:
         from semantica_agent.modules.documents import snapshots

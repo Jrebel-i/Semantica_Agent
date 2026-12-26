@@ -16,15 +16,14 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import JobExecutionOutcome
 from semantica_agent.modules.warehouse.gateway import (
     AGENT_KEY_PATTERN,
-    QUERY_KEY_PATTERN,
     DtbGatewayError,
     HttpDtbGatewayClient,
     PollQueryResult,
-    SubmitQueryResult,
 )
 
 from . import plans
 from .execution import Execution, active_plan, audit, personal
+from .sample_gateway import submitted_key
 
 
 class _LeaseLost(Exception):
@@ -190,16 +189,11 @@ def _submit(state, job, client, plan):
             default_limit=0,
             on_dispatch=boundary.close,
         )
-    if (
-        not isinstance(result, SubmitQueryResult)
-        or result.raw_status != "200"
-        or not QUERY_KEY_PATTERN.fullmatch(result.query_key)
-    ):
-        raise ValueError
+    query_key = submitted_key(result)
     with _locked(state.engine, job) as (db, row):
         if row.status != "submitting":
             raise _LeaseLost
-        row.query_key = result.query_key
+        row.query_key = query_key
         row.status = "polling"
         row.updated_at = _utc_now()
         try:
@@ -272,9 +266,7 @@ def _collect(state, job, client, result, query_key):
     except (ValueError, TypeError, OverflowError, KeyError) as exc:
         raise result_store.invalid() from exc
     except OSError as exc:
-        raise AppError(
-            status_code=503, code="QUERY_RESULT_STORAGE_FAILED", message="无法完整保存结果"
-        ) from exc
+        raise AppError.unavailable("QUERY_RESULT_STORAGE_FAILED", "无法完整保存结果") from exc
     _remaining(state, job)
     with _locked(state.engine, job) as (db, row):
         check(db, row)

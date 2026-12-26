@@ -5,10 +5,10 @@ from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import bindparam, select
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import begin_sqlite_write, create_session_factory, database_session
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.chat import grants, producer, sandbox
 from semantica_agent.modules.chat.journal import frames
@@ -17,32 +17,40 @@ from semantica_agent.modules.chat.pi_runner import context_sha256
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import JobExecutionOutcome, complete_in_session
-from semantica_agent.modules.query.execution import Execution
+from semantica_agent.modules.query.execution import IN_PROGRESS, Execution
 
 from . import run_queries, scoring
 from .cases import CaseRevision
 from .gold import Gold
 from .run_router import snapshot
-from .runs import Batch, Task, unavailable
+from .runs import UNFINISHED, Batch, Task, scoring_turn, unavailable
 from .tickets import authorize
 
-
-def _task(db, row, payload, lock=False):
-    task = db.get(
-        Task, (payload.get("run_id", ""), payload.get("case_id", "")), with_for_update=lock
+# Cache only the query structure. Bind the current job and task on every read.
+_BASE = (
+    select(Batch, Task)
+    .select_from(Task)
+    .join(Batch)
+    .where(
+        Task.run_id == bindparam("rid"),
+        Task.case_id == bindparam("cid"),
+        Task.job_id == bindparam("jid"),
+        Batch.user_id == bindparam("uid"),
+        Batch.project_id == bindparam("pid"),
     )
-    batch = db.get(Batch, task.run_id) if task else None
-    if not batch or (task.job_id, batch.user_id, batch.project_id) != (
-        row.job_id,
-        row.user_id,
-        row.project_id,
-    ):
-        return None, None
-    return batch, task
+)
+_READY = _BASE.with_only_columns(Task.status, Task.execution_ids)
+_LOCKED = _BASE.with_for_update(of=Task)
+
+
+def _task(db, query, row, payload):
+    keys = dict(rid=payload.get("run_id", ""), cid=payload.get("case_id", ""))
+    keys.update(jid=row.job_id, uid=row.user_id, pid=row.project_id)
+    return db.execute(query, keys).one_or_none()
 
 
 def ready(db, row, payload):
-    _, task = _task(db, row, payload)
+    task = _task(db, _READY, row, payload)
     if not task:
         return False
     if task.status != "querying":
@@ -52,7 +60,7 @@ def ready(db, row, payload):
         select(Execution.query_exec_id)
         .where(
             Execution.query_exec_id.in_(task.execution_ids),
-            Execution.status.in_(("queued", "submitting", "polling")),
+            Execution.status.in_(IN_PROGRESS),
         )
         .limit(1)
     )
@@ -65,16 +73,15 @@ class Lost(Exception):
 @contextmanager
 def locked(state, job):
     with create_session_factory(state.engine).begin() as db:
-        if state.engine.dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        begin_sqlite_write(db)
         lease = db.get(BackgroundJob, job.job_id, with_for_update=True)
         if not lease or lease.state != "running" or lease.lease_token != job.lease_token:
             raise Lost
-        batch, task = _task(db, job, job.payload, True)
-        if not task or _as_utc(lease.lease_until) <= _utc_now():
+        pair = _task(db, _LOCKED, job, job.payload)
+        if not pair or _as_utc(lease.lease_until) <= _utc_now():
             raise Lost
         db.expunge(lease)
-        yield db, batch, task
+        yield db, *pair
         if _as_utc(lease.lease_until) <= _utc_now():
             raise Lost
 
@@ -137,30 +144,16 @@ def _begin(db, state, batch, task, question, dialect):
         ),
         **params,
     )
-    req = sandbox.SandboxRequest(
-        run.run_id,
-        sid,
-        uid,
-        pid,
-        run.release_id,
-        run.backend,
-        run.model_id,
-        None,
-        question,
-        grants.issue(run, "mcp"),
-        grants.issue(run, "model"),
-        agent_runner=config.agent_runner,
-        runner_build=run.runner_build,
-    )
+    req = grants.sandbox_request(run)
     db.add(run)
     task.status = "running"
     return req
 
 
 def _score(state, batch, task, gold):
-    with create_session_factory(state.engine)() as db:
-        run = db.get(ChatRun, task.turn_id)
-        if not run or not run.is_evaluation:
+    with database_session(state.engine) as db:
+        run = scoring_turn(db, batch, task)
+        if not run:
             raise unavailable()
         events = frames(db, run, 0, settings=state.settings)
         refs, choices, answer = [], [], []
@@ -204,7 +197,7 @@ def _score(state, batch, task, gold):
 
 def _work(state, job):
     with locked(state, job) as (db, batch, task):
-        if task.status not in {"queued", "running", "querying"}:
+        if task.status not in UNFINISHED:
             return
         case = db.get(CaseRevision, (task.case_id, task.revision))
         if not case or case.project_id != job.project_id or case.status != "approved":
@@ -216,7 +209,9 @@ def _work(state, job):
             else None
         )
     if task.status == "querying":
-        ok = run_queries.compare_results(state, batch.user_id, task.execution_ids, gold)
+        ok = run_queries.compare_results(
+            state, batch.user_id, task.execution_ids, gold, turn_id=task.turn_id
+        )
         if ok is None:
             raise unavailable()
         status, scores = "completed", dict(task.report, result_ok=ok)

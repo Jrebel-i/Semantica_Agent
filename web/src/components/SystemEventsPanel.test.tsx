@@ -1,23 +1,9 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { deferredResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { MemoryRouter } from 'react-router-dom';
 import { SystemEventsPanel } from './SystemEventsPanel';
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 describe('SystemEventsPanel', () => {
   afterEach(() => {
@@ -62,12 +48,7 @@ describe('SystemEventsPanel', () => {
         )
         // 2. Retry returns empty list
         .mockResolvedValueOnce(
-          jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_empty_200',
-            data: { items: [], page: 1, page_size: 5, total: 0, total_pages: 0 },
-          }),
+          okResponse('req_empty_200', { items: [], page: 1, page_size: 5, total: 0, total_pages: 0 }),
         )
         // 3. Project switch to restricted-proj returns 403
         .mockResolvedValueOnce(
@@ -133,8 +114,19 @@ describe('SystemEventsPanel', () => {
   });
 
   it('discards stale responses when switching projects out of order (A -> B, B returns before A)', async () => {
-    const reqA = deferred<Response>();
-    const reqB = deferred<Response>();
+    const reqA = deferredResponse();
+    const reqB = deferredResponse();
+    function projectEvents(project: 'a' | 'b', title: string) {
+      const request_id = 'req_' + project;
+      return okResponse(request_id, {
+        items: [{
+          id: 'evt_' + project + '_1', project_id: 'proj-' + project, category: 'note', severity: 'info',
+          title, detail: project.toUpperCase() + ' detail', request_id, created_at_utc: '2026-12-14T00:00:00Z',
+        }],
+        page: 1, page_size: 5, total: 1, total_pages: 1,
+      });
+    }
+
 
     vi.stubGlobal(
       'fetch',
@@ -160,62 +152,14 @@ describe('SystemEventsPanel', () => {
     );
 
     // B resolves first.
-    reqB.resolve(
-      jsonResponse({
-        code: 'OK',
-        message: 'success',
-        request_id: 'req_b',
-        data: {
-          items: [
-            {
-              id: 'evt_b_1',
-              project_id: 'proj-b',
-              category: 'note',
-              severity: 'info',
-              title: '项目 B 专属事件',
-              detail: 'B detail',
-              request_id: 'req_b',
-              created_at_utc: '2026-12-14T00:00:00Z',
-            },
-          ],
-          page: 1,
-          page_size: 5,
-          total: 1,
-          total_pages: 1,
-        },
-      }),
-    );
+    reqB.resolve(projectEvents('b', '项目 B 专属事件'));
 
     await waitFor(() => {
       expect(screen.getByText('项目 B 专属事件')).toBeInTheDocument();
     });
 
     // Stale A resolves AFTER B; must NOT overwrite B!
-    reqA.resolve(
-      jsonResponse({
-        code: 'OK',
-        message: 'success',
-        request_id: 'req_a',
-        data: {
-          items: [
-            {
-              id: 'evt_a_1',
-              project_id: 'proj-a',
-              category: 'note',
-              severity: 'info',
-              title: '过期项目 A 事件',
-              detail: 'A detail',
-              request_id: 'req_a',
-              created_at_utc: '2026-12-14T00:00:00Z',
-            },
-          ],
-          page: 1,
-          page_size: 5,
-          total: 1,
-          total_pages: 1,
-        },
-      }),
-    );
+    reqA.resolve(projectEvents('a', '过期项目 A 事件'));
 
     await waitFor(() => {
       expect(screen.getByText('项目 B 专属事件')).toBeInTheDocument();
@@ -272,79 +216,23 @@ describe('SystemEventsPanel', () => {
           );
         }
 
+        function pageEvent(page: 1 | 2, request_id: string) {
+          return {
+            id: 'evt_p' + page + '_1', project_id: 'air-dw', category: 'note', severity: 'info',
+            title: page === 2 ? '第二页事件' : '第一页事件', detail: '详细正文', request_id,
+            created_at_utc: page === 2 ? '2026-12-14T00:10:00Z' : '2026-12-14T00:05:00Z',
+          };
+        }
         if (url.includes('/api/v1/system/events/evt_p2_1')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_detail_1',
-              data: {
-                id: 'evt_p2_1',
-                project_id: 'air-dw',
-                category: 'note',
-                severity: 'info',
-                title: '第二页事件',
-                detail: '详细正文',
-                request_id: 'req_detail_1',
-                created_at_utc: '2026-12-14T00:10:00Z',
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_detail_1', pageEvent(2, 'req_detail_1')));
         }
 
-        if (url.includes('page=2')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_list_p2',
-              data: {
-                items: [
-                  {
-                    id: 'evt_p2_1',
-                    project_id: 'air-dw',
-                    category: 'note',
-                    severity: 'info',
-                    title: '第二页事件',
-                    detail: '详细正文',
-                    request_id: 'req_list_p2',
-                    created_at_utc: '2026-12-14T00:10:00Z',
-                  },
-                ],
-                page: 2,
-                page_size: 5,
-                total: 6,
-                total_pages: 2,
-              },
-            }),
-          );
-        }
-
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_list_p1',
-            data: {
-              items: [
-                {
-                  id: 'evt_p1_1',
-                  project_id: 'air-dw',
-                  category: 'note',
-                  severity: 'info',
-                  title: '第一页事件',
-                  detail: '详细正文',
-                  request_id: 'req_list_p1',
-                  created_at_utc: '2026-12-14T00:05:00Z',
-                },
-              ],
-              page: 1,
-              page_size: 5,
-              total: 6,
-              total_pages: 2,
-            },
-          }),
-        );
+        const page = url.includes('page=2') ? 2 : 1;
+        const requestId = 'req_list_p' + page;
+        return Promise.resolve(okResponse(requestId, {
+          items: [pageEvent(page, requestId)],
+          page, page_size: 5, total: 6, total_pages: 2,
+        }));
       }),
     );
 

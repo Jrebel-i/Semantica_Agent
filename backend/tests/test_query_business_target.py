@@ -236,14 +236,15 @@ def test_healthy_reference_pending_and_independent_physical_export(warehouse, qu
             ]
 
 
-def test_approved_meaning_survives_execution_refusal(warehouse, queries):
+@pytest.mark.parametrize("questions", [("统计利润率", "查询GMV"), ("查询利润率", "统计GmV")])
+def test_approved_meaning_survives_execution_refusal(warehouse, queries, questions):
     from test_native_scenarios_pending import RATE
 
     ask, calls, _ = queries
     disable = publish(warehouse)
     for question, ref, meaning, notice in [
-        ("统计利润率", RATE, "利润除以成交金额", "待绑定"),
-        ("查询GMV", GMV, "汇总符合统计范围的订单支付金额", "必要例外未落实"),
+        (questions[0], RATE, "利润除以成交金额", "待绑定"),
+        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "必要例外未落实"),
     ]:
         if ref == GMV:
             disable()
@@ -268,20 +269,23 @@ def test_approved_meaning_survives_execution_refusal(warehouse, queries):
         assert db.scalar(select(QueryPlan)) is None and db.scalar(select(Execution)) is None
 
 
-@pytest.mark.parametrize("question", ["查询GMV", "查询gmvSales"])
-def test_casefolded_ambiguity_web_and_cli(warehouse, queries, question):
+@pytest.mark.parametrize(
+    ("question", "titles"),
+    [("查询GMV", ("GMV", "gmv")), ("查询gmvSales", ("GMV", "gmv")), ("查询gMv", ("gMV", "Gmv"))],
+)
+def test_casefolded_ambiguity_web_and_cli(warehouse, queries, question, titles):
     from native_query_helpers import OTHER, ambiguous
 
     ask, calls, _ = queries
-    ambiguous(warehouse, titles=("GMV", "gmv"))
+    ambiguous(warehouse, titles=titles)
     _, frames = ask(question)
     options = frames[-1]["options"]
-    assert {(o["key"], o["title"]) for o in options} == {(GMV, "GMV"), (OTHER, "gmv")}
+    assert {(o["key"], o["title"]) for o in options} == {(GMV, titles[0]), (OTHER, titles[1])}
     assert not any("plan_summary" in f for f in frames)
     cli = cli_query(warehouse[0], question)
     result = cli("search_knowledge", query=question, zones=["C"], top_k=1)["structuredContent"]
     (group,) = result["ambiguity_candidates"]
-    assert {c["display_name"] for c in group["candidates"]} == {"GMV", "gmv"}
+    assert {c["display_name"] for c in group["candidates"]} == set(titles)
     assert cli("validate_sql", sql=SELECT, dialect="Doris")["isError"]
     assert calls == []
 

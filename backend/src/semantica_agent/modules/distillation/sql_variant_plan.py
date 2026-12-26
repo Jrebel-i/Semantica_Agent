@@ -700,75 +700,79 @@ def _candidate(claim, sections, overrides):
     return VariantCandidate(claim, evidence, False, explicit_grain_invalid=explicit_grain_invalid)
 
 
-def _sibling_row(peer, rows):
-    kind = peer.statement.statement_type
-    if kind not in ("filter", "definition", "boundary"):
-        return None
-    text = peer.statement.assertion.strip()
+def _sibling_row(peer, rows, index):
+    rule = peer.statement
+    dimension = rule.statement_type != "filter"
+    text = rule.assertion.strip()
     cells = _cells(text)
-    if kind == "filter" and not (cells or contains_sql_predicate_or_expression(text)):
+    if not dimension and not (cells or contains_sql_predicate_or_expression(text)):
         return None
     value = text.strip("`")
     anchors = {s.start_line for s in peer.spans() if s.start_line == s.end_line}
-    matches = [
-        row
-        for row in rows
-        if bool(row.dimension) == (kind != "filter")
-        and (
-            row.filter_kind not in ("exploratory", "example")
-            or row.line in anchors
-            or row.cells == cells
+    # Prefer any single-line anchor, then document order among equivalent rows.
+    for lines in (anchors, (None,)):
+        positions = (
+            index[dimension, line, key]
+            for line in lines
+            for key in (tuple(cells), value)
+            if (dimension, line, key) in index
         )
-        and (
-            row.cells == cells
-            or row.predicate == value
-            or (row.line in anchors and value in row.notes)
-        )
-    ]
-    if matches:
-        return next((row for row in matches if row.line in anchors), matches[0])
-    if kind == "filter":
-        return _filter_row(0, [], cells or [text.strip("`")])
-    return _dimension_row(0, [], cells)
+        if (match := min(positions, default=None)) is not None:
+            return rows[match]
+    return _dimension_row(0, [], cells) if dimension else _filter_row(0, [], cells or [value])
 
 
 def variant_siblings(claims, candidates, targets, rows):
-    for peer in claims:
-        row = _sibling_row(peer, rows)
-        if not row:
+    peers = [
+        c for c in claims if c.statement.statement_type in ("filter", "definition", "boundary")
+    ]
+    if not peers:
+        return
+    by_target = defaultdict(list)
+    for candidate in candidates:
+        by_target[candidate.claim.statement.target.casefold()].append(candidate)
+    index = {}
+    for position, row in enumerate(rows):
+        dimension, cells = bool(row.dimension), tuple(row.cells)
+        for key in (cells, row.predicate, *row.notes):
+            index.setdefault((dimension, row.line, key), position)
+        # Without an anchor a note cannot own a row, nor can a bare example predicate.
+        index.setdefault((dimension, None, cells), position)
+        if row.filter_kind not in ("exploratory", "example"):
+            index.setdefault((dimension, None, row.predicate), position)
+    for peer in peers:
+        if not (row := _sibling_row(peer, rows, index)):
             continue
         rule = peer.statement
         named = {rule.target.casefold(), rule.object.casefold()} & targets
-        owners = [
-            c for c in candidates if not named or c.claim.statement.target.casefold() in named
-        ]
         if len(named) > 1:
             owners = candidates if len(candidates) > 1 else []
+        else:
+            owners = list(by_target[named.pop()] if named else candidates)
         yield peer, row, owners
 
 
 def structured_evidence(claim):
-    key = semantic_fingerprint(claim.statement)
-    links = [
-        link
-        for row in claim.sources
-        for link in getattr(row, "rules", ())
-        if link.get("fingerprint") == key and "physical_evidence" in link
-    ]
-    if not links:
-        return None
-    return [
-        PhysicalEvidenceItem.model_validate(raw)
-        for link in links
-        for raw in link["physical_evidence"]
-    ]
+    key = items = None
+    for row in claim.sources:
+        for link in getattr(row, "rules", ()):
+            if "physical_evidence" not in link:
+                continue
+            if key is None:
+                key = semantic_fingerprint(claim.statement)
+            if link.get("fingerprint") == key:
+                if items is None:
+                    items = []
+                items.extend(
+                    PhysicalEvidenceItem.model_validate(v) for v in link["physical_evidence"]
+                )
+    return items
 
 
 def _structured_variants(formulas):
     candidates = []
-    for claim in formulas:
+    for claim, items in formulas:
         rule = claim.statement
-        items = structured_evidence(claim)
         if not items:
             continue
         item = items[0]
@@ -781,10 +785,11 @@ def _structured_variants(formulas):
             dimension_columns=item.dimensions,
         )
         candidate = VariantCandidate(claim, evidence, False)
-        candidate.ambiguous = any(
-            other.model_dump(exclude={"candidate_id"}) != item.model_dump(exclude={"candidate_id"})
-            for other in items[1:]
-        )
+        if len(items) > 1:
+            first = item.model_dump(exclude={"candidate_id"})
+            candidate.ambiguous = any(
+                other.model_dump(exclude={"candidate_id"}) != first for other in items[1:]
+            )
         spans = list(claim.spans())
         for f in item.filters:
             note = f.kind == "EXPLANATORY"
@@ -804,18 +809,19 @@ def document_variants(claims, text, lines, overrides, *, all_targets=None, exclu
     formulas = [c for c in claims if c.statement.statement_type == "formula"]
     if not formulas:
         return [], []
-    structured = [c for c in formulas if structured_evidence(c) is not None]
-    if structured:
-        historical = [c for c in claims if structured_evidence(c) is None]
-        prior, ambiguous = document_variants(
-            historical,
-            text,
-            lines,
-            overrides,
-            all_targets=all_targets,
-            excluded_spans=excluded_spans,
-        )
-        return [*_structured_variants(structured), *prior], ambiguous
+    # An explicit empty evidence list still opts out of legacy Markdown inference.
+    evidence = {id(c): structured_evidence(c) for c in formulas}
+    structured = []
+    if any(items is not None for items in evidence.values()):
+        structured = _structured_variants((c, evidence[id(c)]) for c in formulas)
+        claims = [
+            c
+            for c in claims
+            if (evidence[id(c)] if id(c) in evidence else structured_evidence(c)) is None
+        ]
+        formulas = [c for c in formulas if evidence[id(c)] is None]
+        if not formulas:
+            return structured, []
     sections = _sections(text)
     targets = {c.statement.target.casefold() for c in formulas} | set(all_targets or ())
     groups = _equivalent_formula_groups(formulas)
@@ -825,7 +831,7 @@ def document_variants(claims, text, lines, overrides, *, all_targets=None, exclu
             candidate.corroborating = others
             candidates.append(candidate)
     if not candidates:
-        return [], []
+        return structured, []
     primaries = [group[0] for group in groups]
     by_owner = {id(candidate.claim): candidate for candidate in candidates}
     for claim in claims:
@@ -892,7 +898,7 @@ def document_variants(claims, text, lines, overrides, *, all_targets=None, exclu
             ):
                 continue
             candidates[0].add_row(row, [span] if span is not None else [])
-    return candidates, ambiguous_peers
+    return [*structured, *candidates], ambiguous_peers
 
 
 def extract_sql_variant_evidence(
@@ -983,21 +989,32 @@ def variant_dataset(docs, before, admitted):
 
 
 def supported_dimensions(assets, model, dataset, fields):
+    if not fields:
+        return []
     scope = f"{model}.{dataset}"
-    bindings = [a for a in assets.values() if a.kind == "binding" and a.dataset == scope]
+    by_field = {}
+    count = {}
+    for asset in assets.values():
+        if asset.kind != "binding" or asset.dataset != scope:
+            continue
+        binding = asset.payload
+        ref = binding["concept_ref"]
+        count[ref] = count.get(ref, 0) + 1
+        keys = binding["fields"]
+        for key in keys:
+            by_field[key] = binding if len(keys) == 1 and key not in by_field else None
     result = []
     for name in fields:
-        choices = [a for a in bindings if f"{dataset}.{name}" in a.payload["fields"]]
-        if len(choices) != 1 or len(choices[0].payload["fields"]) != 1:
+        binding = by_field.get(f"{dataset}.{name}")
+        if binding is None:
             continue
-        binding = choices[0].payload
         ref = binding["concept_ref"]
         concept = assets.get(ref)
         if (
             concept
             and concept.kind == "concept"
             and concept.payload["ontology"] == binding["ontology"]
-            and sum(a.payload["concept_ref"] == ref for a in bindings) == 1
+            and count[ref] == 1
         ):
             result.append(ref)
     return result

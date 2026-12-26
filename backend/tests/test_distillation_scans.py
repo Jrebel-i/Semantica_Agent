@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 from sqlalchemy import select
 from test_chat_runs import BODY, events, setup
@@ -30,7 +30,9 @@ def test_explicit_owner_scan_withdrawal_and_replay(chat):
         reason="口径范围不明确",
         expected_definition="有效订单需已出票且非测试单",
     )
-    data(client.post(path + "/corrections", json=correction))
+    receipt = data(client.post(path + "/corrections", json=correction))
+    item = data(client.get(ROOT + "/correction/items/" + receipt["item_id"]))
+    submitted = datetime.fromisoformat(item["created_at"])
     url = ROOT + "/conversation/extract"
     payload = window()
     for extra in [
@@ -40,9 +42,14 @@ def test_explicit_owner_scan_withdrawal_and_replay(chat):
         dict(limit=101),
     ]:
         assert client.post(url, json=dict(payload, **extra)).status_code == 422
-    report = data(client.post(url, json=payload))
+    # The same correction belongs only to the window starting at its submission instant.
+    edges = [submitted.astimezone(timezone(timedelta(hours=h))).isoformat() for h in (8, -8)]
+    for edge in edges:
+        earlier = data(client.post(url, json=dict(payload, end=edge)))
+        assert earlier["scanned"] == earlier["queued"] == 0
+    report = data(client.post(url, json=dict(payload, start=edges[0])))
     assert report["queued"] == 1 and report["drafted"] == 0
-    retry = data(client.post(url, json=payload))
+    retry = data(client.post(url, json=dict(payload, start=edges[1])))
     assert retry["queued"] == 0 and retry["deduplicated"] == 1
     listing = data(client.get(ROOT + "/conversation/items"))
     assert listing["total"] == 1
@@ -66,23 +73,11 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
     client, _, factory, _ = warehouse
     from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
     from test_document_migration import _FakeDualModelClient
-    from test_document_snapshots import publish_version
+    from test_document_snapshots import publish_version, put_migration_models
 
     state = client.app.state
     state.zone_a_migration_client = _FakeDualModelClient()
-    data(
-        client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                base_url="https://litellm-gateway.internal.corp/v1",
-                api_key=PLAT_LITELLM_SECRET,
-                secret_action="replace",
-                default_distill_model="qwen-plus",
-                default_verify_model="qwen-max",
-                expected_version=1,
-            ),
-        )
-    )
+    data(put_migration_models(client, api_key=PLAT_LITELLM_SECRET))
     claim = "净销售额 net_sales_amt 按业务净额汇总。"
     publish_version(client, state.settings, "\n" + claim, "proj_dw")
     prepare_warehouse(warehouse)

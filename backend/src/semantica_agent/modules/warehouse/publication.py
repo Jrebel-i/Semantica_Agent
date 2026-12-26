@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -16,6 +16,8 @@ from semantica_agent.modules.projects.models import Project
 from .models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
 
 VERSION = "zone-b-v1"
+WITHOUT_EXPORTS = (defer(DtbPullBatch.raw_tables_json), defer(DtbPullBatch.raw_tasks_json))
+BATCH_SUMMARY = (*WITHOUT_EXPORTS, defer(DtbPullBatch.manifest_json))
 
 
 def lock_project(session: Session, project_id: str) -> None:
@@ -32,16 +34,19 @@ def lock_project(session: Session, project_id: str) -> None:
         )
 
 
-def latest_success(session: Session, project_id: str) -> DtbPullBatch | None:
+def latest_success(
+    session: Session, project_id: str, *, summary: bool = False
+) -> DtbPullBatch | None:
     return session.scalar(
         select(DtbPullBatch)
+        .options(*(BATCH_SUMMARY if summary else WITHOUT_EXPORTS))
         .where(DtbPullBatch.project_id == project_id, DtbPullBatch.status == "succeeded")
         .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
         .limit(1)
     )
 
 
-def _sha(text: str) -> str:
+def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -55,22 +60,23 @@ def _entry(row: ZoneBTableSnapshot) -> dict:
         "etl_ast_hash": row.etl_ast_hash,
         "lineage_collected": row.lineage_collected,
         "query_policy": row.query_policy,
-        "b1_sha256": _sha(row.b1_ossie_yaml),
-        "b2_sha256": _sha(row.b2_lineage_json),
-        "b3_sha256": _sha(row.b3_etl_sql),
+        "b1_sha256": text_sha256(row.b1_ossie_yaml),
+        "b2_sha256": text_sha256(row.b2_lineage_json),
+        "b3_sha256": text_sha256(row.b3_etl_sql),
         "cross_table_candidates": json.loads(row.cross_table_candidates_json),
     }
 
 
 def manifest_for(batch: DtbPullBatch, tables: list[ZoneBTableSnapshot]) -> dict:
-    entries = [_entry(row) for row in sorted(tables, key=lambda row: row.table_fqn)]
+    ordered = sorted(tables, key=lambda row: row.table_fqn)
+    entries = [_entry(row) for row in ordered]
     if [e["table_fqn"] for e in entries] != json.loads(batch.table_fqns_json):
         raise ValueError("Incomplete table set")
     if any(
         row.batch_id != batch.batch_id
         or row.project_id != batch.project_id
-        or row.b1_sha256 != _sha(row.b1_ossie_yaml)
-        for row in tables
+        or row.b1_sha256 != entry["b1_sha256"]
+        for row, entry in zip(ordered, entries, strict=True)
     ):
         raise ValueError("Inconsistent table provenance")
     return {
@@ -86,6 +92,22 @@ def manifest_for(batch: DtbPullBatch, tables: list[ZoneBTableSnapshot]) -> dict:
     }
 
 
+def scope_reset_since(session: Session, baseline: DtbPullBatch) -> bool:
+    # A random ID breaks ordering ties but cannot establish which scope came first.
+    return (
+        session.scalar(
+            select(DtbPullBatch.batch_id)
+            .filter_by(project_id=baseline.project_id, status="succeeded", scope_changed=True)
+            .where(
+                DtbPullBatch.created_at >= baseline.created_at,
+                DtbPullBatch.batch_id != baseline.batch_id,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def _published_baseline(session: Session, batch: DtbPullBatch) -> DtbPullBatch | None:
     from semantica_agent.modules.builds.models import Build, CurrentRelease
 
@@ -97,9 +119,9 @@ def _published_baseline(session: Session, batch: DtbPullBatch) -> DtbPullBatch |
             Build.project_id == batch.project_id, Build.release_id == pointer.release_id
         )
     )
-    if not build or not build.b_version or _sha(build.manifest) != build.published_digest:
+    if not build or not build.b_version or text_sha256(build.manifest) != build.published_digest:
         raise ValueError("Invalid release baseline")
-    baseline = session.get(DtbPullBatch, build.b_version)
+    baseline = session.get(DtbPullBatch, build.b_version, options=WITHOUT_EXPORTS)
     if (
         not baseline
         or baseline.project_id != batch.project_id
@@ -108,16 +130,7 @@ def _published_baseline(session: Session, batch: DtbPullBatch) -> DtbPullBatch |
         or baseline.manifest_sha256 != json.loads(build.manifest)["manifest_sha256"]
     ):
         raise ValueError("Invalid published warehouse snapshot")
-    if baseline.scope_hash != batch.scope_hash or session.scalar(
-        select(DtbPullBatch.batch_id)
-        .where(
-            DtbPullBatch.project_id == batch.project_id,
-            DtbPullBatch.created_at > baseline.created_at,
-            DtbPullBatch.scope_changed.is_(True),
-            DtbPullBatch.status == "succeeded",
-        )
-        .limit(1)
-    ):
+    if baseline.scope_hash != batch.scope_hash or scope_reset_since(session, baseline):
         return None
     return baseline
 
@@ -142,6 +155,7 @@ def stage(
         and previous.scope_hash == batch.scope_hash
         and previous.manifest_json
         and not batch.scope_changed
+        and (published or not scope_reset_since(session, previous))
     ):
         old = json.loads(previous.manifest_json)
         if (
@@ -163,10 +177,9 @@ def stage(
     )
     batch.changed_table_count = len(changed)
     if len(removed) > limit:
-        raise AppError(
-            status_code=409,
-            code="DELETION_LIMIT_EXCEEDED",
-            message=f"删除候选 {len(removed)} 张，超过上限 {limit}，请复核来源后重拉",
+        raise AppError.conflict(
+            "DELETION_LIMIT_EXCEEDED",
+            f"删除候选 {len(removed)} 张，超过上限 {limit}，请复核来源后重拉",
         )
     batch.deletion_inference_allowed = comparable
     batch.changes_json = json.dumps({"changed": changed, "removed": removed})
@@ -185,7 +198,7 @@ def check_delivery(
 ) -> str:
     from .snapshot_store import digest, verify
 
-    latest = latest_success(session, batch.project_id)
+    latest = latest_success(session, batch.project_id, summary=True)
     if (
         not latest
         or latest.batch_id != batch.batch_id
@@ -194,9 +207,7 @@ def check_delivery(
         or config.scope_hash != batch.scope_hash
         or config.approved_scope_hash != config.scope_hash
     ):
-        raise AppError(
-            status_code=409, code="SNAPSHOT_STALE", message="请核对最新完整批次及其授权范围"
-        )
+        raise AppError.conflict("SNAPSHOT_STALE", "请核对最新完整批次及其授权范围")
     tables = list(
         session.scalars(
             select(ZoneBTableSnapshot).where(
@@ -211,13 +222,9 @@ def check_delivery(
             raise ValueError("Manifest mismatch")
         verify(root, manifest, tables)
     except FileNotFoundError as exc:
-        raise AppError(
-            status_code=409, code="SNAPSHOT_NOT_DELIVERED", message="只读快照尚未交付"
-        ) from exc
+        raise AppError.conflict("SNAPSHOT_NOT_DELIVERED", "只读快照尚未交付") from exc
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        raise AppError(
-            status_code=409, code="SNAPSHOT_INVALID", message="只读快照与清单不符"
-        ) from exc
+        raise AppError.conflict("SNAPSHOT_INVALID", "只读快照与清单不符") from exc
     return batch.manifest_sha256
 
 
@@ -231,7 +238,7 @@ def enqueue_verified(
 ) -> None:
     from .snapshot_store import digest
 
-    latest = latest_success(session, batch.project_id)
+    latest = latest_success(session, batch.project_id, summary=True)
     if (
         not latest
         or latest.batch_id != batch.batch_id
@@ -242,9 +249,7 @@ def enqueue_verified(
         or not batch.manifest_json
         or digest(json.loads(batch.manifest_json)) != verified
     ):
-        raise AppError(
-            status_code=409, code="SNAPSHOT_STALE", message="核验期间批次或授权范围已变化"
-        )
+        raise AppError.conflict("SNAPSHOT_STALE", "核验期间批次或授权范围已变化")
     if batch.build_job_id:
         return
     batch.build_job_id = f"job_{uuid4().hex[:12]}"

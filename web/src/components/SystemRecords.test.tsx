@@ -1,0 +1,79 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse } from '../test/httpFixtures';
+import { SystemEventsPanel } from './SystemEventsPanel';
+import { SystemJobsPanel } from './SystemJobsPanel';
+
+const ok = (data: unknown) => jsonResponse({ code: 'OK', request_id: 'req-records', data });
+const page = (items: unknown[], page = 1) => ok({ items, page, page_size: 5, total: 6, total_pages: 2 });
+
+describe.each([
+  { name: 'event', Panel: SystemEventsPanel },
+  { name: 'job', Panel: SystemJobsPanel },
+])('$name list and detail', ({ name, Panel }) => {
+  const row = (id: string, project_id = 'air') => name === 'event'
+    ? { project_id, id, title: id, category: 'note', severity: 'info', detail: '说明' }
+    : { project_id, job_id: id, kind: 'system.noop', state: 'succeeded', dedupe_key: 'dedupe' };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('checks every project and identifier match, including a failed read followed by retry', async () => {
+    for (let mismatch = 0; mismatch < 4; mismatch++) {
+      const fetch = vi.fn()
+        .mockResolvedValueOnce(page([row('first'), row('other', 'elsewhere')]))
+        .mockResolvedValueOnce(page([row('first')]))
+        .mockResolvedValueOnce(ok(row(mismatch & 1 ? 'other' : 'first', mismatch & 2 ? 'elsewhere' : 'air')))
+        .mockResolvedValueOnce(ok(row('first')));
+      vi.stubGlobal('fetch', fetch);
+      const view = render(<Panel projectId="air" />);
+      expect(await screen.findByRole('alert')).toHaveTextContent('req-records');
+      expect(screen.queryByText('first')).toBeNull();
+      fireEvent.click(screen.getByText('重试'));
+      fireEvent.click(await screen.findByText('first'));
+      if (mismatch) {
+        expect(await screen.findByRole('alert')).toHaveTextContent('req-records');
+        expect(screen.queryByTestId(name + '-detail-card')).toBeNull();
+        fireEvent.click(screen.getByText('重试'));
+      }
+      expect(await screen.findByTestId(name + '-detail-card')).toHaveTextContent('first');
+      expect(fetch).toHaveBeenCalledTimes(mismatch ? 4 : 3);
+      view.unmount();
+    }
+  });
+
+  it('keeps the latest page, selection, focus and scroll when old reads complete late', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    for (const status of [200, 401, 403]) {
+      let finish!: (response: Response) => void;
+      const waiting = new Promise<Response>(resolve => { finish = resolve; });
+      const denied = vi.fn();
+      const fetch = vi.fn().mockResolvedValueOnce(page([row('first')]))
+        .mockResolvedValueOnce(page([row('second'), row('third')], 2))
+        .mockReturnValueOnce(waiting).mockResolvedValueOnce(ok(row('third')));
+      vi.stubGlobal('fetch', fetch);
+      const view = render(<Panel projectId="air" onUnauthorized={denied} />);
+      fireEvent.click(await screen.findByText('下一页'));
+      const button = (await screen.findByText('second')).closest('button')!;
+      const list = screen.getByTestId(name + 's-list-scroll');
+      list.scrollTop = 72;
+      fireEvent.click(button);
+      const back = screen.getByText(/返回.*列表/).closest('button')!;
+      expect(back).toHaveFocus();
+      list.scrollTop = 0;
+      fireEvent.click(back);
+      expect(button).toHaveFocus();
+      expect(list.scrollTop).toBe(72);
+      fireEvent.click(screen.getByText('third'));
+      const detail = await screen.findByTestId(name + '-detail-card');
+      await act(async () => {
+        finish(status === 200 ? ok(row('second')) : jsonResponse({ code: 'DENIED' }, status));
+        await waiting;
+      });
+      expect(detail).toBeInTheDocument();
+      expect(detail).toHaveTextContent('third');
+      expect(denied).not.toHaveBeenCalled();
+      expect(screen.getByText('下一页').closest('button')).toBeDisabled();
+      expect(fetch.mock.calls[2][1].signal.aborted).toBe(true);
+      view.unmount();
+    }
+  });
+});

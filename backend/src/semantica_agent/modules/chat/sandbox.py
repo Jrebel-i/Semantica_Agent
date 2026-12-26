@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import subprocess
 from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -200,44 +202,78 @@ class PodSandbox:
         if args[0] == "get":
             return json.loads(result.stdout)
 
-    def analysis_pipe(self, name, header, stream):
-        from .analysis_pod import analysis_pipe
-
-        return analysis_pipe(self, name, header, stream)
-
-    def _execute(self, name: str, payload: dict, *, stage: bool = False) -> Iterator[dict]:
+    @contextmanager
+    def _pipe(self, name, script, timeout, *, stage=False):
+        container = "inputs" if stage else "pi"
+        cmd = [*self.command, "exec", "-i", name, "-c", container, "--", "python", "-I", script]
+        if stage:
+            cmd.append("stage")
         with subprocess.Popen(
-            [
-                *self.command,
-                "exec",
-                "-i",
-                name,
-                "-c",
-                "inputs" if stage else "pi",
-                "--",
-                "python",
-                "-I",
-                "/opt/pi_runner.py",
-                *(["stage"] if stage else []),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         ) as process:
-            timer = Timer(600, process.kill)
+            timer = Timer(timeout, process.kill)
             timer.start()
             try:
-                process.stdin.write(json.dumps(payload).encode() + b"\n")
-                process.stdin.close()
-                while line := process.stdout.readline(1 << 20):
-                    if not line.endswith(b"\n"):
-                        raise RuntimeError
-                    yield json.loads(line)
+                yield process
                 if process.wait(timeout=5) != 0:
                     raise RuntimeError
             finally:
                 timer.cancel()
                 process.kill()
+
+    def _execute(self, name: str, payload: dict, *, stage: bool = False) -> Iterator[dict]:
+        with self._pipe(name, "/opt/pi_runner.py", 600, stage=stage) as process:
+            process.stdin.write(json.dumps(payload).encode() + b"\n")
+            process.stdin.close()
+            while line := process.stdout.readline(1 << 20):
+                if not line.endswith(b"\n"):
+                    raise RuntimeError
+                yield json.loads(line)
+
+    def analysis_pipe(self, name, header, stream):
+        with self._pipe(name, "/opt/analyze_result.py", 300) as process:
+            process.stdin.write(json.dumps(header).encode() + b"\n")
+            shutil.copyfileobj(stream, process.stdin, 65536)
+            process.stdin.close()
+            payload = process.stdout.read(1 << 20)
+            if len(payload) >= 1 << 20:
+                raise RuntimeError
+        return json.loads(payload)
+
+    def _check_policy(self):
+        (policy,) = self._call("get", "networkpolicies", "-o", "json")["items"]
+        if policy["spec"] != network_policy(self.app_namespace)["spec"]:
+            raise RuntimeError
+
+    @contextmanager
+    def _pod(self, manifest):
+        name = manifest["metadata"]["name"]
+        attempt = uuid4().hex
+        manifest["metadata"]["annotations"] = {"semantica.io/attempt": attempt}
+        try:
+            self._call("create", "-f", "-", body=manifest)
+        except Exception:
+            # A timeout can follow a committed create. Only reap our own attempt.
+            pod = self._call("get", "pod", name, "-o", "json")
+            if pod["metadata"].get("annotations", {}).get("semantica.io/attempt") == attempt:
+                self._delete(name)
+            raise
+        try:
+            self._call("wait", "--for=condition=Ready", "pod/" + name, "--timeout=60s")
+            yield
+        finally:
+            self._delete(name)
+
+    def run_analysis(self, attempt, header, stream, authorize):
+        image = authorize()
+        if not image:
+            raise RuntimeError
+        self._check_policy()
+        name = _name(attempt)
+        with self._pod(_manifest(name, image)):
+            if authorize() != image:
+                raise RuntimeError
+            return self.analysis_pipe(name, header, stream)
 
     def _delete(self, name: str):
         self._call("delete", "pod", name, "--ignore-not-found", "--wait=false")
@@ -281,7 +317,6 @@ class PodSandbox:
             if request.run_id in self._active:
                 raise RuntimeError("Duplicate sandbox run")
             self._active[request.run_id] = stopped
-        created = False
         try:
             if (
                 not request.mcp_token
@@ -292,8 +327,8 @@ class PodSandbox:
                 or self.admit(request) is not True
             ):
                 raise RuntimeError
-            (policy,) = self._call("get", "networkpolicies", "-o", "json")["items"]
-            if policy["spec"] != network_policy(self.app_namespace)["spec"] or stopped.is_set():
+            self._check_policy()
+            if stopped.is_set():
                 raise RuntimeError
             image = self.settings.resolve(request.agent_runner, request.runner_build)
             if request.agent_runner == "pi" and request.runner_build is None:
@@ -311,77 +346,76 @@ class PodSandbox:
                         raise RuntimeError
                 digest = context_sha256(request.attachments, request.skills)
                 _mount_inputs(manifest["spec"])
-            attempt = uuid4().hex
-            manifest["metadata"]["annotations"] = {"semantica.io/attempt": attempt}
-            try:
-                self._call("create", "-f", "-", body=manifest)
-            except Exception:
-                pod = self._call("get", "pod", name, "-o", "json")
-                created = (
-                    pod["metadata"].get("annotations", {}).get("semantica.io/attempt") == attempt
-                )
-                raise
-            created = True
-            self._call("wait", "--for=condition=Ready", "pod/" + name, "--timeout=60s")
-            if stopped.is_set():
-                raise RuntimeError
-            if digest:
-                if self.admit(request) is not True or list(
-                    self._execute(name, inputs, stage=True)
-                ) != [{"staged": digest}]:
-                    raise RuntimeError
+            with self._pod(manifest):
                 if stopped.is_set():
                     raise RuntimeError
-            yield {"type": "ready"}
-            if stopped.is_set():
-                raise RuntimeError
-            evidence = yield {"type": "search"}
-            if (
-                stopped.is_set()
-                or not isinstance(evidence, dict)
-                or self.admit(request) is not True
-            ):
-                raise RuntimeError
-            payload = {
-                "base_url": f"https://semantica-model-proxy.{self.app_namespace}.svc"
-                f"/internal/chat/projects/{request.project_id}/runs/{request.run_id}/model/v1",
-                "token": request.model_token,
-                "model": request.model_id,
-                "protocol_family": (request.runner_build or {}).get("protocol_family", "pi_rpc"),
-                "question": request.question,
-                "evidence": evidence,
-            }
-            if digest:
-                payload["context_sha256"] = digest
-                payload["attachments"] = [
-                    {k: v for k, v in a.items() if k != "content_b64"} for a in request.attachments
-                ]
-                payload["skills"] = [{**s, "files": list(s["files"])} for s in request.skills]
-            records = self._execute(name, payload)
-            for event in _frames(events(records), request, bool(evidence.get("b_zone_tables"))):
+                if digest:
+                    if self.admit(request) is not True or list(
+                        self._execute(name, inputs, stage=True)
+                    ) != [{"staged": digest}]:
+                        raise RuntimeError
+                    if stopped.is_set():
+                        raise RuntimeError
+                yield {"type": "ready"}
                 if stopped.is_set():
                     raise RuntimeError
-                yield event
+                evidence = yield {"type": "search"}
+                if (
+                    stopped.is_set()
+                    or not isinstance(evidence, dict)
+                    or self.admit(request) is not True
+                ):
+                    raise RuntimeError
+                payload = {
+                    "base_url": f"https://semantica-model-proxy.{self.app_namespace}.svc"
+                    f"/internal/chat/projects/{request.project_id}/runs/{request.run_id}/model/v1",
+                    "token": request.model_token,
+                    "model": request.model_id,
+                    "protocol_family": (request.runner_build or {}).get(
+                        "protocol_family", "pi_rpc"
+                    ),
+                    "question": request.question,
+                    "evidence": evidence,
+                }
+                if digest:
+                    payload["context_sha256"] = digest
+                    payload["attachments"] = [
+                        {k: v for k, v in a.items() if k != "content_b64"}
+                        for a in request.attachments
+                    ]
+                    payload["skills"] = [{**s, "files": list(s["files"])} for s in request.skills]
+                records = self._execute(name, payload)
+                for event in _frames(events(records), request, bool(evidence.get("b_zone_tables"))):
+                    if stopped.is_set():
+                        raise RuntimeError
+                    yield event
         except Exception:
             raise RuntimeError("Sandbox unavailable or interrupted") from None
         finally:
-            try:
-                if created:
-                    self._delete(name)
-            finally:
-                with self._lock:
-                    del self._active[request.run_id]
+            with self._lock:
+                del self._active[request.run_id]
         if stopped.is_set():
             raise RuntimeError("Sandbox interrupted")
         yield {"type": "completed"}
+
+
+def current_build(db, catalog, agent_id, *, lock=False):
+    """A runner must be ready and its exact build must be deployed."""
+    from semantica_agent.modules.operations.models import AgentRunner
+    from semantica_agent.modules.operations.runners import _is_runner_selectable, active_build
+
+    runner = db.get(AgentRunner, agent_id, with_for_update=lock)
+    if runner and catalog and _is_runner_selectable(runner):
+        build = active_build(runner)
+        if image := catalog.resolve(agent_id, build):
+            return build, image
+    return None, None
 
 
 def for_gateway(
     engine, *, context: str, namespace: str, app_namespace: str, image: str, runner_images=()
 ) -> PodSandbox:
     from semantica_agent.db.engine import create_session_factory
-    from semantica_agent.modules.operations.models import AgentRunner
-    from semantica_agent.modules.operations.runners import _is_runner_selectable, active_build
 
     from .grants import verify
 
@@ -396,15 +430,11 @@ def for_gateway(
                     request.attachments, request.skills
                 ):
                     return False
-            runner = db.get(AgentRunner, request.agent_runner)
-            if not runner or not _is_runner_selectable(runner):
-                return False
-            build = active_build(runner)
-            resolved = runtime.settings.resolve(request.agent_runner, build)
+            build, resolved = current_build(db, runtime.settings, request.agent_runner)
             return (
-                run.agent_runner == request.agent_runner
+                bool(resolved)
+                and run.agent_runner == request.agent_runner
                 and run.runner_build == request.runner_build
-                and bool(resolved)
                 and (
                     build == request.runner_build
                     or (request.runner_build is None and resolved == image)
@@ -437,7 +467,11 @@ def for_gateway(
 def _frames(parts: Iterator[dict], request: SandboxRequest, physical: bool) -> Iterator[dict]:
     """Hold partial delimiters and grants across arbitrary RPC chunk boundaries."""
     marker = "<sql>"
-    secrets = (request.model_token, request.mcp_token)
+    model, mcp = request.model_token, request.mcp_token
+    prefixes = {}
+    for value in (model, mcp, marker):
+        for i in range(1, len(value)):
+            prefixes.setdefault(value[i - 1], []).append(value[:i])
     pending = ""
     sql = False
     length = 0
@@ -448,30 +482,25 @@ def _frames(parts: Iterator[dict], request: SandboxRequest, physical: bool) -> I
         pending += part["text"]
         if sql:
             continue
-        if any(secret in pending for secret in secrets):
+        if model in pending or mcp in pending:
             raise RuntimeError
         if marker in pending:
             if not physical:
                 raise RuntimeError
             text, pending = pending.split(marker, 1)
             sql = True
-        else:
-            keep = max(
-                (
-                    k
-                    for value in (*secrets, marker)
-                    for k in range(1, min(len(pending) + 1, len(value)))
-                    if pending.endswith(value[:k])
-                ),
-                default=0,
-            )
+        elif tails := prefixes.get(pending[-1:]):
+            # A partial delimiter or grant must end with this chunk's final character.
+            keep = max((len(t) for t in tails if pending.endswith(t)), default=0)
             end = len(pending) - keep
             text, pending = pending[:end], pending[end:]
+        else:
+            text, pending = pending, ""
         if text:
             yield {"type": "text", "text": text}
     if sql:
         candidate, closing, tail = pending.partition("</sql>")
-        if not closing or tail.strip() or any(secret in candidate for secret in secrets):
+        if not closing or tail.strip() or model in candidate or mcp in candidate:
             raise RuntimeError
         yield {"type": "sql", "sql": candidate}
     elif pending:

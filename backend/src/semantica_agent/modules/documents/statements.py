@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from functools import cached_property, lru_cache
 
 STATEMENT_ROLES = {
     "definition": "primary_def",
@@ -325,6 +326,14 @@ def _is_observed_sql_predicate(cell: str) -> bool:
 
 
 def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str]]:
+    return _distribution_tokens(text, _restricted_observation)
+
+
+def _restricted_observation(value):
+    return narrative_restricted(value, statement_type="skip", _check_table=False)
+
+
+def _distribution_tokens(text, check_cell):
     normalized = unicodedata.normalize("NFKC", text)
     rows = [
         {"line_no": index, "text": line} for index, line in enumerate(normalized.splitlines(), 1)
@@ -342,11 +351,7 @@ def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str
             return False, frozenset()
         numeric_columns = _distribution_columns(headers)
         if any(
-            narrative_restricted(
-                _DIST_UNIT_SUFFIX.sub("", h) if col in numeric_columns else h,
-                statement_type="skip",
-                _check_table=False,
-            )
+            check_cell(_DIST_UNIT_SUFFIX.sub("", h) if col in numeric_columns else h)
             for col, h in enumerate(headers)
         ):
             return False, frozenset()
@@ -373,35 +378,72 @@ def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str
                 elif col in filter_value_columns:
                     if not _is_observed_sql_predicate(val):
                         return False, frozenset()
-                elif narrative_restricted(val, statement_type="skip", _check_table=False):
+                elif check_cell(val):
                     return False, frozenset()
     return True, frozenset(allowed_tokens)
 
 
-def observed_distribution_for_span(
-    lines: list[dict], start_line: int, end_line: int
-) -> tuple[bool, frozenset[str]]:
-    if not (1 <= start_line <= end_line <= len(lines)):
-        return False, frozenset()
-    original = "\n".join(row["text"] for row in lines[start_line - 1 : end_line])
-    nonempty = [i for i in range(start_line, end_line + 1) if lines[i - 1]["text"].strip()]
-    if not nonempty:
-        return False, frozenset()
-    for table in _observed_distribution_tables(lines):
+class MarkdownTables:
+    """Index one immutable document locally. Keep general headers distinct from two-column hints."""
+
+    def __init__(self, lines: list[dict]):
+        self.lines = lines
+
+    @cached_property
+    def headers(self) -> dict[int, str]:
+        headers = {}
+        current = None
+        for i, row in enumerate(self.lines):
+            text = row["text"]
+            if "|" not in text:
+                current = None
+                continue
+            if current is not None:
+                headers[i + 1] = current
+            if i and _MD_TABLE_SEP_RE.match(text):
+                previous = self.lines[i - 1]["text"]
+                current = previous if "|" in previous else None
+        return headers
+
+    @cached_property
+    def _distributions(self):
+        # The scanner advances beyond each complete table, so their row sets are disjoint.
+        return {
+            n: table
+            for table in _observed_distribution_tables(self.lines)
+            for n in range(max(1, table["start_line"]), min(table["end_line"], len(self.lines)) + 1)
+        }
+
+    @cached_property
+    def _check_cell(self):
+        # Cells may contain source text. Keep reuse local to one document.
+        return lru_cache(maxsize=128)(_restricted_observation)
+
+    def observed(self, start_line: int, end_line: int) -> tuple[bool, frozenset[str]]:
+        lines = self.lines
+        if not 1 <= start_line <= end_line <= len(lines):
+            return False, frozenset()
+        nonempty = [i for i in range(start_line, end_line + 1) if lines[i - 1]["text"].strip()]
+        if not nonempty or not (table := self._distributions.get(nonempty[0])):
+            return False, frozenset()
         data_start = table["start_line"] + 2
         if data_start <= nonempty[0] and nonempty[-1] <= table["end_line"]:
             header = lines[table["start_line"] - 1]["text"]
             sep = lines[table["start_line"]]["text"]
             body = "\n".join(lines[i - 1]["text"] for i in nonempty)
-            return extract_observed_distribution_tokens(f"{header}\n{sep}\n{body}")
-        if start_line == table["start_line"] and end_line <= table["end_line"]:
-            if end_line >= data_start:
-                return extract_observed_distribution_tokens(original)
-            full_table = "\n".join(
-                lines[i - 1]["text"] for i in range(table["start_line"], table["end_line"] + 1)
-            )
-            return extract_observed_distribution_tokens(full_table)
-    return False, frozenset()
+            text = f"{header}\n{sep}\n{body}"
+        elif start_line == table["start_line"] and end_line <= table["end_line"]:
+            stop = end_line if end_line >= data_start else table["end_line"]
+            text = "\n".join(row["text"] for row in lines[start_line - 1 : stop])
+        else:
+            return False, frozenset()
+        return _distribution_tokens(text, self._check_cell)
+
+
+def observed_distribution_for_span(
+    lines: list[dict], start_line: int, end_line: int
+) -> tuple[bool, frozenset[str]]:
+    return MarkdownTables(lines).observed(start_line, end_line)
 
 
 def is_observed_distribution_header(text: str) -> bool:
@@ -748,53 +790,39 @@ def table_cells(text: str, *, strict: bool = False) -> list[str]:
     raw = text.strip()
     if strict and ("\n" in raw or "\r" in raw):
         return []
-    framed_start = raw.startswith("|")
-    if framed_start:
-        raw = raw[1:]
-    cells: list[str] = []
-    buf: list[str] = []
-    escaped = False
-    code_ticks = 0
-    i = 0
-    while i < len(raw):
-        ch = raw[i]
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            i += 1
+    framed = raw.startswith("|")
+    raw = raw.removeprefix("|")
+    if "\\" not in raw and "`" not in raw:
+        if strict and framed != raw.endswith("|"):
+            return []
+        return [cell.strip() for cell in raw.removesuffix("|").split("|")]
+
+    cells = []
+    start = pos = ticks = 0
+    length = len(raw)
+    while pos < length:
+        char = raw[pos]
+        if char == "\\" and not ticks:
+            pos += 2  # The escaped character cannot open a code span or end a cell.
             continue
-        if ch == "\\" and code_ticks == 0:
-            if i + 1 < len(raw) and raw[i + 1] == "|":
-                buf.append("\\|")
-                i += 2
-                continue
-            buf.append(ch)
-            escaped = True
-            i += 1
+        if char == "`":
+            run = pos
+            while pos < length and raw[pos] == "`":
+                pos += 1
+            if not ticks:
+                ticks = pos - run
+            elif ticks == pos - run:
+                ticks = 0
             continue
-        if ch == "`":
-            run = 1
-            while i + run < len(raw) and raw[i + run] == "`":
-                run += 1
-            if code_ticks == 0:
-                code_ticks = run
-            elif code_ticks == run:
-                code_ticks = 0
-            buf.append("`" * run)
-            i += run
-            continue
-        if ch == "|" and code_ticks == 0:
-            cells.append("".join(buf).strip())
-            if i == len(raw) - 1:
-                return [] if strict and not framed_start else cells
-            buf = []
-            i += 1
-            continue
-        buf.append(ch)
-        i += 1
-    if strict and (code_ticks or escaped or framed_start):
+        if char == "|" and not ticks:
+            cells.append(raw[start:pos].strip())
+            start = pos + 1
+            if start == length:
+                return [] if strict and not framed else cells
+        pos += 1
+    if strict and (ticks or pos > length or framed):
         return []
-    cells.append("".join(buf).strip())
+    cells.append(raw[start:].strip())
     return cells
 
 
@@ -943,7 +971,7 @@ def _unwrap_cell_label(cell: str) -> str:
 
 def _strip_subject_cell(original: str, term: str | None) -> str:
     """Exclude an exact compound subject cell label already preserved in normalized_term."""
-    if not term or "\n" in original.strip():
+    if not term or "|" not in original or "\n" in original.strip():
         return original
     cells = _table_cells(original, strict=True)
     if len(cells) < 2:
@@ -1232,7 +1260,7 @@ def _balanced_sql_delimiters(text: str) -> bool:
 _SQL_WHERE_PREFIX = "SELECT 1 WHERE "
 
 
-def _validated_filter_ast(value: str, *, allow_root_case: bool = False):
+def _validated_filter_ast(value: str, *, allow_root_case: bool = False, wave3: bool = False):
     import sqlglot
     from sqlglot import exp
 
@@ -1257,14 +1285,20 @@ def _validated_filter_ast(value: str, *, allow_root_case: bool = False):
         return None
     try:
         parsed = sqlglot.parse(_SQL_WHERE_PREFIX + stripped, read="mysql")
-    except (sqlglot.errors.SqlglotError, RecursionError):
+    except (sqlglot.errors.SqlglotError, RecursionError) as error:
+        if wave3 and not isinstance(error, sqlglot.errors.ParseError):
+            raise
         return None
     if len(parsed) != 1 or not isinstance(parsed[0], exp.Select):
         return None
     where = parsed[0].args.get("where")
     if not isinstance(where, exp.Where) or where.this is None:
         return None
-    if any(value for key, value in parsed[0].args.items() if key not in {"expressions", "where"}):
+    if wave3:
+        clauses = ("from_", "joins", "group", "having", "order", "limit", "offset", "with_")
+        if any(parsed[0].args.get(clause) for clause in clauses):
+            return None
+    elif any(value for key, value in parsed[0].args.items() if key not in {"expressions", "where"}):
         return None
     root = where.this
     while isinstance(root, exp.Paren):
@@ -1289,8 +1323,13 @@ def _validated_filter_ast(value: str, *, allow_root_case: bool = False):
         ),
     ):
         return None
-    for node in parsed[0].walk():
-        if node.comments or (
+    # Frozen Wave 3 requests used only the WHERE subtree and fewer functions.
+    expression = where.this if wave3 else parsed[0]
+    functions = (exp.Case, exp.If, exp.StrToTime, exp.TimestampTrunc, exp.DateTrunc)
+    if not wave3:
+        functions += (exp.And, exp.Or)
+    for node in expression.walk():
+        if (not wave3 and node.comments) or (
             node is not parsed[0]
             and isinstance(node, (exp.Subquery, exp.Query, exp.Command, exp.Window))
         ):
@@ -1309,18 +1348,7 @@ def _validated_filter_ast(value: str, *, allow_root_case: bool = False):
             if isinstance(node, exp.Anonymous):
                 if node.name.casefold() not in _SQL_PREDICATE_ALLOWED_FUNC_NAMES:
                     return None
-            elif not isinstance(
-                node,
-                (
-                    exp.And,
-                    exp.Or,
-                    exp.Case,
-                    exp.If,
-                    exp.StrToTime,
-                    exp.TimestampTrunc,
-                    exp.DateTrunc,
-                ),
-            ):
+            elif not isinstance(node, functions):
                 return None
     return root
 
@@ -1528,7 +1556,7 @@ def exploratory_row_abbreviation(predicate: str, type_label: str) -> str | None:
     return exploratory_filter_abbreviation(predicate) if type_label == "业务筛选(不固定)" else None
 
 
-def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tuple[str, str] | None:
+def _exploratory_filter_row(row_text, header_text, *, wave3):
     if (
         not isinstance(row_text, str)
         or not isinstance(header_text, str)
@@ -1543,19 +1571,17 @@ def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tupl
     if len(headers) != 2 or len(cells) != 2:
         return None
     normalized_headers = tuple(_normalize_exploratory_cell(header) for header in headers)
-    if normalized_headers not in {
-        tuple(_normalize_exploratory_cell(header) for header in pair)
-        for pair in _EXPLORATORY_FILTER_HEADERS
-    }:
+    if normalized_headers not in _EXPLORATORY_FILTER_HEADERS:
         return None
     predicate, label = cells
     normalized_label = unicodedata.normalize("NFKC", label).strip()
     normalized_label = re.sub(r"\s+", "", normalized_label)
-    if normalized_label not in _EXPLORATORY_FILTER_LABELS:
+    labels = _WAVE3_EXPLORATORY_FILTER_LABELS if wave3 else _EXPLORATORY_FILTER_LABELS
+    if normalized_label not in labels:
         return None
     if (
         not _is_observed_sql_predicate(predicate)
-        and _validated_filter_ast(predicate, allow_root_case=True) is None
+        and _validated_filter_ast(predicate, allow_root_case=not wave3, wave3=wave3) is None
     ):
         return None
     return predicate, normalized_label
@@ -1564,121 +1590,14 @@ def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tupl
 _WAVE3_EXPLORATORY_FILTER_LABELS = frozenset({"时间筛选(值仅示例)", "业务筛选(不固定)"})
 
 
-def _wave3_is_clean_sql_filter_predicate(value: str) -> bool:
-    import sqlglot
-    from sqlglot import exp
-
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value) > 16_384
-        or "\n" in value
-        or "\r" in value
-    ):
-        return False
-    stripped = value.strip()
-    if (
-        _SQL_PREDICATE_MARKER.search(stripped)
-        or not _SQL_PREDICATE_OPERATOR.search(stripped)
-        or not _SQL_PREDICATE_START.match(stripped)
-        or not _balanced_sql_delimiters(stripped)
-    ):
-        return False
-    masked = _mask_sql_function_literals(_mask_sql_predicate_literals(stripped))
-    if _SQL_FORBIDDEN_PREDICATE_KW.search(masked) or any(ord(char) > 127 for char in masked):
-        return False
-    try:
-        parsed = sqlglot.parse(f"SELECT 1 WHERE {stripped}", read="mysql")
-    except sqlglot.errors.ParseError:
-        return False
-    if len(parsed) != 1 or not isinstance(parsed[0], exp.Select):
-        return False
-    where = parsed[0].args.get("where")
-    if not isinstance(where, exp.Where) or where.this is None:
-        return False
-    if any(
-        parsed[0].args.get(clause)
-        for clause in ("from_", "joins", "group", "having", "order", "limit", "offset", "with_")
-    ):
-        return False
-    root = where.this
-    while isinstance(root, exp.Paren):
-        root = root.this
-    if not isinstance(
-        root,
-        (
-            exp.EQ,
-            exp.NEQ,
-            exp.LT,
-            exp.LTE,
-            exp.GT,
-            exp.GTE,
-            exp.In,
-            exp.Like,
-            exp.ILike,
-            exp.Is,
-            exp.Not,
-            exp.And,
-            exp.Or,
-            exp.Between,
-        ),
-    ):
-        return False
-    for node in where.this.walk():
-        if isinstance(node, (exp.Subquery, exp.Query, exp.Command, exp.Window)):
-            return False
-        if isinstance(node, exp.Cast):
-            to_type = node.args.get("to")
-            type_name = (
-                to_type.this.name.casefold()
-                if isinstance(to_type, exp.DataType) and to_type.this
-                else ""
-            )
-            if type_name not in _SQL_PREDICATE_ALLOWED_CAST_TYPES:
-                return False
-            continue
-        if isinstance(node, exp.Func):
-            if isinstance(node, exp.Anonymous):
-                if node.name.casefold() not in _SQL_PREDICATE_ALLOWED_FUNC_NAMES:
-                    return False
-            elif not isinstance(
-                node, (exp.Case, exp.If, exp.StrToTime, exp.TimestampTrunc, exp.DateTrunc)
-            ):
-                return False
-    return True
+def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tuple[str, str] | None:
+    return _exploratory_filter_row(row_text, header_text, wave3=False)
 
 
 def wave3_exploratory_filter_table_row(
     row_text: str, header_text: str | None
 ) -> tuple[str, str] | None:
-    if (
-        not isinstance(row_text, str)
-        or not isinstance(header_text, str)
-        or "\n" in row_text
-        or "\r" in row_text
-        or "\n" in header_text
-        or "\r" in header_text
-    ):
-        return None
-    headers = table_cells(header_text, strict=True)
-    cells = table_cells(row_text, strict=True)
-    if len(headers) != 2 or len(cells) != 2:
-        return None
-    normalized_headers = tuple(_normalize_exploratory_cell(header) for header in headers)
-    if normalized_headers not in {
-        tuple(_normalize_exploratory_cell(header) for header in pair)
-        for pair in _EXPLORATORY_FILTER_HEADERS
-    }:
-        return None
-    predicate, label = cells
-    normalized_label = re.sub(r"\s+", "", unicodedata.normalize("NFKC", label).strip())
-    if normalized_label not in _WAVE3_EXPLORATORY_FILTER_LABELS:
-        return None
-    if not _is_observed_sql_predicate(predicate) and not _wave3_is_clean_sql_filter_predicate(
-        predicate
-    ):
-        return None
-    return predicate, normalized_label
+    return _exploratory_filter_row(row_text, header_text, wave3=True)
 
 
 _SQL_PRED_IDENT = r"(?:`[A-Za-z_][A-Za-z0-9_.]*`|\b[A-Za-z_][A-Za-z0-9_.]*)"
@@ -1700,6 +1619,8 @@ _SQL_LITERAL_LIKE = re.compile(
 
 
 def _mask_sql_predicate_literals(text: str) -> str:
+    if "'" not in text:
+        return text
     for pattern in (_SQL_LITERAL_IN, _SQL_LITERAL_COMPARE, _SQL_LITERAL_LIKE):
         text = pattern.sub(
             lambda match: re.sub(_SQL_STRING_LIT, "''", match.group(0)),
@@ -1710,6 +1631,8 @@ def _mask_sql_predicate_literals(text: str) -> str:
 
 def preserves_qualifiers(original, summary, *, term: str | None = None):
     source = _mask_sql_predicate_literals(_strip_subject_cell(original, term))
+    if source == summary:
+        return True
     folded = summary.casefold()
     return all(signal.casefold() in folded for signal in QUALIFIERS.findall(source)) and set(
         _THRESHOLDS.findall(source)

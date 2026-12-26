@@ -1,3 +1,4 @@
+import { catalogWarehouse } from '../test/projectFixtures';
 import preview from '../test/adp-preview.json';
 import userEvent from '@testing-library/user-event';
 import { fireEvent, cleanup, render, screen } from '@testing-library/react';
@@ -6,21 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
-const project: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw',
-  name: '航线数仓',
-  type: 'warehouse',
-  status: 'active',
-  description: '',
-  dtb_pull_configured: true,
-  b_table_count: 3,
-  members_version: 1,
-  git_repo_url: '',
-  created_at_utc: '',
-  updated_at_utc: '',
-  provision_state: { postgresql: 'done' },
-};
+const project = catalogWarehouse();
 
 function panel(overrides: Partial<ProjectItem> = {}) {
   return (

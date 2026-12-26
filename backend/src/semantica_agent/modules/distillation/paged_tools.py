@@ -183,7 +183,7 @@ def read_page(
     cap = _cap(tool, remaining, reserved)
     pid = frozen["project_id"]
     with Session(engine) as db:
-        actor = resolve_job_actor(db, user_id=user_id, job_id=execution_id)
+        actor = resolve_job_actor(db, user_id=user_id, job_id=execution_id, project_id=pid)
         require_permission(actor, "distill:manage", project_id=pid)
         args = (engine, settings, pid, user_id, frozen["release_id"], frozen["backend"])
         degraded = False

@@ -324,7 +324,7 @@ def test_revoke_rechecks_actor_after_waiting_for_project_lock(warehouse):
     from sqlalchemy import event, select
 
     from semantica_agent.modules.distillation.models import DistillationDecision
-    from semantica_agent.modules.iam.models import IamRole, IamUser
+    from semantica_agent.modules.iam.models import AuthAuditLog, IamRole, IamUser
     from semantica_agent.modules.projects.models import Project
     from semantica_agent.modules.warehouse.publication import lock_project
 
@@ -341,22 +341,35 @@ def test_revoke_rechecks_actor_after_waiting_for_project_lock(warehouse):
             waiting.set()
 
     with ThreadPoolExecutor(max_workers=1) as pool, factory() as writer:
-        lock_project(writer, PID)
-        event.listen(engine, "before_cursor_execute", started)
-        try:
-            request = pool.submit(client.post, path, json=body)
-            assert waiting.wait(5)
-            user = writer.scalar(select(IamUser).where(IamUser.username == "publisher"))
-            role = writer.get(IamRole, user.role_id)
-            role.enabled = False
+        user = writer.scalar(select(IamUser).where(IamUser.username == "publisher"))
+        role = writer.get(IamRole, user.role_id)
+        project = writer.get(Project, PID)
+        decisions = select(DistillationDecision).where(DistillationDecision.action == "revoke_join")
+        audits = select(AuthAuditLog).where(AuthAuditLog.action == "join_proof_revoked")
+        for record, field, value, status in (
+            (role, "enabled", False, 403),
+            (role, "permissions_json", "[]", 403),
+            (user, "status", "pending", 403),
+            (user, "status", "disabled", 401),
+            (project, "status", "archived", 409),
+        ):
+            previous = getattr(record, field)
+            waiting.clear()
+            lock_project(writer, PID)
+            event.listen(engine, "before_cursor_execute", started)
+            try:
+                request = pool.submit(client.post, path, json=body)
+                assert waiting.wait(10)
+                setattr(record, field, value)
+                writer.commit()
+                assert request.result(timeout=10).status_code == status
+            finally:
+                event.remove(engine, "before_cursor_execute", started)
+            assert not writer.scalar(decisions) and not writer.scalar(audits)
+            if record is project:
+                assert client.post(path, json=body).status_code == 409
+            setattr(record, field, previous)
             writer.commit()
-            assert request.result(timeout=5).status_code == 403
-        finally:
-            event.remove(engine, "before_cursor_execute", started)
-        role.enabled = True
-        writer.get(Project, PID).status = "archived"
-        writer.commit()
-        assert client.post(path, json=body).status_code == 409
-        assert not writer.scalar(
-            select(DistillationDecision).where(DistillationDecision.action == "revoke_join")
-        )
+        assert client.post(path, json=body).is_success
+        assert writer.scalars(decisions).one().evidence_sha256 == digest
+        assert writer.scalars(audits).one().outcome == "success"

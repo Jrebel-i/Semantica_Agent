@@ -2,13 +2,11 @@
 
 from fastapi import APIRouter, Request
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.request_context import (
-    extract_bearer_token,
-    get_request_id,
-    get_trace_id,
+    reply,
 )
-from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import request_identity, require_actor
 from semantica_agent.modules.projects.usecases import (
     CreateProjectInput,
     ProjectItem,
@@ -27,183 +25,99 @@ from semantica_agent.modules.projects.usecases import (
     update_project_members,
 )
 
-router = APIRouter(tags=["projects"])
+router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
 
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-
-
-@router.get("/api/v1/projects", response_model=ApiEnvelope[ProjectListData])
+@router.get("")
 def get_projects(request: Request) -> ApiEnvelope[ProjectListData]:
     """List projects authorized for the authenticated user."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="platform")
     data = list_projects(request.app.state.engine, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post("/api/v1/projects", status_code=201, response_model=ApiEnvelope[ProjectItem])
+@router.post("", status_code=201)
 def post_project(
     request: Request,
     payload: CreateProjectInput,
 ) -> ApiEnvelope[ProjectItem]:
     """Create a project-scoped warehouse or pure-knowledge project."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    state = request.app.state
     data = create_project(
-        request.app.state.engine,
+        state.engine,
         payload,
-        actor=actor,
-        request_id=request_id,
-        settings=request.app.state.settings,
+        **request_identity(request, view="platform"),
+        settings=state.settings,
     )
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "created")
 
 
-@router.get("/api/v1/projects/{project_id}", response_model=ApiEnvelope[ProjectItem])
+@router.get("/{project_id}")
 def get_project(request: Request, project_id: str) -> ApiEnvelope[ProjectItem]:
     """Fetch a single project's metadata and provisioning state."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="platform")
     data = get_project_detail(request.app.state.engine, project_id, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.patch("/api/v1/projects/{project_id}", response_model=ApiEnvelope[ProjectItem])
+@router.patch("/{project_id}")
 def patch_project(
     request: Request,
     project_id: str,
     payload: UpdateProjectInput,
 ) -> ApiEnvelope[ProjectItem]:
     """Update metadata, archive, or restore an existing project."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    state = request.app.state
     data = update_project(
-        request.app.state.engine,
+        state.engine,
         project_id,
         payload,
-        actor=actor,
-        request_id=request_id,
-        settings=request.app.state.settings,
+        **request_identity(request, view="platform"),
+        settings=state.settings,
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")
 
 
-@router.post(
-    "/api/v1/projects/{project_id}/provision/retry",
-    response_model=ApiEnvelope[ProjectItem],
-)
+@router.post("/{project_id}/provision/retry")
 def post_retry_project_provisioning(
     request: Request,
     project_id: str,
 ) -> ApiEnvelope[ProjectItem]:
     """Resume incomplete isolated storage provisioning for an `init_failed` project."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
+    state = request.app.state
     data = resume_project_provisioning(
-        request.app.state.engine,
-        request.app.state.settings,
-        project_id,
-        actor=actor,
-        request_id=request_id,
+        state.engine, state.settings, project_id, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="provisioned",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "provisioned")
 
 
-@router.get(
-    "/api/v1/projects/{project_id}/warehouse-overview",
-    response_model=ApiEnvelope[WarehouseOverviewData],
-)
+@router.get("/{project_id}/warehouse-overview")
 def get_project_warehouse_overview(
     request: Request,
     project_id: str,
 ) -> ApiEnvelope[WarehouseOverviewData]:
     """Return physical warehouse bindings for active warehouse projects only."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="platform")
     data = get_warehouse_overview(request.app.state.engine, project_id, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.get(
-    "/api/v1/projects/{project_id}/members",
-    response_model=ApiEnvelope[ProjectMembersData],
-)
+@router.get("/{project_id}/members")
 def get_project_members(request: Request, project_id: str) -> ApiEnvelope[ProjectMembersData]:
     """List authorized project members and optimistic version (`iam:grant_users`)."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = list_project_members(request.app.state.engine, project_id, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.put(
-    "/api/v1/projects/{project_id}/members",
-    response_model=ApiEnvelope[ProjectMembersData],
-)
+@router.put("/{project_id}/members")
 def put_project_members(
     request: Request,
     project_id: str,
     payload: UpdateProjectMembersInput,
 ) -> ApiEnvelope[ProjectMembersData]:
     """Batch replace project memberships with optimistic concurrency conflict protection."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = update_project_members(
-        request.app.state.engine,
-        project_id,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, project_id, payload, **request_identity(request)
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")

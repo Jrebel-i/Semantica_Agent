@@ -22,7 +22,7 @@
 | `RUNNER_IMAGE_NAME` | 隔离执行器镜像名 | `semantica-agent-runner` |
 | `TEST_DOMAIN` | 测试域名（纯主机名，无协议与路径） | `<test.semantica.example.invalid>` |
 | `TARGET_COMMIT` | 可选，要打包发布的提交（默认 `HEAD`） | `<git-commit-sha>` |
-| `APP_VERSION` | 可选，版本号（默认读取 `backend/pyproject.toml`） | `0.1.0` |
+| `APP_VERSION` | 可选，版本号（默认读取目标提交的 `backend/pyproject.toml`） | `0.1.0` |
 | `RUN_ID` | 可选，本次发布唯一编号（默认 `<utc>-<sha>`） | `20261214120000-485c9dc` |
 | `REMOTE_DOCKER_CMD` | 可选，远端 Docker 命令前缀（默认 `sudo -n docker`） | `sudo -n docker` |
 | `TEST_URL` | 可选，冒烟地址（默认 `https://$TEST_DOMAIN`） | `https://<test.semantica.example.invalid>` |
@@ -54,6 +54,30 @@ printf '%s\n' "<strong-passphrase>" | semantica-init-admin --username "<admin-us
 
 ## 4. 标准发布流程
 
+### 可选的本机离线验证
+
+用普通 Linux 用户在仓库根目录运行 `python3 deploy/verification/test_production.py`。本机需有 Bash、Git、uv、Python 3.12、已缓存的锁定依赖和已构建的 `web/dist`。可用 `SEMANTICA_TEST_WEB_DIST` 指定其他前端构建目录。
+
+该命令在临时目录分步安装生产依赖，验证 Celery 注册与 Redis 传输加载、Git 写入、SQLite 迁移、回环地址上的六条路由和静态文件摘要，再检查仅修改项目源码后的依赖版本。
+
+要复验真实队列，运行 `SEMANTICA_TEST_REDIS_SERVER="$(command -v redis-server)" python3 deploy/verification/test_production.py`，需先确认变量指向可执行文件的绝对路径。脚本在随机回环端口启动临时 Redis，关闭持久化并生成一次性口令。第一个单进程 worker 领取合成任务后被终止，替代 worker 消费停机期间排队的任务。调用应用恢复流程重派待派发任务和已过期的租约，核对重复投递后每项业务结果只写入一次。未设置该变量时跳过真实队列。
+
+如需对比发布脚本耗时，请在包含 `5cfc21b` 的 Git 工作区进入 `backend/`，用测试环境运行 `PYTHONPATH=src:tests:.. python -m pytest -q -s ../scripts/bench_release.py`。基线脚本与当前脚本打包相同的 HEAD，复用一个 Uvicorn 服务，每版预热一次、测量五次，并逐项对比四份 JSON 报告的原有字段。当前脚本新增的回滚字段另按上版模拟清单校验。Git 归档、清单渲染和 HTTP 检查实际执行，SSH 与 SCP 由本机测试程序记录，镜像构建和集群发布耗时不在统计范围内。
+
+### 可选的工作台场景回环
+
+使用普通 Linux 用户、项目测试环境和已构建的工作台。另需 Playwright 1.49.1 和配套 Chromium，以及装有 vector、pg_trgm 的 PostgreSQL。将 `SEMANTICA_TEST_PG_BIN` 设为包含 initdb、pg_ctl、psql 的绝对目录。从仓库根目录运行以下命令。
+
+```bash
+STATIC="$PWD/web/dist" TMPDIR=/tmp PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  PYTHONPATH="$PWD/backend/src:$PWD/backend/tests:$PWD" \
+  python -m pytest -q -s deploy/verification/scenario_current.py
+```
+
+浏览器仅访问回环地址。测试通过私有 Unix socket 启动临时数据库，用合成账号和临时 Git 仓库复验本体内场景的编辑、权限、送审和冲突恢复。旧入口 `deploy/verification/scenario_browser.py::test_browser` 运行同一流程。[S15.5 验收记录](verification/76-browser.md)保留原版独立场景文件的操作步骤。
+
+以上检查均不访问现有 Redis、远程主机或集群，也不构建镜像。正式发布仍需完成下面的预检与验收。
+
 ### 步骤 A：只读预检
 
 ```bash
@@ -70,7 +94,17 @@ export REPORT_DIR="./release-reports"
 ./deploy/scripts/preflight.sh
 ```
 
-检查 `./release-reports/preflight.json` 中的 `expected_migration_head`、`remote_docker_version` 与 `previous_api_image`（回滚基线）。
+单独运行预检或构建脚本时，默认从 `TARGET_COMMIT` 的 Git 归档读取版本和所需的迁移文件。未提交的改动不会进入默认报告。显式设置 `APP_VERSION` 可覆盖版本。预检脚本也接受仅含 `backend/migrations` 的 `RELEASE_SNAPSHOT`，此时沿用 `REPO_ROOT` 的版本或显式传入的 `APP_VERSION`。一键发布会同时传入本次提交的归档和解析后的版本。
+
+预检按仓库约定静态读取 `backend/migrations/versions/*.py` 中的 `revision` 和 `down_revision` 字面量，忽略以 `__init__` 或 `.#` 开头的文件。首个迁移也要显式声明 `down_revision = None`。迁移 Job 会实际执行 Alembic。
+
+检查 `preflight.json` 中的迁移头、远端 Docker 版本和上版镜像。预检按名称只读查询两个 Deployment 和 `semantica-app-config`。客户端还可能核对命名空间，不读取 Secret。查询失败或响应无效会停止发布，保留上次报告。成功发布时，`release-record.json` 也保留以下信息。
+
+- `previous_api_image`、`previous_worker_image` 按主容器名记录。旧版仅有一个业务容器时保留该引用。缺失或无法确定时为空。
+- `previous_runner_sources` 分列配置中的 `SEMANTICA_RUNNER_IMAGE_DIGEST`、API 的 `SEMANTICA_CHAT_SANDBOX.image` 和管理容器的 `RUNNER_IMAGE`。可见的默认镜像摘要一致时写入 `previous_runner_image`，分歧或无法解析时为空。其他运行器单列在 `previous_additional_runner_images`。
+- `previous_image_status` 为 `absent` 表示三个对象均未找到，首次安装可继续。`declared` 表示清单中的应用与默认运行器摘要齐全一致，仍需验证实际运行版本。旧版仅装 API、组件缺失、使用间接配置或多运行器时，可能显示 `manual`。这条提示不会自动暂停后续步骤。请先用只读预检比对上次留档、已审批配置和运行中的 Pod，核实兼容组合后再开始发布。不可将空值用本次构建结果补齐。
+
+按 [S14](../docs/specs/14-release.md) 将上次已核验的发布单、原始清单、可选会话补丁和恢复点另存于受限目录。脱敏样例不能用于部署。
 
 ### 步骤 B：一键远端构建、迁移、部署与冒烟验收
 
@@ -86,6 +120,8 @@ export REPORT_DIR="./release-reports"
 5. 执行 `kubectl diff -k` 与 `kubectl apply -k`，等待 `semantica-api` 和 `semantica-worker` 就绪，并逐 Pod 核对运行容器 `imageID` 与发布摘要一致。
 6. 按排序后的 `entry_files` 逐项读取 JS、CSS，将每个文件名的 UTF-8 字节和响应原始字节依次送入 SHA-256，前 12 位十六进制必须与 `bundle_hash` 相同。回退到 #113 之前的制品时，使用该版本配套的检查脚本，旧标签不代表最终文件摘要。调用 `smoke.sh` 验证 `/healthz`、`/readyz`、`/api/v1/system/version`（`build_aligned: true`）、`/build-meta.json` 与 `/`、`/p/air-dw/knowledge/semantics` HTML `<meta name="semantica-bundle-hash">` 完全一致。
 
+各阶段成功后，脚本依次将 `preflight.json`、`build-result.json` 和 `smoke-result.json` 原子替换到 `REPORT_DIR`。全部通过后才更新 `release-record.json`。失败时，已完成阶段的报告仍可查看。发布只读取本轮私有副本。各文件分别保留最后一次成功写入的内容。并发共用目录或单进程复用目录后中途失败，都可能让四份文件来自不同轮次。成功时可从同一份 `release-record.json` 核对该轮的镜像、迁移头和内嵌的冒烟结果。清理或回滚前请核对本轮编号与提交。如果需要完整留档，为每次发布指定独立的 `REPORT_DIR`。
+
 ### 步骤 C：按运行编号清理临时资源
 
 ```bash
@@ -99,17 +135,15 @@ export RUN_ID="$(python3 -c 'import json; print(json.load(open("./release-report
 
 - **远端构建预检失败**：确认本机 SSH 免密认证、远端 `sudo -n docker version` 权限以及 `BUILD_HOST` 磁盘空间，禁止在本地运行 `docker`。
 - **迁移 Job 失败**：通过 `kubectl --context "<test-cluster-context>" -n semantica-agent-test logs job/semantica-migrate-<RUN_ID>` 排查；`Deployment` 不会被更新，可安全保留旧版本。
-- **应用 Rollout 或 Smoke 失败**：读取 `release-reports/preflight.json` 中的 `previous_api_image`，切回上一版不可变镜像摘要并重新等待 rollout 与冒烟：
+- **应用 Rollout 或 Smoke 失败**　暂停新任务和会话，等待在途任务安全结束，保存未结查询和知识发布指针。先核实本轮 `preflight.json` 的运行编号、目标环境与提交。失败时目录中的成功记录可能属于其他轮次。
 
-```bash
-kubectl --context "<test-cluster-context>" -n semantica-agent-test set image \
-  deployment/semantica-api api="<previous-api-image-digest>"
-kubectl --context "<test-cluster-context>" -n semantica-agent-test set image \
-  deployment/semantica-worker worker="<previous-api-image-digest>"
-kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout status deployment/semantica-api --timeout=600s
-```
+### 按上次已验证的版本成组回滚
 
-若发生非兼容数据库结构变更，必须按关系库备份流程恢复至升级前快照再切回上一应用摘要。
+1. 从本环境上次验收通过的 `release-record.json` 取 `app_image_digest`、`runner_image_digest`，与本轮预检和上版清单交叉核对。核对上版发布单自身的目标、提交、构建号和迁移头。首次安装没有上版可切回。缺失或冲突时先定位已验证的恢复点。
+2. 确认旧应用能读当前数据。若不兼容，按演练恢复关系库、Git 引用和索引，核实三者与知识指针一致。仅知识版本故障按 S07 处理。
+3. 使用上版留档清单。需重现清单时，从上版 `commit` 的 Git 归档运行配套 `render-manifests.sh`，将上版应用与 runner 摘要传给 `APP_IMAGE_DIGEST` 和 `RUNNER_IMAGE_DIGEST`，一并恢复 `APP_VERSION`、`GIT_SHA`、`BUILD_ID` 和 `RUN_ID`，核对原命名空间和域名。已启用快照的环境保留 `ZONE_A_STORAGE=pvc` 与 `zone-a` 覆盖层。
+4. 在授权部署机用原 context 审阅并执行上版工作负载覆盖层的 `kubectl diff -k` 和 `kubectl apply -k`。同时恢复两个 Deployment、版本配置和 runner 摘要，不重跑迁移 Job。已启用会话时，按[会话管理手册](runner/manager/README.md)恢复同版审批过的管理镜像和补丁，逐一核对各运行器配置。
+5. 分别等待 `deployment/semantica-api` 和 `deployment/semantica-worker` 的 `rollout status` 成功。逐 Pod 核对主容器 `ready` 和 `imageID`。按 S13 用合成会话验证实际 runner 摘要和回收。以上版的提交短码、应用版本、构建号及迁移头运行配套 `smoke.sh`。复验 [L02、L03、L05、L12](../docs/specs/acceptance.md) 并留存脱敏结果后恢复流量。
 
 ## 6. 脱敏验收记录模板
 
@@ -119,7 +153,7 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 | 目标与摘要 | context=`<ctx>`, ns=`<ns>`, app=`<repo@sha256:...>`, runner=`<repo@sha256:...>` |
 | 预期结果 | 迁移头 `<head>`、pod `imageID` 匹配、`/readyz` HTTP 200、`build_aligned: true` |
 | 实测输出 | 附脱敏 `release-record.json`、`smoke-result.json` 与浏览器检查结果 |
-| 清理与回滚状态 | `cleanup.sh` 已执行，回滚基线 `<previous_api_image>` 已登记 |
+| 清理与回滚状态 | `cleanup.sh` 已执行，已核对上版应用和 runner 摘要及回滚演练结果 |
 
 ## 7. A 区只读快照与独立导入
 

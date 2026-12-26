@@ -123,24 +123,12 @@ def test_rejection_is_sticky_until_related_evidence_changes(warehouse):
 def test_document_term_can_find_but_cannot_authorize_a_column(warehouse):
     from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
     from test_document_migration import _FakeDualModelClient
-    from test_document_snapshots import publish_version
+    from test_document_snapshots import publish_version, put_migration_models
 
     client, gateway, _, _ = warehouse
     state = client.app.state
     state.zone_a_migration_client = _FakeDualModelClient()
-    data(
-        client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                base_url="https://litellm-gateway.internal.corp/v1",
-                api_key=PLAT_LITELLM_SECRET,
-                secret_action="replace",
-                default_distill_model="qwen-plus",
-                default_verify_model="qwen-max",
-                expected_version=1,
-            ),
-        )
-    )
+    data(put_migration_models(client, api_key=PLAT_LITELLM_SECRET))
     version = publish_version(client, state.settings, "初版", "proj_dw")
     prepare_warehouse(warehouse)
     next(r for r in gateway.tables_rows if r["column_name"] == "ticket_no")["column_comment"] = (

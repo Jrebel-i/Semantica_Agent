@@ -27,12 +27,14 @@ class Unit:
     end_line: int | None = None
 
 
-def _assets(view, zones):
+def _assets(view, zones, table_refs):
     nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C"}
     for node in view["graph"]:
         ref = node["id"]
         zone = node["zone"]
         if zone not in zones or zone == "A":
+            continue
+        if zone == "B" and table_refs is not None and ref not in table_refs:
             continue
         data = node["payload"]
         title = data.get("display_name") or node.get("name") or ref
@@ -92,8 +94,17 @@ def _assets(view, zones):
             )
 
 
-def catalog(view, zones):
-    units = {item.ref: item for item in _assets(view, zones)}
+def catalog(view, zones, *, candidates=None):
+    table_refs = None
+    if "B" in zones and candidates is not None:
+        # B hits come from PG or a visible link. Link targets also appear in
+        # paths, even when the target itself never reaches the shortlist.
+        table_refs = {ref for scores in candidates.values() for ref in scores}
+        for node in view["graph"]:
+            if node["zone"] in zones and node["zone"] != "A":
+                table_refs.update(node.get("sources", ()))
+                table_refs.update(node["reverse_refs"])
+    units = {item.ref: item for item in _assets(view, zones, table_refs)}
     if "A" in zones:
         for c in view["chunks"]:
             if c["zone"] == "A":

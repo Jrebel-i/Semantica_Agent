@@ -62,11 +62,12 @@ def test_quarantined_metric_is_an_auditable_expected_refusal(card, warehouse, mo
     _next(warehouse)
     view = release(warehouse)()
     assert REFUND in view.manifest["quarantine"]
-    code = "EVAL_MAPPING_UNAVAILABLE"
-    item = evaluate(card, monkeypatch, view, REFUND, code)
-    assert item["error_code"] == code
-    assert item["status"] == "completed" and item["answer_ok"] is True
-    assert item["missing_refs"] == ["missing"]
+    for expected in ("EVAL_MAPPING_UNAVAILABLE", "EVAL_JOIN_FANOUT", "常规回答"):
+        item = evaluate(card, monkeypatch, view, REFUND, expected)
+        assert item["error_code"] == "EVAL_MAPPING_UNAVAILABLE"
+        passed = expected == "EVAL_MAPPING_UNAVAILABLE"
+        assert item["status"] == ("completed" if passed else "failed")
+        assert item["answer_ok"] is passed and item["missing_refs"] == ["missing"]
 
 
 def test_duplicate_aggregation_refusal_must_match_the_reviewed_reason(card, warehouse, monkeypatch):
@@ -75,13 +76,16 @@ def test_duplicate_aggregation_refusal_must_match_the_reviewed_reason(card, ware
     wrong = ARGS["sql"].replace("COUNT(t.ticket_no)", "COUNT(d.terminal_id)")
     frame = dict(type="sql", sql=wrong)
     code = "EVAL_JOIN_FANOUT"
-    item = evaluate(card, monkeypatch, view, QUESTION, code, frame)
-    assert item["error_code"] == code
-    assert item["status"] == "completed" and item["answer_ok"] is True
-    mismatch = evaluate(card, monkeypatch, view, QUESTION, "EVAL_MAPPING_UNAVAILABLE", frame)
-    assert mismatch["status"] == "failed" and mismatch["answer_ok"] is False
+    for expected in (code, "EVAL_MAPPING_UNAVAILABLE", "常规回答"):
+        item = evaluate(card, monkeypatch, view, QUESTION, expected, frame)
+        assert item["error_code"] == code
+        assert item["status"] == ("completed" if expected == code else "failed")
+        assert item["answer_ok"] is (expected == code)
     interrupted = evaluate(card, monkeypatch, view, QUESTION, code)
     assert interrupted["status"] == "failed" and not interrupted["answer_ok"]
-    echoed = evaluate(card, monkeypatch, view, QUESTION, code, dict(type="text", text=code))
-    assert echoed["answer_ok"] is False and echoed["status"] == "failed"
-    assert echoed["error_code"] == "EVAL_EXPECTED_REJECTION_MISSING"
+    for expected in (code, "EVAL_MAPPING_UNAVAILABLE"):
+        echoed = evaluate(
+            card, monkeypatch, view, QUESTION, expected, dict(type="text", text=expected)
+        )
+        assert echoed["answer_ok"] is False and echoed["status"] == "failed"
+        assert echoed["error_code"] == "EVAL_EXPECTED_REJECTION_MISSING"

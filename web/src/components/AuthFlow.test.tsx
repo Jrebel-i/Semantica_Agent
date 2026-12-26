@@ -1,50 +1,11 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse, okResponse, systemResponses } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function versionAndReadyResponse(url: string) {
-  if (url.includes('/api/v1/system/version')) {
-    return jsonResponse({
-      code: 'OK',
-      message: 'success',
-      request_id: 'req_ver',
-      data: {
-        app_version: '0.1.0',
-        git_sha: 'abc1234',
-        build_id: '0.1.0+abc1234',
-        migration_head: '0004_identity_and_sessions',
-        web_build: null,
-        build_aligned: true,
-        alignment_status: 'aligned',
-        alignment_reason: 'ok',
-        server_time_utc: '2026-12-14T00:00:00Z',
-      },
-    });
-  }
-  return jsonResponse({
-    code: 'OK',
-    message: 'ready',
-    request_id: 'req_ready',
-    data: {
-      status: 'ready',
-      ready: true,
-      checks: { database: 'ok', migrations: 'ok' },
-      migration_head: '0004_identity_and_sessions',
-      expected_migration_head: '0004_identity_and_sessions',
-      detail: 'ready',
-      checked_at_utc: '2026-12-14T00:00:00Z',
-    },
-  });
-}
+const versionAndReadyResponse = systemResponses('0004_identity_and_sessions');
 
 describe('AuthFlow integration', () => {
   beforeEach(() => {
@@ -79,73 +40,45 @@ describe('AuthFlow integration', () => {
               ),
             );
           }
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'authenticated',
-              request_id: 'req_login_ok',
-              data: {
-                access_token: 'jwt_valid_123',
-                token_type: 'Bearer',
-                expires_in: 28800,
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                session_id: 'sess_123',
-                user: {
-                  user_id: 'usr_admin_1',
-                  username: 'ops-admin',
-                  display_name: '运维管理员',
-                  auth_method: 'password',
-                  status: 'active',
-                  role_id: 'admin',
-                  role_name: '平台管理员',
-                  permissions: ['ask:chat', 'admin:platform'],
-                },
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_login_ok', {
+            access_token: 'jwt_valid_123',
+            token_type: 'Bearer',
+            expires_in: 28800,
+            expires_at_utc: '2026-12-14T20:00:00Z',
+            session_id: 'sess_123',
+            user: {
+              user_id: 'usr_admin_1',
+              username: 'ops-admin',
+              display_name: '运维管理员',
+              auth_method: 'password',
+              status: 'active',
+              role_id: 'admin',
+              role_name: '平台管理员',
+              permissions: ['ask:chat', 'admin:platform'],
+            },
+          }, 'authenticated'));
         }
         if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'authenticated',
-              request_id: 'req_sess_1',
-              data: {
-                session_id: 'sess_123',
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                user: {
-                  user_id: 'usr_admin_1',
-                  username: 'ops-admin',
-                  display_name: '运维管理员',
-                  auth_method: 'password',
-                  status: 'active',
-                  role_id: 'admin',
-                  role_name: '平台管理员',
-                  permissions: ['ask:chat', 'admin:platform'],
-                },
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_sess_1', {
+            session_id: 'sess_123',
+            expires_at_utc: '2026-12-14T20:00:00Z',
+            user: {
+              user_id: 'usr_admin_1',
+              username: 'ops-admin',
+              display_name: '运维管理员',
+              auth_method: 'password',
+              status: 'active',
+              role_id: 'admin',
+              role_name: '平台管理员',
+              permissions: ['ask:chat', 'admin:platform'],
+            },
+          }, 'authenticated'));
         }
         if (url.includes('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_proj_auth_1',
-              data: { items: [], total: 0 },
-            }),
-          );
+          return Promise.resolve(okResponse('req_proj_auth_1', { items: [], total: 0 }));
         }
         if (url.includes('/api/v1/auth/logout')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'logged out',
-              request_id: 'req_logout_1',
-              data: { revoked: true, session_id: 'sess_123' },
-            }),
-          );
+          return Promise.resolve(okResponse('req_logout_1', { revoked: true, session_id: 'sess_123' }, 'logged out'));
         }
         return Promise.resolve(versionAndReadyResponse(url));
       }),

@@ -13,6 +13,7 @@ from semantica_agent.modules.distillation import semantic_batches, synthesis_rec
 from semantica_agent.modules.distillation import semantic_verify as verify
 from semantica_agent.modules.distillation import semantic_wire as wire
 from semantica_agent.modules.distillation.evidence_identity import (
+    Narrative,
     Rule,
     semantic_fingerprint,
     subject,
@@ -96,6 +97,110 @@ def materialize(source, statement, *, lines=(7, 7), physical=None, restricted=()
         dict(claims=[claim], physical_evidence=physical or []),
         extra_restricted=restricted,
     )
+
+
+def _verified_rule(**fields):
+    return Rule.model_validate(rule(**fields))
+
+
+def _formula_rule(target, formula, **fields):
+    fields.setdefault("assertion", formula)
+    return _verified_rule(target=target, statement_type="formula", formula=formula, **fields)
+
+
+def _total_rule(*, unit="元", **fields):
+    return _formula_rule(
+        "合计",
+        "合计 = SUM(amount)",
+        business_domain="demo",
+        precision="整数",
+        grain="eventid",
+        unit=unit,
+        effective_from=None,
+        **fields,
+    )
+
+
+def _narrative(kind, target, assertion, **fields):
+    return Narrative.model_validate(
+        dict(statement_type=kind, target=target, assertion=assertion, **fields)
+    )
+
+
+def _rejected_repair(run, digest, target):
+    return synthesis_records.BatchRecord(
+        run_id=run.run_id,
+        stage="repair",
+        digest=digest,
+        ordinal=0,
+        inputs=[],
+        state="rejected",
+        attempts=[dict(job=None, restricted_identifiers=[target])],
+    )
+
+
+def _flight_docs(**fields):
+    return {
+        "ontology/flight.ontology.yaml": dict(
+            version="0.3.0.dev0", name="flight", description="机票", ontology=[], **fields
+        )
+    }
+
+
+def _pending_flight_docs(ref, formula):
+    return _flight_docs(
+        annotations=dict(
+            semantica=dict(
+                schema_version=1,
+                pending_metrics=[
+                    dict(
+                        ref=ref,
+                        display_name="有效订单",
+                        business_formula=formula,
+                        pending_reason="待绑定",
+                        scope="适用范围：运营订单",
+                        depends_on_metrics=[],
+                    )
+                ],
+            )
+        )
+    )
+
+
+def _claim_at(statement, source):
+    return Claim(statement, [SimpleNamespace(anchor=source["anchor"])])
+
+
+def _amount_catalog(*, has_grain):
+    from test_sql_variant_integration import TABLE
+
+    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
+
+    return PinnedZoneBCatalog.from_tables(
+        [
+            dict(
+                table_fqn=TABLE,
+                columns=["Amount", "Category", "EventID"],
+                grain_candidates=["EventID"] if has_grain else [],
+            )
+        ],
+        b_snapshot_ref="snapshot",
+    )
+
+
+def _amount_claim(*, doc="a", **updates):
+    from test_native_plan import physical_item
+    from test_sql_variant_integration import claim as sql_claim
+
+    claim = sql_claim(text="SUM(Amount)", doc=doc)
+    claim.statement = claim.statement.model_copy(update=updates)
+    claim.sources[0].rules = [
+        dict(
+            fingerprint=semantic_fingerprint(claim.statement),
+            physical_evidence=[physical_item()],
+        )
+    ]
+    return claim
 
 
 def test_private_source_refs_are_owned_and_nonbinding():
@@ -257,7 +362,7 @@ TARGETS = ["Business Analysis - GPG - AM", "ndc_segment_incentive_cny"]
 
 
 def test_unlabeled_fingerprint_is_compatible():
-    assert semantic_fingerprint(Rule.model_validate(rule())) == (
+    assert semantic_fingerprint(_verified_rule()) == (
         "a4b6ad5aa7f5aaa322ac610d0454ef1c269f1eee864b36696cc978097fe1613c"
     )
 
@@ -273,7 +378,7 @@ def test_narrative_topic_uses_public_label():
     )
     batch = materialize(source, statement, lines=[7, 8])
     narrative = batch.grouped()[source["id"]][0].rule
-    plan = NativePlan({}, [Claim(narrative, [SimpleNamespace(anchor=source["anchor"])])], True)
+    plan = NativePlan({}, [_claim_at(narrative, source)], True)
     assert plan.build()
     (topic,) = plan.docs.values()
     assert topic["markdown"].startswith("# 出票流程\n") and TARGETS[0] not in str(topic)
@@ -283,7 +388,10 @@ def test_narrative_topic_uses_public_label():
 @pytest.mark.parametrize("target", TARGETS)
 def test_target_requires_safe_label(target):
     source = frozen_source("有效订单 已出票")
-    restricted = [target] if target == TARGETS[1] else []
+    restricted = [target, "x"]
+    supported = frozen_source(f"有效订单 已出票 {target}")
+    raw = materialize(supported, rule(target=target), restricted=restricted)
+    assert raw.core_definitions[0].rule.target == target
     for label in [None, target, "SUM(x)", "   "]:
         with pytest.raises(ValueError, match="PHYSICAL_LEAK"):
             materialize(source, rule(target=target, display_label=label), restricted=restricted)
@@ -304,17 +412,7 @@ def test_target_requires_safe_label(target):
 def test_verified_public_label_and_structured_fields_survive_merge(kb, target):
     engine, settings, snapshot, run = _discover_target_run(kb, target, "labeled", configure=True)
     with Session(engine) as db, db.begin():
-        db.add(
-            synthesis_records.BatchRecord(
-                run_id=run.run_id,
-                stage="repair",
-                digest="prior",
-                ordinal=0,
-                inputs=[],
-                state="rejected",
-                attempts=[dict(job=None, restricted_identifiers=[target])],
-            )
-        )
+        db.add(_rejected_repair(run, "prior", target))
     case = engine, settings, run
 
     class Labeled(Adaptive):
@@ -448,11 +546,7 @@ def test_formula_assertion_redacts_restricted_identifier_in_draft():
             )
         ],
     )
-    existing_docs = {
-        "ontology/flight.ontology.yaml": dict(
-            version="0.3.0.dev0", name="flight", description="机票", ontology=[]
-        )
-    }
+    existing_docs = _flight_docs()
     plan = NativePlan(
         existing_docs,
         [Claim(claim.rule, [ev])],
@@ -479,7 +573,7 @@ def test_repeated_planning_for_labeled_target_reuses_existing_rule(target):
         .core_definitions[0]
         .rule
     )
-    claim1 = Claim(r, [SimpleNamespace(anchor=source["anchor"])])
+    claim1 = _claim_at(r, source)
     plan1 = NativePlan({}, [claim1], False, restricted_identifiers={target})
     assert plan1.build()
     assert claim1.destination == "rule"
@@ -492,7 +586,7 @@ def test_repeated_planning_for_labeled_target_reuses_existing_rule(target):
     ]
     assert len(rule_refs_first) == 1
 
-    claim2 = Claim(r, [SimpleNamespace(anchor=source["anchor"])])
+    claim2 = _claim_at(r, source)
     plan2 = NativePlan(first_docs, [claim2], False, restricted_identifiers={target})
     assert not plan2.build()
     assert claim2.destination == "reuse" and claim2.ref == rule_refs_first[0]
@@ -505,6 +599,24 @@ def test_repeated_planning_for_labeled_target_reuses_existing_rule(target):
     assert rule_refs_second == rule_refs_first
 
 
+def _analyze_labeled_order(case, target):
+    class LabeledOrder(Adaptive):
+        def result(self, stage, keys, answer):
+            if stage == "extract":
+                answer["claims"][0]["rule"].update(target=target, display_label="有效订单")
+            return answer
+
+    return analyze(case, LabeledOrder())
+
+
+def _verified_extracts(db, run):
+    return db.scalars(
+        select(synthesis_records.BatchRecord).filter_by(
+            run_id=run.run_id, stage="extract", state="verified"
+        )
+    )
+
+
 @pytest.mark.parametrize("target", TARGETS)
 def test_materialize_proposal_title_uses_public_display_label(kb, target):
     from semantica_agent.modules.distillation import synthesis_draft
@@ -514,26 +626,8 @@ def test_materialize_proposal_title_uses_public_display_label(kb, target):
         kb, target, "materialize_title", configure=True
     )
     with Session(engine) as db, db.begin():
-        db.add(
-            synthesis_records.BatchRecord(
-                run_id=run.run_id,
-                stage="repair",
-                digest="prior_title",
-                ordinal=0,
-                inputs=[],
-                state="rejected",
-                attempts=[dict(job=None, restricted_identifiers=[target])],
-            )
-        )
-    case = engine, settings, run
-
-    class LabeledDraft(Adaptive):
-        def result(self, stage, keys, answer):
-            if stage == "extract":
-                answer["claims"][0]["rule"].update(target=target, display_label="有效订单")
-            return answer
-
-    done = analyze(case, LabeledDraft())
+        db.add(_rejected_repair(run, "prior_title", target))
+    done = _analyze_labeled_order((engine, settings, run), target)
     with Session(engine) as db, db.begin():
         live = db.get(Run, done.run_id)
         synthesis_draft.materialize(db, live, settings=settings, user_id=snapshot.user_id)
@@ -566,7 +660,7 @@ def test_legacy_compatibility_path_rejects_unverified_display_label():
     from semantica_agent.modules.distillation import semantic_extract as legacy
 
     source = frozen_source("有效订单 已出票")
-    labeled = Rule.model_validate(rule(display_label="有效订单"))
+    labeled = _verified_rule(display_label="有效订单")
     assert legacy.stage2_agreement_key(source, labeled) is None
     claim = legacy._Claim(id="c1", source_id=source["id"], quote="有效订单 已出票", rule=labeled)
     assert not legacy._grounded("有效订单", source, claim)
@@ -612,58 +706,55 @@ def test_exact_private_provenance_coordinates_and_decimal_boundary():
     assert {"x", "PrivateColumn"} <= verify.harvest_wire_physical(raw_ref, sources=idx)
 
 
-def test_repair_payload_includes_inventory_obligations():
+def _ticket_inventory(idx, key, condition_id="o_1", exception_id="o_2"):
     from semantica_agent.semantic_audit.contracts import ObligationItem, SourceObligationInventory
 
-    source = frozen_source("已出票且排除测试单")
-    key = source["id"]
-    idx = wire.Stage2EvidenceIndex([source])
-    ev = idx.resolve(key, verify.EvidencePointer(lines=[7, 7]))
-    obl1 = ObligationItem(
-        id="o_cond",
+    evidence = idx.resolve(key, verify.EvidencePointer(lines=[7, 7]))
+    condition = ObligationItem(
+        id=condition_id,
         kind="CONDITION",
         polarity="REQUIRED",
         source_span="已出票且排除测试单",
         value_or_operator="已出票",
     )
-    obl2 = ObligationItem(
-        id="o_exc",
+    exception = ObligationItem(
+        id=exception_id,
         kind="EXCEPTION",
         polarity="EXCLUDED",
         source_span="已出票且排除测试单",
         value_or_operator="测试单",
     )
-    idx.obligation_evidence["verifier_1", key, obl1.id] = ev
-    idx.obligation_evidence["verifier_1", key, obl2.id] = ev
-    inventories = {
-        "verifier_1": [SourceObligationInventory(source_id=key, obligations=[obl1, obl2])]
-    }
+    for item in (condition, exception):
+        idx.obligation_evidence["verifier_1", key, item.id] = evidence
+    inventory = SourceObligationInventory(source_id=key, obligations=[condition, exception])
+    return condition, exception, {"verifier_1": [inventory]}
+
+
+def test_repair_payload_includes_inventory_obligations():
+    source = frozen_source("已出票且排除测试单")
+    key = source["id"]
+    idx = wire.Stage2EvidenceIndex([source])
+    obl1, obl2, inventories = _ticket_inventory(idx, key, "o_cond", "o_exc")
     decision = SimpleNamespace(
         defects_by_source={key: [AuditDefect(code="MISSING_OBLIGATION", severity="SUBSTANTIVE")]},
         repair_hints_by_source={key: []},
     )
-    p1 = wire.repair_payload(
-        idx,
-        [source],
-        materialize(source, rule()).model_dump(),
-        decision,
-        inventories=inventories,
-        obligation_map=dict(
-            by_defect_sig={},
-            unmet_by_source={key: {"MISSING": [("verifier_1", key, obl1.id)]}},
-        ),
-    )
-    p2 = wire.repair_payload(
-        idx,
-        [source],
-        materialize(source, rule()).model_dump(),
-        decision,
-        inventories=inventories,
-        obligation_map=dict(
-            by_defect_sig={},
-            unmet_by_source={key: {"MISSING": [("verifier_1", key, obl2.id)]}},
-        ),
-    )
+
+    def payload_for_missing(obligation):
+        return wire.repair_payload(
+            idx,
+            [source],
+            materialize(source, rule()).model_dump(),
+            decision,
+            inventories=inventories,
+            obligation_map=dict(
+                by_defect_sig={},
+                unmet_by_source={key: {"MISSING": [("verifier_1", key, obligation.id)]}},
+            ),
+        )
+
+    p1 = payload_for_missing(obl1)
+    p2 = payload_for_missing(obl2)
     assert p1["sources"][0]["allowed_obligation_aliases"] == ["o1", "o2"]
     assert p1["defects"][key][0]["obligation_id"] == "o1"
     assert p2["defects"][key][0]["obligation_id"] == "o2"
@@ -671,7 +762,6 @@ def test_repair_payload_includes_inventory_obligations():
 
 
 def test_r2_security_grounding_and_reconciliation_regressions(kb):
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
     from semantica_agent.modules.distillation.sql_variant_admission import stable_variant_metric_ref
 
     raw_source = frozen_source("PrivateColumn")
@@ -701,13 +791,13 @@ def test_r2_security_grounding_and_reconciliation_regressions(kb):
                 physical=[dict(claim_index=0, evidence=dict(lines=[11, 11]), filters=[flt])],
             )
 
-    def_source = frozen_source("PrivateColumn 已出票")
-    r_priv = Rule.model_validate(rule(target="PrivateColumn", display_label=None))
+    def_source = frozen_source("zone-a/PrivateColumn 已出票")
+    r_priv = _verified_rule(target="zone-a/PrivateColumn", display_label=None)
     plan_priv = NativePlan(
         {},
-        [Claim(r_priv, [SimpleNamespace(anchor=def_source["anchor"])])],
+        [_claim_at(r_priv, def_source)],
         False,
-        restricted_identifiers={"PrivateColumn"},
+        restricted_identifiers={"zone-a/PrivateColumn"},
     )
     assert not plan_priv.build() and plan_priv.review_blockers
     assert "PrivateColumn" not in str(plan_priv.docs)
@@ -719,104 +809,61 @@ def test_r2_security_grounding_and_reconciliation_regressions(kb):
 
     src_c1 = frozen_source("有效订单 = 收入 - 成本")
     src_c2 = frozen_source("有效订单 = 收入 - 税金")
-    r_c1 = Rule.model_validate(
-        rule(
-            target="PrivateColumn",
-            display_label="有效订单",
-            statement_type="formula",
-            formula="PrivateColumn = 收入 - 成本",
-            assertion="PrivateColumn 汇总已出票订单 1",
-            effective_from="2025-01-01",
-        )
+    r_c1 = _formula_rule(
+        "zone-a/PrivateColumn",
+        "zone-a/PrivateColumn = 收入 - 成本",
+        display_label="有效订单",
+        assertion="zone-a/PrivateColumn 汇总已出票订单 1",
+        effective_from="2025-01-01",
     )
-    r_c2 = Rule.model_validate(
-        rule(
-            target="PrivateColumn",
-            display_label="有效订单",
-            statement_type="formula",
-            formula="PrivateColumn = 收入 - 税金",
-            assertion="PrivateColumn 汇总已出票订单 2",
-            effective_from="2025-06-01",
-        )
+    r_c2 = _formula_rule(
+        "zone-a/PrivateColumn",
+        "zone-a/PrivateColumn = 收入 - 税金",
+        display_label="有效订单",
+        assertion="zone-a/PrivateColumn 汇总已出票订单 2",
+        effective_from="2025-06-01",
     )
-    c1 = Claim(r_c1, [SimpleNamespace(anchor=src_c1["anchor"])])
-    c2 = Claim(r_c2, [SimpleNamespace(anchor=src_c2["anchor"])])
-    plan_conf = NativePlan({}, [c1, c2], True, restricted_identifiers={"PrivateColumn"})
+    c1 = _claim_at(r_c1, src_c1)
+    c2 = _claim_at(r_c2, src_c2)
+    plan_conf = NativePlan({}, [c1, c2], True, restricted_identifiers={"zone-a/PrivateColumn"})
     plan_conf.build()
     assert c1.destination == "conflict" and "PrivateColumn" not in str(c1.other)
 
     src_same = frozen_source("有效订单 已出票")
-    r_a = Rule.model_validate(rule(target=TARGETS[0], display_label="有效订单"))
-    r_b = Rule.model_validate(rule(target=TARGETS[1], display_label="有效订单"))
-    pa = NativePlan({}, [Claim(r_a, [SimpleNamespace(anchor=src_same["anchor"])])], False)
+    r_a = _verified_rule(target=TARGETS[0], display_label="有效订单")
+    r_b = _verified_rule(target=TARGETS[1], display_label="有效订单")
+    pa = NativePlan({}, [_claim_at(r_a, src_same)], False)
     assert pa.build()
-    cb = Claim(r_b, [SimpleNamespace(anchor=src_same["anchor"])])
+    cb = _claim_at(r_b, src_same)
     pb = NativePlan(pa.docs, [cb], False)
     pb.build()
     assert cb.destination == "conflict"
 
     src_topic = frozen_source("出票流程\n确认出票")
-    proc = Narrative.model_validate(
-        dict(
-            target=TARGETS[0],
-            display_label="出票流程",
-            statement_type="process",
-            assertion="确认出票",
-            business_domain="机票",
-        )
+    proc = _narrative(
+        "process", TARGETS[0], "确认出票", display_label="出票流程", business_domain="机票"
     )
-    pt = NativePlan({}, [Claim(proc, [SimpleNamespace(anchor=src_topic["anchor"])])], True)
+    pt = NativePlan({}, [_claim_at(proc, src_topic)], True)
     assert pt.build()
-    ref_stmt = Narrative.model_validate(
-        dict(
-            target=TARGETS[0],
-            statement_type="reference",
-            assertion="见出票流程",
-            business_domain="机票",
-        )
-    )
-    ref_claim = Claim(ref_stmt, [SimpleNamespace(anchor=src_topic["anchor"])])
+    ref_stmt = _narrative("reference", TARGETS[0], "见出票流程", business_domain="机票")
+    ref_claim = _claim_at(ref_stmt, src_topic)
     pr = NativePlan(pt.docs, [ref_claim], True)
     pr.build()
     assert ref_claim.destination == "reference"
 
-    existing_metric_docs = {
-        "ontology/flight.ontology.yaml": dict(
-            version="0.3.0.dev0",
-            name="flight",
-            description="机票",
-            ontology=[],
-            annotations=dict(
-                semantica=dict(
-                    schema_version=1,
-                    pending_metrics=[
-                        dict(
-                            ref="metric:flight__count",
-                            display_name="有效订单",
-                            business_formula="已出票订单计数",
-                            pending_reason="待绑定",
-                            scope="适用范围：运营订单",
-                            depends_on_metrics=[],
-                        )
-                    ],
-                )
-            ),
-        )
-    }
-    scen = Narrative.model_validate(
-        dict(
-            target="场景A",
-            display_label="有效订单",
-            statement_type="scenario",
-            assertion="场景说明",
-            business_domain="机票",
-            metric_names=["不存在的指标"],
-        )
+    existing_metric_docs = _pending_flight_docs("metric:flight__count", "已出票订单计数")
+    scen = _narrative(
+        "scenario",
+        "场景A",
+        "场景说明",
+        display_label="有效订单",
+        business_domain="机票",
+        metric_names=["不存在的指标"],
     )
     with pytest.raises(ValueError, match="场景指标缺失"):
         NativePlan(
             existing_metric_docs,
-            [Claim(scen, [SimpleNamespace(anchor=src_same["anchor"])])],
+            [_claim_at(scen, src_same)],
             True,
         ).build()
 
@@ -846,11 +893,7 @@ def test_r2_security_grounding_and_reconciliation_regressions(kb):
 
     for bad_val in ({}, [], None):
         with Session(engine) as db, db.begin():
-            rec = db.scalars(
-                select(synthesis_records.BatchRecord).filter_by(
-                    run_id=run.run_id, stage="extract", state="verified"
-                )
-            ).one()
+            rec = _verified_extracts(db, run).one()
             rec.result = bad_val
         with Session(engine) as db:
             live = db.get(Run, run.run_id)
@@ -858,9 +901,6 @@ def test_r2_security_grounding_and_reconciliation_regressions(kb):
 
 
 def test_r3_deep_security_predicate_and_identity_regressions():
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
-    from semantica_agent.semantic_audit.contracts import ObligationItem, SourceObligationInventory
-
     uncertain_src = frozen_source("字段 PrivateColumn，用于汇总")
     raw_uncertain = {
         "claims": [
@@ -888,163 +928,82 @@ def test_r3_deep_security_predicate_and_identity_regressions():
                 physical=[dict(claim_index=0, evidence=dict(lines=[12, 12]), filters=[flt])],
             )
 
-    empty_dom_stmt = Narrative.model_validate(
-        dict(
-            target="PrivateColumn",
-            statement_type="process",
-            assertion="PrivateColumn 流程",
-            business_domain="",
-        )
+    empty_dom_stmt = _narrative(
+        "process", "zone-a/PrivateColumn", "zone-a/PrivateColumn 流程", business_domain=""
     )
-    src_ed = frozen_source("PrivateColumn 流程")
+    src_ed = frozen_source("zone-a/PrivateColumn 流程")
     plan_ed = NativePlan(
         {},
-        [Claim(empty_dom_stmt, [SimpleNamespace(anchor=src_ed["anchor"])])],
+        [_claim_at(empty_dom_stmt, src_ed)],
         False,
-        restricted_identifiers={"PrivateColumn"},
+        restricted_identifiers={"zone-a/PrivateColumn"},
     )
     assert not plan_ed.build() and plan_ed.review_blockers
     assert "privatecolumn" not in str(plan_ed.review_blockers).lower()
 
-    ont = {
-        "ontology/flight.ontology.yaml": dict(
-            version="0.3.0.dev0", name="flight", description="机票", ontology=[]
-        )
-    }
-    s_pf1 = frozen_source("有效订单 = 收入 - 成本")
-    s_pf2 = frozen_source("有效订单 = 收入 - 税金")
-    r_pf1 = Rule.model_validate(
-        rule(
-            target="PrivateColumn",
-            display_label="有效订单",
-            statement_type="formula",
-            formula="PrivateColumn = 收入 - 成本",
-            assertion="PrivateColumn = 收入 - 成本",
-        )
-    )
-    r_pf2 = Rule.model_validate(
-        rule(
-            target="PrivateColumn",
-            display_label="有效订单",
-            statement_type="formula",
-            formula="PrivateColumn = 收入 - 税金",
-            assertion="PrivateColumn = 收入 - 税金",
-        )
-    )
-    p_pf1 = NativePlan(
-        ont,
-        [Claim(r_pf1, [SimpleNamespace(anchor=s_pf1["anchor"])])],
-        True,
-        restricted_identifiers={"PrivateColumn"},
-    )
-    assert p_pf1.build()
-    c_pf2 = Claim(r_pf2, [SimpleNamespace(anchor=s_pf2["anchor"])])
-    p_pf2 = NativePlan(
-        p_pf1.docs,
-        [c_pf2],
-        True,
-        restricted_identifiers={"PrivateColumn"},
-    )
-    p_pf2.build()
-    assert c_pf2.destination == "conflict" and "PrivateColumn" not in str(c_pf2.other)
+    ont = _flight_docs()
 
-    scen_docs = {
-        "ontology/flight.ontology.yaml": dict(
-            version="0.3.0.dev0",
-            name="flight",
-            description="机票",
-            ontology=[],
-            annotations=dict(
-                semantica=dict(
-                    schema_version=1,
-                    pending_metrics=[
-                        dict(
-                            ref="metric:flight__m1",
-                            display_name="有效订单",
-                            business_formula="已出票订单",
-                            pending_reason="待绑定",
-                            scope="适用范围：运营订单",
-                            depends_on_metrics=[],
-                        )
-                    ],
-                )
-            ),
+    def formula_claim(target, basis):
+        expression = f"{target} = 收入 - {basis}"
+        src = frozen_source(expression)
+        statement = rule(
+            target=target,
+            display_label="有效订单",
+            statement_type="formula",
+            formula=expression,
+            assertion=expression,
         )
-    }
-    sc_a = Narrative.model_validate(
-        dict(
-            target=TARGETS[0],
-            display_label="核销场景",
-            statement_type="scenario",
-            assertion="场景说明",
-            business_domain="机票",
-            metric_names=["有效订单"],
-        )
+        return _claim_at(Rule.model_validate(statement), src)
+
+    for name, visible in (("PrivateColumn", True), ("zone-a/PrivateColumn", False)):
+        first = NativePlan(ont, [formula_claim(name, "成本")], True, restricted_identifiers={name})
+        assert first.build()
+        next_claim = formula_claim(name, "税金")
+        NativePlan(first.docs, [next_claim], True, restricted_identifiers={name}).build()
+        assert next_claim.destination == "conflict"
+        assert ("PrivateColumn" in str(next_claim.other)) == visible
+
+    s_pf1 = frozen_source("有效订单 = 收入 - 成本")
+    scen_docs = _pending_flight_docs("metric:flight__m1", "已出票订单")
+    sc_a = _narrative(
+        "scenario",
+        TARGETS[0],
+        "场景说明",
+        display_label="核销场景",
+        business_domain="机票",
+        metric_names=["有效订单"],
     )
-    sc_b = Narrative.model_validate(
-        dict(
-            target=TARGETS[1],
-            display_label="核销场景",
-            statement_type="scenario",
-            assertion="场景说明",
-            business_domain="机票",
-            metric_names=["有效订单"],
-        )
+    sc_b = _narrative(
+        "scenario",
+        TARGETS[1],
+        "场景说明",
+        display_label="核销场景",
+        business_domain="机票",
+        metric_names=["有效订单"],
     )
-    ps1 = NativePlan(scen_docs, [Claim(sc_a, [SimpleNamespace(anchor=s_pf1["anchor"])])], True)
+    ps1 = NativePlan(scen_docs, [_claim_at(sc_a, s_pf1)], True)
     assert ps1.build()
-    cs2 = Claim(sc_b, [SimpleNamespace(anchor=s_pf1["anchor"])])
+    cs2 = _claim_at(sc_b, s_pf1)
     ps2 = NativePlan(ps1.docs, [cs2], True)
     ps2.build()
     assert cs2.destination == "conflict"
 
     src_topic = frozen_source("出票流程\n确认出票")
-    proc = Narrative.model_validate(
-        dict(
-            target=TARGETS[0],
-            display_label="出票流程",
-            statement_type="process",
-            assertion="确认出票",
-            business_domain="机票",
-        )
+    proc = _narrative(
+        "process", TARGETS[0], "确认出票", display_label="出票流程", business_domain="机票"
     )
-    pt = NativePlan({}, [Claim(proc, [SimpleNamespace(anchor=src_topic["anchor"])])], True)
+    pt = NativePlan({}, [_claim_at(proc, src_topic)], True)
     assert pt.build()
-    wrong_ref = Narrative.model_validate(
-        dict(
-            target=TARGETS[1],
-            display_label="出票流程",
-            statement_type="reference",
-            assertion="见出票流程",
-            business_domain="机票",
-        )
+    wrong_ref = _narrative(
+        "reference", TARGETS[1], "见出票流程", display_label="出票流程", business_domain="机票"
     )
     with pytest.raises(ValueError, match="引用专题不存在或不唯一"):
-        NativePlan(
-            pt.docs, [Claim(wrong_ref, [SimpleNamespace(anchor=src_topic["anchor"])])], True
-        ).build()
+        NativePlan(pt.docs, [_claim_at(wrong_ref, src_topic)], True).build()
 
     src_two = frozen_source("已出票且排除测试单")
     key_two = src_two["id"]
     idx_two = wire.Stage2EvidenceIndex([src_two])
-    ev_two = idx_two.resolve(key_two, verify.EvidencePointer(lines=[7, 7]))
-    o1 = ObligationItem(
-        id="o_1",
-        kind="CONDITION",
-        polarity="REQUIRED",
-        source_span="已出票且排除测试单",
-        value_or_operator="已出票",
-    )
-    o2 = ObligationItem(
-        id="o_2",
-        kind="EXCEPTION",
-        polarity="EXCLUDED",
-        source_span="已出票且排除测试单",
-        value_or_operator="测试单",
-    )
-    idx_two.obligation_evidence["verifier_1", key_two, o1.id] = ev_two
-    idx_two.obligation_evidence["verifier_1", key_two, o2.id] = ev_two
-    invs_two = {"verifier_1": [SourceObligationInventory(source_id=key_two, obligations=[o1, o2])]}
+    o1, o2, invs_two = _ticket_inventory(idx_two, key_two)
     dec_two = SimpleNamespace(
         defects_by_source={
             key_two: [
@@ -1075,58 +1034,53 @@ def test_r3_deep_security_predicate_and_identity_regressions():
 
 
 def test_r4_admitted_restrictions_and_restricted_domain_opaque_ref():
-    from test_native_plan import physical_item
-    from test_sql_variant_integration import TABLE
-    from test_sql_variant_integration import claim as sql_claim
 
-    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
-
-    catalog = PinnedZoneBCatalog.from_tables(
-        [
-            dict(
-                table_fqn=TABLE,
-                columns=["Amount", "Category", "EventID"],
-                grain_candidates=["EventID"],
-            )
-        ],
-        b_snapshot_ref="snapshot",
-    )
-    c_admitted = sql_claim(text="SUM(Amount)")
-    c_admitted.statement = c_admitted.statement.model_copy(update={"display_label": "PrivateLabel"})
-    c_admitted.sources[0].rules = [
-        dict(
-            fingerprint=semantic_fingerprint(c_admitted.statement),
-            physical_evidence=[physical_item()],
-        )
-    ]
+    catalog = _amount_catalog(has_grain=True)
+    c_admitted = _amount_claim(display_label="zone-a/PrivateLabel")
     plan_adm = NativePlan(
         {},
         [c_admitted],
         True,
         zone_b_catalog=catalog,
-        restricted_identifiers={"PrivateLabel"},
+        restricted_identifiers={"zone-a/PrivateLabel"},
     )
     assert not plan_adm.build() and plan_adm.review_blockers
     assert plan_adm.review_blockers[0]["code"] == "UNSUPPORTED_RESTRICTIONS"
     assert "privatelabel" not in str(plan_adm.review_blockers).lower()
 
-    c_dom = sql_claim(text="SUM(Amount)")
-    c_dom.statement = c_dom.statement.model_copy(update={"business_domain": "PrivateDomain"})
-    c_dom.sources[0].rules = [
-        dict(
-            fingerprint=semantic_fingerprint(c_dom.statement),
-            physical_evidence=[physical_item()],
-        )
-    ]
+    c_dom = _amount_claim(business_domain="zone-a/PrivateDomain")
     plan_dom = NativePlan(
         {},
         [c_dom],
         True,
         zone_b_catalog=catalog,
-        restricted_identifiers={"PrivateDomain"},
+        restricted_identifiers={"zone-a/PrivateDomain"},
     )
     assert not plan_dom.build() and plan_dom.review_blockers
     assert "privatedomain" not in str(plan_dom.review_blockers).lower()
+
+
+def _materialize_sum(src, line, *conditions):
+    filters = [
+        dict(kind=kind, expression=expr, evidence=dict(lines=[at, at]))
+        for at, expr, kind in conditions
+    ]
+    return materialize(
+        src,
+        rule(statement_type="formula", formula="有效订单 = SUM(x)", assertion="汇总"),
+        lines=[line, line],
+        physical=[dict(claim_index=0, evidence=dict(lines=[line, line]), filters=filters)],
+    )
+
+
+def _reject_partial_expressions(src, *, valid_sum, filters, formulas=()):
+    for line in filters:
+        at, expression = line if isinstance(line, tuple) else (line, "x > 5")
+        with pytest.raises(ValueError):
+            _materialize_sum(src, valid_sum, (at, expression, "REQUIRED"))
+    for at in formulas:
+        with pytest.raises(ValueError):
+            _materialize_sum(src, at)
 
 
 def test_r4_ast_filter_grounding_rejects_alias_and_parse_failures():
@@ -1140,139 +1094,66 @@ def test_r4_ast_filter_grounding_rejects_alias_and_parse_failures():
         "WHERE x > 5 AND y = 1\n"
         "SUM(x)"
     )
-    stmt = rule(statement_type="formula", formula="有效订单 = SUM(x)", assertion="汇总")
-    for line_no in (7, 8, 9, 10, 11):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[14, 14],
-                physical=[
-                    dict(
-                        claim_index=0,
-                        evidence=dict(lines=[14, 14]),
-                        filters=[
-                            dict(
-                                kind="REQUIRED",
-                                expression="x > 5",
-                                evidence=dict(lines=[line_no, line_no]),
-                            )
-                        ],
-                    )
-                ],
-            )
-    ok_prose = materialize(
+    _reject_partial_expressions(src, valid_sum=14, filters=range(7, 12))
+    ok_prose = _materialize_sum(
         src,
-        stmt,
-        lines=[14, 14],
-        physical=[
-            dict(
-                claim_index=0,
-                evidence=dict(lines=[14, 14]),
-                filters=[
-                    dict(
-                        kind="REQUIRED",
-                        expression="status = '已出票'",
-                        evidence=dict(lines=[12, 12]),
-                    ),
-                    dict(
-                        kind="REQUIRED",
-                        expression="x > 5",
-                        evidence=dict(lines=[13, 13]),
-                    ),
-                ],
-            )
-        ],
+        14,
+        (12, "status = '已出票'", "REQUIRED"),
+        (13, "x > 5", "REQUIRED"),
     )
     assert len(ok_prose.physical_evidence[0].filters) == 2
 
 
+def _private_margin_rule(formula, assertion):
+    return _formula_rule("PrivateCol", formula, display_label="订单净额", assertion=assertion)
+
+
+def _rule_evidence(source, statement):
+    return SimpleNamespace(
+        anchor=source["anchor"],
+        rules=[dict(fingerprint=semantic_fingerprint(statement), physical_evidence=[])],
+    )
+
+
 def test_r4_frozen_identity_for_topics_and_pending_metrics():
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
 
     src = frozen_source("订单流程\n已出票订单进入核销")
-    p1 = Narrative.model_validate(
-        dict(
-            target=TARGETS[0],
-            display_label="订单流程",
-            statement_type="process",
-            assertion="已出票订单进入核销",
-            business_domain="机票",
-        )
+    p1 = _narrative(
+        "process",
+        TARGETS[0],
+        "已出票订单进入核销",
+        display_label="订单流程",
+        business_domain="机票",
     )
-    p2 = Narrative.model_validate(
-        dict(
-            target=TARGETS[1],
-            display_label="订单流程",
-            statement_type="process",
-            assertion="已出票订单进入核销",
-            business_domain="机票",
-        )
+    p2 = _narrative(
+        "process",
+        TARGETS[1],
+        "已出票订单进入核销",
+        display_label="订单流程",
+        business_domain="机票",
     )
-    c_p1 = Claim(p1, [SimpleNamespace(anchor=src["anchor"])])
+    c_p1 = _claim_at(p1, src)
     plan_t1 = NativePlan({}, [c_p1], True)
     assert plan_t1.build() and c_p1.destination == "topic"
-    c_p2 = Claim(p2, [SimpleNamespace(anchor=src["anchor"])])
+    c_p2 = _claim_at(p2, src)
     plan_t2 = NativePlan(plan_t1.docs, [c_p2], True)
     assert plan_t2.build() and c_p2.destination == "topic" and c_p2.ref != c_p1.ref
 
-    ont = {
-        "ontology/flight.ontology.yaml": dict(
-            version="0.3.0.dev0", name="flight", description="机票", ontology=[]
-        )
-    }
-    r_m1 = Rule.model_validate(
-        rule(
-            target=TARGETS[0],
-            display_label="订单净额",
-            statement_type="formula",
-            formula="订单净额 = 收入 - 成本",
-            assertion="订单净额 = 收入 - 成本",
-        )
-    )
-    r_m2 = Rule.model_validate(
-        rule(
-            target=TARGETS[1],
-            display_label="订单净额",
-            statement_type="formula",
-            formula="订单净额 = 收入 - 成本",
-            assertion="订单净额 = 收入 - 成本",
-        )
-    )
-    c_m1 = Claim(r_m1, [SimpleNamespace(anchor=src["anchor"])])
+    ont = _flight_docs()
+    r_m1 = _formula_rule(TARGETS[0], "订单净额 = 收入 - 成本", display_label="订单净额")
+    r_m2 = _formula_rule(TARGETS[1], "订单净额 = 收入 - 成本", display_label="订单净额")
+    c_m1 = _claim_at(r_m1, src)
     plan_m1 = NativePlan(ont, [c_m1], True)
     assert plan_m1.build() and c_m1.destination == "pending_metrics"
-    c_m2 = Claim(r_m2, [SimpleNamespace(anchor=src["anchor"])])
+    c_m2 = _claim_at(r_m2, src)
     plan_m2 = NativePlan(plan_m1.docs, [c_m2], True)
     plan_m2.build()
     assert c_m2.destination == "conflict"
 
-    r_rhs1 = Rule.model_validate(
-        rule(
-            target="PrivateCol",
-            display_label="订单净额",
-            statement_type="formula",
-            formula="PrivateCol = 收入 - 成本",
-            assertion="订单净额按口径计算",
-        )
-    )
-    r_rhs2 = Rule.model_validate(
-        rule(
-            target="PrivateCol",
-            display_label="订单净额",
-            statement_type="formula",
-            formula="PrivateCol = 收入 - 税金",
-            assertion="订单净额按口径计算",
-        )
-    )
-    ev1 = SimpleNamespace(
-        anchor=src["anchor"],
-        rules=[dict(fingerprint=semantic_fingerprint(r_rhs1), physical_evidence=[])],
-    )
-    ev2 = SimpleNamespace(
-        anchor=src["anchor"],
-        rules=[dict(fingerprint=semantic_fingerprint(r_rhs2), physical_evidence=[])],
-    )
+    r_rhs1 = _private_margin_rule("PrivateCol = 收入 - 成本", "订单净额按口径计算")
+    r_rhs2 = _private_margin_rule("PrivateCol = 收入 - 税金", "订单净额按口径计算")
+    ev1 = _rule_evidence(src, r_rhs1)
+    ev2 = _rule_evidence(src, r_rhs2)
     c_rhs1 = Claim(r_rhs1, [ev1])
     plan_rhs1 = NativePlan(ont, [c_rhs1], True, restricted_identifiers={"PrivateCol"})
     assert plan_rhs1.build() and c_rhs1.destination == "pending_metrics"
@@ -1291,19 +1172,9 @@ def test_r4_verified_checksum_mismatch_blocks_target_and_materialization(kb):
         kb, target, "checksum_mismatch", configure=True
     )
 
-    class LabeledClean(Adaptive):
-        def result(self, stage, keys, answer):
-            if stage == "extract":
-                answer["claims"][0]["rule"].update(target=target, display_label="有效订单")
-            return answer
-
-    done = analyze((engine, settings, run), LabeledClean())
+    done = _analyze_labeled_order((engine, settings, run), target)
     with Session(engine) as db, db.begin():
-        rec = db.scalars(
-            select(synthesis_records.BatchRecord).filter_by(
-                run_id=done.run_id, stage="extract", state="verified"
-            )
-        ).first()
+        rec = _verified_extracts(db, done).first()
         assert rec is not None
         rec.checksum = "0" * 64
     with Session(engine) as db, db.begin():
@@ -1316,10 +1187,36 @@ def test_r4_verified_checksum_mismatch_blocks_target_and_materialization(kb):
         )
 
 
-def test_r4_cross_run_pagination_individual_run_and_scope_redaction(kb):
+def _attach_review(db, snapshot, proposal_id, title, fingerprint, *runs):
     from datetime import UTC, datetime
 
     from semantica_agent.modules.distillation.models import DistillationProposal
+
+    now = datetime.now(UTC)
+    db.add(
+        DistillationProposal(
+            proposal_id=proposal_id,
+            project_id=snapshot.project_id,
+            source="migration",
+            title=title,
+            summary=title,
+            status="pending_review",
+            current_revision=1,
+            evidence_fingerprint=fingerprint,
+            created_by_user_id=snapshot.user_id,
+            created_by_username="admin",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    live = [db.get(Run, row.run_id) for row in runs]
+    for row in live:
+        row.proposal_id = proposal_id
+        row.revision = 1
+    return live
+
+
+def test_r4_cross_run_pagination_individual_run_and_scope_redaction(kb):
     from semantica_agent.modules.distillation.synthesis_router import (
         _RESTRICTED_UNAVAILABLE,
         _item,
@@ -1338,43 +1235,18 @@ def test_r4_cross_run_pagination_individual_run_and_scope_redaction(kb):
         target="订单净额",
         task_id="shared_task",
     )
-    now = datetime.now(UTC)
     with Session(engine) as db, db.begin():
-        prop = DistillationProposal(
-            proposal_id="prop_paginated_r4",
-            project_id=snapshot.project_id,
-            source="migration",
-            title="分页脱敏测试",
-            summary="分页脱敏测试",
-            status="pending_review",
-            current_revision=1,
-            evidence_fingerprint="fp_r4",
-            created_by_user_id=snapshot.user_id,
-            created_by_username="admin",
-            created_at=now,
-            updated_at=now,
+        live1, _ = _attach_review(
+            db, snapshot, "prop_paginated_r4", "分页脱敏测试", "fp_r4", run1, run2
         )
-        db.add(prop)
-        live1 = db.get(Run, run1.run_id)
-        live2 = db.get(Run, run2.run_id)
-        live1.proposal_id = live2.proposal_id = prop.proposal_id
-        live1.revision = live2.revision = 1
-        db.add(
-            synthesis_records.BatchRecord(
-                run_id=run2.run_id,
-                stage="repair",
-                digest="peer_restrict",
-                ordinal=0,
-                inputs=[],
-                state="rejected",
-                attempts=[dict(job=None, restricted_identifiers=[target])],
-            )
-        )
+        # Simulate an old database row containing an internal path.
+        live1.target = f"zone-a/{target}"
+        db.add(_rejected_repair(run2, "peer_restrict", target))
         row = db.scalars(select(Evidence).filter_by(run_id=run1.run_id)).one()
         stmt = rule(
-            target=target,
-            applicable_scope=target,
-            assertion=f"{target} 汇总已出票订单",
+            target=live1.target,
+            applicable_scope=live1.target,
+            assertion=f"{live1.target} 汇总已出票订单",
         )
         row.status = "CONFLICTED"
         row.rules = [
@@ -1383,7 +1255,9 @@ def test_r4_cross_run_pagination_individual_run_and_scope_redaction(kb):
                 status="CONFLICTED",
                 reason="业务分歧",
                 rule=stmt,
-                alternatives=[dict(ref="rule:a__r1", path="a.yaml", definition=f"{target} 旧定义")],
+                alternatives=[
+                    dict(ref="rule:a__r1", path="a.yaml", definition=f"{live1.target} 旧定义")
+                ],
             )
         ]
     with Session(engine) as db:
@@ -1415,33 +1289,12 @@ def test_r4_cross_run_pagination_individual_run_and_scope_redaction(kb):
 
 
 def test_r4_audit_to_repair_preserves_exact_obligation_identity(monkeypatch):
-    from semantica_agent.semantic_audit.contracts import (
-        ObligationItem,
-        SourceObligationInventory,
-    )
     from semantica_agent.semantic_audit.wire import AuditWireV3, materialize_audit_v3
 
     src = frozen_source("已出票且排除测试单")
     key = src["id"]
     idx = wire.Stage2EvidenceIndex([src])
-    ev = idx.resolve(key, verify.EvidencePointer(lines=[7, 7]))
-    o1 = ObligationItem(
-        id="o_1",
-        kind="CONDITION",
-        polarity="REQUIRED",
-        source_span="已出票且排除测试单",
-        value_or_operator="已出票",
-    )
-    o2 = ObligationItem(
-        id="o_2",
-        kind="EXCEPTION",
-        polarity="EXCLUDED",
-        source_span="已出票且排除测试单",
-        value_or_operator="测试单",
-    )
-    idx.obligation_evidence["verifier_1", key, o1.id] = ev
-    idx.obligation_evidence["verifier_1", key, o2.id] = ev
-    invs = {"verifier_1": [SourceObligationInventory(source_id=key, obligations=[o1, o2])]}
+    _, _, invs = _ticket_inventory(idx, key)
     batch = materialize(src, rule())
     cid = batch.grouped()[key][0].id
     audit_wire = AuditWireV3.model_validate(
@@ -1490,14 +1343,7 @@ def test_r4_audit_to_repair_preserves_exact_obligation_identity(monkeypatch):
 
 
 def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
-    from datetime import UTC, datetime
-
-    from test_native_plan import physical_item
-    from test_sql_variant_integration import TABLE, _mapped_docs
-    from test_sql_variant_integration import claim as sql_claim
-
-    from semantica_agent.modules.distillation.models import DistillationProposal
-    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
+    from test_sql_variant_integration import _mapped_docs
 
     src = frozen_source(
         "x > 5 || y = 1\n"
@@ -1510,123 +1356,36 @@ def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
         "- (SUM(x))\n"
         "SUM(x)"
     )
-    stmt = rule(statement_type="formula", formula="有效订单 = SUM(x)", assertion="汇总")
-    for line_no in (7, 8, 9, 10):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[15, 15],
-                physical=[
-                    dict(
-                        claim_index=0,
-                        evidence=dict(lines=[15, 15]),
-                        filters=[
-                            dict(
-                                kind="REQUIRED",
-                                expression="x > 5",
-                                evidence=dict(lines=[line_no, line_no]),
-                            )
-                        ],
-                    )
-                ],
-            )
-    for formula_line in (13, 14):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[formula_line, formula_line],
-                physical=[dict(claim_index=0, evidence=dict(lines=[formula_line, formula_line]))],
-            )
-    ok = materialize(
+    _reject_partial_expressions(src, valid_sum=15, filters=range(7, 11), formulas=(13, 14))
+    ok = _materialize_sum(
         src,
-        stmt,
-        lines=[15, 15],
-        physical=[
-            dict(
-                claim_index=0,
-                evidence=dict(lines=[15, 15]),
-                filters=[
-                    dict(
-                        kind="REQUIRED",
-                        expression="x > 5 AND y = 1",
-                        evidence=dict(lines=[11, 11]),
-                    ),
-                    dict(
-                        kind="EXPLANATORY",
-                        expression="按业务范围汇总",
-                        evidence=dict(lines=[12, 12]),
-                    ),
-                ],
-            )
-        ],
+        15,
+        (11, "x > 5 AND y = 1", "REQUIRED"),
+        (12, "按业务范围汇总", "EXPLANATORY"),
     )
     assert len(ok.physical_evidence[0].filters) == 2
 
-    ont = {
-        "ontology/flight.ontology.yaml": dict(
-            version="0.3.0.dev0", name="flight", description="机票", ontology=[]
-        )
-    }
-    r_p1 = Rule.model_validate(
-        rule(
-            target="PrivateCol",
-            display_label="订单净额",
-            statement_type="formula",
-            formula="订单净额 = 收入 - 成本",
-            assertion="订单净额 = 收入 - 成本",
-        )
-    )
-    r_p2 = Rule.model_validate(
-        rule(
-            target="订单净额",
-            display_label="净利润",
-            statement_type="formula",
-            formula="订单净额 = 收入 - 成本",
-            assertion="订单净额 = 收入 - 成本",
-        )
-    )
-    plan_p1 = NativePlan(ont, [Claim(r_p1, [SimpleNamespace(anchor=src["anchor"])])], True)
+    ont = _flight_docs()
+    r_p1 = _formula_rule("PrivateCol", "订单净额 = 收入 - 成本", display_label="订单净额")
+    r_p2 = _formula_rule("订单净额", "订单净额 = 收入 - 成本", display_label="净利润")
+    plan_p1 = NativePlan(ont, [_claim_at(r_p1, src)], True)
     assert plan_p1.build()
-    c_p2 = Claim(r_p2, [SimpleNamespace(anchor=src["anchor"])])
+    c_p2 = _claim_at(r_p2, src)
     NativePlan(plan_p1.docs, [c_p2], True).build()
     assert c_p2.destination == "conflict"
 
-    r_d1 = Rule.model_validate(rule(target="PrivateDef", display_label="订单规则"))
-    r_d2 = Rule.model_validate(rule(target="订单规则"))
-    plan_d1 = NativePlan({}, [Claim(r_d1, [SimpleNamespace(anchor=src["anchor"])])], False)
+    r_d1 = _verified_rule(target="PrivateDef", display_label="订单规则")
+    r_d2 = _verified_rule(target="订单规则")
+    plan_d1 = NativePlan({}, [_claim_at(r_d1, src)], False)
     assert plan_d1.build()
-    c_d2 = Claim(r_d2, [SimpleNamespace(anchor=src["anchor"])])
+    c_d2 = _claim_at(r_d2, src)
     NativePlan(plan_d1.docs, [c_d2], False).build()
     assert c_d2.destination == "conflict"
 
-    r_c8_1 = Rule.model_validate(
-        rule(
-            target="PrivateCol",
-            display_label="订单净额",
-            statement_type="formula",
-            formula="PrivateCol = 收入 - 税金",
-            assertion="订单净额 = 收入 - 成本",
-        )
-    )
-    r_c8_2 = Rule.model_validate(
-        rule(
-            target="PrivateCol",
-            display_label="订单净额",
-            statement_type="formula",
-            formula="PrivateCol = 收入 - 成本",
-            assertion="订单净额 = 收入 - 成本",
-        )
-    )
-    ev_c8_1 = SimpleNamespace(
-        anchor=src["anchor"],
-        rules=[dict(fingerprint=semantic_fingerprint(r_c8_1), physical_evidence=[])],
-    )
-    ev_c8_2 = SimpleNamespace(
-        anchor=src["anchor"],
-        rules=[dict(fingerprint=semantic_fingerprint(r_c8_2), physical_evidence=[])],
-    )
+    r_c8_1 = _private_margin_rule("PrivateCol = 收入 - 税金", "订单净额 = 收入 - 成本")
+    r_c8_2 = _private_margin_rule("PrivateCol = 收入 - 成本", "订单净额 = 收入 - 成本")
+    ev_c8_1 = _rule_evidence(src, r_c8_1)
+    ev_c8_2 = _rule_evidence(src, r_c8_2)
     plan_c8 = NativePlan(
         ont, [Claim(r_c8_1, [ev_c8_1])], True, restricted_identifiers={"PrivateCol"}
     )
@@ -1636,56 +1395,44 @@ def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
     assert c_c8_2.destination == "conflict"
 
     mapped = _mapped_docs()
-    r_m = Rule.model_validate(
-        rule(
-            target="PrivateCol",
-            display_label="订单净额",
-            business_domain="demo",
-            precision="整数",
-            grain="eventid",
-            unit="元",
-            effective_from=None,
-            statement_type="formula",
-            formula="PrivateCol = SUM(amount)",
-            assertion="PrivateCol = SUM(amount)",
-        )
+    r_m = _formula_rule(
+        "PrivateCol",
+        "PrivateCol = SUM(amount)",
+        display_label="订单净额",
+        business_domain="demo",
+        precision="整数",
+        grain="eventid",
+        unit="元",
+        effective_from=None,
     )
-    c_m1 = Claim(r_m, [SimpleNamespace(anchor=src["anchor"])])
+    c_m1 = _claim_at(r_m, src)
     p_m1 = NativePlan(mapped, [c_m1], True, restricted_identifiers={"PrivateCol"})
     assert p_m1.build() and c_m1.destination == "metric"
-    c_m2 = Claim(r_m, [SimpleNamespace(anchor=src["anchor"])])
+    c_m2 = _claim_at(r_m, src)
     p_m2 = NativePlan(p_m1.docs, [c_m2], True, restricted_identifiers={"PrivateCol"})
     assert p_m2.build() == [] and c_m2.destination == "reuse"
 
-    r_bad_unit = r_m.model_copy(update={"unit": "PrivateUnit"})
-    c_bu = Claim(r_bad_unit, [SimpleNamespace(anchor=src["anchor"])])
+    unit_source = frozen_source("PrivateCol = SUM(amount)，单位 PrivateUnit")
+    supported_unit = _claim_at(r_m.model_copy(update={"unit": "PrivateUnit"}), unit_source)
+    unit_plan = NativePlan(
+        mapped, [supported_unit], True, restricted_identifiers={"PrivateCol", "PrivateUnit"}
+    )
+    assert unit_plan.build() and supported_unit.destination == "metric"
+    dataset = unit_plan.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]
+    assert dataset["metrics"][-1]["nonportable_extensions"][0]["data"]["unit"] == "PrivateUnit"
+
+    r_bad_unit = r_m.model_copy(update={"unit": "zone-a/PrivateUnit"})
+    c_bu = _claim_at(r_bad_unit, src)
     with pytest.raises(ValueError):
         NativePlan(
-            mapped, [c_bu], True, restricted_identifiers={"PrivateCol", "PrivateUnit"}
+            mapped, [c_bu], True, restricted_identifiers={"PrivateCol", "zone-a/PrivateUnit"}
         ).build()
 
-    catalog = PinnedZoneBCatalog.from_tables(
-        [
-            dict(
-                table_fqn=TABLE,
-                columns=["Amount", "Category", "EventID"],
-                grain_candidates=["EventID"],
-            )
-        ],
-        b_snapshot_ref="snapshot",
-    )
-    c_v1 = sql_claim(text="SUM(Amount)")
-    c_v1.statement = c_v1.statement.model_copy(update={"display_label": "订单合计"})
-    c_v1.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(c_v1.statement), physical_evidence=[physical_item()])
-    ]
+    catalog = _amount_catalog(has_grain=True)
+    c_v1 = _amount_claim(display_label="订单合计")
     p_v1 = NativePlan({}, [c_v1], True, zone_b_catalog=catalog)
     assert p_v1.build() and c_v1.destination == "metric"
-    c_v2 = sql_claim(text="SUM(Amount)")
-    c_v2.statement = c_v2.statement.model_copy(update={"display_label": "订单总计"})
-    c_v2.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(c_v2.statement), physical_evidence=[physical_item()])
-    ]
+    c_v2 = _amount_claim(display_label="订单总计")
     p_v2 = NativePlan(p_v1.docs, [c_v2], True, zone_b_catalog=catalog)
     p_v2.build()
     assert c_v2.destination == "reuse"
@@ -1703,39 +1450,12 @@ def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
         target=target,
         task_id="same_target_prop_b",
     )
-    now = datetime.now(UTC)
     with Session(engine) as db, db.begin():
-        prop = DistillationProposal(
-            proposal_id="prop_same_target_r5",
-            project_id=snapshot.project_id,
-            source="migration",
-            title="同目标多轮脱敏",
-            summary="同目标多轮脱敏",
-            status="pending_review",
-            current_revision=1,
-            evidence_fingerprint="fp_r5",
-            created_by_user_id=snapshot.user_id,
-            created_by_username="admin",
-            created_at=now,
-            updated_at=now,
+        la, lb = _attach_review(
+            db, snapshot, "prop_same_target_r5", "同目标多轮脱敏", "fp_r5", run_a, run_b
         )
-        db.add(prop)
-        la = db.get(Run, run_a.run_id)
-        lb = db.get(Run, run_b.run_id)
-        la.proposal_id = lb.proposal_id = prop.proposal_id
-        la.revision = lb.revision = 1
         lb.created_at = la.created_at.replace(year=la.created_at.year - 1)
-        db.add(
-            synthesis_records.BatchRecord(
-                run_id=run_b.run_id,
-                stage="repair",
-                digest="older_run_restrict",
-                ordinal=0,
-                inputs=[],
-                state="rejected",
-                attempts=[dict(job=None, restricted_identifiers=[target])],
-            )
-        )
+        db.add(_rejected_repair(run_b, "older_run_restrict", target))
         row = db.scalars(select(Evidence).filter_by(run_id=run_a.run_id)).one()
         st = rule(target=target, applicable_scope=target, assertion=f"{target} 口径")
         row.status = "CONFLICTED"
@@ -1759,7 +1479,15 @@ def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
         params={"expected_revision": 1, "page": 1, "page_size": 10},
     )
     assert rev.status_code == 200
-    assert target not in str(rev.json()["data"])
+    data = rev.json()["data"]
+    assert {row["target"] for row in data["runs"]} == {target}
+    (item,) = data["items"]
+    (link,) = item["rules"]
+    assert link["conflict_quote"] == f"{target} 口径"
+    assert link["scope"] == target
+    (other,) = link["alternatives"]
+    assert target not in other["path"] and target not in other["ref"]
+    assert other["definition"] == f"{target} 旧定义"
 
 
 def test_r5_malformed_verified_result_with_matching_checksum_blocks_materialization(kb):
@@ -1770,19 +1498,9 @@ def test_r5_malformed_verified_result_with_matching_checksum_blocks_materializat
         kb, target, "malformed_matching_checksum", configure=True
     )
 
-    class LabeledClean2(Adaptive):
-        def result(self, stage, keys, answer):
-            if stage == "extract":
-                answer["claims"][0]["rule"].update(target=target, display_label="有效订单")
-            return answer
-
-    done_mal = analyze((engine2, settings2, run_mal), LabeledClean2())
+    done_mal = _analyze_labeled_order((engine2, settings2, run_mal), target)
     with Session(engine2) as db, db.begin():
-        rec = db.scalars(
-            select(synthesis_records.BatchRecord).filter_by(
-                run_id=done_mal.run_id, stage="extract", state="verified"
-            )
-        ).first()
+        rec = _verified_extracts(db, done_mal).first()
         rec.result = {"invalid": True}
         rec.checksum = synthesis_records.digest(rec.result)
     with Session(engine2) as db, db.begin():
@@ -1793,16 +1511,9 @@ def test_r5_malformed_verified_result_with_matching_checksum_blocks_materializat
 
 
 def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
-    from datetime import UTC, datetime
+    from test_sql_variant_integration import _mapped_docs
 
-    from test_native_plan import physical_item
-    from test_sql_variant_integration import TABLE, _mapped_docs
-    from test_sql_variant_integration import claim as sql_claim
-
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
-    from semantica_agent.modules.distillation.models import DistillationProposal
     from semantica_agent.modules.distillation.native_plan import _ref_contains_restricted
-    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
     from semantica_agent.modules.distillation.synthesis_router import (
         _RESTRICTED_UNAVAILABLE,
         _item,
@@ -1826,53 +1537,20 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
         "SUM(x) ||\n"
         "SUM(x)"
     )
-    stmt = rule(statement_type="formula", formula="有效订单 = SUM(x)", assertion="汇总")
-    for line_no in (7, 8, 9, 10, 11):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[17, 17],
-                physical=[
-                    dict(
-                        claim_index=0,
-                        evidence=dict(lines=[17, 17]),
-                        filters=[
-                            dict(
-                                kind="REQUIRED",
-                                expression="x > 5",
-                                evidence=dict(lines=[line_no, line_no]),
-                            )
-                        ],
-                    )
-                ],
-            )
-    for formula_line in (12, 13, 14, 15, 16):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[formula_line, formula_line],
-                physical=[dict(claim_index=0, evidence=dict(lines=[formula_line, formula_line]))],
-            )
+    _reject_partial_expressions(src, valid_sum=17, filters=range(7, 12), formulas=range(12, 17))
 
-    r_def1 = Rule.model_validate(rule(target="PrivateDef", display_label="订单规则"))
-    r_def2 = Rule.model_validate(rule(target="PrivateDef", display_label="有效订单规则"))
-    p_def1 = NativePlan({}, [Claim(r_def1, [SimpleNamespace(anchor=src["anchor"])])], False)
+    r_def1 = _verified_rule(target="PrivateDef", display_label="订单规则")
+    r_def2 = _verified_rule(target="PrivateDef", display_label="有效订单规则")
+    p_def1 = NativePlan({}, [_claim_at(r_def1, src)], False)
     assert p_def1.build()
-    c_def2 = Claim(r_def2, [SimpleNamespace(anchor=src["anchor"])])
+    c_def2 = _claim_at(r_def2, src)
     p_def2 = NativePlan(p_def1.docs, [c_def2], False)
     assert p_def2.build() == [] and c_def2.destination == "reuse"
 
     ont_path = next(p for p in p_def1.docs if p.startswith("ontology/"))
     draft_plan = NativePlan(
         {},
-        [
-            Claim(
-                Rule.model_validate(rule(target="订单规则")),
-                [SimpleNamespace(anchor=src["anchor"])],
-            )
-        ],
+        [_claim_at(_verified_rule(target="订单规则"), src)],
         False,
     )
     draft_plan.include_draft(ont_path, p_def1.docs[ont_path])
@@ -1885,11 +1563,9 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
 
     from copy import deepcopy
 
-    c_conf = Claim(
-        Rule.model_validate(
-            rule(target="PrivateDef", display_label="订单规则", assertion="变更口径")
-        ),
-        [SimpleNamespace(anchor=src["anchor"])],
+    c_conf = _claim_at(
+        _verified_rule(target="PrivateDef", display_label="订单规则", assertion="变更口径"),
+        src,
     )
     scope_text = "机票 · 订单 · 运营订单 · 不适用 · 不适用 · 2025-01-01 · 截止不限"
     conflict_docs = {
@@ -1905,7 +1581,7 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
                         dict(
                             ref="rule:flight__privatedef_r1",
                             display_name="订单规则",
-                            description="PrivateDef 原始定义",
+                            description="zone-a/PrivateDef 原始定义",
                             scope=scope_text,
                             concept_refs=[],
                             conditions=[],
@@ -1921,86 +1597,42 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
     assert "privatedef" not in str(c_conf.other).lower()
     assert c_conf.other[0]["path"] == "受限资产路径"
 
-    r_gen = Rule.model_validate(rule(target="订单规则"))
-    p_gen_seed = NativePlan({}, [Claim(r_gen, [SimpleNamespace(anchor=src["anchor"])])], False)
+    r_gen = _verified_rule(target="订单规则")
+    p_gen_seed = NativePlan({}, [_claim_at(r_gen, src)], False)
     assert p_gen_seed.build()
     gen_rule_docs = deepcopy(p_gen_seed.docs)
     ont_gen = next(doc for p, doc in gen_rule_docs.items() if p.startswith("ontology/"))
     ont_gen["annotations"]["semantica"]["rules"][0]["ref"] = "rule:d1234567890abcdef__r" + "a" * 24
-    c_gen = Claim(r_gen, [SimpleNamespace(anchor=src["anchor"])])
+    c_gen = _claim_at(r_gen, src)
     NativePlan(gen_rule_docs, [c_gen], False).build()
     assert c_gen.destination == "conflict"
 
-    proc_priv = Narrative.model_validate(
-        dict(
-            target="PrivateCol",
-            display_label="订单流程",
-            statement_type="process",
-            assertion="核销步骤",
-            business_domain="机票",
-        )
+    proc_priv = _narrative(
+        "process", "PrivateCol", "核销步骤", display_label="订单流程", business_domain="机票"
     )
-    p_proc = NativePlan({}, [Claim(proc_priv, [SimpleNamespace(anchor=src["anchor"])])], True)
+    p_proc = NativePlan({}, [_claim_at(proc_priv, src)], True)
     assert p_proc.build()
-    ref_diff = Narrative.model_validate(
-        dict(
-            target="订单流程",
-            statement_type="reference",
-            assertion="见订单流程",
-            business_domain="机票",
-        )
-    )
+    ref_diff = _narrative("reference", "订单流程", "见订单流程", business_domain="机票")
     with pytest.raises(ValueError, match="引用专题不存在或不唯一"):
-        NativePlan(
-            p_proc.docs, [Claim(ref_diff, [SimpleNamespace(anchor=src["anchor"])])], True
-        ).build()
+        NativePlan(p_proc.docs, [_claim_at(ref_diff, src)], True).build()
 
-    unbound_catalog = PinnedZoneBCatalog.from_tables(
-        [
-            dict(
-                table_fqn=TABLE,
-                columns=["Amount", "Category", "EventID"],
-                grain_candidates=[],
-            )
-        ],
-        b_snapshot_ref="snapshot",
-    )
-    cu1 = sql_claim(text="SUM(Amount)")
-    cu1.statement = cu1.statement.model_copy(update={"display_label": "订单合计"})
-    cu1.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(cu1.statement), physical_evidence=[physical_item()])
-    ]
+    unbound_catalog = _amount_catalog(has_grain=False)
+    cu1 = _amount_claim(display_label="订单合计")
     pu1 = NativePlan({}, [cu1], True, zone_b_catalog=unbound_catalog)
     assert pu1.build() and cu1.destination == "pending_metrics"
-    cu2 = sql_claim(text="SUM(Amount)")
-    cu2.statement = cu2.statement.model_copy(update={"display_label": "订单总计"})
-    cu2.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(cu2.statement), physical_evidence=[physical_item()])
-    ]
+    cu2 = _amount_claim(display_label="订单总计")
     pu2 = NativePlan(pu1.docs, [cu2], True, zone_b_catalog=unbound_catalog)
     pu2.build()
     assert cu2.destination == "reuse" and not pu2.review_blockers
 
     mapped = _mapped_docs()
-    r_amount_unit = Rule.model_validate(
-        rule(
-            target="合计",
-            business_domain="demo",
-            precision="整数",
-            grain="eventid",
-            unit="Amount",
-            effective_from=None,
-            statement_type="formula",
-            formula="合计 = SUM(amount)",
-            assertion="合计 = SUM(amount)",
-        )
-    )
+    r_amount_unit = _total_rule(unit="zone-a/Amount")
     with pytest.raises(ValueError):
         NativePlan(
             mapped,
-            [Claim(r_amount_unit, [SimpleNamespace(anchor=src["anchor"])])],
+            [_claim_at(r_amount_unit, src)],
             True,
-            restricted_identifiers={"Amount"},
+            restricted_identifiers={"zone-a/Amount"},
         ).build()
 
     client, _ = kb
@@ -2008,38 +1640,10 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
     engine, settings, snapshot, run1 = _discover_target_run(
         kb, target, "target_ref_redaction", configure=True
     )
-    now = datetime.now(UTC)
     stored_ref = f"metric:sales_8de4e0ea7370__{target}_74a097d2bb51"
     with Session(engine) as db, db.begin():
-        prop = DistillationProposal(
-            proposal_id="prop_tref_r6",
-            project_id=snapshot.project_id,
-            source="migration",
-            title="目标引用脱敏",
-            summary="目标引用脱敏",
-            status="pending_review",
-            current_revision=1,
-            evidence_fingerprint="fp_r6",
-            created_by_user_id=snapshot.user_id,
-            created_by_username="admin",
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(prop)
-        live = db.get(Run, run1.run_id)
-        live.proposal_id = prop.proposal_id
-        live.revision = 1
-        db.add(
-            synthesis_records.BatchRecord(
-                run_id=run1.run_id,
-                stage="repair",
-                digest="tref_restrict",
-                ordinal=0,
-                inputs=[],
-                state="rejected",
-                attempts=[dict(job=None, restricted_identifiers=[target])],
-            )
-        )
+        _attach_review(db, snapshot, "prop_tref_r6", "目标引用脱敏", "fp_r6", run1)
+        db.add(_rejected_repair(run1, "tref_restrict", target))
         row = db.scalars(select(Evidence).filter_by(run_id=run1.run_id)).one()
         st = rule(target=target, assertion="安全口径")
         row.status = "MERGED"
@@ -2068,17 +1672,18 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
     ):
         resp = client.get(url, params=params)
         assert resp.status_code == 200
-        assert target not in str(resp.json()["data"])
+        data = resp.json()["data"]
+        (evidence,) = data["items"]
+        (link,) = evidence["rules"]
+        assert link["target_ref"].startswith("ref:r_")
+        assert target not in link["target_ref"]
+        assert stored_ref not in str(data)
 
 
 def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
-    from test_native_plan import physical_item
-    from test_sql_variant_integration import TABLE, _mapped_docs
-    from test_sql_variant_integration import claim as sql_claim
+    from test_sql_variant_integration import _mapped_docs
 
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
     from semantica_agent.modules.distillation.native_plan import _ref_contains_restricted
-    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
 
     scoped_ref = "metric:sales_e04eb29020ea__ndc_segment_i_74a097d2bb51_s1e14f935770caf14a5b9"
     assert _ref_contains_restricted(scoped_ref, {"ndc_segment_incentive_cny"})
@@ -2102,50 +1707,17 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
         "SUM(x) AS\n"
         "SUM(x)"
     )
-    stmt = rule(statement_type="formula", formula="有效订单 = SUM(x)", assertion="汇总")
-    for line_no in (7, 8, 9, 10):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[16, 16],
-                physical=[
-                    dict(
-                        claim_index=0,
-                        evidence=dict(lines=[16, 16]),
-                        filters=[
-                            dict(
-                                kind="REQUIRED",
-                                expression="x > 5",
-                                evidence=dict(lines=[line_no, line_no]),
-                            )
-                        ],
-                    )
-                ],
-            )
-    for formula_line in (11, 12, 13, 14, 15):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[formula_line, formula_line],
-                physical=[dict(claim_index=0, evidence=dict(lines=[formula_line, formula_line]))],
-            )
+    _reject_partial_expressions(src, valid_sum=16, filters=range(7, 11), formulas=range(11, 16))
 
-    r_priv = Rule.model_validate(rule(target="PrivateDef", display_label="订单规则"))
-    r_flt = Rule.model_validate(
-        rule(
-            target="订单规则",
-            statement_type="filter",
-            assertion="仅限有效订单",
-            conditions=["有效"],
-        )
+    r_priv = _verified_rule(target="PrivateDef", display_label="订单规则")
+    r_flt = _verified_rule(
+        target="订单规则", statement_type="filter", assertion="仅限有效订单", conditions=["有效"]
     )
     p_iso = NativePlan(
         {},
         [
-            Claim(r_priv, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(r_flt, [SimpleNamespace(anchor=src["anchor"])]),
+            _claim_at(r_priv, src),
+            _claim_at(r_flt, src),
         ],
         False,
     )
@@ -2154,13 +1726,13 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
     rule_items = ont_iso["annotations"]["semantica"]["rules"]
     assert rule_items[0]["concept_refs"] != rule_items[1]["concept_refs"]
 
-    r_dup1 = Rule.model_validate(rule(target="PrivateDef", display_label="订单规则A"))
-    r_dup2 = Rule.model_validate(rule(target="PrivateDef", display_label="订单规则B"))
+    r_dup1 = _verified_rule(target="PrivateDef", display_label="订单规则A")
+    r_dup2 = _verified_rule(target="PrivateDef", display_label="订单规则B")
     p_dup = NativePlan(
         {},
         [
-            Claim(r_dup1, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(r_dup2, [SimpleNamespace(anchor=src["anchor"])]),
+            _claim_at(r_dup1, src),
+            _claim_at(r_dup2, src),
         ],
         False,
     )
@@ -2168,113 +1740,49 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
     ont_dup = next(doc for p, doc in p_dup.docs.items() if p.startswith("ontology/"))
     assert len(ont_dup["annotations"]["semantica"]["rules"]) == 1
 
-    admitted_cat = PinnedZoneBCatalog.from_tables(
-        [
-            dict(
-                table_fqn=TABLE,
-                columns=["Amount", "Category", "EventID"],
-                grain_candidates=["EventID"],
-            )
-        ],
-        b_snapshot_ref="snapshot",
-    )
+    admitted_cat = _amount_catalog(has_grain=True)
     for cat, expected_dest in (
         (admitted_cat, "metric"),
         (
-            PinnedZoneBCatalog.from_tables(
-                [
-                    dict(
-                        table_fqn=TABLE,
-                        columns=["Amount", "Category", "EventID"],
-                        grain_candidates=[],
-                    )
-                ],
-                b_snapshot_ref="snapshot",
-            ),
+            _amount_catalog(has_grain=False),
             "pending_metrics",
         ),
     ):
-        a1 = sql_claim(text="SUM(Amount)", doc="d1")
-        a2 = sql_claim(text="SUM(Amount)", doc="d2")
-        a1.statement = a1.statement.model_copy(update={"display_label": "订单合计"})
-        a2.statement = a2.statement.model_copy(update={"display_label": "订单总计"})
-        a1.sources[0].rules = [
-            dict(
-                fingerprint=semantic_fingerprint(a1.statement), physical_evidence=[physical_item()]
-            )
-        ]
-        a2.sources[0].rules = [
-            dict(
-                fingerprint=semantic_fingerprint(a2.statement), physical_evidence=[physical_item()]
-            )
-        ]
+        a1 = _amount_claim(doc="d1", display_label="订单合计")
+        a2 = _amount_claim(doc="d2", display_label="订单总计")
         p_same = NativePlan({}, [a1, a2], True, zone_b_catalog=cat)
         assert p_same.build() and not p_same.review_blockers
         assert a1.destination == expected_dest and a2.destination == expected_dest
 
-    unbound_cat = PinnedZoneBCatalog.from_tables(
-        [dict(table_fqn=TABLE, columns=["Amount", "Category", "EventID"], grain_candidates=[])],
-        b_snapshot_ref="snapshot",
-    )
-    cu = sql_claim(text="SUM(Amount)")
-    cu.statement = cu.statement.model_copy(update={"display_label": "订单合计"})
-    cu.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(cu.statement), physical_evidence=[physical_item()])
-    ]
+    unbound_cat = _amount_catalog(has_grain=False)
+    cu = _amount_claim(display_label="订单合计")
     pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
     assert pu.build()
-    wrong_ref = Narrative.model_validate(
-        dict(
-            target="订单合计",
-            statement_type="reference",
-            assertion="见专题",
-            business_domain=cu.statement.business_domain,
-        )
+    wrong_ref = _narrative(
+        "reference", "订单合计", "见专题", business_domain=cu.statement.business_domain
     )
     with pytest.raises(ValueError, match="引用专题不存在或不唯一"):
-        NativePlan(
-            pu.docs, [Claim(wrong_ref, [SimpleNamespace(anchor=src["anchor"])])], True
-        ).build()
-    good_ref = Narrative.model_validate(
-        dict(
-            target=cu.statement.target,
-            statement_type="reference",
-            assertion="见专题",
-            business_domain=cu.statement.business_domain,
-        )
+        NativePlan(pu.docs, [_claim_at(wrong_ref, src)], True).build()
+    good_ref = _narrative(
+        "reference", cu.statement.target, "见专题", business_domain=cu.statement.business_domain
     )
-    c_good = Claim(good_ref, [SimpleNamespace(anchor=src["anchor"])])
+    c_good = _claim_at(good_ref, src)
     NativePlan(pu.docs, [c_good], True).build()
     assert c_good.destination == "reference"
 
     mapped = _mapped_docs()
-    r_prose_amt = Rule.model_validate(
-        rule(
-            target="合计",
-            business_domain="demo",
-            precision="整数",
-            grain="eventid",
-            unit="元",
-            effective_from=None,
-            statement_type="formula",
-            formula="合计 = SUM(amount)",
-            assertion="合计 = SUM(amount)，用 Amount 汇总",
-        )
-    )
-    c_pa = Claim(r_prose_amt, [SimpleNamespace(anchor=src["anchor"])])
+    r_prose_amt = _total_rule(assertion="合计 = SUM(amount)，用 Amount 汇总")
+    backed = frozen_source(r_prose_amt.assertion)
+    c_pa = _claim_at(r_prose_amt, backed)
     p_pa = NativePlan(mapped, [c_pa], True, restricted_identifiers={"Amount"})
     assert p_pa.build()
     ds_metrics = p_pa.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]["metrics"]
-    assert "用 Amount 汇总" not in ds_metrics[0]["description"]
+    assert "用 Amount 汇总" in ds_metrics[0]["description"]
 
 
 def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
-    from test_native_plan import physical_item
-    from test_sql_variant_integration import TABLE, _mapped_docs
-    from test_sql_variant_integration import claim as sql_claim
+    from test_sql_variant_integration import _mapped_docs
 
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
-    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
     from semantica_agent.modules.semantics.native import validate_tree
 
     src = frozen_source(
@@ -2291,85 +1799,49 @@ def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
         "SUM(x) ORDER\n"
         "SUM(x)"
     )
-    stmt = rule(statement_type="formula", formula="有效订单 = SUM(x)", assertion="汇总")
-    for expr, line_no in (
-        ("x > 5", 7),
-        ("金额x > 5", 8),
-        ("x > 5", 9),
-        ('cat = "(A)"', 10),
-    ):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[18, 18],
-                physical=[
-                    dict(
-                        claim_index=0,
-                        evidence=dict(lines=[18, 18]),
-                        filters=[
-                            dict(
-                                kind="REQUIRED",
-                                expression=expr,
-                                evidence=dict(lines=[line_no, line_no]),
-                            )
-                        ],
-                    )
-                ],
-            )
-    for formula_line in (11, 12, 13, 14, 15, 16, 17):
-        with pytest.raises(ValueError):
-            materialize(
-                src,
-                stmt,
-                lines=[formula_line, formula_line],
-                physical=[dict(claim_index=0, evidence=dict(lines=[formula_line, formula_line]))],
-            )
+    _reject_partial_expressions(
+        src,
+        valid_sum=18,
+        filters=(7, (8, "金额x > 5"), 9, (10, 'cat = "(A)"')),
+        formulas=range(11, 18),
+    )
 
-    r_pub = Rule.model_validate(
-        rule(
-            target="PrivateDef",
-            display_label="订单规则",
-            effective_from="2025-01-01",
-            effective_to="2025-06-30",
-        )
+    r_pub = _verified_rule(
+        target="PrivateDef",
+        display_label="订单规则",
+        effective_from="2025-01-01",
+        effective_to="2025-06-30",
     )
-    p_pub = NativePlan({}, [Claim(r_pub, [SimpleNamespace(anchor=src["anchor"])])], False)
+    p_pub = NativePlan({}, [_claim_at(r_pub, src)], False)
     assert p_pub.build()
-    r_other_flt = Rule.model_validate(
-        rule(
-            target="订单规则",
-            statement_type="filter",
-            assertion="非交叠过滤",
-            conditions=["有效"],
-            effective_from="2026-01-01",
-        )
+    r_other_flt = _verified_rule(
+        target="订单规则",
+        statement_type="filter",
+        assertion="非交叠过滤",
+        conditions=["有效"],
+        effective_from="2026-01-01",
     )
-    p_other = NativePlan(
-        p_pub.docs, [Claim(r_other_flt, [SimpleNamespace(anchor=src["anchor"])])], False
-    )
+    p_other = NativePlan(p_pub.docs, [_claim_at(r_other_flt, src)], False)
     assert p_other.build()
     ont_other = next(doc for p, doc in p_other.docs.items() if p.startswith("ontology/"))
     other_rules = ont_other["annotations"]["semantica"]["rules"]
     assert other_rules[0]["concept_refs"] != other_rules[1]["concept_refs"]
 
-    r_same_d = Rule.model_validate(rule(target="PrivateDef", display_label="订单规则"))
-    r_same_f = Rule.model_validate(
-        rule(
-            target="PrivateDef",
-            display_label="不同标签",
-            object="子对象",
-            applicable_scope="子范围",
-            statement_type="filter",
-            assertion="仅限有效订单",
-            conditions=["有效"],
-        )
+    r_same_d = _verified_rule(target="PrivateDef", display_label="订单规则")
+    r_same_f = _verified_rule(
+        target="PrivateDef",
+        display_label="不同标签",
+        object="子对象",
+        applicable_scope="子范围",
+        statement_type="filter",
+        assertion="仅限有效订单",
+        conditions=["有效"],
     )
     p_same_c = NativePlan(
         {},
         [
-            Claim(r_same_d, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(r_same_f, [SimpleNamespace(anchor=src["anchor"])]),
+            _claim_at(r_same_d, src),
+            _claim_at(r_same_f, src),
         ],
         False,
     )
@@ -2377,104 +1849,60 @@ def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
     ont_sc = next(doc for p, doc in p_same_c.docs.items() if p.startswith("ontology/"))
     assert len(ont_sc["ontology"]) == 1
 
-    unbound_cat = PinnedZoneBCatalog.from_tables(
-        [dict(table_fqn=TABLE, columns=["Amount", "Category", "EventID"], grain_candidates=[])],
-        b_snapshot_ref="snapshot",
+    unbound_cat = _amount_catalog(has_grain=False)
+    cu = _amount_claim(
+        target="OrderTotalGrossRevenue", display_label="订单合计", business_domain="统计"
     )
-    cu = sql_claim(text="SUM(Amount)")
-    cu.statement = cu.statement.model_copy(
-        update={
-            "target": "OrderTotalGrossRevenue",
-            "display_label": "订单合计",
-            "business_domain": "统计",
-        }
-    )
-    cu.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(cu.statement), physical_evidence=[physical_item()])
-    ]
     pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
     assert pu.build()
-    wrong_dom = Narrative.model_validate(
-        dict(
-            target="OrderTotalGrossRevenue",
-            statement_type="reference",
-            assertion="见专题",
-            business_domain="机票",
-        )
-    )
+    wrong_dom = _narrative("reference", "OrderTotalGrossRevenue", "见专题", business_domain="机票")
     with pytest.raises(ValueError, match="引用专题不存在或不唯一"):
-        NativePlan(
-            pu.docs, [Claim(wrong_dom, [SimpleNamespace(anchor=src["anchor"])])], True
-        ).build()
-    ok_long = Narrative.model_validate(
-        dict(
-            target="OrderTotalGrossRevenue",
-            statement_type="reference",
-            assertion="见专题",
-            business_domain="统计",
-        )
-    )
-    c_ok_long = Claim(ok_long, [SimpleNamespace(anchor=src["anchor"])])
+        NativePlan(pu.docs, [_claim_at(wrong_dom, src)], True).build()
+    ok_long = _narrative("reference", "OrderTotalGrossRevenue", "见专题", business_domain="统计")
+    c_ok_long = _claim_at(ok_long, src)
     NativePlan(pu.docs, [c_ok_long], True).build()
     assert c_ok_long.destination == "reference"
 
-    sc1 = Narrative.model_validate(
-        dict(
-            target="对账场景",
-            display_label="场景甲",
-            statement_type="scenario",
-            assertion="核对订单总收入",
-            business_domain="统计",
-            metric_names=["OrderTotalGrossRevenue"],
-        )
+    sc1 = _narrative(
+        "scenario",
+        "对账场景",
+        "核对订单总收入",
+        display_label="场景甲",
+        business_domain="统计",
+        metric_names=["OrderTotalGrossRevenue"],
     )
     sc2 = sc1.model_copy(update={"display_label": "场景乙"})
     p_sc = NativePlan(
         pu.docs,
         [
-            Claim(sc1, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(sc2, [SimpleNamespace(anchor=src["anchor"])]),
+            _claim_at(sc1, src),
+            _claim_at(sc2, src),
         ],
         True,
     )
     assert p_sc.build() and not list(validate_tree(p_sc.docs, "warehouse"))
 
     mapped = _mapped_docs()
-    for bad_suffix in ("用 foo.bar 汇总", "用 AVG(other) 汇总"):
-        r_sql = Rule.model_validate(
-            rule(
-                target="合计",
-                business_domain="demo",
-                precision="整数",
-                grain="eventid",
-                unit="元",
-                effective_from=None,
-                statement_type="formula",
-                formula="合计 = SUM(amount)",
-                assertion=f"合计 = SUM(amount)，{bad_suffix}",
-            )
-        )
-        c_sql = Claim(r_sql, [SimpleNamespace(anchor=src["anchor"])])
+    for suffix in ("用 foo.bar 汇总", "用 AVG(other) 汇总", "用 zone-a/raw.md 汇总"):
+        r_sql = _total_rule(assertion=f"合计 = SUM(amount)，{suffix}")
+        backed = frozen_source(r_sql.assertion)
+        c_sql = _claim_at(r_sql, backed)
         p_sql = NativePlan(mapped, [c_sql], True, restricted_identifiers={"Amount"})
         assert p_sql.build()
         desc = p_sql.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]["metrics"][0][
             "description"
         ]
-        assert bad_suffix not in desc
+        assert (suffix in desc) == ("zone-a/" not in suffix)
 
 
 def test_r9_grounding_scope_and_dated_scenario_fixes():
-    from test_native_plan import physical_item
     from test_sql_variant_integration import TABLE
-    from test_sql_variant_integration import claim as sql_claim
 
-    from semantica_agent.modules.distillation.evidence_identity import Narrative
-    from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+    from semantica_agent.modules.distillation.native_plan import NativePlan
     from semantica_agent.modules.distillation.semantic_verify import (
         _grounded_filter_expression,
         _grounded_formula_expression,
     )
-    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
     from semantica_agent.modules.semantics.native import validate_tree
 
     for bad_filter_span in (
@@ -2500,187 +1928,113 @@ def test_r9_grounding_scope_and_dated_scenario_fixes():
     assert _grounded_formula_expression("AVG(Amount)", dual_formula_span)
 
     src = frozen_source("范围样本")
-    r_def = Rule.model_validate(
-        rule(
-            target="PrivateDef",
-            display_label="订单规则",
-            business_domain="运营",
-            object="订单",
-            applicable_scope="运营订单 · 国内",
-            statement_type="definition",
-            assertion="按口径定义",
-            effective_from="2025-01-01",
-            effective_to="2025-06-30",
-        )
+    r_def = _verified_rule(
+        target="PrivateDef",
+        display_label="订单规则",
+        business_domain="运营",
+        object="订单",
+        applicable_scope="运营订单 · 国内",
+        statement_type="definition",
+        assertion="按口径定义",
+        effective_from="2025-01-01",
+        effective_to="2025-06-30",
     )
-    p1 = NativePlan({}, [Claim(r_def, [SimpleNamespace(anchor=src["anchor"])])], False)
+    p1 = NativePlan({}, [_claim_at(r_def, src)], False)
     assert p1.build()
-    r_flt = Rule.model_validate(
-        rule(
-            target="OtherFlt",
-            display_label="订单规则",
-            business_domain="运营",
-            object="订单",
-            applicable_scope="运营订单 · 国内",
-            statement_type="filter",
-            assertion="有效状态",
-            effective_from="2025-07-01",
-            conditions=["有效"],
-        )
+    r_flt = _verified_rule(
+        target="OtherFlt",
+        display_label="订单规则",
+        business_domain="运营",
+        object="订单",
+        applicable_scope="运营订单 · 国内",
+        statement_type="filter",
+        assertion="有效状态",
+        effective_from="2025-07-01",
+        conditions=["有效"],
     )
-    c_flt = Claim(r_flt, [SimpleNamespace(anchor=src["anchor"])])
+    c_flt = _claim_at(r_flt, src)
     p2 = NativePlan(p1.docs, [c_flt], False)
     assert p2.build()
     ont_doc = next(doc for p, doc in p2.docs.items() if p.startswith("ontology/"))
     assert len(ont_doc["ontology"]) == 2
 
-    unbound_cat = PinnedZoneBCatalog.from_tables(
-        [dict(table_fqn=TABLE, columns=["Amount", "Category", "EventID"], grain_candidates=[])],
-        b_snapshot_ref="snapshot",
+    unbound_cat = _amount_catalog(has_grain=False)
+    cu = _amount_claim(
+        target="事件总额", display_label="事件总额", business_domain="统计", object="事件"
     )
-    cu = sql_claim(text="SUM(Amount)")
-    cu.statement = cu.statement.model_copy(
-        update={
-            "target": "事件总额",
-            "display_label": "事件总额",
-            "business_domain": "统计",
-            "object": "事件",
-        }
-    )
-    cu.sources[0].rules = [
-        dict(fingerprint=semantic_fingerprint(cu.statement), physical_evidence=[physical_item()])
-    ]
     pu = NativePlan({}, [cu], True, zone_b_catalog=unbound_cat)
     assert pu.build()
-    r_cust = Rule.model_validate(
-        rule(
-            target="客户",
-            business_domain="统计",
-            object="客户",
-            applicable_scope="全部",
-            statement_type="filter",
-            assertion="仅活跃客户",
-            conditions=["活跃"],
-            effective_from=None,
-        )
+    r_cust = _verified_rule(
+        target="客户",
+        business_domain="统计",
+        object="客户",
+        applicable_scope="全部",
+        statement_type="filter",
+        assertion="仅活跃客户",
+        conditions=["活跃"],
+        effective_from=None,
     )
-    c_cust = Claim(r_cust, [SimpleNamespace(anchor=src["anchor"])])
+    c_cust = _claim_at(r_cust, src)
     p_cust = NativePlan(pu.docs, [c_cust], True)
     assert p_cust.build()
     ont_u = next(doc for p, doc in p_cust.docs.items() if p.startswith("ontology/"))
     assert len(ont_u["ontology"]) == 2
 
-    proc = Narrative.model_validate(
-        dict(
-            target="订单",
-            statement_type="process",
-            assertion="先审核后入账",
-            business_domain="统计",
-        )
-    )
-    p_proc = NativePlan({}, [Claim(proc, [SimpleNamespace(anchor=src["anchor"])])], True)
+    proc = _narrative("process", "订单", "先审核后入账", business_domain="统计")
+    p_proc = NativePlan({}, [_claim_at(proc, src)], True)
     assert p_proc.build()
-    bad_ref = Narrative.model_validate(
-        dict(
-            target="订单",
-            statement_type="reference",
-            assertion="参见订单流程",
-            business_domain="机票",
-        )
-    )
+    bad_ref = _narrative("reference", "订单", "参见订单流程", business_domain="机票")
     with pytest.raises(ValueError, match="引用专题不存在或不唯一"):
-        NativePlan(
-            p_proc.docs, [Claim(bad_ref, [SimpleNamespace(anchor=src["anchor"])])], True
-        ).build()
+        NativePlan(p_proc.docs, [_claim_at(bad_ref, src)], True).build()
 
-    m_a = Rule.model_validate(
-        rule(
-            target="合计",
-            display_label="订单合计",
+    def dated_order_formula(target, formula, **fields):
+        return _formula_rule(
+            target,
+            formula,
+            **fields,
             business_domain="统计",
             object="订单",
             applicable_scope="全部",
-            statement_type="formula",
-            formula="合计 = 订单金额 + 运费",
-            assertion="合计 = 订单金额 + 运费",
             effective_from="2025-01-01",
         )
+
+    m_a = dated_order_formula("合计", "合计 = 订单金额 + 运费", display_label="订单合计")
+    m_b = dated_order_formula("另项", "另项 = 退款金额 + 违约金", display_label="合计")
+    sc_dated = _narrative(
+        "scenario", "核对场景", "核对合计口径", business_domain="统计", metric_names=["合计"]
     )
-    m_b = Rule.model_validate(
-        rule(
-            target="另项",
-            display_label="合计",
-            business_domain="统计",
-            object="订单",
-            applicable_scope="全部",
-            statement_type="formula",
-            formula="另项 = 退款金额 + 违约金",
-            assertion="另项 = 退款金额 + 违约金",
-            effective_from="2025-01-01",
-        )
+    seed_def = _verified_rule(
+        target="订单主体",
+        business_domain="统计",
+        object="订单",
+        applicable_scope="全部",
+        statement_type="definition",
+        assertion="统计域订单主体定义",
+        effective_from=None,
     )
-    sc_dated = Narrative.model_validate(
-        dict(
-            target="核对场景",
-            statement_type="scenario",
-            assertion="核对合计口径",
-            business_domain="统计",
-            metric_names=["合计"],
-        )
-    )
-    seed_def = Rule.model_validate(
-        rule(
-            target="订单主体",
-            business_domain="统计",
-            object="订单",
-            applicable_scope="全部",
-            statement_type="definition",
-            assertion="统计域订单主体定义",
-            effective_from=None,
-        )
-    )
-    p_seed = NativePlan(
-        p_proc.docs, [Claim(seed_def, [SimpleNamespace(anchor=src["anchor"])])], True
-    )
+    p_seed = NativePlan(p_proc.docs, [_claim_at(seed_def, src)], True)
     assert p_seed.build()
-    p_same = NativePlan(
-        p_seed.docs,
-        [
-            Claim(m_a, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(m_b, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(sc_dated, [SimpleNamespace(anchor=src["anchor"])]),
-        ],
-        True,
-    )
-    assert p_same.build() and not list(validate_tree(p_same.docs, "warehouse"))
-    same_metrics = next(
-        s["metric_groups"][0]["metrics"]
-        for doc in p_same.docs.values()
-        if isinstance(doc, dict)
-        for s in doc.get("annotations", {}).get("semantica", {}).get("scenarios", [])
-    )
 
-    p_pub = NativePlan(
-        p_seed.docs,
-        [
-            Claim(m_a, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(m_b, [SimpleNamespace(anchor=src["anchor"])]),
-        ],
-        True,
-    )
+    def order_plan(docs, *statements):
+        return NativePlan(docs, [_claim_at(statement, src) for statement in statements], True)
+
+    def scenario_metrics(plan):
+        return next(
+            s["metric_groups"][0]["metrics"]
+            for doc in plan.docs.values()
+            if isinstance(doc, dict)
+            for s in doc.get("annotations", {}).get("semantica", {}).get("scenarios", [])
+        )
+
+    p_same = order_plan(p_seed.docs, m_a, m_b, sc_dated)
+    assert p_same.build() and not list(validate_tree(p_same.docs, "warehouse"))
+    same_metrics = scenario_metrics(p_same)
+
+    p_pub = order_plan(p_seed.docs, m_a, m_b)
     assert p_pub.build()
-    p_cross = NativePlan(
-        p_pub.docs,
-        [Claim(sc_dated, [SimpleNamespace(anchor=src["anchor"])])],
-        True,
-    )
+    p_cross = order_plan(p_pub.docs, sc_dated)
     assert p_cross.build() and not list(validate_tree(p_cross.docs, "warehouse"))
-    cross_metrics = next(
-        s["metric_groups"][0]["metrics"]
-        for doc in p_cross.docs.values()
-        if isinstance(doc, dict)
-        for s in doc.get("annotations", {}).get("semantica", {}).get("scenarios", [])
-    )
+    cross_metrics = scenario_metrics(p_cross)
     assert cross_metrics == same_metrics
 
     for bad_filter_r10 in (
@@ -2699,106 +2053,67 @@ def test_r9_grounding_scope_and_dated_scenario_fixes():
     ):
         assert not _grounded_formula_expression("SUM(x)", bad_formula_r10), bad_formula_r10
 
-    r_evt_flt = Rule.model_validate(
-        rule(
-            target="事件",
-            business_domain="统计",
-            object="事件",
-            applicable_scope="全部",
-            statement_type="filter",
-            assertion="仅有效事件",
-            conditions=["有效"],
-            effective_from=None,
-        )
+    r_evt_flt = _verified_rule(
+        target="事件",
+        business_domain="统计",
+        object="事件",
+        applicable_scope="全部",
+        statement_type="filter",
+        assertion="仅有效事件",
+        conditions=["有效"],
+        effective_from=None,
     )
-    p_evt1 = NativePlan(pu.docs, [Claim(r_evt_flt, [SimpleNamespace(anchor=src["anchor"])])], True)
+    p_evt1 = NativePlan(pu.docs, [_claim_at(r_evt_flt, src)], True)
     assert p_evt1.build()
-    c_evt2 = Claim(r_evt_flt, [SimpleNamespace(anchor=src["anchor"])])
+    c_evt2 = _claim_at(r_evt_flt, src)
     p_evt2 = NativePlan(p_evt1.docs, [c_evt2], True)
     assert p_evt2.build() == [] and c_evt2.destination == "reuse"
 
-    r_same_lbl_f = Rule.model_validate(
-        rule(
-            target="PrivateDef",
-            display_label="其他标签",
-            business_domain="运营",
-            object="子对象",
-            applicable_scope="子范围",
-            statement_type="filter",
-            assertion="仅限有效订单",
-            conditions=["有效"],
-            effective_from=None,
-        )
+    r_same_lbl_f = _verified_rule(
+        target="PrivateDef",
+        display_label="其他标签",
+        business_domain="运营",
+        object="子对象",
+        applicable_scope="子范围",
+        statement_type="filter",
+        assertion="仅限有效订单",
+        conditions=["有效"],
+        effective_from=None,
     )
-    c_same_lbl_f = Claim(r_same_lbl_f, [SimpleNamespace(anchor=src["anchor"])])
+    c_same_lbl_f = _claim_at(r_same_lbl_f, src)
     p_cross_lbl = NativePlan(p1.docs, [c_same_lbl_f], False)
     assert p_cross_lbl.build() and c_same_lbl_f.destination == "rule"
 
-    r_dep = Rule.model_validate(
-        rule(
-            target="应收",
-            business_domain="统计",
-            object="订单",
-            applicable_scope="全部",
-            statement_type="formula",
-            formula="应收 = 合计 + 服务费",
-            assertion="应收 = 合计 + 服务费",
-            effective_from="2025-01-01",
+    def receivable_dependencies(plan):
+        return next(
+            pm["depends_on_metrics"]
+            for doc in plan.docs.values()
+            if isinstance(doc, dict)
+            for pm in doc.get("annotations", {}).get("semantica", {}).get("pending_metrics", [])
+            if pm["display_name"] == "应收"
         )
-    )
-    p_dep_same = NativePlan(
-        p_seed.docs,
-        [
-            Claim(m_a, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(m_b, [SimpleNamespace(anchor=src["anchor"])]),
-            Claim(r_dep, [SimpleNamespace(anchor=src["anchor"])]),
-        ],
-        True,
-    )
+
+    r_dep = dated_order_formula("应收", "应收 = 合计 + 服务费")
+    p_dep_same = order_plan(p_seed.docs, m_a, m_b, r_dep)
     assert p_dep_same.build()
-    dep_same = next(
-        pm["depends_on_metrics"]
-        for doc in p_dep_same.docs.values()
-        if isinstance(doc, dict)
-        for pm in doc.get("annotations", {}).get("semantica", {}).get("pending_metrics", [])
-        if pm["display_name"] == "应收"
-    )
-    p_dep_cross = NativePlan(
-        p_pub.docs, [Claim(r_dep, [SimpleNamespace(anchor=src["anchor"])])], True
-    )
+    dep_same = receivable_dependencies(p_dep_same)
+    p_dep_cross = order_plan(p_pub.docs, r_dep)
     assert p_dep_cross.build()
-    dep_cross = next(
-        pm["depends_on_metrics"]
-        for doc in p_dep_cross.docs.values()
-        if isinstance(doc, dict)
-        for pm in doc.get("annotations", {}).get("semantica", {}).get("pending_metrics", [])
-        if pm["display_name"] == "应收"
-    )
+    dep_cross = receivable_dependencies(p_dep_cross)
     assert dep_cross == dep_same
 
-    p_b_only = NativePlan(p_seed.docs, [Claim(m_b, [SimpleNamespace(anchor=src["anchor"])])], True)
+    p_b_only = order_plan(p_seed.docs, m_b)
     assert p_b_only.build()
-    c_a_dup = Claim(
-        m_a.model_copy(update={"target": "合计", "display_label": "合计"}),
-        [SimpleNamespace(anchor=src["anchor"])],
-    )
-    c_sc_after_b = Claim(sc_dated, [SimpleNamespace(anchor=src["anchor"])])
+    c_a_dup = _claim_at(m_a.model_copy(update={"target": "合计", "display_label": "合计"}), src)
+    c_sc_after_b = _claim_at(sc_dated, src)
     with pytest.raises(ValueError, match="场景引用的指标存在分歧"):
         NativePlan(p_b_only.docs, [c_a_dup, c_sc_after_b], True).build()
 
-    p_a_only = NativePlan(p_seed.docs, [Claim(m_a, [SimpleNamespace(anchor=src["anchor"])])], True)
+    p_a_only = order_plan(p_seed.docs, m_a)
     assert p_a_only.build()
-    p_dep_a_only = NativePlan(
-        p_a_only.docs, [Claim(r_dep, [SimpleNamespace(anchor=src["anchor"])])], True
-    )
+    p_dep_a_only = order_plan(p_a_only.docs, r_dep)
     assert p_dep_a_only.build()
-    dep_a_only = next(
-        pm["depends_on_metrics"]
-        for doc in p_dep_a_only.docs.values()
-        if isinstance(doc, dict)
-        for pm in doc.get("annotations", {}).get("semantica", {}).get("pending_metrics", [])
-        if pm["display_name"] == "应收"
-    )
+    dep_a_only = receivable_dependencies(p_dep_a_only)
     assert dep_a_only == dep_same
 
     for bad_filter_r11 in (
@@ -2852,14 +2167,7 @@ def test_r9_grounding_scope_and_dated_scenario_fixes():
     from semantica_agent.modules.semantics.native import parse_topic
 
     delivery_doc = parse_topic("knowledge/delivery/custom.md", "# 交付说明\n\n按约定交付。\n")
-    ref_delivery = Narrative.model_validate(
-        dict(
-            target="交付说明",
-            statement_type="reference",
-            assertion="见交付说明",
-            business_domain="delivery",
-        )
-    )
-    c_deliv = Claim(ref_delivery, [SimpleNamespace(anchor=src["anchor"])])
+    ref_delivery = _narrative("reference", "交付说明", "见交付说明", business_domain="delivery")
+    c_deliv = _claim_at(ref_delivery, src)
     NativePlan({"knowledge/delivery/custom.md": delivery_doc}, [c_deliv], True).build()
     assert c_deliv.destination == "reference"

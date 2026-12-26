@@ -1,6 +1,9 @@
+import { PageControls } from './ui/PageControls';
 import { AlertTriangle, CheckCircle2, Copy, KeyRound, Plus, ShieldOff, Terminal } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { firstProjectValues } from '../lib/rbac';
 import { isValidProjectId } from '../lib/routes';
+import { FormError, SelectField, TextField } from './ui/FormControls';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
@@ -14,7 +17,7 @@ import {
   type ServiceAccountListData,
 } from '../lib/workspaceApi';
 import { AccessibleModal } from './AccessibleModal';
-import { RequestStateView } from './RequestStateView';
+import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
 type StatusFilter = 'all' | 'active' | 'expired' | 'revoked';
 
@@ -64,14 +67,7 @@ function ServiceAccounts({
   onUnauthorized,
 }: PersonalMcpSaPanelProps) {
   const [data, setData] = useState<ServiceAccountListData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const [banner, setBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   const [searchInput, setSearchInput] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -157,12 +153,7 @@ function ServiceAccounts({
       return;
     }
     if (res.kind === 'forbidden' || res.ok) setData(null);
-    setLoadError({
-      code: res.code,
-      message: '无法加载服务账号，请重试。',
-      requestId: res.requestId,
-      isForbidden: res.kind === 'forbidden',
-    });
+    setLoadError({ ...toErrorState(res), message: '无法加载服务账号，请重试。' });
   }, [onUnauthorized, page, searchInput, statusFilter]);
 
   useEffect(() => {
@@ -177,17 +168,24 @@ function ServiceAccounts({
   }, []);
 
   const items = useMemo(() => data?.items?.filter(item => item.owner_user_id === session?.user.user_id) ?? [], [data, session]);
-  const issuableProjects = useMemo(() => (data?.issuable_projects ?? []).flatMap(project => {
+  const issuableProjects = useMemo(() => {
     if (session?.user.status !== 'active' || !session.user.permissions.includes('personal:workspace')) return [];
-    const grant = session.authorized_projects?.find(p => p.project_id === project.project_id);
-    const permissions = grant?.effective_permissions;
-    if (!isValidProjectId(project.project_id) || grant?.status !== 'active' || !Array.isArray(permissions) || !permissions.includes('ask:chat')) return [];
-    const scopes = project.scopes?.filter(scope => Array.isArray(scope.required_permissions) && scope.required_permissions.every(p => permissions.includes(p)) &&
-      (scope.code !== 'knowledge_and_query' || (grant.type === 'warehouse' && project.project_type === 'warehouse')))
-      .map(scope => scope.code === 'knowledge_and_query' && !session.credential_status?.dtb_dev_key_bound
-        ? {...scope, disabled_reason:'请先绑定个人 DTB Dev Key'} : scope);
-    return scopes?.length ? [{ ...project, scopes }] : [];
-  }), [data, session]);
+    const projects = data?.issuable_projects ?? [];
+    const grants = projects.length > 32 ? firstProjectValues(session.authorized_projects, row => row) : null;
+    return projects.flatMap(project => {
+      const grant = grants ? grants.get(project.project_id)
+        : session.authorized_projects?.find(p => p.project_id === project.project_id);
+      const permissions = grant?.effective_permissions;
+      if (!isValidProjectId(project.project_id) || grant?.status !== 'active' ||
+          !Array.isArray(permissions) || !permissions.includes('ask:chat')) return [];
+      const scopes = project.scopes?.filter(scope => Array.isArray(scope.required_permissions) &&
+        scope.required_permissions.every(p => permissions.includes(p)) &&
+        (scope.code !== 'knowledge_and_query' || (grant.type === 'warehouse' && project.project_type === 'warehouse')))
+        .map(scope => scope.code === 'knowledge_and_query' && !session.credential_status?.dtb_dev_key_bound
+          ? { ...scope, disabled_reason: '请先绑定个人 DTB Dev Key' } : scope);
+      return scopes?.length ? [{ ...project, scopes }] : [];
+    });
+  }, [data, session]);
   const canUse = useCallback((account: ServiceAccountItem) => {
     const grant = session?.authorized_projects?.find(p => p.project_id === account.project_id);
     const permissions = grant?.effective_permissions;
@@ -240,16 +238,8 @@ function ServiceAccounts({
     [issueProjectId, issuableProjects],
   );
 
-  const selectedIssueScopes = useMemo(
-    () => selectedIssueProject?.scopes ?? [],
-    [selectedIssueProject],
-  );
-
-  const selectedScopeMeta = useMemo(
-    () =>
-      selectedIssueScopes.find((scope) => scope.code === selectedScope) ?? null,
-    [selectedIssueScopes, selectedScope],
-  );
+  const selectedIssueScopes = selectedIssueProject?.scopes ?? [];
+  const selectedScopeMeta = selectedIssueScopes.find(scope => scope.code === selectedScope) ?? null;
 
   const issueContext = JSON.stringify([issueProjectId, selectedScope,
     selectedIssueScopes.filter(scope => !scope.disabled_reason).map(scope => scope.code).sort()]);
@@ -414,19 +404,7 @@ function ServiceAccounts({
         </button>
       </div>
 
-      {banner && (
-        <div
-          data-testid="mcp-sa-action-banner"
-          role={banner.kind === 'error' ? 'alert' : 'status'}
-          className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            banner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          {banner.text}
-        </div>
-      )}
+      <ActionBanner banner={banner} testId="mcp-sa-action-banner" />
 
       {/* Search & Status Filter */}
       <div className="flex flex-wrap items-center gap-2.5">
@@ -463,15 +441,7 @@ function ServiceAccounts({
       {loading && !data ? (
         <RequestStateView state={{ kind: 'loading', label: '正在加载本人服务账号…' }} />
       ) : loadError ? (
-        <RequestStateView
-          state={{
-            kind: loadError.isForbidden ? 'forbidden' : 'error',
-            code: loadError.code,
-            message: loadError.message,
-            requestId: loadError.requestId,
-            onRetry: () => void loadServiceAccounts(),
-          }}
-        />
+        <RequestStateView state={{ ...loadError, onRetry: () => void loadServiceAccounts() }} />
       ) : items.length === 0 ? (
         <div
           data-testid="sa-empty-state"
@@ -561,33 +531,7 @@ function ServiceAccounts({
             })}
           </div>
 
-          {totalPages > 1 && (
-            <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
-              <span>
-                共 {total} 条 · 第 {page} / {totalPages} 页
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="btn-sa-prev-page"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="rounded-lg border border-[var(--line)] px-2.5 py-1 hover:bg-[var(--hover)] disabled:opacity-50"
-                >
-                  上一页
-                </button>
-                <button
-                  type="button"
-                  data-testid="btn-sa-next-page"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  className="rounded-lg border border-[var(--line)] px-2.5 py-1 hover:bg-[var(--hover)] disabled:opacity-50"
-                >
-                  下一页
-                </button>
-              </div>
-            </div>
-          )}
+          <PageControls prefix="sa" page={page} totalPages={totalPages} setPage={setPage} total={total} />
         </div>
       )}
 
@@ -683,40 +627,23 @@ function ServiceAccounts({
       >
         <form onSubmit={(e) => void handleSubmitIssue(e)} className="space-y-3.5">
           <fieldset disabled={issuing} className="min-w-0 space-y-3.5">
-          <div>
-            <label htmlFor="sa-issue-project" className="block text-[13px] font-medium">
-              绑定项目
-            </label>
-            <select
-              id="sa-issue-project"
-              data-testid="select-sa-project"
-              value={selectedIssueProject?.project_id ?? ''}
-              onChange={(e) => handleChangeIssueProject(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-            >
-              {issuableProjects.map((proj) => (
-                <option key={proj.project_id} value={proj.project_id}>
-                  {proj.name} ({proj.project_id} · {proj.project_type})
-                </option>
-              ))}
-            </select>
-          </div>
+          <SelectField
+            id="sa-issue-project" data-testid="select-sa-project" label="绑定项目" size="large"
+            value={selectedIssueProject?.project_id ?? ''}
+            onChange={(e) => handleChangeIssueProject(e.target.value)}
+          >
+            {issuableProjects.map((proj) => (
+              <option key={proj.project_id} value={proj.project_id}>
+                {proj.name} ({proj.project_id} · {proj.project_type})
+              </option>
+            ))}
+          </SelectField>
 
-          <div>
-            <label htmlFor="sa-issue-suffix" className="block text-[13px] font-medium">
-              账号标识后缀
-            </label>
-            <input
-              id="sa-issue-suffix"
-              data-testid="input-sa-name-suffix"
-              type="text"
-              autoComplete="off"
-              value={nameSuffix}
-              onChange={(e) => setNameSuffix(e.target.value)}
-              placeholder="例如 local_cli 或 cursor_dev"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[13px]"
-            />
-          </div>
+          <TextField
+            id="sa-issue-suffix" data-testid="input-sa-name-suffix" label="账号标识后缀" size="large" mono
+            autoComplete="off" value={nameSuffix} onValue={setNameSuffix}
+            placeholder="例如 local_cli 或 cursor_dev"
+          />
 
           <div>
             <label htmlFor="sa-issue-scope" className="block text-[13px] font-medium">
@@ -747,24 +674,17 @@ function ServiceAccounts({
             )}
           </div>
 
-          <div>
-            <label htmlFor="sa-issue-ttl" className="block text-[13px] font-medium">
-              有效期
-            </label>
-            <select
-              id="sa-issue-ttl"
-              data-testid="select-sa-expires-days"
-              value={String(expiresDays)}
-              onChange={(e) => setExpiresDays(Number(e.target.value))}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-            >
-              {EXPIRY_DAY_OPTIONS.map((days) => (
-                <option key={days} value={String(days)}>
-                  {days} 天
-                </option>
-              ))}
-            </select>
-          </div>
+          <SelectField
+            id="sa-issue-ttl" data-testid="select-sa-expires-days" label="有效期" size="large"
+            value={String(expiresDays)}
+            onChange={(e) => setExpiresDays(Number(e.target.value))}
+          >
+            {EXPIRY_DAY_OPTIONS.map((days) => (
+              <option key={days} value={String(days)}>
+                {days} 天
+              </option>
+            ))}
+          </SelectField>
 
           </fieldset>
           {/* Pre-issue summary check */}
@@ -790,15 +710,7 @@ function ServiceAccounts({
             </div>
           </div>
 
-          {issueError && (
-            <div
-              role="alert"
-              data-testid="issue-sa-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {issueError}
-            </div>
-          )}
+          <FormError message={issueError} testId="issue-sa-error" />
 
           <div className="flex justify-end gap-2 pt-1">
             <button

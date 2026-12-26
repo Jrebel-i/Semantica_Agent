@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from itertools import product
 from threading import Barrier, Event
 from time import monotonic
 
@@ -92,6 +93,52 @@ def test_expired_reservation_frees_slot_across_concepts_but_not_balance(engine, 
         new.reserve("late", calls=1)
     assert old.snapshot()["task"]["unknown"] == 2
     assert new.snapshot()["task"]["input_tokens"] == 40
+
+
+@pytest.mark.parametrize("db", ["sqlite", pytest.param("pg", marks=needs_pg)])
+@pytest.mark.parametrize(
+    "concept,attempt,reopen", list(product(("c", "other"), ("a", "other"), (False, True)))
+)
+def test_expired_slot_reuse(db, concept, attempt, reopen, request, monkeypatch):
+    engine = (
+        request.getfixturevalue("pg")[0].app.state.engine
+        if db == "pg"
+        else request.getfixturevalue("engine")
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(budget_ledger, "_utc_now", lambda: now)
+    task = f"expired-{concept}-{attempt}-{reopen}"
+    first = Ledger(engine, "p", task, "c", "a", task=Limits(60, 100, 100, 10, 1))
+    if not reopen:
+        second = Ledger(engine, "p", task, concept, attempt)
+    first.reserve("old", calls=1, input_tokens=70, timeout=2)
+    now += timedelta(seconds=3)
+    if reopen:
+        second = Ledger(engine, "p", task, concept, attempt)
+    second.reserve("new", calls=1, input_tokens=20, timeout=10)
+
+    def check(ledger, own, other):
+        levels = ledger.snapshot()
+        shared = (True, concept == "c", (concept, attempt) == ("c", "a"))
+        for level, same in zip(("task", "concept", "attempt"), shared, strict=True):
+            row = levels[level]
+            actual = (row["input_tokens"], row["in_flight"], row["unknown"], row["requests"])
+            assert actual == tuple(a + same * b for a, b in zip(own, other, strict=True))
+
+    check(first, (70, 0, 1, 1), (20, 1, 0, 1))
+    check(second, (20, 1, 0, 1), (70, 0, 1, 1))
+    ready = Barrier(2, timeout=5)
+
+    def settle(ledger, key, amount):
+        ready.wait()
+        ledger.settle(key, input_tokens=amount, output_tokens=0)
+
+    with ThreadPoolExecutor(1) as workers:
+        old = workers.submit(settle, first, "old", 30)
+        settle(second, "new", 10)
+        old.result(timeout=10)
+    check(first, (30, 0, 0, 1), (10, 0, 0, 1))
+    check(second, (10, 0, 0, 1), (30, 0, 0, 1))
 
 
 def test_late_settlement_preserves_newer_concept_failure(engine, monkeypatch):
@@ -527,14 +574,15 @@ def test_delayed_reservation_flush_aborts_expired_or_shrinks_timeout(engine, mon
         event.remove(ledger._factory, "after_flush", advance_on_flush)
 
 
-def _race(engine):
+def _race(engine, reserved, settled):
     barrier = Barrier(8)
+    task = f"race-{reserved}-{settled}"
 
     def compete(n):
         barrier.wait()
-        ledger = Ledger(engine, "p", "race", str(n), "a", task=Limits(120, 100, 100, 10, 2))
+        ledger = Ledger(engine, "p", task, str(n), "a", task=Limits(120, 100, 100, 10, 2))
         try:
-            ledger.reserve(str(n), calls=1, input_tokens=40)
+            ledger.reserve(str(n), calls=1, input_tokens=reserved)
             return n, ledger
         except BudgetError:
             return None
@@ -543,28 +591,51 @@ def _race(engine):
         winners = list(filter(None, pool.map(compete, range(8))))
         assert len(winners) == 2
         n, ledger = winners[0]
-        other = Ledger(engine, "p", "race", "other", "a")
+        other = Ledger(engine, "p", task, "other", "a")
         with pytest.raises(BudgetError):
             other.reserve("other", calls=1)
-        list(pool.map(lambda _: ledger.settle(str(n), input_tokens=35, output_tokens=0), range(5)))
+        list(
+            pool.map(
+                lambda _: ledger.settle(str(n), input_tokens=settled, output_tokens=0), range(5)
+            )
+        )
+    remaining = 100 - reserved - settled
     with pytest.raises(BudgetError):
-        other.reserve("other", calls=1, input_tokens=26)
-    other.reserve("other", calls=1, input_tokens=25)
+        other.reserve("other", calls=1, input_tokens=remaining + 1)
+    other.reserve("other", calls=1, input_tokens=remaining)
     usage = ledger.snapshot()["task"]
     assert (usage["input_tokens"], usage["in_flight"], usage["requests"]) == (100, 2, 3)
 
 
+def _check_reservations(engine):
+    for reserved, settled in ((40, 35), (50, 0), (50, 50)):
+        _race(engine, reserved, settled)
+
+
 def test_concurrent_task_budget(engine):
-    _race(engine)
+    _check_reservations(engine)
 
 
 @needs_pg
 def test_concurrent_task_budget_pg(pg):
     engine = create_db_engine(pg[2]("semantica_runtime"))
     try:
-        _race(engine)
+        _check_reservations(engine)
     finally:
         engine.dispose()
+
+
+def _sent_map_batch(run_id, digest, *, token, request_id):
+    return synthesis_records.BatchRecord(
+        run_id=run_id,
+        stage="map",
+        digest=digest,
+        ordinal=1,
+        inputs=[],
+        state="sent",
+        attempts=[{"request": token}],
+        request_ids=[request_id],
+    )
 
 
 @needs_pg
@@ -577,18 +648,7 @@ def test_takeover_waits_for_registered_reservation_commit_pg(pg, monkeypatch):
         key = (rid, "map", "batch")
         with factory.begin() as db:
             run = db.get(Run, rid)
-            db.add(
-                synthesis_records.BatchRecord(
-                    run_id=rid,
-                    stage="map",
-                    digest="batch",
-                    ordinal=1,
-                    inputs=[],
-                    state="sent",
-                    attempts=[{"request": "token"}],
-                    request_ids=["req"],
-                )
-            )
+            db.add(_sent_map_batch(rid, "batch", token="token", request_id="req"))
         ledger = Ledger(engine, run.project_id, run.task_id, rid, "attempt")
         receipt = (run.project_id, run.task_id, "req/model/1")
         takeover_engine = create_db_engine(pg[2]("semantica_runtime"))
@@ -675,26 +735,26 @@ def _wait_until_blocked(factory, holder_pid, locktype, future, label, worker_pid
             assert monotonic() < deadline, f"{label} did not block on {locktype} lock"
 
 
+def _acquire_budget_lock(db, task_key):
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
+        {"key": repr(task_key)},
+    )
+
+
 @needs_pg
 def test_lease_expiry_while_waiting_for_budget_lock_aborts_without_poisoning_pg(pg, monkeypatch):
     engine = create_db_engine(pg[2]("semantica_runtime"))
     factory = create_session_factory(engine)
     try:
-        rid, jid = enqueue((engine, pg[0].app.state.settings, factory))
+        rid, jid = enqueue((engine, pg[0].app.state.settings, factory), task_id="lease-advisory")
         job = claim_job(engine, jid)
         key = (rid, "map", "batch-expired")
         with factory.begin() as db:
             run = db.get(Run, rid)
             db.add(
-                synthesis_records.BatchRecord(
-                    run_id=rid,
-                    stage="map",
-                    digest="batch-expired",
-                    ordinal=1,
-                    inputs=[],
-                    state="sent",
-                    attempts=[{"request": "token-expired"}],
-                    request_ids=["req-expired"],
+                _sent_map_batch(
+                    rid, "batch-expired", token="token-expired", request_id="req-expired"
                 )
             )
         task_key = (run.project_id, run.task_id)
@@ -718,10 +778,7 @@ def test_lease_expiry_while_waiting_for_budget_lock_aborts_without_poisoning_pg(
         def hold_advisory():
             with factory.begin() as db:
                 holder_pid.append(db.scalar(text("SELECT pg_backend_pid()")))
-                db.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
-                    {"key": repr(task_key)},
-                )
+                _acquire_budget_lock(db, task_key)
                 locked.set()
                 assert release.wait(timeout=15)
 
@@ -896,15 +953,8 @@ def test_role_revocation_while_waiting_for_budget_lock_aborts_pg(pg):
             )
             rid, jid = run.run_id, submitted.job_id
             db.add(
-                synthesis_records.BatchRecord(
-                    run_id=rid,
-                    stage="map",
-                    digest="batch-role-race",
-                    ordinal=1,
-                    inputs=[],
-                    state="sent",
-                    attempts=[{"request": "token-role-race"}],
-                    request_ids=["req-role-race"],
+                _sent_map_batch(
+                    rid, "batch-role-race", token="token-role-race", request_id="req-role-race"
                 )
             )
         job = claim_job(engine, jid)
@@ -922,10 +972,7 @@ def test_role_revocation_while_waiting_for_budget_lock_aborts_pg(pg):
         def hold_advisory():
             with factory.begin() as db:
                 holder_pid.append(db.scalar(text("SELECT pg_backend_pid()")))
-                db.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
-                    {"key": repr(task_key)},
-                )
+                _acquire_budget_lock(db, task_key)
                 locked.set()
                 assert release.wait(timeout=15)
 
@@ -976,23 +1023,12 @@ def test_lease_expiry_while_waiting_for_scope_row_lock_aborts_pg(pg, monkeypatch
     engine = create_db_engine(pg[2]("semantica_runtime"))
     factory = create_session_factory(engine)
     try:
-        rid, jid = enqueue((engine, pg[0].app.state.settings, factory))
+        rid, jid = enqueue((engine, pg[0].app.state.settings, factory), task_id="lease-scope")
         job = claim_job(engine, jid)
         key = (rid, "map", "batch-scope")
         with factory.begin() as db:
             run = db.get(Run, rid)
-            db.add(
-                synthesis_records.BatchRecord(
-                    run_id=rid,
-                    stage="map",
-                    digest="batch-scope",
-                    ordinal=1,
-                    inputs=[],
-                    state="sent",
-                    attempts=[{"request": "token-scope"}],
-                    request_ids=["req-scope"],
-                )
-            )
+            db.add(_sent_map_batch(rid, "batch-scope", token="token-scope", request_id="req-scope"))
         now = job.lease_until - timedelta(seconds=10)
         monkeypatch.setattr(budget_ledger, "_utc_now", lambda: now)
         monkeypatch.setattr(synthesis_worker, "_utc_now", lambda: now)
@@ -1049,21 +1085,14 @@ def test_concept_budget_expiry_while_waiting_for_scope_row_lock_aborts_pg(pg, mo
     engine = create_db_engine(pg[2]("semantica_runtime"))
     factory = create_session_factory(engine)
     try:
-        rid, jid = enqueue((engine, pg[0].app.state.settings, factory))
+        rid, jid = enqueue((engine, pg[0].app.state.settings, factory), task_id="budget-scope")
         job = claim_job(engine, jid)
         key = (rid, "map", "batch-budget-exp")
         with factory.begin() as db:
             run = db.get(Run, rid)
             db.add(
-                synthesis_records.BatchRecord(
-                    run_id=rid,
-                    stage="map",
-                    digest="batch-budget-exp",
-                    ordinal=1,
-                    inputs=[],
-                    state="sent",
-                    attempts=[{"request": "token-budget-exp"}],
-                    request_ids=["req-budget-exp"],
+                _sent_map_batch(
+                    rid, "batch-budget-exp", token="token-budget-exp", request_id="req-budget-exp"
                 )
             )
         now = job.lease_until - timedelta(seconds=60)
@@ -1201,15 +1230,11 @@ def test_prolonged_budget_lock_releases_job_row_for_heartbeat_pg(pg, monkeypatch
         with factory.begin() as db:
             run = db.get(Run, rid)
             db.add(
-                synthesis_records.BatchRecord(
-                    run_id=rid,
-                    stage="map",
-                    digest="batch-lock-timeout",
-                    ordinal=1,
-                    inputs=[],
-                    state="sent",
-                    attempts=[{"request": "token-lock-timeout"}],
-                    request_ids=["req-lock-timeout"],
+                _sent_map_batch(
+                    rid,
+                    "batch-lock-timeout",
+                    token="token-lock-timeout",
+                    request_id="req-lock-timeout",
                 )
             )
         task_key = (run.project_id, run.task_id)
@@ -1226,10 +1251,7 @@ def test_prolonged_budget_lock_releases_job_row_for_heartbeat_pg(pg, monkeypatch
         def hold_advisory():
             with factory.begin() as db:
                 holder_pid.append(db.scalar(text("SELECT pg_backend_pid()")))
-                db.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
-                    {"key": repr(task_key)},
-                )
+                _acquire_budget_lock(db, task_key)
                 locked.set()
                 assert release.wait(timeout=15)
 

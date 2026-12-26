@@ -7,6 +7,7 @@ import {useChatSessions} from './ChatSessions';
 
 type Receipt = components['schemas']['TicketReceipt'];
 const labels = {pending:'待审定',approved:'已审定',removed:'已移除'};
+const voteIcon=<ThumbsUp size={14} aria-hidden="true"/>;
 
 export function TicketVote({turn}:{turn:Turn}) {
   const {current}=useChatSessions();
@@ -45,7 +46,7 @@ function Vote({turn}:{turn:Turn}) {
         return setError('未能确认工单收录，请稍后重试。');
       }
       setReceipt(res.data);
-    }}><ThumbsUp size={14} aria-hidden="true"/>{saving?'正在收录…':'点赞收录工单'}</button>
+    }}>{voteIcon}{saving?'正在收录…':'点赞收录工单'}</button>
     {error && <p role="alert" className="w-full text-xs text-[var(--danger)]">{error}{requestId && ' request_id: '+requestId}</p>}
   </>;
 }

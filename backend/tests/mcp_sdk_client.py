@@ -153,35 +153,50 @@ async def warehouse_session(http, origin, config):
             return reply.structuredContent
 
         sales = config["sales"]
-        search = await invoke("search_knowledge", query="承运人", zones=["C"], top_k=1)
-        choices = search["ambiguity_candidates"][0]["candidates"]
-        options = [
-            dict(
-                key=c["column"],
-                evidence_ref=c["entity_ref"],
-                title=c["display_name"],
-                description=c["display_name"],
+
+        async def choose(stage, query, sql):
+            search = await invoke("search_knowledge", query=query, zones=["C"], top_k=1)
+            choices = search["ambiguity_candidates"][0]["candidates"]
+            options = [
+                dict(
+                    key=c["column"],
+                    evidence_ref=c["entity_ref"],
+                    title=c["display_name"],
+                    description=c["display_name"],
+                )
+                for c in choices
+            ]
+            assert {o["key"] for o in options} == {"plating_carrier", "main_carrier"}
+            pick = dict(question="按哪种承运人口径取数", options=options)
+            card = await invoke("request_clarification", **pick)
+            assert card["revision"] == 0 and not card["selected_option_key"]
+            args = dict(sql=sql, dialect="Presto")
+            blocked = await session.call_tool("validate_sql", args)
+            assert blocked.isError and "CLARIFICATION_PENDING" in blocked.content[0].text
+            print(stage, flush=True)
+            assert sys.stdin.readline() == "selected\n"
+            selected = await invoke("request_clarification", **pick)
+            assert selected["clarification_id"] == card["clarification_id"]
+            assert (
+                selected["revision"] == 1 and selected["selected_option_key"] == "plating_carrier"
             )
-            for c in choices
-        ]
-        assert {o["key"] for o in options} == {"plating_carrier", "main_carrier"}
+            return args
+
+        dimension = await choose("dimension", "承运人", config["dimension_sql"])
+        checked = await invoke("validate_sql", **dimension)
+        # A role alone cannot establish a metric's mandatory date filter.
+        assert not checked["valid"] and checked["request_type"] == "unknown"
+        assert checked["checks"]["partition_filter"]["passed"]
+        assert "维度未绑定" in checked["errors"][0]
+        assert "plan_summary" not in checked
+        assert (await session.call_tool("execute_query", dimension)).isError
+        args = await choose("metric", "按承运人统计净销售额", config["sql"])
         table = await invoke("describe_tables", table_fqns=[sales])
         assert table["tables"][0]["table_fqn"] == sales
         dim = await invoke("lookup_dim_values", table_fqn=sales, keyword="安卓端")
         assert dim["matches"][0]["physical_value"] == "android"
         lineage = await invoke("trace_lineage", table_fqn=sales, depth=1)
         assert "tasks" in lineage and "edges" in lineage
-        pick = dict(question="按哪种承运人口径取数", options=options)
-        card = await invoke("request_clarification", **pick)
-        assert card["revision"] == 0 and not card["selected_option_key"]
-        args = dict(sql=config["sql"], dialect="Presto")
-        blocked = await session.call_tool("validate_sql", args)
-        assert blocked.isError and "CLARIFICATION_PENDING" in blocked.content[0].text
-        print("clarify", flush=True)
-        assert sys.stdin.readline() == "selected\n"
-        selected = await invoke("request_clarification", **pick)
-        assert selected["clarification_id"] == card["clarification_id"]
-        assert selected["revision"] == 1 and selected["selected_option_key"] == "plating_carrier"
         sample = await invoke("sample_table_data", table_fqn=sales, columns=["net_sales_amt"])
         assert (
             sample["rows"] == [["sample-only-value"]] and sample["release_id"] == config["release"]

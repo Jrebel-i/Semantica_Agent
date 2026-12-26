@@ -68,6 +68,50 @@ def test_personal_pin_before_pagination_and_after_restore(chat):
     assert data(client.patch(path, json={"lifecycle": "active"}))["pinned"]
 
 
+@pytest.mark.parametrize("order", [("a", "b", "c"), ("c", "b", "a")])
+def test_pin_pages_partition_the_same_stable_order_before_and_after_restore(chat, order):
+    from datetime import UTC, datetime
+
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.chat.models import ChatSession
+
+    client, _ = chat
+    old = data(client.post(API, json=KB))["session_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        first = db.get(ChatSession, old)
+        first.pinned, first.updated_at = True, datetime(2020, 1, 1, tzinfo=UTC)
+        for key in order:
+            db.add(
+                ChatSession(
+                    **KB,
+                    session_id=key,
+                    owner_user_id=first.owner_user_id,
+                    title=key,
+                    pinned=key == "c",
+                    lifecycle="archived" if key == "c" else "active",
+                    updated_at=datetime(2021, 1, 1, tzinfo=UTC),
+                )
+            )
+
+    def page(number, size):
+        params = dict(project_id=KB["project_id"], page=number, page_size=size)
+        return data(client.get(API, params=params))
+
+    def check(expected):
+        whole = page(1, 10)
+        assert whole["total"] == len(expected)
+        assert [row["session_id"] for row in whole["items"]] == expected
+        for size in (1, 2):
+            pages = [page(n, size) for n in range(1, 2 + (len(expected) - 1) // size)]
+            assert all(p["total_pages"] == len(pages) for p in pages)
+            assert [row for p in pages for row in p["items"]] == whole["items"]
+
+    check([old, "b", "a"])
+    assert data(client.patch(API + "/c", json={"lifecycle": "active"}))["pinned"]
+    check(["c", old, "b", "a"])
+
+
 def test_pin_migration_round_trip(chat):
     from pathlib import Path
 
@@ -258,11 +302,15 @@ def test_configuring_a_session_needs_only_one_database_connection(chat):
     path = API + "/" + saved["session_id"]
     try:
         client.app.state.engine = limited
-        create = client.post(API, json=KB)
-        change = client.patch(
-            path, json={"configuration": {"agent_runner": "claude", "model_id": CLAUDE}}
-        )
-        assert [create.status_code, change.status_code] == [201, 200]
+        for runner, model in (("pi", GENERAL), ("codex", CODEX), ("claude", CLAUDE)):
+            config = dict(agent_runner=runner, model_id=model)
+            create = client.post(API, json=KB | config)
+            change = client.patch(path, json={"configuration": config})
+            assert [create.status_code, change.status_code] == [201, 200]
+            assert config.items() <= data(change).items()
+            stale = dict(config, model_id=model + "-removed")
+            assert client.patch(path, json={"configuration": stale}).status_code == 422
+            assert data(client.get(path)) == data(change)
     finally:
         client.app.state.engine = original
         limited.dispose()

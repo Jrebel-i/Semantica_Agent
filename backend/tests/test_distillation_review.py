@@ -4,86 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
 from fastapi.testclient import TestClient
+from identity_helpers import create_project, login_admin, seed_admin
+from identity_helpers import seed_user_headers as _seed_user_headers
 from native_adp_helpers import native_files
 from sqlalchemy import func, select
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCFile
-
-
-def _seed_user_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
 
 
 def test_distillation_review_queue_lifecycle_guards_and_alignment(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, _db_path = migrated_settings_factory()
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    admin_res = seed_admin(settings)
 
     viewer_h = _seed_user_headers(
         settings,
@@ -93,28 +33,19 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
     )
 
     with TestClient(create_app(settings)) as client:
-        tok = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        ).json()["data"]["access_token"]
-        admin_h = {"Authorization": f"Bearer {tok}"}
+        admin_h = login_admin(client)
 
         for pid, pname, ptype in (
             ("proj_dw", "数仓甲", "warehouse"),
             ("proj_kb", "纯知识乙", "knowledge_only"),
         ):
-            assert (
-                client.post(
-                    "/api/v1/projects",
-                    headers=admin_h,
-                    json={
-                        "id": pid,
-                        "name": pname,
-                        "type": ptype,
-                        "initial_members": [{"user_id": admin_res.user_id, "role_id": "admin"}],
-                    },
-                ).status_code
-                == 201
+            create_project(
+                client,
+                admin_h,
+                project_id=pid,
+                name=pname,
+                project_type=ptype,
+                admin_user_id=admin_res.user_id,
             )
 
         # 1. Permission check: user lacking `distill:manage` receives 403
@@ -209,29 +140,25 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
         ont_doc, sem_doc, map_doc = [yaml.safe_load(f["yaml_content"]) for f in native_files()]
         bad_sem_doc = deepcopy(sem_doc)
         bad_sem_doc["datasets"][0]["metrics"][0]["expression"]["sql"] = "SUM(paid_cny)"
+
+        def shop_files(ontology, model):
+            documents = [
+                ("ontology/shop.ontology.yaml", ontology),
+                ("mappings/shop.mapping.yaml", map_doc),
+                ("semantic_models/shop.semantic_model.yaml", model),
+            ]
+            return [
+                {"file_path": path, "operation": "create", "structured_doc": doc}
+                for path, doc in documents
+            ]
+
         r_bad_batch = client.post(
             "/api/v1/distillation/proj_dw/proposals",
             headers=admin_h,
             json={
                 "source": "manual",
                 "title": "Broken Cross-File",
-                "files": [
-                    {
-                        "file_path": "ontology/shop.ontology.yaml",
-                        "operation": "create",
-                        "structured_doc": ont_doc,
-                    },
-                    {
-                        "file_path": "mappings/shop.mapping.yaml",
-                        "operation": "create",
-                        "structured_doc": map_doc,
-                    },
-                    {
-                        "file_path": "semantic_models/shop.semantic_model.yaml",
-                        "operation": "create",
-                        "structured_doc": bad_sem_doc,
-                    },
-                ],
+                "files": shop_files(ont_doc, bad_sem_doc),
             },
         )
         assert r_bad_batch.status_code == 422
@@ -243,23 +170,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
             json={
                 "source": "manual",
                 "title": "Shop 3-Layer Batch",
-                "files": [
-                    {
-                        "file_path": "ontology/shop.ontology.yaml",
-                        "operation": "create",
-                        "structured_doc": ont_doc,
-                    },
-                    {
-                        "file_path": "mappings/shop.mapping.yaml",
-                        "operation": "create",
-                        "structured_doc": map_doc,
-                    },
-                    {
-                        "file_path": "semantic_models/shop.semantic_model.yaml",
-                        "operation": "create",
-                        "structured_doc": sem_doc,
-                    },
-                ],
+                "files": shop_files(ont_doc, sem_doc),
             },
         )
         assert r_cross.status_code == 200
@@ -337,23 +248,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
             json={
                 "expected_revision": 1,
                 "summary_note": "Adjust display name",
-                "files": [
-                    {
-                        "file_path": "ontology/shop.ontology.yaml",
-                        "operation": "create",
-                        "structured_doc": ont_doc_v2,
-                    },
-                    {
-                        "file_path": "mappings/shop.mapping.yaml",
-                        "operation": "create",
-                        "structured_doc": map_doc,
-                    },
-                    {
-                        "file_path": "semantic_models/shop.semantic_model.yaml",
-                        "operation": "create",
-                        "structured_doc": sem_doc,
-                    },
-                ],
+                "files": shop_files(ont_doc_v2, sem_doc),
             },
         )
         assert r_patch2.status_code == 200
@@ -384,23 +279,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
             json={
                 "source": "manual",
                 "title": "Duplicate Rejected Evidence",
-                "files": [
-                    {
-                        "file_path": "ontology/shop.ontology.yaml",
-                        "operation": "create",
-                        "structured_doc": ont_doc_v2,
-                    },
-                    {
-                        "file_path": "mappings/shop.mapping.yaml",
-                        "operation": "create",
-                        "structured_doc": map_doc,
-                    },
-                    {
-                        "file_path": "semantic_models/shop.semantic_model.yaml",
-                        "operation": "create",
-                        "structured_doc": sem_doc,
-                    },
-                ],
+                "files": shop_files(ont_doc_v2, sem_doc),
             },
         )
         assert r_replay_dup.status_code == 409

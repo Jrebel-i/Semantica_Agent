@@ -14,8 +14,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import reply
 from semantica_agent.db.base import Base
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.iam.authz import require_permission
@@ -23,7 +24,7 @@ from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.modules.projects.models import Project
 
 from . import feedback, sql_history
-from .feedback_router import authorized, reply
+from .feedback_router import authorized
 
 ScanChannel = Literal["conversation", "coldstart"]
 
@@ -103,10 +104,8 @@ class BoundedScan(APIRoute):
             try:
                 return await original(request)
             except RequestValidationError:
-                raise AppError(
-                    status_code=422,
-                    code="SCAN_INVALID",
-                    message="请检查授权、时间窗、数量和输入格式",
+                raise AppError.invalid(
+                    "SCAN_INVALID", "请检查授权、时间窗、数量和输入格式"
                 ) from None
 
         return limited
@@ -304,7 +303,7 @@ def coldstart(request: Request, project_id: str, payload: HistoryWindow) -> ApiE
 @router.get("/{channel}/scans")
 def scans(request: Request, project_id: str, channel: ScanChannel) -> ApiEnvelope[list[ScanReport]]:
     authorized(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
+    with database_session(request.app.state.engine) as db:
         rows = db.scalars(
             select(Scan)
             .where(Scan.project_id == project_id, Scan.channel == channel)

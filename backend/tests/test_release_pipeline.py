@@ -6,17 +6,27 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 from collections.abc import Callable
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import product
 from pathlib import Path
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 import yaml
+from deploy.verification.scenario_environment import browser_environment, local_environment
 
+import semantica_agent
 from semantica_agent.config import Settings
 from semantica_agent.db.engine import create_db_engine, create_session_factory
 from semantica_agent.db.migrate import get_expected_migration_head, run_migrations
@@ -30,6 +40,31 @@ APP_DIGEST_VALID = "registry.example.invalid/semantica/semantica-agent@sha256:" 
 RUNNER_DIGEST_VALID = "registry.example.invalid/semantica/semantica-agent-runner@sha256:" + (
     "b" * 64
 )
+PREVIOUS_APP = APP_DIGEST_VALID.replace("a" * 64, "0" * 64)
+PREVIOUS_RUNNER = RUNNER_DIGEST_VALID.replace("b" * 64, "1" * 64)
+
+
+def _previous_items():
+    for name in ("deployment-api", "deployment-worker", "configmap"):
+        text = (DEPLOY_DIR / "k8s/base" / f"{name}.yaml").read_text()
+        text = text.replace("__APP_IMAGE_DIGEST__", PREVIOUS_APP)
+        yield yaml.safe_load(text.replace("__RUNNER_IMAGE_DIGEST__", PREVIOUS_RUNNER))
+
+
+def _previous_response(tools, items):
+    # Explicit names with --ignore-not-found produce zero bytes if every GET is 404.
+    body = json.dumps({"kind": "List", "items": items}) if items else ""
+    (tools / "previous.json").write_text(body)
+    # The benchmark baseline used containers[0], even when a sidecar came first.
+    api = next((item for item in items if item["metadata"]["name"] == "semantica-api"), None)
+    image = api["spec"]["template"]["spec"]["containers"][0]["image"] if api else ""
+    (tools / "previous-api").write_text(image)
+
+
+def _script(name: str, env: dict[str, str], **overrides: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(SCRIPTS_DIR / name)], env=env | overrides, capture_output=True, text=True
+    )
 
 
 def _unused_tcp_port() -> int:
@@ -40,6 +75,8 @@ def _unused_tcp_port() -> int:
 
 def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    for name in ("APP_VERSION", "BUILD_ID", "RELEASE_SNAPSHOT", "TARGET_COMMIT", "RUN_ID"):
+        env.pop(name, None)
     env.update(
         {
             "CLUSTER_CONTEXT": "test-cluster-ctx",
@@ -62,131 +99,86 @@ def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 def _install_fake_toolchain(
     bin_dir: Path,
     *,
-    trap_docker: bool = True,
     fail_remote_docker: bool = False,
     fail_cluster: bool = False,
     fail_migration_job: bool = False,
+    fail_runtime_job: bool = False,
     missing_secret: bool = False,
     build_app_digest: str = APP_DIGEST_VALID,
     build_runner_digest: str = RUNNER_DIGEST_VALID,
     pod_image_digest: str | None = None,
+    missing_role: str | None = None,
 ) -> tuple[Path, Path]:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    log_path = bin_dir / "invocations.log"
-    docker_marker = bin_dir / "local_docker_called.marker"
-    state_dir = bin_dir / "state"
-    state_dir.mkdir(exist_ok=True)
+    (bin_dir / "state").mkdir(parents=True, exist_ok=True)
 
-    if trap_docker:
-        docker_trap = bin_dir / "docker"
-        docker_trap.write_text(
-            (
-                "#!/usr/bin/env bash\n"
-                f"echo called >> '{docker_marker}'\n"
-                "echo 'LOCAL DOCKER FORBIDDEN' >&2\n"
-                "exit 99\n"
-            ),
-            encoding="utf-8",
-        )
-        docker_trap.chmod(0o755)
+    def shim(name, commands):
+        path = bin_dir / name
+        path.write_text('#!/usr/bin/env bash\nset -eu\ncd "${0%/*}"\n' + commands)
+        path.chmod(0o755)
 
-    actual_pod_digest = pod_image_digest if pod_image_digest is not None else build_app_digest
+    shim(
+        "docker",
+        "echo called >> local_docker_called.marker\necho 'LOCAL DOCKER FORBIDDEN' >&2\nexit 99\n",
+    )
+    shim("scp", 'echo "SCP $*" >> invocations.log\n')
 
-    ssh_shim = bin_dir / "ssh"
-    ssh_shim.write_text(
-        f"""#!/usr/bin/env python3
-import pathlib
-import sys
-
-log_file = pathlib.Path({str(log_path)!r})
-state_dir = pathlib.Path({str(state_dir)!r})
-args = sys.argv[1:]
-# Strip ssh options (-o Opt=Val)
-positional = []
-i = 0
-while i < len(args):
-    if args[i] == "-o" and i + 1 < len(args):
-        i += 2
-        continue
-    positional.append(args[i])
-    i += 1
-host = positional[0] if positional else ""
-cmd = " ".join(positional[1:])
-with log_file.open("a", encoding="utf-8") as fh:
-    fh.write(f"SSH {{host}} :: {{cmd}}\\n")
-
-if "docker version" in cmd:
-    if {str(fail_remote_docker)!r} == "True":
-        sys.stderr.write("remote docker unavailable\\n")
-        sys.exit(1)
-    if "--format" in cmd:
-        print("27.3.1")
-    sys.exit(0)
-
-if "docker build" in cmd and "APP_IMAGE_DIGEST=" in cmd:
-    print(f"APP_IMAGE_DIGEST={build_app_digest}")
-    print(f"RUNNER_IMAGE_DIGEST={build_runner_digest}")
-    sys.exit(0)
-
-if "cluster-info" in cmd:
-    if {str(fail_cluster)!r} == "True":
-        sys.stderr.write("cluster unreachable\\n")
-        sys.exit(1)
-    sys.exit(0)
-
-if "get deployment semantica-api" in cmd:
-    print("registry.example.invalid/semantica/semantica-agent@sha256:" + "0" * 64)
-    sys.exit(0)
-
-if "get secret semantica-app-secrets" in cmd:
-    sys.exit(1 if {str(missing_secret)!r} == "True" else 0)
-
-if "apply -f" in cmd and "migration-job.yaml" in cmd:
-    (state_dir / "migration_applied").write_text("1", encoding="utf-8")
-    sys.exit(0)
-
-if "wait --for=condition=complete" in cmd:
-    sys.exit(1 if {str(fail_migration_job)!r} == "True" else 0)
-
-if " diff -k " in cmd:
-    print("Deployment/semantica-api changed")
-    sys.exit(1)
-
-if " apply -k " in cmd:
-    (state_dir / "deployments_applied").write_text("1", encoding="utf-8")
-    sys.exit(0)
-
-if "get pods " in cmd and " -o json" in cmd:
-    import json
+    image_id = build_app_digest if pod_image_digest is None else pod_image_digest
     rows = []
-    for role in ("api","worker"):
-        labels = dict([("app.kubernetes.io/component",role)])
-        main = dict(name=role,ready=True,imageID="docker-pullable://{actual_pod_digest}")
-        rows.append(dict(metadata=dict(name=role,labels=labels),status=dict(containerStatuses=[main])))
-    print(json.dumps(dict(items=rows)))
-    sys.exit(0)
-
-sys.exit(0)
-""",
-        encoding="utf-8",
+    for role in ("api", "worker"):
+        if role != missing_role:
+            labels = {"app.kubernetes.io/component": role}
+            main = {
+                "name": role,
+                "ready": True,
+                "imageID": "docker-pullable://" + image_id,
+            }
+            rows.append(
+                {
+                    "metadata": {"name": role, "labels": labels},
+                    "status": {"containerStatuses": [main]},
+                }
+            )
+    _previous_response(bin_dir, list(_previous_items()))
+    (bin_dir / "pods.json").write_text(json.dumps({"items": rows}))
+    (bin_dir / "images").write_text(
+        f"APP_IMAGE_DIGEST={build_app_digest}\nRUNNER_IMAGE_DIGEST={build_runner_digest}\n"
     )
-    ssh_shim.chmod(0o755)
 
-    scp_shim = bin_dir / "scp"
-    scp_shim.write_text(
-        f"""#!/usr/bin/env python3
-import pathlib
-import sys
-
-log_file = pathlib.Path({str(log_path)!r})
-with log_file.open("a", encoding="utf-8") as fh:
-    fh.write("SCP " + " ".join(sys.argv[1:]) + "\\n")
-sys.exit(0)
+    # Match command text but never execute it. Real git and the HTTP server stay in the loop.
+    shim(
+        "ssh",
+        f"""
+while [[ $1 == -o ]]; do shift 2; done
+host=$1
+shift
+echo "SSH $host :: $*" >> invocations.log
+case "$*" in
+  *"docker version"*)
+    if [[ "$*" == *--format* ]]; then echo 27.3.1; fi
+    exit {int(fail_remote_docker)} ;;
+  *"docker build"*"APP_IMAGE_DIGEST="*) cat images ;;
+  *"cluster-info"*) exit {int(fail_cluster)} ;;
+  *"get deployment/semantica-api deployment/semantica-worker configmap/semantica-app-config "*)
+    [[ "$*" == *"--ignore-not-found -o json" ]] || exit 2
+    cat previous.json
+    if [[ -e state/previous_error ]]; then echo omitted-detail >&2; exit 1; fi ;;
+  *"get deployment semantica-api"*)
+    if [[ ! -e state/previous_error ]]; then cat previous-api; fi ;;
+  *"get secret semantica-app-secrets"*) exit {int(missing_secret)} ;;
+  *" get job "*)
+    file=state/migrate
+    if [[ "$*" == *semantica-check-* ]]; then file=state/check; fi
+    if [[ -e $file ]]; then echo "job:$(<"$file")"; fi ;;
+  *"apply -f"*"migration-job.yaml"*) echo 1 > state/migration_applied ;;
+  *"wait --for=condition=complete"*"job/semantica-check-"*) exit {int(fail_runtime_job)} ;;
+  *"wait --for=condition=complete"*) exit {int(fail_migration_job)} ;;
+  *" diff -k "*) echo 'Deployment/semantica-api changed'; exit 1 ;;
+  *" apply -k "*) echo 1 > state/deployments_applied ;;
+  *"get pods "*" -o json"*) cat pods.json ;;
+esac
 """,
-        encoding="utf-8",
     )
-    scp_shim.chmod(0o755)
-    return log_path, docker_marker
+    return bin_dir / "invocations.log", bin_dir / "local_docker_called.marker"
 
 
 @contextmanager
@@ -196,6 +188,7 @@ def _live_uvicorn_server(
     *,
     app_version: str = "0.1.0",
     git_sha: str = "abc1234",
+    archive_migrations: bool = False,
 ) -> tuple[str, Path, str]:
     assets = {"assets/index-1234.js": b"console.log(42);", "assets/styles.css": b"body{}"}
     bundle_hash = hashlib.sha256(b"".join(k.encode() + v for k, v in assets.items())).hexdigest()[
@@ -224,15 +217,23 @@ def _live_uvicorn_server(
         ),
         encoding="utf-8",
     )
-    settings, db_path = migrated_settings_factory(
-        static_dir=dist_dir,
-        app_version=app_version,
-        git_sha=git_sha,
-    )
+    # Use the same isolated settings for the parent and child. A fresh cwd excludes .env.
+    with local_environment(dist_dir.parent) as isolated:
+        if archive_migrations:
+            # release.sh deploys a commit. Pending migrations belong only to the standalone smoke.
+            archive = subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "archive", git_sha, "backend/migrations"]
+            )
+            subprocess.run(["tar", "-xf", "-", "-C", dist_dir.parent], input=archive, check=True)
+            isolated.setenv("SEMANTICA_MIGRATIONS_DIR", str(dist_dir.parent / "backend/migrations"))
+        settings, db_path = migrated_settings_factory(
+            static_dir=dist_dir, app_version=app_version, git_sha=git_sha
+        )
+        env = os.environ.copy()
     port = _unused_tcp_port()
-    env = os.environ.copy()
     env.update(
         {
+            "PYTHONPATH": str(Path(semantica_agent.__file__).resolve().parents[1]),
             "SEMANTICA_APP_ENV": "test",
             "SEMANTICA_APP_VERSION": app_version,
             "SEMANTICA_GIT_SHA": git_sha,
@@ -249,7 +250,7 @@ def _live_uvicorn_server(
             "-c",
             "from semantica_agent.cli import serve_main; serve_main()",
         ],
-        cwd=str(REPO_ROOT / "backend"),
+        cwd=dist_dir.parent,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -280,6 +281,224 @@ def _live_uvicorn_server(
             proc.wait(timeout=5)
 
 
+@pytest.mark.parametrize(
+    ("revisions", "head"),
+    [
+        ([("a", None), ("b", "a")], "b"),
+        ([("d", ("c", "b")), ("b", "a"), ("c", "a"), ("a", None)], "d"),
+        ([("a", None), ("b", "a"), ("c", "a")], None),
+        ([("b", "missing")], None),
+        ([("a", None), ("a", None)], None),
+        ([("a", "b"), ("b", "a"), ("tip", "b")], None),
+    ],
+)
+def test_release_requires_a_unique_tip_over_complete_acyclic_revisions(tmp_path, revisions, head):
+    versions = tmp_path / "backend/migrations/versions"
+    versions.mkdir(parents=True)
+    for index, (revision, parents) in enumerate(revisions):
+        (versions / f"{index}.py").write_text(
+            f"revision: str = {revision!r}\ndown_revision = {parents!r}\n"
+        )
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$0"; resolve_expected_migration_head "$1"',
+            str(SCRIPTS_DIR / "lib.sh"),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == (head is not None), revisions
+    assert result.stdout.strip() == (head or "")
+    if head:
+        assert head == get_expected_migration_head(versions.parent)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "valid"),
+    [
+        ("next.py", "revision='next'", False),
+        ("next.py", "revision='next'\ndown_revision: str | None", False),
+        ("next.py", "# no revision metadata", False),
+        ("next.py", "revision='next'\ndown_revision=None", True),
+        ("__init__.py", "", True),
+        ("__init__.py", "revision='ignored'\ndown_revision=None", True),
+        (".#backup.py", "revision='ignored'\ndown_revision=None", True),
+    ],
+)
+def test_static_preflight_recognizes_the_same_revision_files_as_alembic(
+    tmp_path, filename, content, valid
+):
+    from alembic.util import CommandError
+    from deploy.scripts.migration_head import read_revisions, unique_head
+
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    (versions / filename).write_text(content)
+    if filename != "next.py" or content.startswith("#"):
+        (versions / "real.py").write_text("revision='real'\ndown_revision=None")
+    if valid:
+        assert unique_head(read_revisions(versions)) == get_expected_migration_head(tmp_path)
+    else:
+        with pytest.raises((AttributeError, CommandError)):
+            get_expected_migration_head(tmp_path)
+        with pytest.raises(ValueError):
+            read_revisions(versions)
+
+
+def test_single_head_matches_reachability_on_small_graphs():
+    """Every revision must be reachable from the unique tip on an acyclic parent path."""
+    from deploy.scripts.migration_head import unique_head
+
+    nodes = "abc"
+    parents = [
+        [key for key, keep in zip(nodes + "?", mask, strict=True) if keep]
+        for mask in product((False, True), repeat=4)
+    ]
+
+    def reach(graph, node, path=()):
+        if node in path or node not in graph:
+            return set()
+        seen = {node}
+        for parent in graph[node]:
+            branch = reach(graph, parent, (*path, node))
+            if not branch:
+                return set()
+            seen.update(branch)
+        return seen
+
+    accepted = 0
+    for edges in product(parents, repeat=3):
+        graph = dict(zip(nodes, edges, strict=True))
+        tips = [node for node in nodes if reach(graph, node) == graph.keys()]
+        if len(tips) == 1:
+            assert unique_head(graph) == tips[0], graph
+            accepted += 1
+        else:
+            with pytest.raises(ValueError):
+                unique_head(graph)
+    assert accepted == 15
+
+
+def test_image_references_require_immutable_tags_and_exact_digests():
+    # #18. Registry ports are unrelated to tags on the final path component.
+    cases = {}
+    for registry, leaf, length in product(
+        ("registry.invalid", "registry.invalid:5000"),
+        ("app", "app:v1", "app:latest", ""),
+        (63, 64, 65),
+    ):
+        cases[f"{registry}/{leaf}@sha256:" + "a" * length] = leaf == "app" and length == 64
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$0"; for ref; do if validate_image_digest "$ref"; '
+            "then echo 1; else echo 0; fi; done",
+            str(SCRIPTS_DIR / "lib.sh"),
+            *cases,
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert result.stdout.splitlines() == ["1" if ok else "0" for ok in cases.values()]
+
+
+@pytest.mark.parametrize(
+    "host,peer,own", list(product(("first", "second"), (False, True), (None, "busy", "pong")))
+)
+def test_worker_probe_requires_a_pong_from_the_current_worker(monkeypatch, host, peer, own):
+    """#18. Another ready worker cannot make a new replica ready."""
+    worker = yaml.safe_load((DEPLOY_DIR / "k8s/base/deployment-worker.yaml").read_text())
+    container = worker["spec"]["template"]["spec"]["containers"][0]
+    command = container["readinessProbe"]["exec"]["command"]
+    assert command[:2] == ["python", "-c"]
+    name = f"celery@{host}"
+    replies = [{"celery@other": {"ok": "pong"}}] if peer else []
+    if own:
+        replies.append({name: {"ok": own}})
+
+    def ping(*, destination, timeout):
+        assert destination == [name]
+        assert 0 < timeout < container["readinessProbe"]["timeoutSeconds"]
+        return replies
+
+    monkeypatch.setattr(socket, "gethostname", lambda: host)
+    mock = SimpleNamespace(
+        create_celery_app=lambda: SimpleNamespace(control=SimpleNamespace(ping=ping))
+    )
+    monkeypatch.setitem(sys.modules, "semantica_agent.modules.jobs.celery_app", mock)
+    with pytest.raises(SystemExit) as exit_code:
+        exec(command[2], {})
+    assert (exit_code.value.code == 0) == (own == "pong")
+
+
+@pytest.mark.parametrize("env,dotenv", [(True, False), (False, True), (True, True)])
+def test_browser_fixture_does_not_start_sandbox_maintenance(
+    tmp_path, monkeypatch, migrated_settings_factory, env, dotenv
+):
+    """#76. Exercise the same Settings + TestClient startup as the PostgreSQL fixture."""
+    from fastapi.testclient import TestClient
+
+    from semantica_agent.app import create_app
+    from semantica_agent.modules.chat.sandbox import PodSandbox
+
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.upper().startswith("SEMANTICA_"):
+            monkeypatch.delenv(key)
+    for name in ("initdb", "pg_ctl", "psql"):
+        (tmp_path / name).symlink_to(sys.executable)
+    monkeypatch.setenv("SEMANTICA_TEST_PG_BIN", str(tmp_path))
+    config = json.dumps(
+        {
+            "context": "fake",
+            "namespace": "run",
+            "app_namespace": "app",
+            "image": RUNNER_DIGEST_VALID,
+        }
+    )
+    if env:
+        monkeypatch.setenv("SEMANTICA_CHAT_SANDBOX", config)
+    if dotenv:
+        (tmp_path / ".env").write_text(f"SEMANTICA_CHAT_SANDBOX='{config}'\n")
+    monkeypatch.setenv("GIT_DIR", "inherited")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("KUBECONFIG", "inherited")
+    maintain = AsyncMock()
+    monkeypatch.setattr(PodSandbox, "maintain", maintain)
+
+    home = tmp_path / "clean"
+    home.mkdir()
+    with browser_environment(home):
+        settings, _ = migrated_settings_factory()
+        with TestClient(create_app(settings)):
+            assert settings.chat_sandbox is None
+        maintain.assert_not_called()
+        assert Path.home() == home and os.environ["KUBECONFIG"] == os.devnull
+        assert os.environ["GIT_CONFIG_NOSYSTEM"] == "1" and "GIT_DIR" not in os.environ
+        assert Path(os.environ["XDG_CONFIG_HOME"]) == home / ".config"
+        assert Path(os.environ["SEMANTICA_TEST_PG_BIN"]) == tmp_path
+
+    assert os.environ["GIT_DIR"] == os.environ["KUBECONFIG"] == "inherited"
+    # Verify the injected configuration would really start maintenance without isolation.
+    with TestClient(create_app(Settings(app_env="test", database_url=settings.database_url))):
+        maintain.assert_called_once()
+
+
+def test_browser_fixture_rejects_missing_or_nonexecutable_tools(tmp_path, monkeypatch):
+    for name in ("initdb", "pg_ctl", "psql"):
+        (tmp_path / name).touch()
+    for directory in ("", ".", str(tmp_path)):
+        monkeypatch.setenv("SEMANTICA_TEST_PG_BIN", directory)
+        with pytest.raises(pytest.fail.Exception, match="SEMANTICA_TEST_PG_BIN"):
+            with browser_environment(tmp_path):
+                pytest.fail("Invalid PostgreSQL tools were accepted")
+
+
 def test_scripts_pass_bash_syntax_check() -> None:
     scripts = sorted(SCRIPTS_DIR.glob("*.sh"))
     assert len(scripts) >= 7
@@ -308,56 +527,243 @@ def test_preflight_and_release_reject_missing_targets_and_legacy_namespaces(
     tmp_path: Path,
 ) -> None:
     bin_dir = tmp_path / "bin"
-    _log_path, _marker = _install_fake_toolchain(bin_dir)
+    log_path, _ = _install_fake_toolchain(bin_dir)
     env = _base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
 
-    # Missing target variable must abort cleanly.
-    missing_env = env.copy()
-    del missing_env["APP_NAMESPACE"]
-    res_missing = subprocess.run(
-        [str(SCRIPTS_DIR / "preflight.sh")],
-        env=missing_env,
-        capture_output=True,
-        text=True,
-    )
-    assert res_missing.returncode != 0
-    assert "APP_NAMESPACE" in res_missing.stderr
+    for target in (
+        "APP_NAMESPACE",
+        "CLUSTER_CONTEXT",
+        "BUILD_HOST",
+        "DEPLOY_HOST",
+        "TEST_DOMAIN",
+        "IMAGE_REGISTRY",
+        "APP_IMAGE_NAME",
+        "RUNNER_IMAGE_NAME",
+    ):
+        missing_env = env.copy()
+        del missing_env[target]
+        res_missing = _script("preflight.sh", missing_env)
+        assert res_missing.returncode != 0 and target in res_missing.stderr
 
     # Legacy or system namespaces must be rejected before invoking SSH.
     for forbidden_ns in ("default", "kube-system", "semantica-dataagent", "dataagent"):
-        bad_env = env.copy()
-        bad_env["APP_NAMESPACE"] = forbidden_ns
-        res_ns = subprocess.run(
-            [str(SCRIPTS_DIR / "preflight.sh")],
-            env=bad_env,
-            capture_output=True,
-            text=True,
-        )
+        res_ns = _script("preflight.sh", env, APP_NAMESPACE=forbidden_ns)
         assert res_ns.returncode != 0
         assert "Forbidden target namespace" in res_ns.stderr
 
     # Scheme in TEST_DOMAIN is rejected.
-    bad_domain_env = env.copy()
-    bad_domain_env["TEST_DOMAIN"] = "https://semantica-test.example.invalid/path"
-    res_domain = subprocess.run(
-        [str(SCRIPTS_DIR / "preflight.sh")],
-        env=bad_domain_env,
-        capture_output=True,
-        text=True,
+    res_domain = _script(
+        "preflight.sh", env, TEST_DOMAIN="https://semantica-test.example.invalid/path"
     )
     assert res_domain.returncode != 0
     assert "TEST_DOMAIN" in res_domain.stderr
+    assert not log_path.exists()
+
+
+@pytest.fixture
+def previous_preflight(tmp_path):
+    tools = tmp_path / "bin"
+    log, docker = _install_fake_toolchain(tools)
+    versions = tmp_path / "backend/migrations/versions"
+    versions.mkdir(parents=True)
+    (versions / "first.py").write_text("revision='one'\ndown_revision=None")
+    env = _base_env(
+        {
+            "PATH": f"{tools}:{os.defpath}",
+            "RELEASE_SNAPSHOT": str(tmp_path),
+            "REPORT_DIR": str(tmp_path),
+            "APP_VERSION": "1.0",
+            "RUN_ID": "trial-7",
+        }
+    )
+    for command in ("ssh", "scp", "docker"):
+        assert shutil.which(command, path=env["PATH"]) == str(tools / command)
+
+    def run(items):
+        _previous_response(tools, items)
+        result = _script("preflight.sh", env)
+        assert result.returncode == 0, result.stderr
+        assert not docker.exists()
+        assert all(
+            word not in log.read_text() for word in (" apply ", " build ", " delete ", "get secret")
+        )
+        report = (tmp_path / "preflight.json").read_text()
+        assert "omitted-detail" not in report + result.stderr + result.stdout
+        return json.loads(report)
+
+    return run
+
+
+@pytest.mark.parametrize("api,worker,config", list(product((False, True), repeat=3)))
+def test_previous_images_preserve_every_available_component(
+    previous_preflight, api, worker, config
+):
+    mask = (api, worker, config)
+    items = [item for keep, item in zip(mask, _previous_items(), strict=True) if keep]
+    row = previous_preflight(items[::-1])
+    assert row.get("previous_api_image") == (PREVIOUS_APP if api else None)
+    assert row.get("previous_worker_image") == (PREVIOUS_APP if worker else None)
+    assert row.get("previous_runner_image") == (PREVIOUS_RUNNER if config else None)
+    status = "declared" if all(mask) else "manual" if any(mask) else "absent"
+    assert row.get("previous_image_status") == status
+
+
+@pytest.mark.parametrize(
+    "mode", ["legacy", "manager", "mixed", "invalid", "indirect", "split", "extra", "stale"]
+)
+def test_previous_images_distinguish_old_and_overridden_deployments(previous_preflight, mode):
+    from deploy.runner.manager.render import render
+
+    api, worker, config = _previous_items()
+    main = api["spec"]["template"]["spec"]["containers"][0]
+    if mode == "legacy":
+        main.update(name="app", image="legacy:v1")
+        row = previous_preflight([api])
+        assert row.get("previous_api_image") == "legacy:v1"
+        assert row.get("previous_image_status") == "manual"
+        return
+
+    patch = render("app", "sessions", APP_DIGEST_VALID, PREVIOUS_RUNNER)["patch"]
+    override, manager = patch["spec"]["template"]["spec"]["containers"]
+    main.update(override)
+    api["spec"]["template"]["spec"]["containers"].insert(0, manager)
+    config["data"]["UNRELATED"] = "omitted-detail"
+    box = main["env"][0]
+    if mode == "stale":
+        config["metadata"]["annotations"] = {"semantica.io/run-id": "other-release"}
+    if mode == "mixed":
+        config["data"]["SEMANTICA_RUNNER_IMAGE_DIGEST"] = RUNNER_DIGEST_VALID
+    if mode == "invalid":
+        box["value"] = "omitted-detail"
+    if mode == "indirect":
+        del box["value"]
+        box["valueFrom"] = {"configMapKeyRef": {"name": "other", "key": "box"}}
+    if mode == "split":
+        worker["spec"]["template"]["spec"]["containers"][0]["image"] = APP_DIGEST_VALID
+    if mode == "extra":
+        box["value"] = json.dumps(
+            dict(json.loads(box["value"]), runner_images=[dict(image=RUNNER_DIGEST_VALID)])
+        )
+    row = previous_preflight([config, worker, api])
+    assert row.get("previous_api_image") == PREVIOUS_APP
+    assert row.get("previous_worker_image") == (
+        APP_DIGEST_VALID if mode == "split" else PREVIOUS_APP
+    )
+    assert row.get("previous_image_status") == ("declared" if mode == "manager" else "manual")
+    sources = row["previous_runner_sources"]
+    assert sources["session_manager"] == PREVIOUS_RUNNER
+    assert sources["configmap"] == (RUNNER_DIGEST_VALID if mode == "mixed" else PREVIOUS_RUNNER)
+    assert sources["chat_sandbox"] == (None if mode in {"invalid", "indirect"} else PREVIOUS_RUNNER)
+    assert row["previous_runner_image"] == (
+        None if mode in {"mixed", "invalid", "indirect"} else PREVIOUS_RUNNER
+    )
+    if mode == "extra":
+        assert row["previous_additional_runner_images"] == [RUNNER_DIGEST_VALID]
+
+
+@pytest.mark.parametrize(
+    "response", [None, "", " ", "omitted-detail", "{}", '{"kind":"List","items":{}}']
+)
+def test_previous_query_failure_preserves_last_report_and_stops_before_build(tmp_path, response):
+    tools = tmp_path / "bin"
+    log, docker = _install_fake_toolchain(tools)
+    if not response:
+        (tools / "state/previous_error").touch()  # Failure with zero bytes or partial JSON.
+    if response is not None:
+        (tools / "previous.json").write_text(response)
+    env = _base_env({"PATH": f"{tools}:{os.defpath}", "REPORT_DIR": str(tmp_path)})
+    for name in ("preflight", "release-record"):
+        (tmp_path / f"{name}.json").write_text("prior")
+    scripts = shutil.copytree(SCRIPTS_DIR, tmp_path / "scripts")
+    for stage in ("remote-build", "smoke"):
+        (scripts / f"{stage}.sh").write_text("#!/usr/bin/env bash\nexit 91\n")
+    result = subprocess.run([scripts / "release.sh"], env=env, text=True, capture_output=True)
+    assert result.returncode != 0 and "previous" in result.stderr
+    assert "Step 2/7" not in result.stderr
+    assert "omitted-detail" not in result.stderr + result.stdout
+    assert not docker.exists() and "docker build" not in log.read_text()
+    assert not (tmp_path / "build-result.json").exists()
+    for name in ("preflight", "release-record"):
+        assert (tmp_path / f"{name}.json").read_text() == "prior"
+
+
+def test_cleanup_preserves_resources_if_either_job_is_unfinished(tmp_path):
+    """#18. The migration and application-role checks must both have settled."""
+    log, _ = _install_fake_toolchain(tmp_path)
+    env = _base_env({"PATH": f"{tmp_path}:{os.environ['PATH']}", "RUN_ID": "trial-7"})
+    for job, condition in product(("migrate", "check"), ("", "Running", "SuccessCriteriaMet")):
+        path = tmp_path / "state" / job
+        path.write_text(condition)
+        res = _script("cleanup.sh", env)
+        assert res.returncode != 0 and "cleanup stopped" in res.stderr
+        path.unlink()
+    calls = log.read_text()
+    assert "rm -rf" not in calls and " delete " not in calls
+    for migration, check in product(("Complete", "Failed"), repeat=2):
+        (tmp_path / "state/migrate").write_text(migration)
+        (tmp_path / "state/check").write_text(check)
+        assert _script("cleanup.sh", env).returncode == 0
+    assert log.read_text().count(" delete job ") == 4
+
+
+@pytest.mark.parametrize("app_version", ["", "requested"])
+@pytest.mark.parametrize(
+    "step,snapshot", [("preflight", False), ("remote-build", False), ("preflight", True)]
+)
+def test_standalone_release_inputs_follow_the_target_commit(tmp_path, app_version, step, snapshot):
+    repo = tmp_path / "repo"
+    versions = repo / "backend/migrations/versions"
+    versions.mkdir(parents=True)
+    (versions / "first.py").write_text("revision = 'one'\ndown_revision = None\n")
+    project = repo / "backend/pyproject.toml"
+    project.write_text("[project]\nversion = '1.2.3'\n")
+    with local_environment(tmp_path):
+
+        def repository(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        repository("init", "-q")
+        repository("add", "backend")
+        identity = ("-c", "user.name=Release", "-c", "user.email=test@example.invalid")
+        repository(*identity, "commit", "-qm", "target")
+        head = repository("rev-parse", "HEAD")
+        env = _base_env({"PATH": f"{tmp_path / 'bin'}:{os.defpath}"})
+
+    # Neither tracked edits nor an untracked migration belong to the archive.
+    project.write_text("[project]\nversion = '9.9.9'\n")
+    (versions / "next.py").write_text("revision = 'two'\ndown_revision = 'one'\n")
+    _, docker = _install_fake_toolchain(tmp_path / "bin")
+    if snapshot:
+        # An explicit migrations-only directory and APP_VERSION stay independently usable.
+        override = tmp_path / "override/backend/migrations/versions"
+        override.mkdir(parents=True)
+        (override / "custom.py").write_text("revision='custom'\ndown_revision=None")
+    run = _script(
+        f"{step}.sh",
+        env,
+        REPO_ROOT=str(repo),
+        REPORT_DIR=str(tmp_path),
+        TARGET_COMMIT=head,
+        RELEASE_SNAPSHOT=str(tmp_path / "override") if snapshot else "",
+        APP_VERSION=app_version,
+        BUILD_ID="",
+    )
+    assert run.returncode == 0 and not docker.exists(), run.stderr
+    filename = "preflight.json" if step == "preflight" else "build-result.json"
+    report = json.loads((tmp_path / filename).read_text())
+    assert report["git_sha_full"] == head
+    assert report["app_version"] == (app_version or ("9.9.9" if snapshot else "1.2.3"))
+    if step == "preflight":
+        assert report["expected_migration_head"] == ("custom" if snapshot else "one")
+    else:
+        assert report["build_id"] == f"{report['app_version']}+{report['git_sha']}"
 
 
 def test_remote_build_stops_on_ssh_or_remote_docker_failure_without_local_docker_fallback(
     tmp_path: Path,
 ) -> None:
     bin_dir = tmp_path / "bin"
-    log_path, docker_marker = _install_fake_toolchain(
-        bin_dir,
-        trap_docker=True,
-        fail_remote_docker=True,
-    )
+    log_path, docker_marker = _install_fake_toolchain(bin_dir, fail_remote_docker=True)
     env = _base_env(
         {
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
@@ -366,29 +772,21 @@ def test_remote_build_stops_on_ssh_or_remote_docker_failure_without_local_docker
         }
     )
 
-    preflight_proc = subprocess.run(
-        [str(SCRIPTS_DIR / "preflight.sh")],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    preflight_proc = _script("preflight.sh", env)
     assert preflight_proc.returncode != 0
     assert "Refusing local Docker fallback" in preflight_proc.stderr
     assert not docker_marker.exists()
 
-    build_proc = subprocess.run(
-        [str(SCRIPTS_DIR / "remote-build.sh")],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    build_proc = _script("remote-build.sh", env)
     assert build_proc.returncode != 0
     assert not docker_marker.exists()
     assert "SSH builder@build.example.invalid" in log_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("run_id", ["test-7", "20261214120000-abc1234"])
 def test_render_manifests_enforces_pinned_digests_security_and_no_plaintext_secrets(
     tmp_path: Path,
+    run_id: str,
 ) -> None:
     out_dir = tmp_path / "rendered"
     env = _base_env(
@@ -397,33 +795,50 @@ def test_render_manifests_enforces_pinned_digests_security_and_no_plaintext_secr
             "RUNNER_IMAGE_DIGEST": RUNNER_DIGEST_VALID,
             "APP_VERSION": "0.1.0",
             "GIT_SHA": "abc1234",
-            "RUN_ID": "20261214120000-abc1234",
+            "RUN_ID": run_id,
             "OUT_DIR": str(out_dir),
         }
     )
-    res = subprocess.run(
-        [str(SCRIPTS_DIR / "render-manifests.sh")],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    res = _script("render-manifests.sh", env)
     assert res.returncode == 0, res.stderr
-    assert (out_dir / "manifests.sha256").is_file()
-    assert not (out_dir / "k8s" / "base" / "secret.example.yaml").exists()
+    root = out_dir / "k8s"
+    assert not (root / "base/secret.example.yaml").exists()
 
     parsed_docs = []
-    for yaml_path in sorted((out_dir / "k8s").rglob("*.yaml")):
+    checksums = []
+    for yaml_path in sorted(root.rglob("*.yaml")):
         raw = yaml_path.read_text(encoding="utf-8")
+        digest = hashlib.sha256(yaml_path.read_bytes()).hexdigest()
+        checksums.append(f"{digest}  {yaml_path.relative_to(root).as_posix()}")
         assert "__" not in raw or "secret" not in raw.lower()
         docs = [doc for doc in yaml.safe_load_all(raw) if doc is not None]
         parsed_docs.extend((yaml_path.name, doc) for doc in docs)
+    assert (out_dir / "manifests.sha256").read_text().splitlines() == checksums
 
     kinds = {doc.get("kind") for _, doc in parsed_docs}
     assert "Secret" not in kinds
-    assert (out_dir / "k8s" / "base" / "migration-config.yaml").is_file()
-    worker = yaml.safe_load((out_dir / "k8s/base/deployment-worker.yaml").read_text())
-    assert worker["spec"]["minReadySeconds"] >= 30
+    by_file = dict(parsed_docs)
+    assert by_file["deployment-worker.yaml"]["spec"]["minReadySeconds"] >= 30
     assert {"Deployment", "Service", "Ingress", "NetworkPolicy", "Job"} <= kinds
+    # #18. Both jobs need the same run-scoped configuration, with different database roles.
+    config = by_file["migration-config.yaml"]
+    assert config["metadata"]["name"] == f"semantica-migrate-{run_id}"
+    assert config["data"] == by_file["configmap.yaml"]["data"]
+    assert any(
+        n == "serviceaccount.yaml" and doc["metadata"]["name"] == "semantica-app"
+        for n, doc in parsed_docs
+    )
+    # #45, #46. The scheduler must resolve the read-only Git claim in every run.
+    dispatch = by_file["build-dispatch.yaml"]["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    git = next(v for v in dispatch["volumes"] if v["name"] == "git")
+    assert git["persistentVolumeClaim"] == {"claimName": "semantica-zone-c", "readOnly": True}
+    roles = {
+        "migration-job.yaml": {"semantica-migrate-secrets"},
+        "runtime-check.yaml": {"semantica-app-secrets"},
+        "deployment-worker.yaml": {"semantica-app-secrets", "semantica-builder-secrets"},
+        "deployment-api.yaml": {"semantica-app-secrets"},
+    }
+    assert roles.keys() <= by_file.keys()
 
     for name, doc in parsed_docs:
         kind = doc.get("kind")
@@ -438,37 +853,60 @@ def test_render_manifests_enforces_pinned_digests_security_and_no_plaintext_secr
                 assert sc["allowPrivilegeEscalation"] is False
                 assert sc["readOnlyRootFilesystem"] is True
                 assert "ALL" in sc["capabilities"]["drop"]
-        if name in ("migration-job.yaml", "deployment-worker.yaml", "deployment-api.yaml"):
-            refs = doc["spec"]["template"]["spec"]["containers"][0]["envFrom"]
-            secrets = {item["secretRef"]["name"] for item in refs if "secretRef" in item}
-            assert (
-                secrets
-                == {
-                    "migration-job.yaml": {"semantica-migrate-secrets"},
-                    "deployment-worker.yaml": {
-                        "semantica-app-secrets",
-                        "semantica-builder-secrets",
-                    },
-                    "deployment-api.yaml": {"semantica-app-secrets"},
-                }[name]
-            )
+        if name in roles:
+            pod = doc["spec"]["template"]["spec"]
+            refs = pod["containers"][0]["envFrom"]
+            assert {r["secretRef"]["name"] for r in refs if "secretRef" in r} == roles[name]
+            if kind == "Job":
+                assert pod["serviceAccountName"] == "semantica-app"
+                assert {"configMapRef": {"name": config["metadata"]["name"]}} in refs
         if name == "deployment-api.yaml":
             api_container = doc["spec"]["template"]["spec"]["containers"][0]
             assert api_container["readinessProbe"]["httpGet"]["path"] == "/readyz"
             assert api_container["livenessProbe"]["httpGet"]["path"] == "/healthz"
 
     # Mutable tag or :latest must be rejected.
-    bad_out = tmp_path / "bad_rendered"
-    bad_env = env.copy()
-    bad_env["APP_IMAGE_DIGEST"] = "registry.example.invalid/semantica/semantica-agent:latest"
-    bad_env["OUT_DIR"] = str(bad_out)
-    res_bad = subprocess.run(
-        [str(SCRIPTS_DIR / "render-manifests.sh")],
-        env=bad_env,
-        capture_output=True,
-        text=True,
-    )
-    assert res_bad.returncode != 0
+    for image in ("APP_IMAGE_DIGEST", "RUNNER_IMAGE_DIGEST"):
+        bad_ref = env[image].split("@")[0] + ":latest"
+        assert _script("render-manifests.sh", env, **{image: bad_ref}).returncode != 0
+
+
+def _check_replica_consistency(env):
+    """#113. Two healthy replicas can advertise different builds with identical JS/CSS."""
+
+    class Replica(BaseHTTPRequestHandler):
+        field = None
+
+        def do_GET(self):
+            with urllib.request.urlopen(env["TEST_URL"] + self.path, timeout=10) as response:
+                body = response.read()
+                content_type = response.headers["Content-Type"]
+            if self.path == "/api/v1/system/version" and self.field:
+                version = json.loads(body)
+                version["data"]["web_build"][self.field] = "other"
+                if self.field != "git_sha":
+                    version["data"][self.field] = "other"
+                body = json.dumps(version).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Replica) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            for Replica.field in (None, "git_sha", "app_version", "build_id"):
+                res = _script(
+                    "smoke.sh", env, TEST_URL=url, EXPECTED_APP_VERSION="", EXPECTED_BUILD_ID=""
+                )
+                assert (res.returncode == 0) == (Replica.field is None), (Replica.field, res.stderr)
+                if Replica.field:
+                    assert "/build-meta.json mismatch" in res.stderr
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_smoke_script_validates_live_server_and_rejects_mismatches(
@@ -493,27 +931,32 @@ def test_smoke_script_validates_live_server_and_rejects_mismatches(
                 "REPORT_FILE": str(smoke_report),
             }
         )
-        ok_proc = subprocess.run(
-            [str(SCRIPTS_DIR / "smoke.sh")],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
+        ok_proc = _script("smoke.sh", env)
         assert ok_proc.returncode == 0, ok_proc.stderr
         parsed = json.loads(smoke_report.read_text(encoding="utf-8"))
-        assert parsed["status"] == "passed"
+        assert parsed == json.loads(ok_proc.stdout)
+        assert parsed["status"] == "passed" and parsed["verified_assets"] == 2
+        assert parsed["checked_routes"] == [
+            "/healthz",
+            "/readyz",
+            "/api/v1/system/version",
+            "/build-meta.json",
+            "/",
+            "/p/air-dw/knowledge/semantics",
+        ]
         dist = tmp_path / "dist"
         assert (
             parsed["bundle_hash"]
             == json.loads((dist / "build-meta.json").read_text())["bundle_hash"]
         )
+        _check_replica_consistency(env)
+        # #113. Neither a byte replacement, a truncation nor trailing whitespace may pass.
         for asset in (dist / "assets").iterdir():
             original = asset.read_bytes()
-            asset.write_bytes(original + b" ")
-            changed = subprocess.run(
-                [str(SCRIPTS_DIR / "smoke.sh")], env=env, capture_output=True, text=True
-            )
-            assert changed.returncode != 0 and "asset digest mismatch" in changed.stderr
+            for data in (b"!" + original[1:], original[:-1], original + b" "):
+                asset.write_bytes(data)
+                changed = _script("smoke.sh", env)
+                assert changed.returncode != 0 and "asset digest mismatch" in changed.stderr
             asset.write_bytes(original)
 
         index = dist / "index.html"
@@ -525,42 +968,18 @@ def test_smoke_script_validates_live_server_and_rejects_mismatches(
         ]:
             assert old in html
             index.write_text(html.replace(old, new))
-            changed = subprocess.run(
-                [str(SCRIPTS_DIR / "smoke.sh")], env=env, capture_output=True, text=True
-            )
+            changed = _script("smoke.sh", env)
             assert changed.returncode != 0 and "SPA build mismatch" in changed.stderr
             index.write_text(html)
 
-        # Mismatched git_sha fails immediately.
-        wrong_sha_env = env.copy()
-        wrong_sha_env["EXPECTED_GIT_SHA"] = "0000000"
-        assert (
-            subprocess.run(
-                [str(SCRIPTS_DIR / "smoke.sh")], env=wrong_sha_env, capture_output=True
-            ).returncode
-            != 0
-        )
-
-        # Mismatched migration head fails immediately.
-        wrong_head_env = env.copy()
-        wrong_head_env["EXPECTED_MIGRATION_HEAD"] = "0001_wrong_head"
-        assert (
-            subprocess.run(
-                [str(SCRIPTS_DIR / "smoke.sh")], env=wrong_head_env, capture_output=True
-            ).returncode
-            != 0
-        )
+        for name in ("GIT_SHA", "MIGRATION_HEAD", "APP_VERSION", "BUILD_ID"):
+            assert _script("smoke.sh", env, **{"EXPECTED_" + name: "0000000"}).returncode != 0
 
         # Unready database (503) fails smoke check even if /healthz is 200.
         displaced = db_path.with_suffix(".moved")
         db_path.rename(displaced)
         try:
-            assert (
-                subprocess.run(
-                    [str(SCRIPTS_DIR / "smoke.sh")], env=env, capture_output=True
-                ).returncode
-                != 0
-            )
+            assert _script("smoke.sh", env).returncode != 0
         finally:
             displaced.rename(db_path)
 
@@ -580,7 +999,8 @@ def test_release_pipeline_stubbed_ssh_happy_path_and_failure_gates(
         static_dist_factory,
         app_version="0.1.0",
         git_sha=head_sha,
-    ) as (base_url, _db_path, _head):
+        archive_migrations=True,
+    ) as (base_url, _db_path, head):
         # 1. Happy path: preflight -> remote-build -> render -> migrate -> apply -> smoke.
         ok_bin = tmp_path / "ok_bin"
         log_ok, docker_marker_ok = _install_fake_toolchain(ok_bin)
@@ -590,87 +1010,140 @@ def test_release_pipeline_stubbed_ssh_happy_path_and_failure_gates(
                 "PATH": f"{ok_bin}:{os.environ.get('PATH', '')}",
                 "TEST_URL": base_url,
                 "RUN_ID": "20261214121500-ok01",
+                "TARGET_COMMIT": head_sha,
                 "REPORT_DIR": str(ok_report),
             }
         )
-        res_ok = subprocess.run(
-            [str(SCRIPTS_DIR / "release.sh")],
-            env=ok_env,
-            capture_output=True,
-            text=True,
-        )
+        res_ok = _script("release.sh", ok_env)
         assert res_ok.returncode == 0, res_ok.stderr
         assert not docker_marker_ok.exists()
         record = json.loads((ok_report / "release-record.json").read_text(encoding="utf-8"))
         assert record["status"] == "released"
+        preflight = json.loads((ok_report / "preflight.json").read_text())
+        for key in (
+            "previous_api_image",
+            "previous_worker_image",
+            "previous_runner_image",
+            "previous_image_status",
+            "previous_runner_sources",
+            "previous_additional_runner_images",
+        ):
+            assert record[key] == preflight[key]
+        assert record["previous_runner_image"] == PREVIOUS_RUNNER
         assert record["app_image_digest"] == APP_DIGEST_VALID
+        assert record["runner_image_digest"] == RUNNER_DIGEST_VALID
+        assert record["migration_head"] == record["smoke"]["migration_head"] == head
+        assert record["git_sha"] == record["smoke"]["git_sha"] == head_sha
+        assert record["build_id"] == record["smoke"]["build_id"] == f"0.1.0+{head_sha}"
+        assert record["run_id"] == ok_env["RUN_ID"]
+        for key in ("cluster_context", "app_namespace", "test_domain"):
+            assert record[key] == ok_env[key.upper()]
         assert (ok_bin / "state" / "deployments_applied").exists()
 
-        res_clean = subprocess.run(
-            [str(SCRIPTS_DIR / "cleanup.sh")],
-            env=ok_env,
-            capture_output=True,
-            text=True,
-        )
+        # Another run can publish any of these files while this one builds or checks smoke.
+        reports = {
+            "preflight.json",
+            "build-result.json",
+            "smoke-result.json",
+            "release-record.json",
+        }
+        assert {p.name for p in ok_report.iterdir()} == reports
+        for name, stage, field, value in [
+            ("preflight.json", "remote-build.sh", "expected_migration_head", "other_head"),
+            (
+                "build-result.json",
+                "remote-build.sh",
+                "app_image_digest",
+                APP_DIGEST_VALID.replace("a" * 64, "c" * 64),
+            ),
+            (
+                "build-result.json",
+                "remote-build.sh",
+                "runner_image_digest",
+                RUNNER_DIGEST_VALID.replace("b" * 64, "d" * 64),
+            ),
+            ("build-result.json", "smoke.sh", "build_id", "other_build"),
+            ("smoke-result.json", "smoke.sh", "build_id", "other_build"),
+        ]:
+            shadow = tmp_path / f"{name}-{field}"
+            scripts = shutil.copytree(SCRIPTS_DIR, shadow / "scripts")
+            public = scripts.parent / "reports"
+            other = json.loads((ok_report / name).read_text())
+            other[field] = value
+            (shadow / "other").write_text(json.dumps(other))
+            with (scripts / stage).open("a") as step:
+                step.write(f'\ncp "$PUBLIC/../other" "$PUBLIC/{name}"\n')
+            with (scripts / "render-manifests.sh").open("a") as step:
+                step.write(
+                    '\necho "$APP_IMAGE_DIGEST $RUNNER_IMAGE_DIGEST" > "$PUBLIC/../rendered"\n'
+                )
+            run = subprocess.run(
+                [scripts / "release.sh"],
+                env=ok_env | {"REPORT_DIR": str(public), "PUBLIC": str(public)},
+                text=True,
+                capture_output=True,
+            )
+            assert run.returncode == 0, (name, run.stderr)
+            assert (shadow / "rendered").read_text().split() == [
+                APP_DIGEST_VALID,
+                RUNNER_DIGEST_VALID,
+            ]
+            assert {p.name for p in public.iterdir()} == reports
+            assert json.loads((public / "release-record.json").read_text()) == record, name
+
+        res_clean = _script("cleanup.sh", ok_env)
         assert res_clean.returncode == 0, res_clean.stderr
         clean_json = json.loads((ok_report / "cleanup-result.json").read_text(encoding="utf-8"))
         assert clean_json["removed_migration_job"] == "semantica-migrate-20261214121500-ok01"
+        for key in ("remote_build_dir", "remote_deploy_dir"):
+            assert clean_json["removed_" + key] == record[key]
         assert "SCP " in log_ok.read_text(encoding="utf-8")
 
-        # 2. Bad digest returned by remote build stops before render/deploy.
-        bad_digest_bin = tmp_path / "bad_digest_bin"
-        _install_fake_toolchain(
-            bad_digest_bin,
-            build_app_digest="registry.example.invalid/semantica/semantica-agent:latest",
-        )
-        bad_digest_env = ok_env.copy()
-        bad_digest_env["PATH"] = f"{bad_digest_bin}:{os.environ.get('PATH', '')}"
-        bad_digest_env["REPORT_DIR"] = str(tmp_path / "bad_digest_reports")
-        assert (
-            subprocess.run(
-                [str(SCRIPTS_DIR / "release.sh")],
-                env=bad_digest_env,
-                capture_output=True,
-            ).returncode
-            != 0
-        )
-        assert not (bad_digest_bin / "state" / "deployments_applied").exists()
-
-        # 3. Migration Job failure stops BEFORE touching Deployments.
-        fail_mig_bin = tmp_path / "fail_mig_bin"
-        _install_fake_toolchain(fail_mig_bin, fail_migration_job=True)
-        fail_mig_env = ok_env.copy()
-        fail_mig_env["PATH"] = f"{fail_mig_bin}:{os.environ.get('PATH', '')}"
-        fail_mig_env["REPORT_DIR"] = str(tmp_path / "fail_mig_reports")
-        assert (
-            subprocess.run(
-                [str(SCRIPTS_DIR / "release.sh")],
-                env=fail_mig_env,
-                capture_output=True,
-            ).returncode
-            != 0
-        )
-        assert (fail_mig_bin / "state" / "migration_applied").exists()
-        assert not (fail_mig_bin / "state" / "deployments_applied").exists()
-
-        # 4. Running Pod imageID mismatch stops rollout verification.
-        mismatch_pod_bin = tmp_path / "mismatch_pod_bin"
-        _install_fake_toolchain(
-            mismatch_pod_bin,
-            pod_image_digest="registry.example.invalid/semantica/semantica-agent@sha256:"
-            + ("f" * 64),
-        )
-        mismatch_env = ok_env.copy()
-        mismatch_env["PATH"] = f"{mismatch_pod_bin}:{os.environ.get('PATH', '')}"
-        mismatch_env["REPORT_DIR"] = str(tmp_path / "mismatch_reports")
-        res_pod = subprocess.run(
-            [str(SCRIPTS_DIR / "release.sh")],
-            env=mismatch_env,
-            capture_output=True,
-            text=True,
-        )
-        assert res_pod.returncode != 0
-        assert "Pod imageID mismatch" in res_pod.stderr
+        # #18. No failure may mark a release successful or pass the next gate.
+        for case, fault, migrated, applied, message in [
+            ("cluster", {"fail_cluster": True}, False, False, "Cluster preflight failed"),
+            (
+                "runner",
+                {"build_runner_digest": RUNNER_DIGEST_VALID.replace("@", ":latest@")},
+                False,
+                False,
+                "mutable tags",
+            ),
+            (
+                "digest",
+                {"build_app_digest": "registry.example.invalid/app:latest"},
+                False,
+                False,
+                "must be pinned",
+            ),
+            ("secret", {"missing_secret": True}, False, False, "Secret missing"),
+            ("migration", {"fail_migration_job": True}, True, False, "Migration Job"),
+            ("runtime", {"fail_runtime_job": True}, True, False, "Checking application"),
+            (
+                "image",
+                {"pod_image_digest": APP_DIGEST_VALID.replace("a" * 64, "f" * 64)},
+                True,
+                True,
+                "Pod imageID mismatch",
+            ),
+            ("api", {"missing_role": "api"}, True, True, "Missing API or worker"),
+            ("worker", {"missing_role": "worker"}, True, True, "Missing API or worker"),
+        ]:
+            tools = tmp_path / case
+            report = tools / "reports"
+            _, docker = _install_fake_toolchain(tools, **fault)
+            res = _script(
+                "release.sh", ok_env, PATH=f"{tools}:{os.environ['PATH']}", REPORT_DIR=str(report)
+            )
+            assert res.returncode != 0 and message in res.stderr, (case, res.stderr)
+            assert not docker.exists() and not (report / "release-record.json").exists()
+            assert (report / "preflight.json").exists() == (case != "cluster")
+            assert (report / "build-result.json").exists() == (
+                case not in {"cluster", "runner", "digest"}
+            )
+            assert not (report / "smoke-result.json").exists()
+            assert (tools / "state/migration_applied").exists() == migrated
+            assert (tools / "state/deployments_applied").exists() == applied
 
 
 def test_repeated_migration_runs_remain_idempotent(tmp_path: Path) -> None:
@@ -702,13 +1175,29 @@ def test_app_dependency_layers_survive_source_and_release_changes() -> None:
     dependencies = runtime.index(sync + " --no-install-project")
     project = runtime.rindex(sync)
     assert runtime.index("backend/uv.lock") < dependencies < runtime.index("backend/src") < project
-    assert runtime.index("backend/migrations") > dependencies
-    assert runtime.index("backend/alembic.ini") > dependencies
+    for source in ("backend/src", "backend/migrations", "backend/alembic.ini"):
+        assert runtime.index(source) > dependencies
     assert runtime.count("target=/root/.cache/uv") == 2
     assert "chown -R 10001:10001 /app" not in runtime
     for arg in ("SEMANTICA_APP_VERSION", "SEMANTICA_GIT_SHA", "SEMANTICA_BUILD_ID"):
         assert install < web.index("ARG " + arg) < web.index("pnpm build")
         assert project < runtime.index("ARG " + arg) < runtime.index("LABEL ")
+
+
+@pytest.mark.parametrize("package", ["packaging", "redis", "celery"])
+def test_worker_transport_is_in_the_locked_production_dependencies(package):
+    """#18. Dev dependencies used to mask a missing transport dependency."""
+    backend = REPO_ROOT / "backend"
+    declared = tomllib.loads((backend / "pyproject.toml").read_text())["project"]
+    locked = tomllib.loads((backend / "uv.lock").read_text())["package"]
+    project = next(p for p in locked if p["name"] == declared["name"])
+    direct = {re.split(r"[^a-zA-Z0-9_.-]", d, maxsplit=1)[0] for d in declared["dependencies"]}
+    assert package in direct
+    assert package in {d["name"] for d in project["dependencies"]}
+    runtime = (DEPLOY_DIR / "app/Dockerfile").read_text().split(" AS runtime\n")[1]
+    assert runtime.rindex("uv sync --frozen --no-dev") < runtime.index(
+        "import kombu.transport.redis"
+    )
 
 
 def test_runner_wheels_are_independent_of_agent_kind_sources_and_release() -> None:
@@ -725,5 +1214,7 @@ def test_runner_wheels_are_independent_of_agent_kind_sources_and_release() -> No
 
 def test_runtime_can_commit_reviewed_files_as_nonroot():
     runtime = (DEPLOY_DIR / "app" / "Dockerfile").read_text().split(" AS runtime\n")[1]
-    assert "apt-get install -y --no-install-recommends git" in runtime
-    assert runtime.index("USER 10001:10001") < runtime.index("RUN git --version")
+    for command in ("RUN git --version", 'CMD ["semantica-serve"]'):
+        before = runtime[: runtime.index(command)]
+        assert "apt-get install -y --no-install-recommends git" in before
+        assert re.findall(r"^USER (.+)$", before, re.MULTILINE)[-1] == "10001:10001"

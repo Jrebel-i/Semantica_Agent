@@ -94,34 +94,22 @@ def normalize_folder_path(raw: str) -> str:
     if not cleaned:
         return ""
     if "\x00" in cleaned or "\\" in cleaned or any(ord(ch) < 32 for ch in cleaned):
-        raise AppError(
-            status_code=422,
-            code="DOC_INVALID_PATH",
-            message="Folder path contains illegal control or separator characters",
+        raise AppError.invalid(
+            "DOC_INVALID_PATH", "Folder path contains illegal control or separator characters"
         )
     trimmed = cleaned.strip("/")
     if not trimmed:
         return ""
     if "//" in trimmed or len(trimmed) > 240:
-        raise AppError(
-            status_code=422,
-            code="DOC_INVALID_PATH",
-            message="Folder path syntax or length is invalid",
-        )
+        raise AppError.invalid("DOC_INVALID_PATH", "Folder path syntax or length is invalid")
     segments = trimmed.split("/")
     if len(segments) > 8:
-        raise AppError(
-            status_code=422,
-            code="DOC_INVALID_PATH",
-            message="Folder nesting exceeds maximum depth of 8 levels",
+        raise AppError.invalid(
+            "DOC_INVALID_PATH", "Folder nesting exceeds maximum depth of 8 levels"
         )
     for seg in segments:
         if not seg or seg in {".", ".."} or len(seg) > 80:
-            raise AppError(
-                status_code=422,
-                code="DOC_INVALID_PATH",
-                message=f"Illegal folder segment '{seg}'",
-            )
+            raise AppError.invalid("DOC_INVALID_PATH", f"Illegal folder segment '{seg}'")
     return "/".join(segments)
 
 
@@ -138,10 +126,8 @@ def validate_filename(raw_name: str) -> tuple[str, DocumentFormat]:
         or cleaned.startswith(".")
         or any(ord(ch) < 32 for ch in cleaned)
     ):
-        raise AppError(
-            status_code=422,
-            code="DOC_INVALID_PATH",
-            message="Filename contains illegal characters or directory traversal",
+        raise AppError.invalid(
+            "DOC_INVALID_PATH", "Filename contains illegal characters or directory traversal"
         )
     lower = cleaned.lower()
     if lower.endswith(".md") or lower.endswith(".markdown"):
@@ -150,10 +136,9 @@ def validate_filename(raw_name: str) -> tuple[str, DocumentFormat]:
         return cleaned, "pdf"
     if lower.endswith(".docx"):
         return cleaned, "docx"
-    raise AppError(
-        status_code=422,
-        code="DOC_UNSUPPORTED_FORMAT",
-        message="Only Markdown (.md/.markdown), PDF (.pdf), and Word (.docx) files are supported",
+    raise AppError.invalid(
+        "DOC_UNSUPPORTED_FORMAT",
+        "Only Markdown (.md/.markdown), PDF (.pdf), and Word (.docx) files are supported",
     )
 
 
@@ -210,19 +195,11 @@ def _parse_markdown(filename: str, raw: bytes) -> ParsedDocument:
     try:
         decoded = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise AppError(
-            status_code=422,
-            code="DOC_PARSE_ERROR",
-            message="Markdown file is not valid UTF-8 text",
-        ) from exc
+        raise AppError.invalid("DOC_PARSE_ERROR", "Markdown file is not valid UTF-8 text") from exc
 
     raw_lines = decoded.splitlines()
     if not any(line.strip() for line in raw_lines):
-        raise AppError(
-            status_code=422,
-            code="DOC_NO_READABLE_TEXT",
-            message="Markdown file contains no readable text",
-        )
+        raise AppError.invalid("DOC_NO_READABLE_TEXT", "Markdown file contains no readable text")
 
     raw_sections: list[tuple[str, int, int, int | None, int | None]] = []
     temp_lines: list[tuple[int, str, str]] = []
@@ -353,20 +330,14 @@ def _parse_docx(filename: str, raw: bytes, *, max_uncompressed_bytes: int) -> Pa
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw))
     except zipfile.BadZipFile as exc:
-        raise AppError(
-            status_code=422,
-            code="DOC_PARSE_ERROR",
-            message="Word (.docx) file is corrupted or not a valid OOXML archive",
+        raise AppError.invalid(
+            "DOC_PARSE_ERROR", "Word (.docx) file is corrupted or not a valid OOXML archive"
         ) from exc
 
     with zf:
         infos = zf.infolist()
         if len(infos) > _MAX_DOCX_ENTRIES:
-            raise AppError(
-                status_code=422,
-                code="DOC_ARCHIVE_UNSAFE",
-                message="Word archive exceeds maximum entry limit",
-            )
+            raise AppError.invalid("DOC_ARCHIVE_UNSAFE", "Word archive exceeds maximum entry limit")
         total_uncompressed = 0
         for info in infos:
             entry_name = info.filename
@@ -376,65 +347,43 @@ def _parse_docx(filename: str, raw: bytes, *, max_uncompressed_bytes: int) -> Pa
                 or ".." in entry_name.split("/")
                 or info.file_size < 0
             ):
-                raise AppError(
-                    status_code=422,
-                    code="DOC_ARCHIVE_UNSAFE",
-                    message="Word archive contains illegal entry path",
+                raise AppError.invalid(
+                    "DOC_ARCHIVE_UNSAFE", "Word archive contains illegal entry path"
                 )
             total_uncompressed += info.file_size
             if total_uncompressed > max_uncompressed_bytes:
-                raise AppError(
-                    status_code=422,
-                    code="DOC_ARCHIVE_UNSAFE",
-                    message="Word uncompressed size exceeds safety limit",
+                raise AppError.invalid(
+                    "DOC_ARCHIVE_UNSAFE", "Word uncompressed size exceeds safety limit"
                 )
             if (
                 info.compress_size > 0
                 and (info.file_size / info.compress_size) > _MAX_COMPRESSION_RATIO
             ):
-                raise AppError(
-                    status_code=422,
-                    code="DOC_ARCHIVE_UNSAFE",
-                    message="Word archive compression ratio exceeds safety threshold",
+                raise AppError.invalid(
+                    "DOC_ARCHIVE_UNSAFE", "Word archive compression ratio exceeds safety threshold"
                 )
 
         if "word/document.xml" not in zf.namelist():
-            raise AppError(
-                status_code=422,
-                code="DOC_PARSE_ERROR",
-                message="Word (.docx) archive is missing word/document.xml",
+            raise AppError.invalid(
+                "DOC_PARSE_ERROR", "Word (.docx) archive is missing word/document.xml"
             )
         xml_bytes = zf.read("word/document.xml")
 
     if len(xml_bytes) > max_uncompressed_bytes:
-        raise AppError(
-            status_code=422,
-            code="DOC_ARCHIVE_UNSAFE",
-            message="Word XML payload exceeds maximum limit",
-        )
+        raise AppError.invalid("DOC_ARCHIVE_UNSAFE", "Word XML payload exceeds maximum limit")
     if b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
-        raise AppError(
-            status_code=422,
-            code="DOC_UNSAFE_XML",
-            message="Word XML contains forbidden DOCTYPE or ENTITY declarations",
+        raise AppError.invalid(
+            "DOC_UNSAFE_XML", "Word XML contains forbidden DOCTYPE or ENTITY declarations"
         )
 
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError as exc:
-        raise AppError(
-            status_code=422,
-            code="DOC_PARSE_ERROR",
-            message="Word XML structure could not be parsed",
-        ) from exc
+        raise AppError.invalid("DOC_PARSE_ERROR", "Word XML structure could not be parsed") from exc
 
     body = root.find(f"{{{_WORD_NS}}}body")
     if body is None:
-        raise AppError(
-            status_code=422,
-            code="DOC_NO_READABLE_TEXT",
-            message="Word document contains no body paragraphs",
-        )
+        raise AppError.invalid("DOC_NO_READABLE_TEXT", "Word document contains no body paragraphs")
 
     raw_sections: list[tuple[str, int, int, int | None, int | None]] = []
     parsed_entries: list[tuple[int, str, str, int]] = []
@@ -484,10 +433,8 @@ def _parse_docx(filename: str, raw: bytes, *, max_uncompressed_bytes: int) -> Pa
                     parsed_entries.append((line_no, row_txt, sec_id, para_idx))
 
     if not parsed_entries:
-        raise AppError(
-            status_code=422,
-            code="DOC_NO_READABLE_TEXT",
-            message="Word document contains no readable paragraphs",
+        raise AppError.invalid(
+            "DOC_NO_READABLE_TEXT", "Word document contains no readable paragraphs"
         )
 
     sections = _finalize_sections(raw_sections, len(parsed_entries))
@@ -608,11 +555,7 @@ def _extract_pdf_text_from_stream(stream_bytes: bytes) -> list[str]:
 
 def _parse_pdf(filename: str, raw: bytes, *, max_uncompressed_bytes: int) -> ParsedDocument:
     if not raw.startswith(b"%PDF-"):
-        raise AppError(
-            status_code=422,
-            code="DOC_PARSE_ERROR",
-            message="File is not a valid PDF header",
-        )
+        raise AppError.invalid("DOC_PARSE_ERROR", "File is not a valid PDF header")
 
     # Collect indirect objects so we can respect /Page -> /Contents order when present.
     obj_pattern = re.compile(rb"(\d+)\s+\d+\s+obj\b(.*?)endobj", re.DOTALL)
@@ -628,16 +571,12 @@ def _parse_pdf(filename: str, raw: bytes, *, max_uncompressed_bytes: int) -> Par
             try:
                 decompressed = decompressor.decompress(payload, max_uncompressed_bytes + 1)
             except zlib.error as exc:
-                raise AppError(
-                    status_code=422,
-                    code="DOC_PARSE_ERROR",
-                    message="PDF compressed stream could not be decoded",
+                raise AppError.invalid(
+                    "DOC_PARSE_ERROR", "PDF compressed stream could not be decoded"
                 ) from exc
             if len(decompressed) > max_uncompressed_bytes:
-                raise AppError(
-                    status_code=422,
-                    code="DOC_ARCHIVE_UNSAFE",
-                    message="PDF decompressed stream exceeds safety limit",
+                raise AppError.invalid(
+                    "DOC_ARCHIVE_UNSAFE", "PDF decompressed stream exceeds safety limit"
                 )
             return decompressed
         return payload
@@ -682,13 +621,10 @@ def _parse_pdf(filename: str, raw: bytes, *, max_uncompressed_bytes: int) -> Par
             parsed_entries.append((line_no, txt, sec_id, page_no))
 
     if not parsed_entries:
-        raise AppError(
-            status_code=422,
-            code="DOC_NO_READABLE_TEXT",
-            message=(
-                "PDF contains no readable text (possibly scanned image-only); "
-                "published originals remain unchanged"
-            ),
+        raise AppError.invalid(
+            "DOC_NO_READABLE_TEXT",
+            "PDF contains no readable text (possibly scanned image-only); "
+            "published originals remain unchanged",
         )
 
     sections = _finalize_sections(raw_sections, len(parsed_entries))
@@ -716,11 +652,7 @@ def parse_document_bytes(
     """Validate format, size, and extract normalized line/section structure for Zone A docs."""
     cleaned_name, fmt = validate_filename(filename)
     if len(raw_bytes) == 0:
-        raise AppError(
-            status_code=422,
-            code="DOC_NO_READABLE_TEXT",
-            message="Uploaded file is empty",
-        )
+        raise AppError.invalid("DOC_NO_READABLE_TEXT", "Uploaded file is empty")
     if len(raw_bytes) > max_upload_bytes:
         raise AppError(
             status_code=413,
@@ -737,9 +669,8 @@ def parse_document_bytes(
     sensitive = scan_sensitive_content(parsed.lines)
     if sensitive is not None:
         rule_name, line_no = sensitive
-        raise AppError(
-            status_code=422,
-            code="DOC_SENSITIVE_CONTENT",
-            message=f"Rejected unredacted sensitive field ({rule_name}) at line {line_no}",
+        raise AppError.invalid(
+            "DOC_SENSITIVE_CONTENT",
+            f"Rejected unredacted sensitive field ({rule_name}) at line {line_no}",
         )
     return parsed

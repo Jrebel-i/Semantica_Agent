@@ -7,19 +7,17 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+from identity_helpers import login_admin, seed_admin
+from identity_helpers import seed_user_headers as _seed_user
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
+from semantica_agent.db.engine import create_db_engine
 from semantica_agent.modules.operations.probing import (
     SAFE_THINKING_PROMPT,
     SAFE_VISION_PNG_DATA_URL,
@@ -128,55 +126,6 @@ class FakeModelProber:
         )
 
 
-def _seed_user(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
-
-
 def runner_catalog():
     from semantica_agent.config import ChatSandboxSettings, RunnerImage
 
@@ -225,16 +174,7 @@ def _setup_app(
             "chat_sandbox": runner_catalog(),
         }
     )
-    engine = create_db_engine(settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    seed_admin(settings)
 
     verifier = FakeRunnerVerifier()
     prober = FakeModelProber()
@@ -296,12 +236,7 @@ def test_pi_runner_requires_startup_handshake_and_preserves_active_on_failed_upg
     app, settings, db_path, verifier, _ = _setup_app(migrated_settings_factory)
 
     with TestClient(app) as client:
-        login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert login.status_code == 200
-        admin_h = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+        admin_h = login_admin(client)
 
         # 1. Seeded pi starts unverified & NOT selectable; claude/codex disabled & unverified
         listed = client.get("/api/v1/admin/agent-runners", headers=admin_h)
@@ -497,12 +432,7 @@ def test_model_probe_uses_personal_sk_only_handles_timeout_and_blocks_late_overw
     app, settings, db_path, _, prober = _setup_app(migrated_settings_factory, stale_seconds=60)
 
     with TestClient(app) as client:
-        login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert login.status_code == 200
-        admin_h = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+        admin_h = login_admin(client)
 
         # Bind Platform SK only -> probing MUST fail with 412 (no fallback to Platform SK!)
         bind_plat = client.put(

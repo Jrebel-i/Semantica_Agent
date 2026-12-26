@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import Engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Engine, select, true
 
 from semantica_agent.config import Settings
+from semantica_agent.core.envelope import project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import (
+    begin_sqlite_write,
+    database_session,
+    insert_if_absent,
+)
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_USER_LITELLM_SK,
     _validate_approved_gateway,
@@ -26,10 +31,13 @@ from semantica_agent.modules.iam.usecases import (
     SessionData,
     _as_utc,
     _format_utc,
-    _record_audit,
     _utc_now,
 )
-from semantica_agent.modules.operations.models import AgentRunner, ModelCapabilitySnapshot
+from semantica_agent.modules.operations.models import (
+    AgentRunner,
+    ModelCapabilitySnapshot,
+    PlatformModelConfig,
+)
 from semantica_agent.modules.operations.probing import (
     AgentRunnerVerifier,
     CapabilitySupportStatus,
@@ -42,7 +50,9 @@ from semantica_agent.modules.operations.probing import (
     scrub_secrets_from_text,
 )
 from semantica_agent.modules.operations.usecases import (
+    _audit_admin,
     _ensure_platform_model_config,
+    _read_platform_rows,
     _safe_json_dict,
 )
 
@@ -117,74 +127,54 @@ def _safe_json_str_list(raw: str | None) -> list[str]:
     return []
 
 
-def _validate_agent_id(value: str) -> str:
+def _validate(value: str, pattern, message: str, *, limit=None) -> str:
     cleaned = value.strip()
-    if not AGENT_ID_RE.fullmatch(cleaned):
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="agent_id must match ^[a-z0-9][a-z0-9_-]{0,63}$",
-        )
+    if (limit is not None and len(cleaned) > limit) or not pattern.fullmatch(cleaned):
+        raise AppError.invalid("VALIDATION_ERROR", message)
     return cleaned
+
+
+def _validate_agent_id(value: str) -> str:
+    return _validate(value, AGENT_ID_RE, "agent_id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 def _validate_npm_package(value: str) -> str:
-    cleaned = value.strip()
-    if not NPM_PACKAGE_RE.fullmatch(cleaned) or len(cleaned) > 256:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="npm_package must be a valid scoped or unscoped npm package name",
-        )
-    return cleaned
+    return _validate(
+        value,
+        NPM_PACKAGE_RE,
+        "npm_package must be a valid scoped or unscoped npm package name",
+        limit=256,
+    )
 
 
 def _validate_semver(value: str) -> str:
-    cleaned = value.strip()
-    if not SEMVER_RE.fullmatch(cleaned) or len(cleaned) > 64:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="pinned_version must be a pinned SemVer string (e.g. 0.52.3)",
-        )
-    return cleaned
+    return _validate(
+        value, SEMVER_RE, "pinned_version must be a pinned SemVer string (e.g. 0.52.3)", limit=64
+    )
 
 
-def _validate_image_digest(value: str) -> str:
-    cleaned = value.strip()
-    if not IMAGE_DIGEST_RE.fullmatch(cleaned):
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="image_digest must match sha256:<64 hex characters>",
-        )
-    return cleaned
+def _candidate_digest(value: str | None) -> str | None:
+    if not value:
+        return None
+    return _validate(value, IMAGE_DIGEST_RE, "image_digest must match sha256:<64 hex characters>")
 
 
 def _validate_model_id(value: str) -> str:
-    cleaned = value.strip()
-    if not MODEL_ID_RE.fullmatch(cleaned):
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="model_id contains invalid characters or exceeds 160 characters",
-        )
-    return cleaned
+    return _validate(
+        value, MODEL_ID_RE, "model_id contains invalid characters or exceeds 160 characters"
+    )
 
 
 def _normalize_default_models(models: list[str]) -> list[str]:
     if len(models) > 64:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="default_models cannot contain more than 64 entries",
+        raise AppError.invalid(
+            "VALIDATION_ERROR", "default_models cannot contain more than 64 entries"
         )
-    seen: list[str] = []
-    for item in models:
-        cleaned = _validate_model_id(item)
-        if cleaned not in seen:
-            seen.append(cleaned)
-    return seen
+    return list(dict.fromkeys(map(_validate_model_id, models)))
+
+
+def _optional_text(value: object) -> object:
+    return (value.strip() or None) if isinstance(value, str) else value
 
 
 class CreateAgentRunnerInput(BaseModel):
@@ -201,19 +191,14 @@ class CreateAgentRunnerInput(BaseModel):
     candidate_image_digest: str | None = Field(default=None, max_length=128)
     enabled: bool = True
 
-    @field_validator(
+    _normalize = field_validator(
         "agent_id",
         "display_name",
         "npm_package",
         "pinned_version",
         "candidate_image_digest",
         mode="before",
-    )
-    @classmethod
-    def _strip_strings(cls, value: object) -> object:
-        if isinstance(value, str):
-            return value.strip()
-        return value
+    )(strip_text)
 
 
 class UpdateAgentRunnerInput(BaseModel):
@@ -228,13 +213,9 @@ class UpdateAgentRunnerInput(BaseModel):
     default_models: list[str] | None = None
     enabled: bool | None = None
 
-    @field_validator("display_name", "pinned_version", "candidate_image_digest", mode="before")
-    @classmethod
-    def _strip_optional_strings(cls, value: object) -> object:
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return cleaned or None
-        return value
+    _normalize = field_validator(
+        "display_name", "pinned_version", "candidate_image_digest", mode="before"
+    )(_optional_text)
 
 
 class VerifyAgentRunnerInput(BaseModel):
@@ -246,13 +227,9 @@ class VerifyAgentRunnerInput(BaseModel):
     candidate_version: str | None = Field(default=None, max_length=64)
     candidate_image_digest: str | None = Field(default=None, max_length=128)
 
-    @field_validator("candidate_version", "candidate_image_digest", mode="before")
-    @classmethod
-    def _strip_verify_strings(cls, value: object) -> object:
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return cleaned or None
-        return value
+    _normalize = field_validator("candidate_version", "candidate_image_digest", mode="before")(
+        _optional_text
+    )
 
 
 class ProbeModelCapabilityInput(BaseModel):
@@ -264,13 +241,7 @@ class ProbeModelCapabilityInput(BaseModel):
     gateway_base_url: str | None = Field(default=None, max_length=512)
     expected_config_version: int | None = Field(default=None, ge=1)
 
-    @field_validator("gateway_base_url", mode="before")
-    @classmethod
-    def _strip_gateway(cls, value: object) -> object:
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return cleaned or None
-        return value
+    _normalize = field_validator("gateway_base_url", mode="before")(_optional_text)
 
 
 class AgentRunnerItem(BaseModel):
@@ -363,16 +334,20 @@ class ModelCapabilityProbeResultData(BaseModel):
     diagnostic: str | None = None
 
 
-def _ensure_builtin_agent_runners(
-    session,  # type: ignore[no-untyped-def]
-    *,
-    ts: datetime,
-) -> list[AgentRunner]:
-    existing = {row.agent_id: row for row in session.scalars(select(AgentRunner)).all()}
-    for seed in _BUILTIN_RUNNERS:
-        if seed.agent_id in existing:
-            continue
-        row = AgentRunner(
+def _ensure_builtin_agent_runners(session, *, ts: datetime, include=()) -> list[AgentRunner]:
+    """Always seed builtins. Only the admin list needs the entire custom registry."""
+    builtin_order = {seed.agent_id: idx for idx, seed in enumerate(_BUILTIN_RUNNERS)}
+    query = select(AgentRunner)
+    # Very large deployments can exceed the bind limit of an IN query. Filter in memory then.
+    if include is not None and len(include) < 16_384:
+        ids = builtin_order.keys() | set(include)
+        if session.get_bind().dialect.name == "postgresql":
+            ids = {key for key in ids if "\x00" not in key}
+        query = query.where(AgentRunner.agent_id.in_(ids))
+    rows = session.scalars(query).all()
+    existing = {row.agent_id for row in rows}
+    missing = [
+        dict(
             agent_id=seed.agent_id,
             display_name=seed.display_name,
             npm_package=seed.npm_package,
@@ -381,35 +356,19 @@ def _ensure_builtin_agent_runners(
             enabled=seed.enabled,
             default_models_json=json.dumps(list(seed.default_models), ensure_ascii=False),
             pinned_version=seed.pinned_version,
-            active_version=None,
-            active_image_digest=None,
-            handshake_verified=False,
-            protocol_capabilities_json="{}",
             candidate_version=seed.pinned_version,
-            candidate_image_digest=None,
-            candidate_status="unverified",
-            rollback_version=None,
-            rollback_image_digest=None,
-            readiness_status="unverified",
-            last_verified_at=None,
-            last_latency_ms=None,
-            last_diagnostic=None,
-            version=1,
-            updated_by_user_id=None,
             created_at=ts,
             updated_at=ts,
         )
-        session.add(row)
-        existing[seed.agent_id] = row
-    session.flush()
-    builtin_order = {seed.agent_id: idx for idx, seed in enumerate(_BUILTIN_RUNNERS)}
+        for seed in _BUILTIN_RUNNERS
+        if seed.agent_id not in existing
+    ]
+    if missing:
+        insert_if_absent(session, AgentRunner, "agent_id", missing)
+        rows = session.scalars(query.execution_options(populate_existing=True)).all()
     return sorted(
-        existing.values(),
-        key=lambda r: (
-            0 if r.builtin else 1,
-            builtin_order.get(r.agent_id, 999),
-            r.agent_id,
-        ),
+        rows,
+        key=lambda r: (not r.builtin, builtin_order.get(r.agent_id, 999), r.agent_id),
     )
 
 
@@ -441,80 +400,73 @@ def allowed(settings, agent_id, build):
     return bool(settings.chat_sandbox and settings.chat_sandbox.resolve(agent_id, build))
 
 
+def _catalog(settings: Settings, agent_id: str | None = None):
+    """Group the current deployment's images once, retaining per-agent resolution order."""
+    catalog = {}
+    if settings.chat_sandbox:
+        for image in settings.chat_sandbox.images():
+            if agent_id is None or image.agent_id == agent_id:
+                catalog.setdefault(image.agent_id, []).append(image.build())
+    return catalog
+
+
+def _runner_items(rows, catalog, *, ready_only=False):
+    items = []
+    for row in rows:
+        selectable = _is_runner_selectable(row) and active_build(row) in catalog.get(
+            row.agent_id, ()
+        )
+        if selectable or not ready_only:
+            items.append(_runner_item(row, selectable))
+    return items
+
+
 def _serialize_runner(row: AgentRunner, settings: Settings) -> AgentRunnerItem:
-    return AgentRunnerItem(
-        agent_id=row.agent_id,
-        display_name=row.display_name,
-        npm_package=row.npm_package,
-        protocol_family=row.protocol_family,  # type: ignore[arg-type]
-        builtin=bool(row.builtin),
-        enabled=bool(row.enabled),
+    selectable = _is_runner_selectable(row) and allowed(settings, row.agent_id, active_build(row))
+    return _runner_item(row, selectable)
+
+
+def _runner_item(row: AgentRunner, selectable: bool) -> AgentRunnerItem:
+    return project_row(
+        AgentRunnerItem,
+        row,
         default_models=_safe_json_str_list(row.default_models_json),
-        pinned_version=row.pinned_version,
-        active_version=row.active_version,
-        active_image_digest=row.active_image_digest,
-        handshake_verified=bool(row.handshake_verified),
         protocol_capabilities=_safe_json_dict(row.protocol_capabilities_json),
-        candidate_version=row.candidate_version,
-        candidate_image_digest=row.candidate_image_digest,
-        candidate_status=row.candidate_status,  # type: ignore[arg-type]
-        rollback_version=row.rollback_version,
-        rollback_image_digest=row.rollback_image_digest,
-        readiness_status=row.readiness_status,  # type: ignore[arg-type]
-        selectable=_is_runner_selectable(row)
-        and allowed(settings, row.agent_id, active_build(row)),
+        selectable=selectable,
         last_verified_at_utc=(
             _format_utc(row.last_verified_at) if row.last_verified_at is not None else None
         ),
-        last_latency_ms=row.last_latency_ms,
-        last_diagnostic=row.last_diagnostic,
-        version=int(row.version),
         updated_at_utc=_format_utc(row.updated_at),
     )
 
 
 def _serialize_capability(
     row: ModelCapabilitySnapshot,
-    *,
-    current_gateway_base_url: str,
-    current_config_version: int,
-    stale_seconds: int,
+    cfg: PlatformModelConfig,
+    settings: Settings,
     now: datetime,
 ) -> ModelCapabilityItem:
-    stale_reason: str | None = None
-    if row.gateway_base_url != current_gateway_base_url:
+    stale_reason = None
+    if row.gateway_base_url != cfg.base_url:
         stale_reason = "gateway_changed"
-    elif int(row.gateway_config_version) != current_config_version:
+    elif row.gateway_config_version != cfg.version:
         stale_reason = "config_version_changed"
-    elif (now - _as_utc(row.probed_at)).total_seconds() > stale_seconds:
+    elif (now - _as_utc(row.probed_at)).total_seconds() > settings.model_capability_stale_seconds:
         stale_reason = "ttl_expired"
-
-    vision_supported: bool | None = None
-    if row.vision_status == "supported":
-        vision_supported = True
-    elif row.vision_status == "unsupported":
-        vision_supported = False
-
+    vision_supported = {"supported": True, "unsupported": False}.get(row.vision_status)
     levels = [
         lvl
         for lvl in _safe_json_str_list(row.thinking_levels_json)
         if lvl in {"off", "low", "medium", "high"}
     ]
-    return ModelCapabilityItem(
-        snapshot_id=row.snapshot_id,
-        model_id=row.model_id,
-        gateway_base_url=row.gateway_base_url,
-        gateway_config_version=int(row.gateway_config_version),
-        vision_status=row.vision_status,  # type: ignore[arg-type]
+    return project_row(
+        ModelCapabilityItem,
+        row,
         vision_supported=vision_supported,
-        thinking_status=row.thinking_status,  # type: ignore[arg-type]
-        thinking_levels=levels,  # type: ignore[arg-type]
-        probe_status=row.probe_status,  # type: ignore[arg-type]
+        thinking_levels=levels,
         snapshot_stale=stale_reason is not None,
         stale_reason=stale_reason,
-        latency_ms=row.latency_ms,
         probed_at_utc=_format_utc(row.probed_at),
-        diagnostic=row.diagnostic,
     )
 
 
@@ -528,29 +480,23 @@ def list_agent_runners(
     """List built-in and custom agent runners with readiness and selectable status."""
     require_permission(actor, "admin:platform")
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            rows = _ensure_builtin_agent_runners(session, ts=ts)
-            cfg = _ensure_platform_model_config(session, settings, ts=ts)
-            session.commit()
-            items = [_serialize_runner(r, settings) for r in rows]
-            return AgentRunnersListData(
-                items=items,
-                selectable_count=sum(1 for item in items if item.selectable),
-                platform_config_version=int(cfg.version),
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while listing agent runners",
-        ) from exc
+    with database_session(
+        engine, "Database dependency unavailable while listing agent runners"
+    ) as session:
+        rows = _ensure_builtin_agent_runners(session, ts=ts, include=None)
+        cfg = _ensure_platform_model_config(session, settings, ts=ts)
+        session.commit()
+        items = _runner_items(rows, _catalog(settings))
+        return AgentRunnersListData(
+            items=items,
+            selectable_count=sum(1 for item in items if item.selectable),
+            platform_config_version=int(cfg.version),
+        )
 
 
 def create_agent_runner(
     engine: Engine,
-    settings: Settings,  # noqa: ARG001
+    settings: Settings,
     payload: CreateAgentRunnerInput,
     *,
     actor: SessionData,
@@ -563,75 +509,65 @@ def create_agent_runner(
     npm_package = _validate_npm_package(payload.npm_package)
     pinned_version = _validate_semver(payload.pinned_version)
     models = _normalize_default_models(payload.default_models)
-    candidate_digest = (
-        _validate_image_digest(payload.candidate_image_digest)
-        if payload.candidate_image_digest
-        else None
-    )
+    candidate_digest = _candidate_digest(payload.candidate_image_digest)
 
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            _ensure_builtin_agent_runners(session, ts=ts)
-            if session.scalar(select(AgentRunner).where(AgentRunner.agent_id == agent_id)):
-                raise AppError(
-                    status_code=409,
-                    code="AGENT_RUNNER_ALREADY_EXISTS",
-                    message=f"Agent runner '{agent_id}' already exists",
-                )
-            row = AgentRunner(
-                agent_id=agent_id,
-                display_name=payload.display_name.strip(),
-                npm_package=npm_package,
-                protocol_family=payload.protocol_family,
-                builtin=False,
-                enabled=payload.enabled,
-                default_models_json=json.dumps(models, ensure_ascii=False),
-                pinned_version=pinned_version,
-                active_version=None,
-                active_image_digest=None,
-                handshake_verified=False,
-                protocol_capabilities_json="{}",
-                candidate_version=pinned_version,
-                candidate_image_digest=candidate_digest,
-                candidate_status="pending_verification" if candidate_digest else "unverified",
-                rollback_version=None,
-                rollback_image_digest=None,
-                readiness_status="unverified",
-                last_verified_at=None,
-                last_latency_ms=None,
-                last_diagnostic=None,
-                version=1,
-                updated_by_user_id=actor.user.user_id,
-                created_at=ts,
-                updated_at=ts,
+    with database_session(
+        engine, "Database dependency unavailable while registering agent runner"
+    ) as session:
+        _ensure_builtin_agent_runners(session, ts=ts)
+        values = dict(
+            agent_id=agent_id,
+            display_name=payload.display_name.strip(),
+            npm_package=npm_package,
+            protocol_family=payload.protocol_family,
+            builtin=False,
+            enabled=payload.enabled,
+            default_models_json=json.dumps(models, ensure_ascii=False),
+            pinned_version=pinned_version,
+            candidate_version=pinned_version,
+            candidate_image_digest=candidate_digest,
+            candidate_status="pending_verification" if candidate_digest else "unverified",
+            updated_by_user_id=actor.user.user_id,
+            created_at=ts,
+            updated_at=ts,
+        )
+        if not insert_if_absent(session, AgentRunner, "agent_id", values):
+            raise AppError.conflict(
+                "AGENT_RUNNER_ALREADY_EXISTS", f"Agent runner '{agent_id}' already exists"
             )
-            session.add(row)
-            _record_audit(
-                session,
-                action="agent_runner_registered",
-                outcome="success",
-                request_id=request_id,
-                now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"agent={agent_id};version={pinned_version}",
-            )
-            session.commit()
-            return _serialize_runner(row, settings)
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while registering agent runner",
-        ) from exc
+        row = session.get(AgentRunner, agent_id)
+        _audit_admin(
+            session,
+            actor,
+            request_id,
+            ts,
+            action="agent_runner_registered",
+            target_id=agent_id,
+            reason_code=f"agent={agent_id};version={pinned_version}",
+        )
+        session.commit()
+        return _serialize_runner(row, settings)
+
+
+def _locked_runner(session, agent_id, expected_version, ts):
+    begin_sqlite_write(session)
+    _ensure_builtin_agent_runners(session, ts=ts)
+    row = session.get(AgentRunner, agent_id, populate_existing=True, with_for_update=True)
+    if row is None:
+        raise AppError.not_found("AGENT_RUNNER_NOT_FOUND", f"Agent runner '{agent_id}' not found")
+    if expected_version is not None and row.version != expected_version:
+        raise AppError.conflict(
+            "CONFIG_VERSION_CONFLICT",
+            f"Agent runner '{agent_id}' version conflict: expected "
+            f"{expected_version}, current {row.version}",
+        )
+    return row
 
 
 def update_agent_runner(
     engine: Engine,
-    settings: Settings,  # noqa: ARG001
+    settings: Settings,
     agent_id: str,
     payload: UpdateAgentRunnerInput,
     *,
@@ -643,11 +579,7 @@ def update_agent_runner(
     require_permission(actor, "admin:platform")
     cleaned_id = _validate_agent_id(agent_id)
     new_pinned = _validate_semver(payload.pinned_version) if payload.pinned_version else None
-    new_digest = (
-        _validate_image_digest(payload.candidate_image_digest)
-        if payload.candidate_image_digest
-        else None
-    )
+    new_digest = _candidate_digest(payload.candidate_image_digest)
     new_models = (
         _normalize_default_models(payload.default_models)
         if payload.default_models is not None
@@ -655,76 +587,51 @@ def update_agent_runner(
     )
 
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            _ensure_builtin_agent_runners(session, ts=ts)
-            row = session.get(AgentRunner, cleaned_id, populate_existing=True, with_for_update=True)
-            if row is None:
-                raise AppError(
-                    status_code=404,
-                    code="AGENT_RUNNER_NOT_FOUND",
-                    message=f"Agent runner '{cleaned_id}' not found",
-                )
-            if int(row.version) != payload.expected_version:
-                raise AppError(
-                    status_code=409,
-                    code="CONFIG_VERSION_CONFLICT",
-                    message=(
-                        f"Agent runner '{cleaned_id}' version conflict: expected "
-                        f"{payload.expected_version}, current {row.version}"
-                    ),
-                )
+    with database_session(
+        engine, "Database dependency unavailable while updating agent runner"
+    ) as session:
+        row = _locked_runner(session, cleaned_id, payload.expected_version, ts)
+        if payload.display_name is not None:
+            row.display_name = payload.display_name.strip()
+        if new_models is not None:
+            row.default_models_json = json.dumps(new_models, ensure_ascii=False)
+        if payload.enabled is not None:
+            row.enabled = payload.enabled
 
-            if payload.display_name is not None:
-                row.display_name = payload.display_name.strip()
-            if new_models is not None:
-                row.default_models_json = json.dumps(new_models, ensure_ascii=False)
-            if payload.enabled is not None:
-                row.enabled = payload.enabled
+        if new_pinned is not None and new_pinned != row.pinned_version:
+            row.pinned_version = new_pinned
+            row.candidate_version = new_pinned
+            row.candidate_status = "pending_verification"
+            if row.active_version is None:
+                row.readiness_status = "unverified"
+                row.handshake_verified = False
 
-            if new_pinned is not None and new_pinned != row.pinned_version:
-                row.pinned_version = new_pinned
-                row.candidate_version = new_pinned
-                row.candidate_status = "pending_verification"
-                if row.active_version is None:
-                    row.readiness_status = "unverified"
-                    row.handshake_verified = False
+        if new_digest is not None and new_digest != row.candidate_image_digest:
+            row.candidate_image_digest = new_digest
+            if row.candidate_version is None:
+                row.candidate_version = row.pinned_version
+            row.candidate_status = "pending_verification"
 
-            if new_digest is not None and new_digest != row.candidate_image_digest:
-                row.candidate_image_digest = new_digest
-                if row.candidate_version is None:
-                    row.candidate_version = row.pinned_version
-                row.candidate_status = "pending_verification"
+        row.version = int(row.version) + 1
+        row.updated_by_user_id = actor.user.user_id
+        row.updated_at = ts
 
-            row.version = int(row.version) + 1
-            row.updated_by_user_id = actor.user.user_id
-            row.updated_at = ts
-
-            _record_audit(
-                session,
-                action="agent_runner_updated",
-                outcome="success",
-                request_id=request_id,
-                now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"agent={cleaned_id};version={row.version};enabled={row.enabled}",
-            )
-            session.commit()
-            return _serialize_runner(row, settings)
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while updating agent runner",
-        ) from exc
+        _audit_admin(
+            session,
+            actor,
+            request_id,
+            ts,
+            action="agent_runner_updated",
+            target_id=cleaned_id,
+            reason_code=f"agent={cleaned_id};version={row.version};enabled={row.enabled}",
+        )
+        session.commit()
+        return _serialize_runner(row, settings)
 
 
 def verify_agent_runner(
     engine: Engine,
-    settings: Settings,  # noqa: ARG001
+    settings: Settings,
     verifier: AgentRunnerVerifier,
     agent_id: str,
     payload: VerifyAgentRunnerInput,
@@ -737,42 +644,17 @@ def verify_agent_runner(
     require_permission(actor, "admin:platform")
     cleaned_id = _validate_agent_id(agent_id)
     req_version = _validate_semver(payload.candidate_version) if payload.candidate_version else None
-    req_digest = (
-        _validate_image_digest(payload.candidate_image_digest)
-        if payload.candidate_image_digest
-        else None
-    )
+    req_digest = _candidate_digest(payload.candidate_image_digest)
 
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        _ensure_builtin_agent_runners(session, ts=ts)
-        row = session.get(AgentRunner, cleaned_id, populate_existing=True, with_for_update=True)
-        if row is None:
-            raise AppError(
-                status_code=404,
-                code="AGENT_RUNNER_NOT_FOUND",
-                message=f"Agent runner '{cleaned_id}' not found",
-            )
-        if payload.expected_version is not None and int(row.version) != payload.expected_version:
-            raise AppError(
-                status_code=409,
-                code="CONFIG_VERSION_CONFLICT",
-                message=(
-                    f"Agent runner '{cleaned_id}' version conflict: expected "
-                    f"{payload.expected_version}, current {row.version}"
-                ),
-            )
+    with database_session(engine) as session:
+        row = _locked_runner(session, cleaned_id, payload.expected_version, ts)
         target_version = req_version or row.candidate_version or row.pinned_version
         target_digest = req_digest or row.candidate_image_digest or row.active_image_digest
         if not target_digest:
-            raise AppError(
-                status_code=422,
-                code="VALIDATION_ERROR",
-                message=(
-                    "candidate_image_digest (sha256:...) is required to verify "
-                    "startup and handshake"
-                ),
+            raise AppError.invalid(
+                "VALIDATION_ERROR",
+                "candidate_image_digest (sha256:...) is required to verify startup and handshake",
             )
 
         if not allowed(
@@ -785,11 +667,7 @@ def verify_agent_runner(
                 image_digest=target_digest,
             ),
         ):
-            raise AppError(
-                status_code=422,
-                code="RUNNER_IMAGE_UNAPPROVED",
-                message="运行器版本与已批准镜像不匹配",
-            )
+            raise AppError.invalid("RUNNER_IMAGE_UNAPPROVED", "运行器版本与已批准镜像不匹配")
         if target_version != row.candidate_version or target_digest != row.candidate_image_digest:
             row.candidate_version = target_version
             row.candidate_image_digest = target_digest
@@ -816,133 +694,95 @@ def verify_agent_runner(
     if verify_res.ok and not capabilities_ok:
         clean_diag = "未通过流式对话、MCP 调用和取消能力验证"
 
-    try:
-        with session_factory() as session:
-            row = session.get(AgentRunner, cleaned_id, with_for_update=True)
-            assert row is not None
-            if int(row.version) != started_version:
-                _record_audit(
-                    session,
-                    action="agent_runner_verify_stale_ignored",
-                    outcome="success",
-                    request_id=request_id,
-                    now=measured_at,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
-                    reason_code=f"agent={cleaned_id};started_v={started_version};cur_v={row.version}",
-                )
-                session.commit()
-                return AgentRunnerVerifyData(
-                    runner=_serialize_runner(row, settings),
-                    verification_status=verify_res.status,
-                    startup_ok=verify_res.startup_ok,
-                    handshake_ok=verify_res.handshake_ok,
-                    stale_ignored=True,
-                    diagnostic=clean_diag,
-                )
-
+    with database_session(
+        engine, "Database dependency unavailable while recording runner verification"
+    ) as session:
+        begin_sqlite_write(session)
+        row = session.get(AgentRunner, cleaned_id, with_for_update=True)
+        assert row is not None
+        stale = row.version != started_version
+        status = verify_res.status
+        outcome = "success"
+        if stale:
+            action = "agent_runner_verify_stale_ignored"
+            reason = f"agent={cleaned_id};started_v={started_version};cur_v={row.version}"
+        else:
+            active = (row.active_version, row.active_image_digest)
+            candidate = (target_version, target_digest)
             if (
                 capabilities_ok
                 and verify_res.ok is True
-                and verify_res.status == "ready"
+                and status == "ready"
                 and verify_res.startup_ok is True
                 and verify_res.handshake_ok is True
             ):
-                if (
-                    row.active_version
-                    and row.active_image_digest
-                    and (
-                        row.active_version != target_version
-                        or row.active_image_digest != target_digest
-                    )
-                ):
-                    row.rollback_version = row.active_version
-                    row.rollback_image_digest = row.active_image_digest
-
-                row.active_version = target_version
-                row.active_image_digest = target_digest
+                if all(active) and active != candidate:
+                    row.rollback_version, row.rollback_image_digest = active
+                row.active_version, row.active_image_digest = candidate
                 row.pinned_version = target_version
-                row.candidate_version = target_version
-                row.candidate_image_digest = target_digest
-                row.candidate_status = "ready"
                 row.handshake_verified = True
                 row.readiness_status = "ready"
                 row.protocol_capabilities_json = json.dumps(
                     verify_res.protocol_capabilities,
                     ensure_ascii=False,
                 )
-                row.last_verified_at = measured_at
-                row.last_latency_ms = verify_res.latency_ms
-                row.last_diagnostic = clean_diag
-                row.version = int(row.version) + 1
-                row.updated_by_user_id = actor.user.user_id
-                row.updated_at = measured_at
-
-                _record_audit(
-                    session,
-                    action="agent_runner_verified",
-                    outcome="success",
-                    request_id=request_id,
-                    now=measured_at,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
-                    reason_code=f"agent={cleaned_id};version={target_version}",
-                )
-                session.commit()
-                return AgentRunnerVerifyData(
-                    runner=_serialize_runner(row, settings),
-                    verification_status="ready",
-                    startup_ok=True,
-                    handshake_ok=True,
-                    stale_ignored=False,
-                    diagnostic=clean_diag,
-                )
-
-            # Failed or timed-out candidate check: keep active version intact if present.
-            fail_status: RunnerReadinessStatus = (
-                "unknown" if verify_res.status == "unknown" else "failed"
-            )
-            row.candidate_version = target_version
-            row.candidate_image_digest = target_digest
-            row.candidate_status = fail_status
-            if not (row.active_version and row.active_image_digest):
-                row.readiness_status = fail_status
-                row.handshake_verified = False
-            row.last_verified_at = measured_at
+                action = "agent_runner_verified"
+                reason = f"agent={cleaned_id};version={target_version}"
+            else:
+                # A failed candidate never changes an existing verified build.
+                status = "unknown" if status == "unknown" else "failed"
+                if not all(active):
+                    row.readiness_status = status
+                    row.handshake_verified = False
+                clean_diag = clean_diag or f"Runner verification {status}"
+                action = "agent_runner_verify_failed"
+                reason = f"agent={cleaned_id};status={status}"
+                outcome = "failed"
+            row.candidate_version, row.candidate_image_digest = candidate
+            row.candidate_status = status
+            row.last_verified_at = row.updated_at = measured_at
             row.last_latency_ms = verify_res.latency_ms
-            row.last_diagnostic = clean_diag or f"Runner verification {fail_status}"
-            row.version = int(row.version) + 1
+            row.last_diagnostic = clean_diag
+            row.version += 1
             row.updated_by_user_id = actor.user.user_id
-            row.updated_at = measured_at
+        _audit_admin(
+            session,
+            actor,
+            request_id,
+            measured_at,
+            action=action,
+            target_id=cleaned_id,
+            reason_code=reason,
+            outcome=outcome,
+        )
+        session.commit()
+        return AgentRunnerVerifyData(
+            runner=_serialize_runner(row, settings),
+            verification_status=status,
+            startup_ok=verify_res.startup_ok,
+            handshake_ok=verify_res.handshake_ok,
+            stale_ignored=stale,
+            diagnostic=clean_diag,
+        )
 
-            _record_audit(
-                session,
-                action="agent_runner_verify_failed",
-                outcome="failed",
-                request_id=request_id,
-                now=measured_at,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"agent={cleaned_id};status={fail_status}",
-            )
-            session.commit()
-            return AgentRunnerVerifyData(
-                runner=_serialize_runner(row, settings),
-                verification_status=fail_status,
-                startup_ok=verify_res.startup_ok,
-                handshake_ok=verify_res.handshake_ok,
-                stale_ignored=False,
-                diagnostic=row.last_diagnostic,
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while recording runner verification",
-        ) from exc
+
+def _capabilities(session, settings, ts, model_id: str | None = None):
+    # One statement observes both the singleton gateway version and its snapshots.
+    # Keep the singleton even before the first probe, and include stale gateways.
+    # Unrecognized model IDs still use the complete view, as before selection filtering.
+    match = (
+        ModelCapabilitySnapshot.model_id == model_id
+        if model_id and MODEL_ID_RE.fullmatch(model_id)
+        else true()
+    )
+    query = (
+        select(PlatformModelConfig, ModelCapabilitySnapshot)
+        .outerjoin(ModelCapabilitySnapshot, match)
+        .order_by(ModelCapabilitySnapshot.model_id)
+    )
+    rows = _read_platform_rows(session, settings, ts, query)
+    cfg = rows[0][0]
+    return cfg, [_serialize_capability(row, cfg, settings, ts) for _, row in rows if row]
 
 
 def list_model_capabilities(
@@ -955,36 +795,17 @@ def list_model_capabilities(
     """List measured LiteLLM model capability snapshots with explicit staleness metadata."""
     require_permission(actor, "admin:platform")
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            cfg = _ensure_platform_model_config(session, settings, ts=ts)
-            rows = session.scalars(
-                select(ModelCapabilitySnapshot).order_by(ModelCapabilitySnapshot.model_id.asc())
-            ).all()
-            session.commit()
-            items = [
-                _serialize_capability(
-                    r,
-                    current_gateway_base_url=cfg.base_url,
-                    current_config_version=int(cfg.version),
-                    stale_seconds=settings.model_capability_stale_seconds,
-                    now=ts,
-                )
-                for r in rows
-            ]
-            return ModelCapabilitiesListData(
-                items=items,
-                platform_config_version=int(cfg.version),
-                platform_gateway_base_url=cfg.base_url,
-                stale_threshold_seconds=settings.model_capability_stale_seconds,
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while listing model capabilities",
-        ) from exc
+    with database_session(
+        engine, "Database dependency unavailable while listing model capabilities"
+    ) as session:
+        cfg, items = _capabilities(session, settings, ts)
+        session.commit()
+        return ModelCapabilitiesListData(
+            items=items,
+            platform_config_version=int(cfg.version),
+            platform_gateway_base_url=cfg.base_url,
+            stale_threshold_seconds=settings.model_capability_stale_seconds,
+        )
 
 
 def probe_model_capability(
@@ -1002,33 +823,30 @@ def probe_model_capability(
     require_permission(actor, "admin:platform")
     cleaned_model = _validate_model_id(model_id)
     if not payload.explicit_authorized:
-        raise AppError(
-            status_code=422,
-            code="PROBE_AUTHORIZATION_REQUIRED",
-            message="Administrator must explicitly authorize model capability probing",
+        raise AppError.invalid(
+            "PROBE_AUTHORIZATION_REQUIRED",
+            "Administrator must explicitly authorize model capability probing",
         )
 
     started_at = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
         cfg = _ensure_platform_model_config(session, settings, ts=started_at)
         if (
             payload.expected_config_version is not None
             and int(cfg.version) != payload.expected_config_version
         ):
-            raise AppError(
-                status_code=409,
-                code="CONFIG_VERSION_CONFLICT",
-                message=(
-                    f"Platform config version conflict: expected "
-                    f"{payload.expected_config_version}, current {cfg.version}"
-                ),
+            raise AppError.conflict(
+                "CONFIG_VERSION_CONFLICT",
+                f"Platform config version conflict: expected "
+                f"{payload.expected_config_version}, current {cfg.version}",
             )
         started_config_version = int(cfg.version)
         started_gateway = _validate_approved_gateway(
             payload.gateway_base_url or cfg.base_url,
             settings,
         )
+        scope = dict(model_id=cleaned_model, gateway_base_url=started_gateway)
+        observed = session.scalar(select(ModelCapabilitySnapshot.updated_at).filter_by(**scope))
         session.commit()
 
     # S13 + S03 boundary: probe strictly uses the calling admin's personal LiteLLM SK.
@@ -1048,135 +866,83 @@ def probe_model_capability(
     measured_at = _utc_now(now)
     scrubbed_diag = scrub_secrets_from_text(probe_res.diagnostic, personal_cred.secret)
 
-    try:
-        with session_factory() as session:
-            cur_cfg = _ensure_platform_model_config(session, settings, ts=measured_at)
-            existing = session.scalar(
-                select(ModelCapabilitySnapshot).where(
-                    ModelCapabilitySnapshot.model_id == cleaned_model,
-                    ModelCapabilitySnapshot.gateway_base_url == started_gateway,
-                )
+    with database_session(
+        engine, "Database dependency unavailable while saving model capability probe"
+    ) as session:
+        # Lock only after the network call. Serialize even the first probe of a new model,
+        # which has no snapshot row to lock yet.
+        cur_cfg = _ensure_platform_model_config(session, settings, ts=measured_at, lock=True)
+        existing = session.scalar(select(ModelCapabilitySnapshot).filter_by(**scope))
+        config_changed = int(cur_cfg.version) != started_config_version or (
+            _validate_approved_gateway(cur_cfg.base_url, settings) != started_gateway
+            and payload.gateway_base_url is None
+        )
+        newer_snapshot_exists = existing is not None and (
+            int(existing.gateway_config_version) > started_config_version
+            or _as_utc(existing.probed_at) > started_at
+        )
+        changed = (existing.updated_at if existing else None) != observed
+        stale = config_changed or newer_snapshot_exists or changed
+        if stale:
+            action = "model_capability_probe_stale_ignored"
+            reason = (
+                f"model={cleaned_model};started_cfg_v={started_config_version};"
+                f"cur_cfg_v={cur_cfg.version}"
             )
-            config_changed = int(cur_cfg.version) != started_config_version or (
-                _validate_approved_gateway(cur_cfg.base_url, settings) != started_gateway
-                and payload.gateway_base_url is None
-            )
-            newer_snapshot_exists = existing is not None and (
-                int(existing.gateway_config_version) > started_config_version
-                or _as_utc(existing.probed_at) > started_at
-            )
-            if config_changed or newer_snapshot_exists:
-                _record_audit(
-                    session,
-                    action="model_capability_probe_stale_ignored",
-                    outcome="success",
-                    request_id=request_id,
-                    now=measured_at,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
-                    reason_code=(
-                        f"model={cleaned_model};started_cfg_v={started_config_version};"
-                        f"cur_cfg_v={cur_cfg.version}"
-                    ),
-                )
-                session.commit()
-                snap_view = (
-                    _serialize_capability(
-                        existing,
-                        current_gateway_base_url=cur_cfg.base_url,
-                        current_config_version=int(cur_cfg.version),
-                        stale_seconds=settings.model_capability_stale_seconds,
-                        now=measured_at,
-                    )
-                    if existing is not None
-                    else None
-                )
-                return ModelCapabilityProbeResultData(
-                    snapshot=snap_view,
-                    measured_at_utc=_format_utc(measured_at),
-                    probe_status=probe_res.probe_status,
-                    vision_status=probe_res.vision_status,
-                    thinking_status=probe_res.thinking_status,
-                    thinking_levels=list(probe_res.thinking_levels),
-                    stale_ignored=True,
-                    persisted=False,
-                    diagnostic=scrubbed_diag,
-                )
-
+        else:
             if existing is None:
                 existing = ModelCapabilitySnapshot(
                     snapshot_id=f"mcap_{uuid4().hex[:14]}",
-                    model_id=cleaned_model,
-                    gateway_base_url=started_gateway,
-                    gateway_config_version=started_config_version,
-                    vision_status=probe_res.vision_status,
-                    thinking_status=probe_res.thinking_status,
-                    thinking_levels_json=json.dumps(
-                        list(probe_res.thinking_levels), ensure_ascii=False
-                    ),
-                    probe_status=probe_res.probe_status,
-                    latency_ms=probe_res.latency_ms,
-                    probed_at=measured_at,
-                    diagnostic=scrubbed_diag,
-                    probed_by_user_id=actor.user.user_id,
+                    **scope,
                     created_at=measured_at,
-                    updated_at=measured_at,
                 )
                 session.add(existing)
-            else:
-                existing.gateway_config_version = started_config_version
-                existing.vision_status = probe_res.vision_status
-                existing.thinking_status = probe_res.thinking_status
-                existing.thinking_levels_json = json.dumps(
-                    list(probe_res.thinking_levels), ensure_ascii=False
-                )
-                existing.probe_status = probe_res.probe_status
-                existing.latency_ms = probe_res.latency_ms
-                existing.probed_at = measured_at
-                existing.diagnostic = scrubbed_diag
-                existing.probed_by_user_id = actor.user.user_id
-                existing.updated_at = measured_at
-
-            _record_audit(
-                session,
-                action="model_capability_probed",
-                outcome="success" if probe_res.probe_status == "ok" else "degraded",
-                request_id=request_id,
-                now=measured_at,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=(
-                    f"model={cleaned_model};probe={probe_res.probe_status};"
-                    f"vision={probe_res.vision_status};thinking={probe_res.thinking_status}"
-                ),
+            existing.gateway_config_version = started_config_version
+            existing.vision_status = probe_res.vision_status
+            existing.thinking_status = probe_res.thinking_status
+            existing.thinking_levels_json = json.dumps(
+                list(probe_res.thinking_levels), ensure_ascii=False
             )
-            session.commit()
-            snap_item = _serialize_capability(
-                existing,
-                current_gateway_base_url=cur_cfg.base_url,
-                current_config_version=int(cur_cfg.version),
-                stale_seconds=settings.model_capability_stale_seconds,
-                now=measured_at,
+            existing.probe_status = probe_res.probe_status
+            existing.latency_ms = probe_res.latency_ms
+            # Keep the public measurement time exact. The internal revision must advance
+            # even when multiple probes finish on the same clock tick.
+            existing.probed_at = measured_at
+            existing.updated_at = (
+                max(measured_at, _as_utc(observed) + timedelta(microseconds=1))
+                if observed is not None
+                else measured_at
             )
-            return ModelCapabilityProbeResultData(
-                snapshot=snap_item,
-                measured_at_utc=_format_utc(measured_at),
-                probe_status=probe_res.probe_status,
-                vision_status=probe_res.vision_status,
-                thinking_status=probe_res.thinking_status,
-                thinking_levels=list(probe_res.thinking_levels),
-                stale_ignored=False,
-                persisted=True,
-                diagnostic=scrubbed_diag,
+            existing.diagnostic = scrubbed_diag
+            existing.probed_by_user_id = actor.user.user_id
+            action = "model_capability_probed"
+            reason = (
+                f"model={cleaned_model};probe={probe_res.probe_status};"
+                f"vision={probe_res.vision_status};thinking={probe_res.thinking_status}"
             )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while saving model capability probe",
-        ) from exc
+        _audit_admin(
+            session,
+            actor,
+            request_id,
+            measured_at,
+            action=action,
+            reason_code=reason,
+            outcome="success" if stale or probe_res.probe_status == "ok" else "degraded",
+        )
+        session.commit()
+        return ModelCapabilityProbeResultData(
+            snapshot=_serialize_capability(existing, cur_cfg, settings, measured_at)
+            if existing is not None
+            else None,
+            measured_at_utc=_format_utc(measured_at),
+            probe_status=probe_res.probe_status,
+            vision_status=probe_res.vision_status,
+            thinking_status=probe_res.thinking_status,
+            thinking_levels=list(probe_res.thinking_levels),
+            stale_ignored=stale,
+            persisted=not stale,
+            diagnostic=scrubbed_diag,
+        )
 
 
 def list_ready_runners_and_capabilities(
@@ -1184,30 +950,22 @@ def list_ready_runners_and_capabilities(
     settings: Settings,
     *,
     now: datetime | None = None,
+    selection=None,
+    registry_session=None,
 ) -> tuple[list[AgentRunnerItem], list[ModelCapabilityItem]]:
-    """Internal read-only helper returning verified runners & fresh capabilities for S03/S10."""
+    """Read selectable runners and capability snapshots for the full pool or a requested pair."""
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        runners = _ensure_builtin_agent_runners(session, ts=ts)
-        cfg = _ensure_platform_model_config(session, settings, ts=ts)
-        caps = session.scalars(
-            select(ModelCapabilitySnapshot).order_by(ModelCapabilitySnapshot.model_id.asc())
-        ).all()
-        session.commit()
-        ready_runners = [
-            _serialize_runner(r, settings)
-            for r in runners
-            if _is_runner_selectable(r) and allowed(settings, r.agent_id, active_build(r))
-        ]
-        cap_items = [
-            _serialize_capability(
-                c,
-                current_gateway_base_url=cfg.base_url,
-                current_config_version=int(cfg.version),
-                stale_seconds=settings.model_capability_stale_seconds,
-                now=ts,
-            )
-            for c in caps
-        ]
-        return ready_runners, cap_items
+    # First use may insert defaults. A caller already holding the writer must own that commit.
+    with (
+        nullcontext(registry_session)
+        if registry_session is not None
+        else database_session(engine) as session
+    ):
+        catalog = _catalog(settings, selection.agent_runner if selection is not None else None)
+        runners = _ensure_builtin_agent_runners(session, ts=ts, include=catalog)
+        _, cap_items = _capabilities(
+            session, settings, ts, selection.model_id if selection is not None else None
+        )
+        if registry_session is None:
+            session.commit()
+        return _runner_items(runners, catalog, ready_only=True), cap_items

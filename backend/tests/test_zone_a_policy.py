@@ -168,6 +168,86 @@ def test_frozen_manifest_cannot_be_overridden_by_projection(kb):
         assert upload(client).status_code == 409
 
 
+def test_checkpoint_cache_never_replaces_live_write_checks(kb, monkeypatch):
+    from itertools import product
+
+    import pytest
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.builds import document_policy
+    from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.builds.policy import digest
+    from semantica_agent.modules.documents.checkpoints import Checkpoints
+    from semantica_agent.modules.documents.models import ZoneAMigrationTask
+
+    client, settings = kb
+    factory = create_session_factory(client.app.state.engine)
+    publish_version(client, settings)
+    job = submit(client, "full")
+    execute(client, job)
+    tid = upload(client).json()["data"]["items"][0]["task_id"]
+    checkpoints = Checkpoints(factory, tid, 1, "")
+    with factory() as db:
+        original = db.get(Build, job).manifest
+
+    def check(expected=None):
+        with factory.begin() as db:
+            if expected:
+                with pytest.raises(AppError) as exc:
+                    checkpoints.lock(db)
+                assert exc.value.code == expected
+            else:
+                assert checkpoints.lock(db).task_id == tid
+
+    loads = json.loads
+    decoded = []
+
+    def count_manifest(value, *args, **kwargs):
+        if value == original:
+            decoded.append(True)
+        return loads(value, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", count_manifest)
+        check()
+        check()
+        assert len(decoded) == 1
+        with factory.begin() as db:
+            assert Checkpoints(factory, tid, 1, "").lock(db).task_id == tid
+        assert len(decoded) == 2
+        patch.setattr(document_policy, "pending", lambda *_: "frozen")
+        check("ZONE_A_POLICY_CONFLICT")
+
+    # A cached digest must not hide changed bytes or a pointer from another project.
+    other = dict(id="other", name="Other", type="knowledge_only", initial_members=[])
+    assert client.post("/api/v1/projects", json=other).status_code == 201
+    with factory.begin() as db:
+        db.add(CurrentRelease(project_id="other", release_id=db.get(Build, job).release_id))
+        db.get(ZoneAMigrationTask, tid).project_id = "other"
+    check("BUILD_BASE_INVALID")
+    with factory.begin() as db:
+        db.get(ZoneAMigrationTask, tid).project_id = "proj_kb"
+        db.get(Build, job).manifest += " "
+    check("BUILD_BASE_INVALID")
+
+    default = dict(mode="bootstrap", online_recall=True)
+    policies = [
+        default,
+        dict(default, reviews={"v": "covered"}),
+        dict(mode="continuous", online_recall=False),
+        dict(mode="frozen", online_recall=False),
+    ]
+    for policy, projection in product(policies, [None, "bootstrap", "continuous", "frozen"]):
+        with factory.begin() as db:
+            row = db.get(Build, job)
+            row.manifest = json.dumps(dict(loads(original), a_policy=policy))
+            row.published_digest = digest(row.manifest)
+            row.document_mode = projection
+        matches = projection == policy["mode"] or (projection is None and policy == default)
+        allowed = matches and policy["mode"] != "frozen"
+        check(None if allowed else "ZONE_A_POLICY_CONFLICT")
+
+
 def test_only_reviewed_live_rules_count_for_coverage():
     import pytest
 

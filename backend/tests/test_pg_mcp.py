@@ -3,6 +3,7 @@
 from datetime import timedelta
 
 import test_pg_store as store
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_native_knowledge_topics import sources as sources
 from test_project_mcp import account, call, initialize
@@ -11,6 +12,7 @@ from semantica_agent.modules.builds import indexes
 from semantica_agent.modules.builds.models import CurrentRelease
 from semantica_agent.modules.builds.pg_retention import retire_release
 from semantica_agent.modules.builds.pg_store import write_candidate
+from semantica_agent.modules.mcp.models import McpSession
 
 sandbox_pg = store.sandbox_pg
 stores = store.stores
@@ -70,7 +72,7 @@ def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypa
     client = sandbox_pg[0]
     monkeypatch.setattr(client.app.state.settings, "zone_c_git_root", tmp_path / "git")
     url = "/mcp/" + pid
-    h, _ = account(client, project=pid)
+    h, sa = account(client, project=pid)
     headers = initialize(client, h, url)
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
@@ -97,8 +99,10 @@ def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypa
             db.merge(CurrentRelease(project_id=pid, release_id=data[1]))
         if i == 0:
             old = data[1]
-            hit = query()["structuredContent"]["c_zone_hits"][0]
-            assert hit["source_path"] == "c_zone/" + path and hit["anchor"] == hit["entity_ref"]
+        hit = query()["structuredContent"]["c_zone_hits"][0]
+        assert hit["source_path"] == "c_zone/" + path and hit["anchor"] == hit["entity_ref"]
+        with Session(reader) as db:
+            assert db.scalar(select(McpSession.release_id).where(McpSession.sa_id == sa)) == old
     lookup = call(client, headers, "lookup_dim_values", url=url, keyword="订单号")
     assert not lookup["isError"], lookup
     assert lookup["structuredContent"]["matches"] == [
@@ -204,27 +208,37 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     with Session(reader) as db, db.begin():
         db.merge(CurrentRelease(project_id=pid, release_id=data[1]))
     assert not ask("search_knowledge", query=SALES, zones=["B"])["isError"]
-    matches = ask("lookup_dim_values", keyword="华南")["structuredContent"]["matches"]
-    assert matches == [
-        dict(
-            table_fqn=SALES,
-            column_name="amount",
-            physical_value="02",
-            display_label="华南",
-            source="b1_inline_enum",
-            confidence=1.0,
-        )
-    ]
     assert "tmp_import" in str(ask("trace_lineage", table_fqn=SALES))
     desc = ask("describe_tables", table_fqns=[SALES])["structuredContent"]["tables"][0]
     assert desc["columns"][0]["inline_enum_values"] == first["inline_enum_values"]
     detail = f"/api/v1/knowledge/{pid}/zone-b/tables/" + SALES
-    assert "华南" in client.get(detail).json()["data"]["b1_ossie_yaml"]
-    monkeypatch.setattr(settings, "dtb_approved_dim_index_sources", "")
-    denied = ask("lookup_dim_values", keyword="华南")
-    assert denied["isError"] and "华南" not in str(denied)
-    denied_detail = client.get(detail)
-    assert denied_detail.status_code == 403 and "华南" not in denied_detail.text
+    # #49. Change only the approved sources, leaving the SA and its pinned release intact.
+    for approved, allowed in [
+        ("enumeration", True),
+        ("", False),
+        ("other, enumeration_extra", False),
+        ("other, enumeration", True),
+    ]:
+        monkeypatch.setattr(settings, "dtb_approved_dim_index_sources", approved)
+        response = client.get(detail)
+        assert response.status_code == (200 if allowed else 403)
+        for code, label in (("01", "华东"), ("02", "华南")):
+            result = ask("lookup_dim_values", keyword=label)
+            if allowed:
+                assert result["structuredContent"]["matches"] == [
+                    dict(
+                        table_fqn=SALES,
+                        column_name="amount",
+                        physical_value=code,
+                        display_label=label,
+                        source="b1_inline_enum",
+                        confidence=1.0,
+                    )
+                ]
+                assert label in response.json()["data"]["b1_ossie_yaml"]
+            else:
+                assert result["isError"] and label not in str(result)
+                assert label not in response.text
 
 
 def test_parallel_clarification_replay_uses_one_revision(stores, sandbox_pg, monkeypatch, tmp_path):

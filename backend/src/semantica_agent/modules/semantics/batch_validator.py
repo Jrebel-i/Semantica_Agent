@@ -22,6 +22,7 @@ from .native import LAYERS, validate_tree
 from .promotions import dependencies_match
 
 MANIFEST_ALGORITHM_VERSION = "v1"
+_MANIFEST_FIELDS = ("file_path", "operation", "content_sha256", "base_commit")
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,12 +99,7 @@ class BatchValidationResult:
 def compute_manifest_sha256_v1(entries: list[dict[str, Any]]) -> str:
     """Compute canonical v1 manifest SHA-256 over sorted (file_path, operation, content, base)."""
     canonical = [
-        {
-            "file_path": item["file_path"],
-            "operation": item["operation"],
-            "content_sha256": item["content_sha256"],
-            "base_commit": item["base_commit"],
-        }
+        {key: item[key] for key in _MANIFEST_FIELDS}
         for item in sorted(entries, key=lambda x: str(x["file_path"]))
     ]
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -191,12 +187,10 @@ def matches_review(frozen, current):
 def _compute_impact_summary(
     *,
     prepared_files: list[PreparedBatchFile],
-    baseline_files: dict[str, BaselineFileRecord],
+    baseline_docs: dict[str, dict[str, Any]],
     overlaid_docs: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    old = build_assets(
-        {path: rec.structured_doc for path, rec in baseline_files.items()}, include_yaml=False
-    )
+) -> tuple[dict[str, Any], dict[str, MappingAsset]]:
+    old = build_assets(baseline_docs, include_yaml=False)
     new = build_assets(overlaid_docs, include_yaml=False)
     changed_keys = []
     for ref in sorted(old.keys() | new.keys()):
@@ -280,11 +274,88 @@ def _compute_impact_summary(
         "affected_metrics": sorted(ref for ref in affected if ref.startswith("metric:")),
         "affected_entities": sorted(affected),
         "reverse_dependencies": list(reverse.values()),
-        "unedited_checked_files": sorted(
-            baseline_files.keys() - {f.file_path for f in prepared_files}
-        ),
+        "unedited_checked_files": sorted(baseline_docs.keys() - paths),
         "changed_keys": changed_keys,
-    }
+    }, new
+
+
+def _parse_change(
+    item: BatchFileChangeInput,
+    index: int,
+    baseline: dict[str, BaselineFileRecord],
+    seen: set[str],
+) -> tuple[str, str, dict[str, Any]] | BatchValidationIssue:
+    """Report the first issue per input, retaining the order of the submitted batch."""
+    field = f"files[{index}]"
+    try:
+        path = validate_zone_c_path(item.file_path)
+    except Exception as exc:  # noqa: BLE001
+        return BatchValidationIssue(
+            item.file_path,
+            field + ".file_path",
+            "SEMANTIC_INVALID_PATH",
+            str(getattr(exc, "message", exc)),
+        )
+    if path in seen:
+        return BatchValidationIssue(
+            path,
+            field + ".file_path",
+            "DISTILL_DUPLICATE_FILE_PATH",
+            f"Duplicate file_path '{path}' in proposal revision",
+        )
+    seen.add(path)
+    op, text, structured = item.operation, item.yaml_content, item.structured_doc
+    if path.endswith(".md"):
+        if structured is not None:
+            return BatchValidationIssue(
+                path, "$", "SEMANTIC_INVALID_MARKDOWN", "专题仅接受原始 Markdown"
+            )
+        if op == "delete" and path in baseline and text in (None, ""):
+            return path, op, {}
+
+    operation = field + ".operation"
+    if op not in {"create", "update"}:
+        return BatchValidationIssue(
+            path,
+            operation,
+            "SEMANTIC_INVALID_OPERATION",
+            f"Unsupported file operation '{op}' for '{path}'",
+        )
+    if op == "create" and path in baseline:
+        return BatchValidationIssue(
+            path,
+            operation,
+            "SEMANTIC_FILE_ALREADY_EXISTS",
+            f"Cannot execute 'create' on existing file '{path}'; use 'update'",
+        )
+    if op == "update" and path not in baseline:
+        return BatchValidationIssue(
+            path,
+            operation,
+            "SEMANTIC_FILE_NOT_FOUND",
+            f"Cannot execute 'update' on non-existent file '{path}'",
+        )
+    if text is None and structured is None:
+        return BatchValidationIssue(
+            path,
+            field,
+            "SEMANTIC_INVALID_YAML",
+            f"File '{path}' must provide yaml_content or structured_doc",
+        )
+    if text is None:
+        return path, op, structured or {}
+    try:
+        doc = load_zone_c(path, text)
+    except StrictYamlError as exc:
+        return BatchValidationIssue(path, exc.path or "$", exc.code, exc.message)
+    if structured is not None and render_canonical_yaml(doc) != render_canonical_yaml(structured):
+        return BatchValidationIssue(
+            path,
+            field,
+            "DISTILL_CONFLICTING_FILE_FORMATS",
+            f"yaml_content and structured_doc differ for '{path}'",
+        )
+    return path, op, doc
 
 
 def validate_zone_c_batch_overlay(
@@ -298,156 +369,33 @@ def validate_zone_c_batch_overlay(
     """Overlay full change batch onto baseline tree and validate changed + unedited peers."""
     issues: list[BatchValidationIssue] = []
     if not changes:
-        return BatchValidationResult(
-            valid=False,
-            issues=[
-                BatchValidationIssue(
-                    file_path="",
-                    path="files",
-                    code="DISTILL_EMPTY_FILES",
-                    message="Revision must include at least one file change",
-                )
-            ],
+        issues.append(
+            BatchValidationIssue(
+                "", "files", "DISTILL_EMPTY_FILES", "Revision must include at least one file change"
+            )
         )
-
-    parsed_entries: list[tuple[str, str, dict[str, Any]]] = []
+    parsed_entries = []
     seen_paths: set[str] = set()
-    incoming_docs: dict[str, dict[str, Any]] = {}
-
     for idx, item in enumerate(changes):
-        try:
-            norm_path = validate_zone_c_path(item.file_path)
-        except Exception as exc:  # noqa: BLE001
-            issues.append(
-                BatchValidationIssue(
-                    file_path=item.file_path,
-                    path=f"files[{idx}].file_path",
-                    code="SEMANTIC_INVALID_PATH",
-                    message=str(getattr(exc, "message", exc)),
-                )
-            )
-            continue
-
-        if norm_path in seen_paths:
-            issues.append(
-                BatchValidationIssue(
-                    file_path=norm_path,
-                    path=f"files[{idx}].file_path",
-                    code="DISTILL_DUPLICATE_FILE_PATH",
-                    message=f"Duplicate file_path '{norm_path}' in proposal revision",
-                )
-            )
-            continue
-        seen_paths.add(norm_path)
-
-        op = item.operation
-        if (
-            op == "delete"
-            and norm_path.endswith(".md")
-            and norm_path in baseline_files
-            and item.yaml_content in (None, "")
-            and item.structured_doc is None
-        ):
-            parsed_entries.append((norm_path, op, {}))
-            continue
-        if norm_path.endswith(".md") and item.structured_doc is not None:
-            issues.append(
-                BatchValidationIssue(
-                    norm_path, "$", "SEMANTIC_INVALID_MARKDOWN", "专题仅接受原始 Markdown"
-                )
-            )
-            continue
-        if op not in {"create", "update"}:
-            issues.append(
-                BatchValidationIssue(
-                    file_path=norm_path,
-                    path=f"files[{idx}].operation",
-                    code="SEMANTIC_INVALID_OPERATION",
-                    message=f"Unsupported file operation '{op}' for '{norm_path}'",
-                )
-            )
-            continue
-
-        exists_in_baseline = norm_path in baseline_files
-        if op == "create" and exists_in_baseline:
-            issues.append(
-                BatchValidationIssue(
-                    file_path=norm_path,
-                    path=f"files[{idx}].operation",
-                    code="SEMANTIC_FILE_ALREADY_EXISTS",
-                    message=(
-                        f"Cannot execute 'create' on existing file '{norm_path}'; use 'update'"
-                    ),
-                )
-            )
-            continue
-        if op == "update" and not exists_in_baseline:
-            issues.append(
-                BatchValidationIssue(
-                    file_path=norm_path,
-                    path=f"files[{idx}].operation",
-                    code="SEMANTIC_FILE_NOT_FOUND",
-                    message=f"Cannot execute 'update' on non-existent file '{norm_path}'",
-                )
-            )
-            continue
-
-        if item.yaml_content is None and item.structured_doc is None:
-            issues.append(
-                BatchValidationIssue(
-                    file_path=norm_path,
-                    path=f"files[{idx}]",
-                    code="SEMANTIC_INVALID_YAML",
-                    message=f"File '{norm_path}' must provide yaml_content or structured_doc",
-                )
-            )
-            continue
-
-        yaml_doc: dict[str, Any] | None = None
-        if item.yaml_content is not None:
-            try:
-                yaml_doc = load_zone_c(norm_path, item.yaml_content)
-            except StrictYamlError as exc:
-                issues.append(
-                    BatchValidationIssue(
-                        file_path=norm_path,
-                        path=exc.path or "$",
-                        code=exc.code,
-                        message=exc.message,
-                    )
-                )
-                continue
-
-        if yaml_doc is not None and item.structured_doc is not None:
-            if render_canonical_yaml(yaml_doc) != render_canonical_yaml(item.structured_doc):
-                issues.append(
-                    BatchValidationIssue(
-                        file_path=norm_path,
-                        path=f"files[{idx}]",
-                        code="DISTILL_CONFLICTING_FILE_FORMATS",
-                        message=f"yaml_content and structured_doc differ for '{norm_path}'",
-                    )
-                )
-                continue
-
-        raw_doc = yaml_doc if yaml_doc is not None else (item.structured_doc or {})
-        incoming_docs[norm_path] = raw_doc
-        parsed_entries.append((norm_path, op, raw_doc))
-
+        entry = _parse_change(item, idx, baseline_files, seen_paths)
+        if isinstance(entry, BatchValidationIssue):
+            issues.append(entry)
+        else:
+            parsed_entries.append(entry)
     if issues:
         return BatchValidationResult(valid=False, issues=issues)
 
-    overlaid_docs: dict[str, dict[str, Any]] = {
-        path: rec.structured_doc for path, rec in baseline_files.items()
-    }
-    overlaid_docs.update(incoming_docs)
-    for path, op, _ in parsed_entries:
+    baseline_docs = {path: rec.structured_doc for path, rec in baseline_files.items()}
+    overlaid_docs = baseline_docs.copy()
+    for path, op, doc in parsed_entries:
         if op == "delete":
             del overlaid_docs[path]
+        else:
+            overlaid_docs[path] = doc
     for path in overlaid_docs:
         validate_zone_c_path(path)
     pending = [] if allow_pending_expansions else None
-    for docs in (overlaid_docs, {p: r.structured_doc for p, r in baseline_files.items()}):
+    for docs in (overlaid_docs, baseline_docs):
         for path, field_path, message in validate_tree(
             docs, project_type, pending_expansions=pending if docs is overlaid_docs else None
         ):
@@ -457,7 +405,7 @@ def validate_zone_c_batch_overlay(
                     field_path,
                     "SEMANTIC_SCHEMA_VIOLATION",
                     message,
-                    unedited_downstream=path not in incoming_docs,
+                    unedited_downstream=path not in seen_paths or path not in overlaid_docs,
                 )
             )
         if issues:
@@ -496,9 +444,9 @@ def validate_zone_c_batch_overlay(
             )
         )
 
-    impact_summary = _compute_impact_summary(
+    impact_summary, assets = _compute_impact_summary(
         prepared_files=prepared_files,
-        baseline_files=baseline_files,
+        baseline_docs=baseline_docs,
         overlaid_docs=overlaid_docs,
     )
     if pending_history:
@@ -509,7 +457,6 @@ def validate_zone_c_batch_overlay(
         }
         impact_summary["promotions"].update(pending_history(added))
     if impact_summary["promotions"]:
-        assets = build_assets(overlaid_docs, include_yaml=False)
         for ref, old in impact_summary["promotions"].items():
             item = assets[ref]
             if not dependencies_match(old, item.payload):
@@ -529,23 +476,13 @@ def validate_zone_c_batch_overlay(
         impact_summary["pending_expansions"] = pending
     prepared_files.sort(key=lambda item: item.file_path)
     base_commits = {f.file_path: f.base_commit for f in prepared_files}
-    manifest_sha256 = manifest_digest(
-        [
-            {
-                "file_path": f.file_path,
-                "operation": f.operation,
-                "content_sha256": f.content_sha256,
-                "base_commit": f.base_commit,
-            }
-            for f in prepared_files
-        ]
-    )
+    entries = [{key: getattr(f, key) for key in _MANIFEST_FIELDS} for f in prepared_files]
     return BatchValidationResult(
         valid=True,
         prepared_files=prepared_files,
         base_commits=base_commits,
-        manifest_sha256=manifest_sha256,
-        manifest_version=MANIFEST_ALGORITHM_VERSION,
+        manifest_sha256=manifest_digest(entries),
+        manifest_version=manifest_version(entries),
         impact_summary=impact_summary,
         issues=[],
     )

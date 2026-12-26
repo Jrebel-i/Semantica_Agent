@@ -79,7 +79,7 @@ def report_for(session, expected, digest):
     """Only the independent quality publisher can update the read-only authorization pointer."""
     pid = expected["project_id"]
     root = session.get_bind().get_execution_options().get("zone_a_root")
-    latest = latest_success(session, pid)
+    latest = latest_success(session, pid, summary=True)
     if (
         not root
         or not latest
@@ -143,7 +143,8 @@ def report_for(session, expected, digest):
 
 def review_reports(session, project, files, batch_id):
     """Validate the actual proposed bytes, before both S11 approval and Git commit."""
-    from .ledger import _current_files, analyze
+    from .baselines import current_files, load_documents
+    from .ledger import analyze
     from .validator import load_zone_c
 
     changed = {
@@ -160,10 +161,7 @@ def review_reports(session, project, files, batch_id):
     }
     if not targets:
         return {}
-    docs = {
-        k: load_zone_c(k, v.yaml_content)
-        for k, v in _current_files(session, project.project_id).items()
-    }
+    docs = load_documents(current_files(session, project.project_id).values())
     items = analyze(
         session, project, docs | changed, batch_id, include_yaml=False, reviewing=targets
     )
@@ -180,9 +178,7 @@ def review_reports(session, project, files, batch_id):
 def require_join_reports(session, project, files, batch_id):
     for ref, report in review_reports(session, project, files, batch_id).items():
         if report.get("error"):
-            raise AppError(
-                status_code=409, code="JOIN_REPORT_INVALID", message=f"{ref} · {report['error']}"
-            )
+            raise AppError.conflict("JOIN_REPORT_INVALID", f"{ref} · {report['error']}")
 
 
 def approved_proof(session, item, report):

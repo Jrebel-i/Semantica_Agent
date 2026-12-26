@@ -39,7 +39,7 @@ export function navigation(session: SessionData | null, project: ProjectItem | n
     { label: '效果评估', items: [...destinations('evaluation'), ...destinations('tickets')] },
     { label: '管理与设置', items: governance },
   ].filter(group => group.items.length);
-  const ask = destinations('ask')[0];
-  const settings = destinations('settings')[0];
-  return { groups, ask, settings, all: [...destinations('ask'), ...groups.flatMap(group => group.items), ...destinations('settings')] };
+  const ask = destinations('ask');
+  const settings = destinations('settings');
+  return { groups, ask: ask[0], settings: settings[0], all: [...ask, ...groups.flatMap(group => group.items), ...settings] };
 }

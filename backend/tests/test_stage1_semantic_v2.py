@@ -4,6 +4,7 @@ from decimal import Decimal
 from hashlib import sha256
 from http.client import IncompleteRead
 from io import BytesIO
+from itertools import product
 from secrets import token_hex
 from urllib.error import HTTPError
 
@@ -622,16 +623,27 @@ def test_business_contradiction_only(env):
     assert detail["business_questions"][0]["kind"] == "calculation"
 
 
-def test_frozen_legacy_plan_does_not_switch_protocol(env):
+def _legacy_gateway(env):
     from test_document_batches import Batches
-    from test_document_snapshots import stage
 
     client, settings, _ = env
     settings.stage1_verification_protocol = "legacy"
     settings.model_fields_set.discard("stage1_verification_protocol")
     gateway = client.app.state.zone_a_migration_client = Batches()
+    return client, settings, gateway
+
+
+def _legacy_verify_failure(env):
+    from test_document_snapshots import stage
+
+    client, settings, gateway = _legacy_gateway(env)
     gateway.fail_verify = True
     task = stage(client, "订单已出票")
+    return client, settings, gateway, task
+
+
+def test_frozen_legacy_plan_does_not_switch_protocol(env):
+    client, settings, gateway, task = _legacy_verify_failure(env)
     assert task["batches"][0]["stage"] == "verify_failed"
     settings.stage1_verification_protocol = "semantic_v2"
     gateway.fail_verify = False
@@ -642,23 +654,21 @@ def test_frozen_legacy_plan_does_not_switch_protocol(env):
     assert len(gateway.generate_calls) == 1 and len(gateway.verify_calls) == 2
 
 
-def test_frozen_legacy_plan_before_first_call_does_not_switch_protocol(env, monkeypatch):
-    from test_document_batches import Batches
-
+def _stop_before_first_call(monkeypatch, client, url, method):
     from semantica_agent.modules.documents.checkpoints import Checkpoints, Superseded
 
-    client, settings, _ = env
-    settings.stage1_verification_protocol = "legacy"
-    settings.model_fields_set.discard("stage1_verification_protocol")
-    gateway = client.app.state.zone_a_migration_client = Batches()
-    url = upload(client, "订单已出票") + "/run"
+    def stop(*args, **kwargs):
+        raise Superseded
+
     with monkeypatch.context() as patch:
+        patch.setattr(Checkpoints, method, stop)
+        return client.post(url).json()["data"]
 
-        def stop(*args, **kwargs):
-            raise Superseded
 
-        patch.setattr(Checkpoints, "invoke", stop)
-        task = client.post(url).json()["data"]
+def test_frozen_legacy_plan_before_first_call_does_not_switch_protocol(env, monkeypatch):
+    client, settings, gateway = _legacy_gateway(env)
+    url = upload(client, "订单已出票") + "/run"
+    task = _stop_before_first_call(monkeypatch, client, url, "invoke")
     with Session(client.app.state.engine) as db:
         assert db.get(ZoneAMigrationTask, task["task_id"]).batch_plan_sha256
         assert not db.scalar(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"]))
@@ -769,17 +779,9 @@ def test_knowledge_only_cross_piece_replay_redacts_rejected_values(
 
 
 def test_frozen_semantic_plan_before_first_call(env, monkeypatch):
-    from semantica_agent.modules.documents.checkpoints import Checkpoints, Superseded
-
     client, settings, g = env
     url = upload(client, "A definition.") + "/run"
-    with monkeypatch.context() as patch:
-
-        def stop(*args, **kwargs):
-            raise Superseded
-
-        patch.setattr(Checkpoints, "invoke_call", stop)
-        task = client.post(url).json()["data"]
+    task = _stop_before_first_call(monkeypatch, client, url, "invoke_call")
     with Session(client.app.state.engine) as db:
         assert db.get(ZoneAMigrationTask, task["task_id"]).batch_plan_sha256
         assert not db.scalar(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"]))
@@ -824,15 +826,21 @@ def test_dense_wave_utf8_limit(env):
         assert [len(group) for group in groups] == sizes
 
 
-def test_paraphrase_and_smaller_waves(env):
+@pytest.mark.parametrize("input_limit", [5800, 6800])
+def test_paraphrase_and_smaller_waves(env, input_limit):
     _, settings, g = env
     settings.platform_model_budgets[MODELS[1]] = BUDGET.model_copy(
-        update=dict(audit_target_input=5800)
+        update=dict(audit_target_input=input_limit)
     )
     g.changes = dict(summary_claim="An amount of at least 100.0 qualifies. " * 15)
     task, audit = run(
         env, "\n".join(["# Qualified amount >= 100", "# 金额不低于100"] * 3 + ["# 金额至少100"])
     )
+    # With the v3 schema, one complete audit request needs up to 6,616 bytes.
+    if input_limit == 5800:
+        assert task["stage"] == "failed" and task["error_code"] == "MODEL_WINDOW_EXCEEDED"
+        assert not any(stage.startswith("audit") for stage, _, _ in g.calls)
+        return
     assert task["stage"] == "staged_candidate", task
     assert len(audit["verified_mentions"]) == 7
     sizes = [len(p["sources"]) for stage, _, p in g.calls if stage.startswith("audit")]
@@ -1209,6 +1217,36 @@ def test_obligation_preservation(kind, src, claim, code):
     assert code in codes if code else not codes
 
 
+def test_covered_obligation_needs_more_than_redaction_markers():
+    from semantica_agent.modules.documents.semantic_extraction import (
+        REDACTED_MAPPING,
+        trace_defects,
+    )
+    from semantica_agent.semantic_audit.contracts import (
+        SourceAuditVerdict,
+        SourceObligationInventory,
+    )
+
+    inventory = SourceObligationInventory(
+        source_id="s",
+        obligations=[dict(id="o", kind="FACT", source_span="sales", polarity="REQUIRED")],
+    )
+    vote = SourceAuditVerdict(
+        source_id="s",
+        verdict="PASS",
+        dispositions=[dict(obligation_id="o", disposition="COVERED", claim_ids=["a", "b", "c"])],
+    )
+    template = extraction("sales")[1].mentions[0]
+    for values in product((REDACTED_MAPPING, "sales"), repeat=3):
+        claims = {
+            key: template.model_copy(update=dict(mention_id=key, summary_claim=value))
+            for key, value in zip("abc", values, strict=True)
+        }
+        expected = [] if "sales" in values else ["MISSING_OBLIGATION"]
+        assert [d.code for d in trace_defects(inventory, vote, claims)] == expected
+        assert not list(trace_defects(inventory, vote, claims, legacy=True))
+
+
 @pytest.mark.parametrize("target", ["p1_s2", "p1_s4"])
 @pytest.mark.parametrize("repair", ["none", "drop", "replace"])
 def test_question_evidence_across_waves_and_repair(env, repair, target):
@@ -1302,14 +1340,20 @@ def test_fenced_piece_and_wide_header():
     assert pieces[1].context[0]["text"] == header[-512:]
 
 
-def test_cross_piece_budget_and_shared_evidence(env):
+@pytest.mark.parametrize("input_limit", [8000, 8500])
+def test_cross_piece_budget_and_shared_evidence(env, input_limit):
     _, settings, g = env
     settings.zone_a_max_batch_bytes = 1024
     settings.platform_model_budgets[MODELS[1]] = BUDGET.model_copy(
-        update=dict(audit_target_input=8000)
+        update=dict(audit_target_input=input_limit)
     )
     texts = ["sales " + chr(97 + i) * 650 for i in range(5)]
     task, _ = run(env, "\n\n".join(texts))
+    # Interior pieces carry both neighbors. Their audit is over 8,000 bytes.
+    if input_limit == 8000:
+        assert task["stage"] == "failed" and task["error_code"] == "MODEL_WINDOW_EXCEEDED"
+        assert not any(stage.startswith("cross_piece_audit") for stage, _, _ in g.calls)
+        return
     assert task["stage"] == "staged_candidate", task
     waves = [(stage, p) for stage, _, p in g.calls if stage.startswith("cross_piece_audit")]
     assert [stage for stage, _ in waves] == [f"cross_piece_audit_w{i}" for i in range(16, 26)]
@@ -1334,7 +1378,7 @@ def test_bounded_cross_piece_nonadjacent_contradiction(env):
     _, settings, g = env
     settings.zone_a_max_batch_bytes = 1024
     settings.platform_model_budgets[MODELS[1]] = BUDGET.model_copy(
-        update=dict(audit_target_input=8000)
+        update=dict(audit_target_input=8500)
     )
     gateway = g.call_semantic_stage
     pairs = set()
@@ -1352,6 +1396,7 @@ def test_bounded_cross_piece_nonadjacent_contradiction(env):
     ]
     task, audit = run(env, "\n\n".join(texts))
     assert (2, 4) in pairs
+    assert len(pairs) == 6 and all(len(pair) == 2 for pair in pairs)
     assert task["stage"] == "verify_warning" and audit["verification_diffs"]
 
 
@@ -1620,10 +1665,12 @@ def test_persist_output_limit_diagnostics(env, monkeypatch, semantic_logs, limit
         assert "private" not in rendered and "private" not in str(vars(event))
 
 
-def test_semantic_usage_log(monkeypatch, semantic_logs):
+@pytest.mark.parametrize("nested", [False, True])
+def test_semantic_usage_log(monkeypatch, semantic_logs, nested):
     import logging
 
     content = json.dumps({"private": "文档"}, ensure_ascii=False)
+    counts = dict(reasoning_tokens=4)
     raw = json.dumps(
         dict(
             choices=[
@@ -1631,7 +1678,10 @@ def test_semantic_usage_log(monkeypatch, semantic_logs):
                     finish_reason="stop", message=dict(content=content, reasoning_content="private")
                 )
             ],
-            usage=dict(reasoning_tokens=4, private="private"),
+            usage=dict(
+                private="private",
+                **(dict(completion_tokens_details=counts) if nested else counts),
+            ),
         )
     ).encode()
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: BytesIO(raw))
@@ -1653,6 +1703,29 @@ def test_semantic_usage_log(monkeypatch, semantic_logs):
     assert f"content_bytes={len(content.encode())}" in rendered
     assert event.content_bytes == len(content.encode()) and event.reasoning_tokens == 4
     assert "private" not in rendered and "private" not in str(vars(event))
+
+
+def test_overrun_keeps_available_metrics_even_for_malformed_choices(monkeypatch, semantic_logs):
+    client = HttpPlatformDualModelClient()
+    aliases = ["input_tokens", "prompt_tokens", "output_tokens", "completion_tokens"]
+    content = "private 内容"
+    choice = dict(finish_reason="length", message=dict(content=content))
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: BytesIO(raw))
+    for key, choices in product(aliases, (None, [], [None], [choice])):
+        usage = {key: 99, "private": content}
+        raw = json.dumps(dict(usage=usage, choices=choices)).encode()
+        with pytest.raises(DualModelCallError) as error:
+            client._complete(
+                "extract", "https://example.invalid", "", "id", b"{}", 4, semantic=True
+            )
+        assert error.value.code == "MODEL_USAGE_OVERRUN"
+        name = "prompt_tokens" if key in aliases[:2] else "completion_tokens"
+        metrics = {name: 99, "reasoning_tokens": 0, "wire_bytes": len(raw)}
+        if choices == [choice]:
+            metrics.update(finish_reason="length", content_bytes=len(content.encode()))
+        assert error.value.diagnostic == {"reason": "usage_overrun", "usage": metrics}
+    assert len(semantic_logs.records) == 16
+    assert all("private" not in str(vars(event)) for event in semantic_logs.records)
 
 
 def test_filtered_completion_has_no_retry(env, monkeypatch):
@@ -1854,15 +1927,7 @@ def test_semantic_replan_on_output_limit_and_plan_changed(env, code):
 
 @pytest.mark.parametrize("generate_failed", [False, True])
 def test_legacy_output_limit_does_not_replan_to_semantic(env, generate_failed):
-    from test_document_batches import Batches
-    from test_document_snapshots import stage
-
-    client, settings, _ = env
-    settings.stage1_verification_protocol = "legacy"
-    settings.model_fields_set.discard("stage1_verification_protocol")
-    gateway = client.app.state.zone_a_migration_client = Batches()
-    gateway.fail_verify = True
-    task = stage(client, "订单已出票")
+    client, settings, gateway, task = _legacy_verify_failure(env)
     tid = task["task_id"]
     with Session(client.app.state.engine) as db, db.begin():
         row = db.get(ZoneAMigrationTask, tid)

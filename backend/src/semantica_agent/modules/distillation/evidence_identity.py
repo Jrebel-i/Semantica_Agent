@@ -116,6 +116,35 @@ def _summary_matches(summary: str, text: str, source_kind: str | None) -> bool:
     )
 
 
+def verified_background_reason(
+    kind, text, *, table_header=None, section_title=None, next_line=None, variant_title=None
+) -> str | None:
+    """Verify the source shape. Mention and narrative checks remain specific to each caller."""
+    if kind == "NAVIGATION_PREVIEW" and is_clean_navigation_preview_row(text, table_header):
+        return "经核验的导航预览，不生成结构化规则"
+    if kind == "PROVENANCE" and is_verified_provenance_text(text):
+        return "经核验的来源与置信度元信息，不生成结构化规则"
+    if kind == "OBSERVED_DISTRIBUTION" and (
+        is_observed_distribution_rows(text, table_header)
+        or (is_observed_distribution_header(text) and table_header == text)
+    ):
+        return "经核验的观测频次或分布样本，不生成结构化规则"
+    if kind == "FIELD_SOURCE" and (
+        is_clean_field_source_row(text, table_header)
+        or is_clean_table_source_line(text, section_title)
+    ):
+        return "经核验的物理字段或来源表清单，不生成结构化规则"
+    if kind == "OVERVIEW_BOILERPLATE" and is_clean_overview_boilerplate(
+        [{"text": line} for line in text.splitlines()], text
+    ):
+        return "经核验的指标概览模板说明，不生成结构化规则"
+    if kind == "VARIANT_BOILERPLATE" and is_clean_variant_boilerplate(
+        [{"text": text}], text, next_line=next_line, variant_title=variant_title
+    ):
+        return "经核验的口径变体固定结构，不生成结构化规则"
+    return None
+
+
 def classify(
     mention: dict,
     text: str,
@@ -140,31 +169,11 @@ def classify(
         )
         and _known(text)
         and (
-            source_kind != "NAVIGATION_PREVIEW"
-            or is_clean_navigation_preview_row(text, table_header)
-        )
-        and (source_kind != "PROVENANCE" or is_verified_provenance_text(text))
-        and (
-            source_kind != "OBSERVED_DISTRIBUTION"
-            or (
-                is_observed_distribution_rows(text, table_header)
-                or (is_observed_distribution_header(text) and table_header == text)
-            )
-        )
-        and (
-            source_kind != "FIELD_SOURCE"
-            or is_clean_field_source_row(text, table_header)
-            or is_clean_table_source_line(text, section_title)
-        )
-        and (
-            source_kind != "OVERVIEW_BOILERPLATE"
-            or is_clean_overview_boilerplate([{"text": line} for line in text.splitlines()], text)
-        )
-        and (
-            source_kind != "VARIANT_BOILERPLATE"
-            or is_clean_variant_boilerplate(
-                [{"text": text}],
+            reason := verified_background_reason(
+                source_kind,
                 text,
+                table_header=table_header,
+                section_title=section_title,
                 next_line=next_line,
                 variant_title=variant_title,
             )
@@ -202,19 +211,6 @@ def classify(
             )
         )
     ):
-        reason = (
-            "经核验的导航预览，不生成结构化规则"
-            if source_kind == "NAVIGATION_PREVIEW"
-            else "经核验的观测频次或分布样本，不生成结构化规则"
-            if source_kind == "OBSERVED_DISTRIBUTION"
-            else "经核验的物理字段或来源表清单，不生成结构化规则"
-            if source_kind == "FIELD_SOURCE"
-            else "经核验的指标概览模板说明，不生成结构化规则"
-            if source_kind == "OVERVIEW_BOILERPLATE"
-            else "经核验的口径变体固定结构，不生成结构化规则"
-            if source_kind == "VARIANT_BOILERPLATE"
-            else "经核验的来源与置信度元信息，不生成结构化规则"
-        )
         return "EXCLUDED", reason
     kind, role = mention.get("triage_category"), mention.get("mention_role")
     background = kind in ("SCENARIO_CONTEXT", "SKIP_DISTILL")

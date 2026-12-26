@@ -4,14 +4,15 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import uuid4
 
+import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String, select, update
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import current_request_id
 from semantica_agent.db.base import Base
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.chat.models import ChatRun
 from semantica_agent.modules.credentials.usecases import (
@@ -29,10 +30,14 @@ from .plans import (
     require_active,
     stale,
     verify_submission,
+    web_plan,
     web_slot,
 )
 from .summary import public_summary
+from .targets import turn_scope
 from .web import ValidationResult
+
+IN_PROGRESS = ("queued", "submitting", "polling")
 
 
 class ResultCleanup(Base):
@@ -218,26 +223,13 @@ def _view(settings, row):
 
 
 def _owned_plan(db, uid, slot, pid=None, *, lock=False):
-    plan = db.get(QueryPlan, slot, with_for_update=lock)
-    if (
-        not plan
-        or plan.user_id != uid
-        or not plan.chat_session
-        or plan.chat_session.startswith("eval_")
-        or (pid and pid != plan.project_id)
-    ):
-        raise AppError(status_code=404, code="QUERY_MESSAGE_NOT_FOUND", message="查询消息不存在")
-    run = db.scalar(
-        select(ChatRun).where(
-            ChatRun.session_id == plan.chat_session,
-            ChatRun.message_id == plan.message_id,
-            ChatRun.user_id == uid,
-            ChatRun.project_id == plan.project_id,
-            ChatRun.is_evaluation.is_(False),
-            ChatRun.status == "completed",
+    plan = web_plan(db, uid, slot, pid, lock=lock)
+    run_id = db.scalar(
+        sa.select(ChatRun.run_id).where(
+            *turn_scope(plan), ChatRun.is_evaluation.is_(False), ChatRun.status == "completed"
         )
     )
-    if not run or run.release_id != plan.release_id:
+    if run_id is None:
         raise stale()
     return plan
 
@@ -304,25 +296,34 @@ def active_plan(db, row, settings=None, *, polling=False):
     return plan
 
 
-def _history(plan):
-    return (
-        select(Execution)
-        .where(
-            Execution.slot == plan.slot,
-            Execution.project_id == plan.project_id,
-            Execution.user_id == plan.user_id,
-        )
-        .order_by(Execution.created_at.desc())
-    )
+# Reuse the statement shapes only. Every read binds the live owner and message slot.
+_OWNED = sa.select(Execution).where(
+    Execution.slot == sa.bindparam("slot"),
+    Execution.project_id == sa.bindparam("pid"),
+    Execution.user_id == sa.bindparam("uid"),
+)
+_HISTORY = _OWNED.order_by(Execution.created_at.desc())
+_IDS = _OWNED.with_only_columns(Execution.query_exec_id).correlate(None)
+_REPLAY = _IDS.where(Execution.version == sa.bindparam("version")).scalar_subquery()
+_PENDING = (
+    _IDS.where(Execution.status.in_(("unknown", *IN_PROGRESS)))
+    .order_by(Execution.created_at.desc())
+    .limit(1)
+    .scalar_subquery()
+)
+_PRIOR = _OWNED.where(Execution.query_exec_id == sa.func.coalesce(_REPLAY, _PENDING))
+
+
+def _scope(plan):
+    return dict(slot=plan.slot, pid=plan.project_id, uid=plan.user_id)
 
 
 def history(state, actor, sid, mid, pid):
-    with create_session_factory(state.engine)() as db:
+    with database_session(state.engine) as db:
         plan = _owned_plan(db, actor.user.user_id, web_slot(sid, mid), pid)
         require_permission(actor, "ask:chat", project_id=plan.project_id)
-        result = Queries(
-            plan=None, executions=[_view(state.settings, r) for r in db.scalars(_history(plan))]
-        )
+        rows = db.scalars(_HISTORY, _scope(plan))
+        result = Queries(plan=None, executions=[_view(state.settings, r) for r in rows])
         v = plan.validation
         if v and "checks" in v and v.get("dependency_digest"):
             result.plan = ValidationResult(
@@ -337,19 +338,16 @@ def history(state, actor, sid, mid, pid):
 
 
 def _prior(settings, db, plan, payload):
-    rows = list(db.scalars(_history(plan)))
-    for row in rows:
-        if row.version == payload.version:
-            if row.validation != plan.validation or row.validation["sha256"] != payload.sha256:
-                raise stale()
-            return _view(settings, row)
-    for row in rows:
-        if row.status == "unknown":
-            raise AppError(
-                status_code=409, code="QUERY_SUBMIT_UNKNOWN", message="提交结果未知，禁止重复取数"
-            )
-        if row.status in ("queued", "submitting", "polling"):
-            raise AppError(status_code=409, code="QUERY_IN_PROGRESS", message="已有查询正在处理")
+    # One snapshot, one row. A version is unique and takes priority over any blocker.
+    row = db.scalar(_PRIOR, dict(_scope(plan), version=payload.version))
+    if row and row.version == payload.version:
+        if row.validation != plan.validation or row.validation["sha256"] != payload.sha256:
+            raise stale()
+        return _view(settings, row)
+    if row and row.status == "unknown":
+        raise AppError.conflict("QUERY_SUBMIT_UNKNOWN", "提交结果未知，禁止重复取数")
+    if row:
+        raise AppError.conflict("QUERY_IN_PROGRESS", "已有查询正在处理")
     if (
         not plan.validation
         or "checks" not in plan.validation
@@ -374,7 +372,9 @@ def confirm(state, actor, sid, mid, pid, payload):
     with factory.begin() as db:
         if db.get_bind().dialect.name == "sqlite":
             db.execute(
-                update(QueryPlan).where(QueryPlan.slot == slot).values(revision=QueryPlan.revision)
+                sa.update(QueryPlan)
+                .where(QueryPlan.slot == slot)
+                .values(revision=QueryPlan.revision)
             )
         from semantica_agent.modules.projects.models import Project
 
@@ -427,27 +427,23 @@ def check_session_deletion(db, sid, *, cli=False):
     """Serialize against confirmation before cascading the session's plan slots."""
     bound = QueryPlan.mcp_session if cli else QueryPlan.chat_session
     if db.get_bind().dialect.name == "sqlite":
-        db.execute(update(QueryPlan).where(bound == sid).values(revision=QueryPlan.revision))
+        db.execute(sa.update(QueryPlan).where(bound == sid).values(revision=QueryPlan.revision))
     slots = list(
         db.scalars(
-            select(QueryPlan.slot).where(bound == sid).order_by(QueryPlan.slot).with_for_update()
+            sa.select(QueryPlan.slot).where(bound == sid).order_by(QueryPlan.slot).with_for_update()
         )
     )
     if slots and db.scalar(
-        select(Execution.query_exec_id)
-        .where(Execution.slot.in_(slots), Execution.status.in_(("queued", "submitting", "polling")))
+        sa.select(Execution.query_exec_id)
+        .where(Execution.slot.in_(slots), Execution.status.in_(IN_PROGRESS))
         .limit(1)
     ):
-        raise AppError(
-            status_code=409, code="QUERY_IN_PROGRESS", message="取数仍在处理中，请稍后再删除会话"
+        raise AppError.conflict("QUERY_IN_PROGRESS", "取数仍在处理中，请稍后再删除会话")
+    files = db.execute(
+        sa.select(Execution.query_exec_id, Execution.result_manifest).where(
+            Execution.slot.in_(slots), Execution.result_manifest.is_not(None)
         )
-    files = list(
-        db.execute(
-            select(Execution.query_exec_id, Execution.result_manifest).where(
-                Execution.slot.in_(slots), Execution.result_manifest.is_not(None)
-            )
-        ).all()
-    )
+    ).all()
     for key, manifest in files:
         schedule_removal(db, key, manifest)
     return [manifest["token"] for _, manifest in files]

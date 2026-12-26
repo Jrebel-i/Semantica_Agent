@@ -9,6 +9,7 @@ from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envel
 from semantica_agent.core.request_context import (
     get_request_id,
     get_trace_id,
+    reply,
     resolve_project_scope,
 )
 from semantica_agent.modules.iam.dependencies import require_platform_session
@@ -32,17 +33,15 @@ router = APIRouter(tags=["system"])
 
 
 def _readiness_response(request: Request) -> JSONResponse:
-    settings = request.app.state.settings
-    engine = request.app.state.engine
-    expected_head = request.app.state.expected_migration_head
-    readiness = check_readiness(engine, expected_head, settings.database_url)
-    request_id = get_request_id(request)
-    trace_id = get_trace_id(request)
+    state = request.app.state
+    readiness = check_readiness(
+        state.engine, state.expected_migration_head, state.settings.database_url
+    )
     envelope = make_envelope(
         code="OK" if readiness.ready else "SERVICE_NOT_READY",
         message="ready" if readiness.ready else readiness.detail,
-        request_id=request_id,
-        trace_id=trace_id,
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
         data=readiness.model_dump(mode="json"),
     )
     return JSONResponse(
@@ -51,18 +50,10 @@ def _readiness_response(request: Request) -> JSONResponse:
     )
 
 
-@router.get("/healthz", response_model=ApiEnvelope[HealthData])
+@router.get("/healthz")
 def healthz(request: Request) -> ApiEnvelope[HealthData]:
     """Liveness probe: remains 200 OK even while database dependencies recover."""
-    settings = request.app.state.settings
-    data = get_health_info(settings)
-    return make_envelope(
-        code="OK",
-        message="alive",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, get_health_info(request.app.state.settings), "alive")
 
 
 @router.get("/readyz", response_model=ApiEnvelope[ReadinessData])
@@ -77,24 +68,15 @@ def system_readiness(request: Request) -> JSONResponse:
     return _readiness_response(request)
 
 
-@router.get("/api/v1/system/version", response_model=ApiEnvelope[VersionData])
+@router.get("/api/v1/system/version")
 def system_version(request: Request) -> ApiEnvelope[VersionData]:
     """Return backend build identity, migration head, and web bundle alignment."""
-    settings = request.app.state.settings
-    expected_head = request.app.state.expected_migration_head
-    data = get_version_info(settings, expected_head)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    state = request.app.state
+    return reply(request, get_version_info(state.settings, state.expected_migration_head))
 
 
 @router.get(
     "/api/v1/system/events",
-    response_model=ApiEnvelope[PaginatedData[SystemEventItem]],
     dependencies=[Depends(require_platform_session)],
 )
 def get_system_events(
@@ -115,18 +97,11 @@ def get_system_events(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
 @router.get(
     "/api/v1/system/events/{event_id}",
-    response_model=ApiEnvelope[SystemEventItem],
     dependencies=[Depends(require_platform_session)],
 )
 def get_system_event_detail(
@@ -141,19 +116,12 @@ def get_system_event_detail(
         event_id,
         project_id=resolved_project,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
 @router.post(
     "/api/v1/system/events",
     status_code=201,
-    response_model=ApiEnvelope[SystemEventItem],
     dependencies=[Depends(require_platform_session)],
 )
 def post_system_event(
@@ -168,16 +136,7 @@ def post_system_event(
         require_active_for_write=True,
         allow_unregistered=True,
     )
-    request_id = get_request_id(request)
     data = create_system_event(
-        request.app.state.engine,
-        payload,
-        request_id=request_id,
+        request.app.state.engine, payload, request_id=get_request_id(request)
     )
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "created")

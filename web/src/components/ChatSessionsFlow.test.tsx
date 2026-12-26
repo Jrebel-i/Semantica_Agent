@@ -1,30 +1,12 @@
+import { deferredResponse } from '../test/httpFixtures';
+import { ensureAskSettings, askControl, askButton, askText, goPersonalSettings, goModelSettings } from '../test/askSettings';
 import {draftPng, pngItem} from './chatFixtures';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import {useChatRuns} from './useChatRuns';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
-async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
-  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
-    await user.click(await screen.findByRole('button', { name: '问数设置' }));
-  }
-}
-async function askControl(user: ReturnType<typeof userEvent.setup>, label: string) {
-  await ensureAskSettings(user);
-  return screen.getByLabelText(label);
-}
-async function askButton(user: ReturnType<typeof userEvent.setup>, testId: string) {
-  await ensureAskSettings(user);
-  return screen.getByTestId(testId);
-}
-async function askText(user: ReturnType<typeof userEvent.setup>, matcher: RegExp) {
-  await ensureAskSettings(user);
-  return screen.getByText(matcher);
-}
-async function goPersonalSettings(user: ReturnType<typeof userEvent.setup>) {
-  await ensureAskSettings(user);
-  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '个人设置' }));
-}
 async function openSessionFilter(user: ReturnType<typeof userEvent.setup>) {
   if (!screen.queryByLabelText('搜索会话')) {
     await user.click(await screen.findByRole('button', { name: '筛选会话' }));
@@ -34,11 +16,6 @@ async function askAction(user: ReturnType<typeof userEvent.setup>, name: string)
   await ensureAskSettings(user);
   return within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('button', { name });
 }
-async function goModelSettings(user: ReturnType<typeof userEvent.setup>) {
-  await ensureAskSettings(user);
-  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '模型偏好' }));
-}
-
 
 const root = '/api/v1/chat/sessions';
 const project = { project_id: 'kb_gamma', name: '知识丙', type: 'knowledge_only', status: 'active' };
@@ -181,7 +158,7 @@ it.each(['/settings','/governance'])('reads only history on %s with a saved runn
 it('stops the running subscription when leaving ask, then revalidates on return', async () => {
   const user = start(url => url.pathname === root ? ok(page) : url.pathname.endsWith('/events')
     ? stream([], true) : ok({ ...item, runs: [active] }));
-  await user.click(await screen.findByRole('button', { name: '口径' }));
+  await user.click(await sessionButton());
   const streams = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/events?'));
   await waitFor(() => expect(streams()).toHaveLength(1));
   const signal = streams()[0][1]?.signal;
@@ -205,8 +182,7 @@ it('blocks a same-project share history transition until draft loss is confirmed
 
 it.each(['POST','PATCH','DELETE'])('holds %s pending until history reconciliation and requires verification', async method => {
   let writes = 0;
-  let resolve!: (res: Response) => void;
-  const history = new Promise<Response>(done => { resolve = done; });
+  const { promise: history, resolve } = deferredResponse();
   const user = start((url, verb) => {
     if (verb === method) {
       writes++;
@@ -219,7 +195,7 @@ it.each(['POST','PATCH','DELETE'])('holds %s pending until history reconciliatio
     await user.type(await askControl(user, '会话名称'), '口径');
     await user.type(await screen.findByLabelText('问数草稿'), '仍可修订');
   } else {
-    await user.click(await screen.findByRole('button', { name: '口径' }));
+    await user.click(await sessionButton());
     await user.click(await screen.findByRole('button', { name: method === 'PATCH' ? '改名' : '删除' }));
     if (method === 'PATCH') await user.type(screen.getByLabelText('新名称'), '甲');
   }
@@ -250,7 +226,7 @@ it('returns to a new conversation when a lost delete is confirmed by the session
     if (url.pathname === root) return ok(deletes ? { items: [], total: 0 } : page);
     return deletes ? new Response(JSON.stringify({ code: 'CHAT_SESSION_NOT_FOUND' }), { status: 404 }) : ok(item);
   });
-  await user.click(await screen.findByRole('button', { name: '口径' }));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button', { name: '删除' }));
   await user.click(screen.getByRole('button', { name: '确认永久删除' }));
   expect(await screen.findByText(/原会话已不存在/)).toHaveTextContent('delete_req');
@@ -326,7 +302,7 @@ it('restores preferences, isolates drafts, renames, archives, restores and confi
   await user.type(screen.getByLabelText('搜索会话'), '成本');
   expect(await screen.findByText('没有匹配的会话')).toBeVisible();
   await user.clear(screen.getByLabelText('搜索会话'));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByRole('heading',{name:'口径'})).toBeVisible();
   expect(screen.getByLabelText('问数模型')).toHaveValue('vision');
   expect(screen.getByLabelText('思考档位')).toHaveValue('high');
@@ -334,7 +310,7 @@ it('restores preferences, isolates drafts, renames, archives, restores and confi
   await user.type(screen.getByLabelText('问数草稿'), '一');
   await user.click(screen.getByRole('link',{name:'新建问数'}));
   expect(screen.getByLabelText('问数草稿')).toHaveValue('未建草稿');
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await waitFor(()=>expect(screen.getByLabelText('问数草稿')).toHaveValue('一'));
   await user.click(screen.getByRole('button',{name:'改名'}));
   await user.type(screen.getByLabelText('新名称'), '甲');
@@ -353,15 +329,14 @@ it('restores preferences, isolates drafts, renames, archives, restores and confi
 });
 
 it('drops late session details after a project switch and uses the warehouse default', async () => {
-  let complete!: (response:Response) => void;
-  const delayed = new Promise<Response>(resolve=>{complete=resolve;});
+  const { promise: delayed, resolve: complete } = deferredResponse();
   const user = start((url) => {
     if (url.pathname !== root) return delayed;
     const items = url.searchParams.get('project_id')==='kb_gamma' ? [item] : [];
     return ok({items, total:items.length, total_pages:items.length});
   });
   await user.type(await screen.findByLabelText('问数草稿'), '知识草稿');
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(screen.getByText('正在处理会话…')).toBeVisible();
   await user.click(screen.getByTestId('header-project-context'));
   await user.click(screen.getByTestId('project-option-dw_alpha'));
@@ -376,8 +351,7 @@ it('drops late session details after a project switch and uses the warehouse def
 it('reloads the selected session without persisting a draft or silently replacing an unavailable model', async () => {
   const existing = { ...item, model_id: 'removed' };
   const user = start(url => url.pathname === root ? ok({items:[existing],total_pages:1,total:1}) : ok(existing));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'), '未发送');
   user.unmount();
   render(<App />);
@@ -413,8 +387,7 @@ it('keeps the saved default thinking level and requires a new choice after capab
     if (method === 'PATCH') return ok({ ...item, thinking_level: 'low' });
     return url.pathname === root ? ok({ items: [initial], total: 1 }) : ok(initial);
   });
-  await user.click(await screen.findByRole('button', { name: '口径' }));
-  await screen.findByRole('heading', { name: '口径' });
+  await openSession(user);
   await user.selectOptions(screen.getByLabelText('问数模型'), 'vision');
   await user.type(screen.getByLabelText('问数草稿'), '草稿');
   await user.upload(screen.getByLabelText('添加图片'), draftPng());
@@ -449,10 +422,21 @@ const evidence = [
 const active = {run_id:'r1', message_id:'m1', content:'净销售额怎么算', status:'running', events:evidence};
 const page = {items:[item],total_pages:1,total:1};
 
+function startWithSessionList(chat: Handler, context?: Handler) {
+  return start((url, method, body) => url.pathname === root ? ok(page) : chat(url, method, body), context);
+}
+
+const sessionButton = () => screen.findByRole('button', { name: '口径' });
+
+async function openSession(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await sessionButton());
+  await screen.findByRole('heading', { name: '口径' });
+}
+
 it('restores a collapsed tool trace and opens only the cited release alongside the question', async () => {
   const completed = {...active,status:'completed',events:[...evidence,frame(5,'run.completed')]};
   const user = start(url => ok(url.pathname===root ? page : {...item,runs:[completed]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('根据审定指标')).toBeVisible();
   expect(screen.getByText('联合命中两条证据')).not.toBeVisible();
   await user.click(screen.getByText(/运行过程/));
@@ -487,8 +471,7 @@ function stream(events:ReturnType<typeof frame>[], hold=false) {
 it('sends once, resumes Chinese after a disconnect, ignores duplicate and late frames', async () => {
   const writes:unknown[] = [];
   const cursors:string[] = [];
-  const user = start((url,method,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,method,body)=>{
     if (url.pathname.endsWith('/messages') && method==='POST') {
       writes.push(body);
       return stream(evidence);
@@ -500,8 +483,7 @@ it('sends once, resumes Chinese after a disconnect, ignores duplicate and late f
     }
     return ok({...item,runs:[]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),active.content);
   await user.dblClick(screen.getByRole('button',{name:'发送问题'}));
   expect(await screen.findByText('根据审定指标计算。')).toBeVisible();
@@ -516,8 +498,7 @@ it('reloads the persisted cursor at a gap, then stops that run and rejects furth
   const cursors:string[] = [];
   const stops:unknown[] = [];
   const extra = frame(5,'message.delta',{delta:'继续'});
-  const user = start((url,method,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,method,body)=>{
     if (url.pathname.endsWith('/stop') && method==='POST') {
       stops.push(body);
       return ok({...active,status:'cancelled',events:[...evidence,extra,frame(6,'run.cancelled'),
@@ -530,7 +511,7 @@ it('reloads the persisted cursor at a gap, then stops that run and rejects furth
     reads++;
     return ok({...item,runs:[reads===1 ? active : {...active,events:[...evidence,extra]}]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('根据审定指标继续')).toBeVisible();
   await user.click(screen.getByRole('button',{name:'停止生成'}));
   expect(await screen.findByText('已停止生成')).toBeVisible();
@@ -541,14 +522,12 @@ it('reloads the persisted cursor at a gap, then stops that run and rejects furth
 });
 
 it.each(['http','event'])('clears visible evidence and blocks sending on revocation via %s',async mode=>{
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
-  const user = start(url=>{
-    if (url.pathname===root) return ok(page);
+  const { promise: wait, resolve: finish } = deferredResponse();
+  const user = startWithSessionList(url=>{
     if (url.pathname.endsWith('/events')) return wait;
     return ok({...item,runs:[active]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:/查看引用/}));
   await act(async ()=>finish(mode==='http' ? new Response('',{status:403}) :
     stream([frame(5,'run.failed',{code:'ACCESS_REVOKED'})])));
@@ -580,8 +559,7 @@ it('creates the session on send and retries a lost acknowledgement with the same
 
 it('can stop while the pod starts before the first frame',async ()=>{
   const stops:unknown[] = [];
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/messages')) {
       const response = stream([],true);
       response.headers.set('X-Chat-Run-Id','r1');
@@ -594,8 +572,7 @@ it('can stop while the pod starts before the first frame',async ()=>{
     }
     return ok(item);
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),active.content);
   await user.click(screen.getByRole('button',{name:'发送问题'}));
   await user.click(await screen.findByRole('button',{name:'停止生成'}));
@@ -604,14 +581,13 @@ it('can stop while the pod starts before the first frame',async ()=>{
 });
 
 it('cancels the subscription on project switch and ignores a delayed replay',async ()=>{
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: wait, resolve: finish } = deferredResponse();
   const user = start(url=>{
     if (url.pathname===root) return ok(url.searchParams.get('project_id')===project.project_id?page:{items:[],total:0});
     if (url.pathname.endsWith('/events')) return wait;
     return ok({...item,runs:[active]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('根据审定指标');
   const replay = vi.mocked(fetch).mock.calls.find(([url])=>String(url).includes('/events?'));
   expect(replay?.[1]?.signal?.aborted).toBe(false);
@@ -625,8 +601,7 @@ it('cancels the subscription on project switch and ignores a delayed replay',asy
 
 it('reuses the lost request id when the user explicitly retries an unacknowledged send',async ()=>{
   const ids:string[] = [];
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/messages')) {
       ids.push((body as {client_request_id:string}).client_request_id);
       if (ids.length<=3) throw new Error('offline');
@@ -634,8 +609,7 @@ it('reuses the lost request id when the user explicitly retries an unacknowledge
     }
     return ok(item);
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),active.content);
   await user.click(screen.getByRole('button',{name:'发送问题'}));
   await screen.findByText(/连接中断/);
@@ -652,7 +626,7 @@ it('keeps repeated questions tied to their own releases and distinguishes retrie
     frame(3,'run.failed',{code:'RETRIEVAL_FAILED'}),
   ].map(e=>({...e,data:{...e.data,run_id:'r2',message_id:'m2'}}))};
   const user = start(url=>ok(url.pathname===root ? page : {...item,runs:[first,next]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('知识检索失败，请稍后重试。')).toBeVisible();
   expect(screen.getAllByText(active.content)).toHaveLength(2);
   await user.click(screen.getAllByText(/运行过程/)[1]);
@@ -666,7 +640,7 @@ it('keeps repeated questions tied to their own releases and distinguishes retrie
 it('allows another question after reauthorization despite a past revoked run',async ()=>{
   const prior = {...active,status:'failed',events:[...evidence,frame(5,'run.failed',{code:'ACCESS_REVOKED'})]};
   const user = start(url=>ok(url.pathname===root ? page : {...item,runs:[prior]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('本轮已中断，请重新提问。')).toBeVisible();
   await user.type(screen.getByLabelText('问数草稿'),'重新提问');
   expect(screen.getByRole('button',{name:'发送问题'})).toBeEnabled();
@@ -698,8 +672,7 @@ it('creates a session before uploading a draft and deletes just that attachment'
 const mySkill = {skill_id:'my_skill',name:'周报',version:3,enabled:true};
 it('restores pending files and only sends enabled personal skills and attachment ids once', async ()=>{
   const posts:Record<string,unknown>[] = [];
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/messages')) {
       posts.push(body as Record<string,unknown>);
       const context = posts.length===1?{attachments:[note],skills:[{...mySkill,version:3}]}:{};
@@ -708,7 +681,7 @@ it('restores pending files and only sends enabled personal skills and attachment
     return ok(item);
   },url=>url.pathname.endsWith('/me/skills')?
     ok({items:[mySkill,{...mySkill,skill_id:'disabled',name:'已停用技能',enabled:false}]}):ok({items:[note]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('note.txt')).toBeVisible();
   expect(screen.queryByText('已停用技能')).toBeNull();
   await user.click(await askText(user, /本轮个人技能/));
@@ -739,22 +712,19 @@ it.each([
     if (method==='POST') uploads++;
     return ok({items:url.pathname.endsWith('/me/skills')?[]:items});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.upload(screen.getByLabelText('添加附件'),new File([new Uint8Array(size)],'data.txt'));
   expect(screen.getByText(message)).toBeVisible();
   expect(uploads).toBe(0);
 });
 
 it('hides pending file names and cancels attachment edits when access is revoked',async ()=>{
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
-  const user = start(url=>{
-    if (url.pathname===root) return ok(page);
+  const { promise: wait, resolve: finish } = deferredResponse();
+  const user = startWithSessionList(url=>{
     if (url.pathname.endsWith('/events')) return wait;
     return ok({...item,runs:[active]});
   },url=>ok({items:url.pathname.endsWith('/me/skills')?[]:[note]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('note.txt')).toBeVisible();
   await act(async ()=>finish(new Response('',{status:403})));
   expect(await screen.findByText('已无权访问此会话。')).toBeVisible();
@@ -763,13 +733,11 @@ it('hides pending file names and cancels attachment edits when access is revoked
 });
 
 it('rejects late attachment results across projects without reusing the pending file',async ()=>{
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: wait, resolve: finish } = deferredResponse();
   const user = start(url=>ok(url.pathname===root?
     url.searchParams.get('project_id')===project.project_id?page:{items:[],total:0}:item),
     (_,method)=>method==='POST'?wait:ok({items:[]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.upload(screen.getByLabelText('添加附件'),new File(['说明'],'note.txt'));
   const upload = vi.mocked(fetch).mock.calls.find(([,init])=>init?.body instanceof FormData);
   expect(upload?.[1]?.signal?.aborted).toBe(false);
@@ -787,8 +755,7 @@ it('fails closed on a rejected attachment listing and restores only after an aut
     if (url.pathname.endsWith('/me/skills')) return ok({items:[]});
     return ++reads===1?new Response('other.txt',{status:500}):ok({items:[note]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),'查看说明');
   expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
   expect(screen.queryByText('other.txt')).toBeNull();
@@ -798,14 +765,13 @@ it('fails closed on a rejected attachment listing and restores only after an aut
 });
 
 it.each(['CHAT_SKILL_NOT_FOUND','CHAT_ATTACHMENT_NOT_FOUND'])('allows correcting stale context after %s without losing the question', async code=>{
-  const user = start(url=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList(url=>{
     if (url.pathname.endsWith('/messages')) {
       return new Response(JSON.stringify({code,message:'sensitive',request_id:'req_denied'}),{status:404});
     }
     return ok(item);
   },url=>ok({items:url.pathname.endsWith('/me/skills')?[mySkill]:[note]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('note.txt');
   await user.click(await askText(user, /本轮个人技能/));
   await user.click(screen.getByRole('checkbox',{name:/周报/}));
@@ -840,8 +806,7 @@ it('does not expose or submit malformed file metadata after restoring a session'
   const user = start(url=>ok(url.pathname===root?page:item),url=>ok({
     items:url.pathname.endsWith('/me/skills')?[]:[{...note,filename:'bad.txt',size_bytes:262145}],
   }));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),'测试');
   expect(screen.queryByText('bad.txt')).toBeNull();
   expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
@@ -857,7 +822,7 @@ it('allows removal of an unsent attachment even after unbinding the model creden
     }
     return ok({items:url.pathname.endsWith('/me/skills')?[]:[note]});
   },false);
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'移除 note.txt'}));
   expect(removals).toEqual([root+'/s1/attachments/att_note']);
   expect(screen.queryByText('note.txt')).toBeNull();
@@ -867,8 +832,7 @@ it('allows removal of an unsent attachment even after unbinding the model creden
 it('pins the selected skill version and reloads choices on a concurrent update',async ()=>{
   let version = 3;
   const posts:unknown[] = [];
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/messages')) {
       posts.push(body);
       version = 4;
@@ -876,8 +840,7 @@ it('pins the selected skill version and reloads choices on a concurrent update',
     }
     return ok(item);
   },url=>ok({items:url.pathname.endsWith('/me/skills')?[{...mySkill,version}]:[]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.click(await askText(user, /本轮个人技能/));
   await user.click(screen.getByRole('checkbox',{name:/周报 v3/}));
   await user.type(screen.getByLabelText('问数草稿'),'问题');
@@ -889,11 +852,9 @@ it('pins the selected skill version and reloads choices on a concurrent update',
 });
 
 it.each([true,false])('reconciles a send interrupted by switching sessions by request id (committed: %s)',async committed=>{
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: wait, resolve: finish } = deferredResponse();
   const posts:Record<string,unknown>[] = [];
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/messages')) {
       posts.push(body as Record<string,unknown>);
       if (posts.length===1) return wait;
@@ -904,8 +865,7 @@ it.each([true,false])('reconciles a send interrupted by switching sessions by re
     return ok({...item,runs:posts.length?[previous]:[]});
   },url=>ok({items:url.pathname.endsWith('/me/skills')?[mySkill]:[]}));
   const open = async ()=>{
-    await user.click(await screen.findByRole('button',{name:'口径'}));
-    await screen.findByRole('heading',{name:'口径'});
+    await openSession(user);
   };
   await open();
   await user.click(await askText(user, /本轮个人技能/));
@@ -930,8 +890,7 @@ it.each([true,false])('reconciles a send interrupted by switching sessions by re
 
 it('does not discard edits made after a lost acknowledgement when the old request appears in history',async ()=>{
   let requestId = '';
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/messages')) {
       requestId = (body as {client_request_id:string}).client_request_id;
       throw new Error('lost');
@@ -939,14 +898,13 @@ it('does not discard edits made after a lost acknowledgement when the old reques
     return ok({...item,runs:requestId?[{...active,status:'completed',client_request_id:requestId,
       events:[...evidence,frame(5,'run.completed')]}]:[]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),active.content);
   await user.click(screen.getByRole('button',{name:'发送问题'}));
   await screen.findByText(/连接中断/);
   await user.type(screen.getByLabelText('问数草稿'),'新草稿');
   await user.click(screen.getByRole('link',{name:'新建问数'}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('根据审定指标');
   expect(screen.getByLabelText('问数草稿')).toHaveValue(active.content+'新草稿');
 });
@@ -964,8 +922,7 @@ const previewData = {question_summary:shared.question_summary,answer_summary:sha
 it('previews a server summary and submits only the bound turn, digest and expiry',async ()=>{
   const writes:unknown[] = [];
   const previews:unknown[] = [];
-  const user = start((url,method,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,method,body)=>{
     if (url.pathname.endsWith('/share-preview')) {
       previews.push([url.search,method,body]);
       return ok(previewData);
@@ -973,7 +930,7 @@ it('previews a server summary and submits only the bound turn, digest and expiry
     if (method==='PATCH') writes.push(body);
     return ok({...item,runs:[completed],shares:writes.length?[shared]:[]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'分享本轮摘要'}));
   expect(screen.queryByLabelText('问题摘要')).toBeNull();
   expect(screen.queryByLabelText('回答摘要')).toBeNull();
@@ -1006,8 +963,7 @@ it.each(['','/governance'])('pins another row without selecting it on %s',async 
     return ok(item);
   },undefined,true,route);
   if (!route) {
-    await user.click(await screen.findByRole('button',{name:'口径'}));
-    await screen.findByRole('heading',{name:'口径'});
+    await openSession(user);
     await user.type(screen.getByLabelText('问数草稿'),'保留草稿');
   }
   for (const label of ['置顶','取消置顶']) {
@@ -1032,7 +988,7 @@ it('reads another session for sharing and archives it without interrupting my SS
     }
     return ok({...item,runs:[active]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('根据审定指标');
   const signal = vi.mocked(fetch).mock.calls.find(([path])=>String(path).includes('/events?'))?.[1]?.signal;
   await user.click(screen.getByRole('button',{name:'另一会话的会话操作'}));
@@ -1051,10 +1007,8 @@ it.each(['s1','s2'])('cross-page deletion only cancels the matching late selecti
   const key='chat-selection:'+JSON.stringify(['u1','login','kb_gamma',true]);
   sessionStorage.setItem(key,saved);
   const other={...item,session_id:'s2',title:'保留会话'};
-  let finishDelete!:(response:Response)=>void;
-  let finishRead!:(response:Response)=>void;
-  const deletion=new Promise<Response>(resolve=>{finishDelete=resolve;});
-  const read=new Promise<Response>(resolve=>{finishRead=resolve;});
+  const { promise: deletion, resolve: finishDelete } = deferredResponse();
+  const { promise: read, resolve: finishRead } = deferredResponse();
   let deleted=false;
   const user=start((url,method)=>{
     if(url.pathname===root) return ok({...page,items:deleted?[other]:[item,other]});
@@ -1081,17 +1035,15 @@ it.each(['s1','s2'])('cross-page deletion only cancels the matching late selecti
 });
 
 it.each([true,false])('cross-page archive reconciles a paused run when return happens first=%s',async returnFirst=>{
-  let finish!:(response:Response)=>void;
-  const patch=new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: patch, resolve: finish } = deferredResponse();
   const archived={...item,lifecycle:'archived',runs:[]};
   let done=false;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((url,method)=>{
     if(url.pathname.endsWith('/events')) return stream([],true);
     if(method==='PATCH') return patch;
     return ok(done?archived:{...item,runs:[active]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('停止生成');
   await goPersonalSettings(user);
   await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
@@ -1127,8 +1079,7 @@ it.each(['置顶','取消置顶','归档'])('rejects unchanged row readback afte
 
 it('keeps an uncertain rename editable until readback confirms the requested title',async()=>{
   let writes=0;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((_url,method)=>{
     if(method==='PATCH') {writes++;return new Response('',{status:504});}
     return ok(writes===1?item:{...item,title:'口径乙'});
   });
@@ -1148,7 +1099,7 @@ it('opens the latest turn from the header and restores focus to its evidence but
   const latest = {...completed,content:'最新一轮问题',message_id:'m2',run_id:'r2',
     events:completed.events.map(e=>({...e,data:{...e.data,message_id:'m2',run_id:'r2'}}))};
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[completed,latest]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   const button=await screen.findByRole('button',{name:'查看依据',pressed:false});
   expect(screen.queryByRole('button',{name:/查政策|看定义|核依据/})).toBeNull();
   await user.click(button);
@@ -1169,7 +1120,7 @@ it('opens the latest turn from the header and restores focus to its evidence but
 it('shows desktop evidence alongside the chat, switching to a trapped drawer at 1120px',async ()=>{
   vi.stubGlobal('innerWidth',1121);
   const user = start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   const trigger = await screen.findByRole('button',{name:/查看引用/});
   await user.click(trigger);
   expect(screen.getByRole('complementary',{name:'本轮引用'})).toHaveTextContent('release-old');
@@ -1186,7 +1137,7 @@ it('shows desktop evidence alongside the chat, switching to a trapped drawer at 
 it('focuses desktop evidence, respects the top modal and restores focus on window Escape',async()=>{
   vi.stubGlobal('innerWidth',1440);
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   const trigger=await screen.findByRole('button',{name:/查看引用/});
   await user.click(trigger);
   const heading=screen.getByRole('heading',{name:'本轮引用'});
@@ -1206,7 +1157,7 @@ it('renders the historical citation display name alongside its immutable ref and
     {id:'bad',zone:'C',release_id:'release-old',ref:'metric:bad',display_name:{},excerpt:'非法引用'},
   ]}})};
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[history]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:/查看引用/}));
   const drawer=screen.getByRole('dialog');
   for(const text of ['历史指标名','metric:old','old.yaml · old']) expect(drawer).toHaveTextContent(text);
@@ -1216,10 +1167,8 @@ it('renders the historical citation display name alongside its immutable ref and
 it('defaults to the newest turn and discards its delayed preview after switching',async ()=>{
   const latest = {...completed,message_id:'m2',run_id:'r2',events:completed.events.map(e=>({...e,data:{...e.data,message_id:'m2',run_id:'r2'}}))};
   const seen:string[] = [];
-  let finish!:(response:Response)=>void;
-  const delayed = new Promise<Response>(resolve=>{finish=resolve;});
-  const user = start((url,_,body)=>{
-    if (url.pathname===root) return ok(page);
+  const { promise: delayed, resolve: finish } = deferredResponse();
+  const user = startWithSessionList((url,_,body)=>{
     if (url.pathname.endsWith('/share-preview')) {
       const mid = (body as {message_id:string}).message_id;
       seen.push(mid);
@@ -1227,7 +1176,7 @@ it('defaults to the newest turn and discards its delayed preview after switching
     }
     return ok({...item,runs:[completed,latest]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'分享'}));
   expect(await screen.findByLabelText('选择分享轮次')).toHaveValue('m2');
   expect(screen.queryByText('生成并复制链接')).toBeNull();
@@ -1249,8 +1198,7 @@ it('renames, archives, restores and deletes an inactive row without replacing th
     if (method==='DELETE') { const removed = other;other=null;return ok(removed); }
     return ok(other={...other!,...body as object});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.type(screen.getByLabelText('问数草稿'),'继续编辑');
   async function menu(name:string,action:string) {
     await user.click(await screen.findByRole('button',{name:name+'的会话操作'}));
@@ -1280,8 +1228,7 @@ it('archives the selected row into read-only history and returns to new chat on 
     if(method==='DELETE') removed=true;
     return ok(current);
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
   await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByText('归档'));
   expect(await screen.findByText(/已归档，只能查看/)).toBeVisible();
@@ -1301,7 +1248,7 @@ it('keeps unsafe turns out of the share form and never substitutes private text'
     if (method==='POST') return new Response(JSON.stringify({code:'CHAT_SHARE_UNSAFE'}),{status:422});
     return ok(url.pathname===root?page:{...item,runs:[completed]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'分享本轮摘要'}));
   await screen.findByText(/本轮没有可安全分享/);
   const modal=screen.getByRole('dialog');
@@ -1314,8 +1261,7 @@ it('keeps unsafe turns out of the share form and never substitutes private text'
 it.each(['concurrent','uncertain','stale','clipboard'])('handles %s during link creation',async mode=>{
   let previews = 0;
   let writes = 0;
-  const user = start((url,method)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,method)=>{
     if (url.pathname.endsWith('/share-preview')) return ok({...previewData,preview_digest:String(++previews)});
     if (method==='PATCH') {
       writes++;
@@ -1325,7 +1271,7 @@ it.each(['concurrent','uncertain','stale','clipboard'])('handles %s during link 
     return ok({...item,runs:[completed],shares:!writes?[]:mode==='concurrent'?[shared,{...shared,share_id:'other'}]:[shared]});
   });
   const copy = vi.spyOn(navigator.clipboard,'writeText').mockRejectedValue(new Error('denied'));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'分享'}));
   await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
   if (mode==='stale') {
@@ -1358,7 +1304,7 @@ it('copies only a scoped workbench URL and revokes the selected share',async ()=
     if (url.pathname===root) return ok(page);
     return ok({...item,shares:[shared,stale,{...shared,project_id:'dw_alpha',question_summary:'别的项目'}]});
   },undefined,true,'?project_id=dw_alpha&other=no');
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'管理链接'}));
   await user.click(await screen.findByRole('button',{name:'复制分享链接'}));
   expect(await navigator.clipboard.readText()).toBe(window.location.origin+'/p/kb_gamma?share=share-1');
@@ -1442,8 +1388,7 @@ it.each([{project_id:'dw_alpha'},{share_id:'other'},{expires_at:'bad-time'},{exp
   });
 
 it('aborts a shared read when changing project and never forwards its query to the next project',async ()=>{
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: wait, resolve: finish } = deferredResponse();
   const urls:URL[] = [];
   const user = start(url=>{
     urls.push(url);
@@ -1466,7 +1411,7 @@ it('aborts a shared read when changing project and never forwards its query to t
 it('does not expose a share action for a failed or stopped run',async ()=>{
   const failed = {...active,status:'failed',events:[...evidence,frame(5,'run.failed')]};
   const user = start(url=>ok(url.pathname===root?page:{...item,runs:[failed]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('根据审定指标');
   expect(screen.queryByRole('button',{name:'分享本轮摘要'})).toBeNull();
 });
@@ -1491,8 +1436,7 @@ it('bounds the display time during a stalled authorization refresh and ignores i
   vi.useFakeTimers();
   try {
     let reads = 0;
-    let finish!:(response:Response)=>void;
-    const wait = new Promise<Response>(resolve=>{finish=resolve;});
+    const { promise: wait, resolve: finish } = deferredResponse();
     await act(async ()=>{start(()=>++reads===1?ok(shared):wait,undefined,true,'?share=share-1');});
     expect(screen.getByText(shared.answer_summary)).toBeVisible();
     await act(async ()=>{await vi.advanceTimersByTimeAsync(26000);});
@@ -1530,8 +1474,7 @@ it.each(['row','header'])('manages archived links without preview or creation fr
 
 it.each(['lost','wrong-scope','offline','malformed','network'])('rechecks uncertain revocation and prevents stale copies on %s',async mode=>{
   let reads=0;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((_url,method)=>{
     if(method==='DELETE') {
       if (mode==='malformed') return ok({...shared,share_id:'other'});
       if (mode==='network') throw new Error('network');
@@ -1543,7 +1486,7 @@ it.each(['lost','wrong-scope','offline','malformed','network'])('rechecks uncert
     if(reads===2 && ['offline','malformed','network'].includes(mode)) throw new Error('offline');
     return ok({...item,shares:[]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'管理链接'}));
   await user.click(await screen.findByText('撤销分享'));
   await user.click(screen.getByText('确认撤销'));
@@ -1559,12 +1502,11 @@ it.each(['lost','wrong-scope','offline','malformed','network'])('rechecks uncert
 
 it('retries a failed turn preview in compose even with existing links',async()=>{
   let previews=0;
-  const user=start(url=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList(url=>{
     if(url.pathname.endsWith('/share-preview')) return ++previews===1?new Response('',{status:503}):ok(previewData);
     return ok({...item,shares:[shared],runs:[completed]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByText('分享本轮摘要'));
   await user.click(await screen.findByText('重新读取'));
   expect(await screen.findByText('生成并复制链接')).toBeEnabled();
@@ -1576,8 +1518,7 @@ it.each([200,404])('moves focus after confirmed revocation and reports uncertain
     if (method==='DELETE') return status===200?ok(shared):new Response('',{status});
     return ok(url.pathname===root?page:{...item,shares:[shared,{...shared,share_id:'second'}]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
-  await screen.findByRole('heading',{name:'口径'});
+  await openSession(user);
   await user.click(await screen.findByRole('button',{name:'管理链接'}));
   await user.click(screen.getAllByRole('button',{name:'撤销分享'})[0]);
   await user.click(screen.getByRole('button',{name:'确认撤销'}));
@@ -1591,8 +1532,7 @@ it.each([200,404])('moves focus after confirmed revocation and reports uncertain
 
 it('keeps a hidden snapshot masked until foreground authorization succeeds again',async ()=>{
   let reads = 0;
-  let finish!:(response:Response)=>void;
-  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: wait, resolve: finish } = deferredResponse();
   const hidden = vi.spyOn(document,'hidden','get').mockReturnValue(false);
   try {
     start(()=>++reads===1?ok(shared):wait,undefined,true,'?share=share-1');
@@ -1613,15 +1553,14 @@ it('keeps a hidden snapshot masked until foreground authorization succeeds again
 
 it('submits only the correction and a cited target against its own completed message',async ()=>{
   const writes:unknown[] = [];
-  const user = start((url,method,body)=>{
-    if (url.pathname===root) return ok(page);
+  const user = startWithSessionList((url,method,body)=>{
     if (method==='POST') {
       writes.push([url.pathname+url.search,body]);
       return ok({item_id:'fix_01',channel:'correction',auto_draft_triggered:false});
     }
     return ok({...item,runs:[completed]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'就地提纠错'}));
   expect(screen.getByRole('button',{name:'提交纠错'})).toBeDisabled();
   expect(screen.queryByRole('option',{name:/policy.md/})).toBeNull();
@@ -1643,7 +1582,7 @@ it('restores a reported gap without creating a second record or exposing tool pa
     if (method!=='GET') writes.push(method);
     return ok(url.pathname===root?page:{...item,runs:[run]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText(/知识缺口 GAP-24/)).toBeVisible();
   expect(screen.getByText('净出票量因依赖字段缺失已隔离')).toBeVisible();
   expect(screen.queryByText(/原始出票张数/)).toBeNull();
@@ -1658,7 +1597,7 @@ it('keeps correction fields on validation failure and does not assume a target',
     writes.push(body);
     return new Response('',{status:422});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByRole('button',{name:'就地提纠错'}));
   await user.type(screen.getByLabelText('纠错原因'),'原定义不准确');
   await user.type(screen.getByLabelText('期望定义'),'排除退票');
@@ -1698,7 +1637,7 @@ it.each(['hitl.clarification','gap.reported','run.failed','run.cancelled'])('blo
   const events=[...evidence,frame(5,event,{gap_id:'g1'})];
   if(status==='completed') events.push(frame(6,'run.completed'));
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[{...active,status,events}]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('根据审定指标');
   expect(screen.queryByRole('button',{name:'点赞收录工单'})).toBeNull();
 });
@@ -1711,7 +1650,7 @@ it.each([true,false])('only offers collection for resolved non-evaluation turns 
     if(method==='POST') return new Response('',{status:422});
     return ok(url.pathname===root?page:{...item,runs:[run]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByText('根据审定指标');
   if(evaluation) expect(screen.queryByText('点赞收录工单')).toBeNull();
   else{
@@ -1776,7 +1715,7 @@ it('blocks creation and sending while the previously saved runner is absent from
     if(method!=='GET') writes.push(body);
     return ok(url.pathname===root?page:item);
   },undefined,true,'',multiRunnerPool.slice(1));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText('运行器已停用，请重选')).toBeInTheDocument();
   await user.type(screen.getByLabelText('问数草稿'),'销售额');
   expect(screen.getByText('发送问题')).toBeDisabled();
@@ -1850,7 +1789,7 @@ it('previews and replaces clarification plans before resuming once, preserving p
       frame(8,'message.delta',{delta:'根据主飞口径回答'}),frame(9,'run.completed')]);
     return new Response('',{status:404});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.type(await screen.findByLabelText('问数草稿'),'承运人');
   await user.click(screen.getByText('发送问题'));
   expect(await screen.findByText('请选择承运人口径')).toBeVisible();
@@ -1879,10 +1818,8 @@ it('previews and replaces clarification plans before resuming once, preserving p
 
 it('loads only personal CLI clarifications on demand and resolves a version once',async()=>{
   const requests:unknown[]=[];
-  let finish!:(response:Response)=>void;
-  const pending=new Promise<Response>(resolve=>{finish=resolve;});
-  const user=start((url,method,body)=>{
-    if(url.pathname===root) return ok(page);
+  const { promise: pending, resolve: finish } = deferredResponse();
+  const user=startWithSessionList((url,method,body)=>{
     requests.push([url.pathname+url.search,method,body]);
     if(method==='GET') return ok([{...clarification,selected_option_key:null}]);
     return pending;
@@ -1906,8 +1843,7 @@ it('loads only personal CLI clarifications on demand and resolves a version once
 
 it('removes stale CLI choices on conflict and retries against a fresh snapshot',async()=>{
   let conflict=false;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((_url,method)=>{
     if(method==='GET') return ok(conflict?[]:[clarification]);
     conflict=true;
     return new Response('',{status:409});
@@ -1923,13 +1859,12 @@ it('removes stale CLI choices on conflict and retries against a fresh snapshot',
 it.each(['planned','clarifying'])('reopens and stops a %s turn without reposting or following the stream',async status=>{
   const requests:string[]=[];
   const events=status==='planned'?[...paused,proposal(1,'ticket','仅按出票解释')]:paused;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((url,method)=>{
     requests.push(method+' '+url.pathname);
     if(method==='POST') return ok({...active,status:'cancelled',events:[...events,frame(events.length+1,'run.cancelled')]});
     return ok({...item,runs:[{...active,status,events}]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByText(clarification.question)).toBeVisible();
   expect(screen.getByText('查看引用（2）')).toBeVisible();
   if(status==='planned'){
@@ -1947,8 +1882,7 @@ it.each(['planned','clarifying'])('reopens and stops a %s turn without reposting
 it('discards stale confirmation on conflict and waits for explicit confirmation of the new plan',async()=>{
   const writes:unknown[]=[];
   const plans=[proposal(1,'ticket','旧方案'),proposal(2,'flight','新方案')];
-  const user=start((url,method,body)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((url,method,body)=>{
     if(method==='POST'){
       writes.push([url.pathname,body]);
       return new Response('',{status:409});
@@ -1956,7 +1890,7 @@ it('discards stale confirmation on conflict and waits for explicit confirmation 
     const events=[...paused,...plans.slice(0,writes.length+1)];
     return ok({...item,runs:[{...active,status:'planned',events}]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByText('继续回答'));
   expect(await screen.findByText('新方案')).toBeVisible();
   expect(screen.queryByText('旧方案')).toBeNull();
@@ -1970,21 +1904,20 @@ it('blocks options without A or C evidence in the pinned release',async()=>{
     frame(4,'tool.result',{call_id:'b',citations:[{id:'cite-b',zone:'B',ref:'table:b',release_id:'release-old',excerpt:'表'}]}),
     frame(5,'hitl.clarification',{...clarification,options})];
   const user=start(url=>ok(url.pathname===root?page:{...item,runs:[{...active,status:'clarifying',events}]}));
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   expect(await screen.findByRole('button',{name:/出票承运人/})).toBeDisabled();
   expect(screen.getByRole('button',{name:/主飞承运人/})).toBeDisabled();
 });
 
 it('replays an already resumed clarification without reusing the confirmation for another turn',async()=>{
   const writes:string[]=[];
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((url,method)=>{
     if(method==='GET') return ok({...item,runs:[]});
     writes.push(url.pathname);
     return stream([...paused,proposal(1,'flight','按主飞回答'),frame(6,'clarification.resumed',{clarification_id:'clar1',revision:1}),
       frame(7,'message.delta',{delta:'已恢复的回答'}),frame(8,'run.completed')]);
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.type(await screen.findByLabelText('问数草稿'),'恢复请求');
   await user.click(screen.getByText('发送问题'));
   expect(await screen.findByText('已恢复的回答')).toBeVisible();
@@ -1995,13 +1928,12 @@ it('replays an already resumed clarification without reusing the confirmation fo
 });
 
 it('drops a delayed clarification response after entering a new session',async()=>{
-  let finish!:(response:Response)=>void;
-  const waiting=new Promise<Response>(resolve=>{finish=resolve;});
+  const { promise: waiting, resolve: finish } = deferredResponse();
   const user=start((url,method)=>{
     if(method==='POST') return waiting;
     return ok(url.pathname===root?page:{...item,runs:[{...active,status:'clarifying',events:paused}]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(await screen.findByText('主飞承运人'));
   await user.click(screen.getByRole('link',{name:'新建问数'}));
   await act(async()=>finish(stream([...paused,proposal(1,'flight','属于旧会话的方案')])));
@@ -2025,7 +1957,7 @@ it('restores independent choices and evidence for identical questions without re
     if(method!=='GET') writes.push(method);
     return ok(url.pathname===root?page:{...item,runs});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   const turns=await screen.findAllByRole('article');
   expect(turns).toHaveLength(2);
   expect(turns[0]).toHaveTextContent('本轮方案 · 出票承运人');
@@ -2036,8 +1968,7 @@ it('restores independent choices and evidence for identical questions without re
 });
 
 it('clears CLI options when access is revoked on submission',async()=>{
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((_url,method)=>{
     return method==='GET'?ok([clarification]):new Response('',{status:403});
   });
   await user.click(await askText(user, /处理 CLI 澄清/));
@@ -2049,8 +1980,7 @@ it('clears CLI options when access is revoked on submission',async()=>{
 
 it('keeps CLI evidence visible after selection and replaces only the current revision',async()=>{
   const writes:unknown[]=[];
-  const user=start((url,method,body)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((_url,method,body)=>{
     if(method==='GET') return ok([{...clarification,revision:3,selected_option_key:'ticket'}]);
     writes.push(body);
     return ok({...clarification,revision:4,selected_option_key:'flight'});
@@ -2159,7 +2089,7 @@ it('settles busy state when archive reconciliation GET fails so archived session
     if(url.pathname.endsWith('/events')) return new Promise<Response>(()=>{});
     return ok({...item,runs:[active]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await screen.findByRole('button',{name:'停止生成'});
   await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
   await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByRole('button',{name:'归档'}));
@@ -2170,8 +2100,7 @@ it('settles busy state when archive reconciliation GET fails so archived session
 it('blocks duplicate share creation across dialog reopen after uncertain failure until readback succeeds',async()=>{
   let reads=0;
   let patches=0;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((url,method)=>{
     if(url.pathname.endsWith('/share-preview')) return ok(previewData);
     if(method==='PATCH'){ patches++; return new Response('',{status:504}); }
     reads++;
@@ -2179,7 +2108,7 @@ it('blocks duplicate share creation across dialog reopen after uncertain failure
     if(reads===2) return new Response('',{status:503});
     return ok({...item,runs:[completed],shares:[shared]});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   const header = document.querySelector('header')!;
   await user.click(within(header).getByRole('button',{name:'分享'}));
   await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
@@ -2200,13 +2129,12 @@ it.each(['resolve','reject'] as const)('preserves delayed clipboard %s feedback 
     settle=()=>res(); fail=rej;
   }));
   try {
-    const user=start((url,method)=>{
-      if(url.pathname===root) return ok(page);
+    const user=startWithSessionList((url,method)=>{
       if(url.pathname.endsWith('/share-preview')) return ok(previewData);
       if(method==='PATCH') return ok({...item,shares:[shared]});
       return ok({...item,runs:[completed]});
     });
-    await user.click(await screen.findByRole('button',{name:'口径'}));
+    await user.click(await sessionButton());
     await user.click(within(document.querySelector('header')!).getByRole('button',{name:'分享'}));
     await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
     await screen.findByLabelText('分享链接');
@@ -2225,14 +2153,13 @@ it.each(['resolve','reject'] as const)('preserves delayed clipboard %s feedback 
 
 it('clears cached share links immediately when revocation readback is forbidden',async()=>{
   let reads=0;
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((_url,method)=>{
     if(method==='DELETE') return new Response('',{status:504});
     reads++;
     if(reads===1) return ok({...item,shares:[shared,{...shared,share_id:'share-2'}]});
     return new Response(JSON.stringify({code:'FORBIDDEN',message:'无权访问'}),{status:403,headers:{'Content-Type':'application/json'}});
   });
-  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await sessionButton());
   await user.click(within(document.querySelector('header')!).getByRole('button',{name:'管理链接'}));
   await user.click(screen.getAllByRole('button',{name:'撤销分享'})[0]);
   await user.click(screen.getByRole('button',{name:'确认撤销'}));
@@ -2246,8 +2173,7 @@ it('clears cached share links immediately when revocation readback is forbidden'
 it('retains duplicate protection when uncertain creation readback omits shares and clears sidebar dialog on forbidden creation',async()=>{
   let reads=0;
   let mode:'incomplete'|'forbidden'='incomplete';
-  const user=start((url,method)=>{
-    if(url.pathname===root) return ok(page);
+  const user=startWithSessionList((url,method)=>{
     if(url.pathname.endsWith('/share-preview')) return ok(previewData);
     if(method==='PATCH') return new Response('',{status:504});
     reads++;
@@ -2279,4 +2205,82 @@ it('retains duplicate protection when uncertain creation readback omits shares a
   expect(await screen.findByText('无权访问该会话的分享链接。')).toBeVisible();
   expect(screen.queryByLabelText('分享链接')).toBeNull();
   expect(screen.queryByText(shared.answer_summary)).toBeNull();
+});
+
+function controlledEvents() {
+  let controller!:ReadableStreamDefaultController<Uint8Array>;
+  const response=new Response(new ReadableStream({start(c){controller=c}}),{headers:{'Content-Type':'text/event-stream'}});
+  async function send(...frames:ReturnType<typeof frame>[]) {
+    const bytes=new TextEncoder().encode(frames.map(f=>'event: '+f.event+'\ndata: '+JSON.stringify(f.data)+'\n\n').join(''));
+    await act(async()=>{controller.enqueue(bytes)});
+  }
+  return {response,send,end:()=>act(async()=>{controller.close()})};
+}
+
+it('publishes every checked prefix without a mounted transcript',async()=>{
+  const events=controlledEvents();
+  vi.stubGlobal('fetch',vi.fn(async()=>events.response));
+  function Harness(){
+    const runs=useChatRuns('kb_gamma',()=>{});
+    return <button onClick={()=>runs.load('s1',[{...active,status:'running',is_evaluation:false}])}>
+      {runs.active?.answer || '加载'}
+    </button>;
+  }
+  render(<Harness/>);
+  fireEvent.click(screen.getByText('加载'));
+  for(let i=1;i<=4;i++){
+    await events.send(frame(i+4,'message.delta',{delta:'文'}));
+    expect(screen.getByText('根据审定指标'+'文'.repeat(i))).toBeVisible();
+  }
+});
+
+it.each(['reconnect','stop','revoked','gap','interrupted'])('preserves confirmed text and the cursor at %s after individual deltas',async mode=>{
+  const cursors:string[]=[];
+  const extra=[frame(5,'message.delta',{delta:'跨'}),frame(6,'message.delta',{delta:'帧'})];
+  let events!:ReturnType<typeof controlledEvents>;
+  let reads=0;
+  const user=startWithSessionList(url=>{
+    if(url.pathname.endsWith('/events')){
+      cursors.push(url.searchParams.get('after')!);
+      events=controlledEvents();
+      return events.response;
+    }
+    if(url.pathname.endsWith('/stop')) {
+      return ok({...active,status:'cancelled',events:[...evidence,...extra,frame(7,'run.cancelled')]});
+    }
+    return ok({...item,runs:[++reads===1?active:{...active,events:[
+      ...evidence,...extra,frame(7,'message.delta',{delta:'补全'}),
+    ]}]});
+  });
+  await user.click(await sessionButton());
+  await waitFor(()=>expect(cursors).toEqual(['4']));
+  await events.send(extra[0]);
+  expect(screen.getByText('根据审定指标跨')).toBeVisible();
+  await events.send(extra[0],extra[1]);
+  expect(screen.getByText('根据审定指标跨帧')).toBeVisible();
+  if(mode==='stop'){
+    await user.click(screen.getByRole('button',{name:'停止生成'}));
+    expect(await screen.findByText('已停止生成')).toBeVisible();
+  }else if(mode==='revoked'){
+    await user.click(screen.getByRole('button',{name:/查看引用/}));
+    await events.send(frame(7,'run.failed',{code:'ACCESS_REVOKED'}));
+    expect(await screen.findByText('已无权访问此会话。')).toBeVisible();
+    expect(screen.queryByText(/根据审定指标/)).toBeNull();
+    expect(screen.queryByText(active.content)).toBeNull();
+    return;
+  }else if(mode==='interrupted'){
+    await events.send(frame(7,'run.failed',{code:'RUN_INTERRUPTED'}));
+    expect(await screen.findByText('本轮已中断，请重新提问。')).toBeVisible();
+  }else{
+    if(mode==='gap') await events.send(frame(8,'message.delta',{delta:'缺帧'}));
+    else await events.end();
+    const cursor=mode==='gap'?7:6;
+    await waitFor(()=>expect(cursors).toEqual(['4',String(cursor)]));
+    await events.send(extra[1],frame(cursor+1,'message.delta',{delta:'。'}),frame(cursor+2,'run.completed'),
+      frame(cursor+3,'message.delta',{delta:'迟到'}));
+    expect(screen.getByText(mode==='gap'?'根据审定指标跨帧补全。':'根据审定指标跨帧。')).toBeVisible();
+    expect(screen.queryByText('正在生成…')).toBeNull();
+    return;
+  }
+  expect(screen.getByText('根据审定指标跨帧')).toBeVisible();
 });

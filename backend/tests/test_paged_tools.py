@@ -188,15 +188,18 @@ def test_scan_resumes_without_dropping_same_line_hits(kb, monkeypatch):
     from semantica_agent.modules.distillation import page_rows
 
     client, settings = kb
-    publish_version(client, settings, "起点重复重复重复")
+    publish_version(client, settings, "起点" + "重复" * 5)
     params = scope(client)
     monkeypatch.setattr(page_rows, "SCAN_UNITS", 1)
     first = read(params, GREP, query="重复")
     assert first["items"] == [] and first["has_more"]
-    hits = list(pages(params, GREP, query="重复"))
-    assert len(hits) == 3 and {hit["line"] for hit in hits} == {2}
-    assert [r["offset"] - hits[0]["offset"] for r in hits] == [0, 2, 4]
-    monkeypatch.setattr(page_rows, "SCAN_UNITS", 128)
+    # #80. A page may stop scanning at any match or run out of bytes first.
+    for units in (1, 2, 3, 128):
+        monkeypatch.setattr(page_rows, "SCAN_UNITS", units)
+        for budget in (455, LIMITS[GREP]):
+            hits = list(pages(params, GREP, query="重复", remaining=budget))
+            assert {hit["line"] for hit in hits} == {2}
+            assert [r["offset"] - hits[0]["offset"] for r in hits] == list(range(0, 10, 2))
     monkeypatch.setattr(page_rows, "SCAN_SECONDS", 0)
     assert read(params, GREP, query="没有匹配")["has_more"]
 
@@ -247,7 +250,8 @@ def test_long_entity_preserves_entire_fqn(warehouse, monkeypatch):
     monkeypatch.setattr(test_build_sources, "_air_docs", lambda: docs)
     test_build_sources.prepare_warehouse(warehouse)
     params = scope(warehouse[0], "proj_dw")
-    pieces = pages(params, BUNDLE, query="metric:air__net_sales_amt", reserved=455)
-    parts = [r["text"] for r in pieces if r.get("field") == "description"]
-    assert len(parts) > 1 and json.loads("".join(parts)) == value
-    assert any(fqn in part for part in parts)
+    for budget in (455, 456, 512, 640, 1024):
+        pieces = pages(params, BUNDLE, query="metric:air__net_sales_amt", reserved=budget)
+        parts = [r["text"] for r in pieces if r.get("field") == "description"]
+        assert len(parts) > 1 and json.loads("".join(parts)) == value
+        assert sum(part.count(fqn) for part in parts) == 1

@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -309,52 +310,39 @@ def test_single_wave_packing_uses_actual_repair_stage_name(monkeypatch):
 
 
 def sample_weighted(write_counts, *, extra_texts=None):
-    lines = []
-    line_no = 1
-    comp_lines = []
-    for i, w in enumerate(write_counts):
+    lines, groups = [], []
+    for i, count in enumerate(write_counts):
         pad = extra_texts[i] if extra_texts else ""
-        start = line_no
-        for j in range(w):
-            lines.append(
-                dict(
-                    line_no=line_no,
-                    section_id=f"s{i}",
-                    text=f"c{i}_m{j}_{pad}" if pad else f"c{i}_m{j}",
-                )
-            )
-            line_no += 1
-        comp_lines.append((start, line_no - 1))
+        claims = []
+        for j in range(count):
+            line_no = len(lines) + 1
+            text = f"c{i}_m{j}_{pad}" if pad else f"c{i}_m{j}"
+            lines.append(dict(line_no=line_no, section_id=f"s{i}", text=text))
+            claims.append(claim(text, line_no))
+        groups.append(claims)
     spans = group_spans(Piece(lines, []), 1)
     index = EvidenceIndex(spans)
     original = materialize_extract_v3(
         Stage1ExtractWireV3(
             sources=[
-                dict(
-                    source_id=spans[i].source_id,
-                    claims=[
-                        claim(
-                            f"c{i}_m{j}_{extra_texts[i]}"
-                            if extra_texts and extra_texts[i]
-                            else f"c{i}_m{j}",
-                            start + j,
-                        )
-                        for j in range(end - start + 1)
-                    ],
-                )
-                for i, (start, end) in enumerate(comp_lines)
+                dict(source_id=spans[i].source_id, claims=claims) for i, claims in enumerate(groups)
             ]
         ),
         version_id="v",
         spans=spans,
         evidence=index,
     )
-    by_source = {
-        spans[i].source_id: [
-            m for m in original.mentions if spans[i].contains(m.start_line, m.end_line)
-        ]
-        for i in range(len(write_counts))
-    }
+    # Only spans covering the first line can contain this mention. Keep all
+    # candidates so even overlapping spans get their own containment check.
+    owners = defaultdict(list)
+    for span in spans:
+        for line in range(span.start_line, span.end_line + 1):
+            owners[line].append(span)
+    by_source = {span.source_id: [] for span in spans}
+    for mention in original.mentions:
+        for span in owners[mention.start_line]:
+            if span.contains(mention.start_line, mention.end_line):
+                by_source[span.source_id].append(mention.mention_id)
     base = repair.digest(original.model_dump())
     targets = tuple(
         repair.RepairTarget(
@@ -362,7 +350,7 @@ def sample_weighted(write_counts, *, extra_texts=None):
             spans[i].source_id,
             ("UNSUPPORTED_CLAIM",),
             (),
-            tuple(m.mention_id for m in by_source[spans[i].source_id]),
+            tuple(by_source[spans[i].source_id]),
             (),
             (),
             (repair.resolved(spans[i], spans[i]),),
@@ -386,28 +374,58 @@ def sample_weighted(write_counts, *, extra_texts=None):
     return spans, index, original, plan, components
 
 
-def _serialized_pair_bytes(runner, plan, original, spans, index, pair_components, stage_name):
-    pair_payload, _ = repair.repair_request(pair_components, original, index)
-    keys = {s["id"] for s in pair_payload["sources"]}
-    owned = [s for s in spans if s.source_id in keys]
-    node = migration.RequestNode(
-        "repair",
-        policy().primary.role,
-        f"1:{stage_name}",
-        "",
-        1,
-        tuple(s.interval() for s in owned),
-        repair.digest([plan.identity(), pair_payload]),
-        0,
-    )
-    params, _, _ = migration._request(
-        policy().primary,
-        "repair",
-        runner.repair_payload(pair_payload),
-        execution=node.execution_meta(""),
-        patch_schema=migration.KnowledgeRepairWireV3,
-    )
-    return len(migration.serialize_semantic_request(**params))
+class _WeightedRepair:
+    def __init__(self, sample, budget):
+        self.spans, self.index, self.original, self.plan, self.components = sample
+        checkpoints = SimpleNamespace(
+            limits={"stage1_max_repair_calls_per_piece": budget}, digest=""
+        )
+        self.runner = migration.Runner(checkpoints, None, policy(), "v", number=1)
+        self.runner.evidence = self.index
+
+    def request_bytes(self, stage, *indices):
+        selected = [self.components[i] for i in indices]
+        payload, _ = repair.repair_request(selected, self.original, self.index)
+        keys = {s["id"] for s in payload["sources"]}
+        node = migration.RequestNode(
+            "repair",
+            policy().primary.role,
+            f"1:{stage}",
+            "",
+            1,
+            tuple(s.interval() for s in self.spans if s.source_id in keys),
+            repair.digest([self.plan.identity(), payload]),
+            0,
+        )
+        params, _, _ = migration._request(
+            policy().primary,
+            "repair",
+            self.runner.repair_payload(payload),
+            execution=node.execution_meta(""),
+            patch_schema=migration.KnowledgeRepairWireV3,
+        )
+        return len(migration.serialize_semantic_request(**params))
+
+    def run(self, monkeypatch, *, component_ids=False):
+        waves = []
+
+        def dispatch(model, stage, request, *args, **kwargs):
+            targets = request[0]["payload"]["targets"]
+            waves.append([t["component_id"] for t in targets] if component_ids else len(targets))
+
+        monkeypatch.setattr(self.runner, "invoke", dispatch)
+        self.runner.execute_repair_plan(
+            self.plan, self.components, self.original, self.spans, "knowledge_only"
+        )
+        return waves
+
+
+def _limit_input(monkeypatch, base_check, limit):
+    def check(self, request):
+        window = self.output + self.margin + limit
+        return base_check(self.model_copy(update=dict(window=window)), request)
+
+    monkeypatch.setattr(type(BUDGET), "check", check)
 
 
 def test_exact_complexity_packing_and_closed_audit_diagnostics(monkeypatch):
@@ -422,66 +440,20 @@ def test_exact_complexity_packing_and_closed_audit_diagnostics(monkeypatch):
         ([10, 6, 6, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3], None, 4, 4),
         ([6, 5] + [4] * 4 + [3] * 10 + [2, 1], ["a" * i for i in range(18)], 4, 4),
     ):
-        spans, index, original, plan, components = sample_weighted(
-            write_counts, extra_texts=extra_texts
-        )
-        runner = migration.Runner(
-            SimpleNamespace(limits={"stage1_max_repair_calls_per_piece": budget}, digest=""),
-            None,
-            policy(),
-            "v",
-            number=1,
-        )
-        runner.evidence = index
-        waves = []
-        monkeypatch.setattr(
-            runner,
-            "invoke",
-            lambda m, s, req, *a, out=waves, **kw: out.append(len(req[0]["payload"]["targets"])),
-        )
-        runner.execute_repair_plan(plan, components, original, spans, "knowledge_only")
+        sample = sample_weighted(write_counts, extra_texts=extra_texts)
+        waves = _WeightedRepair(sample, budget).run(monkeypatch)
         assert len(waves) == expected_waves and sum(waves) == len(write_counts)
 
-    spans_hb, index_hb, original_hb, plan_hb, comps_hb = sample_weighted(
-        [10, 10, 10, 10],
-        extra_texts=["A" * 40, "B" * 20, "C" * 20, ""],
-    )
-    runner_hb = migration.Runner(
-        SimpleNamespace(limits={"stage1_max_repair_calls_per_piece": 2}, digest=""),
-        None,
-        policy(),
-        "v",
-        number=1,
-    )
-    runner_hb.evidence = index_hb
-    ad_bytes = _serialized_pair_bytes(
-        runner_hb, plan_hb, original_hb, spans_hb, index_hb, [comps_hb[0], comps_hb[3]], "repair_w1"
-    )
-    bc_bytes = _serialized_pair_bytes(
-        runner_hb, plan_hb, original_hb, spans_hb, index_hb, [comps_hb[1], comps_hb[2]], "repair_w2"
-    )
-    ab_bytes = _serialized_pair_bytes(
-        runner_hb, plan_hb, original_hb, spans_hb, index_hb, [comps_hb[0], comps_hb[1]], "repair_w1"
-    )
+    sample = sample_weighted([10, 10, 10, 10], extra_texts=["A" * 40, "B" * 20, "C" * 20, ""])
+    case = _WeightedRepair(sample, 2)
+    ad_bytes = case.request_bytes("repair_w1", 0, 3)
+    bc_bytes = case.request_bytes("repair_w2", 1, 2)
+    ab_bytes = case.request_bytes("repair_w1", 0, 1)
     exact_hb_limit = max(ad_bytes, bc_bytes)
     assert ab_bytes > exact_hb_limit
     base_check = type(BUDGET).check
-    monkeypatch.setattr(
-        type(BUDGET),
-        "check",
-        lambda self, req: base_check(
-            self.model_copy(update=dict(window=self.output + self.margin + exact_hb_limit)), req
-        ),
-    )
-    waves_hb = []
-    monkeypatch.setattr(
-        runner_hb,
-        "invoke",
-        lambda m, s, req, *a, **kw: waves_hb.append(
-            [t["component_id"] for t in req[0]["payload"]["targets"]]
-        ),
-    )
-    runner_hb.execute_repair_plan(plan_hb, comps_hb, original_hb, spans_hb, "knowledge_only")
+    _limit_input(monkeypatch, base_check, exact_hb_limit)
+    waves_hb = case.run(monkeypatch, component_ids=True)
     assert waves_hb == [["0", "3"], ["1", "2"]]
 
     for writes, pair_indices, stage_name, expected_idx, budget in (
@@ -491,38 +463,10 @@ def test_exact_complexity_packing_and_closed_audit_diagnostics(monkeypatch):
         ([8, 12] * 2 + [11] * 6 + [10, 11] * 4 + [11] * 8, (10, 12), "repair_w9", 8, 23),
     ):
         monkeypatch.setattr(type(BUDGET), "check", base_check)
-        spans_w, index_w, original_w, plan_w, comps_w = sample_weighted(writes)
-        runner_w = migration.Runner(
-            SimpleNamespace(limits={"stage1_max_repair_calls_per_piece": budget}, digest=""),
-            None,
-            policy(),
-            "v",
-            number=1,
-        )
-        runner_w.evidence = index_w
-        exact_pair_bytes = _serialized_pair_bytes(
-            runner_w,
-            plan_w,
-            original_w,
-            spans_w,
-            index_w,
-            [comps_w[pair_indices[0]], comps_w[pair_indices[1]]],
-            stage_name,
-        )
-        monkeypatch.setattr(
-            type(BUDGET),
-            "check",
-            lambda self, req, limit=exact_pair_bytes: base_check(
-                self.model_copy(update=dict(window=self.output + self.margin + limit)), req
-            ),
-        )
-        waves_w = []
-        monkeypatch.setattr(
-            runner_w,
-            "invoke",
-            lambda m, s, req, *a, out=waves_w, **kw: out.append(len(req[0]["payload"]["targets"])),
-        )
-        runner_w.execute_repair_plan(plan_w, comps_w, original_w, spans_w, "knowledge_only")
+        case = _WeightedRepair(sample_weighted(writes), budget)
+        exact_pair_bytes = case.request_bytes(stage_name, *pair_indices)
+        _limit_input(monkeypatch, base_check, exact_pair_bytes)
+        waves_w = case.run(monkeypatch)
         assert len(waves_w) == budget and waves_w[expected_idx] == 2
 
     lengths_24 = [
@@ -551,41 +495,12 @@ def test_exact_complexity_packing_and_closed_audit_diagnostics(monkeypatch):
         134,
         156,
     ]
-    spans24, index24, original24, plan24, comps24 = sample_weighted(
-        [4] * 24, extra_texts=["a" * n for n in lengths_24]
-    )
-    runner24 = migration.Runner(
-        SimpleNamespace(limits={"stage1_max_repair_calls_per_piece": 6}, digest=""),
-        None,
-        policy(),
-        "v",
-        number=1,
-    )
-    runner24.evidence = index24
+    sample = sample_weighted([4] * 24, extra_texts=["a" * n for n in lengths_24])
+    case = _WeightedRepair(sample, 6)
     monkeypatch.setattr(type(BUDGET), "check", base_check)
-    limit24 = _serialized_pair_bytes(
-        runner24,
-        plan24,
-        original24,
-        spans24,
-        index24,
-        [comps24[10], comps24[11], comps24[17], comps24[18]],
-        "repair_w3",
-    )
-    monkeypatch.setattr(
-        type(BUDGET),
-        "check",
-        lambda self, req, limit=limit24: base_check(
-            self.model_copy(update=dict(window=self.output + self.margin + limit)), req
-        ),
-    )
-    waves24 = []
-    monkeypatch.setattr(
-        runner24,
-        "invoke",
-        lambda m, s, req, *a, out=waves24, **kw: out.append(len(req[0]["payload"]["targets"])),
-    )
-    runner24.execute_repair_plan(plan24, comps24, original24, spans24, "knowledge_only")
+    limit24 = case.request_bytes("repair_w3", 10, 11, 17, 18)
+    _limit_input(monkeypatch, base_check, limit24)
+    waves24 = case.run(monkeypatch)
     assert len(waves24) == 6 and sum(waves24) == 24
 
     for writes, extra, pair_a, pair_b, stage_a, budget, deltas in (
@@ -611,51 +526,13 @@ def test_exact_complexity_packing_and_closed_audit_diagnostics(monkeypatch):
         ),
     ):
         monkeypatch.setattr(type(BUDGET), "check", base_check)
-        spans_m, index_m, original_m, plan_m, comps_m = sample_weighted(writes, extra_texts=extra)
-        runner_m = migration.Runner(
-            SimpleNamespace(limits={"stage1_max_repair_calls_per_piece": budget}, digest=""),
-            None,
-            policy(),
-            "v",
-            number=1,
-        )
-        runner_m.evidence = index_m
-        lim_a = _serialized_pair_bytes(
-            runner_m,
-            plan_m,
-            original_m,
-            spans_m,
-            index_m,
-            [comps_m[pair_a[0]], comps_m[pair_a[1]]],
-            stage_a,
-        )
-        lim_b = _serialized_pair_bytes(
-            runner_m,
-            plan_m,
-            original_m,
-            spans_m,
-            index_m,
-            [comps_m[pair_b[0]], comps_m[pair_b[1]]],
-            stage_a,
-        )
+        case = _WeightedRepair(sample_weighted(writes, extra_texts=extra), budget)
+        lim_a = case.request_bytes(stage_a, *pair_a)
+        lim_b = case.request_bytes(stage_a, *pair_b)
         for delta in deltas:
             lim = max(lim_a, lim_b) + delta
-            monkeypatch.setattr(
-                type(BUDGET),
-                "check",
-                lambda self, req, limit=lim: base_check(
-                    self.model_copy(update=dict(window=self.output + self.margin + limit)), req
-                ),
-            )
-            waves_m = []
-            monkeypatch.setattr(
-                runner_m,
-                "invoke",
-                lambda m, s, req, *a, out=waves_m, **kw: out.append(
-                    len(req[0]["payload"]["targets"])
-                ),
-            )
-            runner_m.execute_repair_plan(plan_m, comps_m, original_m, spans_m, "knowledge_only")
+            _limit_input(monkeypatch, base_check, lim)
+            waves_m = case.run(monkeypatch)
             assert len(waves_m) == budget and sum(waves_m) == len(writes)
 
     for writes_r, budget_r in (
@@ -663,22 +540,7 @@ def test_exact_complexity_packing_and_closed_audit_diagnostics(monkeypatch):
         ([9] * 22 + [12, 5, 10, 3, 3, 3], 13),
     ):
         monkeypatch.setattr(type(BUDGET), "check", base_check)
-        spans_r, index_r, original_r, plan_r, comps_r = sample_weighted(writes_r)
-        runner_r = migration.Runner(
-            SimpleNamespace(limits={"stage1_max_repair_calls_per_piece": budget_r}, digest=""),
-            None,
-            policy(),
-            "v",
-            number=1,
-        )
-        runner_r.evidence = index_r
-        waves_r = []
-        monkeypatch.setattr(
-            runner_r,
-            "invoke",
-            lambda m, s, req, *a, out=waves_r, **kw: out.append(len(req[0]["payload"]["targets"])),
-        )
-        runner_r.execute_repair_plan(plan_r, comps_r, original_r, spans_r, "knowledge_only")
+        waves_r = _WeightedRepair(sample_weighted(writes_r), budget_r).run(monkeypatch)
         assert len(waves_r) == budget_r and sum(waves_r) == len(writes_r)
 
     for msg, expected in (

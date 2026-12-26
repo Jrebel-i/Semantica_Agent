@@ -23,6 +23,17 @@ def physical_scope(question):
     return None
 
 
+def turn_scope(plan):
+    """A Web or evaluation plan belongs to one message at a specific release."""
+    return (
+        ChatRun.session_id == plan.chat_session,
+        ChatRun.message_id == plan.message_id,
+        ChatRun.project_id == plan.project_id,
+        ChatRun.user_id == plan.user_id,
+        ChatRun.release_id == plan.release_id,
+    )
+
+
 def purpose(db, plan):
     from .cli_plans import rollback_marker
 
@@ -43,15 +54,7 @@ def purpose(db, plan):
                 return None
             scope, origin = physical
     else:
-        run = db.scalar(
-            select(ChatRun).where(
-                ChatRun.session_id == plan.chat_session,
-                ChatRun.message_id == plan.message_id,
-                ChatRun.project_id == plan.project_id,
-                ChatRun.user_id == plan.user_id,
-                ChatRun.release_id == plan.release_id,
-            )
-        )
+        run = db.scalar(select(ChatRun).where(*turn_scope(plan)))
         if not run:
             return None
         if run.clarification:

@@ -9,7 +9,7 @@ import yaml
 from native_adp_helpers import JOBS, MODEL, ONTOLOGY, REVIEW, ZONE, build_release, data, prepare
 from sqlalchemy import select
 from test_document_migration import _FakeDualModelClient
-from test_document_snapshots import confirm, stage
+from test_document_snapshots import confirm, put_migration_models, stage
 from test_native_adp import member, preview
 from test_native_scenarios_pending import ADP, GMV, PROFIT, files, tree
 from test_zone_b_publication import warehouse as warehouse
@@ -39,19 +39,7 @@ def topic(text=BODY, operation="create", path=PATH):
 def sources(warehouse):
     client = warehouse[0]
     client.app.state.zone_a_migration_client = _FakeDualModelClient()
-    data(
-        client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                base_url="https://litellm-gateway.internal.corp/v1",
-                api_key=secrets.token_urlsafe(30),
-                secret_action="replace",
-                default_distill_model="qwen-plus",
-                default_verify_model="qwen-max",
-                expected_version=1,
-            ),
-        )
-    )
+    data(put_migration_models(client, api_key=secrets.token_urlsafe(30)))
 
     def upload(name):
         task = confirm(
@@ -341,14 +329,17 @@ def test_closed_refs(ref):
     assert not preview({**raw, PATH: BODY}).valid
 
 
+@pytest.mark.parametrize(
+    "para",
+    ("核对 metadata: 口径字段后再确认。", "请检查 metadata: 字段。", "按业务口径核对 metadata:。"),
+)
 def test_topic_prose_allows_metadata_and_single_draft_no_change_and_empty_delete(
-    warehouse, sources, monkeypatch
+    warehouse, sources, monkeypatch, para
 ):
     from semantica_agent.modules.distillation import usecases as distill_uc
     from semantica_agent.modules.semantics.topics import parse_topic
 
     client = warehouse[0]
-    para = "核对 metadata: 口径字段后再确认。"
     prose = f"# 结算说明\n\n{para}\n"
     parsed = parse_topic(PATH, prose)
     assert parsed["display_name"] == "结算说明"
@@ -389,13 +380,18 @@ def test_topic_prose_allows_metadata_and_single_draft_no_change_and_empty_delete
         ]
         return locked.model_copy(update={"user": user, "authorized_projects": projects})
 
+    path = f"{REVIEW}/items/{proposal['proposal_id']}"
+    replacement = [bind([sources("other_flow")], paragraph=para)]
     with monkeypatch.context() as mp:
         mp.setattr(distill_uc, "lock_revision_actor", revoke_assets)
-        revoked = client.patch(
-            f"{REVIEW}/items/{proposal['proposal_id']}/draft",
-            json=dict(expected_revision=1, topic_bindings=bindings),
-        )
-        assert revoked.status_code == 403
+        for change in (bindings, replacement):
+            revoked = client.patch(
+                path + "/draft", json=dict(expected_revision=1, topic_bindings=change)
+            )
+            assert revoked.status_code == 403
+            current = data(client.get(path))
+            for key in ("current_revision", "files", "evidence_sha256", "impact_summary"):
+                assert current[key] == proposal[key]
 
     commit(client, proposal)
     first_release = build_release(client)

@@ -56,10 +56,9 @@ def actions(phase):
 
 
 def _changed(run):
-    return AppError(
-        status_code=409,
-        code="SYNTHESIS_VERSION_CHANGED",
-        message="执行或操作已变化，请重新核对进度",
+    return AppError.conflict(
+        "SYNTHESIS_VERSION_CHANGED",
+        "执行或操作已变化，请重新核对进度",
         data=dict(version=run.version, phase=run.phase),
     )
 
@@ -85,20 +84,16 @@ def budget_available(db, run):
 
 
 def _exhausted():
-    return AppError(
-        status_code=409, code="SYNTHESIS_BUDGET_EXHAUSTED", message="任务或概念的剩余额度不足"
-    )
+    return AppError.conflict("SYNTHESIS_BUDGET_EXHAUSTED", "任务或概念的剩余额度不足")
 
 
 def project_lock(db, pid, uid, *, locked=False):
     project = db.get(Project, pid, with_for_update=not locked)
-    actor = resolve_job_actor(db, user_id=uid, job_id="synthesis_control")
+    actor = resolve_job_actor(db, user_id=uid, job_id="synthesis_control", project_id=pid)
     for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
         require_permission(actor, permission, project_id=pid)
     if not project or project.status != "active":
-        raise AppError(
-            status_code=409, code="PROJECT_INACTIVE", message="项目不可用，无法更改执行状态"
-        )
+        raise AppError.conflict("PROJECT_INACTIVE", "项目不可用，无法更改执行状态")
 
 
 def _check(db, settings, pid, rid, uid, action, body):
@@ -115,7 +110,7 @@ def _check(db, settings, pid, rid, uid, action, body):
     )
     project_lock(db, pid, uid, locked=run is not None)
     if not run or run.frozen.get("project_id") != pid:
-        raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
+        raise AppError.not_found("SYNTHESIS_RUN_NOT_FOUND", "未找到该执行")
     receipt = db.scalar(
         select(Operation).filter_by(run_id=rid, user_id=uid, key=body.idempotency_key)
     )

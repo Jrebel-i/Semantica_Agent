@@ -8,9 +8,9 @@ from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import get_request_id
+from semantica_agent.core.request_context import get_request_id, reply
 
-from .feedback_router import authorized, reply
+from .feedback_router import authorized
 from .models import DistillationRevision
 from .usecases import (
     DecideProposalRequest,
@@ -68,10 +68,8 @@ def decide_batch(
             if accepted and item.action == "approve":
                 proposal = get_distillation_item(engine, **args)
                 if accepted.intersection(proposal.file_paths):
-                    raise AppError(
-                        status_code=409,
-                        code="BATCH_FILE_CONFLICT",
-                        message="本批另有获批稿修改同一文件，请重新核对",
+                    raise AppError.conflict(
+                        "BATCH_FILE_CONFLICT", "本批另有获批稿修改同一文件，请重新核对"
                     )
             result = decide_distillation_item(
                 engine,
@@ -123,7 +121,7 @@ def initial_draft(db, proposal, current):
         )
     )
     if not rev:
-        raise AppError(status_code=409, code="INITIAL_REVISION_MISSING", message="无法核验初稿")
+        raise AppError.conflict("INITIAL_REVISION_MISSING", "无法核验初稿")
     files, _ = reviewed_files(rev)
     verify_review_evidence(rev)
     return PatchDraftRequest(
@@ -149,10 +147,8 @@ def preserve_requirements(current, pending, conflicts):
     """A draft cannot discard verification work or change what a decision refers to."""
 
     def conflict():
-        raise AppError(
-            status_code=409,
-            code="REVIEW_REQUIREMENT_CHANGED",
-            message="请保留必要核验项和冲突双方的原始依据，逐项填写裁决理由",
+        raise AppError.conflict(
+            "REVIEW_REQUIREMENT_CHANGED", "请保留必要核验项和冲突双方的原始依据，逐项填写裁决理由"
         )
 
     requirements = {p["item_id"]: p for p in pending}

@@ -292,3 +292,42 @@ def test_evaluation_rechecks_project_permission_and_candidate_expiry(pair):
     assert expired.value.code == "QUERY_PLAN_STALE"
     with factory() as db:
         assert not db.scalar(select(Execution))
+
+
+@pytest.mark.parametrize("operation", ["replay", "compare"])
+def test_pair_replay_and_comparison_require_matching_execution_identity(pair, operation):
+    """#68. Both saved executions must still belong to their frozen plans."""
+    import secrets
+
+    from test_chat_sessions import data
+    from test_query_sample import KEY
+
+    from semantica_agent.modules.evaluation import run_queries
+    from semantica_agent.modules.query.execution import Execution
+
+    client, factory, run, gold = pair
+    state = client.app.state
+    data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+    token = run_queries.prepare(state, run, gold)["token"]
+
+    def replay():
+        with factory.begin() as db:
+            return run_queries.confirm(state, db, run.user_id, run.run_id, token)
+
+    ids = replay()
+    for key in ids:
+        for field in ("version", "release_id", "user_id", "project_id", "validation"):
+            with factory.begin() as db:
+                row = db.get(Execution, key)
+                original = getattr(row, field)
+                setattr(row, field, {} if field == "validation" else "changed")
+            with pytest.raises(AppError) as rejected:
+                if operation == "replay":
+                    replay()
+                else:
+                    run_queries.compare_results(state, run.user_id, ids, gold)
+            assert rejected.value.code == "QUERY_PLAN_STALE"
+            with factory.begin() as db:
+                setattr(db.get(Execution, key), field, original)
+    assert replay() == ids
+    assert run_queries.compare_results(state, run.user_id, ids, gold) is None

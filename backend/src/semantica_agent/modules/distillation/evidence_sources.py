@@ -23,14 +23,13 @@ from semantica_agent.modules.documents.snapshots import (
     verified_payload,
 )
 from semantica_agent.modules.documents.statements import (
+    MarkdownTables,
     corroborated_metric_titles,
     is_anti_pattern_row,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
-    observed_distribution_for_span,
     provenance_section_lines,
-    table_header_for_row,
     two_column_headers,
     unfenced_rows,
     variant_header_titles,
@@ -58,12 +57,12 @@ _FIELDS = (
 
 
 def _stale():
-    return AppError(status_code=409, code="A_EVIDENCE_STALE", message="冻结版本已过期，请重新取证")
+    return AppError.conflict("A_EVIDENCE_STALE", "冻结版本已过期，请重新取证")
 
 
 def _authorized_project(db, user_id, frozen, settings):
     pid = frozen["project_id"]
-    actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence")
+    actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence", project_id=pid)
     for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
         require_permission(actor, permission, project_id=pid)
     project = db.get(Project, pid, populate_existing=True)
@@ -253,6 +252,7 @@ def _iter_sources(
                     variants = variant_header_titles(data["lines"], titles)
                     visible = {n for n, _ in unfenced_rows(data["lines"])}
                     headers = two_column_headers(data["lines"])
+                    tables = MarkdownTables(data["lines"])
                     doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
                     folder = posixpath.dirname(doc_path) if doc_path else ""
                     link_paths: dict[str, int] = {}
@@ -318,7 +318,7 @@ def _iter_sources(
         next_line = None
         section_title = section_titles.get(anchor["section_id"])
         if anchor.get("start_offset") is None and anchor.get("end_offset") is None:
-            header_text = table_header_for_row(data["lines"], anchor["start_line"])
+            header_text = tables.headers.get(anchor["start_line"])
             span_rows = data["lines"][anchor["start_line"] - 1 : anchor["end_line"]]
             if anchor["start_line"] == anchor["end_line"] and anchor["start_line"] < len(
                 data["lines"]
@@ -356,9 +356,7 @@ def _iter_sources(
                 variant_title=variants.get(anchor["start_line"]),
             ):
                 source_kind = "VARIANT_BOILERPLATE"
-            elif observed_distribution_for_span(
-                data["lines"], anchor["start_line"], anchor["end_line"]
-            )[0]:
+            elif tables.observed(anchor["start_line"], anchor["end_line"])[0]:
                 source_kind = "OBSERVED_DISTRIBUTION"
                 if header_text is None and len(span_rows) <= 2:
                     start = anchor["start_line"] - 1

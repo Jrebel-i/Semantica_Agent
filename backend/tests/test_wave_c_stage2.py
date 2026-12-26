@@ -215,25 +215,7 @@ def test_omitted_explanatory_filter_does_not_poison_restrictions():
     assert omitted_discovered == {"base_x"}
 
 
-@pytest.mark.parametrize(
-    "evidence_line",
-    [
-        "在 | 的 状态 PrivateColumn = 1",
-        "在 | 的 状态 `PrivateColumn = 1`",
-        "PrivateColumn IN (",
-        "在 | 的 状态 PrivateColumn IS NULL",
-        "在 | 的 状态 COALESCE(PrivateColumn, 0) > 0",
-        "SUM(PrivateColumn +",
-    ],
-)
-def test_rejected_sibling_omitted_filter_purges_earlier_public_leak_and_keeps_clean_sibling(
-    evidence_line,
-):
-    leaking_src = frozen_source("说明包含 PrivateColumn 指标规则", doc_id="d1")
-    clean_src = frozen_source("说明包含 通用业务规则", doc_id="d2")
-    rejected_src = frozen_source(f"SUM(base_x)\n{evidence_line}", doc_id="d3")
-    sources = [leaking_src, clean_src, rejected_src]
-
+def _model_calls():
     window = ModelBudget(window=65536, output=4096, margin=1024)
     primary = SimpleNamespace(
         role="primary",
@@ -253,6 +235,29 @@ def test_rejected_sibling_omitted_filter_purges_earlier_public_leak_and_keeps_cl
     calls = SimpleNamespace(
         run=SimpleNamespace(target="Metric"), models=[primary, verifier], policy=policy
     )
+    return primary, calls
+
+
+@pytest.mark.parametrize(
+    "evidence_line",
+    [
+        "在 | 的 状态 PrivateColumn = 1",
+        "在 | 的 状态 `PrivateColumn = 1`",
+        "PrivateColumn IN (",
+        "在 | 的 状态 PrivateColumn IS NULL",
+        "在 | 的 状态 COALESCE(PrivateColumn, 0) > 0",
+        "SUM(PrivateColumn +",
+    ],
+)
+def test_rejected_sibling_omitted_filter_purges_earlier_public_leak_and_keeps_clean_sibling(
+    evidence_line,
+):
+    leaking_src = frozen_source("说明包含 PrivateColumn 指标规则", doc_id="d1")
+    clean_src = frozen_source("说明包含 通用业务规则", doc_id="d2")
+    rejected_src = frozen_source(f"SUM(base_x)\n{evidence_line}", doc_id="d3")
+    sources = [leaking_src, clean_src, rejected_src]
+
+    primary, calls = _model_calls()
 
     class MemoryJournal:
         def __init__(self):
@@ -342,25 +347,7 @@ def test_rejected_sibling_omitted_filter_purges_earlier_public_leak_and_keeps_cl
 
 def test_extract_process_does_not_reharvest_normalized_omitted_filter(monkeypatch):
     source = frozen_source("SUM(base_x)\nPrivateColumn = 1", doc_id="d_proc")
-    window = ModelBudget(window=65536, output=4096, margin=1024)
-    primary = SimpleNamespace(
-        role="primary",
-        model="model-primary",
-        window=window,
-        disable_thinking=False,
-        wire_limit=131072,
-    )
-    verifier = SimpleNamespace(
-        role="verifier_1",
-        model="model-verifier",
-        window=window,
-        disable_thinking=False,
-        wire_limit=131072,
-    )
-    policy = SimpleNamespace(verifiers=[verifier])
-    calls = SimpleNamespace(
-        run=SimpleNamespace(target="Metric"), models=[primary, verifier], policy=policy
-    )
+    primary, calls = _model_calls()
     harvest_calls = []
     original_harvest = verify._harvest_grounded_physical
 

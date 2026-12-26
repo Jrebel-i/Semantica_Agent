@@ -54,20 +54,18 @@ def _projection(query, result):
     return out
 
 
-def _check_aggregation(query, bindings):
+def _check_aggregation(query, bindings, aggregates):
     """Validate this SELECT independently of every child SELECT's aggregation."""
     group = query.args.get("group")
+    if not (aggregates or group or query.args.get("having")):
+        return
     keys = {e.unnest() for e in group.expressions} if group else set()
 
     def column_key(node):
         return bindings[id(node)], node.name.casefold()
 
     grouped = {column_key(e) for e in keys if isinstance(e, exp.Column)}
-    aggregated = bool(group or query.args.get("having"))
-    for node in query.walk(prune=lambda n: n is not query and isinstance(n, exp.Select)):
-        if not isinstance(node, exp.AggFunc):
-            continue
-        aggregated = True
+    for node in aggregates:
         parent = node.parent
         while parent is not query:
             if isinstance(parent, exp.AggFunc):
@@ -76,8 +74,6 @@ def _check_aggregation(query, bindings):
                 raise ValueError("分组键、WHERE 和 JOIN ON 不能包含聚合函数")
             parent = parent.parent
 
-    if not aggregated:
-        return
     # A bare ORDER BY output alias references an already validated projection.
     for root in [*query.expressions, query.args.get("having"), query.args.get("order")]:
         if root is None:
@@ -141,6 +137,7 @@ class _Resolver:
         # Subqueries in predicates and scalar projections cannot see outer columns.
         order = query.args.get("order")
         ordered = []
+        aggregates = []
         for node in query.walk(prune=lambda n: n is not query and isinstance(n, exp.Select)):
             if isinstance(node, exp.Select) and node is not query:
                 if not isinstance(node.parent, exp.CTE) and not (
@@ -148,6 +145,8 @@ class _Resolver:
                     and isinstance(node.parent.parent, (exp.From, exp.Join))
                 ):
                     self.resolve(node, ctes)
+            if isinstance(node, exp.AggFunc):
+                aggregates.append(node)
             if not isinstance(node, exp.Column):
                 continue
             if (
@@ -157,8 +156,8 @@ class _Resolver:
             ):
                 ordered.append(node)
                 continue
-            join = node.find_ancestor(exp.Join)
-            alias, origin = _lookup(node, visible.get(id(join), sources))
+            local = visible.get(id(node.find_ancestor(exp.Join)), sources) if joins else sources
+            alias, origin = _lookup(node, local)
             bindings[id(node)] = alias
             if origin:
                 self.result.columns[id(node)] = origin
@@ -171,7 +170,7 @@ class _Resolver:
                 bindings[id(node)], origin = _lookup(node, sources)
             if origin:
                 self.result.columns[id(node)] = origin
-        _check_aggregation(query, bindings)
+        _check_aggregation(query, bindings, aggregates)
         check_partitions(query, scans, bindings, self.partitions, self.result)
         return projected
 

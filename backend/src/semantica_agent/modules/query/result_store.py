@@ -10,11 +10,11 @@ from uuid import uuid4
 
 from semantica_agent.core.errors import AppError
 
+CSV_FORMAT = "escaped_v1"
+
 
 def invalid():
-    return AppError(
-        status_code=409, code="QUERY_RESULT_INVALID", message="无法核验完整结果，请重新取数"
-    )
+    return AppError.conflict("QUERY_RESULT_INVALID", "无法核验完整结果，请重新取数")
 
 
 def root(settings):
@@ -125,6 +125,7 @@ def publish_batches(settings, key, columns, schema, batches, total, token=None):
             preview=preview,
             rows=total,
             types=[str(f.type) for f in schema],
+            csv_format=CSV_FORMAT,
         )
         for fmt in ("csv", "parquet"):
             with (folder / f"data.{fmt}").open("rb") as stream:
@@ -135,11 +136,35 @@ def publish_batches(settings, key, columns, schema, batches, total, token=None):
         raise
 
 
-def verified_file(settings, key, manifest, fmt):
+def _reader(settings, key, manifest, fmt):
     if fmt not in {"csv", "parquet"}:
         raise invalid()
     file = directory(settings, key, manifest["token"]) / f"data.{fmt}"
-    stream = os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+    return os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+
+
+def copy_csv(settings, key, manifest, out):
+    """Reuse only formula-escaped CSV. Fall back to verified Parquet for older files."""
+    if manifest.get("csv_format") != CSV_FORMAT:
+        return False
+    start = out.tell()
+    digest = hashlib.sha256()
+    try:
+        with _reader(settings, key, manifest, "csv") as stream:
+            while block := stream.read(65536):
+                digest.update(block)
+                out.write(block)
+            if digest.hexdigest() == manifest.get("csv"):
+                return True
+    except OSError:
+        pass
+    out.seek(start)
+    out.truncate()
+    return False
+
+
+def verified_file(settings, key, manifest, fmt):
+    stream = _reader(settings, key, manifest, fmt)
     try:
         if checksum(stream) != manifest[fmt]:
             raise invalid()

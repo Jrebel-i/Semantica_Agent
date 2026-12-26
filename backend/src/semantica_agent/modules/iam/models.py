@@ -48,6 +48,9 @@ class IamUser(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+Index("ix_iam_users_directory", IamUser.created_at.desc(), IamUser.username)
+
+
 class AuthSession(Base):
     """Persistent server-side session record enabling immediate logout and revocation."""
 

@@ -7,16 +7,22 @@ import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from contextlib import contextmanager
+from hashlib import sha256
+from itertools import permutations
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from identity_helpers import bootstrap_admin_headers as _bootstrap_admin_headers
+from identity_helpers import create_project as _create_project
+from identity_helpers import seed_user_headers as _seed_user_headers
+from native_air import MAPPING, MODEL, ONTOLOGY, reviewed
 from native_air import air_docs as _air_docs
-from native_air import reviewed
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_db_engine, create_session_factory
 from semantica_agent.modules.distillation import usecases as review
 from semantica_agent.modules.distillation.models import (
@@ -24,10 +30,7 @@ from semantica_agent.modules.distillation.models import (
     DistillationProposal,
     DistillationRevision,
 )
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
 from semantica_agent.modules.iam.usecases import (
-    bootstrap_admin_user,
     resolve_authenticated_session,
 )
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -39,97 +42,60 @@ from semantica_agent.modules.semantics.usecases import (
     commit_approved_revision,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+ZONE = "/api/v1/knowledge/proj_air/zone-c"
+ITEMS = "/api/v1/distillation/proj_air/items"
 
 
-def _seed_user_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
+@contextmanager
+def _reviewed_air(migrated_settings_factory):
+    settings, _ = migrated_settings_factory()
+    with TestClient(create_app(settings)) as client:
+        uid, headers = _bootstrap_admin_headers(client, settings)
+        _create_project(client, headers, project_id="proj_air", admin_user_id=uid)
+        client.headers.update(headers)
+        docs = _air_docs()
+        reviewed(client, "proj_air", docs)
+        yield client, settings, docs, _manual_repo(settings).repo_dir, uid, headers
+
+
+@contextmanager
+def _persisted_state(settings):
     engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
     try:
         with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
+            yield session
     finally:
         engine.dispose()
 
-    token = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
+
+def _proposal(client, title, evidence, documents):
+    files = [
+        dict(file_path=path, operation="update", yaml_content=source)
+        for path, source in documents.items()
+    ]
+    response = client.post(
+        "/api/v1/distillation/proj_air/proposals",
+        json=dict(source="manual", title=title, files=files, evidence_refs=[evidence]),
     )
-    return {"Authorization": f"Bearer {token}"}
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
 
 
-def _bootstrap_admin_headers(client: TestClient, settings: Settings) -> tuple[str, dict[str, str]]:
-    engine = create_db_engine(settings.database_url)
-    try:
-        admin_res = bootstrap_admin_user(
-            engine,
-            username="git-admin",
-            password="AdminPass!2026",
-            display_name="Git Admin",
-        )
-    finally:
-        engine.dispose()
-
-    login = client.post(
-        "/api/v1/auth/admin/login",
-        json={"username": "git-admin", "password": "AdminPass!2026"},
+def _approve(client, proposal, revision=1):
+    result = client.post(
+        f"{ITEMS}/{proposal['proposal_id']}/decide",
+        json=dict(
+            action="approve",
+            expected_revision=revision,
+            expected_manifest_sha256=proposal["manifest_sha256"],
+        ),
     )
-    assert login.status_code == 200, login.text
-    token = login.json()["data"]["access_token"]
-    return admin_res.user_id, {"Authorization": f"Bearer {token}"}
+    assert result.status_code == 200, result.text
+    return result.json()["data"]
 
 
-def _create_project(
-    client: TestClient,
-    headers: dict[str, str],
-    *,
-    project_id: str,
-    admin_user_id: str,
-) -> None:
-    res = client.post(
-        "/api/v1/projects",
-        headers=headers,
-        json={
-            "id": project_id,
-            "name": f"Project {project_id}",
-            "type": "warehouse",
-            "initial_members": [{"user_id": admin_user_id, "role_id": "admin"}],
-        },
-    )
-    assert res.status_code == 201, res.text
+def _commit(client, pid, revision=1, **fields):
+    return client.post(f"{ZONE}/commits", json=dict(proposal_id=pid, revision=revision, **fields))
 
 
 def _git_count(repo_dir: Path) -> int:
@@ -146,26 +112,13 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     """Verify real atomic Git commit, S11 outbox & reopen cancellation, RBAC, and replay."""
-    settings, _ = migrated_settings_factory()
-    app = create_app(settings)
-
-    with TestClient(app) as client:
-        admin_uid, admin_h = _bootstrap_admin_headers(client, settings)
+    with _reviewed_air(migrated_settings_factory) as setup:
+        client, settings, base_docs, repo_dir, admin_uid, admin_h = setup
         viewer_h = _seed_user_headers(
             settings, user_id="usr_git_view", username="git-viewer", role_id="user"
         )
-        _create_project(client, admin_h, project_id="proj_air", admin_user_id=admin_uid)
         _create_project(client, admin_h, project_id="proj_other", admin_user_id=admin_uid)
 
-        base_docs = _air_docs()
-        client.headers.update(admin_h)
-        reviewed(client, "proj_air", base_docs)
-
-        repo_dir = resolve_project_git_repo(
-            "proj_air",
-            zone_c_git_root=settings.resolved_zone_c_git_root,
-            database_url=settings.database_url,
-        )
         assert _git_count(repo_dir) == 1
 
         # Propose coordinated update across ALL 3 layers (ontology + mapping + semantic)
@@ -180,42 +133,16 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
             "按票面销售扣减退票金额", "按实收票款扣减退票与税费"
         )
 
-        r_prop = client.post(
-            "/api/v1/distillation/proj_air/proposals",
-            headers=admin_h,
-            json={
-                "source": "manual",
-                "title": "Coordinated 3-layer air update",
-                "files": [
-                    {
-                        "file_path": "ontology/air.ontology.yaml",
-                        "operation": "update",
-                        "yaml_content": ont_v2,
-                    },
-                    {
-                        "file_path": "mappings/air.mapping.yaml",
-                        "operation": "update",
-                        "yaml_content": map_v2,
-                    },
-                    {
-                        "file_path": "semantic_models/air.semantic_model.yaml",
-                        "operation": "update",
-                        "yaml_content": sem_v2,
-                    },
-                ],
-                "evidence_refs": ["doc_air@v2#L1-L20"],
-            },
+        prop = _proposal(
+            client,
+            "Coordinated 3-layer air update",
+            "doc_air@v2#L1-L20",
+            {ONTOLOGY: ont_v2, MAPPING: map_v2, MODEL: sem_v2},
         )
-        assert r_prop.status_code == 200, r_prop.text
-        prop = r_prop.json()["data"]
         pid = prop["proposal_id"]
 
         # 1. Admin CANNOT commit before S11 approval
-        r_unapproved = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={"proposal_id": pid, "revision": 1},
-        )
+        r_unapproved = _commit(client, pid)
         assert r_unapproved.status_code == 409
         assert r_unapproved.json()["code"] == "SEMANTIC_APPROVAL_REQUIRED"
         assert _git_count(repo_dir) == 1
@@ -239,17 +166,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         )
 
         # Approve rev 1 -> queues BackgroundJob + ZoneCCommitRun without writing Git
-        r_approve_1 = client.post(
-            f"/api/v1/distillation/proj_air/items/{pid}/decide",
-            headers=admin_h,
-            json={
-                "action": "approve",
-                "expected_revision": 1,
-                "expected_manifest_sha256": prop["manifest_sha256"],
-            },
-        )
-        assert r_approve_1.status_code == 200, r_approve_1.text
-        approved_1 = r_approve_1.json()["data"]
+        approved_1 = _approve(client, prop)
         assert approved_1["commit_status"] == "queued"
         assert approved_1["commit_job_id"]
         assert _git_count(repo_dir) == 1
@@ -265,11 +182,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         assert reopened["current_revision"] == 2
         assert reopened["commit_status"] is None
 
-        r_old_rev = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={"proposal_id": pid, "revision": 1},
-        )
+        r_old_rev = _commit(client, pid)
         assert r_old_rev.status_code == 409
         assert r_old_rev.json()["code"] == "SEMANTIC_APPROVAL_REQUIRED"
 
@@ -289,39 +202,19 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         assert r_put_blocked.json()["code"] == "MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT"
 
         # Re-approve rev 2 -> commit with tampered manifest rejected (409 MANIFEST_HASH_MISMATCH)
-        r_approve_2 = client.post(
-            f"/api/v1/distillation/proj_air/items/{pid}/decide",
-            headers=admin_h,
-            json={
-                "action": "approve",
-                "expected_revision": 2,
-                "expected_manifest_sha256": reopened["manifest_sha256"],
-            },
-        )
-        assert r_approve_2.status_code == 200
-        r_bad_manifest = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={
-                "proposal_id": pid,
-                "revision": 2,
-                "expected_manifest_sha256": "0" * 64,
-            },
-        )
+        _approve(client, reopened, revision=2)
+        r_bad_manifest = _commit(client, pid, 2, expected_manifest_sha256="0" * 64)
         assert r_bad_manifest.status_code == 409
         assert r_bad_manifest.json()["code"] == "MANIFEST_HASH_MISMATCH"
         assert _git_count(repo_dir) == 1
 
         # 2. Execute atomic 3-file commit to Git + idempotent replay
-        r_commit = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={
-                "proposal_id": pid,
-                "revision": 2,
-                "expected_manifest_sha256": reopened["manifest_sha256"],
-                "commit_message": "feat: atomic 3-layer air update",
-            },
+        r_commit = _commit(
+            client,
+            pid,
+            2,
+            expected_manifest_sha256=reopened["manifest_sha256"],
+            commit_message="feat: atomic 3-layer air update",
         )
         assert r_commit.status_code == 200, r_commit.text
         c_data = r_commit.json()["data"]
@@ -349,12 +242,8 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
             "semantic_models/air.semantic_model.yaml",
         }
 
-        # Idempotent replay returns identical commit_sha & build_job_id without a 5th commit
-        r_replay = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={"proposal_id": pid, "revision": 2},
-        )
+        # Idempotent replay preserves the commit and build job.
+        r_replay = _commit(client, pid, 2)
         assert r_replay.status_code == 200
         replay_data = r_replay.json()["data"]
         assert replay_data["idempotent_replay"] is True
@@ -372,122 +261,52 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         assert len(r_list.json()["data"]["items"]) == 2  # rev 1 superseded + rev 2 committed
 
         # Verify single deduplicated S07 build job and updated Project.git_head in DB
-        engine = create_db_engine(settings.database_url)
-        try:
-            with create_session_factory(engine)() as session:
-                proj = session.get(Project, "proj_air")
-                assert proj is not None and proj.git_head == c_data["commit_sha"]
-                s07_jobs = (
-                    session.query(BackgroundJob)
-                    .filter_by(
-                        project_id="proj_air",
-                        kind="s07_build",
-                        dedupe_key=f"s07_build:proj_air:{c_data['commit_sha']}",
-                    )
-                    .all()
+        with _persisted_state(settings) as session:
+            proj = session.get(Project, "proj_air")
+            assert proj is not None and proj.git_head == c_data["commit_sha"]
+            s07_jobs = (
+                session.query(BackgroundJob)
+                .filter_by(
+                    project_id="proj_air",
+                    kind="s07_build",
+                    dedupe_key=f"s07_build:proj_air:{c_data['commit_sha']}",
                 )
-                assert len(s07_jobs) == 1
-        finally:
-            engine.dispose()
+                .all()
+            )
+            assert len(s07_jobs) == 1
 
 
 def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     """Crash after Git write-back reconciles DB safely once; forged trailers are rejected."""
-    settings, _ = migrated_settings_factory()
-    app = create_app(settings)
-
-    with TestClient(app) as client:
-        admin_uid, admin_h = _bootstrap_admin_headers(client, settings)
-        _create_project(client, admin_h, project_id="proj_air", admin_user_id=admin_uid)
-        base_docs = _air_docs()
-
-        client.headers.update(admin_h)
-        reviewed(client, "proj_air", base_docs)
-
-        repo_dir = resolve_project_git_repo(
-            "proj_air",
-            zone_c_git_root=settings.resolved_zone_c_git_root,
-            database_url=settings.database_url,
-        )
-
+    with _reviewed_air(migrated_settings_factory) as setup:
+        client, settings, base_docs, repo_dir, _, admin_h = setup
         ont_v2 = base_docs["ontology/air.ontology.yaml"].replace(
             "两位大写字母或数字编码", "两位大写数字IATA编码"
         )
-        r_prop = client.post(
-            "/api/v1/distillation/proj_air/proposals",
-            headers=admin_h,
-            json={
-                "source": "manual",
-                "title": "Crash Recovery Test",
-                "files": [
-                    {
-                        "file_path": "ontology/air.ontology.yaml",
-                        "operation": "update",
-                        "yaml_content": ont_v2,
-                    },
-                    {
-                        "file_path": "mappings/air.mapping.yaml",
-                        "operation": "update",
-                        "yaml_content": base_docs["mappings/air.mapping.yaml"],
-                    },
-                ],
-                "evidence_refs": ["doc_air@v2#L1-L5"],
-            },
+        prop = _proposal(
+            client,
+            "Crash Recovery Test",
+            "doc_air@v2#L1-L5",
+            {ONTOLOGY: ont_v2, MAPPING: base_docs[MAPPING]},
         )
-        prop = r_prop.json()["data"]
         pid = prop["proposal_id"]
+        _approve(client, prop)
 
-        r_app = client.post(
-            f"/api/v1/distillation/proj_air/items/{pid}/decide",
-            headers=admin_h,
-            json={
-                "action": "approve",
-                "expected_revision": 1,
-                "expected_manifest_sha256": prop["manifest_sha256"],
-            },
-        )
-        assert r_app.status_code == 200
-
-        # Simulate process crash immediately after Git commit succeeds, BEFORE DB writeback
-        engine = create_db_engine(settings.database_url)
-        try:
-            actor_session = resolve_authenticated_session(
-                engine,
-                settings,
-                admin_h["Authorization"].split(" ", 1)[1],
+        # Git advances while the database still contains the previously reviewed tree.
+        _interrupt_commit(client, settings, dict(proposal_id=pid, revision=1))
+        assert _git_count(repo_dir) == 2
+        with _persisted_state(settings) as session:
+            p_row = session.get(DistillationProposal, pid)
+            assert p_row is not None and p_row.commit_status == "queued"
+            assert (
+                session.query(BackgroundJob)
+                .filter_by(project_id="proj_air", kind="s07_build")
+                .count()
+                == 1
             )
 
-            def _crash_hook(_new_sha: str) -> None:
-                raise RuntimeError("SIMULATED_CRASH_AFTER_GIT_BEFORE_DB")
-
-            with pytest.raises(RuntimeError, match="SIMULATED_CRASH_AFTER_GIT_BEFORE_DB"):
-                commit_approved_revision(
-                    engine,
-                    "proj_air",
-                    CommitApprovedRevisionInput(proposal_id=pid, revision=1),
-                    actor=actor_session,
-                    request_id="req_crash_1",
-                    zone_c_git_root=settings.resolved_zone_c_git_root,
-                    after_git_commit_hook=_crash_hook,
-                )
-
-            # Confirm Git advanced to 4 commits while DB still has pre-crash state
-            assert _git_count(repo_dir) == 2
-            with create_session_factory(engine)() as session:
-                p_row = session.get(DistillationProposal, pid)
-                assert p_row is not None and p_row.commit_status == "queued"
-                assert (
-                    session.query(BackgroundJob)
-                    .filter_by(project_id="proj_air", kind="s07_build")
-                    .count()
-                    == 1
-                )
-        finally:
-            engine.dispose()
-
-        # Reconcile recovers from HEAD without creating a 5th Git commit
         r_reconcile = client.post(
             "/api/v1/knowledge/proj_air/zone-c/commits/reconcile",
             headers=admin_h,
@@ -500,52 +319,17 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
         assert rec_data["build_job_id"]
         assert _git_count(repo_dir) == 2
 
-        engine = create_db_engine(settings.database_url)
-        try:
-            with create_session_factory(engine)() as session:
-                s07_jobs = (
-                    session.query(BackgroundJob)
-                    .filter_by(project_id="proj_air", kind="s07_build")
-                    .all()
-                )
-                assert len(s07_jobs) == 2
-                proj = session.get(Project, "proj_air")
-                assert proj is not None and proj.git_head == rec_data["commit_sha"]
-        finally:
-            engine.dispose()
+        with _persisted_state(settings) as session:
+            jobs = session.query(BackgroundJob).filter_by(project_id="proj_air", kind="s07_build")
+            assert jobs.count() == 2
+            proj = session.get(Project, "proj_air")
+            assert proj is not None and proj.git_head == rec_data["commit_sha"]
 
         # Forged/tampered commit claiming next proposal revision with mismatched content is rejected
         ont_v3 = ont_v2.replace("两位大写数字IATA编码", "两位IATA编码v3")
-        r_prop2 = client.post(
-            "/api/v1/distillation/proj_air/proposals",
-            headers=admin_h,
-            json={
-                "source": "manual",
-                "title": "Tamper Detection Test",
-                "files": [
-                    {
-                        "file_path": "ontology/air.ontology.yaml",
-                        "operation": "update",
-                        "yaml_content": ont_v3,
-                    }
-                ],
-                "evidence_refs": ["doc_air@v2#L1-L5"],
-            },
-        )
-        prop2 = r_prop2.json()["data"]
+        prop2 = _proposal(client, "Tamper Detection Test", "doc_air@v2#L1-L5", {ONTOLOGY: ont_v3})
         pid2 = prop2["proposal_id"]
-        assert (
-            client.post(
-                f"/api/v1/distillation/proj_air/items/{pid2}/decide",
-                headers=admin_h,
-                json={
-                    "action": "approve",
-                    "expected_revision": 1,
-                    "expected_manifest_sha256": prop2["manifest_sha256"],
-                },
-            ).status_code
-            == 200
-        )
+        _approve(client, prop2)
 
         # Write a rogue commit directly to HEAD with matching trailers but altered file bytes
         adapter = ZoneCGitAdapter(repo_dir)
@@ -573,102 +357,24 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     """Two proposals on same baseline: first commits, second fails keeping manual edits."""
-    settings, _ = migrated_settings_factory()
-    app = create_app(settings)
-
-    with TestClient(app) as client:
-        admin_uid, admin_h = _bootstrap_admin_headers(client, settings)
-        _create_project(client, admin_h, project_id="proj_air", admin_user_id=admin_uid)
-        base_docs = _air_docs()
-
-        client.headers.update(admin_h)
-        reviewed(client, "proj_air", base_docs)
-
-        repo_dir = resolve_project_git_repo(
-            "proj_air",
-            zone_c_git_root=settings.resolved_zone_c_git_root,
-            database_url=settings.database_url,
-        )
+    with _reviewed_air(migrated_settings_factory) as setup:
+        client, settings, base_docs, repo_dir, _, admin_h = setup
 
         # Proposal A and Proposal B start from the SAME HEAD
         ont_a = base_docs["ontology/air.ontology.yaml"].replace("出票承运人", "出票方航司")
         ont_b = base_docs["ontology/air.ontology.yaml"].replace("主飞承运人", "实际执飞航司")
 
-        prop_a = client.post(
-            "/api/v1/distillation/proj_air/proposals",
-            headers=admin_h,
-            json={
-                "source": "manual",
-                "title": "User A Edit",
-                "files": [
-                    {
-                        "file_path": "ontology/air.ontology.yaml",
-                        "operation": "update",
-                        "yaml_content": ont_a,
-                    }
-                ],
-                "evidence_refs": ["doc_a#1"],
-            },
-        ).json()["data"]
-        prop_b = client.post(
-            "/api/v1/distillation/proj_air/proposals",
-            headers=admin_h,
-            json={
-                "source": "manual",
-                "title": "User B Edit",
-                "files": [
-                    {
-                        "file_path": "ontology/air.ontology.yaml",
-                        "operation": "update",
-                        "yaml_content": ont_b,
-                    }
-                ],
-                "evidence_refs": ["doc_b#1"],
-            },
-        ).json()["data"]
+        prop_a = _proposal(client, "User A Edit", "doc_a#1", {ONTOLOGY: ont_a})
+        prop_b = _proposal(client, "User B Edit", "doc_b#1", {ONTOLOGY: ont_b})
+        _approve(client, prop_a)
+        _approve(client, prop_b)
 
-        # Approve both before either commits
-        assert (
-            client.post(
-                f"/api/v1/distillation/proj_air/items/{prop_a['proposal_id']}/decide",
-                headers=admin_h,
-                json={
-                    "action": "approve",
-                    "expected_revision": 1,
-                    "expected_manifest_sha256": prop_a["manifest_sha256"],
-                },
-            ).status_code
-            == 200
-        )
-        assert (
-            client.post(
-                f"/api/v1/distillation/proj_air/items/{prop_b['proposal_id']}/decide",
-                headers=admin_h,
-                json={
-                    "action": "approve",
-                    "expected_revision": 1,
-                    "expected_manifest_sha256": prop_b["manifest_sha256"],
-                },
-            ).status_code
-            == 200
-        )
-
-        # User A commits first -> succeeds (commit #4)
-        r_commit_a = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={"proposal_id": prop_a["proposal_id"], "revision": 1},
-        )
+        r_commit_a = _commit(client, prop_a["proposal_id"])
         assert r_commit_a.status_code == 200
         sha_a = r_commit_a.json()["data"]["commit_sha"]
         assert _git_count(repo_dir) == 2
 
-        # User B commit -> 409 BASE_COMMIT_STALE, no 5th commit, manual content intact
-        r_commit_b = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={"proposal_id": prop_b["proposal_id"], "revision": 1},
-        )
+        r_commit_b = _commit(client, prop_b["proposal_id"])
         assert r_commit_b.status_code == 409
         assert r_commit_b.json()["code"] == "BASE_COMMIT_STALE"
         assert _git_count(repo_dir) == 2
@@ -685,30 +391,26 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
         assert "实际执飞航司" in b_after["files"][0]["yaml_content"]
 
         # Confirm conflict history & live file still holds User A's committed content
-        engine = create_db_engine(settings.database_url)
-        try:
-            with create_session_factory(engine)() as session:
-                zcf = (
-                    session.query(ZoneCFile)
-                    .filter_by(project_id="proj_air", file_path="ontology/air.ontology.yaml")
-                    .one()
-                )
-                assert zcf.commit_sha == sha_a
-                assert "出票方航司" in zcf.yaml_content
-                decs = (
-                    session.query(DistillationDecision)
-                    .filter_by(proposal_id=prop_b["proposal_id"])
-                    .all()
-                )
-                assert [d.action for d in decs] == ["approve", "commit_conflict"]
-                run_b = (
-                    session.query(ZoneCCommitRun)
-                    .filter_by(proposal_id=prop_b["proposal_id"], revision=1)
-                    .one()
-                )
-                assert run_b.status == "conflict"
-        finally:
-            engine.dispose()
+        with _persisted_state(settings) as session:
+            zcf = (
+                session.query(ZoneCFile)
+                .filter_by(project_id="proj_air", file_path="ontology/air.ontology.yaml")
+                .one()
+            )
+            assert zcf.commit_sha == sha_a
+            assert "出票方航司" in zcf.yaml_content
+            decs = (
+                session.query(DistillationDecision)
+                .filter_by(proposal_id=prop_b["proposal_id"])
+                .all()
+            )
+            assert [d.action for d in decs] == ["approve", "commit_conflict"]
+            run_b = (
+                session.query(ZoneCCommitRun)
+                .filter_by(proposal_id=prop_b["proposal_id"], revision=1)
+                .one()
+            )
+            assert run_b.status == "conflict"
 
         # User B rebases onto new HEAD, saves rev 2, re-approves & commits cleanly
         merged_ont = ont_a.replace("主飞承运人", "实际执飞航司")
@@ -739,10 +441,6 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
         assert _git_count(repo_dir) == 3
 
 
-ZONE = "/api/v1/knowledge/proj_air/zone-c"
-ITEMS = "/api/v1/distillation/proj_air/items"
-
-
 @pytest.fixture
 def manual_revision(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
@@ -768,17 +466,8 @@ def manual_revision(
 
 
 def _approve_manual(client: TestClient, draft: dict) -> dict:
-    url = f"{ITEMS}/{draft['proposal_id']}"
-    detail = client.get(url).json()["data"]
-    result = client.post(
-        f"{url}/decide",
-        json={
-            "action": "approve",
-            "expected_revision": detail["current_revision"],
-            "expected_manifest_sha256": detail["manifest_sha256"],
-        },
-    )
-    assert result.status_code == 200, result.text
+    detail = client.get(f"{ITEMS}/{draft['proposal_id']}").json()["data"]
+    _approve(client, detail, detail["current_revision"])
     return {
         "proposal_id": draft["proposal_id"],
         "revision": detail["current_revision"],
@@ -798,27 +487,159 @@ def _manual_repo(settings: Settings) -> ZoneCGitAdapter:
     )
 
 
-def test_manual_put_rejects_stale_git_head(manual_revision):
+@pytest.mark.parametrize("advances, same_path", [(1, False), (2, True), (4, False), (5, True)])
+def test_manual_put_rejects_stale_git_head(manual_revision, advances, same_path):
     client, settings, draft = manual_revision
     payload = _approve_manual(client, draft)
     repo = _manual_repo(settings)
-    sha, _ = repo.commit_files_atomically(
-        files=[("ontology/other.ontology.yaml", _air_docs()["ontology/air.ontology.yaml"])],
-        commit_message="Another revision",
-        trailers={},
-    )
+    original = _air_docs()["ontology/air.ontology.yaml"]
+    for i in range(advances):
+        path = payload["file_path"] if same_path else f"ontology/other{i}.ontology.yaml"
+        sha, _ = repo.commit_files_atomically(
+            files=[(path, original if not i and not same_path else f"# rev {i}\n" + original)],
+            commit_message=f"Another revision {i}",
+            trailers={},
+        )
+    expected = repo.read_tree(sha)
     res = client.put(f"{ZONE}/files", json=payload)
     assert res.status_code == 409, res.text
     assert res.json()["code"] == "BASE_COMMIT_STALE"
     assert repo.get_head_sha() == sha
+    assert repo.read_tree(sha) == expected
     assert (
         client.get(f"{ITEMS}/{draft['proposal_id']}").json()["data"]["status"] == "pending_review"
     )
 
 
-def test_manual_path_change_tracks_approved_file(manual_revision):
+def test_revision_inputs_reject_values_that_coerce_to_an_approved_integer(manual_revision):
     client, settings, draft = manual_revision
-    path = "ontology/new.ontology.yaml"
+    payload = _approve_manual(client, draft)
+    repo = _manual_repo(settings)
+    head = repo.get_head_sha()
+    assert payload["revision"] == 1
+    for call, path in (
+        (client.put, "files"),
+        (client.post, "commits"),
+        (client.post, "commits/reconcile"),
+    ):
+        for bad in (True, 1.0, "1", "01", "1.0"):
+            result = call(f"{ZONE}/{path}", json=dict(payload, revision=bad))
+            assert result.status_code == 422, (path, bad, result.text)
+            assert repo.get_head_sha() == head
+    client.put(f"{ZONE}/files", json=payload).raise_for_status()
+    assert repo.get_head_sha() != head
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_revision_replay_order_never_changes_the_first_approved_commit(manual_revision, order):
+    client, settings, draft = manual_revision
+    payload = _approve_manual(client, draft)
+    target = {"proposal_id": draft["proposal_id"], "revision": 1}
+    for name in ("未审改写", "新版出票方", "第三方"):
+        changed = payload["yaml_content"].replace("出票方航司", name)
+        assert changed != payload["yaml_content"]
+        response = client.put(f"{ZONE}/files", json=dict(payload, yaml_content=changed))
+        assert response.status_code == 409
+    _interrupt_commit(client, settings, target)
+    repo = _manual_repo(settings)
+    sha = repo.get_head_sha()
+    calls = [
+        lambda: client.put(f"{ZONE}/files", json=payload),
+        lambda: client.post(f"{ZONE}/commits", json=target),
+        lambda: client.post(f"{ZONE}/commits/reconcile", json=target),
+    ]
+    # Keep the original 18-call trace while also recovering from all six fresh interruptions.
+    sequence = (
+        [i for replay in permutations(range(3)) for i in replay]
+        if order == (0, 1, 2)
+        else [*order, order[0]]
+    )
+    for index in sequence:
+        response = calls[index]()
+        assert response.is_success, response.text
+        assert response.json()["data"]["commit_sha"] == sha
+    assert _git_count(repo.repo_dir) == 2
+    assert repo.read_tree(sha)[draft["file_path"]] == payload["yaml_content"]
+
+
+def test_fixed_git_tree_and_changes_match_an_independent_file_map(tmp_path):
+    repo = ZoneCGitAdapter(tmp_path)
+    paths = [f"knowledge/air/item_{i}.md" for i in range(6)]
+    values = ("", "正文\n", "𠀀\r\n", "正文\n", "a\x00b", "a\nblob 10\n")
+    expected = {}
+    parent = None
+    for step in range(5):
+        updates = {p: values[(i + step) % len(values)] for i, p in enumerate(paths)}
+        if step:
+            updates[paths[step]] = None
+        sha, prior = repo.commit_files_atomically(
+            files=list(reversed(updates.items())),
+            expected_head=parent or "empty_tree",
+            commit_message="版本变更",
+            trailers={"Semantica-Revision": str(step)},
+        )
+        assert prior == parent
+        if parent:
+            assert repo.read_tree(parent) == expected
+            with pytest.raises(AppError, match="Git 基准已变化"):
+                repo.commit_files_atomically(
+                    files=list(updates.items()),
+                    expected_head=parent,
+                    commit_message="迟到的提交",
+                    trailers={},
+                )
+        snapshot = repo.inspect_head_commit()
+        assert snapshot.parent_sha == parent and snapshot.commit_sha == sha
+        assert snapshot.trailers == {"Semantica-Revision": str(step)}
+        assert snapshot.changed_files == {
+            p: sha256((v or "").encode()).hexdigest()
+            for p, v in updates.items()
+            if expected.get(p) != v
+        }
+        expected = {p: v for p, v in updates.items() if v is not None}
+        assert repo.read_tree(sha) == expected
+        parent = sha
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_missing_blob_never_becomes_an_empty_asset_or_a_deletion(tmp_path, index):
+    repo = ZoneCGitAdapter(tmp_path)
+    files = [(f"knowledge/air/k{i}.md", f"# 标题 {i}\n\n正文。\n") for i in range(3)]
+    sha, _ = repo.commit_files_atomically(files=files, commit_message="原始提交", trailers={})
+    missing = subprocess.check_output(
+        ["git", "-C", str(tmp_path), "rev-parse", f"{sha}:c_zone/{files[index][0]}"],
+        text=True,
+    ).strip()
+    (tmp_path / ".git" / "objects" / missing[:2] / missing[2:]).unlink()
+    for read in (lambda: repo.read_tree(sha), repo.inspect_head_commit):
+        with pytest.raises(AppError) as exc:
+            read()
+        assert exc.value.code == "GIT_COMMIT_FAILED"
+
+
+def test_bulk_commit_read_and_audit_do_not_launch_a_process_per_asset(tmp_path, monkeypatch):
+    repo = ZoneCGitAdapter(tmp_path)
+    files = [(f"knowledge/air/item_{i}.md", f"订单 {i}\n") for i in range(20)]
+    run = subprocess.run
+    calls = []
+
+    def record(argv, **kwargs):
+        calls.append(argv[0])
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    sha, _ = repo.commit_files_atomically(files=files, commit_message="批量提交", trailers={})
+    assert len(calls) < len(files)
+    calls.clear()
+    assert repo.read_tree(sha) == dict(files)
+    assert set(repo.inspect_head_commit().changed_files) == dict(files).keys()
+    assert len(calls) < len(files)
+
+
+@pytest.mark.parametrize("name", ["new", "travel", "agency_v2"])
+def test_manual_path_change_tracks_approved_file(manual_revision, name):
+    client, settings, draft = manual_revision
+    path = f"ontology/{name}.ontology.yaml"
     patch = client.patch(
         f"{ITEMS}/{draft['proposal_id']}/draft",
         json={
@@ -828,8 +649,8 @@ def test_manual_path_change_tracks_approved_file(manual_revision):
                     "file_path": path,
                     "operation": "create",
                     "yaml_content": draft["yaml_content"]
-                    .replace("name: air\n", "name: new\n")
-                    .replace("ref: concept:", "ref: concept:new_"),
+                    .replace("name: air\n", f"name: {name}\n")
+                    .replace("ref: concept:", f"ref: concept:{name}_"),
                 }
             ],
         },
@@ -853,15 +674,20 @@ def test_manual_path_change_tracks_approved_file(manual_revision):
     assert _git_count(_manual_repo(settings).repo_dir) == 2
 
 
-def test_manual_interrupted_staging_excluded_from_next_revision(manual_revision):
+@pytest.mark.parametrize("count", [1, 3, 8])
+def test_manual_interrupted_staging_excluded_from_next_revision(manual_revision, count):
     client, settings, draft = manual_revision
     repo = _manual_repo(settings)
-    orphan = repo.repo_dir / "c_zone/ontology/unrelated.ontology.yaml"
-    orphan.write_text(draft["yaml_content"])
-    subprocess.run(["git", "-C", str(repo.repo_dir), "add", "--", str(orphan)], check=True)
+    orphans = [f"c_zone/ontology/unrelated_{i}.ontology.yaml" for i in range(count)]
+    for orphan in orphans:
+        (repo.repo_dir / orphan).write_text(draft["yaml_content"])
+    git = ["git", "-C", str(repo.repo_dir)]
+    subprocess.run([*git, "add", "--", *orphans], check=True)
     result = client.put(f"{ZONE}/files", json=_approve_manual(client, draft))
     assert result.status_code == 200, result.text
     assert repo.inspect_head_commit().changed_files == {draft["file_path"]: draft["content_sha256"]}
+    staged = subprocess.check_output([*git, "diff", "--cached", "--name-only"], text=True)
+    assert set(staged.splitlines()) == set(orphans)
 
 
 def _interrupt_commit(client: TestClient, settings: Settings, target: dict) -> None:
@@ -886,6 +712,36 @@ def _interrupt_commit(client: TestClient, settings: Settings, target: dict) -> N
             )
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("when", ("parent", "candidate"))
+def test_recovery_rechecks_head_after_reading_frozen_trees(manual_revision, monkeypatch, when):
+    client, settings, draft = manual_revision
+    repo = _manual_repo(settings)
+    parent = repo.get_head_sha()
+    _approve_manual(client, draft)
+    target = dict(proposal_id=draft["proposal_id"], revision=1)
+    _interrupt_commit(client, settings, target)
+    candidate = repo.get_head_sha()
+    read_tree = ZoneCGitAdapter.read_tree
+    advanced = []
+
+    def read_then_advance(self, sha):
+        tree = read_tree(self, sha)
+        if not advanced and sha == (parent if when == "parent" else candidate):
+            self._run_git(["commit", "--allow-empty", "-m", "Another local commit"])
+            advanced.append(self.get_head_sha())
+        return tree
+
+    monkeypatch.setattr(ZoneCGitAdapter, "read_tree", read_then_advance)
+    result = client.post(f"{ZONE}/commits/reconcile", json=target)
+    assert advanced == [repo.get_head_sha()] and advanced[0] != candidate
+    assert result.status_code == 409, result.text
+    assert result.json()["code"] == "COMMIT_RECONCILE_MISMATCH"
+    with create_session_factory(client.app.state.engine)() as db:
+        assert db.get(Project, "proj_air").git_head == parent
+        run = db.query(ZoneCCommitRun).filter_by(**target).one()
+        assert run.status == "needs_reconcile" and run.build_job_id is None
 
 
 def test_manual_put_recovers_git_commit_once(manual_revision):
@@ -946,9 +802,10 @@ def test_manual_frozen_content_drift_rejected(manual_revision, mode):
         engine.dispose()
 
 
-def test_manual_concurrent_patch_returns_conflict(manual_revision, monkeypatch):
+@pytest.mark.parametrize("writers", [2, 3, 5])
+def test_manual_concurrent_patch_returns_conflict(manual_revision, monkeypatch, writers):
     client, _, draft = manual_revision
-    barrier = threading.Barrier(2, timeout=10)
+    barrier = threading.Barrier(writers, timeout=10)
     validate = review.validate_zone_c_batch_overlay
 
     def simultaneous_validation(**kwargs):
@@ -964,15 +821,15 @@ def test_manual_concurrent_patch_returns_conflict(manual_revision, monkeypatch):
             f"{url}/draft", json={"expected_revision": 1, "decision_rationale": note}
         )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        winner, loser = sorted(pool.map(edit, ["first", "second"]), key=lambda r: r.status_code)
-    assert (winner.status_code, loser.status_code) == (200, 409)
-    assert loser.json()["code"] == "REVISION_CONFLICT"
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        responses = list(pool.map(edit, [f"edit-{i}" for i in range(writers)]))
+    assert sorted(r.status_code for r in responses) == [200] + [409] * (writers - 1)
+    assert all(r.json()["code"] == "REVISION_CONFLICT" for r in responses if not r.is_success)
     assert client.get(url).json()["data"]["current_revision"] == 2
 
 
-def _independent_draft(client):
-    response = client.post(
+def _shop_change(client, extra=""):
+    return client.post(
         f"{ZONE}/drafts",
         json={
             "file_path": "ontology/shop.ontology.yaml",
@@ -986,9 +843,14 @@ ontology:
   extends: [String]
   annotations:
     semantica: {schema_version: 1, ref: 'concept:shop__region', display_name: 门店区域}
-""",
+"""
+            + extra,
         },
     )
+
+
+def _independent_draft(client):
+    response = _shop_change(client)
     assert response.status_code == 201, response.text
     return response.json()["data"]
 
@@ -1022,21 +884,9 @@ def test_independent_approval_keeps_reviewed_base_and_actual_parent(manual_revis
 @pytest.mark.parametrize("direction", ["source", "consumer"])
 def test_other_path_does_not_hide_a_dependency_change(manual_revision, direction):
     client, settings, draft = manual_revision
-    related = client.post(
-        f"{ZONE}/drafts",
-        json={
-            "file_path": "ontology/shop.ontology.yaml",
-            "operation": "create",
-            "yaml_content": """version: 0.3.0.dev0
-name: shop
-ontology:
-- concept: Region
-  type: ValueType
-  description: 门店区域
-  extends: [String]
-  annotations:
-    semantica: {schema_version: 1, ref: 'concept:shop__region', display_name: 门店区域}
-annotations:
+    related = _shop_change(
+        client,
+        """annotations:
   semantica:
     schema_version: 1
     rules:
@@ -1046,7 +896,6 @@ annotations:
       description: 按出票方航司归属
       concept_refs: ['concept:air__plating_carrier']
 """,
-        },
     )
     assert related.status_code == 201, related.text
     air = _approve_manual(client, draft)
@@ -1095,18 +944,30 @@ def test_compare_and_swap_rejects_a_late_head_change(manual_revision, monkeypatc
     assert path.read_text() == repo.get_file_content_at_head(draft["file_path"])
 
 
-def test_broken_path_baseline_rejects_approval(manual_revision):
+@pytest.mark.parametrize(
+    "baseline",
+    [
+        "broken",
+        "null",
+        "[]",
+        "{}",
+        '{"ontology/other.ontology.yaml":null}',
+        '{"ontology/air.ontology.yaml":"stale"}',
+    ],
+)
+def test_broken_path_baseline_rejects_approval(manual_revision, baseline):
     client, _, draft = manual_revision
     with create_session_factory(client.app.state.engine)() as db:
         rev = db.query(DistillationRevision).filter_by(proposal_id=draft["proposal_id"]).one()
         manifest = rev.manifest_sha256
-        rev.base_commits_json = "broken"
+        rev.base_commits_json = baseline
         db.commit()
     result = client.post(
         f"{ITEMS}/{draft['proposal_id']}/decide",
         json=dict(action="approve", expected_revision=1, expected_manifest_sha256=manifest),
     )
     assert result.status_code == 409, result.text
+    assert result.json()["code"] == "MANIFEST_HASH_MISMATCH"
 
 
 def test_reconcile_pre_upgrade_interruption_with_exact_parent(manual_revision):

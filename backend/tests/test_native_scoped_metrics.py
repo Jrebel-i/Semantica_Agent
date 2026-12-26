@@ -292,13 +292,14 @@ def test_release_and_revocable_proof(warehouse):
     result, refs = validate(view, sql, "Doris", {TOTAL})
     assert result["valid"], result
     assert {GMV, OTHER, TOTAL, JOIN} <= set(refs)
-    assert not validate(view, SELECT, "Doris", {OTHER})[0]["valid"]
-    assert not validate(view, sql.replace("a.order_no=b.order_no", "a.v=b.v"), "Doris", {TOTAL})[0][
-        "valid"
-    ]
-    assert not validate(view, sql.replace(" GROUP BY order_no", "", 1), "Doris", {TOTAL})[0][
-        "valid"
-    ]
+    for statement, ref in (
+        (SELECT, OTHER),
+        (sql.replace("a.order_no=b.order_no", "a.v=b.v"), TOTAL),
+        (sql.replace(" GROUP BY order_no", "", 1), TOTAL),
+        (sql.replace(" GROUP BY order_no", ""), TOTAL),
+    ):
+        assert statement != sql
+        assert not validate(view, statement, "Doris", {ref})[0]["valid"]
     assert view["evidence"]["field:air_order.orders.os_type"]["payload"]["blocked_dialects"] == [
         "presto"
     ]
@@ -360,7 +361,8 @@ def test_model_namespaces_and_release_index(warehouse):
     assert not validate(view, SELECT, "Doris", {OTHER})[0]["valid"]
 
 
-def test_dialect_tokens_before_normalization(warehouse):
+@pytest.mark.parametrize("reverse", (True, False))
+def test_dialect_tokens_before_normalization(warehouse, reverse):
     docs = documents()
     metric = docs[MODEL]["datasets"][0]["metrics"][0]
     metric["expression"] = dict(
@@ -370,6 +372,8 @@ def test_dialect_tokens_before_normalization(warehouse):
             dict(dialect="Doris", expression="IFNULL(SUM(pay_amount), 0)"),
         ],
     )
+    if reverse:
+        metric["expression"]["nonportable_dialects"].reverse()
     assert not list(validate_tree(docs, "warehouse"))
     assert build_assets(docs)[GMV].payload["blocked_dialects"] == ["presto"]
     prepare(warehouse)

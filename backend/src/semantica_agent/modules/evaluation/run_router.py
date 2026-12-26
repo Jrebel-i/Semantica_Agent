@@ -4,33 +4,37 @@ import json
 from uuid import uuid4
 
 from fastapi import APIRouter, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.core.request_context import reply
+from semantica_agent.db.engine import create_session_factory, scalar_page
 from semantica_agent.modules.builds.models import CurrentRelease
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.chat.models import ChatConfiguration
-from semantica_agent.modules.chat.router import _actor, _build, _configuration
+from semantica_agent.modules.chat.router import _build, _configuration
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.dependencies import require_actor
 from semantica_agent.modules.iam.usecases import _utc_now
-from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
+from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_jobs_in_session
 from semantica_agent.modules.query.execution import evaluation_target
 from semantica_agent.modules.workspace.model_pool import _binding_ref, _credential, personal_models
 
 from . import cases, run_queries
-from .router import _reply, _uid
+from .router import _list_snapshot, _uid
 from .runs import (
     KIND,
+    MAX_CASES,
     Batch,
     Confirm,
     EvalReport,
     EvalSummary,
     Start,
     Task,
+    locked_task,
     missing,
     report,
     summaries,
@@ -45,11 +49,16 @@ ITEM = "/{run_id}/cases/{case_id}"
 def snapshot(state, db, actor, project, config, view):
     pid = project.project_id
     require_permission(actor, "ask:chat", project_id=pid)
-    pool = personal_models(state.engine, state.settings, actor=actor)
+    require_permission(actor, "personal:workspace")
+    # Pin the same binding that controls model discovery until this batch commits.
+    credential = _credential(db, actor.user.user_id, lock=True)
+    pool = personal_models(
+        state.engine, state.settings, actor=actor, selection=config, registry_session=db
+    )
     _configuration(pool, project, config)
     runner = next(r for r in pool.runners if r.agent_id == config.agent_runner)
     model = next(m for m in runner.models if m.model_id == config.model_id)
-    if not state.settings.chat_sandbox or current_id(db, pid) != view.release_id:
+    if not credential or not state.settings.chat_sandbox or current_id(db, pid) != view.release_id:
         raise unavailable()
     target = evaluation_target(state.settings, actor.user.user_id)
     return dict(
@@ -62,25 +71,26 @@ def snapshot(state, db, actor, project, config, view):
         target=target,
         k=8,
         build=_build(db, state.settings, config.agent_runner),
-        binding=_binding_ref(_credential(db, actor.user.user_id)),
+        binding=_binding_ref(credential),
         model=model.model_dump(),
         project_type=project.project_type,
     )
 
 
-def enqueue(db, batch, task):
-    job = submit_job_in_session(
-        db,
+def enqueue(db, batch, tasks):
+    inputs = [
         SubmitJobInput(
             project_id=batch.project_id,
             kind=KIND,
             dedupe_key=task.turn_id + ("-compare" if task.execution_ids else "-infer"),
             payload=dict(run_id=batch.run_id, case_id=task.case_id),
-        ),
-        user_id=batch.user_id,
-    )
-    task.job_id = job.job_id
-    db.add(task)
+        )
+        for task in tasks
+    ]
+    jobs = submit_jobs_in_session(db, inputs, user_id=batch.user_id)
+    for task, job in zip(tasks, jobs, strict=True):
+        task.job_id = job.job_id
+    db.add_all(tasks)
 
 
 def owned(db, pid, uid, rid):
@@ -91,10 +101,8 @@ def owned(db, pid, uid, rid):
 
 
 def snapshot_changed():
-    return AppError(
-        status_code=409,
-        code="EVAL_SNAPSHOT_CHANGED",
-        message="评测题目修订或发布版本已变化，请刷新确认后再执行",
+    return AppError.conflict(
+        "EVAL_SNAPSHOT_CHANGED", "评测题目修订或发布版本已变化，请刷新确认后再执行"
     )
 
 
@@ -110,24 +118,20 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
         for key in ("expected_case_revisions", "expected_release_id")
         if getattr(payload, key) is None
     }
-    canonical = (
-        payload.model_copy(
-            update={
-                "expected_case_revisions": dict(sorted(payload.expected_case_revisions.items()))
-            }
+    revisions = payload.expected_case_revisions
+    if revisions is not None:
+        payload = payload.model_copy(
+            update={"expected_case_revisions": dict(sorted(revisions.items()))}
         )
-        if payload.expected_case_revisions is not None
-        else payload
-    )
-    fingerprint = digest(canonical.model_dump_json(exclude=omitted))
+    fingerprint = digest(payload.model_dump_json(exclude=omitted))
     with factory.begin() as db:
         authorize(db, uid, project_id, "eval:manage", write=False)
         old = db.get(Batch, rid)
         if old:
             if old.fingerprint != fingerprint:
                 raise unavailable()
-            return _reply(request, report(db, old, state.settings))
-    actor = _actor(request)
+            return reply(request, report(db, old, state.settings))
+    actor = require_actor(request)
     require_permission(actor, "ask:chat", project_id=project_id)
     try:
         view = read_release(state.engine, state.settings, project_id, user_id=uid)
@@ -156,7 +160,7 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
             ):
                 raise snapshot_changed()
             try:
-                rows = cases.select_enabled(db, project_id, payload.case_ids)
+                rows = cases.select_enabled(db, project_id, payload.case_ids, batch_limit=MAX_CASES)
             except AppError as exc:
                 if payload.expected_case_revisions is not None and exc.code == "INVALID_CASE":
                     raise snapshot_changed() from exc
@@ -165,7 +169,7 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
                 row.case_id: row.revision for row in rows
             }:
                 raise snapshot_changed()
-            if not 1 <= len(rows) <= 100:
+            if not 1 <= len(rows) <= MAX_CASES:
                 raise cases.invalid()
             batch = Batch(
                 run_id=rid,
@@ -178,8 +182,8 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
             )
             db.add(batch)
             db.flush()
-            for row in rows:
-                task = Task(
+            tasks = [
+                Task(
                     run_id=rid,
                     case_id=row.case_id,
                     revision=row.revision,
@@ -188,9 +192,11 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
                     execution_ids=[],
                     turn_id=uuid4().hex,
                 )
-                enqueue(db, batch, task)
+                for row in rows
+            ]
+            enqueue(db, batch, tasks)
             db.flush()
-        return _reply(request, report(db, batch, state.settings))
+        return reply(request, report(db, batch, state.settings))
 
 
 @router.get("")
@@ -200,29 +206,15 @@ def history(
     page: int = Query(1, ge=1, le=1000000),
     page_size: int = Query(20, ge=1, le=100),
 ) -> ApiEnvelope[PaginatedData[EvalSummary]]:
-    uid = _uid(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
-        authorize(db, uid, project_id, "eval:manage", write=False)
-        filters = (Batch.user_id == uid, Batch.project_id == project_id)
-        total = db.scalar(select(func.count()).select_from(Batch).where(*filters))
-        rows = db.scalars(
+    with _list_snapshot(request, project_id) as (db, uid):
+        query = (
             select(Batch)
-            .where(*filters)
+            .where(Batch.user_id == uid, Batch.project_id == project_id)
             .order_by(Batch.created_at.desc(), Batch.run_id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
         )
-        items = summaries(db, list(rows))
-        return _reply(
-            request,
-            PaginatedData[EvalSummary](
-                items=items,
-                total=total,
-                page=page,
-                page_size=page_size,
-                total_pages=(total + page_size - 1) // page_size,
-            ),
-        )
+        total, rows = scalar_page(db, query, (page - 1) * page_size, page_size)
+        items = summaries(db, rows)
+        return reply(request, PaginatedData[EvalSummary].page_of(items, total, page, page_size))
 
 
 @router.get("/{run_id}")
@@ -231,7 +223,7 @@ def detail(request: Request, project_id: str, run_id: str) -> ApiEnvelope[EvalRe
     with create_session_factory(request.app.state.engine).begin() as db:
         batch = owned(db, project_id, uid, run_id)
         authorize(db, uid, project_id, "eval:manage", write=False)
-        return _reply(request, report(db, batch, request.app.state.settings))
+        return reply(request, report(db, batch, request.app.state.settings))
 
 
 def _act(request, pid, rid, key, confirm):
@@ -241,16 +233,15 @@ def _act(request, pid, rid, key, confirm):
         project, actor = authorize(db, uid, pid, "eval:manage")
         require_permission(actor, "ask:chat", project_id=pid)
         batch = owned(db, pid, uid, rid)
-        task = db.get(Task, (rid, key), with_for_update=True)
-        if not task:
+        target = locked_task(db, batch, key)
+        if not target:
             raise missing()
-        before = report(db, batch, state.settings)
-        item = next(i for i in before.items if i.case_id == key)
+        task, item = target
         if confirm:
             if (task.report.get("query") or {}).get("token") != confirm.token:
                 raise unavailable()
             if task.execution_ids:
-                return _reply(request, before)
+                return reply(request, report(db, batch, state.settings))
             if not item.query:
                 raise unavailable()
             task.execution_ids = run_queries.confirm(state, db, uid, task.turn_id, confirm.token)
@@ -258,7 +249,7 @@ def _act(request, pid, rid, key, confirm):
         else:
             if not item.retryable:
                 raise unavailable()
-            live = _actor(request)
+            live = require_actor(request)
             view = read_release(state.engine, state.settings, pid, user_id=uid)
             scope = batch.snapshot
             config = ChatConfiguration(
@@ -269,9 +260,9 @@ def _act(request, pid, rid, key, confirm):
             task.turn_id = uuid4().hex
             task.status = "queued"
             task.report = {"login_id": live.session_id}
-        enqueue(db, batch, task)
+        enqueue(db, batch, [task])
         db.flush()
-        return _reply(request, report(db, batch, state.settings))
+        return reply(request, report(db, batch, state.settings))
 
 
 @router.post(ITEM + "/confirm")

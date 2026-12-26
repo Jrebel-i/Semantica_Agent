@@ -1,3 +1,4 @@
+import { PageControls } from './ui/PageControls';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
+import { SelectField, TextField } from './ui/FormControls';
 import { useDraftDismissal } from './useDraftDismissal';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
@@ -27,7 +29,7 @@ import {
 import { AccessibleModal } from './AccessibleModal';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
-import { RequestStateView } from './RequestStateView';
+import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
 function matchesConfig(saved: DtbPullConfigItem, input: UpdateDtbPullConfigInput) {
   const scopes = (values: string[]) => JSON.stringify([...new Set(values)].sort());
@@ -80,14 +82,7 @@ export function DtbPullPanel(props: DtbPullPanelProps) {
 
 function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [overview, setOverview] = useState<DtbPullOverviewData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const [banner, setBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   const [page, setPage] = useState(1);
   const pageSize = 5;
@@ -130,7 +125,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     setOverview(null);
     setEditingConfig(false);
     setBanner(null);
-    setLoadError({ code: res.code, message: '当前身份无权访问拉取计划。', requestId: res.requestId, isForbidden: true });
+    setLoadError({ code: res.code, message: '当前身份无权访问拉取计划。', requestId: res.requestId, kind: 'forbidden' });
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
     return true;
   }, [onUnauthorized]);
@@ -166,7 +161,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
           return;
         }
         setOverview(null);
-        setLoadError({ code: 'INVALID_RESPONSE', message: '无法核对批次所属项目，请刷新。', requestId: res.requestId, isForbidden: false });
+        setLoadError({ code: 'INVALID_RESPONSE', message: '无法核对批次所属项目，请刷新。', requestId: res.requestId, kind: 'error' });
         return;
       }
       setOverview(res.data);
@@ -186,12 +181,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       syncFormFromOverview(res.data);
       return;
     } else {
-      setLoadError({
-        code: res.code,
-        message: '批次暂不可用，请重试。',
-        requestId: res.requestId,
-        isForbidden: res.kind === 'forbidden',
-      });
+      setLoadError({ ...toErrorState(res), message: '批次暂不可用，请重试。' });
     }
   }, [denied, page, project.project_id, syncFormFromOverview]);
 
@@ -365,17 +355,9 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   }
 
   const errorNotice = loadError && (
-    <RequestStateView
-      state={{
-        kind: loadError.isForbidden ? 'forbidden' : 'error',
-        code: loadError.code,
-        message: loadError.message,
-        requestId: loadError.requestId,
-        onRetry: () => void loadOverview(),
-      }}
-    />
+    <RequestStateView state={{ ...loadError, onRetry: () => void loadOverview() }} />
   );
-  if (loadError && (!overview || loadError.isForbidden)) return <div className="space-y-5">
+  if (loadError && (!overview || loadError.kind === 'forbidden')) return <div className="space-y-5">
     {header}
     {errorNotice}
   </div>;
@@ -392,19 +374,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const busy = loading || triggering || savingConfig || !!pendingBatchId;
   const archived = project.status !== 'active';
 
-  const notice = banner && (
-    <div
-      data-testid="dtb-pull-banner"
-      role={banner.kind === 'error' ? 'alert' : 'status'}
-      className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
-        banner.kind === 'error'
-          ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-          : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
-      }`}
-    >
-      {banner.text}
-    </div>
-  );
+  const notice = <ActionBanner banner={banner} testId="dtb-pull-banner" />;
 
   return (
     <div data-testid="dtb-pull-panel" className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
@@ -528,51 +498,22 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             </div>
 
             <div className="grid gap-3.5 sm:grid-cols-2">
-              <div>
-                <label htmlFor="dtb-whitelist-input" className="block text-[12px] font-medium">
-                  授权库表范围白名单（逗号分隔 `catalog` 或 `catalog.database`）
-                </label>
-                <input
-                  id="dtb-whitelist-input"
-                  data-testid="input-dtb-whitelist"
-                  type="text"
-                  value={whitelistText}
-                  onChange={(e) => {
-                    setWhitelistText(e.target.value);
-                    setConfirmed(false);
-                  }}
-                  placeholder="例如 hive.air_dw, hive.hotel_dw"
-                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-                />
-              </div>
+              <TextField
+                id="dtb-whitelist-input" data-testid="input-dtb-whitelist"
+                label="授权库表范围白名单（逗号分隔 `catalog` 或 `catalog.database`）" mono
+                value={whitelistText} onValue={value => { setWhitelistText(value); setConfirmed(false); }}
+                placeholder="例如 hive.air_dw, hive.hotel_dw"
+              />
 
               <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label htmlFor="dtb-cron-input" className="block text-[12px] font-medium">
-                    定时 Cron 表达式
-                  </label>
-                  <input
-                    id="dtb-cron-input"
-                    data-testid="input-dtb-cron"
-                    type="text"
-                    value={cronExpr}
-                    onChange={(e) => setCronExpr(e.target.value)}
-                    className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="dtb-tz-input" className="block text-[12px] font-medium">
-                    调度时区
-                  </label>
-                  <input
-                    id="dtb-tz-input"
-                    data-testid="input-dtb-timezone"
-                    type="text"
-                    value={timezone}
-                    onChange={(e) => setTimezone(e.target.value)}
-                    className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-                  />
-                </div>
+                <TextField
+                  id="dtb-cron-input" data-testid="input-dtb-cron" label="定时 Cron 表达式" mono
+                  value={cronExpr} onValue={setCronExpr}
+                />
+                <TextField
+                  id="dtb-tz-input" data-testid="input-dtb-timezone" label="调度时区" mono
+                  value={timezone} onValue={setTimezone}
+                />
               </div>
             </div>
 
@@ -617,25 +558,18 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             </div>
 
             {syncDimIndex && (
-              <div>
-                <label htmlFor="dtb-dim-source" className="block text-[12px] font-medium">
-                  已批准维度枚举数据源标识（仅允许平台管理员预置白名单）
-                </label>
-                <select
-                  id="dtb-dim-source"
-                  data-testid="input-dtb-dim-source"
-                  required
-                  value={approvedSources.includes(dimIndexSource) ? dimIndexSource : ''}
-                  onChange={(e) => {
-                    setDimIndexSource(e.target.value);
-                    setConfirmed(false);
-                  }}
-                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-                >
-                  <option value="">请选择已批准的数据源，或关闭同步</option>
-                  {approvedSources.map((source) => <option key={source}>{source}</option>)}
-                </select>
-              </div>
+              <SelectField
+                id="dtb-dim-source" data-testid="input-dtb-dim-source" label="已批准维度枚举数据源标识（仅允许平台管理员预置白名单）" mono
+                required
+                value={approvedSources.includes(dimIndexSource) ? dimIndexSource : ''}
+                onChange={(e) => {
+                  setDimIndexSource(e.target.value);
+                  setConfirmed(false);
+                }}
+              >
+                <option value="">请选择已批准的数据源，或关闭同步</option>
+                {approvedSources.map((source) => <option key={source}>{source}</option>)}
+              </SelectField>
             )}
 
             <label className="flex flex-wrap items-center gap-2 text-[13px]">
@@ -892,33 +826,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               );
             })}
 
-            {totalPages > 1 && (
-              <div className="flex items-center justify-between text-[12px] text-[var(--muted)]">
-                <span>
-                  第 {page} / {totalPages} 页
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="btn-dtb-prev-page"
-                    disabled={busy || page <= 1}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="rounded-lg border border-[var(--line)] px-2.5 py-1 hover:bg-[var(--hover)] disabled:opacity-50"
-                  >
-                    上一页
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="btn-dtb-next-page"
-                    disabled={busy || page >= totalPages}
-                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="rounded-lg border border-[var(--line)] px-2.5 py-1 hover:bg-[var(--hover)] disabled:opacity-50"
-                  >
-                    下一页
-                  </button>
-                </div>
-              </div>
-            )}
+            <PageControls prefix="dtb" page={page} totalPages={totalPages} setPage={setPage} busy={busy} />
           </div>
         ))}
       </section>

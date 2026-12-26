@@ -134,16 +134,41 @@ def test_concurrent_double_click_and_competing_operator(published):
     assert post(client, run, "reanalyze", headers=reviewer).status_code == 403
 
 
+def _legacy_sent_batch(client, factory, run, stage, ordinal):
+    from semantica_agent.modules.distillation.synthesis_records import BatchRecord
+
+    with factory.begin() as db:
+        db.add(
+            BatchRecord(
+                run_id=run.run_id,
+                stage=stage,
+                digest="a" * 64,
+                ordinal=ordinal,
+                inputs=[],
+                state="sent",
+            )
+        )
+    for body in (command(), command() | {"retry_uncertain": True}):
+        invalid = post(client, run, body=body)
+        assert invalid.status_code == 409 and invalid.json()["code"] == "SYNTHESIS_UNRESOLVED"
+        with factory() as db:
+            row = db.scalars(select(BatchRecord)).one()
+            assert row.state == "sent" and not row.attempts
+            assert not db.scalar(select(BackgroundJob).filter_by(kind="synthesis"))
+
+    # d2f78dc persisted this attempt before dispatch, without separate request IDs.
+    attempt = dict(job=None, generation=0, version=run.version, request="b" * 32)
+    with factory.begin() as db:
+        db.scalars(select(BatchRecord)).one().attempts = [attempt]
+    return attempt
+
+
 def test_no_retry_or_key_reuse_without_explicit_ack(published):
     from semantica_agent.modules.distillation.synthesis_records import BatchRecord
 
     client, _, args, run = published
-    with create_session_factory(args["engine"]).begin() as db:
-        db.add(
-            BatchRecord(
-                run_id=run.run_id, stage="map", digest="a" * 64, ordinal=0, inputs=[], state="sent"
-            )
-        )
+    factory = create_session_factory(args["engine"])
+    attempt = _legacy_sent_batch(client, factory, run, "map", 0)
     blocked = post(client, run)
     assert blocked.status_code == 409 and blocked.json()["code"] == "SYNTHESIS_USAGE_UNCERTAIN"
     acknowledged = command() | {"retry_uncertain": True}
@@ -152,9 +177,13 @@ def test_no_retry_or_key_reuse_without_explicit_ack(published):
         resumed.status_code == 200
         and post(client, run, body=acknowledged).json()["data"] == resumed.json()["data"]
     )
-    assert post(client, run).status_code == 409
-    with create_session_factory(args["engine"])() as db:
-        assert db.scalars(select(BatchRecord)).one().state == "retry"
+    changed = post(client, run)
+    assert changed.status_code == 409 and changed.json()["code"] == "SYNTHESIS_VERSION_CHANGED"
+    with factory() as db:
+        row = db.scalars(select(BatchRecord)).one()
+        assert row.state == "retry" and row.attempts == [dict(attempt, reconciled=True)]
+        job = db.scalars(select(BackgroundJob).filter_by(kind="synthesis")).one()
+        assert job.job_id == resumed.json()["data"]["job_id"]
 
 
 def test_resume_checks_remaining_budget_without_reset(published):
@@ -178,8 +207,14 @@ def test_resume_checks_remaining_budget_without_reset(published):
 
 
 def test_rejects_auth_scope_and_invalid_commands(published):
+    from test_zone_c_git_commit import _seed_user_headers
+
     client, _, args, run = published
+    outsider = _seed_user_headers(
+        args["settings"], user_id="outsider", username="outsider", role_id="user"
+    )
     for action in ("resume", "pause", "cancel", "reanalyze"):
+        assert post(client, run, action, headers=outsider).status_code == 403
         assert post(client, run, action, headers={"Authorization": ""}).status_code == 401
         assert post(client, run, action, params={"project_id": "other"}).status_code == 400
         assert (
@@ -271,21 +306,15 @@ def test_expired_concept_budget_prevents_retry_and_keeps_checkpoint(published):
 
     client, _, args, run = published
     Ledger(args["engine"], run.project_id, run.task_id, run.run_id, "a")
-    with create_session_factory(args["engine"]).begin() as db:
+    factory = create_session_factory(args["engine"])
+    with factory.begin() as db:
         scope = db.get(_Scope, (run.project_id, run.task_id, run.run_id, ""))
         scope.started_at -= timedelta(days=1)
-        db.add(
-            BatchRecord(
-                run_id=run.run_id,
-                stage="verify",
-                digest="a" * 64,
-                ordinal=1,
-                inputs=[],
-                state="sent",
-            )
-        )
-    resp = post(client, run, body=command() | {"retry_uncertain": True})
-    assert resp.status_code == 409 and resp.json()["code"] == "SYNTHESIS_BUDGET_EXHAUSTED"
-    with create_session_factory(args["engine"])() as db:
-        assert db.scalars(select(BatchRecord)).one().state == "sent"
-        assert not db.scalar(select(BackgroundJob).filter_by(kind="synthesis"))
+    attempt = _legacy_sent_batch(client, factory, run, "verify", 1)
+    for key in ("first", "retry"):
+        resp = post(client, run, body=command(key=key) | {"retry_uncertain": True})
+        assert resp.status_code == 409 and resp.json()["code"] == "SYNTHESIS_BUDGET_EXHAUSTED"
+        with factory() as db:
+            row = db.scalars(select(BatchRecord)).one()
+            assert row.state == "sent" and row.attempts == [attempt]
+            assert not db.scalar(select(BackgroundJob).filter_by(kind="synthesis"))

@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, requestZip, type ApiResult } from './apiClient';
+import { apiRequest, pageQuery, querySuffix, requestZip, type ApiResult } from './apiClient';
 
 export type ZoneCFilesData = components['schemas']['ZoneCFilesData'];
 export type ZoneCFolderNode = components['schemas']['ZoneCFolderNode'];
@@ -29,20 +29,13 @@ export async function fetchZoneCFiles(
   } = {},
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneCFilesData>> {
-  const qs = new URLSearchParams();
-  if (params.folder) {
-    qs.set('folder', params.folder);
-  }
-  if (params.path) {
-    qs.set('path', params.path);
-  }
-  if (params.commitSha) {
-    qs.set('commit_sha', params.commitSha);
-  }
-  qs.set('page', String(params.page ?? 1));
-  qs.set('page_size', String(params.pageSize ?? 8));
+  const suffix = pageQuery(params, 8, {
+    folder: params.folder,
+    path: params.path,
+    commit_sha: params.commitSha,
+  });
   return apiRequest<ZoneCFilesData>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/files?${qs.toString()}`,
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/files${suffix}`,
     { method: 'GET', signal },
   );
 }
@@ -60,26 +53,15 @@ export async function fetchZoneCEntities(
   } = {},
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneCEntitiesData>> {
-  const qs = new URLSearchParams();
-  if (params.entityKind) {
-    qs.set('entity_kind', params.entityKind);
-  }
-  if (params.origin) {
-    qs.set('origin', params.origin);
-  }
-  if (params.bindingStatus) {
-    qs.set('binding_status', params.bindingStatus);
-  }
-  if (params.search && params.search.trim()) {
-    qs.set('search', params.search.trim());
-  }
-  if (params.entityRef) {
-    qs.set('entity_ref', params.entityRef);
-  }
-  qs.set('page', String(params.page ?? 1));
-  qs.set('page_size', String(params.pageSize ?? 6));
+  const suffix = pageQuery(params, 6, {
+    entity_kind: params.entityKind,
+    origin: params.origin,
+    binding_status: params.bindingStatus,
+    search: params.search?.trim(),
+    entity_ref: params.entityRef,
+  });
   return apiRequest<ZoneCEntitiesData>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/entities?${qs.toString()}`,
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/entities${suffix}`,
     { method: 'GET', signal },
   );
 }
@@ -145,9 +127,7 @@ export async function listZoneCCommits(
   params?: { proposalId?: string },
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneCCommitRunsData>> {
-  const qs = new URLSearchParams();
-  if (params?.proposalId) qs.set('proposal_id', params.proposalId);
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const suffix = querySuffix({ proposal_id: params?.proposalId });
   return apiRequest<ZoneCCommitRunsData>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits${suffix}`,
     { method: 'GET', signal },
@@ -191,13 +171,10 @@ export function fetchMappingLedger(
   version: { commit_sha?: string | null; batch_id?: string | null; entity_ref?: string | null },
   signal: AbortSignal,
 ) {
-  const query = new URLSearchParams();
-  for (const key of ['commit_sha', 'batch_id', 'entity_ref'] as const) {
-    const value = version[key];
-    if (value) query.set(key, value);
-  }
+  const { commit_sha, batch_id, entity_ref } = version;
+  const suffix = querySuffix({ commit_sha, batch_id, entity_ref });
   return apiRequest<MappingLedger>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/mapping-ledger${query.size ? '?' + query : ''}`,
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/mapping-ledger${suffix}`,
     { signal },
   );
 }

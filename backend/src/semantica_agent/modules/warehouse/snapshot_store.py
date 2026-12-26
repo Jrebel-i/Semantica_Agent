@@ -8,14 +8,13 @@ import shutil
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
-from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import select
 
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
-from semantica_agent.modules.warehouse.publication import VERSION, manifest_for
+from semantica_agent.modules.warehouse.publication import VERSION, manifest_for, text_sha256
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -27,7 +26,7 @@ def _canonical(manifest: dict) -> str:
 
 
 def digest(manifest: dict) -> str:
-    return sha256(_canonical(manifest).encode()).hexdigest()
+    return text_sha256(_canonical(manifest))
 
 
 def _files(manifest: dict, tables: list[ZoneBTableSnapshot]) -> dict[str, str]:
@@ -55,15 +54,13 @@ def _files(manifest: dict, tables: list[ZoneBTableSnapshot]) -> dict[str, str]:
         ):
             raise ValueError("Mismatched Zone B table")
         # Never use external identifiers as filesystem paths.
-        prefix = sha256(fqn.encode()).hexdigest()
+        prefix = text_sha256(fqn)
         for name, key, payload in (
             ("ossie.yaml", "b1_sha256", table.b1_ossie_yaml),
             ("lineage.json", "b2_sha256", table.b2_lineage_json),
             ("etl_task.sql", "b3_sha256", table.b3_etl_sql),
         ):
-            if not isinstance(payload, str) or sha256(payload.encode()).hexdigest() != entry.get(
-                key
-            ):
+            if not isinstance(payload, str) or text_sha256(payload) != entry.get(key):
                 raise ValueError("Zone B payload digest mismatch")
             files[f"{prefix}.{name}"] = payload
     return files
@@ -123,13 +120,13 @@ def verify(root: Path, manifest: dict, tables: list[ZoneBTableSnapshot]) -> None
     """Only inspect the exact, fully delivered batch. Never create a missing directory."""
     files = _files(manifest, tables)
     with _root(root, create=False) as parent:
-        _verify_at(parent, digest(manifest), files)
+        _verify_at(parent, text_sha256(files["manifest.json"]), files)
 
 
 def publish(root: Path, manifest: dict, tables: list[ZoneBTableSnapshot]) -> str:
     """Only the importer calls this. A committed directory is always nonempty."""
     files = _files(manifest, tables)
-    name = digest(manifest)
+    name = text_sha256(files["manifest.json"])
     with _root(root, create=True) as parent:
         try:
             os.stat(name, dir_fd=parent, follow_symlinks=False)

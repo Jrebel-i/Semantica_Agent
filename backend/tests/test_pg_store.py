@@ -1,21 +1,30 @@
 """Exercise #101 with #100's disposable private PostgreSQL cluster and restricted logins."""
 
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 import test_postgres_projects as sandbox
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_project_pg import BASE, PAYLOAD
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build
+from semantica_agent.modules.builds.pg_store import (
+    _project,
+    collect_release,
+    verify_candidate,
+    verify_release,
+    write_candidate,
+)
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import claim_job
-from semantica_agent.modules.projects.pg_scope import preflight
+from semantica_agent.modules.projects.pg_scope import authorize_scope, preflight, search_transaction
 
 pytestmark = sandbox.pytestmark
 sandbox_pg = sandbox.pg
@@ -178,14 +187,27 @@ def _publish(stores, job, version, inputs):
         publish(s, job, version, inputs)
 
 
-def test_candidate_hidden_until_published_and_reusable_only_for_same_model(stores):
-    from semantica_agent.modules.builds.pg_store import (
-        verify_candidate,
-        verify_release,
-        write_candidate,
-    )
-    from semantica_agent.modules.projects.pg_scope import authorize_scope
+@contextmanager
+def _release_session(engine, owner, pid, version, *, building):
+    with Session(engine) as s, s.begin():
+        authorize_scope(
+            s,
+            user_id=owner,
+            project_id=pid,
+            release_id=version,
+            permission="builds:manage",
+            building=building,
+        )
+        yield s
 
+
+def _candidate(stores):
+    data = _build(stores)
+    write_candidate(stores[3], *data, lambda _: [[1, 0]])
+    return data
+
+
+def test_candidate_hidden_until_published_and_reusable_only_for_same_model(stores):
     pid, owner, reader, builder = stores
     job, version, inputs = _build(stores)
 
@@ -195,15 +217,7 @@ def test_candidate_hidden_until_published_and_reusable_only_for_same_model(store
 
     assert write_candidate(builder, job, version, inputs, embed) == 0
     verify_candidate(builder, job, version, inputs)
-    with Session(reader) as s, s.begin():
-        authorize_scope(
-            s,
-            user_id=owner,
-            project_id=pid,
-            release_id=version,
-            permission="builds:manage",
-            building=False,
-        )
+    with _release_session(reader, owner, pid, version, building=False) as s:
         assert not s.scalar(text("SELECT count(*) FROM semantica_search.knowledge_release_items"))
         assert not s.scalar(text("SELECT count(*) FROM semantica_search.knowledge_embeddings"))
     _publish(stores, job, version, inputs)
@@ -214,15 +228,7 @@ def test_candidate_hidden_until_published_and_reusable_only_for_same_model(store
     assert write_candidate(builder, *newer, embed) == 0
     _publish(stores, *newer)
     verify_release(reader, owner, pid, version, inputs)
-    with Session(reader) as s, s.begin():
-        authorize_scope(
-            s,
-            user_id=owner,
-            project_id=pid,
-            release_id=version,
-            permission="builds:manage",
-            building=False,
-        )
+    with _release_session(reader, owner, pid, version, building=False) as s:
         assert s.scalars(
             text("SELECT model_version FROM semantica_search.knowledge_embeddings")
         ).all() == ["v1"]
@@ -233,13 +239,6 @@ def test_candidate_hidden_until_published_and_reusable_only_for_same_model(store
 
 
 def test_empty_candidate_can_only_be_collected_after_failure_and_never_after_publish(stores):
-    from semantica_agent.modules.builds.pg_store import (
-        collect_release,
-        verify_candidate,
-        verify_release,
-        write_candidate,
-    )
-
     pid, owner, reader, builder = stores
     job, version, inputs = _build(stores, empty=True)
     assert write_candidate(builder, job, version, inputs, None) == 0
@@ -257,14 +256,8 @@ def test_empty_candidate_can_only_be_collected_after_failure_and_never_after_pub
 
 
 def test_builder_cannot_append_to_published_or_different_project(stores):
-    from sqlalchemy.exc import DBAPIError
-
-    from semantica_agent.modules.builds.pg_store import write_candidate
-    from semantica_agent.modules.projects.pg_scope import search_transaction
-
     pid, owner, _, builder = stores
-    data = _build(stores)
-    write_candidate(builder, *data, lambda _: [[1, 0]])
+    data = _candidate(stores)
     _publish(stores, *data)
     for project in ("other", pid):
         with (
@@ -289,8 +282,6 @@ def test_builder_cannot_append_to_published_or_different_project(stores):
 
 
 def test_lease_recheck_after_inference_and_invalid_vectors_leave_no_candidate(stores):
-    from semantica_agent.modules.builds.pg_store import collect_release, write_candidate
-
     pid, owner, reader, builder = stores
     job, version, inputs = _build(stores)
     for vector in ([0, 0], [1, float("nan")], [1], [1e-80, 0]):
@@ -308,23 +299,32 @@ def test_lease_recheck_after_inference_and_invalid_vectors_leave_no_candidate(st
     assert not collect_release(builder, owner, pid, version)
 
 
-def test_recheck_detects_mutated_candidate_and_rolls_back_fence(stores):
-    from semantica_agent.modules.builds.pg_store import write_candidate
-
-    pid, _, reader, builder = stores
+@pytest.mark.parametrize("form", ("newline", "space", "indent", "escape"))
+def test_build_rechecks_exact_manifest_text_after_embedding(stores, form):
+    _, _, reader, builder = stores
     job, version, inputs = _build(stores)
-    write_candidate(builder, job, version, inputs, lambda _: [[1, 0]])
-    from semantica_agent.modules.projects.pg_scope import authorize_scope
 
-    with Session(builder) as s, s.begin():
-        authorize_scope(
-            s,
-            user_id=job.user_id,
-            project_id=pid,
-            release_id=version,
-            permission="builds:manage",
-            building=True,
-        )
+    def alter_manifest(_):
+        with Session(reader) as db, db.begin():
+            build = db.get(Build, job.job_id)
+            raw = build.manifest
+            build.manifest = {
+                "newline": raw + "\n",
+                "space": " " + raw,
+                "indent": json.dumps(inputs, ensure_ascii=False, indent=2),
+                "escape": json.dumps(inputs, sort_keys=True, separators=(",", ":")),
+            }[form]
+            assert raw != build.manifest and json.loads(build.manifest) == inputs
+        return [[1, 0]]
+
+    with pytest.raises(ValueError, match="Candidate not owned by this build"):
+        write_candidate(builder, job, version, inputs, alter_manifest)
+
+
+def test_recheck_detects_mutated_candidate_and_rolls_back_fence(stores):
+    pid, _, reader, builder = stores
+    job, version, inputs = _candidate(stores)
+    with _release_session(builder, job.user_id, pid, version, building=True) as s:
         s.execute(
             text("""
             INSERT INTO semantica_search.knowledge_release_items
@@ -341,11 +341,8 @@ def test_recheck_detects_mutated_candidate_and_rolls_back_fence(stores):
 
 
 def test_read_permission_is_bound_to_the_current_user_and_project(sandbox_pg, stores):
-    from semantica_agent.modules.builds.pg_store import verify_release, write_candidate
-
-    pid, owner, reader, builder = stores
-    data = _build(stores)
-    write_candidate(builder, *data, lambda _: [[1, 0]])
+    pid, owner, reader, _ = stores
+    data = _candidate(stores)
     _publish(stores, *data)
     for permission in ("ask:chat", "knowledge:assets", "retrieval:debug"):
         verify_release(reader, owner, pid, data[1], data[2], permission=permission)
@@ -357,8 +354,6 @@ def test_read_permission_is_bound_to_the_current_user_and_project(sandbox_pg, st
 
 
 def test_only_reviewed_same_field_equalities_contribute_warehouse_values():
-    from semantica_agent.modules.builds.pg_store import _project
-
     def binding(name, condition, eligible=True):
         return dict(
             id=name,
@@ -393,14 +388,8 @@ def test_only_reviewed_same_field_equalities_contribute_warehouse_values():
 
 
 def test_sealed_candidate_rejects_second_writer_before_pointer_switch(stores):
-    from sqlalchemy.exc import DBAPIError
-
-    from semantica_agent.modules.builds.pg_store import verify_candidate, write_candidate
-    from semantica_agent.modules.projects.pg_scope import authorize_scope
-
     pid, owner, reader, builder = stores
-    data = _build(stores)
-    write_candidate(builder, *data, lambda _: [[1, 0]])
+    data = _candidate(stores)
     verify_candidate(builder, *data)
     other = create_engine(builder.url)
     try:
@@ -411,15 +400,10 @@ def test_sealed_candidate_rejects_second_writer_before_pointer_switch(stores):
             """UPDATE semantica_search.knowledge_candidates SET sealed=false
                  WHERE project_id=:pid AND release_id=:rid""",
         ):
-            with pytest.raises(DBAPIError) as err, Session(other) as s, s.begin():
-                authorize_scope(
-                    s,
-                    user_id=owner,
-                    project_id=pid,
-                    release_id=data[1],
-                    permission="builds:manage",
-                    building=True,
-                )
+            with (
+                pytest.raises(DBAPIError) as err,
+                _release_session(other, owner, pid, data[1], building=True) as s,
+            ):
                 s.execute(text(statement), dict(pid=pid, rid=data[1]))
             assert err.value.orig.sqlstate == "42501"
         _publish(stores, *data)
@@ -429,7 +413,6 @@ def test_sealed_candidate_rejects_second_writer_before_pointer_switch(stores):
 
 def test_join_proof_is_frozen_and_verified_in_the_same_rls_release(stores, sandbox_pg):
     from semantica_agent.modules.builds.pg_retention import pin_release
-    from semantica_agent.modules.builds.pg_store import verify_release, write_candidate
 
     pid, owner, reader, builder = stores
     _, admin, *_ = sandbox_pg
@@ -548,16 +531,27 @@ def pg_warehouse(sandbox_pg, tmp_path, monkeypatch):
 def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, monkeypatch):
     from test_build_incremental import submit
     from test_build_sources import prepare_warehouse
+    from test_document_snapshots import configure_migration, publish_version
     from test_join_proofs import JOIN, METRIC, PID, approved, report
+    from test_zone_a_policy import change
 
     from semantica_agent.modules.builds.views import read_release
     from semantica_agent.modules.jobs.usecases import run_claimed_job
+    from semantica_agent.request_budget import ModelBudget
 
     client, _, factory, _ = pg_warehouse
     engine = client.app.state.engine
     settings = client.app.state.settings
     prepare_warehouse(pg_warehouse)
     digest, _ = approved(client)
+    configure_migration(client)
+    for model in ("qwen-plus", "qwen-max"):
+        monkeypatch.setitem(
+            settings.platform_model_budgets,
+            model,
+            ModelBudget(window=32000, output=4096, margin=1024),
+        )
+    publish_version(client, settings, project_id=PID)
     jobs = f"/api/v1/builds/{PID}/jobs"
     job = submit(client, "full", jobs)
     result = run_claimed_job(engine, job, settings=settings)
@@ -569,7 +563,8 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
     assert view.storage_backend == "postgresql"
     assert view.manifest["join_proofs"][JOIN]["report_sha256"] == digest
     assert view.manifest["evidence"][METRIC]["sql_eligible"]
-    from test_mcp_metadata import cli
+    from test_mcp_metadata import URL, cli, search_warehouse
+    from test_project_mcp import account, rpc
     from test_query_grain import SQL
 
     from semantica_agent.modules.builds import indexes
@@ -577,11 +572,78 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
     )
-    ask = cli(client, query="按安卓端统计 metric:air__ticket_count")
+    headers = search_warehouse(
+        client, account(client, project=PID)[0], "按安卓端统计 metric:air__ticket_count"
+    )
     args = dict(sql=SQL + " AND d.os_platform_code = 'android'", dialect="Doris")
-    check = ask("validate_sql", **args)
+
+    def validate_original():
+        return rpc(
+            client, headers, "tools/call", dict(name="validate_sql", arguments=args), url=URL
+        )
+
+    check = validate_original().json()["result"]
     assert check["structuredContent"]["valid"], check
+    # A policy release hides A in both views without losing an independently approved JOIN.
+    assert any(c["zone"] == "A" for c in view.manifest["chunks"])
+    policy = f"/api/v1/builds/{PID}/zone-a-policy"
+    preview = client.get(policy).json()["data"]
+    transition = client.post(policy, json=change(preview))
+    assert transition.is_success, transition.text
+    job = transition.json()["data"]["job_id"]
+    assert run_claimed_job(engine, job, settings=settings) == "succeeded"
+    frozen = read_release(engine, settings, PID, user_id=uid)
+    assert frozen.release_id != view.release_id and frozen.manifest["documents"]
+    assert all(c["zone"] != "A" for c in frozen.manifest["chunks"])
+    for release in (view, frozen):
+        query = dict(
+            query="有效订单",
+            release_id=release.release_id,
+            zones=["A"],
+            channels=["exact", "lexical", "vector"],
+            rerank_enabled=False,
+        )
+        result = client.post(f"/api/v1/retrieval/{PID}/debug-search", json=query)
+        assert result.is_success, result.text
+        assert not result.json()["data"]["a_recall_enabled"]
+        assert result.json()["data"]["hits"] == []
+        assert release.manifest["join_proofs"][JOIN]["report_sha256"] == digest
+        assert release.manifest["evidence"][METRIC]["sql_eligible"]
+    fresh = cli(client, suffix="after", query="按安卓端统计 metric:air__ticket_count")
+    # SQL confirmation may not cross a release even when its proof is still current.
+    expired = validate_original()
+    assert expired.status_code == 409 and expired.json()["error"]["message"] == "QUERY_PLAN_STALE"
+    assert fresh("validate_sql", **args)["structuredContent"]["valid"]
     report(client, kind="sample")
-    assert not ask("validate_sql", **args)["structuredContent"]["valid"]
-    stale = read_release(engine, settings, PID, user_id=uid)
-    assert not stale.manifest["evidence"][METRIC]["sql_eligible"]
+    assert not fresh("validate_sql", **args)["structuredContent"]["valid"]
+    for version in (view.release_id, frozen.release_id):
+        stale = read_release(engine, settings, PID, user_id=uid, release_id=version)
+        assert not stale.manifest["evidence"][METRIC]["sql_eligible"]
+
+
+def test_initial_release_with_statistics_from_a_different_project(stores, sandbox_pg):
+    client, admin, *_ = sandbox_pg
+    pid, owner, reader, builder = stores
+    other = "proj_" + uuid4().hex[:12]
+    assert client.post(BASE, json={**PAYLOAD, "id": other}).is_success
+    seed = (other, owner, reader, builder)
+    prior = _candidate(seed)
+    _publish(seed, *prior)
+    with admin.begin() as db:
+        db.exec_driver_sql("""
+        ANALYZE semantica_search.knowledge_release_items(project_id,release_id),
+                semantica_search.knowledge_search_cards(project_id,card_hash),
+                semantica_search.knowledge_embeddings(project_id,embedding_hash,card_hash)
+        """)
+
+    ref = "concept:channel__android_native_client"
+    chunks = [dict(id=f"{ref}:{i}", source=ref, zone="C", text=f"安卓端 {i}") for i in range(3000)]
+    job, version, inputs = _build(stores, overlay=dict(chunks=chunks))
+    assert write_candidate(builder, job, version, inputs, lambda rows: [[1, 0] for _ in rows]) == 0
+    # Bound individual SQL statements only. The first release cannot wait for autoanalyze.
+    for engine in (builder, reader):
+        with engine.begin() as db:
+            db.exec_driver_sql("SET statement_timeout = '3s'")
+    _publish(stores, job, version, inputs)
+    verify_release(reader, owner, pid, version, inputs)
+    verify_release(reader, owner, other, *prior[1:])

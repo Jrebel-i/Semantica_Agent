@@ -8,11 +8,12 @@ from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import safe_request_id
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.core.request_context import reply, resolve_project_scope, safe_request_id
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.models import Rollback
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.dependencies import require_actor
 from semantica_agent.modules.iam.models import AuthSession
 from semantica_agent.modules.iam.usecases import _as_utc, _record_audit, _utc_now
 from semantica_agent.modules.mcp.models import McpSession
@@ -106,23 +107,14 @@ def check_grant(db, plan, row=None):
     eligible(db, plan)
     meta = plan.cli_request
     if not meta.get("credential") or meta.get("approval") != grant_digest(plan):
-        raise AppError(
-            status_code=409, code="QUERY_CONFIRMATION_REQUIRED", message="请本人在工作台确认该计划"
-        )
+        raise AppError.conflict("QUERY_CONFIRMATION_REQUIRED", "请本人在工作台确认该计划")
     if row and (
-        row.slot,
-        row.version,
-        row.user_id,
-        row.project_id,
-        row.validation,
-        row.credential_digest,
-    ) != (
-        plan.slot,
-        meta["version"],
-        plan.user_id,
-        plan.project_id,
-        plan.validation,
-        meta["credential"],
+        row.slot != plan.slot
+        or row.version != meta["version"]
+        or row.user_id != plan.user_id
+        or row.project_id != plan.project_id
+        or row.validation != plan.validation
+        or row.credential_digest != meta["credential"]
     ):
         raise plans.stale()
 
@@ -143,9 +135,7 @@ def _view(plan, sa):
 
 
 def _owner(request, pid):
-    from semantica_agent.modules.chat.router import _actor, resolve_project_scope
-
-    actor = _actor(request)
+    actor = require_actor(request, project_id=pid)
     if resolve_project_scope(request, pid) != pid:
         raise plans.stale()
     require_permission(actor, "ask:chat", project_id=pid)
@@ -183,31 +173,47 @@ def lock_owner(db, actor, plan):
     return live
 
 
-def _owned(db, uid, pid):
+def owner_slots(uid, pid):
     p = plans.QueryPlan
-    return db.scalars(
-        select(p).where(
-            p.user_id == uid,
-            p.project_id == pid,
-            p.cli_request.is_not(None),
-            p.validation.is_not(None),
-            p.mcp_session.is_not(None),
-        )
+    return select(p).where(
+        p.user_id == uid,
+        p.project_id == pid,
+        p.cli_request.is_not(None),
+        p.mcp_session.is_not(None),
+    )
+
+
+def _validated(uid, pid):
+    return owner_slots(uid, pid).where(plans.QueryPlan.validation.is_not(None))
+
+
+def audit_decision(db, request, live, sa_id, action, target_id):
+    _record_audit(
+        db,
+        action=action,
+        outcome="authorized",
+        actor_user_id=live.user_id,
+        session_id=sa_id,
+        request_id=safe_request_id(request),
+        category="query",
+        project_id=live.project_id,
+        target_id=target_id,
+        release_id=live.release_id,
+        reason_code=live.project_id,
+        now=_utc_now(),
     )
 
 
 @router.get("/plans")
 def listing(request: Request, project_id: str) -> ApiEnvelope[CliPlans]:
-    from semantica_agent.modules.chat.router import _reply
-
     actor = _owner(request, project_id)
     uid = actor.user.user_id
     items = []
     state = request.app.state
     scopes = {}
     marker = None
-    with create_session_factory(state.engine)() as db:
-        for plan in _owned(db, uid, project_id):
+    with database_session(state.engine) as db:
+        for plan in db.scalars(_validated(uid, project_id)):
             try:
                 if plan.cli_request.get("login_id", actor.session_id) != actor.session_id:
                     continue
@@ -223,24 +229,26 @@ def listing(request: Request, project_id: str) -> ApiEnvelope[CliPlans]:
                 items.append(_view(plan, sa))
             except AppError:
                 continue
-    return _reply(request, CliPlans(items=sorted(items, key=lambda i: i.created_at, reverse=True)))
+    return reply(request, CliPlans(items=sorted(items, key=lambda i: i.created_at, reverse=True)))
 
 
 @router.post("/plans/{plan_id}/confirm")
 def confirm(
     request: Request, project_id: str, plan_id: str, payload: execution.Confirmation
 ) -> ApiEnvelope[CliPlan]:
-    from semantica_agent.modules.chat.router import _reply
-
     actor = _owner(request, project_id)
     uid = actor.user.user_id
     state = request.app.state
     factory = create_session_factory(state.engine)
     with factory() as db:
-        matches = [p for p in _owned(db, uid, project_id) if p.validation["version"] == plan_id]
+        query = _validated(uid, project_id).where(
+            plans.QueryPlan.validation["version"].as_string() == plan_id
+        )
+        matches = list(db.scalars(query.limit(2)))
         if (
             len(matches) != 1
             or payload.version != plan_id
+            or matches[0].validation.get("version") != plan_id
             or payload.sha256 != matches[0].validation["sha256"]
         ):
             raise plans.stale()
@@ -260,21 +268,8 @@ def confirm(
                 "approval"
             ] != grant_digest(live):
                 raise plans.stale()
-            return _reply(request, _view(live, sa))
+            return reply(request, _view(live, sa))
         live.cli_request = dict(live.cli_request, credential=marker, approval=grant_digest(live))
-        _record_audit(
-            db,
-            action="cli_query_confirm",
-            outcome="authorized",
-            actor_user_id=uid,
-            session_id=sa.sa_id,
-            request_id=safe_request_id(request),
-            category="query",
-            project_id=project_id,
-            target_id=plan_id,
-            release_id=live.release_id,
-            reason_code=project_id,
-            now=_utc_now(),
-        )
+        audit_decision(db, request, live, sa.sa_id, "cli_query_confirm", plan_id)
         result = _view(live, sa)
-    return _reply(request, result)
+    return reply(request, result)

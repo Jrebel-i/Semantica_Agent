@@ -8,6 +8,7 @@ import {
   Sliders,
   Sparkles,
 } from 'lucide-react';
+import { FormActions, FormError, SelectField, TextField } from './ui/FormControls';
 import { modelLabel, operationFailure } from './operationLabels';
 import { useDraftDismissal } from './useDraftDismissal';
 import type { AccessResult } from './useOperationAccess';
@@ -664,137 +665,53 @@ export function AgentRunnersModelsSection({
       >
         <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleRegisterSubmit(e)} className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label htmlFor="reg-runner-id" className="block text-[12px] font-medium">
-                运行器标识 (agent_id)
-              </label>
-              <input
-                id="reg-runner-id"
-                data-testid="input-reg-runner-id"
-                type="text"
-                value={regId}
-                onChange={(e) => setRegId(e.target.value)}
-                placeholder="例如 custom-pi"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-              />
-            </div>
-            <div>
-              <label htmlFor="reg-runner-name" className="block text-[12px] font-medium">
-                显示名称
-              </label>
-              <input
-                id="reg-runner-name"
-                data-testid="input-reg-runner-name"
-                type="text"
-                value={regName}
-                onChange={(e) => setRegName(e.target.value)}
-                placeholder="例如 Custom Agent Runner"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px]"
-              />
-            </div>
-            <div>
-              <label htmlFor="reg-runner-pkg" className="block text-[12px] font-medium">
-                NPM 包名
-              </label>
-              <input
-                id="reg-runner-pkg"
-                data-testid="input-reg-runner-pkg"
-                type="text"
-                value={regPackage}
-                onChange={(e) => setRegPackage(e.target.value)}
-                placeholder="例如 @acme/custom-agent"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-              />
-            </div>
-            <div>
-              <label htmlFor="reg-runner-ver" className="block text-[12px] font-medium">
-                固定版本号 (SemVer)
-              </label>
-              <input
-                id="reg-runner-ver"
-                data-testid="input-reg-runner-ver"
-                type="text"
-                value={regVersion}
-                onChange={(e) => setRegVersion(e.target.value)}
-                placeholder="例如 0.1.0"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="reg-runner-proto" className="block text-[12px] font-medium">
-              协议兼容族
-            </label>
-            <select
-              id="reg-runner-proto"
-              data-testid="select-reg-runner-proto"
-              value={regProtocol}
-              onChange={(e) => setRegProtocol(e.target.value as ProtocolFamily)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px]"
-            >
-              {Object.entries(protocols).map(([value,label])=><option key={value} value={value}>{label}</option>)}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="reg-runner-models" className="block text-[12px] font-medium">
-              默认推荐模型列表（逗号分隔）
-            </label>
-            <input
-              id="reg-runner-models"
-              data-testid="input-reg-runner-models"
-              type="text"
-              value={regModelsCsv}
-              onChange={(e) => setRegModelsCsv(e.target.value)}
-              placeholder="输入模型标识，用逗号分隔"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
+            <TextField
+              id="reg-runner-id" data-testid="input-reg-runner-id" label="运行器标识 (agent_id)" mono
+              value={regId} onValue={setRegId}
+              placeholder="例如 custom-pi"
+            />
+            <TextField
+              id="reg-runner-name" data-testid="input-reg-runner-name" label="显示名称"
+              value={regName} onValue={setRegName}
+              placeholder="例如 Custom Agent Runner"
+            />
+            <TextField
+              id="reg-runner-pkg" data-testid="input-reg-runner-pkg" label="NPM 包名" mono
+              value={regPackage} onValue={setRegPackage}
+              placeholder="例如 @acme/custom-agent"
+            />
+            <TextField
+              id="reg-runner-ver" data-testid="input-reg-runner-ver" label="固定版本号 (SemVer)" mono
+              value={regVersion} onValue={setRegVersion}
+              placeholder="例如 0.1.0"
             />
           </div>
 
-          <div>
-            <label htmlFor="reg-runner-digest" className="block text-[12px] font-medium">
-              候选镜像摘要（可选，sha256:...）
-            </label>
-            <input
-              id="reg-runner-digest"
-              data-testid="input-reg-runner-digest"
-              type="text"
-              value={regDigest}
-              onChange={(e) => setRegDigest(e.target.value)}
-              placeholder="sha256:..."
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
+          <SelectField
+            id="reg-runner-proto" data-testid="select-reg-runner-proto" label="协议兼容族"
+            value={regProtocol}
+            onChange={(e) => setRegProtocol(e.target.value as ProtocolFamily)}
+          >
+            {Object.entries(protocols).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+          </SelectField>
 
-          {regError && (
-            <div
-              role="alert"
-              data-testid="reg-runner-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {regError}
-            </div>
-          )}
+          <TextField
+            id="reg-runner-models" data-testid="input-reg-runner-models" label="默认推荐模型列表（逗号分隔）" mono
+            value={regModelsCsv} onValue={setRegModelsCsv}
+            placeholder="输入模型标识，用逗号分隔"
+          />
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={exit.dismiss}
-              disabled={savingRegister}
-              className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-register-runner"
-              disabled={savingRegister}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
-            >
-              {savingRegister ? '注册中…' : '提交注册'}
-            </button>
-          </div>
+          <TextField
+            id="reg-runner-digest" data-testid="input-reg-runner-digest" label="候选镜像摘要（可选，sha256:...）" mono
+            value={regDigest} onValue={setRegDigest}
+            placeholder="sha256:..."
+          />
+
+          <FormError message={regError} testId="reg-runner-error" />
+
+          <FormActions compact submitId="btn-submit-register-runner" onCancel={exit.dismiss} pending={savingRegister}>
+            {savingRegister ? '注册中…' : '提交注册'}
+          </FormActions>
         </form>
       </AccessibleModal>
 
@@ -807,45 +724,18 @@ export function AgentRunnersModelsSection({
         onClose={exit.dismiss}
       >
         <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleEditSubmit(e)} className="space-y-3">
-          <div>
-            <label htmlFor="edit-runner-name" className="block text-[12px] font-medium">
-              显示名称
-            </label>
-            <input
-              id="edit-runner-name"
-              data-testid="input-edit-runner-name"
-              type="text"
-              value={editName}
-              onChange={(e) => setEditName(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="edit-runner-ver" className="block text-[12px] font-medium">
-              目标 NPM 版本 (SemVer)
-            </label>
-            <input
-              id="edit-runner-ver"
-              data-testid="input-edit-runner-ver"
-              type="text"
-              value={editVersion}
-              onChange={(e) => setEditVersion(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="edit-runner-digest" className="block text-[12px] font-medium">
-              候选镜像摘要 (sha256:...)
-            </label>
-            <input
-              id="edit-runner-digest"
-              data-testid="input-edit-runner-digest"
-              type="text"
-              value={editDigest}
-              onChange={(e) => setEditDigest(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
+          <TextField
+            id="edit-runner-name" data-testid="input-edit-runner-name" label="显示名称"
+            value={editName} onValue={setEditName}
+          />
+          <TextField
+            id="edit-runner-ver" data-testid="input-edit-runner-ver" label="目标 NPM 版本 (SemVer)" mono
+            value={editVersion} onValue={setEditVersion}
+          />
+          <TextField
+            id="edit-runner-digest" data-testid="input-edit-runner-digest" label="候选镜像摘要 (sha256:...)" mono
+            value={editDigest} onValue={setEditDigest}
+          />
           <div>
             <p className="text-xs text-[var(--muted)]">当前 · {editingRunner?.default_models?.map(modelLabel).join('、') || '未设置'}{' '}
               <button type="button" disabled={savingEdit} onClick={()=>{setDirty(true);setEditModelsCsv('');}}>清空模型列表</button>
@@ -873,34 +763,11 @@ export function AgentRunnersModelsSection({
             <span>启用此运行器（禁用后阻止新会话）</span>
           </label>
 
-          {editRunnerError && (
-            <div
-              role="alert"
-              data-testid="edit-runner-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {editRunnerError}
-            </div>
-          )}
+          <FormError message={editRunnerError} testId="edit-runner-error" />
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={exit.dismiss}
-              disabled={savingEdit}
-              className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-edit-runner"
-              disabled={savingEdit}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
-            >
-              {savingEdit ? '保存中…' : '保存运行器配置'}
-            </button>
-          </div>
+          <FormActions compact submitId="btn-submit-edit-runner" onCancel={exit.dismiss} pending={savingEdit}>
+            {savingEdit ? '保存中…' : '保存运行器配置'}
+          </FormActions>
         </form>
       </AccessibleModal>
 
@@ -913,62 +780,22 @@ export function AgentRunnersModelsSection({
         onClose={exit.dismiss}
       >
         <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleVerifySubmit(e)} className="space-y-3">
-          <div>
-            <label htmlFor="verify-runner-ver" className="block text-[12px] font-medium">
-              待验证版本 (SemVer)
-            </label>
-            <input
-              id="verify-runner-ver"
-              data-testid="input-verify-runner-ver"
-              type="text"
-              value={verifyVersion}
-              onChange={(e) => setVerifyVersion(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="verify-runner-digest" className="block text-[12px] font-medium">
-              待验证镜像摘要 (sha256:&lt;64位十六进制&gt;)
-            </label>
-            <input
-              id="verify-runner-digest"
-              data-testid="input-verify-runner-digest"
-              type="text"
-              value={verifyDigest}
-              onChange={(e) => setVerifyDigest(e.target.value)}
-              placeholder="sha256:..."
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
+          <TextField
+            id="verify-runner-ver" data-testid="input-verify-runner-ver" label="待验证版本 (SemVer)" mono
+            value={verifyVersion} onValue={setVerifyVersion}
+          />
+          <TextField
+            id="verify-runner-digest" data-testid="input-verify-runner-digest"
+            label="待验证镜像摘要 (sha256:&lt;64位十六进制&gt;)" mono
+            value={verifyDigest} onValue={setVerifyDigest}
+            placeholder="sha256:..."
+          />
 
-          {verifyError && (
-            <div
-              role="alert"
-              data-testid="verify-runner-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {verifyError}
-            </div>
-          )}
+          <FormError message={verifyError} testId="verify-runner-error" />
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={exit.dismiss}
-              disabled={runningVerify}
-              className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-verify-runner"
-              disabled={runningVerify}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
-            >
-              {runningVerify ? '验证中…' : '执行启动与握手验证'}
-            </button>
-          </div>
+          <FormActions compact submitId="btn-submit-verify-runner" onCancel={exit.dismiss} pending={runningVerify}>
+            {runningVerify ? '验证中…' : '执行启动与握手验证'}
+          </FormActions>
         </form>
       </AccessibleModal>
     </div>

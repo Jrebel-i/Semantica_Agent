@@ -9,11 +9,17 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_db_engine, create_session_factory
+from semantica_agent.db.engine import create_db_engine, create_session_factory, database_session
 from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.usecases import _record_audit, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
-from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, job_heartbeat
+from semantica_agent.modules.jobs.usecases import (
+    ClaimedJob,
+    JobExecutionOutcome,
+    job_heartbeat,
+    live_attempt,
+    lock_job,
+)
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
 from .events import check_approvals, complete_covered
@@ -24,22 +30,18 @@ from .usecases import check_scope, compile_manifest, current_id, digest, project
 
 
 def _fence(session: Session, job: ClaimedJob, **values) -> None:
-    now = _utc_now()
+    _, now = lock_job(session, job.job_id, _utc_now)
     result = session.execute(
         update(BackgroundJob)
         .where(
-            BackgroundJob.job_id == job.job_id,
+            live_attempt(job.job_id, job.lease_token, job.attempt, now),
             BackgroundJob.project_id == job.project_id,
-            BackgroundJob.state == "running",
-            BackgroundJob.lease_token == job.lease_token,
-            BackgroundJob.attempt == job.attempt,
-            BackgroundJob.lease_until > now,
             BackgroundJob.input_version == job.input_version,
         )
         .values(updated_at=now, **values)
     )
     if result.rowcount != 1:
-        raise AppError(status_code=409, code="BUILD_LEASE_LOST", message="构建租约已失效")
+        raise AppError.conflict("BUILD_LEASE_LOST", "构建租约已失效")
 
 
 def _progress(engine: Engine, job: ClaimedJob, stage: str, reused: int = 0):
@@ -52,11 +54,17 @@ def _progress(engine: Engine, job: ClaimedJob, stage: str, reused: int = 0):
         build.chunk_count = build.chunk_total if stage == "verify" else 0
 
 
+def _build_actor(session, job):
+    return resolve_job_actor(
+        session, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
+    )
+
+
 def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settings: Settings):
     pid = job.project_id
     with create_session_factory(engine).begin() as session:
         lock_project(session, pid)
-        actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+        actor = _build_actor(session, job)
         project = project_for(session, pid, actor, write=True)
         build = session.get(Build, job.job_id)
         if (
@@ -67,7 +75,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             or current_snapshot_ref(session, pid) != inputs["a_version"]
             or project.default_dialect != inputs["policy"]["dialect"]
         ):
-            raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="构建基准已变更")
+            raise AppError.conflict("BUILD_BASE_CHANGED", "构建基准已变更")
         if project.project_type == "warehouse" and inputs["b_version"]:
             cfg = check_scope(session, settings, pid, inputs)
             latest = latest_success(session, pid)
@@ -77,15 +85,11 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 or latest.snapshot_status != "imported"
                 or cfg.max_deletions != inputs["policy"]["max_deletions"]
             ):
-                raise AppError(
-                    status_code=409, code="BUILD_SCOPE_CHANGED", message="数仓范围已变更"
-                )
+                raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
             from .join_guard import join_blocks
 
             if join_blocks(session, project, inputs):
-                raise AppError(
-                    status_code=409, code="JOIN_REPORT_INVALID", message="关联证明失效，请重新构建"
-                )
+                raise AppError.conflict("JOIN_REPORT_INVALID", "关联证明失效，请重新构建")
         check_approvals(session, pid, inputs)
         transition = _transition(session, project, build, job, actor)
         policy = inputs.get("a_policy", {})
@@ -93,9 +97,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             policy.get("mode", "bootstrap"),
             policy.get("online_recall", True),
         ):
-            raise AppError(
-                status_code=409, code="BUILD_INPUT_CHANGED", message="文档治理策略已变化"
-            )
+            raise AppError.conflict("BUILD_INPUT_CHANGED", "文档治理策略已变化")
         from .indexes import lock_versions
 
         lock_versions(session, inputs["index_config"])
@@ -157,8 +159,8 @@ def _transition(session, project, build, job, actor):
 def _check_inputs(session, settings, engine, project, job):
     build = session.get(Build, job.job_id)
     if current_id(session, job.project_id) != build.base_release:
-        raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="生效基准已变化")
-    actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+        raise AppError.conflict("BUILD_BASE_CHANGED", "生效基准已变化")
+    actor = _build_actor(session, job)
     transition = _transition(session, project, build, job, actor)
     manifest, delta = compile_manifest(
         session,
@@ -177,7 +179,7 @@ def _check_inputs(session, settings, engine, project, job):
         or delta != (json.loads(build.report_json) if build.report_json else None)
         or (settings.build_strict_isolation and json.loads(manifest)["quarantine"])
     ):
-        raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="构建输入已变更")
+        raise AppError.conflict("BUILD_INPUT_CHANGED", "构建输入已变更")
 
 
 def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExecutionOutcome:
@@ -185,8 +187,8 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
     version = uuid4().hex
     try:
         with job_heartbeat(engine, job, settings.job_lease_seconds):
-            with create_session_factory(engine)() as session:
-                actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+            with database_session(engine) as session:
+                actor = _build_actor(session, job)
                 project = project_for(session, job.project_id, actor, write=True)
                 build = session.get(Build, job.job_id)
                 if (
@@ -220,7 +222,7 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                 reused = 0
             _progress(engine, job, "verify", reused)
             stores.verify(version, inputs["graph"], inputs["chunks"])
-            with create_session_factory(engine)() as session:
+            with database_session(engine) as session:
                 project = project_for(session, job.project_id, actor, write=True)
                 _check_inputs(session, settings, engine, project, job)
             _publish(engine, job, version, inputs, settings)
@@ -235,7 +237,7 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
     from .pg_store import verify_candidate, verify_release, write_candidate
 
     if not settings.builder_database_url:
-        raise AppError(status_code=503, code="BUILD_ROLE_UNAVAILABLE", message="未配置构建身份")
+        raise AppError.unavailable("BUILD_ROLE_UNAVAILABLE", "未配置构建身份")
     if previous:
         verify_release(engine, job.user_id, job.project_id, base_release, previous)
     builder = create_db_engine(settings.builder_database_url)
@@ -259,8 +261,8 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
         reused = write_candidate(builder, job, version, inputs, embed)
         _progress(engine, job, "verify", reused)
         verify_candidate(builder, job, version, inputs)
-        with create_session_factory(engine)() as session:
-            actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+        with database_session(engine) as session:
+            actor = _build_actor(session, job)
             live = project_for(session, job.project_id, actor, write=True)
             _check_inputs(session, settings, engine, live, job)
         _publish(builder, job, version, inputs, settings)

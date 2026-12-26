@@ -1,7 +1,7 @@
 """A chat answer pins its own release, including while archived."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 import test_pg_store as store
@@ -102,13 +102,20 @@ def test_archived_answer_pins_release_until_deletion(
                     json={"message_id": frames[0]["message_id"]},
                 )
             )
-            snapshot = dict(
-                message_id=frames[0]["message_id"],
-                preview_digest=preview["preview_digest"],
-                expires_days=1,
-            )
-            item = data(client.patch(path, json={"share": snapshot}))["shares"][0]
-            url = "/api/v1/chat/shares/" + item["share_id"]
+            snapshots = {}
+            for days in (30, 7, 1):
+                snapshot = dict(
+                    message_id=frames[0]["message_id"],
+                    preview_digest=preview["preview_digest"],
+                    expires_days=days,
+                )
+                item = data(client.patch(path, json={"share": snapshot}))["shares"][0]
+                assert all(item[k] == preview[k] for k in preview if k != "preview_digest")
+                expires = datetime.fromisoformat(item["expires_at"])
+                assert expires - datetime.fromisoformat(item["created_at"]) == timedelta(days=days)
+                url = "/api/v1/chat/shares/" + item["share_id"]
+                snapshots[url] = item
+            assert len(snapshots) == 3
             copy = data(
                 client.post(
                     url + "/clone", json={key: BODY[key] for key in ("agent_runner", "model_id")}
@@ -120,11 +127,11 @@ def test_archived_answer_pins_release_until_deletion(
     age = timedelta(microseconds=1)
     assert not retire_release(builder, owner, pid, old, retain_for=age)
     assert data(client.get(path))["runs"][0]["events"][2]["data"] == frames[2]
-    assert (
-        data(client.get(url)) == item and item["release_id"] == old and "memo.md" not in str(item)
-    )
+    for url, item in snapshots.items():
+        assert data(client.get(url)) == item and item["release_id"] == old
+        assert "memo.md" not in str(item)
     data(client.delete(path))
-    assert client.get(url).status_code == 404
+    assert all(client.get(url).status_code == 404 for url in snapshots)
     assert retire_release(builder, owner, pid, old, retain_for=age)
 
 

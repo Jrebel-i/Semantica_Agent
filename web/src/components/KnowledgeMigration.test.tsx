@@ -181,12 +181,15 @@ it('核对模型 2 校验独立性和预算，支持保存及清空，并对敏�
   ]);
 });
 
-it('legacy 协议不因核对模型 2 缺预算阻塞，且受保护模型标识不回显到 DOM',async()=>{
+it.each(['legacy', 'semantic_v2'].flatMap(protocol =>
+  ['secret-tag', 'route-2', '配置#分支'].map(suffix => ({ protocol, suffix })),
+))('按 $protocol 核验预算，保留且隐藏核对模型后缀 $suffix',async({protocol, suffix})=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
+  const model = 'protected#' + suffix;
   const config={version:2,base_url:'https://gateway.invalid',bound:true,
-    default_distill_model:'primary',default_verify_model:'first',secondary_verify_model:'protected#secret-tag',
-    verification_policy:{stage1_protocol:'legacy',stage2_protocol:'legacy',independent_verifier_count:2,quorum_required:2,semantic_v2_ready:false,blockers:['protected#secret-tag 缺少可用的模型预算']},
+    default_distill_model:'primary',default_verify_model:'first',secondary_verify_model:model,
+    verification_policy:{stage1_protocol:'legacy',stage2_protocol:protocol,independent_verifier_count:2,quorum_required:2,semantic_v2_ready:false,blockers:[model+' 缺少可用的模型预算']},
     model_budgets:[{model:'primary',input_limit:5000},{model:'first',input_limit:5000,audit_input_limit:0}]};
   vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
     if(url.endsWith('/admin/platform-sk')){
@@ -202,13 +205,15 @@ it('legacy 协议不因核对模型 2 缺预算阻塞，且受保护模型标识
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
   await openScope(user);
   expect(await screen.findByText(/版本 2.*核对 2 protected/)).toBeVisible();
-  expect(document.body).not.toHaveTextContent('secret-tag');
+  expect(document.body).not.toHaveTextContent(suffix);
   expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('');
-  expect(button('预览范围')).toBeEnabled();
+  if (protocol === 'legacy') expect(button('预览范围')).toBeEnabled();
+  else expect(button('预览范围')).toBeDisabled();
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'primary-2');
   await user.click(button('保存平台模型'));
-  expect(writes).toEqual([expect.objectContaining({default_distill_model:'primary-2',secondary_verify_model:'protected#secret-tag'})]);
+  expect(writes).toEqual([expect.objectContaining({default_distill_model:'primary-2',secondary_verify_model:model})]);
+  expect(document.body).not.toHaveTextContent(suffix);
 });
 
 it('平台配置版本冲突保留输入，撤权移除模型与预览且不再读取管理接口',async()=>{
@@ -307,14 +312,14 @@ it('不确定批次须明确核对后才能继续，操作以执行详情为准'
   expect(writes).toEqual([{expected_version:3,retry_uncertain:true,idempotency_key:expect.any(String)}]);
 });
 
-it('发起结果不确定时重试使用相同校验值和幂等标识',async()=>{
+it.each([1, 2, 3])('发起结果连续 %i 次不确定时重试使用相同校验值和幂等标识',async attempts=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
   vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
     if(url.endsWith('/preview')) return reply(preview);
     if(url.endsWith('/synthesis-tasks')){
       writes.push(JSON.parse(String(init.body)));
-      return writes.length===1?reply(null,503):reply({task_id:'task1'});
+      return writes.length<=attempts?reply(null,503):reply({task_id:'task1'});
     }
     return reply(page);
   });
@@ -322,13 +327,18 @@ it('发起结果不确定时重试使用相同校验值和幂等标识',async()=
   await openScope(user);
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
-  expect(await screen.findByText(/发起结果未确认/)).toBeVisible();
-  await user.click(button('重试原请求'));
-  expect(writes).toHaveLength(2);
-  expect(writes[0]).toEqual(writes[1]);
+  for (let i = 0; i < attempts; i++) {
+    expect(await screen.findByText(/发起结果未确认/)).toBeVisible();
+    await user.click(button('重试原请求'));
+  }
+  expect(writes).toHaveLength(attempts + 1);
+  expect(writes[0]).toEqual(expect.objectContaining({
+    mode:'full',preview_digest:preview.preview_digest,idempotency_key:expect.stringMatching(/\S/),
+  }));
+  for (const write of writes.slice(1)) expect(write).toEqual(writes[0]);
 });
 
-it('从业务文档预览目标与取证范围，改变概念后不能提交旧预览，Esc 返回文档库并恢复焦点',async()=>{
+it.each(['数', '（月）', '{Backspace}'])('改变概念 %s 后不能提交旧预览，Esc 返回文档库并恢复焦点',async change=>{
   const user=userEvent.setup();
   vi.stubGlobal('fetch',async(url:string)=>reply(url.endsWith('/preview')?preview:page));
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
@@ -339,7 +349,7 @@ it('从业务文档预览目标与取证范围，改变概念后不能提交旧�
   await user.click(button('预览范围'));
   expect(await screen.findByText(/目标文档 1 篇.*授权取证 4 篇/)).toBeVisible();
   expect(button('开始迁移')).toBeEnabled();
-  await user.type(screen.getByLabelText('指定概念'),'数');
+  await user.type(screen.getByLabelText('指定概念'),change);
   expect(screen.queryByRole('button',{name:'开始迁移'})).toBeNull();
   await user.keyboard('{Escape}');
   expect(trigger).toHaveAttribute('aria-selected','true');
@@ -379,9 +389,13 @@ it('从全量预览进入无提案的概念，续扫提交当前版本，并发�
   ]);
 });
 
-it.each([['synced', '部分同步'], ['migrating', '迁移中']])('列表和详情按 %s 显示隔离数量', async (status, label) => {
+it.each(['synced', 'migrating'].flatMap(status => [false, true].flatMap(partial_quarantine =>
+  [0, 2, 17].map(quarantined_count => ({ status, partial_quarantine, quarantined_count })),
+)))('列表和详情按 $status / $partial_quarantine / $quarantined_count 显示隔离数量', async ({
+  status, partial_quarantine, quarantined_count,
+}) => {
   const doc = { project_id:'kb', doc_id:'partial', folder_path:'规则', filename:'部分.md',
-    migration_status:status, latest_version_number:1, partial_quarantine:true, quarantined_count:2 };
+    migration_status:status, latest_version_number:1, partial_quarantine, quarantined_count };
   const version = {version_id:'v1', version_number:1, migration_status:status, content_sha256:'a'.repeat(64), parser_version:'v1'};
   vi.stubGlobal('fetch', async (url:string) => {
     if (url.includes('/tree?')) return reply({...page,project_id:'kb',folders:[],items:[doc],status_counts:{all:1}});
@@ -390,8 +404,13 @@ it.each([['synced', '部分同步'], ['migrating', '迁移中']])('列表和详�
     return reply(page);
   });
   render(<ZoneADocumentsPanel project={project}/>);
-  expect(await screen.findByTestId('badge-status-partial')).toHaveTextContent(`${label} · 已隔离 2 条`);
-  expect(await screen.findByTestId('doc-detail-migration-status')).toHaveTextContent(`${label} · 已隔离 2 条`);
+  const partial = partial_quarantine && quarantined_count > 0;
+  const label = status === 'migrating' ? '迁移中' : partial ? '部分同步' : '已同步';
+  for (const id of ['badge-status-partial', 'doc-detail-migration-status']) {
+    const badge = await screen.findByTestId(id);
+    expect(badge).toHaveTextContent(partial ? `${label} · 已隔离 ${quarantined_count} 条` : label);
+    if (!partial) expect(badge).not.toHaveTextContent('已隔离');
+  }
   if (status === 'migrating') expect(screen.queryByText(/部分同步/)).toBeNull();
 });
 

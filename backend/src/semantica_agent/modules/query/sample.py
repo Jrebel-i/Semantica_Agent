@@ -1,6 +1,5 @@
 """Explicit personal sampling. Never publish business rows or use the project pull key."""
 
-import hashlib
 import math
 import re
 import time
@@ -11,12 +10,9 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import current_request_id
+from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.builds.views import read_release
-from semantica_agent.modules.credentials.usecases import (
-    PURPOSE_USER_DTB_DEV_KEY,
-    resolve_credential_secret,
-)
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _record_audit, _utc_now
 from semantica_agent.modules.projects.models import Project
@@ -47,7 +43,7 @@ class SampleResult(BaseModel):
 
 
 def _denied():
-    return AppError(status_code=403, code="SAMPLE_DENIED", message="表或字段不在当前取样范围内")
+    return AppError.forbidden("SAMPLE_DENIED", "表或字段不在当前取样范围内")
 
 
 def _columns(view, table, options):
@@ -60,10 +56,7 @@ def _columns(view, table, options):
         name = field["name"]
         if field["partition_status"] == "unknown":
             raise ValueError
-        if any(
-            mapping.datasets[table].intersection(mapping.items[ref]["sources"])
-            for ref in mapping.fields[table, name]
-        ):
+        if mapping.mapped_fields((table, name)):
             allowed.append(name)
     selected = options.columns if options.columns is not None else allowed[:15]
     partitions = schema["partition_columns"]
@@ -112,6 +105,7 @@ def _cell(value):
 def sample(state, pid, uid, table, options, request_id, authorize_actor, context=None):
     from semantica_agent.modules.mcp.models import TurnSession
 
+    from .execution import personal
     from .sample_gateway import latest_partition_sql, resolve_latest, run_query
 
     engine = state.engine
@@ -120,7 +114,7 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
 
     web = isinstance(context, TurnSession)
     actor_key = context.run_id if web else context.sa_id if context else None
-    target = hashlib.sha256(f"{pid}:{table}".encode()).hexdigest()
+    target = digest(f"{pid}:{table}")
 
     release = None
 
@@ -157,11 +151,7 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
         with Session(engine) as db:
             project = db.get(Project, pid)
             if project and project.project_type != "warehouse":
-                raise AppError(
-                    status_code=422,
-                    code="PROJECT_NO_WAREHOUSE_ZONE",
-                    message="纯知识项目不支持物理取样",
-                )
+                raise AppError.invalid("PROJECT_NO_WAREHOUSE_ZONE", "纯知识项目不支持物理取样")
         release = read_release(
             engine, settings, pid, user_id=uid, release_id=context.release_id if context else None
         )
@@ -172,9 +162,7 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
         view = release.manifest
         batch = view["b_version"]
         if not context and options.batch_id != batch:
-            raise AppError(
-                status_code=409, code="SAMPLE_VERSION_CHANGED", message="请切换到当前发布的表版本"
-            )
+            raise AppError.conflict("SAMPLE_VERSION_CHANGED", "请切换到当前发布的表版本")
         columns, types = _columns(view, table, options)
         keys = list(types)
         dialect = view["policy"]["dialect"]
@@ -204,16 +192,13 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
                     live.manifest, table, options
                 ) != (columns, types):
                     raise _denied()
-            credential = resolve_credential_secret(
-                engine, settings, owner_type="user", owner_id=uid, purpose=PURPOSE_USER_DTB_DEV_KEY
-            )
-            marker = hashlib.sha256(credential.secret.encode()).digest()
+            secret, marker = personal(engine, settings, uid)
             if fingerprint is not None and marker != fingerprint:
                 raise _denied()
             fingerprint = marker
             if stage != "return":
                 audit(stage, "authorized")
-            return credential.secret
+            return secret
 
         gateway = state.dtb_gateway_client
         partitions = {}
@@ -282,6 +267,4 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
         ) from None
     except (ValueError, TypeError, KeyError):
         audit("invalid", "failed")
-        raise AppError(
-            status_code=422, code="SAMPLE_UNVERIFIED", message="无法核验分区、字段或返回数据"
-        ) from None
+        raise AppError.invalid("SAMPLE_UNVERIFIED", "无法核验分区、字段或返回数据") from None

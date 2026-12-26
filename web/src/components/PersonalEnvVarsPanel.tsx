@@ -1,30 +1,29 @@
-import { CheckCircle2, KeyRound, Lock, Pencil, Plus, Trash2 } from 'lucide-react';
+import { KeyRound, Lock, Plus } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { RequestGenerationGuard } from '../lib/apiClient';
+import { reportUnauthorized, RequestGenerationGuard } from '../lib/apiClient';
 import {
   fetchPersonalEnvVars,
   savePersonalEnvVars,
   type PersonalEnvVarItem,
 } from '../lib/workspaceApi';
+import { FormActions, TextField } from './ui/FormControls';
 import { useUnsavedChanges } from './UnsavedChanges';
+import { PersonalDeleteDialog, PersonalItemActions } from './PersonalDeleteDialog';
 import { AccessibleModal } from './AccessibleModal';
-import { RequestStateView } from './RequestStateView';
+import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
 interface PersonalEnvVarsPanelProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
+function unchangedVariable({ key, value, secret }: PersonalEnvVarItem) {
+  return { key, value: secret ? undefined : value, secret };
+}
+
 export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelProps) {
   const [items, setItems] = useState<PersonalEnvVarItem[]>([]);
   const [reservedPrefixes, setReservedPrefixes] = useState<string[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const [banner, setBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   // Add / Edit Modal
   const [formOpen, setFormOpen] = useState(false);
@@ -60,17 +59,10 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
       return;
     }
     setLoading(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data || !Array.isArray(res.data.items)) {
-      setLoadError({
-        code: res.code || 'ENV_VAR_LOAD_FAILED',
-        message: res.message || '无法加载个人环境变量',
-        requestId: res.requestId,
-        isForbidden: res.kind === 'forbidden',
-      });
+      setLoadError({ ...toErrorState(res), code: res.code || 'ENV_VAR_LOAD_FAILED',
+        message: res.message || '无法加载个人环境变量' });
       return;
     }
     setItems(res.data.items);
@@ -81,23 +73,14 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
     void loadEnvVars();
   }, [loadEnvVars]);
 
-  const openAddModal = () => {
-    setEditingKey(null);
-    setKeyInput('');
+  function openForm(item?: PersonalEnvVarItem) {
+    setEditingKey(item?.key ?? null);
+    setKeyInput(item?.key ?? '');
     setValueInput('');
-    setSecretInput(true);
+    setSecretInput(item?.secret ?? true);
     setKeyError(null);
     setFormOpen(true);
-  };
-
-  const openEditModal = (item: PersonalEnvVarItem) => {
-    setEditingKey(item.key);
-    setKeyInput(item.key);
-    setValueInput('');
-    setSecretInput(item.secret);
-    setKeyError(null);
-    setFormOpen(true);
-  };
+  }
 
   const handleSaveEnvVar = async (e: FormEvent) => {
     e.preventDefault();
@@ -118,43 +101,29 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
       return;
     }
 
-    const nextPayload = editingKey
-      ? items.map((it) => {
-          if (it.key !== editingKey) {
-            return { key: it.key, value: it.secret ? undefined : it.value, secret: it.secret };
-          }
-          return {
-            key: cleanedKey,
-            value: valueInput || (it.secret || secretInput ? undefined : it.value),
-            secret: secretInput,
-          };
-        })
-      : [
-          ...items.map((it) => ({
-            key: it.key,
-            value: it.secret ? undefined : it.value,
-            secret: it.secret,
-          })),
-          { key: cleanedKey, value: valueInput, secret: secretInput },
-        ];
+    const nextPayload = items.map((item) => {
+      if (!editingKey || item.key !== editingKey) return unchangedVariable(item);
+      return {
+        key: cleanedKey,
+        value: valueInput || (item.secret || secretInput ? undefined : item.value),
+        secret: secretInput,
+      };
+    });
+    if (!editingKey) nextPayload.push({ key: cleanedKey, value: valueInput, secret: secretInput });
 
     setSubmitting(true);
     setKeyError(null);
     const res = await savePersonalEnvVars(nextPayload);
     setSubmitting(false);
 
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data) {
       // Preserve form inputs and display reserved/duplicate error in-place at key field
       setKeyError(`${res.code} · 保存失败，请检查名称和新值。请求号 ${res.requestId ?? '未知'}`);
       return;
     }
     setItems(res.data.items);
-    setFormOpen(false);
-    setValueInput('');
+    closeForm();
     setBanner({
       kind: 'ok',
       text: editingKey
@@ -167,20 +136,11 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
     if (!deleteTarget) {
       return;
     }
-    const remaining = items
-      .filter((it) => it.key !== deleteTarget.key)
-      .map((it) => ({
-        key: it.key,
-        value: it.secret ? undefined : it.value,
-        secret: it.secret,
-      }));
+    const remaining = items.filter((it) => it.key !== deleteTarget.key).map(unchangedVariable);
     setSubmitting(true);
     const res = await savePersonalEnvVars(remaining);
     setSubmitting(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data) {
       setBanner({ kind: 'error', text: `${res.code}: ${res.message}` });
       setDeleteTarget(null);
@@ -209,7 +169,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
         <button
           type="button"
           data-testid="btn-open-add-env"
-          onClick={openAddModal}
+          onClick={() => openForm()}
           className="inline-flex shrink-0 items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
         >
           <Plus className="h-3.5 w-3.5" />
@@ -217,33 +177,12 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
         </button>
       </div>
 
-      {banner && (
-        <div
-          data-testid="env-action-banner"
-          role={banner.kind === 'error' ? 'alert' : 'status'}
-          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            banner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-          <span>{banner.text}</span>
-        </div>
-      )}
+      <ActionBanner banner={banner} testId="env-action-banner" icon />
 
       {loading ? (
         <RequestStateView state={{ kind: 'loading', label: '正在加载环境变量…' }} />
       ) : loadError ? (
-        <RequestStateView
-          state={{
-            kind: loadError.isForbidden ? 'forbidden' : 'error',
-            code: loadError.code,
-            message: loadError.message,
-            requestId: loadError.requestId,
-            onRetry: () => void loadEnvVars(),
-          }}
-        />
+        <RequestStateView state={{ ...loadError, onRetry: () => void loadEnvVars() }} />
       ) : items.length === 0 ? (
         <RequestStateView
           state={{
@@ -278,24 +217,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid={`btn-edit-env-${item.key}`}
-                  onClick={() => openEditModal(item)}
-                  className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                  <span>编辑</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid={`btn-delete-env-${item.key}`}
-                  onClick={() => setDeleteTarget(item)}
-                  className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/30 px-2.5 py-1.5 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>删除</span>
-                </button>
+                <PersonalItemActions id={`env-${item.key}`} edit={() => openForm(item)} remove={() => setDeleteTarget(item)} />
               </div>
             </div>
           ))}
@@ -318,19 +240,11 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
           onSubmit={(e) => void handleSaveEnvVar(e)}
           className="space-y-3.5"
         >
-          <div>
-            <label htmlFor="env-key-input" className="block text-[12px] font-medium">
-              变量名 (Key)
-            </label>
-            <input
-              id="env-key-input"
-              data-testid="input-env-key"
-              type="text"
-              value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
-              placeholder="例如 CUSTOM_REPORT_TAG"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[13px]"
-            />
+          <TextField
+            id="env-key-input" data-testid="input-env-key" label="变量名 (Key)" size="medium" mono
+            value={keyInput} onValue={setKeyInput}
+            placeholder="例如 CUSTOM_REPORT_TAG"
+          >
             {keyError && (
               <p
                 role="alert"
@@ -340,7 +254,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
                 {keyError}
               </p>
             )}
-          </div>
+          </TextField>
 
           <label className="flex items-center gap-2 text-[13px]">
             <input
@@ -356,79 +270,30 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
             </span>
           </label>
 
-          <div>
-            <label htmlFor="env-value-input" className="block text-[12px] font-medium">
-              {editingKey && secretInput ? '新变量值（留空保持原加密值不变）' : '变量值'}
-            </label>
-            <input
-              id="env-value-input"
-              data-testid="input-env-value"
-              type={secretInput ? 'password' : 'text'}
-              autoComplete="off"
-              value={valueInput}
-              onChange={(e) => setValueInput(e.target.value)}
-              placeholder={
-                editingKey && secretInput ? '留空保持原值，或输入新敏感值替换' : '输入变量值'
-              }
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[13px]"
-            />
-          </div>
+          <TextField
+            id="env-value-input" data-testid="input-env-value"
+            label={editingKey && secretInput ? '新变量值（留空保持原加密值不变）' : '变量值'} size="medium" mono
+            type={secretInput ? 'password' : 'text'} autoComplete="off" value={valueInput}
+            onValue={setValueInput}
+            placeholder={editingKey && secretInput ? '留空保持原值，或输入新敏感值替换' : '输入变量值'}
+          />
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={requestClose}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              data-testid="btn-submit-env-var"
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white"
-            >
-              {submitting ? '保存中…' : '保存变量'}
-            </button>
-          </div>
+          <FormActions submitId="btn-submit-env-var" onCancel={requestClose} pending={submitting} padding="pt-1">
+            {submitting ? '保存中…' : '保存变量'}
+          </FormActions>
         </form>
       </AccessibleModal>
 
       {/* Delete Impact Confirmation Modal */}
-      <AccessibleModal
+      <PersonalDeleteDialog kind="env"
         open={deleteTarget !== null}
         title={`确认删除变量「${deleteTarget?.key ?? ''}」？`}
         description="取消将保留原变量值与加密记录；确认删除后新建的问数会话将不再注入此变量。"
-        onClose={() => !submitting && setDeleteTarget(null)}
+        submitting={submitting} cancel={() => setDeleteTarget(null)} confirm={handleConfirmDelete}
       >
-        <div data-testid="env-delete-confirm-modal" className="space-y-4 text-[13px]">
-          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3">
-            影响说明：删除环境变量 <span className="font-mono font-semibold">{deleteTarget?.key}</span>{' '}
-            不影响当前进行中的历史轮次，但新开启的会话与工具沙箱将无法读取该变量。
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              data-testid="btn-cancel-delete-env"
-              disabled={submitting}
-              onClick={() => setDeleteTarget(null)}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5"
-            >
-              取消保留
-            </button>
-            <button
-              type="button"
-              data-testid="btn-confirm-delete-env"
-              disabled={submitting}
-              onClick={() => void handleConfirmDelete()}
-              className="rounded-[9px] bg-red-600 px-4 py-1.5 font-medium text-white"
-            >
-              {submitting ? '删除中…' : '确认删除'}
-            </button>
-          </div>
-        </div>
-      </AccessibleModal>
+        影响说明：删除环境变量 <span className="font-mono font-semibold">{deleteTarget?.key}</span>{' '}
+        不影响当前进行中的历史轮次，但新开启的会话与工具沙箱将无法读取该变量。
+      </PersonalDeleteDialog>
     </section>
   );
 }

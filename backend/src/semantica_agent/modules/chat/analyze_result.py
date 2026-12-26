@@ -11,10 +11,14 @@ from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 from typing import BinaryIO
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 # Only canonical, fixed-point text is eligible. Leading zeros may denote identifiers.
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,75})(?:\.[0-9]{1,76})?")
+# A strict subset of _NUMBER with at most 18 whole and 16 fractional digits.
+_FIXED_34_16 = r"\A-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,16})?\z"
 
 
 def _mean(total, count):
@@ -35,6 +39,45 @@ def _text(value):
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def _sum_limit(kind):
+    if pa.types.is_integer(kind):
+        return 2**63
+    if pa.types.is_decimal(kind) and kind.bit_width in (128, 256):
+        precision = 38 if kind.bit_width == 128 else 76
+        return Decimal(10) ** (precision - kind.scale)
+
+
+def _totals(array, count):
+    if limit := _sum_limit(array.type):
+        bounds = pc.min_max(array).as_py()
+        low, high = Decimal(bounds["min"]), Decimal(bounds["max"])
+        # Arrow sums in fixed width. Bound *every partial sum* before using it.
+        if max(abs(low), abs(high)) * count < limit:
+            return low, high, pc.sum(array).as_py()
+    # Use a bounded histogram when fixed-point text repeats within the batch.
+    counts = None
+    if array.type == pa.string() and array.nbytes <= 1 << 20:
+        histogram = pc.value_counts(array)
+        if len(histogram) * 2 < count:
+            array, repeats = histogram.flatten()
+            counts = repeats.to_pylist()
+        elif pc.all(pc.match_substring_regex(array, _FIXED_34_16)).as_py():
+            return _totals(pc.cast(array, pa.decimal128(34, 16)), count)
+    numbers = []
+    total = Decimal(0)
+    for i, value in enumerate(array.to_pylist()):
+        if value is None:
+            continue
+        if type(value) not in (Decimal, int) and not (
+            isinstance(value, str) and _NUMBER.fullmatch(value)
+        ):
+            return None
+        number = Decimal(value)
+        numbers.append(number)
+        total += number * counts[i] if counts else number
+    return min(numbers), max(numbers), total
+
+
 @dataclass
 class _Column:
     name: str
@@ -45,23 +88,20 @@ class _Column:
     numeric: bool = True
 
     def add(self, array):
-        self.count += len(array) - array.null_count
-        if not self.numeric:
+        count = len(array) - array.null_count
+        self.count += count
+        if not self.numeric or not count:
             return
-        for value in array.to_pylist():
-            if value is None:
-                continue
-            if type(value) not in (Decimal, int) and not (
-                isinstance(value, str) and _NUMBER.fullmatch(value)
-            ):
-                self.numeric = False
-                break
-            number = Decimal(value)
-            self.total += number
-            if self.low is None or number < self.low:
-                self.low = number
-            if self.high is None or number > self.high:
-                self.high = number
+        stats = _totals(array, count)
+        if stats is None:
+            self.numeric = False
+            return
+        low, high, total = stats
+        self.total += total
+        if self.low is None or low < self.low:
+            self.low = low
+        if self.high is None or high > self.high:
+            self.high = high
 
     def summary(self, rows):
         result = dict(
@@ -85,14 +125,19 @@ class _Column:
 
 def _summarize(file, expected):
     with pq.ParquetFile(file) as data, localcontext(prec=192):
-        names = data.schema_arrow.names
+        schema = data.schema_arrow
+        names = schema.names
         _require(data.metadata.num_rows == expected and names)
         _require(sum(map(len, names)) < 1024 * 1024)
         _require(all(n and n.strip() == n and n.isprintable() for n in names))
         _require(len({n.casefold() for n in names}) == len(names))
         columns = [_Column(name) for name in names]
         rows = 0
-        for batch in data.iter_batches(batch_size=2048, use_threads=False):
+        batch_size = 2048
+        if all(_sum_limit(f.type) for f in schema):
+            width = sum(f.type.bit_width // 8 for f in schema)
+            batch_size = max(batch_size, min(65536, (1 << 20) // width))
+        for batch in data.iter_batches(batch_size=batch_size, use_threads=False):
             rows += batch.num_rows
             for i, column in enumerate(columns):
                 column.add(batch.column(i))

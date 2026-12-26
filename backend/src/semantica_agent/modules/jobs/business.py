@@ -1,5 +1,6 @@
 """Adapters for outbox records created by business use cases."""
 
+from pydantic import ValidationError
 from sqlalchemy import Engine
 
 from semantica_agent.config import Settings
@@ -71,7 +72,7 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
             return bool(build and build.project_id == row.project_id and not build.release_id)
         if row.kind == "zone_c_commit":
             proposal_id = payload.get("proposal_id")
-            if not isinstance(proposal_id, str):
+            if not isinstance(proposal_id, str) or type(payload.get("revision")) is not int:
                 return False
             proposal = session.get(DistillationProposal, proposal_id)
             return (
@@ -156,7 +157,9 @@ def execute(
         return execute_build(engine, settings, job)
     try:
         with create_session_factory(engine)() as session:
-            actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+            actor = resolve_job_actor(
+                session, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
+            )
             if job.kind == "zone_a.migrate":
                 task = session.get(ZoneAMigrationTask, job.payload["task_id"])
                 if not task or task.job_id != job.job_id or task.project_id != job.project_id:
@@ -180,14 +183,18 @@ def execute(
                 request_id=job.job_id,
             )
             return _migration_outcome(result)
-        commit = commit_approved_revision(
-            engine,
-            job.project_id,
-            CommitApprovedRevisionInput(
+        try:
+            revision = CommitApprovedRevisionInput(
                 proposal_id=job.payload["proposal_id"],
                 revision=job.payload["revision"],
                 expected_manifest_sha256=job.payload["manifest_sha256"],
-            ),
+            )
+        except (KeyError, ValidationError):
+            return JobExecutionOutcome(status="failed", error_code="VALIDATION_ERROR")
+        commit = commit_approved_revision(
+            engine,
+            job.project_id,
+            revision,
             actor=actor,
             request_id=job.job_id,
             zone_c_git_root=settings.resolved_zone_c_git_root,

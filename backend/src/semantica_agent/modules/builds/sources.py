@@ -3,8 +3,10 @@
 import hashlib
 import json
 from collections import defaultdict
+from functools import cache
+from itertools import batched
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
@@ -19,8 +21,9 @@ from semantica_agent.modules.documents import snapshots
 from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
 from semantica_agent.modules.documents.parser import PARSER_VERSION
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.baselines import current_files
 from semantica_agent.modules.semantics.batch_validator import _own_payload
-from semantica_agent.modules.semantics.ledger import _current_files, analyze
+from semantica_agent.modules.semantics.ledger import analyze
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCCommitRun
 from semantica_agent.modules.semantics.native import REVISION, validate_tree
@@ -216,8 +219,7 @@ def _warehouse(session, settings, project_id, view, nodes):
         _chunks(view, key, "B", table.b1_ossie_yaml, table_ref=table.table_fqn)
 
 
-def _tree(session, settings, project, view):
-    files = _current_files(session, project.project_id)
+def _tree(session, settings, project, view, files):
     adapter = _resolve_git_adapter(
         session.get_bind(), project, zone_c_git_root=settings.resolved_zone_c_git_root
     )
@@ -288,28 +290,24 @@ def _tree(session, settings, project, view):
     return docs
 
 
-def _ontology_history(session, pid, commit, revision, assets):
+def _ontology_history(session, pid, commit, revision, assets, manifest, evidence):
     """Follow approved bases while the exact definition survives in the file."""
     path = commit.file_path
-    refs = {r for r, a in assets.items() if a.file_path == path}
+    refs = assets.keys()
     visited = set()
     while refs:
         if commit.commit_sha in visited or not revision:
             raise ValueError("Invalid ontology history")
         visited.add(commit.commit_sha)
-        frozen, bases = reviewed_files(revision)
-        file = next(f for f in frozen if f["file_path"] == path)
+        file = manifest(revision)[path]
         previous = build_assets({path: load_strict_yaml(file["yaml_content"])}, include_yaml=False)
         refs = {r for r in refs if r in previous and previous[r].payload == assets[r].payload}
         if not refs:
             break
         yield commit, revision, refs
-        replacements = [
-            *json.loads(revision.evidence_items_json),
-            *json.loads(revision.conflicts_json),
-        ]
-        refs = refs - {i.get("target_ref") for i in replacements}
-        if not bases[path] or not refs:
+        _, replacements, _ = evidence(revision)
+        refs = refs - replacements.keys()
+        if not file["base_commit"] or not refs:
             break
         commit, revision = session.execute(
             select(ZoneCCommit, DistillationRevision)
@@ -322,41 +320,87 @@ def _ontology_history(session, pid, commit, revision, assets):
             .where(
                 ZoneCCommit.project_id == pid,
                 ZoneCCommit.file_path == path,
-                ZoneCCommit.commit_sha == bases[path],
+                ZoneCCommit.commit_sha == file["base_commit"],
             )
         ).one()
 
 
-def _reviewed_links(session, project_id, view, assets, allow_stale):
+def _index_evidence(rev):
+    """Keep untargeted anchors shared and group reviewed lines by their exact asset."""
+    shared = _zone_a_anchors(json.loads(rev.evidence_refs_json), [], [])
+    targeted = defaultdict(set)
+    lines = defaultdict(list)
+    for item in json.loads(rev.evidence_items_json):
+        target = item.get("target_ref")
+        if target:
+            lines[target].append(item)
+        (targeted[target] if target else shared).update(_zone_a_anchors([], [item], []))
+    for conflict in json.loads(rev.conflicts_json):
+        target = conflict.get("target_ref")
+        (targeted[target] if target else shared).update(_zone_a_anchors([], [], [conflict]))
+    # A missing target must never be recorded as a replacement by a later lookup.
+    return shared, dict(targeted), dict(lines)
+
+
+def _reviewed_links(session, project_id, view, assets, files, allow_stale):
     """Only a committed S11 target and exact anchor can connect a mention to a C asset."""
+    from .review_manifest import (
+        document_versions,
+        index_mentions,
+        link_review_lines,
+        project_reviews,
+    )
+
+    warehouse = view["policy"]["project_type"] == "warehouse"
+    by_path = defaultdict(dict)
+    if not warehouse:
+        for ref, asset in assets.items():
+            by_path[asset.file_path][ref] = asset
+
+    # The same immutable revision can cover many files. Retain it only for this build.
+    @cache
+    def manifest(rev):
+        frozen, _ = reviewed_files(rev)
+        return {entry["file_path"]: entry for entry in frozen}
+
+    evidence = cache(_index_evidence)
     links = defaultdict(set)
-    mentions = defaultdict(list)
-    for mention in view["mentions"]:
-        mentions[mention["doc_id"]].append(mention)
-    files = _current_files(session, project_id)
-    revisions = session.execute(
-        select(ZoneCCommit, DistillationRevision)
-        .outerjoin(
-            DistillationRevision,
-            (DistillationRevision.project_id == ZoneCCommit.project_id)
-            & (DistillationRevision.proposal_id == ZoneCCommit.proposal_id)
-            & (DistillationRevision.revision == ZoneCCommit.revision),
-        )
+    mentions = {} if warehouse else index_mentions(view)
+    commits = session.scalars(
+        select(ZoneCCommit)
         .where(
             ZoneCCommit.project_id == project_id,
             ZoneCCommit.commit_sha.in_({f.commit_sha for f in files.values()}),
         )
         .order_by(ZoneCCommit.file_path)
     ).all()
+    # A join would return the complete revision body for every file in the commit.
+    revision = DistillationRevision
+    keys = {(c.proposal_id, c.revision) for c in commits}
+    revisions = {
+        (rev.proposal_id, rev.revision): rev
+        for group in batched(keys, 512)
+        for rev in session.scalars(
+            select(revision).where(
+                revision.project_id == project_id,
+                tuple_(revision.proposal_id, revision.revision).in_(group),
+            )
+        )
+    }
     history = []
-    for commit, rev in revisions:
+    for commit in commits:
+        rev = revisions.get((commit.proposal_id, commit.revision))
         path = commit.file_path
         if path not in files or files[path].commit_sha != commit.commit_sha:
             continue
         if files[path].content_sha256 != commit.content_sha256:
             raise ValueError("Commit mismatch")
-        if path.startswith("ontology/") and view["policy"]["project_type"] != "warehouse":
-            history.extend(_ontology_history(session, project_id, commit, rev, assets))
+        if path.startswith("ontology/") and not warehouse:
+            history.extend(
+                _ontology_history(
+                    session, project_id, commit, rev, by_path[path], manifest, evidence
+                )
+            )
         else:
             history.append((commit, rev, None))
     approved = set(
@@ -375,7 +419,7 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             )
         )
     )
-    reviewed = {}
+    checked = set()
     seen = set()
     for commit, rev, surviving in history:
         path = commit.file_path
@@ -390,68 +434,9 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             rev.evidence_sha256,
         ) not in approved:
             raise ValueError("Missing approval")
-        if rev.revision_id not in reviewed:
-            frozen, _ = reviewed_files(rev)
-            current_topics = [
-                f
-                for f in frozen
-                if f["file_path"].endswith(".md")
-                and f["file_path"] in files
-                and files[f["file_path"]].commit_sha == commit.commit_sha
-            ]
-            if current_topics and view["policy"]["project_type"] != "warehouse":
-                from semantica_agent.modules.distillation.topic_evidence import verify_topics
-
-                try:
-                    impact = verify_review_evidence(rev)
-                    verify_topics(
-                        session,
-                        rev,
-                        frozen,
-                        impact,
-                        active_paths={f["file_path"] for f in current_topics},
-                    )
-                except AppError as exc:
-                    raise ValueError("Invalid topic evidence") from exc
-            reviewed[rev.revision_id] = {f["file_path"]: f["content_sha256"] for f in frozen}
-        if reviewed[rev.revision_id].get(path) != commit.content_sha256:
+        frozen = manifest(rev)
+        if path not in frozen or frozen[path]["content_sha256"] != commit.content_sha256:
             raise ValueError("File not covered by approval")
-        if view["policy"]["project_type"] == "warehouse":
-            view["reviews"][path] = dict(
-                commit=commit.commit_sha,
-                proposal_id=rev.proposal_id,
-                revision=rev.revision,
-                manifest_sha256=rev.manifest_sha256,
-                b_snapshot=rev.b_snapshot_ref,
-                evidence_sha256=rev.evidence_sha256,
-            )
-            continue
-        items = json.loads(rev.evidence_items_json)
-        refs, conflicts = json.loads(rev.evidence_refs_json), json.loads(rev.conflicts_json)
-        try:
-            verify_review_evidence(rev)
-        except AppError as exc:
-            raise ValueError("Damaged review evidence") from exc
-        in_file = (
-            surviving
-            if surviving is not None
-            else {r for r, a in assets.items() if a.file_path == path}
-        )
-        # A bare evidence_ref has no target. Scope it to all surviving definitions,
-        # while keeping both sides of a conflict on its explicitly reviewed asset.
-        shared = _zone_a_anchors(refs, [], [])
-        targeted = defaultdict(set)
-        for group, is_conflict in ((items, False), (conflicts, True)):
-            for entry in group:
-                target = entry.get("target_ref")
-                anchors_for_entry = _zone_a_anchors(
-                    [], [] if is_conflict else [entry], [entry] if is_conflict else []
-                )
-                if not target:
-                    shared.update(anchors_for_entry)
-                elif target in in_file:
-                    targeted[target].update(anchors_for_entry)
-        anchors = shared.union(*targeted.values())
         record = dict(
             commit=commit.commit_sha,
             proposal_id=commit.proposal_id,
@@ -459,8 +444,35 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             manifest_sha256=rev.manifest_sha256,
             b_snapshot=rev.b_snapshot_ref,
             evidence_sha256=rev.evidence_sha256,
-            anchors=[list(pair) for pair in sorted(anchors)],
         )
+        if warehouse:
+            view["reviews"][path] = record
+            continue
+
+        if rev not in checked:
+            topics = {
+                name
+                for name in frozen
+                if name.endswith(".md")
+                and name in files
+                and files[name].commit_sha == commit.commit_sha
+            }
+            try:
+                impact = verify_review_evidence(rev)
+                if topics:
+                    from semantica_agent.modules.distillation.topic_evidence import verify_topics
+
+                    verify_topics(session, rev, frozen.values(), impact, active_paths=topics)
+            except AppError as exc:
+                raise ValueError(
+                    "Invalid topic evidence" if topics else "Damaged review evidence"
+                ) from exc
+            checked.add(rev)
+        in_file = surviving if surviving is not None else by_path[path].keys()
+        shared, targets, lines = evidence(rev)
+        targeted = {ref: targets.get(ref, frozenset()) for ref in in_file}
+        anchors = shared.union(*targeted.values())
+        record["anchors"] = [list(pair) for pair in sorted(anchors)]
         if not inherited:
             view["reviews"][path] = record
         else:
@@ -480,19 +492,7 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
                         json.dumps(assets[target].payload, sort_keys=True).encode()
                     ).hexdigest(),
                 )
-        stale = set()
-        for doc, version in sorted(anchors):
-            if rev.a_snapshot_ref == "a_snap_empty" and not version.startswith("ver_"):
-                continue
-            meta = view["documents"].get(doc)
-            if (
-                not meta
-                or meta["version_id"] != version
-                or meta["event_id"] > int(rev.a_snapshot_ref.split("_")[2])
-            ):
-                if not allow_stale:
-                    raise ValueError("Stale approved evidence")
-                stale.add(doc)
+        _, stale = document_versions(view, rev, sorted(anchors), allow_stale)
         for target in in_file:
             for doc, _ in shared | targeted[target]:
                 if doc in view["documents"] and doc not in stale:
@@ -508,41 +508,25 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
                 stale_targets=sorted(targets.union(review.get("stale_targets", []))),
                 stale_documents=sorted(stale.union(review.get("stale_documents", []))),
             )
-        for item in items:
-            ref, doc = item.get("target_ref"), item.get("doc_id")
-            if not doc or doc in stale or doc not in view["documents"] or ref not in in_file:
-                continue
-            links[ref].add(doc)
-            start, end = item.get("start_line"), item.get("end_line")
-            if start is None and end is None:
-                continue
-            if (
-                not start
-                or not end
-                or not 1 <= start <= end <= view["documents"][doc]["line_count"]
-            ):
-                raise ValueError("Invalid review lines")
-            for mention in mentions[doc]:
-                if (
-                    mention["start_line"] <= end
-                    and mention["end_line"] >= start
-                    and (not item.get("scope") or item["scope"] == mention["applicable_scope"])
-                ):
-                    links[ref].add(mention["mention_id"])
+        for ref in in_file:
+            for item in lines.get(ref, ()):
+                doc = item.get("doc_id")
+                if not doc or doc in stale or doc not in view["documents"]:
+                    continue
+                links[ref].add(doc)
+                link_review_lines(view, mentions, item, links[ref])
     if seen != files.keys():
         raise ValueError("Unknown committed files")
-    if view["policy"]["project_type"] == "warehouse":
-        from .review_manifest import project_reviews
-
+    if warehouse:
         return project_reviews(session, project_id, files, assets, view, allow_stale)
     return links
 
 
-def _semantics(session, settings, project, view, nodes, allow_stale):
-    docs = _tree(session, settings, project, view)
+def _semantics(session, settings, project, view, files, nodes, allow_stale):
+    docs = _tree(session, settings, project, view, files)
     assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
     view["metric_index"] = metric_index(assets)
-    links = _reviewed_links(session, project.project_id, view, assets, allow_stale)
+    links = _reviewed_links(session, project.project_id, view, assets, files, allow_stale)
     paragraph_reviews = defaultdict(list)
     for row in view.get("evidence_manifest", []):
         if row["section_anchor"]:
@@ -669,15 +653,15 @@ def compile_sources(
     nodes = {}
     try:
         _documents(session, project.project_id, view, nodes)
+        files = current_files(session, project.project_id)
         if project.project_type == "warehouse":
-            files = _current_files(session, project.project_id)
             if not (
                 (files or project.git_head)
                 and all(path.endswith(".md") for path in files)
                 and not latest_success(session, project.project_id)
             ):
                 _warehouse(session, settings, project.project_id, view, nodes)
-        _semantics(session, settings, project, view, nodes, allow_stale)
+        _semantics(session, settings, project, view, files, nodes, allow_stale)
         for node in nodes.values():
             node["reverse_refs"] = []
         for ref in sorted(nodes):

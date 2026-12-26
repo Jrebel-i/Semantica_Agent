@@ -4,6 +4,15 @@ export const SMALL_TREE_AUTO_EXPAND_LIMIT = 30;
 export const SMALL_FOLDER_COUNT_LIMIT = 15;
 export const ZONE_A_TREE_PAGE_SIZE = 50;
 
+// Keep the ordered migration list and its row checks tied to the same immutable snapshot.
+export function documentSelection(paths: Record<string, string>) {
+  const ids = Object.keys(paths);
+  const includes = (id: unknown) => typeof id === 'string' && (ids.length <= 32
+    ? ids.includes(id)
+    : Object.prototype.propertyIsEnumerable.call(paths, id));
+  return { ids, includes };
+}
+
 export function collectAncestorPaths(folderPath: string): string[] {
   const clean = folderPath.trim().replace(/^\/+|\/+$/g, '');
   if (!clean) return [];
@@ -27,50 +36,39 @@ export function expandPathMap(paths: Iterable<string>): Record<string, boolean> 
   return expanded;
 }
 
+// Preserve the server's pre-order. An expanded child of a collapsed parent
+// must never start an automatic fetch until its parent is opened.
+export function* foldersInOrder(nodes: ZoneAFolderNode[], expanded?: Record<string, boolean>) {
+  const stack = nodes.slice().reverse();
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (expanded && !expanded[node.path]) continue;
+    yield node;
+    const children = node.children ?? [];
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+}
+
 export function collectAllFolderPaths(
   nodes: ZoneAFolderNode[],
   matchingOnly: boolean,
 ): Record<string, boolean> {
   const expanded: Record<string, boolean> = {};
-  const walk = (node: ZoneAFolderNode) => {
-    if (!matchingOnly || node.matching_count > 0) {
-      expanded[node.path] = true;
-    }
-    for (const child of node.children ?? []) {
-      walk(child);
-    }
-  };
-  for (const node of nodes) {
-    walk(node);
+  for (const node of foldersInOrder(nodes)) {
+    if (!matchingOnly || node.matching_count > 0) expanded[node.path] = true;
   }
   return expanded;
 }
 
 export function collectFolderPathSet(nodes: ZoneAFolderNode[]): Set<string> {
-  const set = new Set<string>();
-  const walk = (node: ZoneAFolderNode) => {
-    set.add(node.path);
-    for (const child of node.children ?? []) {
-      walk(child);
-    }
-  };
-  for (const node of nodes) {
-    walk(node);
-  }
-  return set;
+  const paths = new Set<string>();
+  for (const node of foldersInOrder(nodes)) paths.add(node.path);
+  return paths;
 }
 
 export function countFolderNodes(nodes: ZoneAFolderNode[]): number {
   let count = 0;
-  const walk = (node: ZoneAFolderNode) => {
-    count += 1;
-    for (const child of node.children ?? []) {
-      walk(child);
-    }
-  };
-  for (const node of nodes) {
-    walk(node);
-  }
+  for (const _ of foldersInOrder(nodes)) count++;
   return count;
 }
 
@@ -90,19 +88,14 @@ export function defaultExpandedFolders(
 ): Record<string, boolean> {
   if (!nodes.length) return {};
   if (totalDocs <= SMALL_TREE_AUTO_EXPAND_LIMIT && countFolderNodes(nodes) <= SMALL_FOLDER_COUNT_LIMIT) {
-    const withDocs = collectAllFolderPaths(nodes, false);
     // Keep empty leaf folders collapsed on initial load unless they are the only folders.
     const pruned: Record<string, boolean> = {};
-    const walk = (node: ZoneAFolderNode) => {
+    for (const node of foldersInOrder(nodes)) {
       if (node.doc_count > 0 || (node.children ?? []).length > 0) {
         pruned[node.path] = true;
       }
-      for (const child of node.children ?? []) {
-        walk(child);
-      }
-    };
-    for (const node of nodes) walk(node);
-    return Object.keys(pruned).length > 0 ? pruned : withDocs;
+    }
+    return Object.keys(pruned).length > 0 ? pruned : collectAllFolderPaths(nodes, false);
   }
   const firstFolder = items.find((item) => item.folder_path)?.folder_path;
   if (firstFolder) {
@@ -113,7 +106,7 @@ export function defaultExpandedFolders(
 
 export function groupDocumentsByFolder(
   items: ZoneADocumentListItem[],
-  knownFolders: Set<string>,
+  knownFolders?: Pick<Set<string>, 'has'>,
 ): {
   byFolder: Map<string, ZoneADocumentListItem[]>;
   rootItems: ZoneADocumentListItem[];
@@ -121,7 +114,7 @@ export function groupDocumentsByFolder(
   const byFolder = new Map<string, ZoneADocumentListItem[]>();
   const rootItems: ZoneADocumentListItem[] = [];
   for (const item of items) {
-    if (item.folder_path && knownFolders.has(item.folder_path)) {
+    if (item.folder_path && (!knownFolders || knownFolders.has(item.folder_path))) {
       const list = byFolder.get(item.folder_path);
       if (list) list.push(item);
       else byFolder.set(item.folder_path, [item]);
@@ -165,16 +158,10 @@ export function extractCompleteFolderDocs(
     useMatching: boolean;
   },
 ): Record<string, ZoneADocumentListItem[]> {
-  const byFolder = new Map<string, ZoneADocumentListItem[]>();
-  for (const item of items) {
-    if (!item.folder_path) continue;
-    const list = byFolder.get(item.folder_path);
-    if (list) list.push(item);
-    else byFolder.set(item.folder_path, [item]);
-  }
+  const { byFolder } = groupDocumentsByFolder(items);
   const allInScopeLoaded = opts.total <= items.length;
   const complete: Record<string, ZoneADocumentListItem[]> = {};
-  const walk = (node: ZoneAFolderNode) => {
+  for (const node of foldersInOrder(nodes)) {
     const direct = directFolderCount(node, opts.useMatching);
     const directDocs = byFolder.get(node.path) ?? [];
     const inScope =
@@ -186,11 +173,7 @@ export function extractCompleteFolderDocs(
     } else if (direct > 0 && directDocs.length >= direct) {
       complete[node.path] = directDocs;
     }
-    for (const child of node.children ?? []) {
-      walk(child);
-    }
-  };
-  for (const node of nodes) walk(node);
+  }
   return complete;
 }
 
@@ -221,11 +204,8 @@ export function areAllFoldersExpanded(
   nodes: ZoneAFolderNode[],
   expanded: Record<string, boolean>,
 ): boolean {
-  let hasAny = false;
-  const walk = (node: ZoneAFolderNode): boolean => {
-    hasAny = true;
+  for (const node of foldersInOrder(nodes)) {
     if (!expanded[node.path]) return false;
-    return (node.children ?? []).every(walk);
-  };
-  return nodes.every(walk) && hasAny;
+  }
+  return nodes.length > 0;
 }

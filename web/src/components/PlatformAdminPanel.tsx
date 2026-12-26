@@ -1,3 +1,4 @@
+import { FormActions, FormError, SelectField, TextField } from './ui/FormControls';
 import { PlatformModelBudgets } from './PlatformModelBudgets';
 import {
   Activity,
@@ -35,7 +36,7 @@ import {
 import { AccessibleModal } from './AccessibleModal';
 import { AgentRunnersModelsSection } from './AgentRunnersModelsSection';
 import { SearchBackendStatus, PostgresDetails, type SearchBackends } from './SearchBackendStatus';
-import { RequestStateView } from './RequestStateView';
+import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
 type SecretAction = 'keep' | 'replace' | 'clear';
 
@@ -83,14 +84,7 @@ function PlatformConfiguration({
   const [infraServices, setInfraServices] = useState<InfraServiceItem[]>([]);
   const [agentRunners, setAgentRunners] = useState<AgentRunnerItem[]>([]);
   const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilityItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const [banner, setBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   // Admin password form state
   const [oldPassword, setOldPassword] = useState('');
@@ -161,42 +155,10 @@ function PlatformConfiguration({
     for (const r of [platRes, infraRes, runnersRes, capsRes]) {
       if (deny(r)) return;
     }
-    if (!platRes.ok || !platRes.data) {
-      setLoadError({
-        code: platRes.code,
-        message: platRes.message,
-        requestId: platRes.requestId,
-        isForbidden: platRes.kind === 'forbidden',
-      });
-      return;
-    }
-    if (!infraRes.ok || !infraRes.data) {
-      setLoadError({
-        code: infraRes.code,
-        message: infraRes.message,
-        requestId: infraRes.requestId,
-        isForbidden: infraRes.kind === 'forbidden',
-      });
-      return;
-    }
-    if (!runnersRes.ok || !runnersRes.data) {
-      setLoadError({
-        code: runnersRes.code,
-        message: runnersRes.message,
-        requestId: runnersRes.requestId,
-        isForbidden: runnersRes.kind === 'forbidden',
-      });
-      return;
-    }
-    if (!capsRes.ok || !capsRes.data) {
-      setLoadError({
-        code: capsRes.code,
-        message: capsRes.message,
-        requestId: capsRes.requestId,
-        isForbidden: capsRes.kind === 'forbidden',
-      });
-      return;
-    }
+    if (!platRes.ok || !platRes.data) return setLoadError(toErrorState(platRes));
+    if (!infraRes.ok || !infraRes.data) return setLoadError(toErrorState(infraRes));
+    if (!runnersRes.ok || !runnersRes.data) return setLoadError(toErrorState(runnersRes));
+    if (!capsRes.ok || !capsRes.data) return setLoadError(toErrorState(capsRes));
 
     setPlatformConfig(platRes.data);
     syncPlatformForm(platRes.data);
@@ -413,19 +375,9 @@ function PlatformConfiguration({
     return <RequestStateView state={{ kind: 'loading', label: '正在加载平台与基础设施配置…' }} />;
   }
 
-  if (loadError) {
-    return (
-      <RequestStateView
-        state={{
-          kind: loadError.isForbidden ? 'forbidden' : 'error',
-          code: loadError.code,
-          message: '平台配置暂时无法读取，请重试。',
-          requestId: loadError.requestId,
-          onRetry: () => void loadAll(),
-        }}
-      />
-    );
-  }
+  if (loadError) return <RequestStateView state={{
+    ...loadError, message: '平台配置暂时无法读取，请重试。', onRetry: () => void loadAll(),
+  }} />;
 
   const approvedGateways = platformConfig?.approved_base_urls ?? [];
 
@@ -433,19 +385,7 @@ function PlatformConfiguration({
     <div data-testid="platform-admin-panel" className="space-y-6 [overflow-wrap:anywhere] [&_select]:max-w-full [&_div]:min-w-0">
       {infraExit.confirmation}
       <p className="text-sm text-[var(--muted)]">平台默认模型和预算适用于所有项目的后台任务。个人问数与评测使用个人设置中的模型和凭据。</p>
-      {banner && (
-        <div
-          data-testid="platform-admin-banner"
-          role={banner.kind === 'error' ? 'alert' : 'status'}
-          className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            banner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          {banner.text}
-        </div>
-      )}
+      <ActionBanner banner={banner} testId="platform-admin-banner" />
 
       {/* 1. Platform SK & Default Background Models */}
       <form
@@ -478,88 +418,56 @@ function PlatformConfiguration({
         </div>
 
         <div className="grid gap-3.5 sm:grid-cols-2">
-          <div>
-            <label htmlFor="plat-base-url" className="block text-[12px] font-medium">
-              批准的网关地址
-            </label>
-            <select
-              id="plat-base-url"
-              data-testid="select-platform-gateway"
-              value={approvedGateways.indexOf(baseUrl)}
-              onChange={e => setBaseUrl(approvedGateways[Number(e.target.value)])}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            >
-              {!approvedGateways.includes(baseUrl) && <option value={-1} disabled>未选择可用网关</option>}
-              {approvedGateways.map((gw,index) => (
-                <option key={gw} value={index}>
-                  网关 {index+1}{gw===platformConfig?.base_url?'（当前生效）':''}
-                </option>
-              ))}
-            </select>
-          </div>
+          <SelectField
+            id="plat-base-url" data-testid="select-platform-gateway" label="批准的网关地址" mono
+            value={approvedGateways.indexOf(baseUrl)}
+            onChange={e => setBaseUrl(approvedGateways[Number(e.target.value)])}
+          >
+            {!approvedGateways.includes(baseUrl) && <option value={-1} disabled>未选择可用网关</option>}
+            {approvedGateways.map((gw,index) => (
+              <option key={gw} value={index}>
+                网关 {index+1}{gw===platformConfig?.base_url?'（当前生效）':''}
+              </option>
+            ))}
+          </SelectField>
 
-          <div>
-            <label htmlFor="plat-secret-action" className="block text-[12px] font-medium">
-              Platform SK 密钥动作
-            </label>
-            <select
-              id="plat-secret-action"
-              data-testid="select-platform-secret-action"
-              value={platformSecretAction}
-              onChange={(e) => {
-                setPlatformSecretAction(e.target.value as SecretAction);
-                setPlatformApiKey('');
-              }}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px]"
-            >
-              <option value="keep">保留现有密钥（修改其他字段不清空）</option>
-              <option value="replace">替换或绑定新密钥</option>
-              <option value="clear">清除已保存密钥</option>
-            </select>
-          </div>
+          <SelectField
+            id="plat-secret-action" data-testid="select-platform-secret-action" label="Platform SK 密钥动作"
+            value={platformSecretAction}
+            onChange={(e) => {
+              setPlatformSecretAction(e.target.value as SecretAction);
+              setPlatformApiKey('');
+            }}
+          >
+            <option value="keep">保留现有密钥（修改其他字段不清空）</option>
+            <option value="replace">替换或绑定新密钥</option>
+            <option value="clear">清除已保存密钥</option>
+          </SelectField>
 
-          <div>
-            <label htmlFor="plat-distill-model" className="block text-[12px] font-medium">
-              默认蒸馏/生成模型
-            </label>
-            <input
-              id="plat-distill-model"
-              data-testid="input-platform-distill-model"
-              type="text"
-              value={distillModel ?? ''}
-              disabled={savingPlatformSk}
-              onChange={(e) => setDistillModel(e.target.value)}
-              placeholder={distillModel===null && platformConfig?.default_distill_model ? '保留当前模型' : '留空使用平台默认值'}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
+          <TextField
+            id="plat-distill-model" data-testid="input-platform-distill-model" label="默认蒸馏/生成模型" mono
+            disabled={savingPlatformSk} value={distillModel ?? ''} onValue={setDistillModel}
+            placeholder={distillModel===null && platformConfig?.default_distill_model ? '保留当前模型' : '留空使用平台默认值'}
+          >
             {platformConfig?.default_distill_model && <p>当前 · {modelLabel(platformConfig.default_distill_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setDistillModel('')}>清除生成模型</button></p>}
-          </div>
+          </TextField>
 
-          <div>
-            <label htmlFor="plat-verify-model" className="block text-[12px] font-medium">
-              默认双模型校验模型
-            </label>
-            <input
-              id="plat-verify-model"
-              data-testid="input-platform-verify-model"
-              type="text"
-              value={verifyModel ?? ''}
-              disabled={savingPlatformSk}
-              onChange={(e) => setVerifyModel(e.target.value)}
-              placeholder={verifyModel===null && platformConfig?.default_verify_model ? '保留当前模型' : '留空沿用生成模型'}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
+          <TextField
+            id="plat-verify-model" data-testid="input-platform-verify-model" label="默认双模型校验模型" mono
+            disabled={savingPlatformSk} value={verifyModel ?? ''} onValue={setVerifyModel}
+            placeholder={verifyModel===null && platformConfig?.default_verify_model ? '保留当前模型' : '留空沿用生成模型'}
+          >
             {platformConfig?.default_verify_model && <p>当前 · {modelLabel(platformConfig.default_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setVerifyModel('')}>清除校验模型</button></p>}
-          </div>
-          <div>
-            <label htmlFor="plat-secondary-verify-model" className="block text-[12px] font-medium">默认核验模型 2（可选）</label>
-            <input id="plat-secondary-verify-model" data-testid="input-platform-secondary-verify-model"
-              type="text" maxLength={128} disabled={savingPlatformSk} value={secondaryVerifyModel ?? ''}
-              onChange={e => setSecondaryVerifyModel(e.target.value)}
-              placeholder={secondaryVerifyModel === null && platformConfig?.secondary_verify_model ? '保留当前模型' : '留空不启用第二核验模型'}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]" />
+          </TextField>
+          <TextField
+            id="plat-secondary-verify-model" data-testid="input-platform-secondary-verify-model"
+            label="默认核验模型 2（可选）" mono
+            maxLength={128} disabled={savingPlatformSk} value={secondaryVerifyModel ?? ''}
+            onValue={setSecondaryVerifyModel}
+            placeholder={secondaryVerifyModel === null && platformConfig?.secondary_verify_model ? '保留当前模型' : '留空不启用第二核验模型'}
+          >
             {platformConfig?.secondary_verify_model && <p>当前 · {modelLabel(platformConfig.secondary_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={() => setSecondaryVerifyModel('')}>清除核验模型 2</button></p>}
-          </div>
+          </TextField>
         </div>
         {platformConfig?.verification_policy && <span className="inline-flex rounded-full bg-[var(--paper)] px-3 py-1 text-xs">
           语义核验策略：独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 {platformConfig.verification_policy.quorum_required} 票
@@ -567,21 +475,11 @@ function PlatformConfiguration({
         </span>}
 
         {platformSecretAction === 'replace' && (
-          <div>
-            <label htmlFor="plat-sk-input" className="block text-[12px] font-medium">
-              新的 Platform SK（提交后 AES-GCM 加密保存）
-            </label>
-            <input
-              id="plat-sk-input"
-              data-testid="input-platform-sk"
-              type="password"
-              autoComplete="off"
-              value={platformApiKey}
-              onChange={(e) => setPlatformApiKey(e.target.value)}
-              placeholder="输入新密钥"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
+          <TextField
+            id="plat-sk-input" data-testid="input-platform-sk" label="新的 Platform SK（提交后 AES-GCM 加密保存）" mono
+            type="password" autoComplete="off" value={platformApiKey} onValue={setPlatformApiKey}
+            placeholder="输入新密钥"
+          />
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -787,48 +685,18 @@ function PlatformConfiguration({
         </p>
 
         <div className="grid gap-3 sm:grid-cols-3">
-          <div>
-            <label htmlFor="admin-old-pw" className="block text-[12px] font-medium">
-              当前密码
-            </label>
-            <input
-              id="admin-old-pw"
-              data-testid="input-admin-old-password"
-              type="password"
-              autoComplete="current-password"
-              value={oldPassword}
-              onChange={(e) => setOldPassword(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="admin-new-pw" className="block text-[12px] font-medium">
-              新密码（至少 12 位）
-            </label>
-            <input
-              id="admin-new-pw"
-              data-testid="input-admin-new-password"
-              type="password"
-              autoComplete="new-password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="admin-confirm-pw" className="block text-[12px] font-medium">
-              确认新密码
-            </label>
-            <input
-              id="admin-confirm-pw"
-              data-testid="input-admin-confirm-password"
-              type="password"
-              autoComplete="new-password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
-            />
-          </div>
+          <TextField
+            id="admin-old-pw" data-testid="input-admin-old-password" label="当前密码" size="medium"
+            type="password" autoComplete="current-password" value={oldPassword} onValue={setOldPassword}
+          />
+          <TextField
+            id="admin-new-pw" data-testid="input-admin-new-password" label="新密码（至少 12 位）" size="medium"
+            type="password" autoComplete="new-password" value={newPassword} onValue={setNewPassword}
+          />
+          <TextField
+            id="admin-confirm-pw" data-testid="input-admin-confirm-password" label="确认新密码" size="medium"
+            type="password" autoComplete="new-password" value={confirmPassword} onValue={setConfirmPassword}
+          />
         </div>
 
         <div className="flex justify-end">
@@ -852,20 +720,12 @@ function PlatformConfiguration({
         onClose={infraExit.dismiss}
       >
         <form onSubmit={(e) => void handleSaveInfraService(e)} className="space-y-3.5">
-          <div>
-            <label htmlFor="infra-edit-endpoint" className="block text-[12px] font-medium">
-              服务 Endpoint URL（禁止在 URL 中嵌入账号密码）
-            </label>
-            <input
-              id="infra-edit-endpoint"
-              data-testid="input-infra-endpoint"
-              type="text"
-              value={editEndpoint}
-              onChange={(e) => setEditEndpoint(e.target.value)}
-              placeholder="留空保留现有端点，输入新地址可替换"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[12px]"
-            />
-          </div>
+          <TextField
+            id="infra-edit-endpoint" data-testid="input-infra-endpoint"
+            label="服务 Endpoint URL（禁止在 URL 中嵌入账号密码）" mono roomy
+            value={editEndpoint} onValue={setEditEndpoint}
+            placeholder="留空保留现有端点，输入新地址可替换"
+          />
 
           <div>
             <label htmlFor="infra-edit-params" className="block text-[12px] font-medium">
@@ -887,73 +747,35 @@ function PlatformConfiguration({
             />
           </div>
 
-          <div>
-            <label htmlFor="infra-edit-secret-action" className="block text-[12px] font-medium">
-              凭据动作
-            </label>
-            <select
-              id="infra-edit-secret-action"
-              data-testid="select-infra-secret-action"
-              value={editSecretAction}
-              onChange={(e) => {
-                setEditSecretAction(e.target.value as SecretAction);
-                setEditAccessSecret('');
-              }}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[12px]"
-            >
-              <option value="keep">保留已绑定密钥（默认，不回显不清空）</option>
-              <option value="replace">替换或绑定新密钥</option>
-              <option value="clear">清除服务密钥</option>
-            </select>
-          </div>
+          <SelectField
+            id="infra-edit-secret-action" data-testid="select-infra-secret-action" label="凭据动作" roomy
+            value={editSecretAction}
+            onChange={(e) => {
+              setEditSecretAction(e.target.value as SecretAction);
+              setEditAccessSecret('');
+            }}
+          >
+            <option value="keep">保留已绑定密钥（默认，不回显不清空）</option>
+            <option value="replace">替换或绑定新密钥</option>
+            <option value="clear">清除服务密钥</option>
+          </SelectField>
 
           {editSecretAction === 'replace' && (
-            <div>
-              <label htmlFor="infra-edit-secret" className="block text-[12px] font-medium">
-                新的访问密钥
-              </label>
-              <input
-                id="infra-edit-secret"
-                data-testid="input-infra-secret"
-                type="password"
-                autoComplete="off"
-                value={editAccessSecret}
-                onChange={(e) => setEditAccessSecret(e.target.value)}
-                placeholder="输入新的服务访问凭据"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[12px]"
-              />
-            </div>
+            <TextField
+              id="infra-edit-secret" data-testid="input-infra-secret" label="新的访问密钥" mono roomy
+              type="password" autoComplete="off" value={editAccessSecret} onValue={setEditAccessSecret}
+              placeholder="输入新的服务访问凭据"
+            />
           )}
 
-          {editError && (
-            <div
-              role="alert"
-              data-testid="infra-edit-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {editError}
-            </div>
-          )}
+          <FormError message={editError} testId="infra-edit-error" />
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              data-testid="btn-cancel-infra-edit"
-              disabled={savingInfra}
-              onClick={infraExit.dismiss}
-              className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-infra-save"
-              disabled={savingInfra}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
-            >
-              {savingInfra ? '验证并保存中…' : '验证并保存'}
-            </button>
-          </div>
+          <FormActions
+            compact cancelId="btn-cancel-infra-edit" submitId="btn-submit-infra-save"
+            onCancel={infraExit.dismiss} pending={savingInfra}
+          >
+            {savingInfra ? '验证并保存中…' : '验证并保存'}
+          </FormActions>
         </form>
       </AccessibleModal>
     </div>

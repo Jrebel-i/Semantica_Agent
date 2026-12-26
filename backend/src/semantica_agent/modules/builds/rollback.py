@@ -59,7 +59,7 @@ def _dependencies(inputs):
 
 
 def _changed():
-    raise AppError(status_code=409, code="RELEASE_CHANGED", message="生效版本已变更，请重新预览")
+    raise AppError.conflict("RELEASE_CHANGED", "生效版本已变更，请重新预览")
 
 
 def rollback(
@@ -101,9 +101,7 @@ def rollback(
     try:
         verify_published(engine, settings, project, actor.user.user_id, target, after)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-        raise AppError(
-            status_code=409, code="ROLLBACK_UNAVAILABLE", message="目标发布索引不完整，无法回滚"
-        ) from exc
+        raise AppError.conflict("ROLLBACK_UNAVAILABLE", "目标发布索引不完整，无法回滚") from exc
     preview.target.integrity = "verified"
     if expected is None:
         return preview
@@ -111,14 +109,14 @@ def rollback(
         preview.target.document_mode,
         preview.target.online_recall,
     ):
-        raise AppError(
-            status_code=409,
-            code="ZONE_A_POLICY_CONFLICT",
-            message="回滚不能改变文档治理策略，请先显式申请模式变更",
+        raise AppError.conflict(
+            "ZONE_A_POLICY_CONFLICT", "回滚不能改变文档治理策略，请先显式申请模式变更"
         )
     with factory.begin() as session:
         lock_project(session, pid)
-        live = resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id)
+        live = resolve_job_actor(
+            session, user_id=actor.user.user_id, job_id=request_id, project_id=pid
+        )
         project_for(session, pid, live, write=True)
         _available(session, pid)
         if current_id(session, pid) != expected or baseline(session, pid, target) != after:

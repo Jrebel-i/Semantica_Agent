@@ -71,13 +71,11 @@ def coverage_trigger(db, settings, actor, pid, run_id, payload, changed):
 def decide_impact(engine, pid, proposal_id, actor, payload, request_id, *, settings=None):
     from datetime import datetime
 
-    changed = AppError(
-        status_code=409, code="IMPACT_BASE_CHANGED", message="请核对当前发布、受影响指标和审校依据"
-    )
+    changed = AppError.conflict("IMPACT_BASE_CHANGED", "请核对当前发布、受影响指标和审校依据")
     require_permission(actor, "distill:manage", project_id=pid)
     with create_session_factory(engine).begin() as db:
         lock_project(db, pid)
-        actor = resolve_job_actor(db, user_id=actor.user.user_id, job_id=request_id)
+        actor = resolve_job_actor(db, user_id=actor.user.user_id, job_id=request_id, project_id=pid)
         for permission in ("knowledge:assets", "distill:manage"):
             require_permission(actor, permission, project_id=pid)
         project = db.get(Project, pid)

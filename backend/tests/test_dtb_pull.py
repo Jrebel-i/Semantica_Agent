@@ -6,21 +6,20 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from warehouse_gateway_helpers import TEST_KEK as TEST_KEK
+from warehouse_gateway_helpers import configure_metadata, metadata_clients, pull_metadata
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.warehouse.gateway import (
     DownloadedArtifact,
     DtbGatewayError,
@@ -30,7 +29,6 @@ from semantica_agent.modules.warehouse.gateway import (
     assert_approved_metadata_template,
 )
 
-TEST_KEK = "v1:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 PROJECT_PULL_SECRET = "dtb-pull-proj-dw-key-2026"
 PERSONAL_DEV_SECRET = "dtb-dev-personal-key-9999"
 
@@ -186,117 +184,14 @@ class FakeDtbGatewayClient:
         )
 
 
-def _seed_user(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
-
-
 def test_dtb_pull_gates_scope_isolation_and_restart_resume(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
-    base_settings, db_path = migrated_settings_factory()
-    settings = base_settings.model_copy(
-        update={
-            "credential_master_keys": TEST_KEK,
-            "credential_active_key_version": "v1",
-            "dtb_pull_poll_interval_seconds": 0.0,
-            "dtb_pull_max_sync_polls": 1,
-            "dtb_approved_dim_index_sources": "approved_dim_catalog_v1",
-        }
-    )
-    engine = create_db_engine(settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
-
     fake_gw = FakeDtbGatewayClient()
-    app = create_app(settings)
-    app.state.dtb_gateway_client = fake_gw
-
-    with TestClient(app) as client:
-        admin_login = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert admin_login.status_code == 200
-        admin_h = {"Authorization": f"Bearer {admin_login.json()['data']['access_token']}"}
-
-        maint_h = _seed_user(settings, user_id="usr_maint", username="maint", role_id="maintainer")
-
-        p_dw = client.post(
-            "/api/v1/projects",
-            headers=admin_h,
-            json={
-                "id": "proj_dw",
-                "name": "数仓甲",
-                "type": "warehouse",
-                "default_dialect": "Doris",
-                "initial_members": [{"user_id": "usr_maint", "role_id": "maintainer"}],
-            },
-        )
-        assert p_dw.status_code == 201
-
-        p_kb = client.post(
-            "/api/v1/projects",
-            headers=admin_h,
-            json={
-                "id": "proj_kb",
-                "name": "纯知识丙",
-                "type": "knowledge_only",
-                "initial_members": [{"user_id": "usr_maint", "role_id": "maintainer"}],
-            },
-        )
-        assert p_kb.status_code == 201
+    with metadata_clients(
+        migrated_settings_factory, fake_gw, dtb_approved_dim_index_sources="approved_dim_catalog_v1"
+    ) as context:
+        client, settings, admin_h, maint_h, _, db_path = context
 
         # 1. knowledge_only rejected; missing Pull Key -> 412 even with Dev Key
         kb_get = client.get("/api/v1/builds/proj_kb/dtb-pull", headers=maint_h)
@@ -323,42 +218,31 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
         )
         assert bind_pull.status_code == 200
 
-        bad_dim = client.put(
-            "/api/v1/builds/proj_dw/dtb-pull/config",
-            headers=maint_h,
-            json={
-                "enabled": True,
-                "cron_expr": "0 2 * * *",
-                "timezone": "Asia/Shanghai",
-                "catalog_whitelist": ["hive.air_dw", "hive.hotel_dw"],
-                "include_lineage": True,
-                "sync_dim_index": True,
-                "dim_index_source": "unapproved_source",
-            },
-        )
+        def configure_dimension(source):
+            return client.put(
+                "/api/v1/builds/proj_dw/dtb-pull/config",
+                headers=maint_h,
+                json=dict(
+                    enabled=True,
+                    cron_expr="0 2 * * *",
+                    timezone="Asia/Shanghai",
+                    catalog_whitelist=["hive.air_dw", "hive.hotel_dw"],
+                    include_lineage=True,
+                    sync_dim_index=True,
+                    dim_index_source=source,
+                ),
+            )
+
+        bad_dim = configure_dimension("unapproved_source")
         assert bad_dim.status_code == 422
         assert bad_dim.json()["code"] == "DIM_INDEX_SOURCE_NOT_APPROVED"
 
-        good_cfg = client.put(
-            "/api/v1/builds/proj_dw/dtb-pull/config",
-            headers=maint_h,
-            json={
-                "enabled": True,
-                "cron_expr": "0 2 * * *",
-                "timezone": "Asia/Shanghai",
-                "catalog_whitelist": ["hive.air_dw", "hive.hotel_dw"],
-                "include_lineage": True,
-                "sync_dim_index": True,
-                "dim_index_source": "approved_dim_catalog_v1",
-            },
-        )
+        good_cfg = configure_dimension("approved_dim_catalog_v1")
         assert good_cfg.status_code == 200
         assert good_cfg.json()["data"]["next_trigger_at_utc"] is not None
 
         # 2. Successful manual pull uses Project Pull Key and approved templates only
-        first_pull = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-        assert first_pull.status_code == 201
-        first_data = first_pull.json()["data"]
+        first_data = pull_metadata(client, maint_h)
         assert first_data["status"] == "succeeded"
         assert first_data["table_row_count"] == 2
         assert first_data["task_row_count"] == 1
@@ -382,9 +266,7 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
             conn.close()
 
         # 3. Same-scope second pull enables deletion_inference_allowed=True
-        second_pull = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-        assert second_pull.status_code == 201
-        second_data = second_pull.json()["data"]
+        second_data = pull_metadata(client, maint_h)
         assert second_data["status"] == "succeeded"
         assert second_data["deletion_inference_allowed"] is True
 
@@ -403,9 +285,7 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
             ("truncated", "verify_integrity", "truncated_or_count_mismatch"),
         ]:
             fake_gw.mode = mode_name
-            bad_res = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-            assert bad_res.status_code == 201
-            bad_batch = bad_res.json()["data"]
+            bad_batch = pull_metadata(client, maint_h)
             assert bad_batch["status"] == "failed", (mode_name, bad_batch)
             assert bad_batch["failure_stage"] == exp_stage
             assert bad_batch["failure_category"] == exp_cat
@@ -423,42 +303,25 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
                 "seq_no": 1,
             }
         )
-        scope_bad = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-        assert scope_bad.status_code == 201
-        assert scope_bad.json()["data"]["failure_category"] == "scope_violation"
+        assert pull_metadata(client, maint_h)["failure_category"] == "scope_violation"
         fake_gw.tables_rows.pop()
 
         ov_after_fails = client.get("/api/v1/builds/proj_dw/dtb-pull", headers=maint_h)
         assert ov_after_fails.json()["data"]["latest_succeeded_batch_id"] == second_data["batch_id"]
 
         # 5. Scope shrinkage disables deletion inference & audits scope change
-        shrink_cfg = client.put(
-            "/api/v1/builds/proj_dw/dtb-pull/config",
-            headers=maint_h,
-            json={
-                "enabled": True,
-                "cron_expr": "0 2 * * *",
-                "timezone": "UTC",
-                "catalog_whitelist": ["hive.air_dw"],
-                "confirm_scope_change": True,
-                "include_lineage": True,
-                "sync_dim_index": False,
-            },
+        configure_metadata(
+            client, maint_h, catalog_whitelist=["hive.air_dw"], confirm_scope_change=True
         )
-        assert shrink_cfg.status_code == 200
         fake_gw.tables_rows = [r for r in fake_gw.tables_rows if r["database_name"] == "air_dw"]
-        shrink_pull = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-        assert shrink_pull.status_code == 201
-        shrink_batch = shrink_pull.json()["data"]
+        shrink_batch = pull_metadata(client, maint_h)
         assert shrink_batch["status"] == "succeeded"
         assert shrink_batch["scope_changed"] is True
         assert shrink_batch["deletion_inference_allowed"] is False
 
         # 6. Unknown submit -> needs_reconcile blocks duplicate trigger & blind resume
         fake_gw.mode = "submit_unknown"
-        unk_res = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-        assert unk_res.status_code == 201
-        unk_batch = unk_res.json()["data"]
+        unk_batch = pull_metadata(client, maint_h)
         assert unk_batch["status"] == "needs_reconcile"
         unk_id = unk_batch["batch_id"]
 
@@ -485,9 +348,7 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
         # 7. Mid-poll pause + full FastAPI app restart resumes WITHOUT duplicate submit
         fake_gw.mode = "poll_pending"
         submit_count_before_pause = len(fake_gw.submit_calls)
-        paused_res = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h)
-        assert paused_res.status_code == 201
-        paused_batch = paused_res.json()["data"]
+        paused_batch = pull_metadata(client, maint_h)
         assert paused_batch["status"] == "polling"
         paused_id = paused_batch["batch_id"]
         persisted_table_qk = paused_batch["table_query_key"]
@@ -529,9 +390,21 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
 
 def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
     """Exercise HttpDtbGatewayClient against a real local HTTP server for protocol edge cases."""
-    state: dict[str, str] = {"mode": "ok", "seen_key": ""}
+    state: dict[str, Any] = {"mode": "ok", "seen_key": ""}
+    pagination = {}
 
     class Handler(BaseHTTPRequestHandler):
+        def reply(self, body, *, attachment=False):
+            body = state.get("raw", body)
+            self.send_response(200)
+            if attachment and state["mode"] != "no_disposition":
+                self.send_header("Content-Disposition", 'attachment; filename="a.json"')
+            self.send_header("Content-Type", "application/json")
+            extra = 50 if state["mode"] == "truncated_bytes" else 0
+            self.send_header("Content-Length", str(len(body) + extra))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, fmt: str, *args: object) -> None:  # noqa: D401
             return
 
@@ -543,11 +416,7 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
                 body = json.dumps(
                     {"data": {"status": "200", "data": {"queryKey": "gw_k1"}}}
                 ).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.reply(body)
 
         def do_GET(self) -> None:
             if "/result/" in self.path:
@@ -562,41 +431,16 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
                                 "columns": [{"name": "c"}],
                                 "data": [[42]],
                                 "totalCount": 1,
+                                **pagination,
                             },
                         }
                     }
-                body = json.dumps(payload).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if "/download/" in self.path:
-                if state["mode"] == "no_disposition":
-                    body = b'[{"a": 1}]'
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                if state["mode"] == "truncated_bytes":
-                    body = b'[{"a": 1}]'
-                    self.send_response(200)
-                    self.send_header("Content-Disposition", 'attachment; filename="a.json"')
-                    self.send_header("Content-Length", str(len(body) + 50))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
+                self.reply(json.dumps(payload).encode())
+            elif "/download/" in self.path:
                 body = b'\xef\xbb\xbf[{"table_name": "t1"}]'
-                self.send_response(200)
-                self.send_header("Content-Disposition", 'attachment; filename="a.json"')
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                if pagination:
+                    body = json.dumps(dict(rows=[{"table_name": "t1"}], **pagination)).encode()
+                self.reply(body, attachment=True)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -610,24 +454,17 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
         )
         client = HttpDtbGatewayClient(settings, timeout_seconds=5.0)
 
-        # Reject unapproved SQL querying business tables
-        with pytest.raises(DtbGatewayError) as tpl_exc:
-            client.submit_async_query(
-                agent_key=PROJECT_PULL_SECRET,
-                template_id="metadata_tables_v1",
-                sql="SELECT * FROM hive.dimensions.city_dim",
-                env_id=2,
-                data_source="presto-emr",
-            )
-        assert tpl_exc.value.category == "template_violation"
-
-        sub = client.submit_async_query(
+        submit = dict(
             agent_key=PROJECT_PULL_SECRET,
             template_id="metadata_tables_v1",
-            sql="SELECT t.table_name FROM mysql.data_tool_box_emr.metadata_table t",
             env_id=2,
             data_source="presto-emr",
         )
+        with pytest.raises(DtbGatewayError) as tpl_exc:
+            client.submit_async_query(**submit, sql="SELECT * FROM hive.dimensions.city_dim")
+        assert tpl_exc.value.category == "template_violation"
+        submit["sql"] = "SELECT t.table_name FROM mysql.data_tool_box_emr.metadata_table t"
+        sub = client.submit_async_query(**submit)
         assert sub.query_key == "gw_k1"
         assert state["seen_key"] == PROJECT_PULL_SECRET
 
@@ -638,20 +475,67 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
         dl_ok = client.download_query_artifact(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
         assert dl_ok.rows == [{"table_name": "t1"}]
 
+        for request, category in (
+            (client.poll_query_result, "business_error"),
+            (client.download_query_artifact, "incomplete_download"),
+        ):
+            pagination.update(totalCount="1", pagesExpected="1", pagesReceived=["1"])
+            result = request(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
+            assert (result.total_count, result.pages_expected, result.pages_received) == (1, 1, [1])
+            for field, valid in pagination.copy().items():
+                for bad in (True, 1.0, 1.9, "1.0", "１"):
+                    pagination[field] = [bad] if field == "pagesReceived" else bad
+                    with pytest.raises(DtbGatewayError) as malformed:
+                        request(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
+                    assert malformed.value.category == category
+                pagination[field] = valid
+        pagination.clear()
+
         state["mode"] = "auth_200"
         with pytest.raises(DtbGatewayError) as auth_exc:
             client.poll_query_result(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
         assert auth_exc.value.category == "auth_error"
 
-        state["mode"] = "no_disposition"
-        with pytest.raises(DtbGatewayError) as disp_exc:
-            client.download_query_artifact(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
-        assert disp_exc.value.category == "incomplete_download"
+        calls = dict(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
+        for mode in ("no_disposition", "truncated_bytes"):
+            state["mode"] = mode
+            with pytest.raises(DtbGatewayError) as download_error:
+                client.download_query_artifact(**calls)
+            assert download_error.value.category == "incomplete_download"
 
-        state["mode"] = "truncated_bytes"
-        with pytest.raises(DtbGatewayError) as trunc_exc:
-            client.download_query_artifact(agent_key=PROJECT_PULL_SECRET, query_key="gw_k1")
-        assert trunc_exc.value.category == "incomplete_download"
+        state["mode"] = "ok"
+        for valid, rows in (
+            (b'{"rows": []}', []),
+            (b'{"columns": ["a","b"], "rows": [[42]]}', [{"a": 42}]),
+        ):
+            state["raw"] = valid
+            assert client.download_query_artifact(**calls).rows == rows
+        for invalid in (
+            b'[{"a": 1}, false]',
+            b'{"rows": [{"a": 1}, null]}',
+            b'{"columns": [null, "a"], "rows": [[1,2]]}',
+            b'{"columns": ["a", "a"], "rows": [[1,2]]}',
+            b'{"columns": ["col_1"], "rows": [[1,2]]}',
+            b'{"rows": [{"a":1, "a":2}]}',
+            b'{"rows": null, "totalCount": 0}',
+            b'{"totalCount": 0}',
+            b"\xff",
+        ):
+            state["raw"] = invalid
+            with pytest.raises(DtbGatewayError) as malformed:
+                client.download_query_artifact(**calls)
+            assert malformed.value.code == "DTB_INCOMPLETE_DOWNLOAD"
+
+        conflicting = b'{"data": {"status":"200", "data":{"queryKey":"a", "queryKey":"b"}}}'
+        for invalid in (b"\xff", b"{", conflicting):
+            state["raw"] = invalid
+            with pytest.raises(DtbGatewayError) as unknown:
+                client.submit_async_query(**submit)
+            assert unknown.value.code == "DTB_SUBMIT_OUTCOME_UNKNOWN"
+            with pytest.raises(DtbGatewayError) as rejected:
+                client.poll_query_result(**calls)
+            assert rejected.value.code == "DTB_POLL_FAILED"
+        state.pop("raw")
 
         with pytest.raises(DtbGatewayError) as qk_exc:
             client.poll_query_result(agent_key=PROJECT_PULL_SECRET, query_key="../../evil")
@@ -662,23 +546,64 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
         thread.join(timeout=2)
 
 
-def test_doris_metadata_uses_catalog_type_and_scopes_tasks_by_output():
+@pytest.mark.parametrize("database", ["dm", "market_dw", "core_v2"])
+def test_doris_metadata_uses_catalog_type_and_scopes_tasks_by_output(database):
     from semantica_agent.modules.warehouse.gateway import (
         build_metadata_tables_sql,
         build_metadata_tasks_sql,
     )
 
-    tables = build_metadata_tables_sql(["hive.dm"], data_source="doris_ai")
-    tasks = build_metadata_tasks_sql(["hive.dm"], data_source="doris_ai")
+    scope = [f"hive.{database}"] * 2
+    tables = build_metadata_tables_sql(scope, data_source="doris_ai")
+    tasks = build_metadata_tasks_sql(scope, data_source="doris_ai")
     for name, sql in (("tables", tables), ("tasks", tasks)):
         assert_approved_metadata_template(f"metadata_{name}_v1", sql)
-        assert "t.catalog_type = 'HIVE'" in sql and "t.database_name = 'dm'" in sql
+        assert "t.catalog_type = 'HIVE'" in sql
+        assert sql.count(f"t.database_name = '{database}'") == 1
         assert "t.status = '在用'" in sql and "is_deleted" not in sql
     assert "c.column_type AS data_type" in tables and "AS catalog_name" in tables
     assert "tv.task_type_id AS task_type" in tasks
     assert "tv.modify_time AS modified_time" in tasks
     assert "t.output_task_id" in tasks and "p.project_name IN" not in tasks
     assert "t.catalog_name" in build_metadata_tables_sql(["hive.dm"])
+
+
+def test_partitions_keep_metadata_scope_and_queries_use_the_selected_gateway():
+    from semantica_agent.modules.query.sample_gateway import latest_partition_sql, run_query
+
+    for alias, canonical in (("presto", "presto-emr"), ("doris", "doris_ai")):
+        for name in (alias, alias.upper(), canonical):
+            settings = Settings(
+                app_env="test", database_url="sqlite://", dtb_gateway_default_data_source=name
+            )
+            assert settings.dtb_gateway_default_data_source == canonical
+            typed = canonical == "doris_ai"
+            for catalog in ("hive", "HIVE", "emr"):
+                for columns in (["dt"], ["dt", "hour"], ["date_id", "hour", "minute"]):
+                    table = f"{catalog}.dw.orders"
+                    if typed and catalog == "emr":
+                        with pytest.raises(ValueError):
+                            latest_partition_sql(table, columns, catalog_by_type=typed)
+                        continue
+                    sql = latest_partition_sql(table, columns, catalog_by_type=typed)
+                    assert "t.catalog_type = 'HIVE'" in sql and "t.status = '在用'" in sql
+                    assert ("t.catalog_name" in sql) == ("is_deleted" in sql) == (not typed)
+                    assert "t.database_name = 'dw'" in sql and "t.table_name = 'orders'" in sql
+                    assert all(f"{c}=" in sql for c in columns)
+            for dialect, source in (("presto", "presto-emr"), ("doris", "doris_ai")):
+                gateway = Mock()
+                gateway.submit_personal_query.return_value = SubmitQueryResult(query_key="test")
+                gateway.poll_query_result.return_value = PollQueryResult(True, 1, ["n"], [{"n": 1}])
+                run_query(
+                    gateway,
+                    settings,
+                    "SELECT 1",
+                    dialect,
+                    1,
+                    lambda _: "test",
+                    time.monotonic() + 5,
+                )
+                assert gateway.submit_personal_query.call_args.kwargs["data_source"] == source
 
 
 @pytest.mark.parametrize(

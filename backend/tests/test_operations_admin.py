@@ -11,17 +11,16 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+from identity_helpers import seed_admin
+from identity_helpers import seed_user_headers as _seed_user
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
-from semantica_agent.db.engine import create_db_engine, create_session_factory
+from semantica_agent.db.engine import create_db_engine
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PLATFORM_LLM_SK,
     resolve_credential_secret,
 )
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.operations.healthcheck import HttpInfraHealthChecker, InfraProbeResult
 from semantica_agent.modules.operations.usecases import (
     PURPOSE_PLATFORM_INFRA_SECRET,
@@ -74,55 +73,6 @@ class FakeInfraHealthChecker:
         )
 
 
-def _seed_user(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
-
-
 def test_platform_operations_rbac_password_platform_sk_and_infra_probes(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
@@ -135,16 +85,7 @@ def test_platform_operations_rbac_password_platform_sk_and_infra_probes(
             "infra_health_stale_seconds": 60,
         }
     )
-    engine = create_db_engine(settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    seed_admin(settings)
 
     fake_checker = FakeInfraHealthChecker()
     app = create_app(settings)

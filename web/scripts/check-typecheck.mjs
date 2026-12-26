@@ -11,18 +11,18 @@ const invalid = 'export const probe: string = 42;\n';
 
 function check(broken) {
   for (const file of files) {
-    writeFileSync(path.join(root, file), file === broken ? invalid : valid);
+    writeFileSync(path.join(root, file), broken.includes(file) ? invalid : valid);
   }
   const result = spawnSync(process.execPath, [process.env.npm_execpath, 'run', 'typecheck'], {
     cwd: root, encoding: 'utf8', env: { ...process.env, FORCE_COLOR: '0' },
   });
   if (result.error) throw result.error;
   const output = (result.stdout + result.stderr).replaceAll('\\', '/');
-  const detected = result.status > 0 && output.split('\n').some(
-    (line) => line.includes(broken + '(') && line.includes('TS2322'),
+  const detected = files.filter(file => output.split('\n').some(
+    line => line.includes(file + '(') && line.includes('TS2322')),
   );
-  if (broken ? !detected : result.status !== 0) {
-    throw new Error(`Unexpected typecheck result for ${broken ?? 'valid projects'}\n${output}`);
+  if ((broken.length ? !(result.status > 0) : result.status !== 0) || detected.join() !== broken.join()) {
+    throw new Error(`Unexpected typecheck result for ${broken.join() || 'valid projects'}\n${output}`);
   }
 }
 
@@ -31,9 +31,11 @@ try {
     copyFileSync(path.join(web, name), path.join(root, name));
   }
   mkdirSync(path.join(root, 'src'));
-  check(null);
-  for (const file of files) check(file);
-  check(null);
+  // #112: every subset of failing projects, including both at once and recovery.
+  for (let mask = 0; mask < 2 ** files.length; mask++) {
+    check(files.filter((_, i) => mask & (1 << i)));
+  }
+  check([]);
   console.log('Both TypeScript projects reject invalid assignments and recover.');
 } finally {
   rmSync(root, { recursive: true, force: true });

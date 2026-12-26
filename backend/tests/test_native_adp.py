@@ -559,18 +559,26 @@ def test_no_source_links_in_public_text(adp, path, field, value):
 def test_bad_scalar_http(warehouse, adp, bad):
     client, *_ = warehouse
     content = adp[ONTOLOGY].replace("机票业务", bad)
-    entry = {"file_path": ONTOLOGY, "yaml_content": content}
+    if bad.startswith("!!"):
+        code, field = "SEMANTIC_INVALID_YAML", "$"
+    else:
+        code, field = "SEMANTIC_SCHEMA_VIOLATION", "description"
+    _check_malformed_file(client, {"file_path": ONTOLOGY, "yaml_content": content}, code, field)
+
+
+def _check_malformed_file(client, entry, code, field):
     file = {**entry, "operation": "create"}
-    code = "SEMANTIC_INVALID_YAML" if bad.startswith("!!") else "SEMANTIC_SCHEMA_VIOLATION"
     for url, body in (("/validate", entry), ("/validate-batch", {"files": [file]})):
         result = data(client.post(ZONE + url, json=body))
-        assert not result["valid"] and result["issues"][0]["code"] == code
-        if not bad.startswith("!!"):
-            assert result["issues"][0]["path"] == "description"
+        issue = result["issues"][0]
+        assert not result["valid"] and (issue["code"], issue["path"]) == (code, field)
     error = client.post(REVIEW + "/proposals", json={"title": "输入校验", "files": [file]})
     assert error.status_code == 422 and error.json()["code"] == code
-    assert error.json()["data"]["issues"][0]["file_path"] == ONTOLOGY
-    assert data(client.get(ZONE + "/files"))["current_head"] is None
+    issue = error.json()["data"]["issues"][0]
+    assert (issue["file_path"], issue["path"]) == (entry["file_path"], field)
+    files = data(client.get(ZONE + "/files"))
+    assert files["current_head"] is None and files["items"]["total"] == 0
+    assert data(client.get(REVIEW + "/items"))["total"] == 0
 
 
 def test_invalid_explicit_map_tag():
@@ -579,17 +587,25 @@ def test_invalid_explicit_map_tag():
     assert error.value.code == "SEMANTIC_INVALID_YAML"
 
 
-def test_nul_key_and_value_in_form(adp):
-    for key, value in (("description", "订单\x00编号"), ("bad\x00key", "abc")):
-        doc = {**yaml.safe_load(adp[ONTOLOGY]), key: value}
-        result = validate_zone_c_document(file_path=ONTOLOGY, structured_doc=doc)
-        assert not result.valid and "NUL" in result.issues[0].message
+def test_nul_key_and_value_in_form(warehouse, adp):
+    for path, source in adp.items():
+        for key, value, field in (
+            ("description", "订单\x00编号", "description"),
+            ("bad\x00key", "abc", "$"),
+        ):
+            doc = {**yaml.safe_load(source), key: value}
+            result = validate_zone_c_document(file_path=path, structured_doc=doc)
+            assert not result.valid and "NUL" in result.issues[0].message
+            for body in ({"structured_doc": doc}, {"yaml_content": yaml.safe_dump(doc)}):
+                entry = {"file_path": path, **body}
+                _check_malformed_file(warehouse[0], entry, "SEMANTIC_SCHEMA_VIOLATION", field)
 
 
-def test_reviewed_second_snapshot(warehouse):
+@pytest.mark.parametrize("numeric", ("INT", "BIGINT"))
+def test_reviewed_second_snapshot(warehouse, numeric):
     client, *_ = warehouse
     first = prepare(warehouse, "STRING")
-    second = prepare(warehouse, "BIGINT")
+    second = prepare(warehouse, numeric)
     assert first["batch_id"] != second["batch_id"]
     commit_adp(client, native_files())
     rid = build_release(client)
@@ -641,7 +657,8 @@ def test_shared_table_keeps_each_models_reviewed_snapshot(warehouse, second_name
     assert metrics == {"metric:second__gmv"}
 
 
-def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse):
+@pytest.mark.parametrize("replacement", ("new_paid", "net_paid_cny"))
+def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse, replacement):
     from test_build_diff import _next
 
     from semantica_agent.modules.distillation.alignment_candidates import candidates
@@ -660,7 +677,7 @@ def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse):
         .replace("air__gmv", "other__gmv"),
     }
     commit_adp(client, [second])
-    gateway.tables_rows[1]["column_name"] = "new_paid"
+    gateway.tables_rows[1]["column_name"] = replacement
     view = _next(warehouse)
     with factory() as session:
         rows = session.scalars(
@@ -672,10 +689,10 @@ def test_alignment_uses_the_dataset_approval_for_a_shared_table(warehouse):
         }
     assert suggestions["field:air_order.orders.pay_amount"].patch is None
     patch = suggestions["field:other.orders.pay_amount"].patch
-    assert patch and patch.replacement == "new_paid"
+    assert patch and patch.replacement == replacement
     edit = patch.materialize()
     assert edit.file_path == second["file_path"]
-    assert edit.structured_doc["datasets"][0]["fields"][1]["expression"]["sql"] == "new_paid"
+    assert edit.structured_doc["datasets"][0]["fields"][1]["expression"]["sql"] == replacement
 
 
 def test_complete_http_baseline(warehouse):
@@ -841,21 +858,24 @@ def test_published_isolation(warehouse):
     assert own["release_id"] == rid and peer["release_id"] == other_rid
     assert "metric:air__gmv" in str(own) and "other__" not in str(own)
     assert "metric:other__gmv" in str(peer) and "air__" not in str(peer)
-    for user, path in [
-        (reviewer, url),
-        (other, url),
-        (author, url.replace("proj_dw", "proj_other")),
-    ]:
-        response = client.get(path, headers=user, params={"release_id": rid})
-        assert response.status_code == 403 and "air__gmv" not in response.text
-    foreign = client.get(
-        url.replace("proj_dw", "proj_other"), headers=other, params={"release_id": rid}
-    )
-    assert foreign.status_code == 409 and "air__gmv" not in foreign.text
-    assert client.get(url.replace("proj_dw", "proj_kb")).status_code == 409
+
+    def denied(response, status):
+        assert response.status_code == status
+        for marker in ("air__", "other__", '"definition"', "SUM(pay_amount)"):
+            assert marker not in response.text
+
+    peer_url = url.replace("proj_dw", "proj_other")
+    for user, path in [(reviewer, url), (other, url), (author, peer_url)]:
+        denied(client.get(path, headers=user), 403)
+        for version in (rid, other_rid):
+            denied(client.get(path, headers=user, params={"release_id": version}), 403)
+    for user, path, foreign in [(other, peer_url, rid), (author, url, other_rid)]:
+        denied(client.get(path, headers=user, params={"release_id": foreign}), 409)
+    denied(client.get(url.replace("proj_dw", "proj_kb")), 409)
     with factory.begin() as session:
         session.get(Project, "proj_dw").status = "archived"
-    assert client.get(url).status_code == 409
+    denied(client.get(url), 409)
+    denied(client.get(url, params={"release_id": rid}), 409)
 
 
 def test_revision_gate_and_superseded_release(warehouse):

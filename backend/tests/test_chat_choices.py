@@ -1,5 +1,6 @@
 """Clarifications use only the published release and its live evidence fences."""
 
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -83,13 +84,14 @@ def test_quarantined_net_count_cannot_fall_back_to_raw_or_ask_for_carrier(publis
 
 
 def test_explicit_scope_uses_its_dataset_or_stops_before_sql(published):
-    missing, _, _ = ask(published, "按安卓端统计原始出票张数")
-    assert missing.reason and not missing.can_generate_sql and not missing.selected_refs
-    decision, result, refs = ask(published, "按出票承运人统计上月净销售额")
-    assert not decision.reason and not decision.options and decision.can_generate_sql
-    assert set(decision.selected_refs) == {SALES, PLATING}
-    assert result["b_zone_tables"] and "concept:air__plating_carrier" in refs
-    assert not result["ambiguity_candidates"]
+    for k in (1, 2, 8):
+        missing, _, _ = ask(published, "按安卓端统计原始出票张数", top_k=k)
+        assert missing.reason and not missing.can_generate_sql and not missing.selected_refs
+        decision, result, refs = ask(published, "按出票承运人统计上月净销售额", top_k=k)
+        assert not decision.reason and not decision.options and decision.can_generate_sql
+        assert set(decision.selected_refs) == {SALES, PLATING}
+        assert result["b_zone_tables"] and "concept:air__plating_carrier" in refs
+        assert not result["ambiguity_candidates"]
 
 
 def test_knowledge_ambiguity_has_visible_sources_without_bindings_or_tables(kb):
@@ -181,18 +183,19 @@ def test_shared_metric_alias_requires_one_verified_formula(warehouse, monkeypatc
     docs = _air_docs()
     path = "semantic_models/air.semantic_model.yaml"
     semantic = yaml.safe_load(docs[path])
-    for entry in semantic["datasets"][0]["metrics"][1:3]:
-        entry["ai_context"] = {"synonyms": ["业务张数"]}
+    for entry, alias in zip(semantic["datasets"][0]["metrics"][1:3], ("Tix", "tIX"), strict=True):
+        entry["ai_context"] = {"synonyms": ["业务张数", alias]}
     docs[path] = yaml.safe_dump(semantic, allow_unicode=True)
     monkeypatch.setattr("test_build_sources._air_docs", lambda: docs)
     prepare_warehouse(warehouse)
     release(warehouse)
-    decision, _, _ = ask(warehouse[0], "统计业务张数")
-    assert {row["key"] for row in decision.options} == {
-        "metric:air__raw_issue_ticket_cnt",
-        "metric:air__refund_ticket_cnt",
-    }
-    assert all(row["selected_refs"] == [row["key"]] for row in decision.options)
+    for term in ["业务张数", *map("".join, product("Tt", "Ii", "Xx"))]:
+        decision, _, _ = ask(warehouse[0], "统计" + term)
+        assert {row["key"] for row in decision.options} == {
+            "metric:air__raw_issue_ticket_cnt",
+            "metric:air__refund_ticket_cnt",
+        }
+        assert all(row["selected_refs"] == [row["key"]] for row in decision.options)
 
 
 def test_a_warehouse_document_alone_can_explain_but_never_authorize_sql(warehouse):

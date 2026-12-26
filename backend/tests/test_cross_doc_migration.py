@@ -1,11 +1,13 @@
 """S17.6 public extraction and frozen migration boundaries."""
 
 import json
+from itertools import product
 
 import pytest
 from native_adp_helpers import REVIEW, build_release, data, prepare
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from test_build_incremental import execute
 from test_document_snapshots import confirm
 from test_native_knowledge_topics import decide
 from test_native_knowledge_topics import sources as sources
@@ -799,8 +801,8 @@ def test_phase4b_observed_distribution_rows_filter_values_and_overview_banner():
 
 
 def test_same_anchor_requires_each_distinct_statement():
-    claims = ["订单按原价结算。", "订单按月入账。"]
-    text = "".join(claims)
+    # 7dd3e8f (#125). Replacing a missing statement with a duplicate cannot restore coverage.
+    claims = ["订单按原价结算。", "订单按月入账。", "订单依据发票核算。"]
     mentions = [
         dict(
             normalized_term="订单",
@@ -812,11 +814,14 @@ def test_same_anchor_requires_each_distinct_statement():
         )
         for s in claims
     ]
-    for checked in (mentions[:1], mentions[1:], mentions[:1] * 2):
-        assert "MISSING_STATEMENT" in {
-            x["code"] for x in audit_statements(text, mentions, checked)["verification_diffs"]
-        }
-    assert not audit_statements(text, mentions, mentions[::-1])["verification_diffs"]
+    for size in (2, 3):
+        text, expected = "".join(claims[:size]), list(range(size))
+        for length in range(size + 2):
+            for order in product(expected, repeat=length):
+                checked = [mentions[i] for i in order]
+                result = audit_statements(text, mentions[:size], checked)
+                codes = [d["code"] for d in result["verification_diffs"]]
+                assert codes == ([] if sorted(order) == expected else ["MISSING_STATEMENT"])
 
 
 def audit_statements(text, mentions, checked, *, review_notices=None, policy="wave5"):
@@ -1041,6 +1046,23 @@ class MapClient:
         return answer
 
 
+def finish_migration(client, *runs):
+    # Wave F materializes a warehouse task once all its targets have stopped.
+    assert all(not run.proposal_id for run in runs)
+    ready = {run.run_id for run in runs if run.phase == "merged"}
+    with Session(client.app.state.engine) as db:
+        barrier = db.scalars(
+            select(BackgroundJob).filter_by(kind="synthesis", state="pending_dispatch")
+        ).one_or_none()
+    if not ready:
+        assert barrier is None
+        return
+    assert barrier and barrier.dedupe_key.startswith("barrier:")
+    payload = json.loads(barrier.payload_json)
+    assert payload["barrier_task_id"] == runs[0].task_id and payload["run_id"] in ready
+    execute(client, barrier.job_id)
+
+
 def migrate(client, key):
     preview = data(client.post(TASKS + "/preview", json=dict(mode="full")))
     body = dict(mode="full", preview_digest=preview["preview_digest"], idempotency_key=key)
@@ -1048,6 +1070,7 @@ def migrate(client, key):
     assert task == data(client.post(TASKS, json=body))
     path = TASKS + "/" + task["task_id"]
     state = client.app.state
+    results = []
     for run in data(client.get(path))["items"]:
         rid = run["synthesis_run_id"]
         with Session(state.engine) as db:
@@ -1057,9 +1080,11 @@ def migrate(client, key):
                 )
             )
         assert jid, run
-        analyze(
+        result = analyze(
             state.engine, state.settings, rid, client=MapClient(), job=claim_job(state.engine, jid)
         )
+        results.append(result)
+    finish_migration(client, *results)
     return data(client.get(path))["items"]
 
 
@@ -1283,15 +1308,24 @@ def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
         fingerprint=link["fingerprint"],
         cause_code="business_conflict",
     )
-    assert (
-        client.post(path + "/metric-impact", json=dict(decision, version=version + 1)).status_code
-        == 409
+    stale = dict(
+        version=version + 1,
+        release_id=rid + "-old",
+        ref="metric:air__other",
+        fingerprint=("1" if link["fingerprint"][0] == "0" else "0") + link["fingerprint"][1:],
     )
-    assert not data(client.get(JOBS))["impacts"]
-    key = data(client.post(path + "/metric-impact", json=decision))
+    url = path + "/metric-impact"
+    for mask in product((True, False), repeat=len(stale)):
+        changes = {k: stale[k] for k, change in zip(stale, mask, strict=True) if change}
+        if changes:
+            denied = client.post(url, json=decision | changes)
+            assert denied.status_code == 409 and denied.json()["code"] == "IMPACT_BASE_CHANGED"
+            assert not data(client.get(JOBS))["impacts"]
+    key = data(client.post(url, json=decision))
+    assert data(client.post(url, json=decision)) == key
     (impact,) = data(client.get(JOBS))["impacts"]
     assert impact["status"] == "quarantine" and impact["ref"] == decision["ref"]
-    assert impact["causes"][0]["id"] == key
+    assert [cause["id"] for cause in impact["causes"]] == [key]
 
 
 def test_seven_sources_resume_and_retry_with_one_topic(warehouse, sources):
@@ -1318,13 +1352,14 @@ def test_seven_sources_resume_and_retry_with_one_topic(warehouse, sources):
                 path + "/resume", json=dict(expected_version=run["version"], idempotency_key=key)
             )
         )
-        analyze(
+        result = analyze(
             state.engine,
             state.settings,
             run["synthesis_run_id"],
             client=model,
             job=claim_job(state.engine, receipt["job_id"]),
         )
+        finish_migration(client, result)
         run = data(client.get(path))
         if key == "invalid":
             assert (
@@ -1349,8 +1384,9 @@ def test_reference_needs_uniquely_published_topic(warehouse, sources):
     origin = {k: span[k] for k in ("doc_id", "version_id")}
     commit(client, propose(client, [topic()], bind([dict(**origin, start_line=2, end_line=2)])))
     build_release(client)
-    (run,) = migrate(client, "reference")
-    assert run["coverage"]["destinations"] == {"reference": 1} and not run["proposal_id"], run
+    for key in ("reference", "reference-repeat"):
+        (run,) = migrate(client, key)
+        assert run["coverage"]["destinations"] == {"reference": 1} and not run["proposal_id"], run
 
 
 def test_missing_negation_blocks_before_extraction(warehouse, sources):
@@ -1382,19 +1418,15 @@ def test_edited_draft_cannot_drop_verified_exception(warehouse, sources):
     proposal = data(client.get(path))
     (file,) = proposal["files"]
     doc = file["structured_doc"]
-    doc["annotations"]["semantica"]["rules"][0]["exceptions"] = []
-    edited = data(
-        client.patch(
-            path + "/draft",
-            json=dict(
-                expected_revision=1,
-                files=[dict(file_path=file["file_path"], operation="create", structured_doc=doc)],
-            ),
-        )
-    )
-    response = decide(client, edited)
-    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED"
-    assert not data(client.get(path))["decisions"]
+    change = dict(file_path=file["file_path"], operation="create", structured_doc=doc)
+    for revision, exceptions in enumerate(([], ["退款计入"]), start=1):
+        doc["annotations"]["semantica"]["rules"][0]["exceptions"] = exceptions
+        body = dict(expected_revision=revision, files=[change])
+        edited = data(client.patch(path + "/draft", json=body))
+        assert edited["current_revision"] == revision + 1
+        response = decide(client, edited)
+        assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED"
+        assert not data(client.get(path))["decisions"]
 
 
 def test_pending_chain_keeps_direct_dependencies_out_of_model(warehouse, sources):
@@ -1420,9 +1452,11 @@ def test_pending_chain_keeps_direct_dependencies_out_of_model(warehouse, sources
         m["display_name"]: m
         for m in file["structured_doc"]["annotations"]["semantica"]["pending_metrics"]
     }
-    assert pending["利润率同比"]["depends_on_metrics"] == [pending["利润率"]["ref"]]
-    assert pending["利润率"]["depends_on_metrics"] == [pending["利润"]["ref"]]
-    assert not pending["利润"]["depends_on_metrics"]
+    chain = ("利润", "利润率", "利润率同比")
+    assert set(pending) == set(chain)
+    for i, metric in enumerate(chain):
+        expected = [pending[chain[i - 1]]["ref"]] if i else []
+        assert pending[metric]["depends_on_metrics"] == expected
 
 
 def combined(warehouse):
@@ -1546,20 +1580,23 @@ def test_old_merged_run_requires_reanalysis_before_approval(warehouse, sources):
     build_release(client)
     (run,) = migrate(client, "old")
     path = REVIEW + "/items/" + run["proposal_id"]
-    with warehouse[2].begin() as db:
-        row = db.scalar(select(Evidence).filter_by(run_id=run["synthesis_run_id"]))
-        row.rules = [
-            {
-                k: v
-                for k, v in link.items()
-                if k in ("fingerprint", "mention_ids", "rule", "status", "reason")
-            }
-            for link in row.rules
-        ]
-    old = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]))
-    assert old["coverage"]["blocked"] and "重新分析" in (old["blocker"] or "")
-    denied = decide(client, data(client.get(path)))
-    assert denied.status_code == 409 and "重新分析" in denied.json()["message"]
+    query = select(Evidence).filter_by(run_id=run["synthesis_run_id"])
+    with warehouse[2]() as db:
+        links = db.scalar(query).rules
+    keys = {key for link in links for key in link}
+    assert {"destination", "target_ref"} <= keys
+    legacy = {"fingerprint", "mention_ids", "rule", "status", "reason"}
+    for keep in (keys - {"destination"}, keys - {"target_ref"}, legacy):
+        with warehouse[2].begin() as db:
+            db.scalar(query).rules = [
+                {k: v for k, v in link.items() if k in keep} for link in links
+            ]
+        old = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]))
+        assert old["coverage"]["blocked"] and "重新分析" in (old["blocker"] or "")
+        assert old["coverage"]["recovery"] == old["blocker"]
+        denied = decide(client, data(client.get(path)))
+        assert denied.status_code == 409 and "重新分析" in denied.json()["message"]
+        assert denied.json()["code"] == "SYNTHESIS_REANALYSIS_REQUIRED"
     data(decide(client, reanalyze(client, old, path)))
 
 
@@ -1668,12 +1705,13 @@ def test_formula_same_batch_only_checks_periods_of_exact_sql_operands(peer, bloc
     assert not current.destination and not plan.unassigned
 
 
-def test_missing_sql_field_stays_blocked_without_fake_dataset(warehouse, sources):
+@pytest.mark.parametrize("column", ["pay_amount", "unbound_total"])
+def test_missing_sql_field_stays_blocked_without_fake_dataset(warehouse, sources, column):
     from native_adp_helpers import commit_adp, native_files
 
     client = warehouse[0]
     prepare(warehouse)
-    upload(client, "实收", [("实收", "formula", "实收=SUM(pay_amount)，按订单统计。")])
+    upload(client, "实收", [("实收", "formula", f"实收=SUM({column})，按订单统计。")])
     commit_adp(client, native_files()[:1])
     build_release(client)
     (run,) = migrate(client, "sql")
@@ -1733,8 +1771,9 @@ def test_effective_periods_coexist_and_overlapping_variants_keep_both_sides():
     )
 
 
+@pytest.mark.parametrize("suffix", ("manual", "retained_v2"))
 def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_ids(
-    warehouse, sources
+    warehouse, sources, suffix
 ):
     import yaml
     from native_adp_helpers import MODEL, ONTOLOGY, commit_adp, native_files
@@ -1750,7 +1789,7 @@ def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_i
             schema_version=1,
             rules=[
                 dict(
-                    ref="rule:air__manual",
+                    ref=f"rule:air__{suffix}",
                     display_name="订单编号",
                     scope="订单",
                     description="订单编号用于识别订单。",
@@ -1759,7 +1798,7 @@ def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_i
             ],
             scenarios=[
                 dict(
-                    ref="scenario:air__manual",
+                    ref=f"scenario:air__{suffix}",
                     display_name="大盘",
                     description="大盘查看 GMV。",
                     metric_groups=[dict(name="收入", metrics=["metric:air__gmv"])],
@@ -1796,7 +1835,7 @@ def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_i
         )["items"]
         for link in row["rules"]
     }
-    assert refs == {"rule:air__manual", "scenario:air__manual", "metric:air__gmv"}
+    assert refs == {f"rule:air__{suffix}", f"scenario:air__{suffix}", "metric:air__gmv"}
 
 
 def test_review_round2_guards_statements_identity_and_non_overlapping_concept_rules():
@@ -2099,25 +2138,28 @@ def test_untruncated_navigation_preview_and_pending_filter_guards():
     notices.guard(verification, notes, lines=doc_lines)
     assert [d["code"] for d in verification["verification_diffs"]] == ["MODEL_REVIEW"]
 
-    audited = audit_dual_model_outputs(
-        project_id="proj_test",
-        project_type="warehouse",
-        doc_id="doc_1",
-        version_id="ver_1",
-        content_sha256="a" * 64,
-        parser_version="zone_a_parser_v2",
-        normalized_text="\n".join(row["text"] for row in doc_lines),
-        lines=doc_lines,
-        sections=sections,
-        parser_warnings=[],
-        generated_payload={
-            "candidates": [],
-            "mentions": [mention],
-            "pending_verification_items": [],
-        },
-        verification_payload=verification,
-        review_notices=notes,
-    )
+    def audit_preview(payload):
+        return audit_dual_model_outputs(
+            project_id="proj_test",
+            project_type="warehouse",
+            doc_id="doc_1",
+            version_id="ver_1",
+            content_sha256="a" * 64,
+            parser_version="zone_a_parser_v2",
+            normalized_text="\n".join(row["text"] for row in doc_lines),
+            lines=doc_lines,
+            sections=sections,
+            parser_warnings=[],
+            generated_payload={
+                "candidates": [],
+                "mentions": [mention],
+                "pending_verification_items": [],
+            },
+            verification_payload=payload,
+            review_notices=notes,
+        )
+
+    audited = audit_preview(verification)
     assert audited["final_status"] == "verify_warning"
     assert audited["verification_diffs"] == verification["verification_diffs"]
     assert audited["pending_verification_items"] == verification["pending_verification_items"]
@@ -2140,25 +2182,7 @@ def test_untruncated_navigation_preview_and_pending_filter_guards():
             {"start_line": 4, "end_line": 5, "reason": "跨行待核对项必须保留"}
         ],
     }
-    kept = audit_dual_model_outputs(
-        project_id="proj_test",
-        project_type="warehouse",
-        doc_id="doc_1",
-        version_id="ver_1",
-        content_sha256="a" * 64,
-        parser_version="zone_a_parser_v2",
-        normalized_text="\n".join(row["text"] for row in doc_lines),
-        lines=doc_lines,
-        sections=sections,
-        parser_warnings=[],
-        generated_payload={
-            "candidates": [],
-            "mentions": [mention],
-            "pending_verification_items": [],
-        },
-        verification_payload=multi_line_pending,
-        review_notices=notes,
-    )
+    kept = audit_preview(multi_line_pending)
     assert len(kept["pending_verification_items"]) == 1
 
     server_diff = {
@@ -2174,25 +2198,7 @@ def test_untruncated_navigation_preview_and_pending_filter_guards():
         ],
         "pending_verification_items": [],
     }
-    kept_diff = audit_dual_model_outputs(
-        project_id="proj_test",
-        project_type="warehouse",
-        doc_id="doc_1",
-        version_id="ver_1",
-        content_sha256="a" * 64,
-        parser_version="zone_a_parser_v2",
-        normalized_text="\n".join(row["text"] for row in doc_lines),
-        lines=doc_lines,
-        sections=sections,
-        parser_warnings=[],
-        generated_payload={
-            "candidates": [],
-            "mentions": [mention],
-            "pending_verification_items": [],
-        },
-        verification_payload=server_diff,
-        review_notices=notes,
-    )
+    kept_diff = audit_preview(server_diff)
     assert any(d["code"] == "RESTRICTED_STATEMENT" for d in kept_diff["verification_diffs"])
 
     obs_lines = [

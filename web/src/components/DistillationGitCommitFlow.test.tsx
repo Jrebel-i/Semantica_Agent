@@ -1,28 +1,16 @@
+import { projectFixture } from '../test/projectFixtures';
 import preview from '../test/adp-preview.json';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setStoredAccessToken, getStoredAccessToken, clearStoredAccessToken } from '../lib/apiClient';
 import type { DistillationProposalDetail } from '../lib/distillationApi';
-import type { ProjectItem } from '../lib/projectsApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 
-const WAREHOUSE_PROJECT: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_air',
-  name: '航旅数仓',
-  type: 'warehouse',
-  description: 'Air semantic',
-  status: 'active',
-  b_table_count: 2,
-  default_dialect: 'Doris',
-  dtb_pull_configured: false,
-  git_repo_url: '',
-  members_version: 1,
-  provision_state: { postgresql: 'done' },
-  created_at_utc: '2026-12-14T10:00:00Z',
-  updated_at_utc: '2026-12-14T10:00:00Z',
-};
+const WAREHOUSE_PROJECT = projectFixture({
+  project_id: 'proj_air', name: '航旅数仓', type: 'warehouse',
+  description: 'Air semantic', b_table_count: 2, default_dialect: 'Doris',
+}, '2026-12-14T10:00:00Z');
 
 function makeJsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -227,8 +215,10 @@ describe('DistillationGitCommitFlow (#36)', () => {
     expect(screen.queryByText('联合送审')).not.toBeInTheDocument();
   });
 
-  it.each([['预览整份修订', 403], ['加入现有文件', 401], ['联合送审', 403]] as const)(
-    'clears inaccessible revision and edits after %s returns %i', async (action, status) => {
+  it.each(['预览整份修订', '加入现有文件', '联合送审'].flatMap(action =>
+    [401, 403].map(status => ({ action, status })),
+  ))(
+    'clears inaccessible revision and edits after $action returns $status', async ({ action, status }) => {
       const { user, fetchMock, onUnauthorized } = await openJointDraft();
       if (action === '加入现有文件') await user.type(screen.getByLabelText('关联文件路径'), 'ontology/test.ontology.yaml');
       fetchMock.mockResolvedValueOnce(makeJsonResponse({

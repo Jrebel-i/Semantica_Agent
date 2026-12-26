@@ -4,25 +4,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
 require_env TEST_URL EXPECTED_GIT_SHA EXPECTED_MIGRATION_HEAD
 
-TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-10}"
-EXPECTED_APP_VERSION="${EXPECTED_APP_VERSION:-}"
-EXPECTED_BUILD_ID="${EXPECTED_BUILD_ID:-}"
-REPORT_FILE="${REPORT_FILE:-}"
-
 REPORT_JSON="$(
-  "${PYTHON_BIN}" - \
-    "${TEST_URL%/}" \
-    "${EXPECTED_GIT_SHA}" \
-    "${EXPECTED_MIGRATION_HEAD}" \
-    "${EXPECTED_APP_VERSION}" \
-    "${EXPECTED_BUILD_ID}" \
-    "${TIMEOUT_SECONDS}" <<'PYEOF'
+  "${PYTHON_BIN}" - "${TEST_URL%/}" "${EXPECTED_GIT_SHA}" "${EXPECTED_MIGRATION_HEAD}" \
+    "${EXPECTED_APP_VERSION:-}" "${EXPECTED_BUILD_ID:-}" "${SMOKE_TIMEOUT_SECONDS:-10}" <<'PYEOF'
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -31,77 +20,51 @@ import sys
 import urllib.error
 import urllib.request
 
-base_url = sys.argv[1]
-expected_git_sha = sys.argv[2]
-expected_migration_head = sys.argv[3]
-expected_app_version = sys.argv[4]
-expected_build_id = sys.argv[5]
-timeout = float(sys.argv[6])
+base_url, git_sha, migration_head, app_version, build_id, seconds = sys.argv[1:]
+timeout = float(seconds)
+checked_routes = []
 
 
-def fetch(path: str) -> tuple[int, dict[str, str], str]:
-    req = urllib.request.Request(f"{base_url}{path}", method="GET")
+def fetch(path):
+    checked_routes.append(path)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = resp.status
-            headers = {k.lower(): v for k, v in resp.headers.items()}
-            body = resp.read().decode("utf-8", errors="replace")
-            return status, headers, body
+        response = urllib.request.urlopen(base_url + path, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, body
+        response = exc
+    with response:
+        headers = {k.lower(): v for k, v in response.headers.items()}
+        return response.status, headers, response.read().decode("utf-8", errors="replace")
 
 
-def fetch_json(path: str) -> tuple[int, dict]:
-    status, _headers, body = fetch(path)
+def fetch_json(path, *, envelope=True):
+    status, _, body = fetch(path)
     try:
         parsed = json.loads(body)
     except json.JSONDecodeError as exc:
         raise AssertionError(f"{path} did not return valid JSON (HTTP {status}): {body[:200]}") from exc
     if not isinstance(parsed, dict):
         raise AssertionError(f"{path} returned non-object JSON (HTTP {status})")
-    return status, parsed
+    if status != 200 or (envelope and parsed.get("code") != "OK"):
+        raise AssertionError(f"{path} check failed (HTTP {status}): {parsed}")
+    return (parsed.get("data") or {}) if envelope else parsed
 
 
-# 1. /healthz
-hz_status, hz = fetch_json("/healthz")
-if hz_status != 200 or hz.get("code") != "OK" or (hz.get("data") or {}).get("status") != "alive":
-    raise AssertionError(f"/healthz check failed (HTTP {hz_status}): {hz}")
+health = fetch_json("/healthz")
+if health.get("status") != "alive":
+    raise AssertionError(f"/healthz check failed: {health}")
+ready = fetch_json("/readyz")
+if ready.get("ready") is not True or ready.get("migration_head") != migration_head:
+    raise AssertionError(f"/readyz check failed (expected head={migration_head}): {ready}")
 
-# 2. /readyz
-rz_status, rz = fetch_json("/readyz")
-rz_data = rz.get("data") or {}
-if (
-    rz_status != 200
-    or rz.get("code") != "OK"
-    or rz_data.get("ready") is not True
-    or rz_data.get("migration_head") != expected_migration_head
+ver_data = fetch_json("/api/v1/system/version")
+for field, expected in (
+    ("git_sha", git_sha),
+    ("app_version", app_version),
+    ("build_id", build_id),
+    ("migration_head", migration_head),
 ):
-    raise AssertionError(
-        f"/readyz check failed (HTTP {rz_status}, expected head={expected_migration_head}): {rz}"
-    )
-
-# 3. /api/v1/system/version
-ver_status, ver = fetch_json("/api/v1/system/version")
-ver_data = ver.get("data") or {}
-if ver_status != 200 or ver.get("code") != "OK":
-    raise AssertionError(f"/api/v1/system/version failed (HTTP {ver_status}): {ver}")
-if ver_data.get("git_sha") != expected_git_sha:
-    raise AssertionError(
-        f"git_sha mismatch: expected {expected_git_sha!r}, got {ver_data.get('git_sha')!r}"
-    )
-if expected_app_version and ver_data.get("app_version") != expected_app_version:
-    raise AssertionError(
-        f"app_version mismatch: expected {expected_app_version!r}, got {ver_data.get('app_version')!r}"
-    )
-if expected_build_id and ver_data.get("build_id") != expected_build_id:
-    raise AssertionError(
-        f"build_id mismatch: expected {expected_build_id!r}, got {ver_data.get('build_id')!r}"
-    )
-if ver_data.get("migration_head") != expected_migration_head:
-    raise AssertionError(
-        f"version migration_head mismatch: expected {expected_migration_head!r}, got {ver_data.get('migration_head')!r}"
-    )
+    if expected and ver_data.get(field) != expected:
+        raise AssertionError(f"{field} mismatch: expected {expected!r}, got {ver_data.get(field)!r}")
 if ver_data.get("build_aligned") is not True:
     raise AssertionError(
         f"frontend/backend build not aligned: {ver_data.get('alignment_status')} ({ver_data.get('alignment_reason')})"
@@ -111,14 +74,12 @@ bundle_hash = str(web_build.get("bundle_hash") or "").strip()
 if not bundle_hash:
     raise AssertionError("/api/v1/system/version missing web_build.bundle_hash")
 
-# 4. /build-meta.json
-bm_status, bm = fetch_json("/build-meta.json")
-if bm_status != 200:
-    raise AssertionError(f"/build-meta.json failed with HTTP {bm_status}")
-if bm.get("bundle_hash") != bundle_hash or bm.get("git_sha") != expected_git_sha:
-    raise AssertionError(
-        f"/build-meta.json mismatch (expected bundle_hash={bundle_hash!r}, git_sha={expected_git_sha!r}): {bm}"
-    )
+bm = fetch_json("/build-meta.json", envelope=False)
+# The two requests can hit different replicas during a rollout.
+for field in ("git_sha", "app_version", "build_id", "bundle_hash"):
+    expected = bundle_hash if field == "bundle_hash" else ver_data[field]
+    if web_build.get(field) != expected or bm.get(field) != expected:
+        raise AssertionError(f"/build-meta.json mismatch (expected {field}={expected!r}): {bm}")
 
 # Read the exact bytes served by this deployment, independently of declared hashes.
 entries = bm.get("entry_files")
@@ -142,7 +103,7 @@ for name in entries:
 if digest.hexdigest()[:12] != bundle_hash:
     raise AssertionError("asset digest mismatch")
 
-# 5. Root and deep-link HTML include matching semantica-bundle-hash meta tag
+# Root and deep-link HTML include matching semantica-bundle-hash meta tag
 class PageBuild(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -172,6 +133,8 @@ class PageBuild(HTMLParser):
 meta_pattern = re.compile(
     rf'<meta\s+name="semantica-bundle-hash"\s+content="{re.escape(bundle_hash)}"\s*/?>'
 )
+js = {"/" + name for name in entries if name.endswith(".js")}
+css = {"/" + name for name in entries if name.endswith(".css")}
 for spa_path in ("/", "/p/air-dw/knowledge/semantics"):
     html_status, html_headers, html_body = fetch(spa_path)
     content_type = html_headers.get("content-type", "")
@@ -183,8 +146,6 @@ for spa_path in ("/", "/p/air-dw/knowledge/semantics"):
     page = PageBuild()
     page.feed(html_body)
     page.close()
-    js = {"/" + name for name in entries if name.endswith(".js")}
-    css = {"/" + name for name in entries if name.endswith(".css")}
     if (
         page.inline != [bm]
         or not page.scripts
@@ -204,13 +165,13 @@ summary = {
     "bundle_hash": bundle_hash,
     "build_aligned": True,
     "verified_assets": len(entries),
-    "checked_routes": ["/healthz", "/readyz", "/api/v1/system/version", "/build-meta.json", "/", "/p/air-dw/knowledge/semantics"],
+    "checked_routes": checked_routes,
 }
 print(json.dumps(summary, indent=2))
 PYEOF
 )"
 
-if [[ -n "${REPORT_FILE}" ]]; then
+if [[ -n "${REPORT_FILE:-}" ]]; then
   mkdir -p "$(dirname "${REPORT_FILE}")"
   printf '%s\n' "${REPORT_JSON}" > "${REPORT_FILE}"
 fi

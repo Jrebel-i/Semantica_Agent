@@ -1,3 +1,4 @@
+import { catalogWarehouse } from '../test/projectFixtures';
 import userEvent from '@testing-library/user-event';
 import { fireEvent, cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -6,21 +7,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { sameScenarioContext, withEntries } from './ScenarioForm';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
-const project: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw',
-  name: '航线数仓',
-  type: 'warehouse',
-  status: 'active',
-  description: '',
-  dtb_pull_configured: true,
-  b_table_count: 3,
-  members_version: 1,
-  git_repo_url: '',
-  created_at_utc: '',
-  updated_at_utc: '',
-  provision_state: { postgresql: 'done' },
-};
+const project = catalogWarehouse();
 
 function panel(overrides: Partial<ProjectItem> = {}) {
   return (
@@ -54,9 +41,14 @@ it('allows only the selected scenario to change in a validated ontology', () => 
   const entry = {ref:'scenario:air__adp',display_name:'机票',description:'经营'};
   const sibling = {...entry,ref:'scenario:air__orders'};
   const base = withEntries({name:'air'},[entry,sibling]);
-  expect(sameScenarioContext(base,withEntries(base,[{...entry,description:'支付'},sibling]),0)).toBe(true);
-  expect(sameScenarioContext(base,withEntries(base,[entry,{...sibling,description:'支付'}]),0)).toBe(false);
-  expect(sameScenarioContext(base,{...base,name:'changed'},0)).toBe(false);
+  for (const selected of [0, 1]) {
+    for (let mask = 0; mask < 4; mask++) {
+      const next = [entry, sibling].map((row, i) => mask & (1 << i) ? { ...row, description: '支付' } : row);
+      const changedSibling = Boolean(mask & (1 << (1 - selected)));
+      expect(sameScenarioContext(base, withEntries(base, next), selected)).toBe(!changedSibling);
+    }
+    expect(sameScenarioContext(base,{...base,name:'changed'},selected)).toBe(false);
+  }
 });
 
 it('keeps rejected scenario YAML in the editor and clears it on project change', async () => {

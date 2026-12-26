@@ -5,80 +5,45 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from identity_helpers import login_admin, seed_admin, seed_user_headers
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
+
+
+def _member_expiry(issued: datetime) -> datetime:
+    day = 28 if (issued.month, issued.day) == (2, 29) else issued.day
+    return issued.replace(year=issued.year + 1, day=day)
+
+
+def test_member_expiry_handles_leap_days_over_a_calendar_cycle():
+    for year in range(2000, 2400):
+        march = datetime(year, 3, 1, 12, 34, tzinfo=UTC)
+        assert _member_expiry(march) == march.replace(year=year + 1)
+        assert _member_expiry(march - timedelta(days=1)) == datetime(
+            year + 1, 2, 28, 12, 34, tzinfo=UTC
+        )
 
 
 def _setup_admin_and_member(settings: Settings) -> tuple[dict[str, str], dict[str, str], str]:
-    engine = create_db_engine(settings.database_url)
     now = datetime.now(UTC)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-        member_user_id = "usr_member_only_1"
-        member_sess_id = "sess_member_only_1"
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=member_user_id,
-                    username="biz-user",
-                    display_name="业务成员",
-                    auth_method="password",
-                    status="active",
-                    role_id="user",
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=member_sess_id,
-                    user_id=member_user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now.replace(year=now.year + 1),
-                )
-            )
-            session.commit()
-
-        member_token = issue_session_jwt(
-            secret=settings.auth_secret_key,
-            user_id=member_user_id,
-            session_id=member_sess_id,
-            issued_at=now,
-            expires_at=now.replace(year=now.year + 1),
-        )
-    finally:
-        engine.dispose()
-
-    with TestClient(create_app(settings)) as client:
-        login_resp = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        )
-        assert login_resp.status_code == 200
-        admin_token = login_resp.json()["data"]["access_token"]
-
-    return (
-        {"Authorization": f"Bearer {admin_token}"},
-        {"Authorization": f"Bearer {member_token}"},
-        member_user_id,
+    seed_admin(settings)
+    member_id = "usr_member_only_1"
+    member = seed_user_headers(
+        settings,
+        user_id=member_id,
+        username="biz-user",
+        display_name="业务成员",
+        session_id="sess_member_only_1",
+        issued_at=now,
+        expires_at=_member_expiry(now),
     )
+    with TestClient(create_app(settings)) as client:
+        return login_admin(client), member, member_id
 
 
 def test_create_two_project_types_rejects_invalid_and_disallowed_config(

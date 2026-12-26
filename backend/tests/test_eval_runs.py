@@ -165,6 +165,45 @@ def test_failed_inference_retry_preserves_batch(chat, monkeypatch):
     assert data(client.get(url))["items"][0]["status"] == "completed"
 
 
+def _check_comparison_states(state, factory):
+    """An unfinished execution keeps the comparison job waiting, even if its peer failed."""
+    import json
+    from itertools import product
+    from typing import get_args
+
+    import pytest
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.evaluation.run_queries import _snapshots
+    from semantica_agent.modules.evaluation.run_worker import ready
+    from semantica_agent.modules.evaluation.runs import Task
+    from semantica_agent.modules.query.execution import Execution, QueryExecution
+
+    waiting = {"queued", "submitting", "polling"}
+    failed = {"failed", "unknown"}
+    statuses = get_args(QueryExecution.model_fields["status"].annotation)
+    assert set(statuses) == waiting | failed | {"completed"}
+    with factory() as db:
+        task = db.scalars(select(Task).filter_by(status="querying")).one()
+        job = db.get(BackgroundJob, task.job_id)
+        ids = task.execution_ids
+        left, right = [db.get(Execution, key) for key in ids]
+        for pair in product(statuses, repeat=2):
+            left.status, right.status = pair
+            db.commit()
+            terminal = waiting.isdisjoint(pair)
+            assert ready(db, job, json.loads(job.payload_json)) is terminal, pair
+            if failed.isdisjoint(pair):
+                expected = [left.result_manifest, right.result_manifest] if terminal else None
+                assert _snapshots(state, job.user_id, ids) == expected
+            elif terminal:
+                with pytest.raises(AppError) as err:
+                    _snapshots(state, job.user_id, ids)
+                assert err.value.code == "EVAL_QUERY_FAILED"
+        left.status = right.status = "completed"
+        db.commit()
+
+
 def test_warehouse_pair_through_outbox(warehouse, monkeypatch):
     import secrets
 
@@ -256,7 +295,9 @@ def test_warehouse_pair_through_outbox(warehouse, monkeypatch):
         jobs = db.scalars(select(Execution.job_id)).all()
     assert len(jobs) == 2
     for job in jobs:
+        assert process(client) == "not_claimed"
         assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
+    _check_comparison_states(state, factory)
     assert process(client) == "succeeded"
     final = data(client.get(url))
     assert final["release_id"] == report["release_id"]
@@ -264,6 +305,24 @@ def test_warehouse_pair_through_outbox(warehouse, monkeypatch):
     assert final["consistency"] == dict(denominator=1, value=0)
     assert client.post(action + "/retry").status_code == 409
     assert len(calls) == 2
+
+    # Even an internally consistent pair from the same case, owner and release is turn-specific.
+    from semantica_agent.modules.evaluation.runs import Task
+
+    rid = data(client.post(root, json=dict(START, client_request_id="another")))["run_id"]
+    sibling = root + "/" + rid
+    assert process(client) == "succeeded"
+    query = data(client.get(sibling))["items"][0]["query"]
+    confirm = sibling + "/cases/" + case["case_id"] + "/confirm"
+    current = data(client.post(confirm, json=dict(token=query["token"])))["items"][0]
+    ids = final["items"][0]["query_exec_ids"]
+    assert len(current["query_exec_ids"]) == 2 and set(ids).isdisjoint(current["query_exec_ids"])
+    with factory.begin() as db:
+        db.get(Task, (rid, case["case_id"])).execution_ids = ids
+    assert process(client) == "succeeded" and len(calls) == 2
+    item = data(client.get(sibling))["items"][0]
+    assert item["status"] == "failed" and item["error_code"] == "QUERY_PLAN_STALE"
+    assert item["result_ok"] is None
 
 
 def test_promoted_ticket_not_in_evaluation_and_two_pinned_releases(chat, monkeypatch):

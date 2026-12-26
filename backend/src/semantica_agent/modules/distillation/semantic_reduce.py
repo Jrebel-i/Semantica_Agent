@@ -1,15 +1,15 @@
 """Bound the four S16 Reduce dimensions and assemble only original rule identities."""
 
 import ast
-import io
 import json
 import math
 import re
-import tokenize
 import unicodedata
 from collections import defaultdict
 from decimal import Decimal
 from fractions import Fraction
+from functools import lru_cache
+from typing import NamedTuple
 
 from sqlglot.dialects.doris import Doris
 
@@ -262,6 +262,8 @@ def _signs(rule):
                     dest.add(before)
                 elif body:
                     dest.add("税" if body.startswith("税") else body)
+            if not any(op in clause for op in "<>≥≤=≠"):
+                continue
             for field, op, value in _COMPARE.findall(clause):
                 if op[0] in "<>≥≤":
                     bounds.add((field, op, Decimal(value)))
@@ -346,7 +348,7 @@ _MAX_CONST_BITS = 2048
 _MAX_FORMULA_LEN = 2048
 _MAX_AST_DEPTH = 32
 _MAX_AST_NODES = 256
-_UNDERSCORE_NUMBER = re.compile(r"(?<![A-Za-z_\u4e00-\u9fff])\d[\d.]*(?:[eE][+-]?)?[\d_]*_[\d_]*")
+_UNDERSCORE_NUMBER = re.compile(r"(?<![A-Za-z_\u4e00-\u9fff])\d[\d.]*+(?:[eE][+-]?\d*+)?_")
 _CJK_QUALIFIER = re.compile(r"^[\u4e00-\u9fff][\u4e00-\u9fff0-9_]*$")
 _VALID_VAR_NAME = re.compile(
     r"^(?:[A-Za-z_][A-Za-z0-9_]*|[\u4e00-\u9fffA-Za-z0-9_]*[\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9_]*)$"
@@ -363,69 +365,44 @@ def _bounded_fraction(val: Fraction) -> Fraction | object:
     return val
 
 
-def _ast_within_limits(tree: ast.AST) -> bool:
+def _formula_nodes(tree: ast.AST) -> list[ast.AST]:
+    """Visit parents before their children so reverse order evaluates each constant once."""
     stack: list[tuple[ast.AST, int]] = [(tree, 0)]
-    count = 0
+    nodes = []
     while stack:
         node, depth = stack.pop()
-        count += 1
-        if count > _MAX_AST_NODES or depth > _MAX_AST_DEPTH:
-            return False
+        if len(nodes) >= _MAX_AST_NODES or depth > _MAX_AST_DEPTH:
+            return []
+        if not isinstance(node, _FORMULA_AST_OPS):
+            return []
+        nodes.append(node)
         for child in ast.iter_child_nodes(node):
             stack.append((child, depth + 1))
-    return True
+    return nodes
 
 
-def _number_token_map(expr: str) -> dict[tuple[int, int], str] | None:
-    tokens: dict[tuple[int, int], str] = {}
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(expr).readline):
-            if tok.type == tokenize.NUMBER:
-                tokens[tok.start] = tok.string
-    except (tokenize.TokenError, IndentationError):
-        return None
-    return tokens
-
-
-def _const_number(
-    node: ast.AST, num_tokens: dict[tuple[int, int], str] | None = None
-) -> Fraction | object | None:
+def _const_number(node: ast.AST, source: bytes, values: dict[ast.AST, Fraction]):
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool):
+        if type(node.value) is int:
+            return _CONST_ERR if abs(node.value) > _MAX_INT_LITERAL else Fraction(node.value)
+        if type(node.value) is not float or not math.isfinite(node.value):
             return _CONST_ERR
-        if isinstance(node.value, (int, float)):
-            if isinstance(node.value, float) and not math.isfinite(node.value):
-                return _CONST_ERR
-            raw = (
-                num_tokens.get((node.lineno, node.col_offset))
-                if num_tokens is not None and hasattr(node, "lineno")
-                else None
-            )
-            try:
-                val = (
-                    Fraction(raw)
-                    if raw is not None
-                    else (
-                        Fraction(node.value)
-                        if isinstance(node.value, int)
-                        else Fraction(str(node.value))
-                    )
-                )
-            except (ArithmeticError, ValueError):
-                return _CONST_ERR
-            if abs(val) > _MAX_INT_LITERAL:
-                return _CONST_ERR
-            return _bounded_fraction(val)
-        return _CONST_ERR
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        inner = _const_number(node.operand, num_tokens)
-        if inner is None or inner is _CONST_ERR:
-            return inner
-        return -inner if isinstance(node.op, ast.USub) else inner
+        # Single-line AST offsets are UTF-8 bytes. Check scale before forming a ratio.
+        try:
+            val = Decimal(source[node.col_offset : node.end_col_offset].decode("ascii"))
+        except (ArithmeticError, ValueError):
+            return _CONST_ERR
+        if not val:
+            return Fraction(0)
+        if val.adjusted() < -_MAX_CONST_BITS or val.copy_abs() > _MAX_INT_LITERAL:
+            return _CONST_ERR
+        return _bounded_fraction(Fraction(val))
+    if isinstance(node, ast.UnaryOp):
+        inner = values.get(node.operand)
+        return -inner if inner is not None and isinstance(node.op, ast.USub) else inner
     if isinstance(node, ast.BinOp):
-        left = _const_number(node.left, num_tokens)
-        right = _const_number(node.right, num_tokens)
-        if left is _CONST_ERR or right is _CONST_ERR:
+        left, right = values.get(node.left), values.get(node.right)
+        if isinstance(node.op, (ast.Div, ast.Mod)) and right == 0:
             return _CONST_ERR
         if left is None or right is None:
             return None
@@ -437,9 +414,9 @@ def _const_number(
             if isinstance(node.op, ast.Mult):
                 return _bounded_fraction(left * right)
             if isinstance(node.op, ast.Div):
-                return _CONST_ERR if right == 0 else _bounded_fraction(left / right)
+                return _bounded_fraction(left / right)
             if isinstance(node.op, ast.Mod):
-                return _CONST_ERR if right == 0 else _bounded_fraction(left % right)
+                return _bounded_fraction(left % right)
             if isinstance(node.op, ast.Pow):
                 if right.denominator == 1 and abs(right.numerator) <= 32:
                     exp_int = right.numerator
@@ -460,7 +437,7 @@ def _valid_arithmetic_rhs(rhs: str) -> bool:
         or any(ch in expr for ch in "[]{}#;\\\r\n")
         or "**" in expr
         or re.search(r"\b0[xXoObB][0-9a-fA-F_]+", expr)
-        or _UNDERSCORE_NUMBER.search(expr)
+        or _UNDERSCORE_NUMBER.search(expr, 0, expr.rfind("_") + 1)
         or re.search(r",\s*\)", expr)
         or re.search(r"(?:\w|\))[ \t]+\(", expr)
         or re.search(r"\)\s*\(", expr)
@@ -468,19 +445,16 @@ def _valid_arithmetic_rhs(rhs: str) -> bool:
         return False
     expr = re.sub(r"(?<=\d)%(?=\s*(?:$|[+\-*/),]))", "/100", expr)
     expr = expr.replace("^", "**")
-    num_tokens = _number_token_map(expr)
-    if num_tokens is None:
-        return False
     try:
-        tree = ast.parse(expr, mode="eval")
+        nodes = _formula_nodes(ast.parse(expr, mode="eval"))
     except (SyntaxError, RecursionError, ValueError):
         return False
-    if not _ast_within_limits(tree):
+    if not nodes:
         return False
-    call_funcs = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, _FORMULA_AST_OPS):
-            return False
+    source = expr.encode("utf-8")
+    values = {}
+    call_funcs = {node.func for node in nodes if isinstance(node, ast.Call)}
+    for node in reversed(nodes):
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or not node.args:
                 return False
@@ -492,30 +466,24 @@ def _valid_arithmetic_rhs(rhs: str) -> bool:
                 isinstance(arg, ast.Name) and _CJK_QUALIFIER.fullmatch(arg.id) for arg in node.args
             ):
                 return False
-            call_funcs.add(id(node.func))
-        if isinstance(node, ast.Attribute):
+        elif isinstance(node, ast.Attribute):
             if (
                 not isinstance(node.value, (ast.Name, ast.Attribute))
                 or not node.attr.isascii()
                 or node.attr.startswith("_")
             ):
                 return False
-        if isinstance(node, ast.Constant):
-            if _const_number(node, num_tokens) is _CONST_ERR:
-                return False
-        if isinstance(node, ast.BinOp):
-            if _const_number(node, num_tokens) is _CONST_ERR:
-                return False
-            if isinstance(node.op, (ast.Div, ast.Mod)):
-                divisor = _const_number(node.right, num_tokens)
-                if divisor is _CONST_ERR or (divisor is not None and divisor == 0):
-                    return False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
+        elif isinstance(node, ast.Name):
             if not _VALID_VAR_NAME.fullmatch(node.id):
                 return False
-            if id(node) not in call_funcs and node.id.upper() in _SQL_VALUE_KEYWORDS:
+            if node not in call_funcs and node.id.upper() in _SQL_VALUE_KEYWORDS:
                 return False
+        elif isinstance(node, (ast.Constant, ast.UnaryOp, ast.BinOp)):
+            number = _const_number(node, source, values)
+            if number is _CONST_ERR:
+                return False
+            if number is not None:
+                values[node] = number
     return True
 
 
@@ -642,12 +610,14 @@ def _normalized_formula_ast(formula, *, strip_qualifiers=True, tiled=True):
     from sqlglot import exp, parse_one
 
     def strip_qualifier(node):
-        if strip_qualifiers and isinstance(node, exp.Column):
+        if isinstance(node, exp.Column):
             return exp.column(node.name.casefold())
         return node
 
     try:
-        tree = parse_one(formula, read="doris").transform(strip_qualifier)
+        tree = parse_one(formula, read="doris")
+        if strip_qualifiers:
+            tree = tree.transform(strip_qualifier)
         if not tiled:
             return tree
         for node in reversed(list(tree.walk())):
@@ -671,25 +641,57 @@ def _conflict_signature(rule, tiled):
     )
 
 
+class _Comparison(NamedTuple):
+    signature: tuple
+    bounds: set
+    tree: object | None
+    unknown: bool
+
+
+def _comparison(rule, tiled, parse):
+    expr = verified_aggregate_expression(rule)
+    tree = parse(expr, tiled=tiled) if expr else None
+    unknown = bool(expr and tree is None or tiled and rule.formula and not expr)
+    return _Comparison(_conflict_signature(rule, tiled), _bounds(rule), tree, unknown)
+
+
 def _proven_conflict(left, right, *, tiled=True):
-    if _conflict_signature(left, tiled) != _conflict_signature(right, tiled):
+    if isinstance(left, Rule):
+        left = _comparison(left, tiled, _normalized_formula_ast)
+        right = _comparison(right, tiled, _normalized_formula_ast)
+    if left.signature != right.signature:
         return False
-    if not tiled and _disjoint(_bounds(left) | _bounds(right)):
-        return True
-    formulas = [verified_aggregate_expression(r) for r in (left, right)]
-    if tiled and any(
-        r.formula and not expr for r, expr in zip((left, right), formulas, strict=True)
-    ):
-        return False
-    parsed = [_normalized_formula_ast(expr, tiled=tiled) for expr in formulas if expr]
-    if any(tree is None for tree in parsed):
-        return False
-    return _disjoint(_bounds(left) | _bounds(right)) or (
-        len(parsed) == 2 and parsed[0] != parsed[1]
+    if left.unknown or right.unknown:
+        return not tiled and _disjoint(left.bounds | right.bounds)
+    return (left.tree is not None and right.tree is not None and left.tree != right.tree) or (
+        _disjoint(left.bounds | right.bounds)
     )
 
 
-def _bucket_proven_conflicts(part, rules, *, tiled=True) -> set[str]:
+def _pending_pairs(part, rules, review, tiled, parse):
+    data = {k: _comparison(rules[k], tiled, parse) for k in part}
+    # Identical signatures imply identical dates. With no numeric bounds and
+    # a known aggregate for every rule, only equal trees need model review.
+    if (
+        all(v.tree is not None and not v.bounds for v in data.values())
+        and len({v.signature for v in data.values()}) == 1
+    ):
+        by_tree = defaultdict(list)
+        for k in part:
+            by_tree[data[k].tree].append(k)
+        if len(by_tree) > 1:
+            review.update(dict.fromkeys(part, _CONFLICT))
+        return [(a, b) for a in part for b in by_tree[data[a].tree] if a < b]
+    pairs = []
+    for a, b in _overlap_pairs(part, rules):
+        if _proven_conflict(data[a], data[b], tiled=tiled):
+            review[a] = review[b] = _CONFLICT
+        else:
+            pairs.append((a, b))
+    return pairs
+
+
+def _bucket_proven_conflicts(part, rules, *, tiled=True, parse=None) -> set[str]:
     buckets = defaultdict(list)
     for key in part:
         buckets[_conflict_signature(rules[key], tiled)].append(key)
@@ -700,21 +702,18 @@ def _bucket_proven_conflicts(part, rules, *, tiled=True) -> set[str]:
         by_formula = defaultdict(list)
         by_lhs = defaultdict(list)
         for key in keys:
-            rule = rules[key]
-            expr = verified_aggregate_expression(rule)
-            if tiled and rule.formula and not expr:
+            item = _comparison(rules[key], tiled, parse or _normalized_formula_ast)
+            if item.unknown:
                 continue
-            if expr:
-                ast_value = _normalized_formula_ast(expr, tiled=tiled)
-                if ast_value is None:
-                    continue
+            ast_value = item.tree
+            if ast_value is not None:
                 if not tiled:
                     try:
                         ast_value = ast_value.sql(dialect="doris")
                     except Exception:
                         continue
                 by_formula[ast_value].append(key)
-            for bound in _bounds(rule):
+            for bound in item.bounds:
                 by_lhs[bound[0]].append((key, bound))
         if len(by_formula) > 1:
             for formula_keys in by_formula.values():
@@ -759,6 +758,8 @@ def _relations(journal, dimension, part, pairs, rules, origins, *, group_digest=
     primary, *verifiers = journal.calls.models
     if len(pairs) > 128 or len(encoded(payload)) > primary.window.reduce_payload_limit:
         raise _ReduceWindowError(_LIMIT)
+    group_digest = group_digest or digest(part)
+    candidate_digest = digest(payload)
 
     def checked_rows(answer):
         rows = ReduceRelationResponse.model_validate(answer).relations
@@ -785,8 +786,8 @@ def _relations(journal, dimension, part, pairs, rules, origins, *, group_digest=
             inputs=part,
             model_spec=model,
             role=f"verifier_{i}" if i else "primary",
-            group_digest=group_digest or digest(part),
-            candidate_digest=digest(payload),
+            group_digest=group_digest,
+            candidate_digest=candidate_digest,
             protocol_version=PROTOCOL_V3,
             validate=validate,
         )
@@ -839,9 +840,7 @@ def _relation_capacity(journal):
     return min(128, *capacities), min(model.window.reduce_payload_limit for model in models)
 
 
-def _clusters(part, rules, relations, review):
-    from itertools import combinations
-
+def _equivalence_classes(part, relations, review):
     members = {key: {key} for key in part}
     for (a, b), kind in relations.items():
         if kind == "CONTRADICTORY":
@@ -853,6 +852,13 @@ def _clusters(part, rules, relations, review):
             union = members[a] | members[b]
             for key in union:
                 members[key] = union
+    return members
+
+
+def _clusters(part, rules, relations, review):
+    from itertools import combinations
+
+    members = _equivalence_classes(part, relations, review)
     result = {}
     for key in part:
         cluster = members[key]
@@ -1019,16 +1025,14 @@ class ReduceBudgetError(BudgetError):
         self.blocked = blocked
 
 
-def _pre_clusters(group, rules):
+def _pre_clusters(group, rules, parse):
     from .target_triage import is_safe_public_label
 
     buckets = defaultdict(list)
     clusters = {}
     for key in group:
         rule = rules[key]
-        tree = (
-            _normalized_formula_ast(rule.formula, strip_qualifiers=False) if rule.formula else None
-        )
+        tree = parse(rule.formula, strip_qualifiers=False) if rule.formula else None
         if (rule.formula and tree is None) or (
             rule.display_label
             and not is_safe_public_label(rule.target, rule.display_label, require_distinct=False)
@@ -1083,11 +1087,14 @@ def reduce_rules_v2(by_source, *, journal):
     max_reductions = math.isqrt(2 * MAX_REDUCE_TILES * 128 * MAX_REDUCE_SURVIVORS)
     max_part = max_reductions + MAX_REDUCE_SURVIVORS if tiled else 129
     budget_exceeded = False
+    # Scope parsed business formulas to this run. Cluster and conflict
+    # comparisons deliberately use different qualifier modes.
+    parse = lru_cache(maxsize=1024)(_normalized_formula_ast)
     for (dimension, _), group in groups.items():
         if tiled:
             if budget_exceeded:
                 break
-            clusters = _pre_clusters(group, rules)
+            clusters = _pre_clusters(group, rules, parse)
             pre_clusters.update(clusters)
             group = [k for k in group if k in clusters]
             for rep, originals in clusters.items():
@@ -1097,17 +1104,12 @@ def reduce_rules_v2(by_source, *, journal):
                 break
             if len(part) < 2:
                 continue
-            pairs = []
             oversized = len(part) > max_part
             if oversized:
-                for key in _bucket_proven_conflicts(part, rules, tiled=tiled):
+                for key in _bucket_proven_conflicts(part, rules, tiled=tiled, parse=parse):
                     review[key] = _CONFLICT
             else:
-                for a, b in _overlap_pairs(part, rules):
-                    if _proven_conflict(rules[a], rules[b], tiled=tiled):
-                        review[a] = review[b] = _CONFLICT
-                    else:
-                        pairs.append((a, b))
+                pairs = _pending_pairs(part, rules, review, tiled, parse)
                 if not pairs:
                     continue
             if budget_exceeded:
@@ -1125,6 +1127,11 @@ def reduce_rules_v2(by_source, *, journal):
                     continue
                 relations = _relations(journal, dimension, part, pairs, rules, origins)
             except _ReduceWindowError:
+                from .semantic_verify import PROTOCOL_V3
+
+                # Pre-tile verify-v3 runs stopped dispatching after the first window failure.
+                if not tiled and config.get("protocol") == PROTOCOL_V3:
+                    budget_exceeded = True
                 for key in part:
                     review.setdefault(key, _LIMIT)
                 continue
@@ -1137,17 +1144,7 @@ def reduce_rules_v2(by_source, *, journal):
                 for key in part:
                     review.setdefault(key, _REVIEW)
                 continue
-            clusters = {k: {k} for k in part}
-            for (a, b), kind in relations.items():
-                if kind == "CONTRADICTORY":
-                    review[a] = review[b] = _CONFLICT
-                elif kind == "INSUFFICIENT_EVIDENCE":
-                    review.setdefault(a, _REVIEW)
-                    review.setdefault(b, _REVIEW)
-                elif kind == "EQUIVALENT":
-                    union = clusters[a] | clusters[b]
-                    for k in union:
-                        clusters[k] = union
+            clusters = _equivalence_classes(part, relations, review)
             for key, cluster in clusters.items():
                 if len(cluster) == 1:
                     continue

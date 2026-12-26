@@ -10,13 +10,14 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import reply
 from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 
 from .feedback import checked, digest, project_lock
-from .feedback_router import authorized, reply
+from .feedback_router import authorized
 from .models import DistillationProposal, DistillationRevision
 from .usecases import PatchDraftRequest
 
@@ -56,9 +57,7 @@ class Preview(BaseModel):
 
 
 def stale():
-    return AppError(
-        status_code=409, code="REGENERATION_STALE", message="提案、来源或证据已变化，请重新核对"
-    )
+    return AppError.conflict("REGENERATION_STALE", "提案、来源或证据已变化，请重新核对")
 
 
 def context(db, pid, proposal_id, uid, *, reading=False):
@@ -67,7 +66,7 @@ def context(db, pid, proposal_id, uid, *, reading=False):
 
     from .regeneration_sources import verify_documents
 
-    actor = resolve_job_actor(db, user_id=uid, job_id="regeneration")
+    actor = resolve_job_actor(db, user_id=uid, job_id="regeneration", project_id=pid)
     for perm in ("distill:manage", "ask:chat"):
         require_permission(actor, perm, project_id=pid)
     from .synthesis_locks import prepare
@@ -94,7 +93,7 @@ def context(db, pid, proposal_id, uid, *, reading=False):
         .execution_options(populate_existing=True)
     )
     if not proposal:
-        raise AppError(status_code=404, code="DISTILL_PROPOSAL_NOT_FOUND", message="未找到提案")
+        raise AppError.not_found("DISTILL_PROPOSAL_NOT_FOUND", "未找到提案")
     revision = db.scalar(
         select(DistillationRevision).where(
             DistillationRevision.project_id == pid,
@@ -158,10 +157,8 @@ def start(
         from .synthesis_preview import latest_preview
 
         if latest_preview(db, proposal):
-            raise AppError(
-                status_code=409,
-                code="SYNTHESIS_PREVIEW_PENDING",
-                message="当前修订已有知识归并预览，请先审阅",
+            raise AppError.conflict(
+                "SYNTHESIS_PREVIEW_PENDING", "当前修订已有知识归并预览，请先审阅"
             )
         _, signature = source(db, project, proposal, rev)
         previous = latest(db, proposal)

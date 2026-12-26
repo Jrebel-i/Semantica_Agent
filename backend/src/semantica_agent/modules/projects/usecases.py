@@ -4,25 +4,27 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import datetime
+from itertools import batched
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Engine, delete, insert, or_, select
 
 from semantica_agent.config import Settings
+from semantica_agent.core.envelope import as_utc, project_row
+from semantica_agent.core.envelope import utc_now as _utc_now
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import current_request_id
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import begin_sqlite_write, database_session
 from semantica_agent.modules.iam.authz import check_grant_bounds, require_permission
-from semantica_agent.modules.iam.models import AuthAuditLog, IamRole, IamUser
+from semantica_agent.modules.iam.models import IamRole, IamUser
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _parse_permissions,
     audit_membership,
-    lock_membership_writes,
+    lock_grant_actor,
+    record_actor_audit,
 )
 from semantica_agent.modules.projects.models import Project, ProjectMember
 
@@ -153,38 +155,20 @@ class WarehouseOverviewData(BaseModel):
     git_head: str | None = None
 
 
-def _utc_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(UTC)
-    if now.tzinfo is None:
-        return now.replace(tzinfo=UTC)
-    return now.astimezone(UTC)
-
-
 def _format_utc(dt: datetime | None) -> str | None:
-    if dt is None:
-        return None
-    val = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    return val.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return None if dt is None else as_utc(dt).isoformat().replace("+00:00", "Z")
 
 
 def validate_strict_project_id(raw_id: str) -> str:
     """Validate project_id strictly without silent normalization (reject hyphens/uppercase)."""
     if not _STRICT_PROJECT_ID_PATTERN.fullmatch(raw_id):
-        raise AppError(
-            status_code=422,
-            code="PROJECT_INVALID_ID",
-            message=(
-                "project id must match ^[a-z][a-z0-9_]{1,31}$ "
-                "(lowercase letters, digits, underscores only; no silent normalization)"
-            ),
+        raise AppError.invalid(
+            "PROJECT_INVALID_ID",
+            "project id must match ^[a-z][a-z0-9_]{1,31}$ "
+            "(lowercase letters, digits, underscores only; no silent normalization)",
         )
     if raw_id in _RESERVED_PROJECT_IDS:
-        raise AppError(
-            status_code=422,
-            code="PROJECT_INVALID_ID",
-            message=f"project id '{raw_id}' is reserved",
-        )
+        raise AppError.invalid("PROJECT_INVALID_ID", f"project id '{raw_id}' is reserved")
     return raw_id
 
 
@@ -199,21 +183,11 @@ def _parse_provision_state(raw: str) -> ProvisionStepState:
 
 
 def _serialize_project(row: Project) -> ProjectItem:
-    return ProjectItem(
-        project_id=row.project_id,
-        name=row.name,
-        description=row.description,
-        type=row.project_type,  # type: ignore[arg-type]
-        default_dialect=row.default_dialect,  # type: ignore[arg-type]
-        git_repo_url=row.git_repo_url,
-        dtb_pull_configured=bool(row.dtb_pull_configured),
-        storage_backend=row.storage_backend,
-        status=row.status,  # type: ignore[arg-type]
+    return project_row(
+        ProjectItem,
+        row,
+        type=row.project_type,
         provision_state=_parse_provision_state(row.provision_state_json),
-        last_error=row.last_error,
-        git_head=row.git_head,
-        b_table_count=int(row.b_table_count),
-        members_version=int(row.members_version),
         created_at_utc=_format_utc(row.created_at) or "",
         updated_at_utc=_format_utc(row.updated_at) or "",
         archived_at_utc=_format_utc(row.archived_at),
@@ -231,51 +205,78 @@ def _record_project_audit(
     reason_code: str | None = None,
 ) -> None:
     project_id = reason_code.split(":", 1)[0] if reason_code else None
-    session.add(
-        AuthAuditLog(
-            project_id=project_id,
-            target_id=project_id,
-            category="iam" if action == "project_members_updated" else "other",
-            audit_id=f"aud_{uuid4().hex[:12]}",
-            action=action,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            outcome=outcome,
-            reason_code=reason_code,
-            request_id=current_request_id.get() or request_id,
-            created_at=now,
-        )
+    record_actor_audit(
+        session,
+        actor,
+        project_id=project_id,
+        target_id=project_id,
+        category="iam" if action == "project_members_updated" else "other",
+        action=action,
+        outcome=outcome,
+        reason_code=reason_code,
+        request_id=request_id,
+        now=now,
     )
 
 
 def require_platform_admin(actor: SessionData) -> None:
     """Enforce `admin:platform` permission for platform-level project mutations."""
     if actor.user.status != "active" or "admin:platform" not in actor.user.permissions:
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message="Platform administrator permission (admin:platform) is required",
+        raise AppError.forbidden(
+            "IAM_PERMISSION_DENIED",
+            "Platform administrator permission (admin:platform) is required",
         )
 
 
-def _require_project_visibility(session, actor: SessionData, project_id: str) -> None:
+def _missing_project(project_id: str) -> AppError:
+    return AppError.not_found("NOT_FOUND", f"Project '{project_id}' not found")
+
+
+def _visible_project(session, actor: SessionData, project_id: str) -> Project:
     if "admin:platform" in actor.user.permissions:
-        return
-    member = session.get(ProjectMember, (project_id, actor.user.user_id))
+        return get_project_or_404(session, project_id)
+    row = session.execute(
+        select(Project, ProjectMember.user_id, IamRole.enabled)
+        .outerjoin(
+            ProjectMember,
+            (ProjectMember.project_id == Project.project_id)
+            & (ProjectMember.user_id == actor.user.user_id),
+        )
+        .outerjoin(IamRole, IamRole.role_id == ProjectMember.role_id)
+        .where(Project.project_id == project_id)
+    ).one_or_none()
+    if row is None:
+        raise _missing_project(project_id)
+    project, member, enabled = row
     if member is None:
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message=f"User lacks access to project '{project_id}'",
+        raise AppError.forbidden(
+            "IAM_PERMISSION_DENIED", f"User lacks access to project '{project_id}'"
         )
-    role = session.get(IamRole, member.role_id)
-    if role is None or not role.enabled:
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message=f"Project membership role for '{project_id}' is disabled",
+    if not enabled:
+        raise AppError.forbidden(
+            "IAM_PERMISSION_DENIED", f"Project membership role for '{project_id}' is disabled"
         )
+    return project
+
+
+def get_project_or_404(session, project_id: str, *, with_for_update: bool = False) -> Project:
+    project = session.get(Project, project_id, with_for_update=with_for_update)
+    if project is None:
+        raise _missing_project(project_id)
+    return project
+
+
+def require_knowledge_project(session, project_id: str, *, require_writable: bool) -> Project:
+    """Apply the shared knowledge-zone status rules after any zone-specific write lock."""
+    project = get_project_or_404(session, project_id)
+    if require_writable:
+        if project.status == "archived":
+            raise AppError.conflict(
+                "PROJECT_ARCHIVED_READ_ONLY", f"Project '{project_id}' is archived and read-only"
+            )
+        if project.status != "active":
+            raise AppError.conflict("PROJECT_NOT_ACTIVE", f"Project '{project_id}' is not active")
+    return project
 
 
 def require_project_access(
@@ -289,39 +290,34 @@ def require_project_access(
     """Verify registered project readiness, archive write guard, and warehouse gating."""
     if not project_id:
         return None
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
         project = session.get(Project, project_id)
         if project is None:
             if allow_unregistered:
                 return None
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Project '{project_id}' not found",
-            )
-        if project.status in {"provisioning", "init_failed"}:
-            raise AppError(
-                status_code=409,
-                code="PROJECT_NOT_READY",
-                message=f"Project '{project_id}' is not ready (status={project.status})",
-            )
-        if require_active_for_write and project.status == "archived":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_ARCHIVED",
-                message=f"Project '{project_id}' is archived and rejects new writes",
-            )
-        if require_warehouse and project.project_type == "knowledge_only":
-            raise AppError(
-                status_code=403,
-                code="PROJECT_WAREHOUSE_FEATURE_DISABLED",
-                message=(
-                    f"Pure knowledge project '{project_id}' disables warehouse bindings, "
-                    "mappings, physical exports, and SQL queries"
-                ),
-            )
+            raise _missing_project(project_id)
+        _check_project_access(project, require_active_for_write, require_warehouse)
         return _serialize_project(project)
+
+
+def _check_project_access(
+    project: Project, require_active_for_write: bool, require_warehouse: bool = False
+) -> None:
+    project_id = project.project_id
+    if project.status in {"provisioning", "init_failed"}:
+        raise AppError.conflict(
+            "PROJECT_NOT_READY", f"Project '{project_id}' is not ready (status={project.status})"
+        )
+    if require_active_for_write and project.status == "archived":
+        raise AppError.conflict(
+            "PROJECT_ARCHIVED", f"Project '{project_id}' is archived and rejects new writes"
+        )
+    if require_warehouse and project.project_type == "knowledge_only":
+        raise AppError.forbidden(
+            "PROJECT_WAREHOUSE_FEATURE_DISABLED",
+            f"Pure knowledge project '{project_id}' disables warehouse bindings, "
+            "mappings, physical exports, and SQL queries",
+        )
 
 
 def _requires_registration(engine: Engine, settings: Settings) -> bool:
@@ -330,9 +326,7 @@ def _requires_registration(engine: Engine, settings: Settings) -> bool:
     # Local SQLite supports project lifecycle tests only, without a search schema.
     if engine.dialect.name == "sqlite" and settings.app_env in {"development", "test"}:
         return False
-    raise AppError(
-        status_code=503, code="PROJECT_PG_UNAVAILABLE", message="当前环境未配置 PostgreSQL"
-    )
+    raise AppError.unavailable("PROJECT_PG_UNAVAILABLE", "当前环境未配置 PostgreSQL")
 
 
 def _provision_project(
@@ -346,16 +340,17 @@ def _provision_project(
     now: datetime | None = None,
 ) -> ProjectItem:
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        if project is None:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Project '{project_id}' not found",
+    with database_session(engine) as session:
+        if is_retry:
+            actor = lock_grant_actor(session, actor, "admin:platform", now=now)
+        else:
+            begin_sqlite_write(session)
+        project = get_project_or_404(session, project_id, with_for_update=True)
+        if is_retry and project.status == "archived":
+            raise AppError.conflict(
+                "PROJECT_ARCHIVED",
+                f"Project '{project_id}' is archived; restore instead of provisioning",
             )
-        session.refresh(project, with_for_update=True)
         if project.status not in ("provisioning", "init_failed"):
             return _serialize_project(project)
         state = _parse_provision_state(project.provision_state_json)
@@ -398,6 +393,64 @@ def _provision_project(
         return _serialize_project(project)
 
 
+def _checked_members(session, members, *, initial=False):
+    """Resolve in batches but report the first invalid entry in request order."""
+    seen = set()
+    for group in batched(members, 512):
+        users = set(
+            session.scalars(
+                select(IamUser.user_id).where(
+                    IamUser.user_id.in_([m.user_id for m in group]), IamUser.status != "disabled"
+                )
+            )
+        )
+        roles = {
+            r.role_id: r
+            for r in session.scalars(
+                select(IamRole).where(
+                    IamRole.role_id.in_({m.role_id for m in group}), IamRole.enabled.is_(True)
+                )
+            )
+        }
+        for member in group:
+            uid, rid = member.user_id, member.role_id
+            if uid in seen:
+                message = (
+                    f"Duplicate initial member '{uid}'"
+                    if initial
+                    else f"Duplicate member '{uid}' in request"
+                )
+            elif uid not in users:
+                message = (
+                    f"Initial member user '{uid}' not found or disabled"
+                    if initial
+                    else f"User '{uid}' does not exist or is disabled"
+                )
+            elif rid not in roles:
+                message = (
+                    f"Initial member role '{rid}' not found or disabled"
+                    if initial
+                    else f"Role '{rid}' does not exist or is disabled"
+                )
+            else:
+                seen.add(uid)
+                yield uid, roles[rid]
+                continue
+            raise AppError.invalid("VALIDATION_ERROR", message)
+
+
+def _add_members(session, project_id, roles, ts):
+    if roles:
+        session.flush()  # A newly created project must exist before the foreign key check.
+        session.execute(
+            insert(ProjectMember),
+            [
+                dict(project_id=project_id, user_id=uid, role_id=rid, created_at=ts, updated_at=ts)
+                for uid, rid in roles.items()
+            ],
+        )
+
+
 def create_project(
     engine: Engine,
     payload: CreateProjectInput,
@@ -417,16 +470,14 @@ def create_project(
     has_dtb_secret = payload.dtb_pull_secret is not None and payload.dtb_pull_secret != ""
     if payload.type == "knowledge_only":
         if payload.default_dialect is not None:
-            raise AppError(
-                status_code=422,
-                code="PROJECT_KNOWLEDGE_ONLY_DISALLOWS_WAREHOUSE_CONFIG",
-                message="Pure knowledge project must not specify default_dialect",
+            raise AppError.invalid(
+                "PROJECT_KNOWLEDGE_ONLY_DISALLOWS_WAREHOUSE_CONFIG",
+                "Pure knowledge project must not specify default_dialect",
             )
         if has_dtb_secret or payload.dtb_pull_configured:
-            raise AppError(
-                status_code=422,
-                code="PROJECT_KNOWLEDGE_ONLY_DISALLOWS_DTB",
-                message="Pure knowledge project must not configure DTB pull credentials",
+            raise AppError.invalid(
+                "PROJECT_KNOWLEDGE_ONLY_DISALLOWS_DTB",
+                "Pure knowledge project must not configure DTB pull credentials",
             )
         resolved_dialect: str | None = None
         dtb_configured = False
@@ -436,92 +487,52 @@ def create_project(
 
     _requires_registration(engine, settings)
     owner_token = f"own_{uuid4().hex}"
-    session_factory = create_session_factory(engine)
+    with database_session(
+        engine, "Database dependency unavailable while creating project"
+    ) as session:
+        actor = lock_grant_actor(session, actor, "admin:platform", now=now)
+        if session.get(Project, project_id) is not None:
+            raise AppError.conflict("PROJECT_ID_CONFLICT", f"Project '{project_id}' already exists")
 
-    try:
-        with session_factory() as session:
-            if session.get(Project, project_id) is not None:
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_ID_CONFLICT",
-                    message=f"Project '{project_id}' already exists",
-                )
-
-            seen_users: set[str] = set()
-            for member in payload.initial_members:
-                if member.user_id in seen_users:
-                    raise AppError(
-                        status_code=422,
-                        code="VALIDATION_ERROR",
-                        message=f"Duplicate initial member '{member.user_id}'",
-                    )
-                seen_users.add(member.user_id)
-                user = session.get(IamUser, member.user_id)
-                role = session.get(IamRole, member.role_id)
-                if user is None or user.status == "disabled":
-                    raise AppError(
-                        status_code=422,
-                        code="VALIDATION_ERROR",
-                        message=f"Initial member user '{member.user_id}' not found or disabled",
-                    )
-                if role is None or not role.enabled:
-                    raise AppError(
-                        status_code=422,
-                        code="VALIDATION_ERROR",
-                        message=f"Initial member role '{member.role_id}' not found or disabled",
-                    )
-
-            project = Project(
-                project_id=project_id,
-                name=payload.name.strip() or project_id,
-                description=payload.description.strip(),
-                project_type=payload.type,
-                default_dialect=resolved_dialect,
-                git_repo_url=payload.git_repo_url.strip(),
-                dtb_pull_configured=dtb_configured,
-                storage_backend=payload.storage_backend,
-                status="provisioning",
-                provision_state_json=ProvisionStepState().model_dump_json(),
-                last_error=None,
-                owner_token=owner_token,
-                git_head=None,
-                b_table_count=0,
-                created_by=actor.user.user_id,
-                created_at=ts,
-                updated_at=ts,
-                archived_at=None,
+        initial = {
+            uid: role.role_id
+            for uid, role in _checked_members(session, payload.initial_members, initial=True)
+        }
+        project = Project(
+            project_id=project_id,
+            name=payload.name.strip() or project_id,
+            description=payload.description.strip(),
+            project_type=payload.type,
+            default_dialect=resolved_dialect,
+            git_repo_url=payload.git_repo_url.strip(),
+            dtb_pull_configured=dtb_configured,
+            storage_backend=payload.storage_backend,
+            status="provisioning",
+            provision_state_json=ProvisionStepState().model_dump_json(),
+            last_error=None,
+            owner_token=owner_token,
+            git_head=None,
+            b_table_count=0,
+            created_by=actor.user.user_id,
+            created_at=ts,
+            updated_at=ts,
+            archived_at=None,
+        )
+        session.add(project)
+        if payload.type == "warehouse" and has_dtb_secret and payload.dtb_pull_secret:
+            save_project_dtb_pull_key_in_session(
+                session,
+                settings=settings,
+                project=project,
+                raw_secret=payload.dtb_pull_secret,
+                actor=actor,
+                request_id=request_id,
+                ts=ts,
             )
-            session.add(project)
-            if payload.type == "warehouse" and has_dtb_secret and payload.dtb_pull_secret:
-                save_project_dtb_pull_key_in_session(
-                    session,
-                    settings=settings,
-                    project=project,
-                    raw_secret=payload.dtb_pull_secret,
-                    actor=actor,
-                    request_id=request_id,
-                    ts=ts,
-                )
-            for member in payload.initial_members:
-                audit_membership(
-                    session, actor, request_id, ts, project_id, member.user_id, None, member.role_id
-                )
-                session.add(
-                    ProjectMember(
-                        project_id=project_id,
-                        user_id=member.user_id,
-                        role_id=member.role_id,
-                        created_at=ts,
-                        updated_at=ts,
-                    )
-                )
-            session.commit()
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while creating project",
-        ) from exc
+        for uid, rid in initial.items():
+            audit_membership(session, actor, request_id, ts, project_id, uid, None, rid)
+        _add_members(session, project_id, initial, ts)
+        session.commit()
 
     return _provision_project(
         engine,
@@ -545,24 +556,6 @@ def resume_project_provisioning(
 ) -> ProjectItem:
     """Resume incomplete provisioning steps for an `init_failed` project."""
     require_platform_admin(actor)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        if project is None:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Project '{project_id}' not found",
-            )
-        if project.status == "active":
-            return _serialize_project(project)
-        if project.status == "archived":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_ARCHIVED",
-                message=f"Project '{project_id}' is archived; restore instead of provisioning",
-            )
-
     return _provision_project(
         engine,
         settings,
@@ -576,33 +569,18 @@ def resume_project_provisioning(
 
 def list_projects(engine: Engine, *, actor: SessionData) -> ProjectListData:
     """Return projects visible to the authenticated user."""
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            stmt = select(Project).order_by(Project.created_at.desc(), Project.project_id.asc())
-            if "admin:platform" not in actor.user.permissions:
-                memberships = list(
-                    session.scalars(
-                        select(ProjectMember).where(ProjectMember.user_id == actor.user.user_id)
-                    ).all()
-                )
-                enabled_role_ids = {
-                    r.role_id
-                    for r in session.scalars(select(IamRole).where(IamRole.enabled.is_(True))).all()
-                }
-                member_ids = [m.project_id for m in memberships if m.role_id in enabled_role_ids]
-                if not member_ids:
-                    return ProjectListData(items=[], total=0)
-                stmt = stmt.where(Project.project_id.in_(member_ids))
-            rows = list(session.scalars(stmt).all())
-            items = [_serialize_project(row) for row in rows]
-            return ProjectListData(items=items, total=len(items))
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while listing projects",
-        ) from exc
+    with database_session(
+        engine, "Database dependency unavailable while listing projects"
+    ) as session:
+        stmt = select(Project).order_by(Project.created_at.desc(), Project.project_id.asc())
+        if "admin:platform" not in actor.user.permissions:
+            stmt = (
+                stmt.join(ProjectMember, ProjectMember.project_id == Project.project_id)
+                .join(IamRole, IamRole.role_id == ProjectMember.role_id)
+                .where(ProjectMember.user_id == actor.user.user_id, IamRole.enabled.is_(True))
+            )
+        items = [_serialize_project(row) for row in session.scalars(stmt)]
+        return ProjectListData(items=items, total=len(items))
 
 
 def get_project_detail(
@@ -612,15 +590,8 @@ def get_project_detail(
     actor: SessionData,
 ) -> ProjectItem:
     """Fetch project details scoped by user authorization."""
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        if project is None:
-            raise AppError(
-                status_code=404, code="NOT_FOUND", message=f"Project '{project_id}' not found"
-            )
-        _require_project_visibility(session, actor, project_id)
-        return _serialize_project(project)
+    with database_session(engine) as session:
+        return _serialize_project(_visible_project(session, actor, project_id))
 
 
 def update_project(
@@ -638,38 +609,27 @@ def update_project(
 
     require_platform_admin(actor)
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        if project is None:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Project '{project_id}' not found",
-            )
+    with database_session(engine) as session:
+        actor = lock_grant_actor(session, actor, "admin:platform", now=now)
+        project = get_project_or_404(session, project_id, with_for_update=True)
 
         has_dtb_secret = payload.dtb_pull_secret is not None and payload.dtb_pull_secret != ""
         if project.project_type == "knowledge_only":
             if payload.default_dialect is not None:
-                raise AppError(
-                    status_code=422,
-                    code="PROJECT_KNOWLEDGE_ONLY_DISALLOWS_WAREHOUSE_CONFIG",
-                    message="Pure knowledge project must not configure default_dialect",
+                raise AppError.invalid(
+                    "PROJECT_KNOWLEDGE_ONLY_DISALLOWS_WAREHOUSE_CONFIG",
+                    "Pure knowledge project must not configure default_dialect",
                 )
             if has_dtb_secret:
-                raise AppError(
-                    status_code=422,
-                    code="PROJECT_KNOWLEDGE_ONLY_DISALLOWS_DTB",
-                    message="Pure knowledge project must not configure DTB pull credentials",
+                raise AppError.invalid(
+                    "PROJECT_KNOWLEDGE_ONLY_DISALLOWS_DTB",
+                    "Pure knowledge project must not configure DTB pull credentials",
                 )
 
         if payload.status == "archived":
             if project.status in {"provisioning", "init_failed"}:
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_NOT_READY",
-                    message="Cannot archive a project before provisioning completes",
+                raise AppError.conflict(
+                    "PROJECT_NOT_READY", "Cannot archive a project before provisioning completes"
                 )
             project.status = "archived"
             project.archived_at = ts
@@ -684,38 +644,38 @@ def update_project(
             )
         elif payload.status == "active" and project.status != "active":
             if project.status in {"provisioning", "init_failed"}:
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_NOT_READY",
-                    message="Use provision retry endpoint to finish initializing failed project",
+                raise AppError.conflict(
+                    "PROJECT_NOT_READY",
+                    "Use provision retry endpoint to finish initializing failed project",
                 )
             # Re-verify administrator/member authorizations and PostgreSQL registration on restore.
-            admin_users = session.scalars(
-                select(IamUser).where(IamUser.role_id == "admin", IamUser.status == "active")
-            ).all()
-            if not admin_users:
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_RESTORE_CHECK_FAILED",
-                    message="Cannot restore project without an active platform administrator",
+            admin = select(IamUser.user_id).where(
+                IamUser.role_id == "admin", IamUser.status == "active"
+            )
+            if session.scalar(admin.limit(1)) is None:
+                raise AppError.conflict(
+                    "PROJECT_RESTORE_CHECK_FAILED",
+                    "Cannot restore project without an active platform administrator",
                 )
-            members = session.scalars(
-                select(ProjectMember).where(ProjectMember.project_id == project_id)
-            ).all()
-            for member in members:
-                m_user = session.get(IamUser, member.user_id)
-                m_role = session.get(IamRole, member.role_id)
-                if (
-                    m_user is None
-                    or m_user.status == "disabled"
-                    or m_role is None
-                    or not m_role.enabled
-                ):
-                    raise AppError(
-                        status_code=409,
-                        code="PROJECT_RESTORE_CHECK_FAILED",
-                        message=(f"Member '{member.user_id}' authorization is invalid for restore"),
-                    )
+            invalid = session.scalar(
+                select(ProjectMember.user_id)
+                .outerjoin(IamUser, IamUser.user_id == ProjectMember.user_id)
+                .outerjoin(IamRole, IamRole.role_id == ProjectMember.role_id)
+                .where(
+                    ProjectMember.project_id == project_id,
+                    or_(
+                        IamUser.user_id.is_(None),
+                        IamUser.status == "disabled",
+                        IamRole.enabled.is_not(True),
+                    ),
+                )
+                .limit(1)
+            )
+            if invalid is not None:
+                raise AppError.conflict(
+                    "PROJECT_RESTORE_CHECK_FAILED",
+                    f"Member '{invalid}' authorization is invalid for restore",
+                )
             if _requires_registration(engine, settings):
                 register(session, project, restore=True)
             project.status = "active"
@@ -764,62 +724,52 @@ def get_warehouse_overview(
     actor: SessionData,
 ) -> WarehouseOverviewData:
     """Return physical bindings for an active warehouse project; forbid knowledge-only projects."""
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        if project is None:
-            raise AppError(
-                status_code=404, code="NOT_FOUND", message=f"Project '{project_id}' not found"
-            )
-        _require_project_visibility(session, actor, project_id)
-
-    verified = require_project_access(
-        engine,
-        project_id,
-        require_active_for_write=False,
-        require_warehouse=True,
-        allow_unregistered=False,
-    )
-    assert verified is not None
-    return WarehouseOverviewData(
-        project_id=verified.project_id,
-        default_dialect=verified.default_dialect or "Doris",
-        storage_backend=verified.storage_backend,
-        dtb_pull_configured=verified.dtb_pull_configured,
-        b_table_count=verified.b_table_count,
-        git_head=verified.git_head,
-    )
-
-
-def _serialize_project_members(session, project: Project) -> ProjectMembersData:
-    rows = list(
-        session.scalars(
-            select(ProjectMember)
-            .where(ProjectMember.project_id == project.project_id)
-            .order_by(ProjectMember.user_id.asc())
-        ).all()
-    )
-    users = {u.user_id: u for u in session.scalars(select(IamUser)).all()}
-    roles = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
-    items: list[ProjectMemberItem] = []
-    for row in rows:
-        u = users.get(row.user_id)
-        r = roles.get(row.role_id)
-        items.append(
-            ProjectMemberItem(
-                user_id=row.user_id,
-                username=u.username if u else row.user_id,
-                display_name=u.display_name if u else row.user_id,
-                role_id=row.role_id,
-                role_name=r.name if r else row.role_id,
-                user_status=u.status if u else "unknown",
-                updated_at_utc=_format_utc(row.updated_at) or "",
-            )
+    with database_session(engine) as session:
+        project = _visible_project(session, actor, project_id)
+        _check_project_access(project, require_active_for_write=False, require_warehouse=True)
+        return project_row(
+            WarehouseOverviewData, project, default_dialect=project.default_dialect or "Doris"
         )
+
+
+def _read_project_members(session, project_id: str) -> ProjectMembersData:
+    # The outer join yields one version even for an empty membership. One
+    # statement prevents a later write from pairing new members with an old version.
+    rows = session.execute(
+        select(
+            Project.members_version,
+            ProjectMember.user_id,
+            ProjectMember.role_id,
+            ProjectMember.updated_at,
+            IamUser.username,
+            IamUser.display_name,
+            IamUser.status,
+            IamRole.name,
+        )
+        .select_from(Project)
+        .outerjoin(ProjectMember, ProjectMember.project_id == Project.project_id)
+        .outerjoin(IamUser, IamUser.user_id == ProjectMember.user_id)
+        .outerjoin(IamRole, IamRole.role_id == ProjectMember.role_id)
+        .where(Project.project_id == project_id)
+        .order_by(ProjectMember.user_id)
+    ).all()
+    if not rows:
+        raise _missing_project(project_id)
+    items = [
+        ProjectMemberItem(
+            user_id=uid,
+            username=username if username is not None else uid,
+            display_name=display if display is not None else uid,
+            role_id=rid,
+            role_name=name if name is not None else rid,
+            user_status=status if status is not None else "unknown",
+            updated_at_utc=_format_utc(updated) or "",
+        )
+        for _, uid, rid, updated, username, display, status, name in rows
+        if uid is not None
+    ]
     return ProjectMembersData(
-        project_id=project.project_id,
-        members_version=int(project.members_version),
-        items=items,
+        project_id=project_id, members_version=rows[0].members_version, items=items
     )
 
 
@@ -831,16 +781,8 @@ def list_project_members(
 ) -> ProjectMembersData:
     """List current project members & optimistic lock version (`iam:grant_users`)."""
     require_permission(actor, "iam:grant_users", project_id=project_id)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        if project is None:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Project '{project_id}' not found",
-            )
-        return _serialize_project_members(session, project)
+    with database_session(engine) as session:
+        return _read_project_members(session, project_id)
 
 
 def update_project_members(
@@ -854,108 +796,59 @@ def update_project_members(
 ) -> ProjectMembersData:
     """Replace project memberships atomically with optimistic version & grant-bound checks."""
     require_permission(actor, "iam:grant_users", project_id=project_id)
-    require_project_access(
-        engine,
-        project_id,
-        require_active_for_write=True,
-        allow_unregistered=False,
-    )
     ts = _utc_now(now)
-    is_platform_admin = "admin:platform" in actor.user.permissions
-    session_factory = create_session_factory(engine)
-
-    with session_factory() as session:
-        lock_membership_writes(session)
-        project = session.get(Project, project_id, with_for_update=True)
-        if project is None:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Project '{project_id}' not found",
-            )
+    with database_session(engine) as session:
+        actor = lock_grant_actor(session, actor, "iam:grant_users", project_id=project_id, now=now)
+        is_platform_admin = "admin:platform" in actor.user.permissions
+        project = get_project_or_404(session, project_id, with_for_update=True)
+        _check_project_access(project, require_active_for_write=True)
 
         if payload.expected_version != int(project.members_version):
-            snapshot = _serialize_project_members(session, project)
-            raise AppError(
-                status_code=409,
-                code="CONFLICT",
-                message=(
-                    f"Project members version conflict: expected {payload.expected_version}, "
-                    f"current is {project.members_version}"
-                ),
+            snapshot = _read_project_members(session, project_id)
+            raise AppError.conflict(
+                "CONFLICT",
+                f"Project members version conflict: expected {payload.expected_version}, "
+                f"current is {project.members_version}",
                 data={
                     "current_version": int(project.members_version),
                     "current_members": [item.model_dump() for item in snapshot.items],
                 },
             )
 
-        existing_rows = list(
-            session.scalars(
-                select(ProjectMember).where(ProjectMember.project_id == project_id)
+        project_members = ProjectMember.project_id == project_id
+        existing_role_by_user = dict(
+            session.execute(
+                select(ProjectMember.user_id, ProjectMember.role_id).where(project_members)
             ).all()
         )
-        existing_role_by_user = {row.user_id: row.role_id for row in existing_rows}
 
-        seen_users: set[str] = set()
-        resolved_entries: list[tuple[str, str]] = []
-        for entry in payload.members:
-            if entry.user_id in seen_users:
-                raise AppError(
-                    status_code=422,
-                    code="VALIDATION_ERROR",
-                    message=f"Duplicate member '{entry.user_id}' in request",
+        updated_roles = {}
+        for uid, role in _checked_members(session, payload.members):
+            if not is_platform_admin and existing_role_by_user.get(uid) != role.role_id:
+                check_grant_bounds(
+                    actor,
+                    target_user_id=uid,
+                    target_role_permissions=_parse_permissions(role.permissions_json),
+                    target_project_ids=[project_id],
                 )
-            seen_users.add(entry.user_id)
-            user = session.get(IamUser, entry.user_id)
-            if user is None or user.status == "disabled":
-                raise AppError(
-                    status_code=422,
-                    code="VALIDATION_ERROR",
-                    message=f"User '{entry.user_id}' does not exist or is disabled",
-                )
-            role = session.get(IamRole, entry.role_id)
-            if role is None or not role.enabled:
-                raise AppError(
-                    status_code=422,
-                    code="VALIDATION_ERROR",
-                    message=f"Role '{entry.role_id}' does not exist or is disabled",
-                )
-            role_perms = _parse_permissions(role.permissions_json)
-            if not is_platform_admin:
-                # Preserve existing unchanged member entries while checking any new/changed role.
-                unchanged_entry = existing_role_by_user.get(entry.user_id) == entry.role_id
-                if not unchanged_entry:
-                    check_grant_bounds(
-                        actor,
-                        target_user_id=entry.user_id,
-                        target_role_permissions=role_perms,
-                        target_project_ids=[project_id],
-                    )
-            resolved_entries.append((entry.user_id, entry.role_id))
+            updated_roles[uid] = role.role_id
 
         if not is_platform_admin:
             actor_perms = set(actor.user.permissions)
-            for existing in existing_rows:
-                if existing.user_id not in seen_users:
-                    existing_role = session.get(IamRole, existing.role_id)
-                    existing_perms = (
-                        _parse_permissions(existing_role.permissions_json)
-                        if existing_role is not None
-                        else []
-                    )
-                    if "admin:platform" in existing_perms or not set(existing_perms).issubset(
-                        actor_perms
-                    ):
-                        raise AppError(
-                            status_code=403,
-                            code="IAM_PRIVILEGE_ESCALATION_DENIED",
-                            message=(
-                                "Non-admin project managers cannot remove members with higher "
-                                "role permissions"
-                            ),
+            removed_roles = {
+                role for uid, role in existing_role_by_user.items() if uid not in updated_roles
+            }
+            for group in batched(removed_roles, 512):
+                for perms in session.scalars(
+                    select(IamRole.permissions_json).where(IamRole.role_id.in_(group))
+                ):
+                    if not set(_parse_permissions(perms)).issubset(actor_perms):
+                        raise AppError.forbidden(
+                            "IAM_PRIVILEGE_ESCALATION_DENIED",
+                            "Non-admin project managers cannot remove members with higher "
+                            "role permissions",
                         )
 
-        updated_roles = dict(resolved_entries)
         for uid in sorted(existing_role_by_user.keys() | updated_roles.keys()):
             audit_membership(
                 session,
@@ -967,19 +860,8 @@ def update_project_members(
                 existing_role_by_user.get(uid),
                 updated_roles.get(uid),
             )
-        for existing in existing_rows:
-            session.delete(existing)
-        session.flush()
-        for uid, rid in resolved_entries:
-            session.add(
-                ProjectMember(
-                    project_id=project_id,
-                    user_id=uid,
-                    role_id=rid,
-                    created_at=ts,
-                    updated_at=ts,
-                )
-            )
+        session.execute(delete(ProjectMember).where(project_members))
+        _add_members(session, project_id, updated_roles, ts)
         project.members_version = int(project.members_version) + 1
         project.updated_at = ts
         _record_project_audit(
@@ -991,5 +873,7 @@ def update_project_members(
             actor=actor,
             reason_code=f"{project_id}:v{project.members_version}",
         )
+        session.flush()
+        result = _read_project_members(session, project_id)
         session.commit()
-        return _serialize_project_members(session, project)
+        return result

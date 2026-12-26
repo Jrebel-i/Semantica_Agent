@@ -1,5 +1,6 @@
 """S15.4 published outputs and rollback use the approved management manifest."""
 
+import pytest
 from test_build_incremental import execute, submit
 from test_build_sources import compile_project, prepare_warehouse
 from test_document_snapshots import kb as kb
@@ -58,7 +59,10 @@ def test_joint_revision_publishes_without_extra_search_or_sql_and_rolls_back(war
     assert read(client, item)["delivery"]["current_commit"] == old["c_commit"]
 
 
-def test_coalesced_scenario_follows_retry_on_actual_build_commit(kb, monkeypatch):
+@pytest.mark.parametrize("failures", [1, 2])
+@pytest.mark.parametrize("merged", [False, True], ids=["direct", "legacy-merge"])
+def test_coalesced_scenario_follows_retry_on_actual_build_commit(kb, monkeypatch, failures, merged):
+    from test_build_incremental import URL as jobs
     from test_scenario_catalog import BASE, KB
     from test_scenario_drafts import payload
 
@@ -82,20 +86,55 @@ def test_coalesced_scenario_follows_retry_on_actual_build_commit(kb, monkeypatch
     second_item, second = commit("update", BASE.replace("机票业务", "新描述"))
     drain(engine, settings)
     assert not read(client, item)["delivery"]["effective"]
-    item = second_item
-    assert read(client, item)["delivery"]["job_id"] == second["build_job_id"]
+    assert read(client, second_item)["delivery"]["job_id"] == second["build_job_id"]
+    if merged:
+        # #75 historically queued the earlier event against a later Git head.
+        # Today's dispatcher skips superseded commits. Recreate only that persisted link.
+        import json
+
+        from sqlalchemy.orm import Session
+
+        from semantica_agent.modules.jobs.models import BackgroundJob
+
+        with Session(engine) as db, db.begin():
+            event = db.get(BackgroundJob, first["build_job_id"])
+            event.state = "queued"
+            event.result_json = json.dumps({"merged_into": second["build_job_id"]})
+    else:
+        item = second_item
+    initial = read(client, jobs)["current"]
+
+    def delivery(job_id, state):
+        history = read(client, jobs)
+        latest = next(job for job in history["items"] if job["job_id"] == job_id)
+        result = read(client, item)["delivery"]
+        assert result["job_id"] == job_id and result["state"] == latest["status"] == state
+        assert result["build_commit"] == latest["c_commit"] == second["commit_sha"]
+        assert result["failure"] == latest["failure"]
+        assert result["effective"] == (state == "succeeded")
+        current = history["current"]
+        assert result["current_commit"] == current["c_commit"]
+        assert result["current_release"] == current["release_id"]
+        if state != "succeeded":
+            assert current == initial
+        return result
 
     def fail(*args):
         raise ValueError("test failure")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(worker, "_publish", fail)
-        assert run_claimed_job(engine, second["build_job_id"], settings=settings) == "failed"
-    failed = read(client, item)["delivery"]
-    assert failed["state"] == "failed" and failed["failure"]
-    assert failed["current_commit"] != first["commit_sha"]
-    retry = submit(client)
+    retry = second["build_job_id"]
+    for _ in range(failures):
+        delivery(retry, "pending_dispatch")
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_publish", fail)
+            assert run_claimed_job(engine, retry, settings=settings) == "failed"
+        failed = delivery(retry, "failed")
+        assert failed["state"] == "failed" and failed["failure"]
+        assert failed["current_commit"] != first["commit_sha"]
+        retry = submit(client)
+        assert retry != failed["job_id"]
+    delivery(retry, "pending_dispatch")
     execute(client, retry)
-    live = read(client, item)["delivery"]
+    live = delivery(retry, "succeeded")
     assert live["current_commit"] == second["commit_sha"]
     assert live["job_id"] == retry and live["state"] == "succeeded" and not live["failure"]

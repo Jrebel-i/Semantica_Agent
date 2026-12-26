@@ -57,43 +57,29 @@ def test_owner_resumes_both_steps_and_replays_one_execution(warehouse, queries):
     assert card["project_id"] == "proj_dw" and card["sa_id"] and card["sa_name"] == "purpose"
     assert card["sql"] == checked["normalized_sql"] and card["dialect"] == "Doris"
     assert card["scope"] == [dict(table=SALES, columns=["paid_cny"])]
-    assert cli("execute_query", **ARGS)["isError"] and calls == []
-    assert items(client) == [card]
+    for _ in range(3):
+        assert cli("execute_query", **ARGS)["isError"] and calls == []
+        assert items(client) == [card]
     plan = data(decide(client, card))
     assert plan["physical_request_id"] == card["request_id"]
     assert plan["plan_summary"]["physical_scope"] == card["scope"]
     assert not plan["confirmed"] and plan["plan_summary"]["request_type"] == "physical_check"
-    assert not items(client) and items(client, PLANS) == [plan]
-    assert cli("execute_query", **ARGS)["isError"] and calls == []
+    for _ in range(3):
+        assert not items(client) and items(client, PLANS) == [plan]
+        assert cli("execute_query", **ARGS)["isError"] and calls == []
     assert data(approve(client, plan))["confirmed"] and calls == []
     result = cli("execute_query", **ARGS)["structuredContent"]
     assert result["request_type"] == "physical_check" and not result["target_refs"]
     assert "未核验业务口径" in result["notice"]
-    assert (
-        cli("execute_query", **ARGS)["structuredContent"]["query_exec_id"]
-        == result["query_exec_id"]
-    )
-    assert calls == [card["sql"]]
+    for _ in range(3):
+        assert cli("execute_query", **ARGS)["structuredContent"] == result
+        assert calls == [card["sql"]]
     with warehouse[2]() as db:
         assert db.scalars(select(Execution)).one().query_exec_id == result["query_exec_id"]
 
 
 def start(client, suffix="owner"):
-    issued = data(
-        client.post(
-            ACCOUNTS,
-            json=dict(
-                project_id="proj_dw",
-                name_suffix=suffix,
-                scope="knowledge_and_query",
-                expires_days=30,
-            ),
-        )
-    )
-    auth = {
-        "Authorization": "Bearer " + issued["client_secret"],
-        "Accept": "application/json, text/event-stream",
-    }
+    auth, _ = account(client, suffix, "proj_dw", scope="knowledge_and_query")
     return auth, search_warehouse(client, auth, SALES)
 
 

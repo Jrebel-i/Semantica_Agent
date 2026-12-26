@@ -30,7 +30,10 @@ def _metadata(report):
             )
         else:
             _require(type(received) is int and received == expected)
-    names = report.columns
+    _check_columns(report.columns)
+
+
+def _check_columns(names):
     _require(
         isinstance(names, list)
         and all(isinstance(n, str) and n and n == n.strip() and n.isprintable() for n in names)
@@ -38,7 +41,7 @@ def _metadata(report):
     _require(len(set(n.casefold() for n in names)) == len(names))
 
 
-def needs_attachment(poll: PollQueryResult) -> bool:
+def check_completed(poll: PollQueryResult) -> None:
     _require(isinstance(poll, PollQueryResult) and poll.completed is True)
     _require(
         type(poll.progress) in (float, int) and poll.progress >= 1 and poll.progress != math.inf
@@ -46,10 +49,15 @@ def needs_attachment(poll: PollQueryResult) -> bool:
     _metadata(poll)
     _require(type(poll.inline_rows_valid) is bool)
     _require(poll.total_count is None or poll.total_count >= len(poll.rows))
+
+
+def needs_attachment(poll: PollQueryResult) -> bool:
+    check_completed(poll)
     return not (poll.columns and poll.inline_rows_valid and poll.total_count == len(poll.rows))
 
 
 _BITS = {"TINYINT": 8, "SMALLINT": 16, "INT": 32, "INTEGER": 32, "BIGINT": 64, "LARGEINT": 128}
+_DECIMALS = {"DECIMAL", "FLOAT", "DOUBLE", "REAL"}
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
@@ -82,9 +90,12 @@ def _declared(kind):
     return name, size, None
 
 
-def _checked_decimal(number):
+def _checked_decimal(number, size=None, scale=None):
     # Bound fixed-point expansion of values such as 1e999999999 in an export.
-    _require(number.is_finite() and abs(number.as_tuple().exponent) <= 4096)
+    exponent = number.as_tuple().exponent
+    _require(number.is_finite() and abs(exponent) <= 4096)
+    if size:
+        _require(exponent >= -scale and (not number or number.adjusted() < size - scale))
     return number
 
 
@@ -94,26 +105,20 @@ def _convert(value, definition):
         return None
     kind = type(value)
     _require(kind in (str, bool, int, Decimal))
-    if kind is Decimal:
-        _checked_decimal(value)
     if kind is str:
         _require("\x00" not in value)
         value.encode("utf-8")
     if not name:
-        return value
+        return _checked_decimal(value) if kind is Decimal else value
     if name in _BITS:
         _require(kind is int or kind is str and re.fullmatch(r"[+-]?[0-9]+", value))
         number = int(value)
         bound = 1 << (_BITS[name] - 1)
         _require(-bound <= number < bound)
         return number
-    if name in {"DECIMAL", "FLOAT", "DOUBLE", "REAL"}:
+    if name in _DECIMALS:
         _require(kind in (int, Decimal) or kind is str and _NUMBER.fullmatch(value))
-        number = _checked_decimal(Decimal(value))
-        if size:
-            _require(number.as_tuple().exponent >= -scale)
-            _require(not number or number.adjusted() < size - scale)
-        return number
+        return _checked_decimal(Decimal(value), size, scale)
     if name in {"BOOLEAN", "BOOL"}:
         _require(kind in (str, int, bool) and str(value).lower() in ("true", "false", "1", "0"))
         return str(value).lower() in ("true", "1")
@@ -147,6 +152,16 @@ def _rows(names, rows, types):
     return converted
 
 
+def csv_records(stream, expected):
+    """Both download paths preserve blank records and check every physical row width."""
+    reader = csv.reader(stream, strict=True)
+    names = next(reader, None)
+    _require(names and (not expected or names == expected))
+    if not expected:
+        _check_columns(names)
+    return names, (dict(zip(names, row, strict=True)) for row in reader)
+
+
 def _csv(file):
     _require(isinstance(file, DownloadedArtifact))
     _metadata(file)
@@ -161,21 +176,21 @@ def _csv(file):
         and file.content_type.split(";")[0].strip().lower()
         in {"text/csv", "application/csv", "application/octet-stream"}
     )
-    # DictReader alone drops blank records and duplicate header names. Verify
-    # the header, physical record widths and normalized cells against the bytes.
-    try:
-        with io.TextIOWrapper(
-            io.BytesIO(file.content_bytes), encoding="utf-8-sig", newline=""
-        ) as stream:
-            reader = csv.reader(stream, strict=True)
-            _require(next(reader, None) == file.columns)
-            for row in file.rows:
-                values = next(reader, None)
-                _require(values is not None and len(values) == len(file.columns))
-                _require(dict(zip(file.columns, values, strict=True)) == row)
-            _require(next(reader, None) is None)
-    except (csv.Error, UnicodeError):
-        raise ValueError("无法识别查询附件") from None
+    with io.TextIOWrapper(
+        io.BytesIO(file.content_bytes), encoding="utf-8-sig", newline=""
+    ) as stream:
+        _, records = csv_records(stream, file.columns)
+        for raw, row in zip(records, file.rows, strict=True):
+            _require(raw == row)
+
+
+def _check_preview(expected, actual):
+    for name, value in expected.items():
+        cell = actual[name]
+        if isinstance(cell, str) and value is not None:
+            _require(str(value) == cell)
+        else:
+            _require(type(cell) is type(value) and cell == value)
 
 
 def _verified_rows(
@@ -199,12 +214,7 @@ def _verified_rows(
     if poll.rows:
         _require(poll.inline_rows_valid and len(poll.rows) <= len(rows))
         for index, row in enumerate(_rows(names, poll.rows, poll.column_types)):
-            for name, value in row.items():
-                actual = rows[index][name]
-                if isinstance(actual, str) and value is not None:
-                    _require(str(value) == actual)
-                else:
-                    _require(type(actual) is type(value) and actual == value)
+            _check_preview(row, rows[index])
     return names, rows
 
 

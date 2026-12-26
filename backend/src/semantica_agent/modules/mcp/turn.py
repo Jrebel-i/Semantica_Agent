@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from semantica_agent.core.request_context import extract_bearer_token
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import database_session
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.chat import grants
 from semantica_agent.modules.chat.models import ChatRun, ChatSession
@@ -29,7 +29,7 @@ def authorize(request, pid, scope):
     ids = request.headers.getlist(HEADER)
     if len(ids) != 1 or not 1 <= len(ids[0]) <= 32:
         raise grants._denied()
-    with create_session_factory(request.app.state.engine)() as db:
+    with database_session(request.app.state.engine) as db:
         run, actor = grants._authorize(db, extract_bearer_token(request), "mcp", pid, ids[0])
         if run.is_evaluation or not run.release_id or not run.backend:
             raise grants._denied()
@@ -110,7 +110,7 @@ def record_search(db, run, ctx):
 
 
 def validation(state, ctx, args):
-    with create_session_factory(state.engine)() as db:
+    with database_session(state.engine) as db:
         run = db.get(ChatRun, ctx.run_id)
         decision = ctx.decision or {}
         if (

@@ -57,11 +57,8 @@ def validate_candidate(
     )
     if not result.valid:
         first = result.issues[0]
-        raise AppError(
-            status_code=422,
-            code=first.code,
-            message=first.message,
-            data={"issues": [issue.to_dict() for issue in result.issues]},
+        raise AppError.invalid(
+            first.code, first.message, data={"issues": [issue.to_dict() for issue in result.issues]}
         )
     reauthorize(db, user_id=user_id, settings=settings, frozen=live.frozen)
     return result

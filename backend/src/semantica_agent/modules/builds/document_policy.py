@@ -14,9 +14,10 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.jobs.models import BackgroundJob
 
 from .models import Build, CurrentRelease
-from .policy import baseline, digest
+from .policy import baseline, digest, verified_release
 
 Mode = Literal["bootstrap", "continuous", "frozen"]
+type DocumentModeCache = dict[tuple[str, str, str], tuple[Literal["bootstrap", "continuous"], bool]]
 DEFAULT = {"mode": "bootstrap", "online_recall": True}
 
 
@@ -56,7 +57,7 @@ class PolicyPreview(BaseModel):
 
 
 def conflict(message):
-    return AppError(status_code=409, code="ZONE_A_POLICY_CONFLICT", message=message)
+    return AppError.conflict("ZONE_A_POLICY_CONFLICT", message)
 
 
 def authorize(actor, pid):
@@ -76,22 +77,30 @@ def pending(session, pid):
     )
 
 
-def guard_write(session, pid):
+def guard_write(session, pid, *, mode_cache: DocumentModeCache | None = None):
     from semantica_agent.modules.warehouse.publication import lock_project
 
     lock_project(session, pid)
     current = session.get(CurrentRelease, pid)
     if current:
-        policy = baseline(session, pid, current.release_id).get("a_policy", DEFAULT)
-        mode = session.scalar(
-            select(Build.document_mode).where(
-                Build.project_id == pid, Build.release_id == current.release_id
-            )
-        )
-        if mode != policy.get("mode") and not (mode is None and policy == DEFAULT):
+        # Re-read and authenticate the release under the project lock every time.
+        # One migration can reuse only the two facts derived from those verified bytes.
+        row = verified_release(session, pid, current.release_id, Build.document_mode)
+        key = pid, current.release_id, row.published_digest
+        cached = mode_cache.get(key) if mode_cache is not None else None
+        policy = json.loads(row.manifest).get("a_policy", DEFAULT) if cached is None else None
+        mode = row.document_mode
+        if cached is None:
+            expected, is_default = policy.get("mode"), policy == DEFAULT
+        else:
+            expected, is_default = cached
+        if mode != expected and not (mode is None and is_default):
             raise conflict("文档策略与发布清单不一致")
-        if policy.get("mode") not in {"bootstrap", "continuous"}:
+        if expected not in {"bootstrap", "continuous"}:
             raise conflict("文档已冻结，仅允许核验历史依据")
+        if mode_cache is not None and cached is None:
+            mode_cache.clear()
+            mode_cache[key] = expected, is_default
     if pending(session, pid) == "frozen":
         raise conflict("文档已冻结或正在冻结，仅允许核验历史依据")
 
@@ -149,6 +158,12 @@ def pending_migrations(session, pid):
     )
 
 
+def _covered_revision(coverage, proposal_id, approved_revision):
+    record = coverage.get(proposal_id) if isinstance(coverage, dict) else None
+    revision = record.get("revision") if isinstance(record, dict) else None
+    return type(revision) is int and revision == approved_revision
+
+
 def preview(session, project):
     pid = project.project_id
     current = session.get(CurrentRelease, pid)
@@ -188,8 +203,7 @@ def preview(session, project):
         if not (
             row.status == "approved"
             and row.commit_status == "evidence_only"
-            and row.approved_revision is not None
-            and coverage.get(row.proposal_id, {}).get("revision") == row.approved_revision
+            and _covered_revision(coverage, row.proposal_id, row.approved_revision)
         )
     ]
     if proposals:
@@ -259,11 +273,7 @@ def validate(session, project, change):
         or change.mode == "bootstrap"
         and not change.online_recall
     ):
-        raise AppError(
-            status_code=422,
-            code="ZONE_A_MODE_INVALID",
-            message="冷启动需开启召回，冻结归档须关闭召回",
-        )
+        raise AppError.invalid("ZONE_A_MODE_INVALID", "冷启动需开启召回，冻结归档须关闭召回")
     if live.mode == "frozen" and change.mode != "frozen" and not change.authorize_unfreeze:
         raise conflict("请单独确认解除写入冻结")
     if not change.online_recall:

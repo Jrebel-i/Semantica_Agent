@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
-from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from sqlalchemy import select, update
@@ -40,6 +40,9 @@ from .review import canonical_mention
 from .semantic_extraction import redaction_tokens
 from .semantic_repair import mapping_entries
 
+if TYPE_CHECKING:
+    from semantica_agent.modules.builds.document_policy import DocumentModeCache
+
 STAGE1_PROTOCOL_V2 = "stage1-semantic-v2"
 STAGE1_PROTOCOL_V3 = "stage1-semantic-v3"
 ROUTE_VERSION = "statement-route-v1"
@@ -63,6 +66,7 @@ EXECUTION_V3 = dict(
 
 CALL_V3 = "stage1-call-v3"
 CAPACITY_REASONS = {"finish_length", "content_bytes", "wire_bytes"}
+_VALIDATION_ERRORS = frozenset({"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"})
 
 
 def _prepare_with_retry_reason(prepare_request, retry_reason=None):
@@ -74,7 +78,7 @@ def _prepare_with_retry_reason(prepare_request, retry_reason=None):
 def _repair_retry_reason(
     stage: str, error_code: str | None, data: dict, *, legacy: bool = False
 ) -> str | None:
-    if error_code not in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}:
+    if error_code not in _VALIDATION_ERRORS:
         return None
     diagnostic = data.get("diagnostic")
     reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
@@ -109,6 +113,12 @@ def stage1_limits(settings=None):
         for name, entry in Settings.model_fields.items()
         if name.startswith("stage1_max_")
     }
+
+
+def _can_split(exc: DualModelCallError) -> bool:
+    return exc.code == "MODEL_RESPONSE_INVALID" or (
+        exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT" and exc.capacity_reason in CAPACITY_REASONS
+    )
 
 
 def _diagnostic(exc):
@@ -252,6 +262,14 @@ def rejection_salt(kind, digest, *metadata):
     return sha256(canonical_bytes([kind, digest, *metadata])).hexdigest()[:16]
 
 
+def _marker_tokens(digest, blocked, private):
+    if blocked and private:
+        tokens = redaction_tokens(rejection_salt("marker", digest, sorted(blocked)), private)
+        if valid_redaction_tokens(tokens):
+            return [tokens]
+    return []
+
+
 def validate_restrictions(data, blocked):
     tokens = "_redaction_tokens" in data
     mode = "_redaction_mode" in data
@@ -379,12 +397,23 @@ def _record_restrictions(marker, blocked, tokens=(), *, strict, prior_retries=()
     marker["_restriction_sha256"] = _restriction_digest(marker)
 
 
+def _invalid_retry(row, data):
+    return (
+        row.state != "failed"
+        or row.error_code not in _VALIDATION_ERRORS
+        or data.get("reason") != row.error_code
+        or "capacity_reason" in data
+        or not isinstance(data.get("diagnostic"), dict)
+    )
+
+
 def _decode_node(row, encoded, attempt, *, strict_restrictions):
     data = json.loads(encoded)
+    if not isinstance(data, dict) or data.get("_checkpoint") != CALL_V3:
+        raise ValueError("INVALID_CHECKPOINT")
+    kind = data.get("kind")
     if (
-        not isinstance(data, dict)
-        or data.get("_checkpoint") != CALL_V3
-        or not isinstance(data.get("kind"), str)
+        not isinstance(kind, str)
         or data.get("request_sha256") != row.request_sha256
         or not isinstance(data["path"], str)
         or type(data["depth"]) is not int
@@ -421,7 +450,7 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
             )
         )
         or (
-            data["kind"] == "sent"
+            kind == "sent"
             and (
                 row.state not in {"sent", "unknown"}
                 or "diagnostic" in data
@@ -437,47 +466,31 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
             )
         )
         or (
-            data["kind"] == "validation_retry"
+            kind == "validation_retry"
             and (
-                row.state != "failed"
-                or row.error_code not in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}
-                or data.get("reason") != row.error_code
-                or "capacity_reason" in data
-                or not isinstance(data.get("diagnostic"), dict)
+                _invalid_retry(row, data)
                 or not isinstance(data.get("error_types"), list)
                 or not data["error_types"]
                 or not all(isinstance(t, str) and t for t in data["error_types"])
             )
         )
         or (
-            data["kind"] == "success"
+            kind == "success"
             and (
                 row.error_code is not None
-                or any(
-                    k in data
-                    for k in (
-                        "children",
-                        "reason",
-                        "capacity_reason",
-                        "attempt",
-                        "invalid_response_retry_attempt",
-                        "invalid_json_retry_attempt",
-                        "error_types",
-                        "diagnostic",
-                    )
-                )
+                or any(k in data for k in ("reason", "capacity_reason", "diagnostic"))
             )
         )
         or (
-            data["kind"] in {"sent", "split", "terminal"}
+            kind in {"success", "sent", "split", "terminal"}
             and any(k in data for k in ("attempt", "invalid_response_retry_attempt", "error_types"))
         )
-        or (data["kind"] in {"sent", "split"} and "invalid_json_retry_attempt" in data)
+        or (kind in {"success", "sent", "split"} and "invalid_json_retry_attempt" in data)
         or (
-            data["kind"] in {"split", "terminal"}
+            kind in {"split", "terminal"}
             and not (
                 not strict_restrictions
-                and data["kind"] == "terminal"
+                and kind == "terminal"
                 and row.state == "unknown"
                 and row.error_code == "MODEL_RESULT_UNKNOWN"
                 and data.get("reason") == "MODEL_RESULT_UNKNOWN"
@@ -487,7 +500,7 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
             and not isinstance(data.get("diagnostic"), dict)
         )
         or (
-            data["kind"] == "terminal"
+            kind == "terminal"
             and (
                 "capacity_reason" not in data
                 or (
@@ -503,12 +516,12 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
                 )
             )
         )
-        or (data["kind"] == "split") != ("children" in data)
-        or (data["kind"] == "success") != (row.state == "succeeded")
-        or (data["kind"] == "success") != ("answer" in data)
+        or (kind == "split") != ("children" in data)
+        or (kind == "success") != (row.state == "succeeded")
+        or (kind == "success") != ("answer" in data)
     ):
         raise ValueError("INVALID_CHECKPOINT")
-    pending = data["kind"] == "escalation_pending"
+    pending = kind == "escalation_pending"
     fallback = data.get("tier") == "escalation"
     if (pending or fallback) and (
         not strict_restrictions
@@ -523,20 +536,10 @@ def _decode_node(row, encoded, attempt, *, strict_restrictions):
                     data.get("parent_call_id") == "direct_repair"
                     and not row.stage.startswith("repair")
                 )
-                or data["kind"] not in {"success", "sent", "split", "terminal"}
+                or kind not in {"success", "sent", "split", "terminal"}
             )
         )
-        or (
-            pending
-            and (
-                row.state != "failed"
-                or row.error_code not in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}
-                or data.get("reason") != row.error_code
-                or not isinstance(data.get("diagnostic"), dict)
-                or not data.get("escalation_model")
-                or "capacity_reason" in data
-            )
-        )
+        or (pending and (_invalid_retry(row, data) or not data.get("escalation_model")))
     ):
         raise ValueError("INVALID_ESCALATION")
     if (
@@ -588,6 +591,42 @@ def is_frozen_replacement(factory: sessionmaker, task_id: str) -> bool:
         return _is_replacement_task(session.get(ZoneAMigrationTask, task_id))
 
 
+def _incomplete_ledger(stage="redact", call_id=None):
+    error = DualModelCallError(stage=stage, code="CHECKPOINT_INCOMPLETE", message="限制账本不完整")
+    if call_id is not None:
+        error.call_id = call_id
+    return error
+
+
+def _incomplete_receipt(stage="redact"):
+    return DualModelCallError(stage=stage, code="CHECKPOINT_INCOMPLETE", message="生成回执不完整")
+
+
+def _read_ledger(raw):
+    try:
+        ledger = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise _incomplete_ledger() from exc
+    if (
+        not isinstance(ledger, dict)
+        or set(ledger) != {"_restriction_ledger"}
+        or not isinstance(ledger["_restriction_ledger"], dict)
+    ):
+        raise _incomplete_ledger()
+    return ledger
+
+
+def _ledger_entry(row, marker, body_hash=None):
+    return [
+        row.stage,
+        marker["kind"],
+        marker["node_digest"],
+        marker.get("_blocked_sources"),
+        marker.get("_restriction_sha256"),
+        body_hash or sha256((row.response_json or "").encode("utf-8", "surrogatepass")).hexdigest(),
+    ]
+
+
 @dataclass
 class Checkpoints:
     factory: sessionmaker
@@ -600,6 +639,7 @@ class Checkpoints:
     limits: dict = field(default_factory=stage1_limits)
     partial_quarantine_enabled: bool = False
     _call_meta_cache: dict = field(default_factory=dict, init=False, repr=False)
+    _document_modes: "DocumentModeCache" = field(default_factory=dict, init=False, repr=False)
 
     _final_redactor: Callable | None = field(default=None, init=False, repr=False)
     _prepared_redactions: dict | None = field(default=None, init=False, repr=False)
@@ -608,26 +648,22 @@ class Checkpoints:
         self._final_redactor = redact_fn
         self._prepared_redactions = None
 
-    def _ledger_valid(self, session, number):
+    def _ledger_for_write(self, session, number):
         if not self.strict_restrictions:
-            return True
-        target = number or 1
+            return {}
         row = session.execute(
-            select(ZoneAMigrationBatch.verified_json).filter_by(task_id=self.task_id, number=target)
+            select(ZoneAMigrationBatch.verified_json)
+            .filter_by(task_id=self.task_id, number=number or 1)
+            .with_for_update()
         ).one_or_none()
         if row is None:
-            return False
+            return None
         if row[0] is None:
-            return True
-        if not row[0]:
-            return False
+            return {"_restriction_ledger": {}}
         try:
-            ledger = json.loads(row[0])
-        except ValueError:
-            return False
-        if not isinstance(ledger, dict) or set(ledger) != {"_restriction_ledger"}:
-            return False
-        return isinstance(ledger["_restriction_ledger"], dict)
+            return _read_ledger(row[0])
+        except DualModelCallError:
+            return None
 
     def _resolve_ledger_failure(
         self,
@@ -670,279 +706,113 @@ class Checkpoints:
             self._node_meta(receipt)
         if prior_stage is not None:
             task.stage = prior_stage
-        err = DualModelCallError(
-            stage=stage, code="CHECKPOINT_INCOMPLETE", message="限制账本不完整"
-        )
-        err.call_id = call_id
-        return err
+        return _incomplete_ledger(stage, call_id)
 
-    def _record_ledger(self, session, number, receipt, marker):
-        if not self.strict_restrictions:
-            return
-        target = number or 1
-        row = session.execute(
-            select(ZoneAMigrationBatch.verified_json).filter_by(task_id=self.task_id, number=target)
-        ).one_or_none()
-        if row is None:
-            raise DualModelCallError(
-                stage=receipt.stage,
-                code="CHECKPOINT_INCOMPLETE",
-                message="限制账本不完整",
-            )
-        try:
-            ledger = json.loads(row[0]) if row[0] else {}
-        except ValueError as exc:
-            raise DualModelCallError(
-                stage=receipt.stage,
-                code="CHECKPOINT_INCOMPLETE",
-                message="限制账本不完整",
-            ) from exc
-        if not isinstance(ledger, dict):
-            raise DualModelCallError(
-                stage=receipt.stage,
-                code="CHECKPOINT_INCOMPLETE",
-                message="限制账本不完整",
-            )
-        entries = ledger.setdefault("_restriction_ledger", {})
-        if not isinstance(entries, dict):
-            raise DualModelCallError(
-                stage=receipt.stage,
-                code="CHECKPOINT_INCOMPLETE",
-                message="限制账本不完整",
-            )
-        entries[receipt.call_id] = [
-            receipt.stage,
-            marker["kind"],
-            marker["node_digest"],
-            marker.get("_blocked_sources"),
-            marker.get("_restriction_sha256"),
-            sha256((receipt.response_json or "").encode("utf-8", "surrogatepass")).hexdigest(),
-        ]
+    def _write_ledger(self, session, number, ledger):
         session.execute(
             update(ZoneAMigrationBatch)
             .where(
-                ZoneAMigrationBatch.task_id == self.task_id, ZoneAMigrationBatch.number == target
+                ZoneAMigrationBatch.task_id == self.task_id, ZoneAMigrationBatch.number == number
             )
             .values(verified_json=json.dumps(ledger, ensure_ascii=False, allow_nan=False))
             .execution_options(synchronize_session=False)
         )
 
-    def _update_ledgers(self, session, updates, *, full_expected=None):
-        if not self.strict_restrictions:
+    def _record_ledger(self, session, ledger, receipt, marker):
+        if self.strict_restrictions:
+            ledger["_restriction_ledger"][receipt.call_id] = _ledger_entry(receipt, marker)
+            self._write_ledger(session, receipt.batch_number or 1, ledger)
+
+    def _reconcile_ledgers(self, session, updates, *, full_expected=None):
+        if not self.strict_restrictions or (full_expected is None and not updates):
             return
-        if full_expected is not None:
-            batch_rows = list(
-                session.execute(
-                    select(ZoneAMigrationBatch.number, ZoneAMigrationBatch.verified_json).filter_by(
-                        task_id=self.task_id
-                    )
-                )
-            )
-            batch_numbers = set()
-            for batch_number, verified_json in batch_rows:
-                batch_numbers.add(batch_number)
-                expected = full_expected.get(batch_number, {})
-                if verified_json is None:
-                    if expected:
-                        raise DualModelCallError(
-                            stage="redact",
-                            code="CHECKPOINT_INCOMPLETE",
-                            message="限制账本不完整",
-                        )
-                    continue
-                try:
-                    ledger = json.loads(verified_json)
-                except ValueError as exc:
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="限制账本不完整",
-                    ) from exc
-                entries = ledger.get("_restriction_ledger") if isinstance(ledger, dict) else None
-                if (
-                    not isinstance(ledger, dict)
-                    or set(ledger) != {"_restriction_ledger"}
-                    or not isinstance(entries, dict)
-                    or entries != expected
-                ):
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="限制账本不完整",
-                    )
-                batch_updates = updates.get(batch_number)
-                dirty = False
-                if batch_updates:
-                    for cid, (_, digest_val, body_hash, changed) in batch_updates.items():
-                        if changed:
-                            entries[cid][4] = digest_val
-                            entries[cid][5] = body_hash
-                            dirty = True
-                if dirty:
-                    session.execute(
-                        update(ZoneAMigrationBatch)
-                        .where(
-                            ZoneAMigrationBatch.task_id == self.task_id,
-                            ZoneAMigrationBatch.number == batch_number,
-                        )
-                        .values(
-                            verified_json=json.dumps(ledger, ensure_ascii=False, allow_nan=False)
-                        )
-                        .execution_options(synchronize_session=False)
-                    )
-            if not full_expected.keys() <= batch_numbers:
-                raise DualModelCallError(
-                    stage="redact",
-                    code="CHECKPOINT_INCOMPLETE",
-                    message="限制账本不完整",
-                )
-            return
-        if not updates:
-            return
-        batch_rows = list(
-            session.execute(
-                select(ZoneAMigrationBatch.number, ZoneAMigrationBatch.verified_json).where(
-                    ZoneAMigrationBatch.task_id == self.task_id,
-                    ZoneAMigrationBatch.number.in_(updates),
-                )
-            )
+        query = select(ZoneAMigrationBatch.number, ZoneAMigrationBatch.verified_json).filter_by(
+            task_id=self.task_id
         )
-        if len(batch_rows) != len(updates):
-            raise DualModelCallError(
-                stage="redact",
-                code="CHECKPOINT_INCOMPLETE",
-                message="限制账本不完整",
-            )
-        for batch_number, verified_json in batch_rows:
-            if not verified_json:
-                raise DualModelCallError(
-                    stage="redact",
-                    code="CHECKPOINT_INCOMPLETE",
-                    message="限制账本不完整",
-                )
-            try:
-                ledger = json.loads(verified_json)
-            except ValueError as exc:
-                raise DualModelCallError(
-                    stage="redact",
-                    code="CHECKPOINT_INCOMPLETE",
-                    message="限制账本不完整",
-                ) from exc
-            entries = ledger.get("_restriction_ledger") if isinstance(ledger, dict) else None
-            if (
-                not isinstance(ledger, dict)
-                or set(ledger) != {"_restriction_ledger"}
-                or not isinstance(entries, dict)
-            ):
-                raise DualModelCallError(
-                    stage="redact",
-                    code="CHECKPOINT_INCOMPLETE",
-                    message="限制账本不完整",
-                )
+        if full_expected is None:
+            query = query.where(ZoneAMigrationBatch.number.in_(updates))
+        rows = dict(session.execute(query).all())
+        required = updates if full_expected is None else full_expected
+        if not required.keys() <= rows.keys():
+            raise _incomplete_ledger()
+        for number, raw in rows.items():
+            # A final audit compares every receipt. During partial redaction untouched
+            # entries may be present and only the affected receipts are checked.
+            if raw is None and full_expected is not None and not full_expected.get(number):
+                continue
+            ledger = _read_ledger(raw)
+            entries = ledger["_restriction_ledger"]
+            if full_expected is not None and entries != full_expected.get(number, {}):
+                raise _incomplete_ledger()
             dirty = False
-            for cid, (expected_old, digest_val, body_hash, changed) in updates[
-                batch_number
-            ].items():
-                entry = entries.get(cid)
-                if not isinstance(entry, list) or entry != expected_old:
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="限制账本不完整",
-                    )
+            for cid, (expected, digest_val, body_hash, changed) in updates.get(number, {}).items():
+                if entries.get(cid) != expected:
+                    raise _incomplete_ledger()
                 if changed:
-                    entry[4] = digest_val
-                    entry[5] = body_hash
+                    entries[cid][4:6] = [digest_val, body_hash]
                     dirty = True
             if dirty:
-                session.execute(
-                    update(ZoneAMigrationBatch)
-                    .where(
-                        ZoneAMigrationBatch.task_id == self.task_id,
-                        ZoneAMigrationBatch.number == batch_number,
-                    )
-                    .values(verified_json=json.dumps(ledger, ensure_ascii=False, allow_nan=False))
-                    .execution_options(synchronize_session=False)
-                )
+                self._write_ledger(session, number, ledger)
+
+    def _receipt_query(self):
+        call = ZoneAMigrationCall
+        return select(
+            call.call_id,
+            call.batch_number,
+            call.stage,
+            call.role,
+            call.model_name,
+            call.request_sha256,
+            call.state,
+            call.error_code,
+            call.response_json,
+        ).where(call.task_id == self.task_id)
+
+    def _redaction_rows(self, session, stage_prefix, *, include_failed=False):
+        call = ZoneAMigrationCall
+        query = self._receipt_query()
+        if not include_failed:
+            query = query.where(call.state == "succeeded", call.stage.like(f"{stage_prefix}%"))
+        return session.execute(query).all()
+
+    def _prepare_redaction(self, row, redact_fn, stage_prefix):
+        stage = stage_prefix or "redact"
+        try:
+            decoded = json.loads(row.response_json) if row.response_json else None
+        except ValueError as exc:
+            raise _incomplete_receipt(stage) from exc
+        if not isinstance(decoded, dict):
+            if self.strict_restrictions or redact_fn is None:
+                raise _incomplete_receipt(stage)
+            return None
+        if decoded.get("_checkpoint") == CALL_V3:
+            if decoded.get("kind") != "success" or not isinstance(decoded.get("answer"), dict):
+                raise _incomplete_receipt(stage)
+            if redact_fn is None:
+                return row.response_json, row.response_json, decoded
+            try:
+                self._node_meta(row)
+            except (ValueError, TypeError, KeyError) as exc:
+                raise _incomplete_receipt(stage) from exc
+            updated = dict(decoded, answer=redact_fn(decoded["answer"]))
+            if "_restriction_sha256" in updated:
+                updated["_restriction_sha256"] = _restriction_digest(updated)
+        elif self.strict_restrictions or redact_fn is None:
+            raise _incomplete_receipt(stage)
+        else:
+            updated = redact_fn(decoded)
+        encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
+        return row.response_json, encoded, updated
 
     def _compute_redactions(self, redact_fn, stage_prefix="", audited=()):
-        call = ZoneAMigrationCall
         with self.factory() as session:
-            rows = list(
-                session.execute(
-                    select(
-                        call.call_id,
-                        call.batch_number,
-                        call.stage,
-                        call.role,
-                        call.model_name,
-                        call.request_sha256,
-                        call.state,
-                        call.error_code,
-                        call.response_json,
-                    ).where(
-                        call.task_id == self.task_id,
-                        call.state == "succeeded",
-                        call.stage.like(f"{stage_prefix}%"),
-                    )
-                )
-            )
+            rows = self._redaction_rows(session, stage_prefix)
         prepared = {}
         for row in rows:
-            if row.batch_number in audited:
-                continue
-            if not row.response_json:
-                if self.strict_restrictions:
-                    raise DualModelCallError(
-                        stage=stage_prefix or "redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    )
-                continue
-            try:
-                decoded = json.loads(row.response_json)
-            except ValueError as exc:
-                raise DualModelCallError(
-                    stage=stage_prefix or "redact",
-                    code="CHECKPOINT_INCOMPLETE",
-                    message="生成回执不完整",
-                ) from exc
-            if not isinstance(decoded, dict):
-                if self.strict_restrictions:
-                    raise DualModelCallError(
-                        stage=stage_prefix or "redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    )
-                continue
-            if decoded.get("_checkpoint") == CALL_V3:
-                if decoded.get("kind") != "success" or not isinstance(decoded.get("answer"), dict):
-                    raise DualModelCallError(
-                        stage=stage_prefix or "redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    )
-                try:
-                    self._node_meta(row)
-                except (ValueError, TypeError, KeyError) as exc:
-                    raise DualModelCallError(
-                        stage=stage_prefix or "redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    ) from exc
-                updated = dict(decoded, answer=redact_fn(decoded["answer"]))
-                if "_restriction_sha256" in updated:
-                    updated["_restriction_sha256"] = _restriction_digest(updated)
-            elif self.strict_restrictions:
-                raise DualModelCallError(
-                    stage=stage_prefix or "redact",
-                    code="CHECKPOINT_INCOMPLETE",
-                    message="生成回执不完整",
-                )
-            else:
-                updated = redact_fn(decoded)
-            encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
-            prepared[row.call_id] = (row.response_json, encoded, updated)
+            if row.batch_number not in audited:
+                result = self._prepare_redaction(row, redact_fn, stage_prefix)
+                if result is not None:
+                    prepared[row.call_id] = result
         return prepared
 
     def prepare_final_redaction(self):
@@ -1022,7 +892,7 @@ class Checkpoints:
         )
         if not pid:
             raise Superseded
-        guard_write(session, pid)
+        guard_write(session, pid, mode_cache=self._document_modes)
         row = session.get(ZoneAMigrationTask, self.task_id, with_for_update=True)
         if (
             not row
@@ -1094,78 +964,37 @@ class Checkpoints:
         include_audited=False,
     ) -> None:
         audit_prefix = "audit_repair" if stage_prefix == "repair" else "audit"
-        with self.factory() as session:
-            audited_snapshot = (
-                set()
-                if include_audited
-                else set(
-                    session.scalars(
-                        select(ZoneAMigrationCall.batch_number).where(
-                            ZoneAMigrationCall.task_id == self.task_id,
-                            ZoneAMigrationCall.state == "succeeded",
-                            ZoneAMigrationCall.stage.like(f"{audit_prefix}%"),
-                        )
+
+        def audited(session):
+            if include_audited:
+                return set()
+            return set(
+                session.scalars(
+                    select(ZoneAMigrationCall.batch_number).where(
+                        ZoneAMigrationCall.task_id == self.task_id,
+                        ZoneAMigrationCall.state == "succeeded",
+                        ZoneAMigrationCall.stage.like(f"{audit_prefix}%"),
                     )
                 )
             )
+
+        with self.factory() as session:
+            audited_snapshot = audited(session)
         try:
             prepared = self._compute_redactions(redact_fn, stage_prefix, audited_snapshot)
             with self.factory.begin() as session:
                 self.lock(session)
-                audited = (
-                    set()
-                    if include_audited
-                    else set(
-                        session.scalars(
-                            select(ZoneAMigrationCall.batch_number).where(
-                                ZoneAMigrationCall.task_id == self.task_id,
-                                ZoneAMigrationCall.state == "succeeded",
-                                ZoneAMigrationCall.stage.like(f"{audit_prefix}%"),
-                            )
-                        )
-                    )
+                self._redact_receipts(
+                    session, redact_fn, stage_prefix, audited(session), prepared=prepared
                 )
-                self._redact_receipts(session, redact_fn, stage_prefix, audited, prepared=prepared)
         except DualModelCallError as exc:
             if not getattr(exc, "call_id", None):
                 exc.call_id = self.last_observed_id or self.last_success_id
             raise
 
     def _redact_receipts(self, session, redact_fn, stage_prefix="", audited=(), *, prepared=None):
-        call = ZoneAMigrationCall
         full_strict = self.strict_restrictions and not stage_prefix and not audited
-        if full_strict:
-            rows = session.execute(
-                select(
-                    call.call_id,
-                    call.batch_number,
-                    call.stage,
-                    call.role,
-                    call.model_name,
-                    call.request_sha256,
-                    call.state,
-                    call.error_code,
-                    call.response_json,
-                ).where(call.task_id == self.task_id)
-            ).all()
-        else:
-            rows = session.execute(
-                select(
-                    call.call_id,
-                    call.batch_number,
-                    call.stage,
-                    call.role,
-                    call.model_name,
-                    call.request_sha256,
-                    call.state,
-                    call.error_code,
-                    call.response_json,
-                ).where(
-                    call.task_id == self.task_id,
-                    call.state == "succeeded",
-                    call.stage.like(f"{stage_prefix}%"),
-                )
-            ).all()
+        rows = self._redaction_rows(session, stage_prefix, include_failed=full_strict)
         ledger_updates = {}
         full_expected = {} if full_strict else None
         live = set()
@@ -1173,134 +1002,32 @@ class Checkpoints:
             live.add((row.call_id, row.state, row.error_code))
             if full_strict and row.state != "succeeded":
                 if row.state == "sent":
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="限制账本不完整",
-                    )
+                    raise _incomplete_ledger()
                 try:
                     old_meta = self._node_meta(row)
                 except (ValueError, TypeError, KeyError) as exc:
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    ) from exc
+                    raise _incomplete_receipt() from exc
                 if row.state != "unknown" and not _is_unledgered_ledger_failure(row, old_meta):
-                    full_expected.setdefault(row.batch_number or 1, {})[row.call_id] = [
-                        row.stage,
-                        old_meta["kind"],
-                        old_meta["node_digest"],
-                        old_meta.get("_blocked_sources"),
-                        old_meta.get("_restriction_sha256"),
-                        sha256(
-                            (row.response_json or "").encode("utf-8", "surrogatepass")
-                        ).hexdigest(),
-                    ]
+                    expected = full_expected.setdefault(row.batch_number or 1, {})
+                    expected[row.call_id] = _ledger_entry(row, old_meta)
                 continue
             if row.batch_number in audited:
                 continue
-            if not row.response_json:
-                if self.strict_restrictions:
-                    raise DualModelCallError(
-                        stage=stage_prefix or "redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    )
-                continue
-            if redact_fn is None:
-                try:
-                    decoded = json.loads(row.response_json)
-                except ValueError as exc:
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    ) from exc
-                if (
-                    not isinstance(decoded, dict)
-                    or decoded.get("_checkpoint") != CALL_V3
-                    or decoded.get("kind") != "success"
-                    or not isinstance(decoded.get("answer"), dict)
-                ):
-                    raise DualModelCallError(
-                        stage="redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="生成回执不完整",
-                    )
-                is_v3 = True
-                encoded = row.response_json
-                updated = decoded
-            else:
-                cached = prepared.get(row.call_id) if prepared else None
-                if cached is not None and cached[0] == row.response_json:
-                    _, encoded, updated = cached
-                    is_v3 = updated.get("_checkpoint") == CALL_V3
-                else:
-                    try:
-                        decoded = json.loads(row.response_json)
-                    except ValueError as exc:
-                        raise DualModelCallError(
-                            stage=stage_prefix or "redact",
-                            code="CHECKPOINT_INCOMPLETE",
-                            message="生成回执不完整",
-                        ) from exc
-                    if not isinstance(decoded, dict):
-                        if self.strict_restrictions:
-                            raise DualModelCallError(
-                                stage=stage_prefix or "redact",
-                                code="CHECKPOINT_INCOMPLETE",
-                                message="生成回执不完整",
-                            )
-                        continue
-                    is_v3 = decoded.get("_checkpoint") == CALL_V3
-                    if is_v3:
-                        if decoded.get("kind") != "success" or not isinstance(
-                            decoded.get("answer"), dict
-                        ):
-                            raise DualModelCallError(
-                                stage=stage_prefix or "redact",
-                                code="CHECKPOINT_INCOMPLETE",
-                                message="生成回执不完整",
-                            )
-                        try:
-                            self._node_meta(row)
-                        except ValueError as exc:
-                            raise DualModelCallError(
-                                stage=stage_prefix or "redact",
-                                code="CHECKPOINT_INCOMPLETE",
-                                message="生成回执不完整",
-                            ) from exc
-                        updated = dict(decoded, answer=redact_fn(decoded["answer"]))
-                        if "_restriction_sha256" in updated:
-                            updated["_restriction_sha256"] = _restriction_digest(updated)
-                    elif self.strict_restrictions:
-                        raise DualModelCallError(
-                            stage=stage_prefix or "redact",
-                            code="CHECKPOINT_INCOMPLETE",
-                            message="生成回执不完整",
-                        )
-                    else:
-                        updated = redact_fn(decoded)
-                    encoded = json.dumps(updated, ensure_ascii=False, allow_nan=False)
+            # Recompute when another transaction changed the receipt after preparation.
+            cached = prepared.get(row.call_id) if prepared and redact_fn is not None else None
+            if cached is None or cached[0] != row.response_json:
+                cached = self._prepare_redaction(row, redact_fn, stage_prefix)
+                if cached is None:
+                    continue
+            _, encoded, updated = cached
+            is_v3 = updated.get("_checkpoint") == CALL_V3
             changed = encoded != row.response_json
             if is_v3 and (changed or self.strict_restrictions):
                 try:
                     old_meta = self._node_meta(row)
                 except (ValueError, TypeError, KeyError) as exc:
-                    raise DualModelCallError(
-                        stage=stage_prefix or "redact",
-                        code="CHECKPOINT_INCOMPLETE",
-                        message="限制账本不完整",
-                    ) from exc
-                expected_old = [
-                    row.stage,
-                    old_meta["kind"],
-                    old_meta["node_digest"],
-                    old_meta.get("_blocked_sources"),
-                    old_meta.get("_restriction_sha256"),
-                    sha256(row.response_json.encode("utf-8", "surrogatepass")).hexdigest(),
-                ]
+                    raise _incomplete_ledger(stage_prefix or "redact") from exc
+                expected_old = _ledger_entry(row, old_meta)
                 if full_expected is not None:
                     full_expected.setdefault(row.batch_number or 1, {})[row.call_id] = expected_old
                 ledger_updates.setdefault(row.batch_number or 1, {})[row.call_id] = (
@@ -1320,26 +1047,10 @@ class Checkpoints:
                 )
                 if is_v3:
                     self._call_meta_cache.pop((row.call_id, row.state, row.error_code), None)
-                    self._node_meta(
-                        SimpleNamespace(
-                            call_id=row.call_id,
-                            batch_number=row.batch_number,
-                            stage=row.stage,
-                            role=row.role,
-                            model_name=row.model_name,
-                            request_sha256=row.request_sha256,
-                            state=row.state,
-                            error_code=row.error_code,
-                            response_json=encoded,
-                        )
-                    )
+                    self._node_meta(row, encoded=encoded)
         if full_strict and (self._call_meta_cache.keys() - live):
-            raise DualModelCallError(
-                stage="redact",
-                code="CHECKPOINT_INCOMPLETE",
-                message="生成回执不完整",
-            )
-        self._update_ledgers(session, ledger_updates, full_expected=full_expected)
+            raise _incomplete_receipt()
+        self._reconcile_ledgers(session, ledger_updates, full_expected=full_expected)
 
     def _freeze(self, pieces, generate_model, verify_model, *, semantic, execution=None):
         def anchor(piece):
@@ -1464,22 +1175,9 @@ class Checkpoints:
         )
         return call_id
 
-    def _retry_call(
-        self,
-        session,
-        task,
-        call_id,
-        number,
-        stage,
-        role,
-        model_name,
-        request_sha256,
-        *,
-        error,
-        retry_marker=None,
-    ):
+    def _retry_call(self, session, task, call_id, request, *, error, retry_marker=None):
         self._resolve(session, task, call_id, error=error, retry_marker=retry_marker)
-        return self._send(session, task, number, stage, role, model_name, request_sha256)
+        return self._send(session, task, *request)
 
     def _resolve(
         self, session, task, call_id, *, encoded=None, error=None, keep=False, retry_marker=None
@@ -1503,9 +1201,11 @@ class Checkpoints:
         self.last_observed_id = call_id
         return receipt
 
-    def _node_meta(self, row):
+    def _node_meta(self, row, *, encoded=None):
+        if encoded is None:
+            encoded = row.response_json
         key = row.call_id, row.state, row.error_code
-        body_hash = sha256((row.response_json or "").encode("utf-8", "surrogatepass")).hexdigest()
+        body_hash = sha256((encoded or "").encode("utf-8", "surrogatepass")).hexdigest()
         signature = (
             row.batch_number,
             row.stage,
@@ -1521,7 +1221,7 @@ class Checkpoints:
                 raise ValueError("CHANGED_RECEIPT")
             return data
         data = _decode_node(
-            row, row.response_json, self.attempt, strict_restrictions=self.strict_restrictions
+            row, encoded, self.attempt, strict_restrictions=self.strict_restrictions
         )
         if data["kind"] == "success" and not isinstance(data.pop("answer"), dict):
             raise ValueError("INVALID_ANSWER")
@@ -1533,22 +1233,8 @@ class Checkpoints:
         call = ZoneAMigrationCall
         with self.factory() as session:
             rows = session.execute(
-                select(
-                    call.call_id,
-                    call.batch_number,
-                    call.stage,
-                    call.role,
-                    call.model_name,
-                    call.request_sha256,
-                    call.state,
-                    call.error_code,
-                    call.response_json,
-                )
-                .where(
-                    call.task_id == self.task_id,
-                    call.batch_number == number,
-                    call.stage.startswith("repair"),
-                )
+                self._receipt_query()
+                .where(call.batch_number == number, call.stage.startswith("repair"))
                 .execution_options(yield_per=32)
             )
             used = 0
@@ -1583,20 +1269,8 @@ class Checkpoints:
         pending = pending_reason = None
         if task.outstanding_call_id:
             raise Superseded
-        call = ZoneAMigrationCall
         rows = session.execute(
-            select(
-                call.call_id,
-                call.batch_number,
-                call.stage,
-                call.role,
-                call.model_name,
-                call.request_sha256,
-                call.state,
-                call.error_code,
-                call.response_json,
-            )
-            .filter_by(task_id=self.task_id)
+            self._receipt_query()
             .order_by(ZoneAMigrationCall.created_at, ZoneAMigrationCall.call_id)
             .execution_options(yield_per=32)
         )
@@ -1631,14 +1305,9 @@ class Checkpoints:
                     body_hash = self._call_meta_cache[(row.call_id, row.state, row.error_code)][0][
                         5
                     ]
-                    expected_by_batch.setdefault(row.batch_number or 1, {})[row.call_id] = [
-                        row.stage,
-                        data["kind"],
-                        data["node_digest"],
-                        data.get("_blocked_sources"),
-                        data.get("_restriction_sha256"),
-                        body_hash,
-                    ]
+                    expected_by_batch.setdefault(row.batch_number or 1, {})[row.call_id] = (
+                        _ledger_entry(row, data, body_hash)
+                    )
                 if (
                     data["kind"] == "validation_retry"
                     and row.error_code == "MIGRATION_MODEL_INVALID_JSON"
@@ -1652,6 +1321,7 @@ class Checkpoints:
                 same = same_tree and data["path"] == reservation["path"]
                 row_rank = _stage_rank(row.stage)
                 if same_tree and data["path"] > reservation["path"]:
+                    # Descendants are always later. A replay can split iff they exist.
                     has_later = True
                     has_descendants |= data["path"].startswith(reservation["path"])
                 elif root and role == row.role:
@@ -1731,11 +1401,7 @@ class Checkpoints:
                     raise ValueError
                 elif kind == "escalation_pending":
                     attempt = data["task_attempt"]
-                    diag_reason = (
-                        data["diagnostic"].get("reason")
-                        if isinstance(data.get("diagnostic"), dict)
-                        else None
-                    )
+                    diag_reason = data["diagnostic"].get("reason")
                     if (
                         not escalation_spec
                         or data["escalation_model"] != escalation_spec.model
@@ -1864,38 +1530,17 @@ class Checkpoints:
                             tokens_state.append(tokens)
             self.last_observed_id = latest
             if self.strict_restrictions:
-                batch_numbers = set()
-                for batch_number, verified_json in session.execute(
-                    select(ZoneAMigrationBatch.number, ZoneAMigrationBatch.verified_json).filter_by(
-                        task_id=self.task_id
-                    )
-                ):
-                    batch_numbers.add(batch_number)
-                    expected = expected_by_batch.get(batch_number, {})
-                    if verified_json is None:
-                        if expected:
-                            raise ValueError("INVALID_LEDGER")
-                        continue
-                    ledger = json.loads(verified_json)
-                    entries = ledger.get("_restriction_ledger")
-                    if (
-                        not isinstance(ledger, dict)
-                        or set(ledger) != {"_restriction_ledger"}
-                        or not isinstance(entries, dict)
-                        or entries != expected
-                    ):
-                        raise ValueError("INVALID_LEDGER")
-                if not expected_by_batch.keys() <= batch_numbers:
-                    raise ValueError("INVALID_LEDGER")
+                try:
+                    self._reconcile_ledgers(session, {}, full_expected=expected_by_batch)
+                except DualModelCallError as exc:
+                    raise ValueError("INVALID_LEDGER") from exc
             if found is None and pending:
                 try:
                     prepare_request(retry_reason=pending_reason, parent=pending)
                 except DualModelCallError as exc:
                     if exc.code != "MODEL_WINDOW_EXCEEDED" or self._call_meta_cache.keys() - live:
                         raise ValueError("INVALID_PENDING") from exc
-                    if has_descendants and not node_call.children():
-                        raise ValueError("MISSING_RECEIPT") from None
-                    if has_later and not has_descendants and node_call.children():
+                    if has_later and bool(node_call.children()) != has_descendants:
                         raise ValueError("MISSING_RECEIPT") from None
                     raise
             elif found is None and (retry_chain or latest_retry_reason is not None):
@@ -1920,9 +1565,7 @@ class Checkpoints:
                 except DualModelCallError as exc:
                     if exc.code != "MODEL_WINDOW_EXCEEDED":
                         raise
-                    if has_descendants and not node_call.children():
-                        raise ValueError("MISSING_RECEIPT") from None
-                    if has_later and not has_descendants and node_call.children():
+                    if has_later and bool(node_call.children()) != has_descendants:
                         raise ValueError("MISSING_RECEIPT") from None
                     raise
             kind = found[1]["kind"] if found else None
@@ -2000,13 +1643,7 @@ class Checkpoints:
         return None
 
     def confirm_split(self, node_call, exc, marker):
-        if (
-            exc.code == "MODEL_RESPONSE_INVALID"
-            or (
-                exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT"
-                and exc.capacity_reason in CAPACITY_REASONS
-            )
-        ) and (children := node_call.children()):
+        if _can_split(exc) and (children := node_call.children()):
             marker.update(kind="split", children=children, capacity_reason=exc.capacity_reason)
 
     def _can_escalate(self, session, marker, cap, exc_code=None):
@@ -2052,6 +1689,13 @@ class Checkpoints:
             return False
         return used + len(pending) < cap
 
+    @staticmethod
+    def _sent_node(session, task, call_id):
+        row = session.get(ZoneAMigrationCall, call_id)
+        if task.outstanding_call_id != call_id or not row or row.state != "sent":
+            raise Superseded
+        return row, json.loads(row.response_json)
+
     def _retry_node(
         self,
         call_id,
@@ -2063,17 +1707,11 @@ class Checkpoints:
         *,
         escalation=None,
     ):
-        if not isinstance(exc, DualModelCallError) or exc.code not in {
-            "MODEL_RESPONSE_INVALID",
-            "MIGRATION_MODEL_INVALID_JSON",
-        }:
+        if not isinstance(exc, DualModelCallError) or exc.code not in _VALIDATION_ERRORS:
             return False
         with self.factory.begin() as session:
             task = self.lock(session)
-            row = session.get(ZoneAMigrationCall, call_id)
-            if task.outstanding_call_id != call_id or not row or row.state != "sent":
-                raise Superseded
-            marker = json.loads(row.response_json)
+            row, marker = self._sent_node(session, task, call_id)
             if marker.get("tier") == "escalation":
                 return False
             if escalation:
@@ -2125,7 +1763,7 @@ class Checkpoints:
                     error_types=[diagnostic["reason"]],
                 )
             ledger_error = None
-            if not self._ledger_valid(session, row.batch_number):
+            if (ledger := self._ledger_for_write(session, row.batch_number)) is None:
                 ledger_error = self._resolve_ledger_failure(
                     session,
                     task,
@@ -2140,7 +1778,7 @@ class Checkpoints:
                 receipt = self._resolve(
                     session, task, call_id, error=exc.code, encoded=json.dumps(marker)
                 )
-                self._record_ledger(session, row.batch_number, receipt, marker)
+                self._record_ledger(session, ledger, receipt, marker)
                 self._node_meta(receipt)
                 task.stage = prior
         if ledger_error is not None:
@@ -2213,98 +1851,37 @@ class Checkpoints:
                 raise entry
             return entry
 
-        def prewarm():
-            with self.factory() as session:
-                persisted = list(
-                    session.execute(
-                        select(
-                            ZoneAMigrationCall.call_id,
-                            ZoneAMigrationCall.state,
-                            ZoneAMigrationCall.error_code,
-                            ZoneAMigrationCall.response_json,
-                        )
-                        .filter_by(
-                            task_id=self.task_id, batch_number=number, stage=stage, role=role
-                        )
-                        .order_by(ZoneAMigrationCall.created_at, ZoneAMigrationCall.call_id)
-                    )
+        # Build requests and child descriptors outside the transaction. On a
+        # cache miss the lock is released, then the complete ledger is rechecked.
+        prepare(defer_error=True)
+        for (_, state, error), (signature, data) in self._call_meta_cache.items():
+            if (
+                state != "failed"
+                or signature[:3] != (number, stage, role)
+                or data.get("root") != node_call.node.root_id
+                or data["path"] != node_call.node.path
+                or data.get("_redaction_tokens")
+                or data.get("_prior_retries")
+            ):
+                continue
+            if data["kind"] == "split":
+                get_children()
+            elif data["kind"] == "validation_retry":
+                reason = _repair_retry_reason(
+                    stage, error, data, legacy=not self.strict_restrictions
                 )
-            snapshot = list(tokens_state) if tokens_state is not None else None
-            try:
-                prepare(defer_error=True)
-                reasons = {}
-                for cid, row_state, row_error_code, encoded in persisted:
-                    if row_state == "unknown" or not encoded:
-                        continue
-                    try:
-                        data = json.loads(encoded)
-                    except ValueError:
-                        continue
-                    if (
-                        not isinstance(data, dict)
-                        or data.get("root") != node_call.node.root_id
-                        or data.get("path") != node_call.node.path
-                    ):
-                        continue
-                    if data.get("kind") == "split" or (
-                        data.get("kind") == "terminal"
-                        and (
-                            data.get("reason") == "MODEL_RESPONSE_INVALID"
-                            or (
-                                data.get("reason") == "MIGRATION_MODEL_OUTPUT_LIMIT"
-                                and isinstance(data.get("capacity_reason"), str)
-                                and data.get("capacity_reason") in CAPACITY_REASONS
-                            )
-                        )
-                    ):
-                        get_children()
-                    if tokens_state is not None and data.get("kind") in (
-                        "validation_retry",
-                        "escalation_pending",
-                        "terminal",
-                    ):
-                        raw_tokens = data.get("_redaction_tokens")
-                        if isinstance(raw_tokens, list):
-                            grew = False
-                            for tok in raw_tokens:
-                                if valid_redaction_tokens(tok) and tok not in tokens_state:
-                                    tokens_state.append(tok)
-                                    grew = True
-                            if grew and prepare(defer_error=True) is None:
-                                get_children()
-                    if (
-                        data.get("kind") == "escalation_pending"
-                        and prepare_escalation
-                        and type(data.get("task_attempt")) is int
-                    ):
-                        reason = _repair_retry_reason(stage, row_error_code, data) or reasons.get(
-                            data.get("task_attempt")
-                        )
-                        if prepare(defer_error=True, retry_reason=reason, parent=cid) is None:
-                            get_children()
-                    if data.get("kind") == "validation_retry":
-                        reason = _repair_retry_reason(
-                            stage, row_error_code, data, legacy=not self.strict_restrictions
-                        )
-                        if reason is not None:
-                            if type(data.get("task_attempt")) is int:
-                                reasons[data["task_attempt"]] = reason
-                            if prepare(defer_error=True, retry_reason=reason) is None:
-                                get_children()
-                if (
-                    stage.startswith("repair")
-                    and role == "primary"
-                    and prepare_escalation
-                    and escalation_spec
-                ):
-                    prepare(defer_error=True, parent="direct_repair")
-            finally:
-                if tokens_state is not None and snapshot is not None:
-                    tokens_state[:] = snapshot
+                if reason:
+                    prepare(defer_error=True, retry_reason=reason)
+        if (
+            stage.startswith("repair")
+            and role == "primary"
+            and prepare_escalation
+            and escalation_spec
+        ):
+            prepare(defer_error=True, parent="direct_repair")
 
         locked_node_call = replace(node_call, children=locked_children)
         locked_prepare = partial(prepare, locked=True)
-        prewarm()
 
         while True:
             selected_reason = selected_parent = None
@@ -2368,7 +1945,6 @@ class Checkpoints:
                     finally:
                         if tokens_state is not None:
                             tokens_state[:] = snapshot
-                prewarm()
                 continue
             if cached is not None:
                 cached_id, answer = cached
@@ -2425,15 +2001,11 @@ class Checkpoints:
                 if tokens_state is not None:
                     del tokens_state[before:]
                     blocked_state.update(new_blocked)
-                    if call_private and new_blocked:
-                        salt = rejection_salt(
-                            "marker", reservation["node_digest"], sorted(new_blocked)
-                        )
-                        tok = redaction_tokens(salt, call_private)
-                        if valid_redaction_tokens(tok):
-                            new_tokens = [tok]
-                            if tok not in tokens_state:
-                                tokens_state.extend(new_tokens)
+                    new_tokens = _marker_tokens(
+                        reservation["node_digest"], new_blocked, call_private
+                    )
+                    if new_tokens and new_tokens[0] not in tokens_state:
+                        tokens_state.extend(new_tokens)
                 if (
                     selected_parent
                     and isinstance(exc, DualModelCallError)
@@ -2452,7 +2024,7 @@ class Checkpoints:
                     and escalation_spec
                     and not selected_parent
                     and isinstance(exc, DualModelCallError)
-                    and exc.code in {"MODEL_RESPONSE_INVALID", "MIGRATION_MODEL_INVALID_JSON"}
+                    and exc.code in _VALIDATION_ERRORS
                     and not call_private
                     and not new_blocked
                 ):
@@ -2488,15 +2060,7 @@ class Checkpoints:
             ledger_error = None
             with self.factory.begin() as session:
                 task = self.lock(session)
-                if not self._ledger_valid(session, number):
-                    marker_tokens = []
-                    if new_blocked and call_private:
-                        salt = rejection_salt(
-                            "marker", reservation["node_digest"], sorted(new_blocked)
-                        )
-                        tok = redaction_tokens(salt, call_private)
-                        if valid_redaction_tokens(tok):
-                            marker_tokens = [tok]
+                if (ledger := self._ledger_for_write(session, number)) is None:
                     ledger_error = self._resolve_ledger_failure(
                         session,
                         task,
@@ -2505,11 +2069,13 @@ class Checkpoints:
                         prior,
                         prior_retries=prior_retries,
                         blocked=new_blocked,
-                        tokens=marker_tokens,
+                        tokens=_marker_tokens(
+                            reservation["node_digest"], new_blocked, call_private
+                        ),
                     )
                 else:
                     receipt = self._resolve(session, task, call_id, encoded=encoded)
-                    self._record_ledger(session, number, receipt, marker)
+                    self._record_ledger(session, ledger, receipt, marker)
                     self._node_meta(receipt)
                     task.stage = prior
             if ledger_error is not None:
@@ -2544,32 +2110,23 @@ class Checkpoints:
         exc.call_id = call_id
         if legacy and exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT":
             self.limited_call = call_id
-        encoded = None
+        payload = {}
         if diagnostics and not legacy and exc.code != "MODEL_RESULT_UNKNOWN":
             payload = {"diagnostic": _diagnostic(exc)}
             if exc.code == "MIGRATION_MODEL_INVALID_JSON":
                 payload["invalid_json_retry_attempt"] = self.attempt
-            encoded = json.dumps(payload)
-        if node_call and (
-            exc.code == "MODEL_RESPONSE_INVALID"
-            or (
-                exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT"
-                and exc.capacity_reason in CAPACITY_REASONS
-            )
-        ):
+        encoded = json.dumps(payload) if payload and not node_call else None
+        if node_call and _can_split(exc):
             node_call.children()
         with self.factory.begin() as session:
             task = self.lock(session)
             if node_call:
-                row = session.get(ZoneAMigrationCall, call_id)
-                if task.outstanding_call_id != call_id or not row or row.state != "sent":
-                    raise Superseded
-                marker = json.loads(row.response_json)
+                row, marker = self._sent_node(session, task, call_id)
                 marker.update(
                     kind="sent" if exc.code == "MODEL_RESULT_UNKNOWN" else "terminal",
                     reason=exc.code,
                     capacity_reason=exc.capacity_reason,
-                    **(json.loads(encoded) if encoded else {}),
+                    **payload,
                 )
                 if marker["kind"] == "terminal":
                     _record_restrictions(
@@ -2584,7 +2141,7 @@ class Checkpoints:
             if (
                 node_call
                 and marker["kind"] in ("terminal", "split")
-                and not self._ledger_valid(session, row.batch_number)
+                and (ledger := self._ledger_for_write(session, row.batch_number)) is None
             ):
                 preserve_marker = (
                     marker["kind"] == "split"
@@ -2598,11 +2155,7 @@ class Checkpoints:
                     self._node_meta(receipt)
                     if prior_stage is not None:
                         task.stage = prior_stage
-                    err = DualModelCallError(
-                        stage=stage, code="CHECKPOINT_INCOMPLETE", message="限制账本不完整"
-                    )
-                    err.call_id = call_id
-                    return err
+                    return _incomplete_ledger(stage, call_id)
                 return self._resolve_ledger_failure(
                     session, task, call_id, stage, prior_stage, prior_retries=prior_retries
                 )
@@ -2611,7 +2164,7 @@ class Checkpoints:
             )
             if node_call:
                 if marker["kind"] in ("terminal", "split"):
-                    self._record_ledger(session, receipt.batch_number, receipt, marker)
+                    self._record_ledger(session, ledger, receipt, marker)
                 self._node_meta(receipt)
             if prior_stage is not None:
                 task.stage = prior_stage
@@ -2691,7 +2244,8 @@ class Checkpoints:
             check_fn()
             prior_stage = task.stage
             task.stage = _active_stage(stage)
-            call_id = self._send(session, task, number, stage, role, model_name, request_sha256)
+            request = number, stage, role, model_name, request_sha256
+            call_id = self._send(session, task, *request)
         try:
             while True:
                 try:
@@ -2704,15 +2258,7 @@ class Checkpoints:
                         if self._retry_used(session):
                             raise
                         call_id = self._retry_call(
-                            session,
-                            task,
-                            call_id,
-                            number,
-                            stage,
-                            role,
-                            model_name,
-                            request_sha256,
-                            error=error.code,
+                            session, task, call_id, request, error=error.code
                         )
                     continue
                 try:
@@ -2740,11 +2286,7 @@ class Checkpoints:
                             session,
                             task,
                             call_id,
-                            number,
-                            stage,
-                            role,
-                            model_name,
-                            request_sha256,
+                            request,
                             error="MODEL_RESPONSE_INVALID",
                             retry_marker=json.dumps(marker),
                         )
@@ -2788,7 +2330,8 @@ class Checkpoints:
                     exc.call_id = prior.call_id
                 raise
             task.stage = batch.stage = active
-            call_id = self._send(session, task, number, stage, "", model.name, request_hash)
+            request = number, stage, "", model.name, request_hash
+            call_id = self._send(session, task, *request)
 
         try:
             try:
@@ -2803,17 +2346,7 @@ class Checkpoints:
                     batch = session.get(ZoneAMigrationBatch, key)
                     if task.outstanding_call_id != call_id or batch.stage != active:
                         raise Superseded from error
-                    call_id = self._retry_call(
-                        session,
-                        task,
-                        call_id,
-                        number,
-                        stage,
-                        "",
-                        model.name,
-                        request_hash,
-                        error=error.code,
-                    )
+                    call_id = self._retry_call(session, task, call_id, request, error=error.code)
                 reply = call(call_id)
             if not isinstance(reply, dict):
                 raise DualModelCallError(

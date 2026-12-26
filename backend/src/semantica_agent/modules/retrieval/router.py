@@ -1,14 +1,12 @@
 from fastapi import APIRouter, Request
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
-    extract_bearer_token,
-    get_request_id,
-    get_trace_id,
+    reply,
 )
 from semantica_agent.modules.iam.authz import require_permission
-from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import require_actor
 
 from .ranking import search
 from .schemas import DebugResults, DebugSearch
@@ -21,17 +19,9 @@ def debug_search(
     request: Request, project_id: str, payload: DebugSearch
 ) -> ApiEnvelope[DebugResults]:
     state = request.app.state
-    actor = resolve_authenticated_session(
-        state.engine, state.settings, extract_bearer_token(request)
-    )
+    actor = require_actor(request)
     require_permission(actor, "retrieval:debug", project_id=project_id)
     if payload.evidence_ref and not payload.release_id:
-        raise AppError(status_code=422, code="RELEASE_REQUIRED", message="查看出处需指定发布版本")
+        raise AppError.invalid("RELEASE_REQUIRED", "查看出处需指定发布版本")
     result = search(state.engine, state.settings, project_id, actor.user.user_id, payload)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=result,
-    )
+    return reply(request, result)

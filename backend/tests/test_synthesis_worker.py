@@ -30,13 +30,13 @@ def queue(migrated_settings_factory):
         engine.dispose()
 
 
-def enqueue(queue, *, max_attempts=3, **changes):
+def enqueue(queue, *, max_attempts=3, task_id="task", **changes):
     _, _, factory = queue
     with factory.begin() as db:
         run = ledger.create(
             db,
             user_id="founder",
-            task_id="task",
+            task_id=task_id,
             target="有效订单",
             source="migration",
             frozen={"project_id": "p"},
@@ -291,33 +291,99 @@ def test_worker_checks_live_run_between_gateway_calls(kb, monkeypatch, mode):
 
 
 @needs_pg
+def test_postgres_progress_checks_exact_job_and_split_despite_json_escapes(pg):
+    from semantica_agent.modules.distillation.synthesis_records import (
+        BatchRecord,
+        has_durable_job_progress,
+    )
+
+    with create_session_factory(pg[1])() as db:
+        run = ledger.create(
+            db,
+            user_id="u",
+            task_id="t",
+            target="订单",
+            source="migration",
+            frozen={"project_id": "p"},
+        )
+        cases = [
+            ("verified", [dict(job="done")]),
+            ("verified", [dict(job="汉字", restricted_identifiers=["a\x00b"])]),
+            ("verified", [dict(job="long-id", note="prefix")]),
+            ("rejected", [dict(job="split", outcome="split"), dict(job="unrelated")]),
+            ("retry", [dict(job="retry", outcome="retry_validation")]),
+            ("sent", []),
+        ]
+        for i, (state, attempts) in enumerate(cases):
+            db.add(
+                BatchRecord(
+                    run_id=run.run_id,
+                    stage="extract",
+                    digest=str(i),
+                    ordinal=i,
+                    state=state,
+                    inputs=[],
+                    attempts=attempts,
+                )
+            )
+        db.flush()
+        for job in (
+            "done",
+            "汉字",
+            "long-id",
+            "id",
+            "prefix",
+            "split",
+            "unrelated",
+            "retry",
+            "absent",
+        ):
+            expected = any(
+                attempt["job"] == job and (state == "verified" or attempt.get("outcome") == "split")
+                for state, attempts in cases
+                for attempt in attempts
+            )
+            assert has_durable_job_progress(db, run.run_id, job) == expected
+
+
+@needs_pg
 def test_postgres_expired_transaction_rolls_back_and_scanner_recovers(pg, monkeypatch):
     engine = create_db_engine(pg[2]("semantica_runtime"))
     factory = create_session_factory(engine)
     settings = pg[0].app.state.settings
     try:
         rid, jid = enqueue((engine, settings, factory))
-        first = jobs.claim_job(engine, jid, lease_seconds=1)
         now = _utc_now()
-        with pytest.raises(AppError), factory.begin() as db:
-            run = db.get(ledger.Run, rid, with_for_update=True)
-            worker.guard(db, first, run)
-            run.phase = "merged"
-            run.version += 1
-            monkeypatch.setattr(worker, "_utc_now", lambda: now + timedelta(minutes=3))
-            worker.finish(db, first, run)
+        first = jobs.claim_job(engine, jid, lease_seconds=1, now=now)
+        clock = now
+        monkeypatch.setattr(worker, "_utc_now", lambda: clock)
+        for offset in (timedelta(), timedelta(microseconds=1), timedelta(minutes=1)):
+            clock = now
+            with pytest.raises(AppError) as caught, factory.begin() as db:
+                run = db.get(ledger.Run, rid, with_for_update=True)
+                worker.guard(db, first, run)
+                deadline = db.get(BackgroundJob, jid).lease_until
+                run.phase = "merged"
+                run.version += 1
+                clock = deadline + offset
+                worker.finish(db, first, run)
+            assert clock > now and caught.value.code == worker.LEASE_LOST
+            with factory() as db:
+                run = db.get(ledger.Run, rid)
+                assert (run.phase, run.version) == ("queued", 1)
+                assert db.get(BackgroundJob, jid).state == "running"
+        clock = now + timedelta(minutes=3)
         sent = []
-        summary = jobs.scan_and_recover_jobs(
-            engine, sent.append, settings=settings, now=now + timedelta(minutes=3)
-        )
+        summary = jobs.scan_and_recover_jobs(engine, sent.append, settings=settings, now=clock)
         assert summary.requeued_expired == 1 and sent == [jid]
-        next_job = jobs.claim_job(engine, jid, now=now + timedelta(minutes=3))
+        next_job = jobs.claim_job(engine, jid, now=clock)
         with factory.begin() as db:
             run = db.get(ledger.Run, rid)
             assert (run.phase, run.version) == ("queued", 1)
             with pytest.raises(AppError):
                 worker.guard(db, first, run)
             worker.guard(db, next_job, run)
+            clock = db.get(BackgroundJob, jid).lease_until - timedelta(microseconds=1)
             run.phase = "blocked"
             run.version += 1
             worker.finish(db, next_job, run)
@@ -328,7 +394,11 @@ def test_postgres_expired_transaction_rolls_back_and_scanner_recovers(pg, monkey
         engine.dispose()
 
 
-def test_waiting_for_pause_saves_verified_batch_then_resumes_without_rebilling(kb, monkeypatch):
+@pytest.mark.parametrize("pause_after", (1, 2))
+def test_waiting_for_pause_saves_verified_batch_then_resumes_without_rebilling(
+    kb, monkeypatch, pause_after
+):
+    # #83 d2f78dc. Pause during either generation or verification, before any proposal.
     from sqlalchemy import select
 
     from semantica_agent.modules.distillation import investigation
@@ -358,7 +428,7 @@ def test_waiting_for_pause_saves_verified_batch_then_resumes_without_rebilling(k
     class Gateway(Local):
         def complete(self, **kw):
             result = super().complete(**kw)
-            if len(self.requests) == 1:
+            if len(self.requests) == pause_after:
                 receipts.append(command("pause", queued.version, "pause"))
                 receipts.append(command("pause", queued.version, "pause"))
                 from test_synthesis_router import ROOT
@@ -378,6 +448,7 @@ def test_waiting_for_pause_saves_verified_batch_then_resumes_without_rebilling(k
     with factory() as db:
         paused = db.get(ledger.Run, run.run_id)
         assert paused.phase == "paused" and paused.version == queued.version + 1
+        assert paused.proposal_id is None
         assert db.get(BackgroundJob, queued.job_id).state == "succeeded"
         assert (
             db.scalars(select(BatchRecord).filter_by(run_id=run.run_id)).one().state == "verified"
@@ -389,12 +460,16 @@ def test_waiting_for_pause_saves_verified_batch_then_resumes_without_rebilling(k
         assert db.get(ledger.Run, run.run_id).phase == "merged"
 
 
-def test_resume_preflights_only_first_pending_source(kb, monkeypatch):
+@pytest.mark.parametrize("verified", range(4))
+def test_resume_preflights_only_first_pending_source(kb, monkeypatch, verified):
+    # #83 d2f78dc. A newly discovered run can resume without an existing proposal.
     from sqlalchemy import select
 
+    from semantica_agent.modules.distillation import evidence_sources
     from semantica_agent.modules.distillation import synthesis_control as control
 
     engine, settings, run = prepare(kb, 3)
+    assert run.proposal_id is None
     factory = create_session_factory(engine)
     with factory.begin() as db:
         evidence = list(
@@ -404,24 +479,26 @@ def test_resume_preflights_only_first_pending_source(kb, monkeypatch):
                 .order_by(ledger.Evidence.fingerprint)
             )
         )
-        evidence[0].status = "VERIFIED"
-        first_pending = evidence[1]
+        for row in evidence[:verified]:
+            row.status = "VERIFIED"
+        expected = [row.mentions[0]["mention_id"] for row in evidence[verified : verified + 1]]
     seen = []
-    read = control.iter_sources
+    read = evidence_sources.iter_sources
 
     def trace(*a, **kw):
         for mention, anchor, text in read(*a, **kw):
             seen.append(mention["mention_id"])
             yield (mention, anchor, text)
 
-    monkeypatch.setattr(control, "iter_sources", trace)
-    control.control(
-        engine,
-        settings,
+    monkeypatch.setattr(evidence_sources, "iter_sources", trace)
+    command = dict(
         project_id=run.project_id,
         run_id=run.run_id,
         user_id=run.user_id,
         action="resume",
         body=control.SynthesisCommand(expected_version=run.version, idempotency_key="key"),
     )
-    assert seen == [first_pending.mentions[0]["mention_id"]]
+    result = control.control(engine, settings, **command)
+    assert seen == expected
+    assert control.control(engine, settings, **command) == result
+    assert seen == expected

@@ -2,18 +2,30 @@
 
 import json
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
+from hashlib import sha256
+from typing import Literal, Never
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Engine, bindparam, select, true, update
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
+from semantica_agent.core.envelope import as_utc as _as_utc
+from semantica_agent.core.envelope import format_utc as _format_utc
+from semantica_agent.core.envelope import project_row, strip_text
+from semantica_agent.core.envelope import utc_now as _utc_now
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import current_request_id
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import (
+    begin_read_snapshot,
+    begin_sqlite_write,
+    database_session,
+    insert_if_absent,
+    lock_write_scope,
+)
+from semantica_agent.modules.iam.authz import compute_effective_project_permissions
 from semantica_agent.modules.iam.models import AuthAuditLog, AuthSession, IamRole, IamUser
 from semantica_agent.modules.iam.permissions import BUILTIN_ROLES
 from semantica_agent.modules.iam.security import (
@@ -23,26 +35,9 @@ from semantica_agent.modules.iam.security import (
     validate_admin_password_strength,
     verify_password,
 )
+from semantica_agent.modules.projects.models import Project, ProjectMember
 
 _USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$")
-
-
-def _utc_now(now: datetime | None = None) -> datetime:
-    if now is None:
-        return datetime.now(UTC)
-    if now.tzinfo is None:
-        return now.replace(tzinfo=UTC)
-    return now.astimezone(UTC)
-
-
-def _as_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
-
-
-def _format_utc(dt: datetime) -> str:
-    return _as_utc(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_permissions(raw_json: str) -> list[str]:
@@ -84,12 +79,7 @@ class AdminLoginInput(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=1, max_length=256)
 
-    @field_validator("username", mode="before")
-    @classmethod
-    def _strip_username(cls, value: object) -> object:
-        if isinstance(value, str):
-            return value.strip()
-        return value
+    _strip_username = field_validator("username", mode="before")(strip_text)
 
 
 class AdminLoginData(BaseModel):
@@ -162,6 +152,10 @@ def _record_audit(
         )
     ):
         category = "iam"
+    # Individual IDs fit the column, but compound labels (e.g. name + version)
+    # can exceed VARCHAR(64). Keep short codes and structured identifiers intact.
+    if reason_code and len(reason_code) > 64:
+        reason_code = reason_code[:47] + "~" + sha256(reason_code.encode()).hexdigest()[:16]
     session.add(
         AuthAuditLog(
             category=category or "other",
@@ -183,15 +177,21 @@ def _record_audit(
     )
 
 
-def lock_membership_writes(session):
+def record_actor_audit(session: Session, actor: SessionData, **fields) -> None:
+    """Record an action preserving all three parts of the authenticated identity."""
+    _record_audit(
+        session,
+        actor_user_id=actor.user.user_id,
+        actor_username=actor.user.username,
+        session_id=actor.session_id,
+        **fields,
+    )
+
+
+def lock_membership_writes(session: Session) -> None:
     # The two grant APIs replace overlapping sets by user and by project.
     # Serialize these infrequent writes before either reads the existing set.
-    if session.get_bind().dialect.name == "sqlite":
-        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-    else:
-        session.connection().exec_driver_sql(
-            "SELECT pg_advisory_xact_lock(hashtext('semantica'),hashtext('memberships'))"
-        )
+    lock_write_scope(session, "semantica", "memberships")
 
 
 def audit_membership(
@@ -226,27 +226,25 @@ def audit_membership(
 def ensure_builtin_roles(engine: Engine, *, now: datetime | None = None) -> None:
     """Idempotently seed the 4 built-in RBAC roles without creating any default user."""
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        existing_ids = set(session.scalars(select(IamRole.role_id)).all())
-        added = False
-        for role_id, meta in BUILTIN_ROLES.items():
-            if role_id in existing_ids:
-                continue
-            session.add(
-                IamRole(
-                    role_id=role_id,
-                    name=str(meta["name"]),
-                    description=str(meta["description"]),
-                    permissions_json=json.dumps(meta["permissions"], ensure_ascii=False),
-                    is_builtin=True,
-                    enabled=True,
-                    created_at=ts,
-                    updated_at=ts,
-                )
+    with database_session(engine) as session:
+        builtin = select(IamRole.role_id).where(IamRole.role_id.in_(BUILTIN_ROLES))
+        existing = set(session.scalars(builtin))
+        missing = [
+            dict(
+                role_id=rid,
+                name=meta["name"],
+                description=meta["description"],
+                permissions_json=json.dumps(meta["permissions"], ensure_ascii=False),
+                is_builtin=True,
+                enabled=True,
+                created_at=ts,
+                updated_at=ts,
             )
-            added = True
-        if added:
+            for rid, meta in BUILTIN_ROLES.items()
+            if rid not in existing
+        ]
+        if missing:
+            insert_if_absent(session, IamRole, "role_id", missing)
             session.commit()
 
 
@@ -263,27 +261,25 @@ def bootstrap_admin_user(
     """Create the initial administrator account with a validated non-default password."""
     cleaned_username = username.strip()
     if not _USERNAME_PATTERN.fullmatch(cleaned_username):
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="Username must be 3-64 alphanumeric/dot/underscore/hyphen characters",
+        raise AppError.invalid(
+            "VALIDATION_ERROR",
+            "Username must be 3-64 alphanumeric/dot/underscore/hyphen characters",
         )
     validate_admin_password_strength(password)
     ts = _utc_now(now)
     ensure_builtin_roles(engine, now=ts)
 
     password_digest = hash_password(password)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
+        lock_membership_writes(session)
         existing_by_name = session.scalar(
-            select(IamUser).where(IamUser.username == cleaned_username)
+            select(IamUser).where(IamUser.username == cleaned_username).with_for_update()
         )
         if existing_by_name is not None:
             if not reset_password:
-                raise AppError(
-                    status_code=409,
-                    code="ADMIN_ALREADY_INITIALIZED",
-                    message=f"Administrator '{cleaned_username}' is already initialized",
+                raise AppError.conflict(
+                    "ADMIN_ALREADY_INITIALIZED",
+                    f"Administrator '{cleaned_username}' is already initialized",
                 )
             existing_by_name.password_hash = password_digest
             existing_by_name.display_name = display_name.strip() or existing_by_name.display_name
@@ -307,20 +303,14 @@ def bootstrap_admin_user(
                 actor_username=existing_by_name.username,
             )
             session.commit()
-            return AdminBootstrapResult(
-                user_id=existing_by_name.user_id,
-                username=existing_by_name.username,
-                display_name=existing_by_name.display_name,
-                role_id=existing_by_name.role_id,
-                action="password_reset",
-            )
+            return project_row(AdminBootstrapResult, existing_by_name, action="password_reset")
 
-        existing_admin = session.scalar(select(IamUser).where(IamUser.role_id == "admin"))
+        existing_admin = session.scalar(
+            select(IamUser.user_id).where(IamUser.role_id == "admin").limit(1)
+        )
         if existing_admin is not None and not reset_password:
-            raise AppError(
-                status_code=409,
-                code="ADMIN_ALREADY_INITIALIZED",
-                message="An administrator account already exists",
+            raise AppError.conflict(
+                "ADMIN_ALREADY_INITIALIZED", "An administrator account already exists"
             )
 
         user_id = f"usr_{uuid4().hex[:12]}"
@@ -347,25 +337,67 @@ def bootstrap_admin_user(
             actor_username=cleaned_username,
         )
         session.commit()
-        return AdminBootstrapResult(
-            user_id=user_id,
-            username=cleaned_username,
-            display_name=user.display_name,
-            role_id="admin",
-            action="initialized",
+        return project_row(AdminBootstrapResult, user, action="initialized")
+
+
+def finish_login(
+    session: Session,
+    settings: Settings,
+    user: IamUser,
+    role: IamRole,
+    *,
+    method: Literal["password", "dingtalk"],
+    request_id: str,
+    ts: datetime,
+) -> AdminLoginData:
+    """Commit a verified admission and its audit before issuing the response."""
+    is_password_login = method == "password"
+    suffix_length = 12 if is_password_login else 16
+    session_id = "sess_" + uuid4().hex[:suffix_length]
+    expires_at = ts + timedelta(seconds=settings.session_ttl_seconds)
+    session.add(
+        AuthSession(
+            session_id=session_id,
+            user_id=user.user_id,
+            auth_method=method,
+            issued_at=ts,
+            expires_at=expires_at,
+            revoked_at=None,
+            revoke_reason=None,
         )
+    )
+    _record_audit(
+        session,
+        action="admin_login" if is_password_login else "dingtalk_login",
+        outcome="success",
+        request_id=request_id,
+        now=ts,
+        actor_user_id=user.user_id,
+        actor_username=user.username,
+        session_id=session_id,
+    )
+    session.commit()
 
-
-def _build_session_user(user: IamUser, role: IamRole) -> SessionUser:
-    return SessionUser(
+    token = issue_session_jwt(
+        secret=settings.auth_secret_key,
         user_id=user.user_id,
-        username=user.username,
-        display_name=user.display_name,
-        auth_method=user.auth_method,
-        status=user.status,
-        role_id=role.role_id,
-        role_name=role.name,
-        permissions=_parse_permissions(role.permissions_json),
+        session_id=session_id,
+        issued_at=ts,
+        expires_at=expires_at,
+    )
+    return AdminLoginData(
+        access_token=token,
+        token_type="Bearer",
+        expires_in=settings.session_ttl_seconds,
+        expires_at_utc=_format_utc(expires_at),
+        session_id=session_id,
+        user=project_row(
+            SessionUser,
+            user,
+            role_id=role.role_id,
+            role_name=role.name,
+            permissions=_parse_permissions(role.permissions_json),
+        ),
     )
 
 
@@ -378,135 +410,160 @@ def admin_login(
     now: datetime | None = None,
 ) -> AdminLoginData:
     """Authenticate an administrator via username/password and create a revocable session."""
-    ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            user = session.scalar(
-                select(IamUser).where(
-                    IamUser.username == payload.username,
-                    IamUser.auth_method == "password",
-                )
-            )
-            if user is None or not verify_password(payload.password, user.password_hash):
-                _record_audit(
-                    session,
-                    action="admin_login",
-                    outcome="failed",
-                    request_id=request_id,
-                    now=ts,
-                    actor_user_id=user.user_id if user else None,
-                    actor_username=payload.username,
-                    reason_code="AUTH_INVALID_CREDENTIALS",
-                )
-                session.commit()
-                raise AppError(
-                    status_code=401,
-                    code="AUTH_INVALID_CREDENTIALS",
-                    message="Invalid username or password",
-                )
+    with database_session(
+        engine, "Database dependency unavailable during authentication"
+    ) as session:
+        # Session issuance and account updates must agree on their commit order.
+        begin_sqlite_write(session)
+        user = session.scalar(
+            select(IamUser)
+            .filter_by(username=payload.username, auth_method="password")
+            .with_for_update(read=True)
+        )
+        ts = _utc_now(now)
 
-            if user.status == "pending":
-                _record_audit(
-                    session,
-                    action="admin_login",
-                    outcome="denied",
-                    request_id=request_id,
-                    now=ts,
-                    actor_user_id=user.user_id,
-                    actor_username=user.username,
-                    reason_code="IAM_USER_PENDING_GRANT",
-                )
-                session.commit()
-                raise AppError(
-                    status_code=403,
-                    code="IAM_USER_PENDING_GRANT",
-                    message="User account is pending administrator approval",
-                )
-
-            if user.status != "active":
-                _record_audit(
-                    session,
-                    action="admin_login",
-                    outcome="denied",
-                    request_id=request_id,
-                    now=ts,
-                    actor_user_id=user.user_id,
-                    actor_username=user.username,
-                    reason_code="AUTH_TOKEN_EXPIRED",
-                )
-                session.commit()
-                raise AppError(
-                    status_code=401,
-                    code="AUTH_TOKEN_EXPIRED",
-                    message="User account is disabled",
-                )
-
-            role = session.scalar(select(IamRole).where(IamRole.role_id == user.role_id))
-            if role is None or not role.enabled:
-                _record_audit(
-                    session,
-                    action="admin_login",
-                    outcome="denied",
-                    request_id=request_id,
-                    now=ts,
-                    actor_user_id=user.user_id,
-                    actor_username=user.username,
-                    reason_code="IAM_PERMISSION_DENIED",
-                )
-                session.commit()
-                raise AppError(
-                    status_code=403,
-                    code="IAM_PERMISSION_DENIED",
-                    message="Assigned role is disabled or missing",
-                )
-
-            session_id = f"sess_{uuid4().hex[:12]}"
-            expires_at = ts + timedelta(seconds=settings.session_ttl_seconds)
-            session.add(
-                AuthSession(
-                    session_id=session_id,
-                    user_id=user.user_id,
-                    auth_method="password",
-                    issued_at=ts,
-                    expires_at=expires_at,
-                    revoked_at=None,
-                    revoke_reason=None,
-                )
-            )
+        def reject(status: int, code: str, message: str) -> Never:
             _record_audit(
                 session,
                 action="admin_login",
-                outcome="success",
+                outcome="failed" if code == "AUTH_INVALID_CREDENTIALS" else "denied",
                 request_id=request_id,
                 now=ts,
-                actor_user_id=user.user_id,
-                actor_username=user.username,
-                session_id=session_id,
+                actor_user_id=user.user_id if user else None,
+                actor_username=payload.username,
+                reason_code=code,
             )
             session.commit()
+            raise AppError(status_code=status, code=code, message=message)
 
-            token = issue_session_jwt(
-                secret=settings.auth_secret_key,
-                user_id=user.user_id,
-                session_id=session_id,
-                issued_at=ts,
-                expires_at=expires_at,
+        if user is None or not verify_password(payload.password, user.password_hash):
+            reject(401, "AUTH_INVALID_CREDENTIALS", "Invalid username or password")
+        if user.status == "pending":
+            reject(403, "IAM_USER_PENDING_GRANT", "User account is pending administrator approval")
+        if user.status != "active":
+            reject(401, "AUTH_TOKEN_EXPIRED", "User account is disabled")
+        role = session.get(IamRole, user.role_id)
+        if role is None or not role.enabled:
+            reject(403, "IAM_PERMISSION_DENIED", "Assigned role is disabled or missing")
+
+        return finish_login(
+            session, settings, user, role, method="password", request_id=request_id, ts=ts
+        )
+
+
+SessionView = Literal["platform", "permissions", "projects", "profile"]
+
+# Project just the live identity. A caller's ORM cache may predate a revocation.
+_IDENTITY = (
+    select(
+        IamUser.user_id,
+        IamUser.username,
+        IamUser.display_name,
+        IamUser.auth_method,
+        IamUser.status.label("user_status"),
+        IamRole.role_id,
+        IamRole.name.label("role_name"),
+        IamRole.permissions_json,
+        IamRole.enabled,
+    )
+    .select_from(IamUser)
+    .outerjoin(IamRole, IamRole.role_id == IamUser.role_id)
+    .where(IamUser.user_id == bindparam("uid"))
+)
+_SESSION = (
+    _IDENTITY.add_columns(AuthSession.expires_at)
+    .join(AuthSession, AuthSession.user_id == IamUser.user_id)
+    .where(AuthSession.session_id == bindparam("sid"), AuthSession.revoked_at.is_(None))
+)
+_PROJECTS = select(
+    Project.project_id,
+    Project.name,
+    Project.project_type.label("type"),
+    Project.status,
+    Project.default_dialect,
+    Project.storage_backend,
+)
+_GRANTS = (
+    select(
+        ProjectMember.project_id,
+        IamRole.role_id.label("project_role_id"),
+        IamRole.permissions_json.label("project_permissions"),
+    )
+    .join(IamRole, IamRole.role_id == ProjectMember.role_id)
+    .where(ProjectMember.user_id == bindparam("uid"), IamRole.enabled.is_(True))
+    .subquery()
+)
+_MEMBERSHIPS = _PROJECTS.add_columns(_GRANTS.c.project_role_id, _GRANTS.c.project_permissions)
+_MEMBER_PROJECTS = _MEMBERSHIPS.join(_GRANTS, _GRANTS.c.project_id == Project.project_id)
+_ALL_PROJECTS = _MEMBERSHIPS.outerjoin(_GRANTS, _GRANTS.c.project_id == Project.project_id)
+
+
+def _with_grants(identity, projects):
+    grants = projects.subquery()
+    # Keep the user even when the project is absent or its role has been disabled.
+    return identity.add_columns(grants).outerjoin(grants, true())
+
+
+_SCOPED = _MEMBER_PROJECTS.where(Project.project_id == bindparam("pid"))
+_SCOPED_SESSION = _with_grants(_SESSION, _SCOPED)
+_SCOPED_JOB = _with_grants(_IDENTITY, _SCOPED)
+_MEMBER_JOB = _with_grants(_IDENTITY, _MEMBER_PROJECTS)
+_ADMIN_JOB = _with_grants(_IDENTITY, _ALL_PROJECTS).order_by("project_id")
+
+
+def _current_user(row) -> SessionUser:
+    if row is None or row.user_status == "disabled":
+        raise AppError.unauthorized("AUTH_TOKEN_EXPIRED", "User account is unavailable")
+    if row.user_status == "pending":
+        raise AppError.forbidden(
+            "IAM_USER_PENDING_GRANT", "User account is pending administrator approval"
+        )
+    if not row.enabled:
+        raise AppError.forbidden("IAM_PERMISSION_DENIED", "Assigned role is disabled or missing")
+    return project_row(
+        SessionUser,
+        row,
+        status=row.user_status,
+        permissions=_parse_permissions(row.permissions_json),
+    )
+
+
+def _authorized_projects(user: SessionUser, rows) -> list[dict[str, object]]:
+    admin = "admin:platform" in user.permissions
+    items = []
+    # Each role normally appears on many projects. Reuse its intersection within this read only.
+    effective = {}
+    for row in rows:
+        if row.project_id is None:
+            continue
+        role_id = user.role_id if admin else row.project_role_id
+        if role_id is None:
+            continue
+        if role_id not in effective:
+            effective[role_id] = (
+                user.permissions
+                if admin
+                else compute_effective_project_permissions(
+                    user.permissions, _parse_permissions(row.project_permissions)
+                )
             )
-            return AdminLoginData(
-                access_token=token,
-                token_type="Bearer",
-                expires_in=settings.session_ttl_seconds,
-                expires_at_utc=_format_utc(expires_at),
-                session_id=session_id,
-                user=_build_session_user(user, role),
+        if effective[role_id]:
+            items.append(
+                dict(
+                    project_id=row.project_id,
+                    name=row.name,
+                    type=row.type,
+                    status=row.status,
+                    default_dialect=row.default_dialect,
+                    storage_backend=row.storage_backend,
+                    project_role_id=role_id,
+                    effective_permissions=list(effective[role_id]),
+                )
             )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable during authentication",
-        ) from exc
+    if not admin:
+        # Member order is independent of database collation.
+        items.sort(key=lambda item: item["project_id"])
+    return items
 
 
 def resolve_authenticated_session(
@@ -515,142 +572,108 @@ def resolve_authenticated_session(
     token: str,
     *,
     now: datetime | None = None,
+    view: SessionView = "profile",
+    project_id: str | None = None,
 ) -> SessionData:
-    """Verify JWT signature and confirm the backing server session is active and unrevoked."""
+    """Validate a live session, loading the project catalog and binding status only as needed."""
     ts = _utc_now(now)
     claims = decode_and_verify_session_jwt(token, secret=settings.auth_secret_key, now=ts)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            auth_sess = session.scalar(
-                select(AuthSession).where(AuthSession.session_id == claims.session_id)
+    with database_session(engine, "Database dependency unavailable while verifying session") as db:
+        if view in {"profile", "projects"} or (view == "permissions" and project_id is None):
+            begin_read_snapshot(db)
+        result = _active_session(db, claims.session_id, claims.user_id, ts, view, project_id)
+        if view == "profile":
+            from semantica_agent.modules.credentials.usecases import build_credential_binding_status
+
+            result.credential_status = build_credential_binding_status(
+                db, settings, user_id=result.user.user_id
             )
-            if (
-                auth_sess is None
-                or auth_sess.user_id != claims.user_id
-                or auth_sess.revoked_at is not None
-                or _as_utc(auth_sess.expires_at) <= ts
-            ):
-                raise AppError(
-                    status_code=401,
-                    code="AUTH_TOKEN_EXPIRED",
-                    message="Session has expired or been revoked",
-                )
-
-            session_user, authorized_projects = _resolve_principal(session, auth_sess.user_id)
-            from semantica_agent.modules.credentials.usecases import (
-                build_credential_binding_status,
-            )
-
-            return SessionData(
-                session_id=auth_sess.session_id,
-                expires_at_utc=_format_utc(auth_sess.expires_at),
-                user=session_user,
-                authorized_projects=authorized_projects,
-                credential_status=build_credential_binding_status(
-                    session, settings, user_id=session_user.user_id
-                ),
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while verifying session",
-        ) from exc
+        return result
 
 
-def resolve_job_actor(session: Session, *, user_id: str, job_id: str) -> SessionData:
-    """Recheck the submitter's current grants without issuing a login session."""
-    user, projects = _resolve_principal(session, user_id)
+def _active_session(
+    db: Session,
+    session_id: str,
+    user_id: str,
+    ts: datetime,
+    view: SessionView,
+    project_id: str | None,
+) -> SessionData:
+    scoped = view == "permissions" and project_id is not None
+    params = dict(sid=session_id, uid=user_id)
+    stmt = _SESSION
+    if scoped and "\x00" not in project_id:
+        stmt = _SCOPED_SESSION
+        params["pid"] = project_id
+    identity = db.execute(stmt, params).one_or_none()
+    if identity is None or _as_utc(identity.expires_at) <= ts:
+        raise AppError.unauthorized("AUTH_TOKEN_EXPIRED", "Session has expired or been revoked")
+    user = _current_user(identity)
+    rows = ()
+    if view != "platform":
+        if "admin:platform" in user.permissions:
+            if view in {"profile", "projects"}:
+                rows = db.execute(_PROJECTS.order_by(Project.project_id))
+        elif scoped:
+            if stmt is _SCOPED_SESSION:
+                rows = (identity,)
+        else:
+            rows = db.execute(_MEMBER_PROJECTS, params)
+    return SessionData(
+        session_id=session_id,
+        expires_at_utc=_format_utc(identity.expires_at),
+        user=user,
+        authorized_projects=_authorized_projects(user, rows),
+    )
+
+
+def lock_grant_actor(
+    db: Session,
+    actor: SessionData,
+    permission: str,
+    *,
+    project_id: str | None = None,
+    now: datetime | None = None,
+) -> SessionData:
+    """A role, membership or session may have been revoked while this writer waited."""
+    from semantica_agent.modules.iam.authz import require_permission
+
+    lock_membership_writes(db)
+    view = "platform" if permission == "admin:platform" else "permissions"
+    current = _active_session(
+        db, actor.session_id, actor.user.user_id, _utc_now(now), view, project_id
+    )
+    require_permission(current, permission, project_id=project_id)
+    return current
+
+
+def resolve_job_actor(
+    session: Session, *, user_id: str, job_id: str, project_id: str | None = None
+) -> SessionData:
+    """Read both roles in one statement without changing the caller's transaction."""
+    params = {"uid": user_id}
+    if project_id is None:
+        stmt = _MEMBER_JOB
+    elif "\x00" in project_id:
+        stmt = _IDENTITY
+    else:
+        stmt = _SCOPED_JOB
+        params["pid"] = project_id
+    rows = session.execute(stmt, params).all()
+    user = _current_user(rows[0] if rows else None)
+    if "admin:platform" in user.permissions and project_id is None:
+        # Re-read the identity together with the entire catalog. If access changed
+        # between statements, only the second snapshot determines the result.
+        rows = session.execute(_ADMIN_JOB, params).all()
+        user = _current_user(rows[0] if rows else None)
+    elif stmt is _IDENTITY or "admin:platform" in user.permissions:
+        rows = ()
     return SessionData(
         session_id=job_id,
         expires_at_utc="",
         user=user,
-        authorized_projects=projects,
+        authorized_projects=_authorized_projects(user, rows),
     )
-
-
-def _resolve_principal(
-    session: Session, user_id: str
-) -> tuple[SessionUser, list[dict[str, object]]]:
-    user = session.scalar(select(IamUser).where(IamUser.user_id == user_id))
-    if user is None or user.status == "disabled":
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="User account is unavailable",
-        )
-    if user.status == "pending":
-        raise AppError(
-            status_code=403,
-            code="IAM_USER_PENDING_GRANT",
-            message="User account is pending administrator approval",
-        )
-
-    role = session.scalar(select(IamRole).where(IamRole.role_id == user.role_id))
-    if role is None or not role.enabled:
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message="Assigned role is disabled or missing",
-        )
-
-    from semantica_agent.modules.iam.authz import compute_effective_project_permissions
-    from semantica_agent.modules.projects.models import Project, ProjectMember
-
-    session_user = _build_session_user(user, role)
-
-    def project_summary(proj: Project, role_id: str, permissions: list[str]) -> dict[str, object]:
-        return {
-            "project_id": proj.project_id,
-            "name": proj.name,
-            "type": proj.project_type,
-            "status": proj.status,
-            "default_dialect": proj.default_dialect,
-            "storage_backend": proj.storage_backend,
-            "project_role_id": role_id,
-            "effective_permissions": permissions,
-        }
-
-    authorized_projects: list[dict[str, object]] = []
-    if "admin:platform" in session_user.permissions:
-        proj_rows = list(session.scalars(select(Project).order_by(Project.project_id.asc())).all())
-        for proj in proj_rows:
-            authorized_projects.append(
-                project_summary(proj, user.role_id, list(session_user.permissions))
-            )
-    else:
-        memberships = list(
-            session.scalars(
-                select(ProjectMember).where(ProjectMember.user_id == user.user_id)
-            ).all()
-        )
-        if memberships:
-            role_map = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
-            proj_map = {
-                p.project_id: p
-                for p in session.scalars(
-                    select(Project)
-                    .where(Project.project_id.in_([m.project_id for m in memberships]))
-                    .order_by(Project.project_id.asc())
-                ).all()
-            }
-            for m in sorted(memberships, key=lambda item: item.project_id):
-                proj = proj_map.get(m.project_id)
-                proj_role = role_map.get(m.role_id)
-                if proj is None or proj_role is None or not proj_role.enabled:
-                    continue
-                effective_perms = compute_effective_project_permissions(
-                    session_user.permissions,
-                    _parse_permissions(proj_role.permissions_json),
-                )
-                if not effective_perms:
-                    continue
-                authorized_projects.append(
-                    project_summary(proj, proj_role.role_id, effective_perms)
-                )
-
-    return session_user, authorized_projects
 
 
 def logout_session(
@@ -663,9 +686,8 @@ def logout_session(
 ) -> LogoutData:
     """Revoke the current session immediately so the JWT can no longer be used."""
     ts = _utc_now(now)
-    current = resolve_authenticated_session(engine, settings, token, now=ts)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    current = resolve_authenticated_session(engine, settings, token, now=ts, view="platform")
+    with database_session(engine) as session:
         session.execute(
             update(AuthSession)
             .where(

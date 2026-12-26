@@ -66,10 +66,20 @@ def make_card(warehouse):
     return client, base, event, factory
 
 
-def test_exact_confirmation_and_replay(card, monkeypatch):
+@pytest.mark.parametrize(("dialect", "source"), [("Doris", "doris_ai"), ("Presto", "presto-emr")])
+def test_exact_confirmation_and_replay(card, monkeypatch, dialect, source):
+    """#61, #70. The confirmed dialect controls routing, independent of the project default."""
     client, base, event, factory = card
     url = base + "/execute-query"
     summary = event["plan_summary"]
+    sql = event["sql"]
+    if dialect != summary["dialect"]:
+        edited = data(
+            client.post(base + "/revalidate-sql", json=dict(sql=event["sql"], dialect=dialect))
+        )
+        summary = edited["plan_summary"]
+        sql = edited["normalized_sql"]
+    assert summary["dialect"] == dialect
     assert summary["filters"] and summary["time_filters"]
     body = dict(version=summary["version"], sha256=summary["sha256"])
     assert client.post(url, json=body).status_code == 412
@@ -92,8 +102,8 @@ def test_exact_confirmation_and_replay(card, monkeypatch):
     calls = []
 
     def submit(**kw):
-        assert kw["agent_key"] == key and kw["sql"] == event["sql"]
-        assert kw["data_source"] == "doris_ai"
+        assert kw["agent_key"] == key and kw["sql"] == sql
+        assert kw["data_source"] == source
         with factory() as db:
             assert db.scalar(select(AuthAuditLog).where(AuthAuditLog.action == "query_submit"))
         calls.append(1)
@@ -116,6 +126,17 @@ def test_exact_confirmation_and_replay(card, monkeypatch):
     assert len(calls) == 1 and result["status"] == "completed" and result["row_count"] == 4
     assert data(client.get(base + "/queries"))["executions"] == [result]
     assert key not in str(result) and "1234" not in str(result.get("query_key", ""))
+    # #66. Replays and worker transitions keep one audit trail for the original request.
+    with factory() as db:
+        row = db.get(Execution, result["query_exec_id"])
+        audits = db.scalars(select(AuthAuditLog).where(AuthAuditLog.target_id == row.query_exec_id))
+        actions = []
+        for entry in audits:
+            assert entry.request_id == row.origin_request_id
+            assert entry.actor_user_id == row.user_id
+            assert entry.project_id == row.project_id and entry.release_id == row.release_id
+            actions.append(entry.action)
+        assert sorted(actions) == ["query_complete", "query_confirm", "query_submit"]
 
 
 def test_edit_losing_android_revokes_old_confirmation(card):
@@ -143,6 +164,35 @@ def _confirm(card):
     data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
     payload = dict(version=summary["version"], sha256=summary["sha256"])
     return data(client.post(base + "/execute-query", json=payload))
+
+
+def test_exact_replays_survive_history_and_only_unresolved_attempts_block_new_versions(card):
+    from semantica_agent.modules.query.execution import Execution
+
+    client, base, event, factory = card
+    url = base + "/execute-query"
+    key = _confirm(card)["query_exec_id"]
+    for terminal in ("completed", "failed"):
+        old = data(client.get(base + "/queries"))["plan"]["plan_summary"]
+        replay = dict(version=old["version"], sha256=old["sha256"])
+        with factory.begin() as db:
+            db.get(Execution, key).status = terminal
+        assert data(client.post(url, json=replay))["query_exec_id"] == key
+        query = dict(sql=event["sql"], dialect="Doris")
+        live = data(client.post(base + "/revalidate-sql", json=query))["plan_summary"]
+        fresh = dict(version=live["version"], sha256=live["sha256"])
+        assert client.post(url, json=replay).status_code == 409
+        for status in ("queued", "submitting", "polling", "unknown", terminal):
+            with factory.begin() as db:
+                db.get(Execution, key).status = status
+            result = client.post(url, json=fresh)
+            if status == terminal:
+                next_key = data(result)["query_exec_id"]
+                assert next_key != key
+                key = next_key
+            else:
+                expected = "QUERY_SUBMIT_UNKNOWN" if status == "unknown" else "QUERY_IN_PROGRESS"
+                assert result.status_code == 409 and result.json()["code"] == expected
 
 
 @pytest.mark.parametrize(
@@ -217,28 +267,52 @@ def test_after_confirmation_changes_stop_before_gateway(card, monkeypatch, chang
 
 def test_confirmation_audit_is_atomic_and_expired_plan_cannot_be_claimed(card, monkeypatch):
     from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.iam.models import AuthAuditLog
     from semantica_agent.modules.jobs.models import BackgroundJob
-    from semantica_agent.modules.query import execution
+    from semantica_agent.modules.query import execution, plans
 
     client, base, event, factory = card
 
-    def deny(*a, **kw):
-        raise AppError(status_code=503, code="AUDIT", message="不可写")
+    summary = event["plan_summary"]
+    data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+    payload = dict(version=summary["version"], sha256=summary["sha256"])
+    record = execution._record_audit
 
-    with monkeypatch.context() as scope:
-        scope.setattr(execution, "_record_audit", deny)
-        summary = event["plan_summary"]
-        data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
-        payload = dict(version=summary["version"], sha256=summary["sha256"])
-        assert client.post(base + "/execute-query", json=payload).status_code == 503
-    with factory.begin() as db:
-        assert not db.scalar(select(execution.Execution))
-        assert not db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "query.execute"))
-        plan = db.scalar(
-            select(execution.QueryPlan).where(execution.QueryPlan.chat_session.is_not(None))
-        )
-        plan.validation = dict(plan.validation, expires_at=1)
-    assert client.post(base + "/execute-query", json=payload).status_code == 409
+    def no_confirmation():
+        with factory() as db:
+            assert not db.scalar(select(execution.Execution))
+            assert not db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "query.execute"))
+            assert not db.scalar(select(AuthAuditLog).where(AuthAuditLog.action == "query_confirm"))
+
+    for stage in ("before", "inserted", "flushed"):
+
+        def deny(db, stage=stage, **kw):
+            if stage != "before":
+                record(db, **kw)
+            if stage == "flushed":
+                db.flush()
+            raise AppError(status_code=503, code="AUDIT", message="不可写")
+
+        with monkeypatch.context() as scope:
+            scope.setattr(execution, "_record_audit", deny)
+            assert client.post(base + "/execute-query", json=payload).status_code == 503
+        no_confirmation()
+
+    now = plans._utc_now().replace(microsecond=0)
+    monkeypatch.setattr(plans, "_utc_now", lambda: now)
+    cutoff = int(now.timestamp())
+    for expiry in (1, cutoff - 1, cutoff, cutoff + 1):
+        with factory.begin() as db:
+            plan = db.scalar(
+                select(execution.QueryPlan).where(execution.QueryPlan.chat_session.is_not(None))
+            )
+            plan.validation = dict(plan.validation, expires_at=expiry)
+        reply = client.post(base + "/execute-query", json=payload)
+        if expiry > cutoff:
+            assert data(reply)["status"] == "queued"
+        else:
+            assert reply.status_code == 409 and reply.json()["code"] == "QUERY_PLAN_STALE"
+            no_confirmation()
     assert client.get(base + "/queries?project_id=other").status_code == 404
 
 

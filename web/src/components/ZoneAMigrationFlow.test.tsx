@@ -1,39 +1,51 @@
+import { projectFixture } from '../test/projectFixtures';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { components } from '../api/schema.generated';
+import { jsonResponse, okResponse } from '../test/httpFixtures';
 import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
 
-type ProjectItem = components['schemas']['ProjectItem'];
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-const KB_PROJECT: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_kb',
-  name: '纯知识乙',
-  description: '',
-  type: 'knowledge_only',
-  status: 'active',
-  b_table_count: 0,
+const KB_PROJECT = projectFixture({
+  project_id: 'proj_kb', name: '纯知识乙', type: 'knowledge_only',
   default_dialect: null,
-  dtb_pull_configured: false,
-  git_repo_url: '',
-  members_version: 1,
-  provision_state: { postgresql: 'done' },
-  created_at_utc: '2026-12-14T10:00:00Z',
-  updated_at_utc: '2026-12-14T10:00:00Z',
-};
+}, '2026-12-14T10:00:00Z');
 
 describe('ZoneAMigrationFlow', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it.each([undefined, [], ['one']].flatMap(questions =>
+    [false, true].map(notice => ({ questions, notice })),
+  ))('keeps review notices separate from business questions for $questions / $notice', async ({ questions, notice }) => {
+    const doc = { project_id: 'proj_kb', doc_id: 'd', folder_path: '', filename: '订单.md', migration_status: 'verify_warning' };
+    const version = { version_id: 'v', version_number: 1, migration_status: 'verify_warning', content_sha256: 'a'.repeat(64) };
+    const detail = {
+      ...doc, active_version: version, versions: [version], sections: [], mentions: [], verification_diffs: [],
+      latest_task: { task_id: 't', doc_id: 'd', version_id: 'v', project_id: doc.project_id,
+        stage: 'verify_warning', status: 'verify_warning' },
+      lines: [{ line_no: 1, text: '订单范围' }, { line_no: 2, text: '排除测试订单' }],
+      business_questions: questions?.map(() => ({
+        question: '应排除测试订单吗？', impact: '影响数量', first: '订单范围', second: '排除测试订单', start_line: 1, end_line: 2,
+      })),
+      review_notices: notice ? [{ message: '已定位详情文档', start_line: 1 }] : [],
+    };
+    vi.stubGlobal('fetch', async (url: string) => jsonResponse({ code: 'OK', data: url.includes('/tree?')
+      ? { project_id: 'proj_kb', folders: [], items: [doc], status_counts: { all: 1 } } : detail }));
+    const user = userEvent.setup();
+    render(<ZoneADocumentsPanel project={KB_PROJECT} />);
+    const tab = await screen.findByTestId('tab-doc-candidates');
+    expect(tab.textContent?.includes('业务问题')).toBe(Boolean(questions?.length));
+    await user.click(tab);
+    const panel = screen.getByTestId('zone-a-candidates-panel');
+    expect(panel.textContent?.includes('已定位详情文档')).toBe(notice);
+    expect(panel.textContent?.includes('应排除测试订单吗？')).toBe(Boolean(questions?.length));
+    expect(panel).toHaveTextContent(questions ? '仍有未解决的核验问题' : '本次核验未区分业务问题和技术问题');
+    if (notice) {
+      await user.click(screen.getByRole('button', { name: '定位原文 L1' }));
+      expect(await screen.findByTestId('doc-line-1')).toHaveAttribute('data-highlighted', 'true');
+    }
   });
 
   it.each(['verify_warning', 'awaiting_restage', 'failed', 'verifying'])(
@@ -46,6 +58,7 @@ describe('ZoneAMigrationFlow', () => {
         stage === 'failed' ? 'failed' :
         stage === 'verify_warning' ? 'verify_warning' : 'migrating';
       const baseline = initialStage === 'verify_warning' ? 'ver_1' : null;
+      const retryTask = `retry_${initialStage}`;
 
       const treePayload = () => ({
         project_id: 'proj_kb',
@@ -83,6 +96,17 @@ describe('ZoneAMigrationFlow', () => {
         total_pages: 1,
       });
 
+      const taskVersion = () => ({
+        version_id: 'ver_2',
+        version_number: 2,
+        content_sha256: 'a'.repeat(64),
+        file_format: 'markdown',
+        file_size_bytes: 120,
+        parser_version: 'zone_a_parser_v2',
+        migration_status: taskStatus,
+        created_at_utc: '2026-12-14T10:05:00Z',
+      });
+
       const detailPayload = () => ({
         doc_id: 'doc_1',
         project_id: 'proj_kb',
@@ -93,28 +117,8 @@ describe('ZoneAMigrationFlow', () => {
         is_deprecated: deprecated,
         is_frozen: false,
         published_version_id: taskStatus === 'synced' ? 'ver_2' : baseline,
-        active_version: {
-          version_id: 'ver_2',
-          version_number: 2,
-          content_sha256: 'a'.repeat(64),
-          file_format: 'markdown',
-          file_size_bytes: 120,
-          parser_version: 'zone_a_parser_v2',
-          migration_status: taskStatus,
-          created_at_utc: '2026-12-14T10:05:00Z',
-        },
-        versions: [
-          {
-            version_id: 'ver_2',
-            version_number: 2,
-            content_sha256: 'a'.repeat(64),
-            file_format: 'markdown',
-            file_size_bytes: 120,
-            parser_version: 'zone_a_parser_v2',
-            migration_status: taskStatus,
-            created_at_utc: '2026-12-14T10:05:00Z',
-          },
-        ],
+        active_version: taskVersion(),
+        versions: [taskVersion()],
         sections: [{ section_id: 'sec_1', title: '出票规范', level: 1, start_line: 1, end_line: 3, occurrence: 1 }],
         lines: [
           { line_no: 1, text: '# 出票规范', section_id: 'sec_1' },
@@ -213,43 +217,25 @@ describe('ZoneAMigrationFlow', () => {
           const page = Number(new URL(url, 'https://local.test').searchParams.get('page'));
           if (page === 2) stage = 'staged_candidate';
           const item = detailPayload().latest_task;
-          return jsonResponse({
-            code: 'OK', message: 'ok', request_id: 'rp',
-            data: { page, total_pages: 2, items: page === 2 ? [item] : [{ ...item, task_id: 'other' }] },
-          });
+          return okResponse('rp', { page, total_pages: 2, items: page === 2 ? [item] : [{ ...item, task_id: 'other' }] }, 'ok');
         }
         if (url.includes('/zone-a/tree')) {
-          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r1', data: treePayload() });
+          return okResponse('r1', treePayload());
         }
         if (url.includes('/zone-a/documents/doc_1/flags') && method === 'PATCH') {
           deprecated = !deprecated;
-          return jsonResponse({
-            code: 'OK',
-            message: 'updated',
-            request_id: 'r2',
-            data: treePayload().items[0],
-          });
+          return okResponse('r2', treePayload().items[0], 'updated');
         }
         if (url.includes('/zone-a/documents/doc_1')) {
-          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r3', data: detailPayload() });
+          return okResponse('r3', detailPayload());
         }
         if (url.includes('/migration-tasks/tsk_2/retry') && method === 'POST') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'retried',
-            request_id: 'r4',
-            data: { ...detailPayload().latest_task, task_id: 'tsk_retry', status: 'pending' },
-          });
+          return okResponse('r4', { ...detailPayload().latest_task, task_id: retryTask, status: 'pending' }, 'retried');
         }
-        if (url.includes(initialStage === 'awaiting_restage' ? '/migration-tasks/tsk_2/run' : '/migration-tasks/tsk_retry/run') && method === 'POST') {
+        if (url.includes('/migration-tasks/') && url.endsWith('/run') && method === 'POST') {
           taskStatus = 'migrating';
           stage = 'staged_candidate';
-          return jsonResponse({
-            code: 'OK',
-            message: 'executed',
-            request_id: 'r5',
-            data: detailPayload().latest_task,
-          });
+          return okResponse('r5', detailPayload().latest_task, 'executed');
         }
         if (url.endsWith('/proj_kb/zone-a/migration-tasks/tsk_2/confirm') && method === 'POST') {
           if (!imported) {
@@ -257,7 +243,7 @@ describe('ZoneAMigrationFlow', () => {
           }
           taskStatus = 'synced';
           stage = 'import_confirmed';
-          return jsonResponse({ code: 'OK', message: 'confirmed', request_id: 'r7', data: detailPayload().latest_task });
+          return okResponse('r7', detailPayload().latest_task, 'confirmed');
         }
         return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
       });
@@ -333,6 +319,11 @@ describe('ZoneAMigrationFlow', () => {
         await user.click(screen.getByTestId('btn-retry-migration'));
       }
       const confirm = await screen.findByRole('button', { name: '核对导入清单' });
+      const runs = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/run'));
+      const expectedTask = initialStage === 'awaiting_restage' ? 'tsk_2' : retryTask;
+      expect(runs.map(([url]) => String(url).split('/migration-tasks/')[1])).toEqual(
+        initialStage === 'verifying' ? [] : [`${expectedTask}/run`],
+      );
       expect(screen.getByTestId('doc-detail-migration-status')).toHaveTextContent('待核对导入');
       rerender(<ZoneADocumentsPanel project={{ ...KB_PROJECT, status: 'archived' }} />);
       expect(confirm).toBeDisabled();

@@ -50,7 +50,7 @@ def _draft(db, job, project, feedback, rev, result):
         )
     ):
         raise stale()
-    actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
+    actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id)
     prepared, _, manifest, _ = _validate_and_prepare_files(
         session=db, project=project, actor=actor, file_inputs=draft.files
     )

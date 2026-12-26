@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiRequest, type ApiRequestOptions, type ApiResult } from './apiClient';
 
 export type WebBuildMeta = components['schemas']['WebBuildMeta'];
 export type VersionData = components['schemas']['VersionData'];
@@ -101,76 +101,54 @@ export function fetchSystemReadiness(signal?: AbortSignal): Promise<ApiResult<Re
   return apiRequest<ReadinessData>('/api/v1/system/readiness', { signal });
 }
 
-export interface ListSystemEventsParams {
+export type RequestOptions = Pick<ApiRequestOptions, 'signal' | 'onUnauthorized'>;
+export interface SystemReadOptions extends RequestOptions {
   projectId?: string | null;
-  category?: EventCategory | '';
-  search?: string;
-  page?: number;
-  pageSize?: number;
-  signal?: AbortSignal;
-  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
-export function fetchSystemEvents(
-  params: ListSystemEventsParams = {},
-): Promise<ApiResult<PaginatedSystemEvents>> {
-  const qs = new URLSearchParams();
-  if (params.projectId) {
-    qs.set('project_id', params.projectId);
-  }
-  if (params.category) {
-    qs.set('category', params.category);
-  }
-  if (params.search?.trim()) {
-    qs.set('search', params.search.trim());
-  }
-  qs.set('page', String(params.page ?? 1));
-  qs.set('page_size', String(params.pageSize ?? 10));
+export interface SystemPageOptions extends SystemReadOptions {
+  page?: number;
+  pageSize?: number;
+}
 
-  const headers: Record<string, string> = {};
-  if (params.projectId) {
-    headers['X-Semantica-Project'] = params.projectId;
-  }
+export interface ListSystemEventsParams extends SystemPageOptions {
+  category?: EventCategory | '';
+  search?: string;
+}
 
-  return apiRequest<PaginatedSystemEvents>(`/api/v1/system/events?${qs.toString()}`, {
-    headers,
-    signal: params.signal,
-    onUnauthorized: params.onUnauthorized,
+// The project in the query and header always comes from a single selection.
+export function readSystem<T>(
+  path: 'jobs' | 'events' | `jobs/${string}` | `events/${string}`,
+  { projectId, signal, onUnauthorized }: SystemReadOptions,
+  params: Partial<Record<'page' | 'page_size' | 'category' | 'search' | 'state', string>> = {},
+) {
+  const query = new URLSearchParams();
+  if (projectId) query.set('project_id', projectId);
+  for (const [key, value] of Object.entries(params)) {
+    if (value) query.set(key, value);
+  }
+  const suffix = query.toString();
+  return apiRequest<T>(`/api/v1/system/${path}${suffix ? '?' + suffix : ''}`, {
+    headers: projectId ? { 'X-Semantica-Project': projectId } : {},
+    signal,
+    onUnauthorized,
   });
 }
 
-export function fetchSystemEventDetail(
-  eventId: string,
-  options: {
-    projectId?: string | null;
-    signal?: AbortSignal;
-    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
-  } = {},
-): Promise<ApiResult<SystemEventItem>> {
-  const qs = new URLSearchParams();
-  const headers: Record<string, string> = {};
-  if (options.projectId) {
-    qs.set('project_id', options.projectId);
-    headers['X-Semantica-Project'] = options.projectId;
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiRequest<SystemEventItem>(
-    `/api/v1/system/events/${encodeURIComponent(eventId)}${suffix}`,
-    {
-      headers,
-      signal: options.signal,
-      onUnauthorized: options.onUnauthorized,
-    },
-  );
+export function fetchSystemEvents(params: ListSystemEventsParams = {}) {
+  return readSystem<PaginatedSystemEvents>('events', params, {
+    category: params.category,
+    search: params.search?.trim(),
+    page: String(params.page ?? 1),
+    page_size: String(params.pageSize ?? 10),
+  });
 }
 
-export function createSystemEvent(
-  payload: CreateSystemEventInput,
-  options: {
-    signal?: AbortSignal;
-    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
-  } = {},
-): Promise<ApiResult<SystemEventItem>> {
+export function fetchSystemEventDetail(eventId: string, options: SystemReadOptions = {}) {
+  return readSystem<SystemEventItem>(`events/${encodeURIComponent(eventId)}`, options);
+}
+
+export function createSystemEvent(payload: CreateSystemEventInput, options: RequestOptions = {}) {
   return apiRequest<SystemEventItem>('/api/v1/system/events', {
     method: 'POST',
     body: payload,

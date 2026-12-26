@@ -10,6 +10,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from starlette.datastructures import MutableHeaders
 
+from .envelope import ApiEnvelope, make_envelope
 from .observations import Observation
 
 current_request_id: ContextVar[str | None] = ContextVar("current_request_id", default=None)
@@ -58,6 +59,17 @@ def get_trace_id(request: Request) -> str | None:
     return trace_id
 
 
+def reply[T](request: Request, data: T, message: str = "success") -> ApiEnvelope[T]:
+    """Use the same correlation IDs on the success envelope and response headers."""
+    return make_envelope(
+        code="OK",
+        message=message,
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
 def resolve_project_scope(request: Request, query_project_id: str | None) -> str | None:
     """Resolve optional project scope and reject conflicting query vs X-Semantica-Project header."""
     from semantica_agent.core.errors import AppError
@@ -92,18 +104,12 @@ def extract_bearer_token(request: Request) -> str:
 
     auth_header = request.headers.get("Authorization")
     if not auth_header:
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is required",
-        )
+        raise AppError.unauthorized("AUTH_TOKEN_EXPIRED", "Authentication token is required")
     scheme, _, token = auth_header.strip().partition(" ")
     cleaned_token = token.strip()
     if scheme.lower() != "bearer" or not cleaned_token:
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
+        raise AppError.unauthorized(
+            "AUTH_TOKEN_EXPIRED", "Authentication token is invalid or expired"
         )
     return cleaned_token
 

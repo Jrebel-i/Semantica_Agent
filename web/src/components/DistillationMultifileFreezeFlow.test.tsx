@@ -1,3 +1,4 @@
+import { projectFixture } from '../test/projectFixtures';
 import preview from '../test/adp-preview.json';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -6,42 +7,17 @@ import type {
   DistillationProposalDetail,
   DistillationRevisionDetail,
 } from '../lib/distillationApi';
-import type { ProjectItem } from '../lib/projectsApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 
-const WAREHOUSE_PROJECT: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_air',
-  name: '航旅数仓',
-  type: 'warehouse',
-  description: 'Air semantic',
-  status: 'active',
-  b_table_count: 2,
-  default_dialect: 'Doris',
-  dtb_pull_configured: false,
-  git_repo_url: '',
-  members_version: 1,
-  provision_state: { postgresql: 'done' },
-  created_at_utc: '2026-12-14T10:00:00Z',
-  updated_at_utc: '2026-12-14T10:00:00Z',
-};
+const WAREHOUSE_PROJECT = projectFixture({
+  project_id: 'proj_air', name: '航旅数仓', type: 'warehouse',
+  description: 'Air semantic', b_table_count: 2, default_dialect: 'Doris',
+}, '2026-12-14T10:00:00Z');
 
-const KNOWLEDGE_PROJECT: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_kb',
-  name: '纯知识工程',
-  type: 'knowledge_only',
-  description: 'KB only',
-  status: 'active',
-  b_table_count: 0,
-  default_dialect: null,
-  dtb_pull_configured: false,
-  git_repo_url: '',
-  members_version: 1,
-  provision_state: { postgresql: 'done' },
-  created_at_utc: '2026-12-14T10:00:00Z',
-  updated_at_utc: '2026-12-14T10:00:00Z',
-};
+const KNOWLEDGE_PROJECT = projectFixture({
+  project_id: 'proj_kb', name: '纯知识工程', type: 'knowledge_only',
+  description: 'KB only', default_dialect: null,
+}, '2026-12-14T10:00:00Z');
 
 function makeJsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {

@@ -31,7 +31,7 @@ class ChatShare(Base):
 
 
 def unavailable():
-    return AppError(status_code=404, code="CHAT_SHARE_UNAVAILABLE", message="分享不存在或已失效")
+    return AppError.not_found("CHAT_SHARE_UNAVAILABLE", "分享不存在或已失效")
 
 
 def _source(db, chat, message_id):
@@ -65,11 +65,7 @@ def create(db, chat, payload, settings):
     if not item or not hmac.compare_digest(
         item.preview_digest.encode(), payload.preview_digest.encode()
     ):
-        raise AppError(
-            status_code=409,
-            code="CHAT_SHARE_PREVIEW_STALE",
-            message="分享内容已变化，请重新核对预览",
-        )
+        raise AppError.conflict("CHAT_SHARE_PREVIEW_STALE", "分享内容已变化，请重新核对预览")
     now = _utc_now()
     db.add(
         ChatShare(
@@ -145,7 +141,7 @@ def access(db, actor, key, pid, *, operation: Literal["read", "clone", "revoke"]
         raise unavailable()
     try:
         for uid in {actor.user.user_id, source.owner_user_id}:
-            principal = resolve_job_actor(db, user_id=uid, job_id=key)
+            principal = resolve_job_actor(db, user_id=uid, job_id=key, project_id=source.project_id)
             require_permission(principal, "ask:chat", project_id=source.project_id)
     except AppError:
         raise unavailable() from None
@@ -154,9 +150,5 @@ def access(db, actor, key, pid, *, operation: Literal["read", "clone", "revoke"]
     return _item(share, run), source
 
 
-def copy_summary(item):
-    return SharedSummary(
-        question_summary=item.question_summary,
-        answer_summary=item.answer_summary,
-        release_id=item.release_id,
-    ).model_dump()
+def copy_summary(item: ShareItem):
+    return item.model_dump(include=set(SharedSummary.model_fields))

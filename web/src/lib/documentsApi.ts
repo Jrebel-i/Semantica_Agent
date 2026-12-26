@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiGet, apiRequest, apiWrite, pageQuery, querySuffix, type ApiResult } from './apiClient';
 
 export type ZoneATreeData = components['schemas']['ZoneATreeData'];
 export type ZoneAFolderNode = components['schemas']['ZoneAFolderNode'];
@@ -22,21 +22,14 @@ export async function fetchZoneATree(
   } = {},
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneATreeData>> {
-  const qs = new URLSearchParams();
-  if (params.folderPath) {
-    qs.set('folder_path', params.folderPath);
-  }
-  if (params.status && params.status !== 'ALL') {
-    qs.set('status', params.status);
-  }
-  if (params.search && params.search.trim()) {
-    qs.set('search', params.search.trim());
-  }
-  qs.set('page', String(params.page ?? 1));
-  qs.set('page_size', String(params.pageSize ?? 6));
-  return apiRequest<ZoneATreeData>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/tree?${qs.toString()}`,
-    { method: 'GET', signal },
+  const suffix = pageQuery(params, 6, {
+    folder_path: params.folderPath,
+    status: params.status === 'ALL' ? undefined : params.status,
+    search: params.search?.trim(),
+  });
+  return apiGet<ZoneATreeData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/tree${suffix}`,
+    signal,
   );
 }
 
@@ -44,12 +37,10 @@ export async function createZoneAFolder(
   projectId: string,
   folderPath: string,
 ): Promise<ApiResult<ZoneAFolderNode>> {
-  return apiRequest<ZoneAFolderNode>(
+  return apiWrite<ZoneAFolderNode>(
+    'POST',
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/folders`,
-    {
-      method: 'POST',
-      body: { folder_path: folderPath },
-    },
+    { folder_path: folderPath },
   );
 }
 
@@ -63,12 +54,10 @@ export async function uploadZoneADocuments(
   for (const f of files) {
     form.append('files', f);
   }
-  return apiRequest<ZoneABatchUploadData>(
+  return apiWrite<ZoneABatchUploadData>(
+    'POST',
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/documents`,
-    {
-      method: 'POST',
-      body: form,
-    },
+    form,
   );
 }
 
@@ -82,21 +71,15 @@ export async function fetchZoneADocumentDetail(
   } = {},
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneADocumentDetailData>> {
-  const qs = new URLSearchParams();
-  if (params.versionId) {
-    qs.set('version_id', params.versionId);
-  }
-  if (params.sectionId) {
-    qs.set('section_id', params.sectionId);
-  }
-  if (params.range) {
-    qs.set('start_line', String(params.range.start_line));
-    qs.set('end_line', String(params.range.end_line));
-  }
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiRequest<ZoneADocumentDetailData>(
+  const suffix = querySuffix({
+    version_id: params.versionId,
+    section_id: params.sectionId,
+    start_line: params.range ? String(params.range.start_line) : undefined,
+    end_line: params.range ? String(params.range.end_line) : undefined,
+  });
+  return apiGet<ZoneADocumentDetailData>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/documents/${encodeURIComponent(docId)}${suffix}`,
-    { method: 'GET', signal },
+    signal,
   );
 }
 
@@ -105,18 +88,10 @@ export async function fetchZoneAMigrationTasks(
   params: { docId?: string; status?: string; page?: number; pageSize?: number } = {},
   signal?: AbortSignal,
 ): Promise<ApiResult<PaginatedZoneATasks>> {
-  const qs = new URLSearchParams();
-  if (params.docId) {
-    qs.set('doc_id', params.docId);
-  }
-  if (params.status) {
-    qs.set('status', params.status);
-  }
-  qs.set('page', String(params.page ?? 1));
-  qs.set('page_size', String(params.pageSize ?? 10));
-  return apiRequest<PaginatedZoneATasks>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks?${qs.toString()}`,
-    { method: 'GET', signal },
+  const suffix = pageQuery(params, 10, { doc_id: params.docId, status: params.status });
+  return apiGet<PaginatedZoneATasks>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks${suffix}`,
+    signal,
   );
 }
 

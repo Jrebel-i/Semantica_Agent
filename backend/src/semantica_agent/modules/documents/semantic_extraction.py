@@ -1,5 +1,5 @@
-import json
 import re
+from bisect import bisect_right
 from decimal import Decimal
 from hashlib import sha256
 from typing import Annotated, Literal, Self
@@ -17,7 +17,7 @@ from semantica_agent.semantic_audit.grounding import (
     structured_defects,
 )
 
-from .migrator import _normalize_anchor
+from .migrator import _migration_digest, _normalize_anchor
 from .review import _PHYSICAL_CHECK
 from .statements import NARRATIVE_TYPES, STATEMENT_ROLES, TRIAGE_BY_ROLE, validate_statement_route
 
@@ -95,9 +95,7 @@ class Stage1Mention(Range):
             "triage_category",
             "summary_claim",
         )
-        return sha256(
-            json.dumps({k: data[k] for k in keys}, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        return _migration_digest({k: data[k] for k in keys})
 
 
 class Stage1Candidate(Range):
@@ -158,8 +156,11 @@ class Stage1ExtractResponse(Record):
 
     def subset(self, spans):
         ids = {s.source_id for s in spans}
+        single = spans[0] if isinstance(spans, (list, tuple)) and len(spans) == 1 else None
 
         def included(item):
+            if single is not None:
+                return _contains(single, item)
             return any(_contains(s, item) for s in spans)
 
         return Stage1ExtractResponse(
@@ -174,15 +175,54 @@ class Stage1ExtractResponse(Record):
             ],
         )
 
-    def unresolved_index(self):
-        result = {}
+    def by_source(self, spans):
+        """Project each disjoint span like subset([span]), preserving record order."""
+        if len(spans) < 2:
+            return {s.source_id: self.subset([s]) for s in spans}
+        ordered = _validate_ownership(spans)
+        starts = [(s.start_line, s.start_offset or 0) for s in ordered]
+        rows = {s.source_id: {k: [] for k in type(self).model_fields} for s in spans}
+
+        def locate(line, offset=None):
+            pos = bisect_right(starts, (line, offset or 0))
+            return ordered[pos - 1] if pos else None
+
+        for field in ("mentions", "candidates", "source_coverage"):
+            for item in getattr(self, field):
+                span = locate(item.start_line, item.start_offset)
+                if span is None or not _contains(span, item):
+                    continue
+                if field != "source_coverage" or item.source_id == span.source_id:
+                    rows[span.source_id][field].append(item)
         for item in self.unresolved_items:
-            digest = sha256(item.model_dump_json().encode()).hexdigest()
-            key = item._item_id or digest
-            ordinal = 0
-            while key in result:
-                ordinal += 1
-                key = f"{digest}:{ordinal}"
+            if item.source_id in rows:
+                rows[item.source_id]["unresolved_items"].append(item)
+        for q in self.business_questions:
+            span = locate(q.left_line)
+            if (
+                span
+                and span.contains(q.left_line, q.left_line)
+                and span.contains(q.right_line, q.right_line)
+            ):
+                rows[span.source_id]["business_questions"].append(q)
+        return {key: Stage1ExtractResponse(**data) for key, data in rows.items()}
+
+    def unresolved_index(self):
+        result, ordinals, digests = {}, {}, {}
+        for item in self.unresolved_items:
+            key = item._item_id
+            if not key or key in result:
+                fields = item.source_id, item.reason
+                if fields not in digests:
+                    digests[fields] = sha256(item.model_dump_json().encode()).hexdigest()
+                digest = digests[fields]
+                key = key or digest
+                if key in result:
+                    ordinal = ordinals.get(digest, 0)
+                    while key in result:
+                        ordinal += 1
+                        key = f"{digest}:{ordinal}"
+                    ordinals[digest] = ordinal
             result[key] = item
         return result
 
@@ -226,64 +266,52 @@ class Stage1ExtractResponse(Record):
         )
 
     def merge(self, patch):
-        _validate_ownership(self.source_coverage + patch.source_coverage)
-        if (
-            len({m.mention_id for m in patch.mentions}) != len(patch.mentions)
-            or len({c.candidate_id for c in patch.candidates}) != len(patch.candidates)
-            or len({q.question_id for q in patch.business_questions})
-            != len(patch.business_questions)
-        ):
-            raise ValueError("候选或提及编号重复")
+        return self.merge_many((patch,))
 
-        def rekey(prefix, existing, incoming):
-            taken = set(existing) | set(incoming)
-            mapping = {}
+    def merge_many(self, patches):
+        patches = tuple(patches)
+        if not patches:
+            return self
+        _validate_ownership(self.source_coverage + [r for p in patches for r in p.source_coverage])
+
+        def namespace(collection, field, prefix, *, coverage=None):
+            result = list(getattr(self, collection))
+            used = {getattr(row, field) for row in result}
             idx = 1
-            for raw in incoming:
-                if raw not in existing:
-                    mapping[raw] = raw
-                    continue
-                while f"{prefix}{idx}" in taken:
-                    idx += 1
-                key = f"{prefix}{idx}"
-                taken.add(key)
-                mapping[raw] = key
-            return mapping
+            for patch in patches:
+                rows = getattr(patch, collection)
+                # Reserve the entire current patch, never IDs from a later patch.
+                reserved = {getattr(row, field) for row in rows}
+                if len(reserved) != len(rows):
+                    raise ValueError("候选或提及编号重复")
+                renamed = {}
+                for row in rows:
+                    key = getattr(row, field)
+                    if key in used:
+                        while f"{prefix}{idx}" in used or f"{prefix}{idx}" in reserved:
+                            idx += 1
+                        renamed[key] = f"{prefix}{idx}"
+                        key = renamed[key]
+                        idx += 1
+                        result.append(row.model_copy(update={field: key}))
+                    else:
+                        result.append(row.model_copy())
+                    used.add(key)
+                if coverage is not None:
+                    for row in patch.source_coverage:
+                        ids = [renamed.get(m, m) for m in row.mention_ids]
+                        coverage.append(row.model_copy(update={"mention_ids": ids}))
+            return result
 
-        m_map = rekey(
-            "rm", {m.mention_id for m in self.mentions}, [m.mention_id for m in patch.mentions]
-        )
-        c_map = rekey(
-            "rc",
-            {c.candidate_id for c in self.candidates},
-            [c.candidate_id for c in patch.candidates],
-        )
-        q_map = rekey(
-            "rq",
-            {q.question_id for q in self.business_questions},
-            [q.question_id for q in patch.business_questions],
-        )
+        coverage = list(self.source_coverage)
+        mentions = namespace("mentions", "mention_id", "rm", coverage=coverage)
         return Stage1ExtractResponse(
-            mentions=self.mentions
-            + [m.model_copy(update=dict(mention_id=m_map[m.mention_id])) for m in patch.mentions],
-            candidates=self.candidates
-            + [
-                c.model_copy(update=dict(candidate_id=c_map[c.candidate_id]))
-                for c in patch.candidates
-            ],
-            source_coverage=self.source_coverage
-            + [
-                r.model_copy(
-                    update=dict(mention_ids=[m_map.get(mid, mid) for mid in r.mention_ids])
-                )
-                for r in patch.source_coverage
-            ],
-            unresolved_items=self.unresolved_items + patch.unresolved_items,
-            business_questions=self.business_questions
-            + [
-                q.model_copy(update=dict(question_id=q_map[q.question_id]))
-                for q in patch.business_questions
-            ],
+            mentions=mentions,
+            candidates=namespace("candidates", "candidate_id", "rc"),
+            business_questions=namespace("business_questions", "question_id", "rq"),
+            unresolved_items=self.unresolved_items
+            + [u for p in patches for u in p.unresolved_items],
+            source_coverage=coverage,
         )
 
     def validate_sources(self, spans, *, question_spans=None):
@@ -461,6 +489,7 @@ def _validate_ownership(spans):
             )
         ):
             raise ValueError("来源范围重叠")
+    return ordered
 
 
 def _contains(span, item):
@@ -670,11 +699,13 @@ def _owner(item, spans):
 
 
 def _anchor(item, span):
-    local = item.model_dump()
-    local["start_line"] -= span.start_line - 1
-    local["end_line"] -= span.start_line - 1
+    offset = span.start_line - 1
     *_, errors = _normalize_anchor(
-        local,
+        dict(
+            section_id=item.section_id,
+            start_line=item.start_line - offset,
+            end_line=item.end_line - offset,
+        ),
         lines=span.lines,
         valid_section_ids={span.section_id},
         default_section_id=span.section_id,
@@ -1018,13 +1049,23 @@ def trace_defects(inventory, vote, claims, *, evidence_by_id=None, role=None, le
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
             elif not literal and _condition_omitted(original, local_text, related_text, linked):
                 yield defect("CONDITION_OMISSION", quote=o.source_span)
-        if not _literals(src, legacy=legacy) <= _literals(text, legacy=legacy) or any(
-            (
-                re.search(rf"(?:{op})(?=\s*[+-]?\d)", src)
-                or re.search(rf"[\w)]\s*(?:{op})\s*\w", src)
+        # A placeholder cannot satisfy an obligation even if the model voted COVERED.
+        redacted_only = (
+            not legacy
+            and REDACTED_MAPPING in local_text
+            and not local_text.replace(REDACTED_MAPPING, "").strip()
+        )
+        if (
+            redacted_only
+            or not _literals(src, legacy=legacy) <= _literals(text, legacy=legacy)
+            or any(
+                (
+                    re.search(rf"(?:{op})(?=\s*[+-]?\d)", src)
+                    or re.search(rf"[\w)]\s*(?:{op})\s*\w", src)
+                )
+                and not re.search(pattern, text, re.I)
+                for op, pattern in _COMPARISONS
             )
-            and not re.search(pattern, text, re.I)
-            for op, pattern in _COMPARISONS
         ):
             yield defect("MISSING_OBLIGATION", quote=o.source_span)
         intervals = {

@@ -47,10 +47,7 @@ def scrub_secrets_from_text(text: str | None, *secrets: str | None) -> str | Non
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
-    if isinstance(exc, TimeoutError):
-        return True
-    reason = getattr(exc, "reason", None)
-    return isinstance(reason, TimeoutError)
+    return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
 
 
 def _elapsed_ms(start: float) -> int:
@@ -82,6 +79,18 @@ class RunnerVerificationResult:
     protocol_capabilities: dict[str, Any]
     latency_ms: int | None = None
     diagnostic: str | None = None
+
+
+def _failed_runner(diagnostic, latency_ms=None, *, status="failed") -> RunnerVerificationResult:
+    return RunnerVerificationResult(
+        ok=False,
+        status=status,
+        startup_ok=False,
+        handshake_ok=False,
+        protocol_capabilities={},
+        latency_ms=latency_ms,
+        diagnostic=diagnostic,
+    )
 
 
 class AgentRunnerVerifier(Protocol):
@@ -117,14 +126,8 @@ class HttpAgentRunnerVerifier:
         image_digest: str,
     ) -> RunnerVerificationResult:
         if not self._verify_url:
-            return RunnerVerificationResult(
-                ok=False,
-                status="failed",
-                startup_ok=False,
-                handshake_ok=False,
-                protocol_capabilities={},
-                latency_ms=None,
-                diagnostic=("Runner startup and handshake verification endpoint is not configured"),
+            return _failed_runner(
+                "Runner startup and handshake verification endpoint is not configured"
             )
 
         start = time.monotonic()
@@ -155,67 +158,34 @@ class HttpAgentRunnerVerifier:
             diag = scrub_secrets_from_text(
                 str(parsed.get("diagnostic")) if parsed.get("diagnostic") else None
             )
-            if 200 <= status_code < 300 and startup_ok and handshake_ok:
-                return RunnerVerificationResult(
-                    ok=True,
-                    status="ready",
-                    startup_ok=True,
-                    handshake_ok=True,
-                    protocol_capabilities=caps,
-                    latency_ms=elapsed,
-                    diagnostic=diag or "Startup and protocol handshake verified",
-                )
+            ok = 200 <= status_code < 300 and startup_ok and handshake_ok
+            fallback = (
+                "Startup and protocol handshake verified"
+                if ok
+                else f"Runner verification rejected (HTTP {status_code})"
+            )
             return RunnerVerificationResult(
-                ok=False,
-                status="failed",
+                ok=ok,
+                status="ready" if ok else "failed",
                 startup_ok=startup_ok,
                 handshake_ok=handshake_ok,
                 protocol_capabilities=caps,
                 latency_ms=elapsed,
-                diagnostic=diag or f"Runner verification rejected (HTTP {status_code})",
+                diagnostic=diag or fallback,
             )
         except urllib.error.HTTPError as exc:
             err_body = exc.read(1024).decode("utf-8", errors="replace")
             msg = scrub_secrets_from_text(f"HTTP {exc.code}: {err_body or exc.reason}")
-            return RunnerVerificationResult(
-                ok=False,
-                status="failed",
-                startup_ok=False,
-                handshake_ok=False,
-                protocol_capabilities={},
-                latency_ms=_elapsed_ms(start),
-                diagnostic=msg,
-            )
-        except TimeoutError:
-            return RunnerVerificationResult(
-                ok=False,
-                status="unknown",
-                startup_ok=False,
-                handshake_ok=False,
-                protocol_capabilities={},
-                latency_ms=_elapsed_ms(start),
-                diagnostic="Runner startup/handshake verification timed out; readiness unknown",
-            )
+            return _failed_runner(msg, _elapsed_ms(start))
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
             if _is_timeout_error(exc):
-                return RunnerVerificationResult(
-                    ok=False,
+                return _failed_runner(
+                    "Runner startup/handshake verification timed out; readiness unknown",
+                    _elapsed_ms(start),
                     status="unknown",
-                    startup_ok=False,
-                    handshake_ok=False,
-                    protocol_capabilities={},
-                    latency_ms=_elapsed_ms(start),
-                    diagnostic="Runner startup/handshake verification timed out; readiness unknown",
                 )
-            return RunnerVerificationResult(
-                ok=False,
-                status="failed",
-                startup_ok=False,
-                handshake_ok=False,
-                protocol_capabilities={},
-                latency_ms=_elapsed_ms(start),
-                diagnostic=scrub_secrets_from_text(f"Runner verifier error: {exc}"),
-            )
+            msg = scrub_secrets_from_text(f"Runner verifier error: {exc}")
+            return _failed_runner(msg, _elapsed_ms(start))
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,8 +251,6 @@ class HttpLiteLlmModelProber:
             if exc.code in {400, 422}:
                 return "unsupported", msg
             return "error", msg
-        except TimeoutError:
-            return "timeout", "Probe request timed out"
         except (urllib.error.URLError, OSError) as exc:
             if _is_timeout_error(exc):
                 return "timeout", "Probe request timed out"
@@ -299,7 +267,6 @@ class HttpLiteLlmModelProber:
         endpoint = f"{base_url.rstrip('/')}/chat/completions"
         start = time.monotonic()
         diagnostics: list[str] = []
-        timed_out = False
 
         # 1. Vision probe using fixed 1x1 non-sensitive PNG data URL
         vision_payload = {
@@ -316,15 +283,11 @@ class HttpLiteLlmModelProber:
             ],
         }
         v_kind, v_diag = self._call_chat(endpoint=endpoint, api_key=api_key, payload=vision_payload)
+        timed_out = v_kind == "timeout"
         if v_kind == "ok":
             vision_status: CapabilitySupportStatus = "supported"
         elif v_kind == "unsupported":
             vision_status = "unsupported"
-        elif v_kind == "timeout":
-            vision_status = "unknown"
-            timed_out = True
-            if v_diag:
-                diagnostics.append(f"vision={v_diag}")
         else:
             vision_status = "unknown"
             if v_diag:
@@ -332,9 +295,7 @@ class HttpLiteLlmModelProber:
 
         # 2. Thinking level probe ("off" baseline + "low", "medium", "high")
         supported_levels: list[ThinkingLevel] = []
-        thinking_timed_out = False
         thinking_error = False
-        unsupported_reasoning = 0
 
         for level in THINKING_LEVELS:
             t_payload: dict[str, Any] = {
@@ -347,32 +308,21 @@ class HttpLiteLlmModelProber:
             t_kind, t_diag = self._call_chat(endpoint=endpoint, api_key=api_key, payload=t_payload)
             if t_kind == "ok":
                 supported_levels.append(level)
-            elif t_kind == "unsupported":
-                if level != "off":
-                    unsupported_reasoning += 1
-            elif t_kind == "timeout":
-                thinking_timed_out = True
-                timed_out = True
-                if t_diag:
-                    diagnostics.append(f"thinking[{level}]={t_diag}")
-                break
-            else:
+            elif t_kind != "unsupported":
                 thinking_error = True
                 if t_diag:
                     diagnostics.append(f"thinking[{level}]={t_diag}")
+                if t_kind == "timeout":
+                    timed_out = True
+                    break
 
-        if thinking_timed_out or thinking_error:
+        if thinking_error or not supported_levels:
             thinking_status: CapabilitySupportStatus = "unknown"
-            final_levels: list[ThinkingLevel] = []
-        elif any(lvl != "off" for lvl in supported_levels):
-            thinking_status = "supported"
-            final_levels = supported_levels
-        elif "off" in supported_levels and unsupported_reasoning == 3:
+            supported_levels = []
+        elif supported_levels == ["off"]:
             thinking_status = "unsupported"
-            final_levels = ["off"]
         else:
-            thinking_status = "unknown"
-            final_levels = []
+            thinking_status = "supported"
 
         if timed_out:
             probe_status: ModelProbeStatus = "timeout"
@@ -387,7 +337,7 @@ class HttpLiteLlmModelProber:
         return ModelProbeResult(
             vision_status=vision_status,
             thinking_status=thinking_status,
-            thinking_levels=final_levels,
+            thinking_levels=supported_levels,
             probe_status=probe_status,
             latency_ms=_elapsed_ms(start),
             diagnostic=scrub_secrets_from_text(merged_diag, api_key),

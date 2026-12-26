@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from math import isfinite
 from threading import Event
 
+import sqlalchemy as sa
 from sqlalchemy import JSON, DateTime, ForeignKeyConstraint, Index, String, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Mapped, mapped_column
@@ -60,6 +61,16 @@ class _Scope(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     limits: Mapped[dict] = mapped_column(JSON)
     usage: Mapped[dict] = mapped_column(JSON)
+
+
+_SCOPE_KEY = sa.tuple_(_Scope.project_id, _Scope.task_id, _Scope.concept_id, _Scope.attempt_id)
+_SCOPES = select(_Scope).where(_SCOPE_KEY.in_(sa.bindparam("keys")))
+# Nonempty IDs give task, concept and attempt ranks (0,0), (1,0), (1,1).
+_LOCK_SCOPES = (
+    _SCOPES.order_by(_Scope.concept_id != "", _Scope.attempt_id != "")
+    .with_for_update()
+    .execution_options(populate_existing=True)
+)
 
 
 class _Reservation(Base):
@@ -173,16 +184,16 @@ class Ledger:
         self._factory = create_session_factory(engine)
         self._keys = _keys(_id(project_id, 64), _id(task_id), _id(concept_id), _id(attempt_id))
         self._task = self._keys[0][:2]
-        with self._locked() as (db, now, _):
-            for key, configured, default in zip(
-                self._keys, (task, concept, attempt), (_TASK, _CONCEPT, _ATTEMPT), strict=True
+        with self._locked() as (db, now, _, _):
+            defaults = _TASK, _CONCEPT, _ATTEMPT
+            for key, row, configured, default in zip(
+                self._keys, self._scopes(db), (task, concept, attempt), defaults, strict=True
             ):
                 if configured is not None and default is _ATTEMPT:
                     ceiling = asdict(_ATTEMPT_CEILING)
                     configured = Limits(
                         **{k: min(v, ceiling[k]) for k, v in asdict(configured).items()}
                     )
-                row = db.get(_Scope, key)
                 if row is None:
                     db.add(
                         _Scope(
@@ -222,8 +233,8 @@ class Ledger:
                         db.connection().exec_driver_sql("BEGIN IMMEDIATE")
                         bind_preloaded_evidence(db, preloaded)
                     recheck = before_lock(db) if before_lock is not None else None
+                    bounded = not sqlite and before_lock is not None and _ADMIT_LOCK_TIMEOUT_MS > 0
                     if not sqlite:
-                        bounded = before_lock is not None and _ADMIT_LOCK_TIMEOUT_MS > 0
                         if bounded:
                             db.execute(
                                 text("SELECT set_config('lock_timeout', :timeout, true)"),
@@ -236,18 +247,16 @@ class Ledger:
                             ),
                             {"key": repr(self._task)},
                         )
-                        if lock_scopes:
-                            self._scopes(db, lock=True)
-                        if bounded:
-                            db.execute(text("SELECT set_config('lock_timeout', '0', true)"))
-                    elif lock_scopes:
-                        self._scopes(db, lock=True)
+                    scopes = self._scopes(db, lock=True) if lock_scopes else None
+                    if bounded:
+                        db.execute(text("SELECT set_config('lock_timeout', '0', true)"))
                     now = _utc_now()
                     if recheck is not None:
                         recheck(now)
                     _expire(db, self._task, now)
                     yielded = True
-                    yield db, now, recheck
+                    # Keep the locked instances, including any unflushed expiry adjustments.
+                    yield db, now, recheck, scopes
                     return
             except DBAPIError as exc:
                 if (
@@ -262,7 +271,7 @@ class Ledger:
                 raise
 
     def _void_unsent(self, request_id: str, *, fail_version: int | None = None) -> None:
-        with self._locked(lock_scopes=True) as (db, _, _):
+        with self._locked(lock_scopes=True) as (db, _, _, scopes):
             entry = db.get(_Reservation, (*self._task, _id(request_id)))
             if (
                 entry is not None
@@ -270,7 +279,7 @@ class Ledger:
                 and entry.status in ("reserved", "unknown")
             ):
                 reverse = {k: -entry.reserved[k] for k in _USAGE}
-                for scope in self._scopes(db):
+                for scope in scopes:
                     _charge(
                         scope,
                         **reverse,
@@ -280,19 +289,19 @@ class Ledger:
                     )
                 db.delete(entry)
             if fail_version is not None:
-                _mark_failed_version(self._scopes(db)[1], fail_version)
+                _mark_failed_version(scopes[1], fail_version)
 
     def left(self) -> float:
-        with self._locked() as (db, now, _):
+        with self._locked() as (db, now, _, _):
             return _remaining(self._scopes(db), now)
 
     def _scopes(self, db, *, lock: bool = False) -> list[_Scope]:
-        return [
-            db.get(_Scope, key, with_for_update=lock, populate_existing=lock) for key in self._keys
-        ]
+        rows = db.scalars(_LOCK_SCOPES if lock else _SCOPES, {"keys": self._keys})
+        found = {(row.concept_id, row.attempt_id): row for row in rows}
+        return [found.get(key[2:]) for key in self._keys]
 
     def fail_version(self, version: int) -> None:
-        with self._locked() as (db, _, _):
+        with self._locked() as (db, _, _, _):
             _mark_failed_version(self._scopes(db)[1], version)
 
     def reserve(
@@ -336,10 +345,9 @@ class Ledger:
             lease_until: datetime | None = None
             on_lease_lost = None
             attempt_timeout = req_timeout
-            with self._locked(before_lock=admit, lock_scopes=True) as (db, now, recheck):
+            with self._locked(before_lock=admit, lock_scopes=True) as (db, now, recheck, scopes):
                 lease_until = getattr(recheck, "lease_until", None)
                 on_lease_lost = getattr(recheck, "on_lease_lost", None)
-                scopes = self._scopes(db)
                 concept = scopes[1]
                 if fail_version is not None and concept.usage.get("failed_version") == fail_version:
                     failed_error = BudgetError("Budget exhausted")
@@ -456,7 +464,7 @@ class Ledger:
             else:
                 actual = dict(input_tokens=input_tokens, output_tokens=output_tokens)
             _amounts(actual)
-        with self._locked() as (db, now, _):
+        with self._locked() as (db, now, _, _):
             entry = db.get(_Reservation, (*self._task, _id(request_id)))
             if entry is None or (entry.concept_id, entry.attempt_id) != self._keys[-1][2:]:
                 raise BudgetError("Reservation unavailable")
@@ -543,7 +551,7 @@ class Ledger:
             raise BudgetError("Reservation exceeded")
 
     def snapshot(self) -> dict:
-        with self._locked() as (db, now, _):
+        with self._locked() as (db, now, _, _):
             return {
                 name: dict(
                     **scope.usage,

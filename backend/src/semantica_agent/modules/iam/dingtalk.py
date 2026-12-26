@@ -11,6 +11,14 @@ from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 
 
+def _exchange_failed() -> AppError:
+    return AppError(
+        status_code=502,
+        code="AUTH_DINGTALK_EXCHANGE_FAILED",
+        message="DingTalk authentication exchange failed",
+    )
+
+
 class DingTalkProfile(BaseModel):
     """Normalized enterprise identity returned by DingTalk userinfo API."""
 
@@ -66,26 +74,14 @@ class HttpDingTalkClient:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except (urllib.error.URLError, TimeoutError, UnicodeDecodeError) as exc:
-            raise AppError(
-                status_code=502,
-                code="AUTH_DINGTALK_EXCHANGE_FAILED",
-                message="DingTalk authentication exchange failed",
-            ) from exc
+            raise _exchange_failed() from exc
 
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise AppError(
-                status_code=502,
-                code="AUTH_DINGTALK_EXCHANGE_FAILED",
-                message="DingTalk authentication exchange failed",
-            ) from exc
+            raise _exchange_failed() from exc
         if not isinstance(parsed, dict):
-            raise AppError(
-                status_code=502,
-                code="AUTH_DINGTALK_EXCHANGE_FAILED",
-                message="DingTalk authentication exchange failed",
-            )
+            raise _exchange_failed()
         return parsed
 
     def exchange_code_for_profile(
@@ -97,10 +93,9 @@ class HttpDingTalkClient:
         """Exchange `auth_code` for DingTalk accessToken and read `/v1.0/contact/users/me`."""
         _ = redirect_uri
         if not self._settings.dingtalk_client_id or not self._settings.dingtalk_client_secret:
-            raise AppError(
-                status_code=503,
-                code="AUTH_DINGTALK_NOT_CONFIGURED",
-                message="DingTalk OAuth client credentials are not configured",
+            raise AppError.unavailable(
+                "AUTH_DINGTALK_NOT_CONFIGURED",
+                "DingTalk OAuth client credentials are not configured",
             )
 
         base = self._settings.dingtalk_api_base_url.rstrip("/")
@@ -115,11 +110,7 @@ class HttpDingTalkClient:
         )
         access_token = token_payload.get("accessToken")
         if not isinstance(access_token, str) or not access_token.strip():
-            raise AppError(
-                status_code=502,
-                code="AUTH_DINGTALK_EXCHANGE_FAILED",
-                message="DingTalk authentication exchange failed",
-            )
+            raise _exchange_failed()
 
         user_payload = self._get_json(
             f"{base}/v1.0/contact/users/me",
@@ -127,11 +118,7 @@ class HttpDingTalkClient:
         )
         union_id = user_payload.get("unionId") or user_payload.get("unionid")
         if not isinstance(union_id, str) or not union_id.strip():
-            raise AppError(
-                status_code=502,
-                code="AUTH_DINGTALK_EXCHANGE_FAILED",
-                message="DingTalk authentication exchange failed",
-            )
+            raise _exchange_failed()
 
         open_id = user_payload.get("openId") or user_payload.get("openid")
         corp_id = user_payload.get("corpId") or user_payload.get("corpid")

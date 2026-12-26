@@ -3,9 +3,10 @@
 import re
 from uuid import uuid4
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import begin_sqlite_write
 from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
@@ -16,24 +17,22 @@ from .models import Recall, Ticket, Transfer, bind_recall
 
 
 def missing():
-    return AppError(status_code=404, code="TICKET_NOT_FOUND", message="工单或消息不存在")
+    return AppError.not_found("TICKET_NOT_FOUND", "工单或消息不存在")
 
 
 def conflict():
-    return AppError(status_code=409, code="TICKET_CONFLICT", message="工单状态已变化，请刷新后重试")
+    return AppError.conflict("TICKET_CONFLICT", "工单状态已变化，请刷新后重试")
 
 
 def invalid():
-    return AppError(
-        status_code=422, code="TICKET_NOT_ELIGIBLE", message="仅可收录已完成且口径明确的真实问答"
-    )
+    return AppError.invalid("TICKET_NOT_ELIGIBLE", "仅可收录已完成且口径明确的真实问答")
 
 
 def authorize(db, uid, pid, permission, *, write=True):
-    if write and db.get_bind().dialect.name == "sqlite":
-        db.execute(update(Project).where(Project.project_id == pid).values(status=Project.status))
+    if write:
+        begin_sqlite_write(db)
     project = db.get(Project, pid, with_for_update=write)
-    actor = resolve_job_actor(db, user_id=uid, job_id="ticket")
+    actor = resolve_job_actor(db, user_id=uid, job_id="ticket", project_id=pid)
     require_permission(actor, permission, project_id=pid)
     if not project:
         raise missing()

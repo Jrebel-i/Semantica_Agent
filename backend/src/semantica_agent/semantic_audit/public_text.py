@@ -28,20 +28,18 @@ _ARITH_OPERAND = (
     rf"(?:{_QPART}|\b{_IDENTIFIER}(?:[ \t]*\.[ \t]*{_IDENTIFIER})+"
     rf"|\b{_IDENTIFIER}|\d+(?:\.\d+)?|\.\d+|\([^()\r\n]{{1,128}}\))"
 )
-_BINARY_ARITHMETIC = re.compile(
-    rf"(?P<left>{_ARITH_OPERAND})[ \t]*"
-    rf"(?P<op>[+*/^&|]|<<|>>|<=>|-)[ \t]*"
-    rf"(?P<unary>{_UNARY})"
-    rf"(?P<right>{_ARITH_OPERAND}|\()",
-    re.I | re.ASCII,
-)
-_BINARY_ARITHMETIC_ONLY = re.compile(
-    rf"(?P<left>{_ARITH_OPERAND})[ \t]*"
-    rf"(?P<op>[+*/^&-])[ \t]*"
-    rf"(?P<unary>{_UNARY})"
-    rf"(?P<right>{_ARITH_OPERAND}|\()",
-    re.I | re.ASCII,
-)
+
+
+def _binary_pattern(operators):
+    return re.compile(
+        rf"(?P<left>{_ARITH_OPERAND})[ \t]*(?P<op>{operators})[ \t]*"
+        rf"(?P<unary>{_UNARY})(?P<right>{_ARITH_OPERAND}|\()",
+        re.I | re.ASCII,
+    )
+
+
+_BINARY_ARITHMETIC = _binary_pattern(r"[+*/^&|]|<<|>>|<=>|-")
+_BINARY_ARITHMETIC_ONLY = _binary_pattern(r"[+*/^&-]")
 _UNARY_EXPRESSION = re.compile(
     rf"(?<![\w])(?:{_UNARY_SIGN}[ \t]*){{2,}}(?:{_ARITH_OPERAND}|\()",
     re.I | re.ASCII,
@@ -54,25 +52,21 @@ _QUALIFIED_SQL_REF = re.compile(
 )
 _MD_LINK_TARGET = re.compile(r"\]\([^)\r\n]+\)")
 _SQL_STRING_LIT = re.compile(r"'(?:''|[^'])*'")
+_DIVISION_MARKER = rf"{_ARITH_LHS}(?:[ \t]*%[ \t]*|[ \t]+(?:DIV|MOD)[ \t]+){_UNARY}{_ARITH_RHS}"
 _SQL_MARKERS = re.compile(
     rf"\b(?:LIKE|ILIKE|RLIKE|REGEXP|BETWEEN|IS\s+(?:NOT\s+)?(?:NULL|TRUE|FALSE|UNKNOWN)|ISNULL|NOTNULL|CASE\s+WHEN)\b"
     rf"|\bNOT\s*(?:\(|[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]*\b)"
     rf"|\b{_IDENTIFIER}\s*\("
-    rf"|{_ARITH_LHS}[ \t]*[+*/^&][ \t]*(?:{_UNARY}{_ARITH_RHS}|\.\d)"
-    rf"|{_ARITH_LHS}[ \t]*(?:&|<<|>>|<=>)[ \t]*{_UNARY}{_ARITH_RHS}"
+    rf"|{_ARITH_LHS}[ \t]*(?:[+*/^&]|<<|>>|<=>)[ \t]*{_UNARY}{_ARITH_RHS}"
     rf"|~[ \t]*(?:{_QPART}|\b{_IDENTIFIER}|\d|\()"
-    rf"|{_QPART}[ \t]*[+*/^&][ \t]*{_UNARY}{_ARITH_RHS}"
-    rf"|{_ARITH_LHS}[ \t]*[+*/^&][ \t]*{_UNARY}{_QPART}"
-    rf"|{_ARITH_LHS}[ \t]*%[ \t]*{_UNARY}{_ARITH_RHS}"
-    rf"|{_ARITH_LHS}[ \t]+(?:DIV|MOD)[ \t]+{_UNARY}{_ARITH_RHS}",
+    rf"|{_DIVISION_MARKER}",
     re.I | re.ASCII,
 )
 _UNICODE_SQL_OPS = str.maketrans({"≥": ">=", "≤": "<=", "≠": "!=", "×": "*", "÷": "/", "−": "-"})
 _FILTER_ARITH_SQL = re.compile(
-    rf"(?:\b{_IDENTIFIER}|{_QPART}|\))[ \t]*(?:[+*/%^&]|[ \t]+-[ \t]+|-[ \t]*(?:[+-]|\.\d))[ \t]*"
+    rf"(?:\b{_IDENTIFIER}|{_QPART}|\))[ \t]*(?:[+*/^&]|[ \t]+-[ \t]+|-[ \t]*(?:[+-]|\.\d))[ \t]*"
     rf"{_UNARY}{_ARITH_RHS}"
-    rf"|{_ARITH_LHS}[ \t]*%[ \t]*{_UNARY}{_ARITH_RHS}"
-    rf"|{_ARITH_LHS}[ \t]+(?:DIV|MOD)[ \t]+{_UNARY}{_ARITH_RHS}",
+    rf"|{_DIVISION_MARKER}",
     re.I | re.ASCII,
 )
 _SQL_CLAUSE_OR_OP = re.compile(
@@ -173,19 +167,12 @@ def unsafe_business_formula(text: str) -> bool:
 
 def contains_sql_qualified_ref(text: str, *, allow_md_links: bool = False) -> bool:
     normalized = unicodedata.normalize("NFKC", text)
+    if "." not in normalized:
+        return False
     if allow_md_links:
         normalized = _MD_LINK_TARGET.sub("]()", normalized)
     normalized = _SQL_STRING_LIT.sub(" '' ", normalized)
     return bool(_QUALIFIED_SQL_REF.search(normalized))
-
-
-def _has_physical_token(tree: exp.Expression) -> bool:
-    return any(
-        bool(col.table)
-        or (isinstance(col.this, exp.Identifier) and col.this.quoted)
-        or bool(re.fullmatch(_IDENTIFIER, col.name))
-        for col in tree.find_all(exp.Column)
-    )
 
 
 def _parses_as_physical_sql(normalized: str) -> bool:
@@ -200,125 +187,103 @@ def _parses_as_physical_sql(normalized: str) -> bool:
         return False
     if isinstance(tree, exp.Column):
         return bool(tree.table)
-    if any(col.table for col in tree.find_all(exp.Column)):
+
+    operators = set()
+    physical = quoted = numeric = False
+    for node in tree.walk():
+        if isinstance(node, _SQL_STRONG_AST):
+            return True
+        if isinstance(node, exp.Column):
+            if node.table:
+                return True
+            if isinstance(node.this, exp.Identifier) and node.this.quoted:
+                physical = quoted = True
+            elif re.fullmatch(_IDENTIFIER, node.name):
+                physical = True
+        elif isinstance(node, exp.Literal) and node.is_number:
+            numeric = True
+        operators.add(type(node))
+
+    def contains(classes):
+        return any(issubclass(kind, classes) for kind in operators)
+
+    if (physical or numeric) and contains(_SQL_BITWISE_AST):
         return True
-    if any(isinstance(node, _SQL_STRONG_AST) for node in tree.walk()):
+    if not physical:
+        return False
+    if contains(_SQL_LOGIC_AST + _SQL_ARITH_AST):
         return True
-    physical = _has_physical_token(tree)
-    if any(isinstance(node, _SQL_LOGIC_AST) for node in tree.walk()) and physical:
-        return True
-    if any(isinstance(node, _SQL_BITWISE_AST) for node in tree.walk()) and (
-        physical or any(lit.is_number for lit in tree.find_all(exp.Literal))
-    ):
-        return True
-    if any(isinstance(node, _SQL_ARITH_AST) for node in tree.walk()) and physical:
-        return True
-    if any(isinstance(node, exp.Div) for node in tree.walk()) and physical:
+    if contains(exp.Div):
         return not _ABBREV_SLASH.fullmatch(stripped)
-    if any(isinstance(node, exp.Sub) for node in tree.walk()) and physical:
-        return bool(
-            re.search(r"[ \t]-[ \t]", stripped)
-            or any(
-                isinstance(col.this, exp.Identifier) and col.this.quoted
-                for col in tree.find_all(exp.Column)
-            )
-            or any(lit.is_number for lit in tree.find_all(exp.Literal))
-        )
-    return False
+    return contains(exp.Sub) and (quoted or numeric or bool(re.search(r"[ \t]-[ \t]", stripped)))
 
 
-def _extract_inline_code_spans(text: str) -> list[str]:
-    spans = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        if text[pos] != "`":
-            pos += 1
+def _inline_code_spans(text: str):
+    """Yield non-overlapping Markdown spans between equally long backtick runs."""
+    runs = [match.span() for match in re.finditer(r"`+", text)]
+    nearest = {}
+    closing = {}
+    for start, end in reversed(runs):
+        width = end - start
+        if width in nearest:
+            closing[start] = nearest[width]
+        nearest[width] = (start, end)
+    offset = 0
+    for start, end in runs:
+        if start < offset or start not in closing:
             continue
-        start = pos
-        while pos < length and text[pos] == "`":
-            pos += 1
-        ticks = pos - start
-        close = pos
-        found = -1
-        while close < length:
-            if text[close] == "`":
-                cstart = close
-                while close < length and text[close] == "`":
-                    close += 1
-                if close - cstart == ticks:
-                    found = cstart
-                    break
-            else:
-                close += 1
-        if found != -1:
-            content = text[pos:found]
-            if len(content) >= 2 and content[0] == " " and content[-1] == " " and content.strip():
-                content = content[1:-1]
-            spans.append(content)
-            pos = found + ticks
-    return spans
+        close, offset = closing[start]
+        content = text[end:close]
+        if content.startswith(" ") and content.endswith(" ") and content.strip():
+            content = content[1:-1]
+        yield start, offset, content
 
 
 def _normalize_multi_backtick_spans(text: str) -> str:
-    out = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        if text[pos] != "`":
-            out.append(text[pos])
-            pos += 1
-            continue
-        start = pos
-        while pos < length and text[pos] == "`":
-            pos += 1
-        ticks = pos - start
-        close = pos
-        found = -1
-        while close < length:
-            if text[close] == "`":
-                cstart = close
-                while close < length and text[close] == "`":
-                    close += 1
-                if close - cstart == ticks:
-                    found = cstart
-                    break
-            else:
-                close += 1
-        if found != -1:
-            content = text[pos:found]
-            if len(content) >= 2 and content[0] == " " and content[-1] == " " and content.strip():
-                content = content[1:-1]
-            out.append(f"`{content}`" if re.fullmatch(_IDENTIFIER, content) else content)
-            pos = found + ticks
-        else:
-            out.append(text[start:pos])
-    return "".join(out)
+    parts = []
+    offset = 0
+    for start, end, content in _inline_code_spans(text):
+        parts.append(text[offset:start])
+        parts.append(f"`{content}`" if re.fullmatch(_IDENTIFIER, content) else content)
+        offset = end
+    parts.append(text[offset:])
+    return "".join(parts)
 
 
 def _trim_unbalanced_enclosures(text: str) -> str:
-    value = text.strip(" ,;:.|!?\t\r\n")
-    changed = True
-    while changed and value:
-        changed = False
-        for opener, closer in (("(", ")"), ("[", "]")):
-            while value.endswith(opener) and value.count(opener) > value.count(closer):
-                value = value[:-1].rstrip(" ,;:.|!?\t\r\n")
-                changed = True
-            while value.startswith(closer) and value.count(closer) > value.count(opener):
-                value = value[1:].lstrip(" ,;:.|!?\t\r\n")
-                changed = True
-    return value
+    padding = " ,;:.|!?\t\r\n"
+    value = text.strip(padding)
+    if not value or (value[0] not in ")]" and value[-1] not in "(["):
+        return value
+
+    def trim(chars, excess):
+        offset = 0
+        for ch in chars:
+            if ch not in padding:
+                if excess.get(ch, 0) <= 0:
+                    break
+                excess[ch] -= 1
+            offset += 1
+        return offset
+
+    # Only one end can have excess of a given pair. Count once, then consume each end.
+    parens = value.count("(") - value.count(")")
+    brackets = value.count("[") - value.count("]")
+    left = trim(value, {")": -parens, "]": -brackets})
+    right = trim(reversed(value), {"(": parens, "[": brackets})
+    return value[left : len(value) - right]
 
 
 def _candidate_sql_fragments(normalized: str):
     seen = set()
     whole = normalized.strip()
-    sources = list(_NON_CJK_SPAN.findall(normalized))
-    sources.extend(_extract_inline_code_spans(normalized))
-    for span in sources:
-        candidates = _SPAN_SPLIT.split(span) if _is_md_framed_row(span) else [span]
-        if any(sep in span for sep in ",;:|!?") and not _is_md_framed_row(span):
+    sources = _NON_CJK_SPAN.findall(normalized)
+    if "`" in normalized:
+        sources.extend(content for _, _, content in _inline_code_spans(normalized))
+    for span in dict.fromkeys(sources):
+        framed = _is_md_framed_row(span)
+        candidates = [] if framed else [span]
+        if framed or _SPAN_SPLIT.search(span):
             candidates.extend(_SPAN_SPLIT.split(span))
         for raw_part in candidates:
             part = _trim_unbalanced_enclosures(raw_part)
@@ -340,21 +305,12 @@ def _md_pipe_columns(line: str) -> int:
     stripped = line.strip()
     if "|" not in stripped:
         return 0
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return stripped.count("|") + 1
+    return stripped.removeprefix("|").removesuffix("|").count("|") + 1
 
 
 def _is_md_framed_row(line: str) -> bool:
     stripped = line.strip()
-    return (
-        len(stripped) >= 3
-        and stripped.startswith("|")
-        and stripped.endswith("|")
-        and stripped.count("|") >= 2
-    )
+    return len(stripped) >= 3 and stripped.startswith("|") and stripped.endswith("|")
 
 
 def _is_md_table_delim(line: str) -> bool:
@@ -363,44 +319,23 @@ def _is_md_table_delim(line: str) -> bool:
         return False
     inner = stripped.removeprefix("|").removesuffix("|")
     cells = inner.split("|")
-    if len(cells) < 2:
-        return False
-    for cell in cells:
-        token = cell.strip()
-        if token.startswith(":"):
-            token = token[1:]
-        if token.endswith(":"):
-            token = token[:-1]
-        if len(token) < 2 or any(ch != "-" for ch in token):
-            return False
-    return True
+    return len(cells) >= 2 and all(re.fullmatch(r":?-{2,}:?", cell.strip()) for cell in cells)
 
 
 def _markdown_table_lines(text: str) -> set[int]:
-    lines = text.splitlines()
-    col_counts = [_md_pipe_columns(line) for line in lines]
+    if "-" not in text:
+        return {idx for idx, line in enumerate(text.splitlines()) if _is_md_framed_row(line)}
     table_lines: set[int] = set()
-    idx = 0
-    total = len(lines)
-    while idx < total:
-        line = lines[idx]
-        if _is_md_framed_row(line):
+    active = previous = 0
+    for idx, line in enumerate(text.splitlines()):
+        cols = _md_pipe_columns(line)
+        if cols != active:
+            active = cols if cols >= 2 and _is_md_table_delim(line) else 0
+            if active and previous == cols:
+                table_lines.add(idx - 1)
+        if active or _is_md_framed_row(line):
             table_lines.add(idx)
-        if not _is_md_table_delim(line):
-            idx += 1
-            continue
-        cols = col_counts[idx]
-        if cols < 2:
-            idx += 1
-            continue
-        table_lines.add(idx)
-        if idx > 0 and col_counts[idx - 1] == cols:
-            table_lines.add(idx - 1)
-        pos = idx + 1
-        while pos < total and col_counts[pos] == cols:
-            table_lines.add(pos)
-            pos += 1
-        idx = pos
+        previous = cols
     return table_lines
 
 
@@ -417,14 +352,20 @@ def _mask_markdown_table_pipes(text: str) -> str:
 
 
 def _normalize_public_prose(text: str) -> str:
-    normalized = unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)
-    normalized = _CALENDAR_DATE.sub(" ", normalized)
-    normalized = _HYPHEN_CODE.sub(" ", normalized)
-    return _ABBREV_SLASH_TOKEN.sub(" ABBREV ", normalized)
+    normalized = unicodedata.normalize("NFKC", text)
+    if any(chr(code) in normalized for code in _UNICODE_SQL_OPS):
+        normalized = normalized.translate(_UNICODE_SQL_OPS)
+    if "-" in normalized or "/" in normalized:
+        normalized = _CALENDAR_DATE.sub(" ", normalized)
+        normalized = _HYPHEN_CODE.sub(" ", normalized)
+        normalized = _ABBREV_SLASH_TOKEN.sub(" ABBREV ", normalized)
+    return normalized
 
 
 def _contains_binary_arithmetic(normalized: str, *, arithmetic_only: bool = False) -> bool:
     scanned = _mask_markdown_table_pipes(normalized)
+    if not any(op in scanned for op in "+*/^&|<>~-"):
+        return False
     pattern = _BINARY_ARITHMETIC_ONLY if arithmetic_only else _BINARY_ARITHMETIC
     for match in pattern.finditer(scanned):
         operator = match.group("op")

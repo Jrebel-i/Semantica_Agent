@@ -119,9 +119,7 @@ class Retry(BaseModel):
 
 
 def invalid():
-    return AppError(
-        status_code=422, code="INVALID_FEEDBACK", message="请提供脱敏的问题、缺失项和已检索范围"
-    )
+    return AppError.invalid("INVALID_FEEDBACK", "请提供脱敏的问题、缺失项和已检索范围")
 
 
 def checked(value, limit=512):
@@ -156,7 +154,7 @@ def project_lock(db, pid, uid, permission, *additional):
     project = db.get(Project, pid, with_for_update=True)
     if not project or project.status != "active":
         raise invalid()
-    actor = resolve_job_actor(db, user_id=uid, job_id="feedback")
+    actor = resolve_job_actor(db, user_id=uid, job_id="feedback", project_id=pid)
     for required in (permission, *additional):
         require_permission(actor, required, project_id=pid)
     return project

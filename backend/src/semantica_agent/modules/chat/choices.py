@@ -9,6 +9,8 @@ from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.query.targets import UNKNOWN, physical_scope, refusal
 from semantica_agent.modules.retrieval.catalog import _active
 
+_DATA_REQUESTS = "sql 取数 查询 统计 计算 汇总 多少 几张 几笔 排名 明细".split()
+
 
 @dataclass
 class Decision:
@@ -38,21 +40,27 @@ def _cite(ctx, result, ref, node):
     evidence.register(ctx.evidence, ctx._choice_search[0], node, locator)
 
 
-def _document_choices(ctx, result, view, query):
-    """A zone definitions can distinguish business scopes, never authorize SQL."""
-    groups = defaultdict(dict)
+def _definitions(view, folded):
     today = datetime.now(UTC).date()
     for mention in view["mentions"]:
-        term = mention["normalized_term"]
-        scope = (mention["business_domain"], mention["applicable_scope"])
+        term = mention["normalized_term"].casefold()
         if (
             term
-            and term.casefold() in query.casefold()
-            and all(scope)
+            and term in folded
             and mention["mention_role"] == "primary_def"
             and _active(mention, today)
         ):
-            groups[term.casefold()].setdefault(scope, mention)
+            yield term, mention
+
+
+def _document_choices(ctx, result, view, query):
+    """A zone definitions can distinguish business scopes, never authorize SQL."""
+    groups = defaultdict(dict)
+    folded = query.casefold()
+    for term, mention in _definitions(view, folded):
+        scope = (mention["business_domain"], mention["applicable_scope"])
+        if all(scope):
+            groups[term].setdefault(scope, mention)
     conflicts = [(term, rows) for term, rows in groups.items() if len(rows) > 1]
     if not conflicts:
         return Decision(can_generate_sql=False)
@@ -60,9 +68,7 @@ def _document_choices(ctx, result, view, query):
         return Decision(reason="同名定义过多，请先限定业务范围。", can_generate_sql=False)
     term, rows = conflicts[0]
     for i in (0, 1):
-        explicit = {
-            scope: m for scope, m in rows.items() if scope[i].casefold() in query.casefold()
-        }
+        explicit = {scope: m for scope, m in rows.items() if scope[i].casefold() in folded}
         rows = explicit or rows
     if len(rows) > 5:
         return Decision(reason="同名定义过多，请先限定业务范围。", can_generate_sql=False)
@@ -113,35 +119,39 @@ def _document_choices(ctx, result, view, query):
 
 def _unbound(ctx, result, release, query):
     # Only the gap message depends on intent. An unrecognized request cannot enable SQL.
-    requests = (
-        "sql",
-        "取数",
-        "查询",
-        "统计",
-        "计算",
-        "汇总",
-        "多少",
-        "几张",
-        "几笔",
-        "排名",
-        "明细",
-    )
-    if any(word in query.casefold() for word in requests):
+    folded = query.casefold()
+    if any(word in folded for word in _DATA_REQUESTS):
         return Decision(reason=UNKNOWN, can_generate_sql=False)
     if release.a_recall_enabled and result["a_zone_chunks"]:
         return _document_choices(ctx, result, release.manifest, query)
     return Decision(can_generate_sql=False)
 
 
+def _option(row, node, sql_refs=()):
+    ref = row["entity_ref"]
+    return dict(
+        key=(row.get("column") or ref) if sql_refs else ref,
+        title=row["display_name"],
+        description=node["payload"]["description"],
+        evidence_ref=ref,
+        selected_refs=sorted(sql_refs),
+        can_generate_sql=bool(sql_refs),
+    )
+
+
+def _has_hits(result):
+    return any(
+        result[k] for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
+    )
+
+
 def assess(state, ctx, result, kind, question):
     if not hasattr(ctx, "_choice_search"):
-        if not any(
-            result[k]
-            for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
-        ):
+        if not _has_hits(result):
             return Decision(reason="当前发布缺少可核验证据，不能生成 SQL。", can_generate_sql=False)
         return Decision(reason="没有可核验的发布依据，已停止生成 SQL。", can_generate_sql=False)
     release, zones, query = ctx._choice_search
+    folded = query.casefold()
     evidence.bind(ctx, release)
     view = release.manifest
     if query != question.strip() or view["policy"]["project_type"] != kind:
@@ -158,10 +168,7 @@ def assess(state, ctx, result, kind, question):
             node
             for node in view["graph"]
             if node["kind"] == "pending_metric"
-            and (
-                node["id"] in query
-                or node["payload"]["display_name"].casefold() in query.casefold()
-            )
+            and (node["id"] in query or node["payload"]["display_name"].casefold() in folded)
         ]
         if pending:
             node = max(pending, key=lambda n: (n["id"] in query, len(n["payload"]["display_name"])))
@@ -171,9 +178,7 @@ def assess(state, ctx, result, kind, question):
                 execution_notice=f"“{node['payload']['display_name']}”待绑定，不能取数。",
                 can_generate_sql=False,
             )
-    if not any(
-        result[k] for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
-    ):
+    if not _has_hits(result):
         return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
     groups = result["ambiguity_candidates"]
     if len(groups) > 1 or any(not 2 <= len(g["candidates"]) <= 5 for g in groups):
@@ -186,16 +191,7 @@ def assess(state, ctx, result, kind, question):
             for row in group["candidates"]:
                 ref = row["entity_ref"]
                 _cite(ctx, result, ref, nodes[ref])
-                options.append(
-                    dict(
-                        key=ref,
-                        title=row["display_name"],
-                        description=nodes[ref]["payload"]["description"],
-                        evidence_ref=ref,
-                        selected_refs=[],
-                        can_generate_sql=False,
-                    )
-                )
+                options.append(_option(row, nodes[ref]))
             return Decision(
                 question=f"请选择本次的{group['term']}口径", options=options, can_generate_sql=False
             )
@@ -214,18 +210,10 @@ def assess(state, ctx, result, kind, question):
         return _unbound(ctx, result, release, query)
     # A valid dimension does not establish the requested business definition.
     if "A" in zones and release.a_recall_enabled:
-        today = datetime.now(UTC).date()
-        for mention in view["mentions"]:
-            term = mention["normalized_term"].casefold()
-            if (
-                term
-                and term in query.casefold()
-                and mention["mention_role"] == "primary_def"
-                and _active(mention, today)
-                and not any(
-                    term in label.casefold() or mention["mention_id"] in nodes[ref]["sources"]
-                    for ref, label in matched.items()
-                )
+        for term, mention in _definitions(view, folded):
+            if not any(
+                term in label.casefold() or mention["mention_id"] in nodes[ref]["sources"]
+                for ref, label in matched.items()
             ):
                 return _unbound(ctx, result, release, query)
     if any(nodes[ref]["payload"].get("metric_variants") for ref in matched):
@@ -263,7 +251,6 @@ def assess(state, ctx, result, kind, question):
     options = []
     for row in group["candidates"]:
         ref = row["entity_ref"]
-        payload = nodes[ref]["payload"]
         if ref.startswith("metric:"):
             bound = ref
         else:
@@ -274,16 +261,7 @@ def assess(state, ctx, result, kind, question):
                 return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
             bound = matches[0]
         _include_physical(ctx, result, mapping, {bound}, zones)
-        options.append(
-            dict(
-                key=row.get("column") or ref,
-                title=row["display_name"],
-                description=payload["description"],
-                evidence_ref=ref,
-                selected_refs=sorted(selected | {bound}),
-                can_generate_sql=True,
-            )
-        )
+        options.append(_option(row, nodes[ref], selected | {bound}))
     if len({o["key"] for o in options}) != len(options):
         return Decision(reason="口径标识不唯一，请限定数据集。", can_generate_sql=False)
     return Decision(
@@ -345,6 +323,7 @@ def _include_physical(ctx, result, mapping, selected, zones):
 
 
 def _quarantine(result, view, query):
+    folded = query.casefold()
     for ref in view["quarantine"]:
         item = view["evidence"].get(ref)
         if item and ref.startswith(("metric:", "segment:")):
@@ -352,9 +331,7 @@ def _quarantine(result, view, query):
         else:
             continue
         name = payload.get("display_name") or ref
-        if ref.casefold() not in query.casefold() and not evidence.matching_term(
-            query, name, payload
-        ):
+        if ref.casefold() not in folded and not evidence.matching_term(query, name, payload):
             continue
         if not any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
             result["c_zone_hits"].append(

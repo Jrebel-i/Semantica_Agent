@@ -3,6 +3,7 @@ from typing import Annotated, Literal, Self, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+Verdict = Literal["PASS", "FAIL_REPAIRABLE", "FAIL_BLOCKING", "INCOMPLETE"]
 DefectSeverity = Literal["SUBSTANTIVE", "ADVISORY"]
 SubstantiveDefectCode = Literal[
     "MISSING_OBLIGATION",
@@ -20,6 +21,7 @@ SubstantiveDefectCode = Literal[
 AdvisoryDefectCode = Literal[
     "WORDING_VARIATION", "LABEL_VARIATION", "EQUIVALENT_DECOMPOSITION", "REDUNDANT_STATEMENT"
 ]
+DefectCode = SubstantiveDefectCode | AdvisoryDefectCode
 ObligationKind = Literal[
     "DEFINITION",
     "CONDITION",
@@ -79,7 +81,7 @@ class ObligationDisposition(Record):
 
 class AuditDefect(Record):
     _binding: tuple[str, str, str, tuple[str, ...]] | None = PrivateAttr(default=None)
-    code: SubstantiveDefectCode | AdvisoryDefectCode
+    code: DefectCode
     severity: DefectSeverity
     quote: EvidenceText | None = None
     claim_id: Key | None = None
@@ -94,7 +96,7 @@ class AuditDefect(Record):
 
 class SourceAuditVerdict(Record):
     source_id: Key
-    verdict: Literal["PASS", "FAIL_REPAIRABLE", "FAIL_BLOCKING", "INCOMPLETE"]
+    verdict: Verdict
     dispositions: list[ObligationDisposition] = Field(default_factory=list, max_length=128)
     defects: list[AuditDefect] = Field(default_factory=list, max_length=128)
     repair_hints: list[Text] = Field(default_factory=list, max_length=32)

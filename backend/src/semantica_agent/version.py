@@ -54,37 +54,24 @@ def resolve_build_identity(settings: Settings, migration_head: str) -> BuildIden
     backend_build_id = settings.resolved_build_id
 
     if web_build is None:
-        return BuildIdentity(
-            app_version=settings.app_version,
-            git_sha=settings.git_sha,
-            build_id=backend_build_id,
-            migration_head=migration_head,
-            web_build=None,
-            build_aligned=False,
-            alignment_status="web_manifest_missing",
-            alignment_reason=read_error or "Frontend build manifest unavailable",
-        )
-
-    mismatches: list[str] = []
-    if web_build.build_id != backend_build_id:
-        mismatches.append(f"build_id mismatch (api={backend_build_id}, web={web_build.build_id})")
-    if web_build.app_version != settings.app_version:
-        mismatches.append(
-            f"app_version mismatch (api={settings.app_version}, web={web_build.app_version})"
-        )
-    if not web_build.bundle_hash.strip():
-        mismatches.append("web bundle_hash is empty")
-
-    if mismatches:
-        return BuildIdentity(
-            app_version=settings.app_version,
-            git_sha=settings.git_sha,
-            build_id=backend_build_id,
-            migration_head=migration_head,
-            web_build=web_build,
-            build_aligned=False,
-            alignment_status="mismatch",
-            alignment_reason="; ".join(mismatches),
+        status = "web_manifest_missing"
+        reason = read_error or "Frontend build manifest unavailable"
+    else:
+        # Vite and the API allow a custom build ID independent of the commit.
+        mismatches = [
+            f"{field} mismatch (api={api}, web={web})"
+            for field, api, web in (
+                ("build_id", backend_build_id, web_build.build_id),
+                ("app_version", settings.app_version, web_build.app_version),
+                ("git_sha", settings.git_sha, web_build.git_sha),
+            )
+            if api != web
+        ]
+        if not web_build.bundle_hash.strip():
+            mismatches.append("web bundle_hash is empty")
+        status = "mismatch" if mismatches else "aligned"
+        reason = (
+            "; ".join(mismatches) or "API and Web assets share matching build_id and bundle_hash"
         )
 
     return BuildIdentity(
@@ -93,7 +80,7 @@ def resolve_build_identity(settings: Settings, migration_head: str) -> BuildIden
         build_id=backend_build_id,
         migration_head=migration_head,
         web_build=web_build,
-        build_aligned=True,
-        alignment_status="aligned",
-        alignment_reason="API and Web assets share matching build_id and bundle_hash",
+        build_aligned=status == "aligned",
+        alignment_status=status,
+        alignment_reason=reason,
     )

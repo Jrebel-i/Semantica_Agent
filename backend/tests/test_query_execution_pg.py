@@ -15,7 +15,7 @@ def test_concurrent_confirmations_with_real_publication(pg_warehouse, monkeypatc
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
     )
     card = web.make_card(pg_warehouse)
-    web.test_exact_confirmation_and_replay(card, monkeypatch)
+    web.test_exact_confirmation_and_replay(card, monkeypatch, "Doris", "doris_ai")
     client, base, _, _ = card
     _check_result_ownership(client, base)
 

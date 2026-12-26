@@ -5,14 +5,15 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import JSON, DateTime, Index, String, func, select
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, DateTime, Index, String, case, func, select
+from sqlalchemy.orm import Mapped, load_only, mapped_column
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
+from semantica_agent.modules.documents.models import ZoneADocument
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 
-from .gold import Gold
+from .gold import Gold, numeric_document
 
 Status = Literal["pending_review", "approved", "disabled"]
 
@@ -59,35 +60,55 @@ class Change(BaseModel):
     gold: Gold | None = None
 
 
-def latest(pid):
+def _heads(pid, case_ids):
     r = CaseRevision
-    heads = (
-        select(r.case_id, func.max(r.revision).label("rev"))
-        .where(r.project_id == pid)
-        .group_by(r.case_id)
-        .subquery()
-    )
+    query = select(r.case_id, func.max(r.revision).label("revision")).where(r.project_id == pid)
+    if case_ids is not None:
+        query = query.where(r.case_id.in_(case_ids))
+    return query.group_by(r.case_id)
+
+
+def latest(pid, case_ids=None):
+    r = CaseRevision
+    heads = _heads(pid, case_ids).subquery()
     return (
         select(r)
-        .join(heads, (heads.c.case_id == r.case_id) & (heads.c.rev == r.revision))
+        .join(heads, (heads.c.case_id == r.case_id) & (heads.c.revision == r.revision))
         .where(r.project_id == pid)
     )
 
 
-def select_enabled(db, pid, case_ids):
-    query = latest(pid).where(CaseRevision.status == "approved")
-    if case_ids is not None:
-        if not case_ids or len(case_ids) != len(set(case_ids)):
+def _current(db, pid, key, *, keys_only=False):
+    r = CaseRevision
+    query = select(r).filter_by(project_id=pid, case_id=key).order_by(r.revision.desc()).limit(1)
+    return db.scalar(query.options(load_only(r.status)) if keys_only else query)
+
+
+def select_enabled(db, pid, case_ids, *, batch_limit=None):
+    if case_ids is not None and (not case_ids or len(case_ids) != len(set(case_ids))):
+        raise invalid()
+    r = CaseRevision
+    if case_ids and len(case_ids) == 1:
+        row = _current(db, pid, next(iter(case_ids)), keys_only=batch_limit is not None)
+        if not row or row.status != "approved":
             raise invalid()
-        query = query.where(CaseRevision.case_id.in_(case_ids))
-    rows = list(db.scalars(query.order_by(CaseRevision.case_id)))
+        return [row]
+    if batch_limit is None:
+        query = latest(pid, case_ids).where(r.status == "approved")
+        rows = db.scalars(query.order_by(r.case_id)).all()
+    else:
+        # The newest approved revision must also be the newest revision of any status.
+        approved = func.max(case((r.status == "approved", r.revision)))
+        keys = _heads(pid, case_ids).having(func.max(r.revision) == approved)
+        # One extra key distinguishes an overflowing batch from an exactly full one.
+        rows = db.execute(keys.order_by(r.case_id).limit(batch_limit + 1)).all()
     if case_ids is not None and len(rows) != len(case_ids):
         raise invalid()
     return rows
 
 
 def invalid():
-    return AppError(status_code=422, code="INVALID_CASE", message="请检查题目、金标与项目类型")
+    return AppError.invalid("INVALID_CASE", "请检查题目、金标与项目类型")
 
 
 def create(db, pid, uid, gold, *, ticket=None):
@@ -107,6 +128,15 @@ def create(db, pid, uid, gold, *, ticket=None):
     return row
 
 
+def project_documents(db, pid, drafts):
+    refs = {ref for gold in drafts for ref in gold.references if numeric_document(ref)}
+    if not refs:
+        return frozenset()
+    doc = ZoneADocument
+    query = select(doc.doc_id).where(doc.project_id == pid, doc.doc_id.in_(refs))
+    return frozenset(db.scalars(query))
+
+
 def promote(db, project, uid, ticket):
     refs = sorted(set(ticket.references + ticket.tables))
     if len(refs) > 32 or any(not 0 < len(ref.strip()) <= 200 for ref in refs):
@@ -117,25 +147,29 @@ def promote(db, project, uid, ticket):
             references=refs,
             clarifications=[ticket.clarification] if ticket.clarification else [],
         )
-        gold.validate_scope(project.project_type)
+        documents = project_documents(db, project.project_id, [gold])
+        gold.validate_scope(project.project_type, document_ids=documents)
     except ValueError:
         raise invalid() from None
     create(db, project.project_id, uid, gold, ticket=ticket)
 
 
 def change(db, project, uid, key, payload):
-    row = db.scalar(latest(project.project_id).where(CaseRevision.case_id == key))
+    row = _current(db, project.project_id, key)
     if not row:
-        raise AppError(status_code=404, code="CASE_NOT_FOUND", message="题目不存在")
+        raise AppError.not_found("CASE_NOT_FOUND", "题目不存在")
     action = payload.action
     required = {"approve": "pending_review", "enable": "disabled", "disable": "approved"}
     if row.revision != payload.expected_revision or required.get(action, row.status) != row.status:
-        raise AppError(status_code=409, code="CASE_CHANGED", message="题目版本或状态已变化，请刷新")
+        raise AppError.conflict("CASE_CHANGED", "题目版本或状态已变化，请刷新")
     if (action == "edit") != (payload.gold is not None):
         raise invalid()
     try:
         gold = payload.gold or Gold.model_validate(row.gold)
-        gold.validate_scope(project.project_type, approve=action in ("approve", "enable"))
+        documents = project_documents(db, project.project_id, [gold])
+        gold.validate_scope(
+            project.project_type, approve=action in ("approve", "enable"), document_ids=documents
+        )
     except ValueError:
         raise invalid() from None
     now = _utc_now()

@@ -22,12 +22,11 @@ import uvicorn
 from test_build_incremental import execute, submit
 from test_document_snapshots import confirm, publish_version, stage
 from test_document_snapshots import kb as kb
-from test_project_mcp import ACCOUNTS, account
+from test_project_mcp import ACCOUNTS, account, tool_schemas
 from test_retrieval import search
 from test_zone_b_publication import warehouse as warehouse
 
 SDK = "mcp==1.30.0"
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def command(home):
@@ -156,11 +155,7 @@ def sdk_process(client, tmp_path, config):
 @pytest.mark.skipif(os.getenv("SEMANTICA_TEST_MCP_SDK") != "1", reason="opt-in offline MCP SDK")
 def test_python_sdk_project_session(kb, tmp_path):
     client, settings = kb
-    contract = (ROOT / "init" / "Semantica Api And Mcp Contracts.md").read_text()
-    schemas = {
-        part.split("`")[1]: json.loads(part.split("```json")[1].split("```")[0])
-        for part in contract.split("### 3.2")[1].split("#### 工具 ")[1:11]
-    }
+    schemas = tool_schemas()
     records = expected_evidence(client, settings)
     calls = []
 
@@ -193,7 +188,7 @@ def test_python_sdk_warehouse_session(warehouse, tmp_path, monkeypatch):
     from test_cli_clarifications import ROOT as CARDS
     from test_cli_clarifications import resolve
     from test_cli_execution import PID, confirm
-    from test_query_mapping import PERIOD, SALES
+    from test_query_mapping import NET, PERIOD, SALES
     from test_query_sample import KEY, setup
 
     from semantica_agent.modules.query import worker
@@ -202,26 +197,19 @@ def test_python_sdk_warehouse_session(warehouse, tmp_path, monkeypatch):
     client, gateway, _, _ = warehouse
     view, key, samples, _ = setup(warehouse)
     data(client.put(KEY, json=dict(dev_key=key)))
-    issued = data(
-        client.post(
-            ACCOUNTS,
-            json=dict(
-                project_id="proj_dw",
-                name_suffix="sdk",
-                scope="knowledge_and_query",
-                expires_days=30,
-            ),
-        )
-    )
-    sa = issued["service_account"]["sa_id"]
+    token, sa = account(client, "sdk", "proj_dw", scope="knowledge_and_query")
     config = dict(
-        auth="Bearer " + issued["client_secret"],
+        auth=token["Authorization"],
         sales=SALES,
-        sql=f"SELECT plating_carrier FROM {SALES} WHERE {PERIOD}",
+        dimension_sql=f"SELECT plating_carrier FROM {SALES} WHERE {PERIOD}",
+        sql=(
+            f"SELECT plating_carrier, ROUND(SUM(net_sales_amt), 2) AS net FROM {SALES} "
+            f"WHERE {PERIOD} GROUP BY plating_carrier"
+        ),
         release=view().release_id,
     )
     executions = []
-    rows = [dict(plating_carrier=f"test-{i:02d}") for i in range(24)]
+    rows = [dict(plating_carrier=f"test-{i:02d}", net=str(i)) for i in range(24)]
 
     def submit_query(*, agent_key, sql, data_source, **kwargs):
         assert agent_key == key and data_source == "presto-emr"
@@ -230,22 +218,24 @@ def test_python_sdk_warehouse_session(warehouse, tmp_path, monkeypatch):
 
     def poll_query(*, agent_key, query_key):
         assert agent_key == key and query_key == "sdk"
-        return PollQueryResult(True, 1, ["plating_carrier"], rows, len(rows))
+        return PollQueryResult(True, 1, list(rows[0]), rows, len(rows))
 
     monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
     with sdk_process(client, tmp_path, config) as proc:
-        expect(proc, "clarify")
-        (card,) = data(client.get(CARDS + PID))
-        assert not card["selected_option_key"]
-        chosen = data(resolve(client, "proj_dw", card, "plating_carrier"))
-        assert chosen["revision"] == 1 and chosen["selected_option_key"] == "plating_carrier"
-        proc.stdin.write(b"selected\n")
+        for question in ("dimension", "metric"):
+            expect(proc, question)
+            (card,) = data(client.get(CARDS + PID))
+            assert not card["selected_option_key"]
+            chosen = data(resolve(client, "proj_dw", card, "plating_carrier"))
+            assert chosen["revision"] == 1 and chosen["selected_option_key"] == "plating_carrier"
+            proc.stdin.write(b"selected\n")
         expect(proc, "confirm")
         assert len(samples) == 2 and "LIMIT 5" in samples[1]
         gateway.submit_personal_query = submit_query
         gateway.poll_query_result = poll_query
         plan = confirm(client)
         assert plan["sa_id"] == sa and not executions
+        assert plan["plan_summary"]["target_refs"] == [NET]
         proc.stdin.write(b"confirmed\n")
         expect(proc, "revoke")
         assert executions == [plan["sql"]]

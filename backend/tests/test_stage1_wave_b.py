@@ -84,71 +84,34 @@ def test_single_line_pointers_normalize_and_reject_ambiguous_values():
 @pytest.mark.parametrize("pointer", [1, [1], [1, 1]])
 def test_mapping_grounding_and_redaction_across_all_pointer_shapes(pointer):
     grounded_span = span("p1_s1", "订单金额对应物理列 order_amt\n次行出现 secret_col_99")
-    grounded_reply = dict(
-        sources=[
-            dict(
-                source_id="p1_s1",
-                claims=[
-                    dict(lines=pointer, term="订单金额", type="definition", claim="订单总金额")
-                ],
-                candidates=[
-                    dict(
-                        lines=pointer,
-                        term="订单金额",
-                        summary="按订单金额统计",
-                        proposed_column="order_amt",
-                    )
-                ],
-            )
-        ]
-    )
-    blocked_sources = set()
-    rejected_values = set()
-    tokens = []
-    cleaned = _clean_warehouse_reply(
-        grounded_reply,
-        rejected_values,
-        tokens,
-        patch=False,
-        spans=[grounded_span],
-        blocked_sources=blocked_sources,
+
+    def clean(column, summary, claim):
+        source = dict(
+            source_id="p1_s1",
+            claims=[dict(lines=pointer, term="订单金额", type="definition", claim=claim)],
+            candidates=[
+                dict(lines=pointer, term="订单金额", summary=summary, proposed_column=column)
+            ],
+        )
+        blocked, rejected, tokens = set(), set(), []
+        reply = _clean_warehouse_reply(
+            dict(sources=[source]),
+            rejected,
+            tokens,
+            patch=False,
+            spans=[grounded_span],
+            blocked_sources=blocked,
+        )
+        return reply, blocked, rejected, tokens
+
+    cleaned, blocked_sources, rejected_values, tokens = clean(
+        "order_amt", "按订单金额统计", "订单总金额"
     )
     assert not blocked_sources and not rejected_values and not tokens
     assert cleaned["sources"][0]["candidates"][0]["proposed_column"] == "order_amt"
 
-    ungrounded_reply = dict(
-        sources=[
-            dict(
-                source_id="p1_s1",
-                claims=[
-                    dict(
-                        lines=pointer,
-                        term="订单金额",
-                        type="definition",
-                        claim="来源于 secret_col_99 字段",
-                    )
-                ],
-                candidates=[
-                    dict(
-                        lines=pointer,
-                        term="订单金额",
-                        summary="引用 secret_col_99",
-                        proposed_column="secret_col_99",
-                    )
-                ],
-            )
-        ]
-    )
-    blocked_sources = set()
-    rejected_values = set()
-    tokens = []
-    cleaned_bad = _clean_warehouse_reply(
-        ungrounded_reply,
-        rejected_values,
-        tokens,
-        patch=False,
-        spans=[grounded_span],
-        blocked_sources=blocked_sources,
+    cleaned_bad, blocked_sources, rejected_values, tokens = clean(
+        "secret_col_99", "引用 secret_col_99", "来源于 secret_col_99 字段"
     )
     assert blocked_sources == {"p1_s1"}
     assert "secret_col_99" in rejected_values and tokens
@@ -157,6 +120,11 @@ def test_mapping_grounding_and_redaction_across_all_pointer_shapes(pointer):
     row = dict(lines=pointer, summary="echo secret_col_99")
     _redact_row(row, grounded_span, rejected_values, tokens)
     assert row["summary"] == REDACTED_MAPPING
+
+
+def _literal_inventory(*, lines, **value):
+    fact = dict(kind="FACT", polarity="REQUIRED", evidence=dict(lines=lines), **value)
+    return InventoryWireV3(inventories=[dict(source_id="s1", obligations=[fact])])
 
 
 def test_registered_literal_identity_restoration_and_tokenization():
@@ -169,41 +137,13 @@ def test_registered_literal_identity_restoration_and_tokenization():
     assert "10%" in literals
 
     by_ref = materialize_inventory_v3(
-        InventoryWireV3(
-            inventories=[
-                dict(
-                    source_id="s1",
-                    obligations=[
-                        dict(
-                            kind="FACT",
-                            polarity="REQUIRED",
-                            evidence=dict(lines=1),
-                            value_ref=literals["10%"],
-                        )
-                    ],
-                )
-            ]
-        ),
+        _literal_inventory(lines=1, value_ref=literals["10%"]),
         role="verifier_1",
         sources=index,
         expected_source_ids=("s1",),
     )
     by_value = materialize_inventory_v3(
-        InventoryWireV3(
-            inventories=[
-                dict(
-                    source_id="s1",
-                    obligations=[
-                        dict(
-                            kind="FACT",
-                            polarity="REQUIRED",
-                            evidence=dict(lines=[1, 1]),
-                            value_or_operator="10%",
-                        )
-                    ],
-                )
-            ]
-        ),
+        _literal_inventory(lines=[1, 1], value_or_operator="10%"),
         role="verifier_1",
         sources=EvidenceIndex([source]),
         expected_source_ids=("s1",),
@@ -223,22 +163,7 @@ def test_registered_literal_identity_restoration_and_tokenization():
     assert restored_index.obligation_evidence["verifier_1", "s1", oid].text == source.text
 
     with pytest.raises(ValidationError, match="DUPLICATE_VALUE_SOURCE"):
-        InventoryWireV3(
-            inventories=[
-                dict(
-                    source_id="s1",
-                    obligations=[
-                        dict(
-                            kind="FACT",
-                            polarity="REQUIRED",
-                            evidence=dict(lines=1),
-                            value_ref=literals["10%"],
-                            value_or_operator="10%",
-                        )
-                    ],
-                )
-            ]
-        )
+        _literal_inventory(lines=1, value_ref=literals["10%"], value_or_operator="10%")
 
 
 def test_literal_ref_cannot_escape_its_evidence_span():
@@ -248,21 +173,7 @@ def test_literal_ref_cannot_escape_its_evidence_span():
     for bad_ref in ("l99", line2_lit):
         with pytest.raises(ValueError, match="UNGROUNDED_LITERAL"):
             materialize_inventory_v3(
-                InventoryWireV3(
-                    inventories=[
-                        dict(
-                            source_id="s1",
-                            obligations=[
-                                dict(
-                                    kind="FACT",
-                                    polarity="REQUIRED",
-                                    evidence=dict(lines=1),
-                                    value_ref=bad_ref,
-                                )
-                            ],
-                        )
-                    ]
-                ),
+                _literal_inventory(lines=1, value_ref=bad_ref),
                 role="verifier_1",
                 sources=index,
                 expected_source_ids=("s1",),
@@ -404,95 +315,54 @@ def test_question_excerpt_ref_verbatim_ambiguous_duplicate_and_repair():
     )
     comp = repair.RepairComponent(target.target_id, (target,), target.records, ())
     _, decode = repair.repair_request([comp], base_extract, index)
-    repaired, *_ = repair._apply_batch(
-        base_extract,
-        decode(
-            dict(
-                patches=[
-                    dict(
-                        source_id="p1_s1",
-                        target_ids=["t1"],
-                        add_questions=[
-                            dict(
-                                category="condition",
-                                question="口径适用边界待确认",
-                                impact="影响指标统计",
-                                left_ref=ref,
-                                right_line=2,
-                            )
-                        ],
-                    )
-                ]
-            ),
-            True,
-        ),
-        [source],
-        "v1",
+
+    def add_questions(*questions):
+        patch = dict(source_id="p1_s1", target_ids=["t1"], add_questions=list(questions))
+        return repair._apply_batch(
+            base_extract, decode(dict(patches=[patch]), True), [source], "v1"
+        )
+
+    repaired, *_ = add_questions(
+        dict(
+            category="condition",
+            question="口径适用边界待确认",
+            impact="影响指标统计",
+            left_ref=ref,
+            right_line=2,
+        )
     )
     assert len(repaired.business_questions) == 1
     assert repaired.business_questions[0].left_quote == expected_excerpt
     assert repaired.business_questions[0].left_line == 1
 
     with pytest.raises(repair.PatchValidationError) as dup_exc:
-        repair._apply_batch(
-            base_extract,
-            decode(
-                dict(
-                    patches=[
-                        dict(
-                            source_id="p1_s1",
-                            target_ids=["t1"],
-                            add_questions=[
-                                dict(
-                                    category="condition",
-                                    question="A",
-                                    impact="影响1",
-                                    left_ref=ref,
-                                    right_line=2,
-                                ),
-                                dict(
-                                    category="condition",
-                                    question="B",
-                                    impact="影响2",
-                                    left_line=1,
-                                    right_line=2,
-                                ),
-                            ],
-                        )
-                    ]
-                ),
-                True,
+        add_questions(
+            dict(
+                category="condition",
+                question="A",
+                impact="影响1",
+                left_ref=ref,
+                right_line=2,
             ),
-            [source],
-            "v1",
+            dict(
+                category="condition",
+                question="B",
+                impact="影响2",
+                left_line=1,
+                right_line=2,
+            ),
         )
     assert classify_validation_error(dup_exc.value) == "patch_duplicate_question"
 
     with pytest.raises(repair.PatchValidationError) as bad_exc:
-        repair._apply_batch(
-            base_extract,
-            decode(
-                dict(
-                    patches=[
-                        dict(
-                            source_id="p1_s1",
-                            target_ids=["t1"],
-                            add_questions=[
-                                dict(
-                                    category="condition",
-                                    question="未知摘录",
-                                    impact="影响",
-                                    left_ref="e99",
-                                    right_line=2,
-                                )
-                            ],
-                        )
-                    ]
-                ),
-                True,
-            ),
-            [source],
-            "v1",
+        add_questions(
+            dict(
+                category="condition",
+                question="未知摘录",
+                impact="影响",
+                left_ref="e99",
+                right_line=2,
+            )
         )
     assert classify_validation_error(bad_exc.value) == "patch_invalid_attribution"
 
@@ -657,6 +527,15 @@ def test_cross_piece_per_wave_bindings_nullable_detail_and_per_finding_dedup():
         (3, [(s3, {"claims": [{"term": "金额", "claim": "按结算金额汇总"}]})]),
     ]
 
+    def finding(other, *, line=1, reverse=False, code="SCOPE_DRIFT", detail=None):
+        evidence = [dict(source_id="p1_s1", lines=1), dict(source_id=other, lines=line)]
+        if reverse:
+            evidence.reverse()
+        return dict(code=code, detail=detail, evidence=evidence)
+
+    def blocking(*defects):
+        return dict(verdict="FAIL_BLOCKING", defects=list(defects))
+
     class MultiWaveRunner:
         number = 0
         policy = SimpleNamespace(
@@ -668,65 +547,17 @@ def test_cross_piece_per_wave_bindings_nullable_detail_and_per_finding_dedup():
             _, val_ac = prepare([pieces[0], pieces[2]])
             if model.role == "verifier_1":
                 part_ab = val_ab(
-                    dict(
-                        verdict="FAIL_BLOCKING",
-                        defects=[
-                            dict(
-                                code="SCOPE_DRIFT",
-                                detail=None,
-                                evidence=[
-                                    dict(source_id="p1_s1", lines=1),
-                                    dict(source_id="p2_s1", lines=1),
-                                ],
-                            ),
-                            dict(
-                                code="SCOPE_DRIFT",
-                                detail="仅 v1 报告的附加差异",
-                                evidence=[
-                                    dict(source_id="p1_s1", lines=1),
-                                    dict(source_id="p2_s1", lines=1),
-                                ],
-                            ),
-                        ],
+                    blocking(
+                        finding("p2_s1"),
+                        finding("p2_s1", detail="仅 v1 报告的附加差异"),
                     )
                 )
-                part_ac = val_ac(
-                    dict(
-                        verdict="FAIL_BLOCKING",
-                        defects=[
-                            dict(
-                                code="SCOPE_DRIFT",
-                                detail=None,
-                                evidence=[
-                                    dict(source_id="p1_s1", lines=1),
-                                    dict(source_id="p3_s1", lines=1),
-                                ],
-                            )
-                        ],
-                    )
-                )
+                part_ac = val_ac(blocking(finding("p3_s1")))
                 return [part_ab, part_ac]
             part_ab_v2 = val_ab(
-                dict(
-                    verdict="FAIL_BLOCKING",
-                    defects=[
-                        dict(
-                            code="SCOPE_DRIFT",
-                            detail=None,
-                            evidence=[
-                                dict(source_id="p1_s1", lines=1),
-                                dict(source_id="p2_s1", lines=1),
-                            ],
-                        ),
-                        dict(
-                            code="FORMULA_OR_UNIT_DRIFT",
-                            detail="仅 v2 报告的公式差异",
-                            evidence=[
-                                dict(source_id="p1_s1", lines=1),
-                                dict(source_id="p2_s1", lines=1),
-                            ],
-                        ),
-                    ],
+                blocking(
+                    finding("p2_s1"),
+                    finding("p2_s1", code="FORMULA_OR_UNIT_DRIFT", detail="仅 v2 报告的公式差异"),
                 )
             )
             return [part_ab_v2]
@@ -770,54 +601,12 @@ def test_cross_piece_per_wave_bindings_nullable_detail_and_per_finding_dedup():
 
         def tree(self, model, name, stage, pieces, prepare, **kwargs):
             _, validate = prepare(pieces)
-            if model.role == "verifier_1":
-                return [
-                    validate(
-                        dict(
-                            verdict="FAIL_BLOCKING",
-                            defects=[
-                                dict(
-                                    code="SCOPE_DRIFT",
-                                    detail="同源不同行差异",
-                                    evidence=[
-                                        dict(source_id="p1_s1", lines=1),
-                                        dict(source_id="p2_s1", lines=5),
-                                    ],
-                                ),
-                                dict(
-                                    code="SCOPE_DRIFT",
-                                    detail="同源不同行差异",
-                                    evidence=[
-                                        dict(source_id="p1_s1", lines=1),
-                                        dict(source_id="p2_s1", lines=6),
-                                    ],
-                                ),
-                            ],
-                        )
-                    )
-                ]
+            reverse = model.role != "verifier_1"
             return [
                 validate(
-                    dict(
-                        verdict="FAIL_BLOCKING",
-                        defects=[
-                            dict(
-                                code="SCOPE_DRIFT",
-                                detail="同源不同行差异",
-                                evidence=[
-                                    dict(source_id="p2_s1", lines=5),
-                                    dict(source_id="p1_s1", lines=1),
-                                ],
-                            ),
-                            dict(
-                                code="SCOPE_DRIFT",
-                                detail="同源不同行差异",
-                                evidence=[
-                                    dict(source_id="p2_s1", lines=6),
-                                    dict(source_id="p1_s1", lines=1),
-                                ],
-                            ),
-                        ],
+                    blocking(
+                        finding("p2_s1", line=5, reverse=reverse, detail="同源不同行差异"),
+                        finding("p2_s1", line=6, reverse=reverse, detail="同源不同行差异"),
                     )
                 )
             ]

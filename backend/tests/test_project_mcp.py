@@ -11,10 +11,11 @@ ACCOUNTS = "/api/v1/me/service-accounts"
 VERSION = "2025-11-25"
 
 
-def account(client, suffix="cli", project="proj_kb"):
+def account(client, suffix="cli", project="proj_kb", *, scope="knowledge_read", headers=None):
     response = client.post(
         ACCOUNTS,
-        json=dict(project_id=project, name_suffix=suffix, scope="knowledge_read", expires_days=30),
+        headers=headers,
+        json=dict(project_id=project, name_suffix=suffix, scope=scope, expires_days=30),
     )
     assert response.status_code == 201, response.json().get("code")
     data = response.json()["data"]
@@ -49,20 +50,23 @@ def initialize(client, h, url=URL):
     return h
 
 
+def tool_schemas():
+    contract = (
+        Path(__file__).resolve().parents[2] / "init" / "Semantica Api And Mcp Contracts.md"
+    ).read_text()
+    return {
+        part.split("`")[1]: json.loads(part.split("```json")[1].split("```")[0])
+        for part in contract.split("### 3.2")[1].split("#### 工具 ")[1:11]
+    }
+
+
 def test_negotiated_cli_tools_revocation_and_close(kb):
     client, _ = kb
     h, sa = account(client)
     headers = initialize(client, h)
     tools = rpc(client, headers, "tools/list").json()["result"]["tools"]
-    contract = (
-        Path(__file__).resolve().parents[2] / "init" / "Semantica Api And Mcp Contracts.md"
-    ).read_text()
-    expected = {
-        part.split("`")[1]: json.loads(part.split("```json")[1].split("```")[0])
-        for part in contract.split("### 3.2")[1].split("#### 工具 ")[1:11]
-    }
     assert len(tools) == 10
-    assert {t["name"]: t["inputSchema"] for t in tools} == expected
+    assert {t["name"]: t["inputSchema"] for t in tools} == tool_schemas()
     assert client.get(URL, headers=headers).status_code == 405
     assert rpc(client, headers, "tools/list", url="/mcp/another").status_code == 403
     assert (
@@ -253,11 +257,12 @@ def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb):
         result = call(client, cli, query="初版")
         assert not result["structuredContent"]["a_zone_chunks"]
         assert "已关闭" in str(result["content"])
-        assert call(client, cli, "read_knowledge_doc", zone="A", path=row["file_path"])["isError"]
-        anchored = call(
-            client, cli, "read_knowledge_doc", zone="A", path=row["file_path"], anchor=row["anchor"]
-        )
-        assert ("初版" in str(anchored)) == (cli == headers)
+        for args in ({}, {"anchor": "missing"}, {"anchor": row["anchor"]}):
+            answer = call(
+                client, cli, "read_knowledge_doc", zone="A", path=row["file_path"], **args
+            )
+            allowed = cli == headers and args.get("anchor") == row["anchor"]
+            assert answer["isError"] is not allowed and ("初版" in str(answer)) == allowed
 
 
 def test_real_user_loses_access_while_context_is_open(kb):
@@ -273,17 +278,9 @@ def test_real_user_loses_access_while_context_is_open(kb):
     assert client.put(
         membership, json=dict(expected_version=1, members=[dict(user_id="usr_cli", role_id="user")])
     ).is_success
-    response = client.post(
-        ACCOUNTS,
-        headers=user,
-        json=dict(project_id="proj_kb", name_suffix="cli", scope="knowledge_read", expires_days=30),
-    )
-    assert response.status_code == 201
-    token = response.json()["data"]["client_secret"]
-    headers = initialize(
-        client,
-        {"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream"},
-    )
+    auth, _ = account(client, headers=user)
+    token = auth["Authorization"].removeprefix("Bearer ")
+    headers = initialize(client, auth)
     assert "初版" in str(call(client, headers, query="初版"))
     assert client.put(membership, json=dict(expected_version=2, members=[])).is_success
     denied = rpc(
@@ -366,14 +363,19 @@ def test_every_followup_needs_a_successful_search_in_this_session(warehouse):
     unknown = rpc(client, h, "tools/call", dict(name="unknown"), url=URL)
     assert unknown.json()["error"]["code"] == -32602
     assert "INVALID_TOOL_ARGUMENTS" in str(ask("describe_tables", table_fqns=[]))
+
+    def must_search():
+        for tool, args in followups.items():
+            blocked = ask(tool, **args)
+            assert blocked["isError"] and "SEARCH_REQUIRED" in blocked["content"][0]["text"], tool
+
+    must_search()
     assert "INVALID_QUERY" in str(ask("search_knowledge", query=" "))
-    for tool, args in followups.items():
-        blocked = ask(tool, **args)
-        assert blocked["isError"] and "SEARCH_REQUIRED" in blocked["content"][0]["text"], tool
+    must_search()
 
     empty = ask("search_knowledge", query="尚无已审工单", zones=["TICKETS"])
     assert empty["structuredContent"]["similar_tickets"] == []
     assert "QUERY_PLAN_STALE" in str(ask("validate_sql", **query))
     assert not ask("describe_tables", table_fqns=[SALES])["isError"]
-    fresh = initialize(client, token, URL)
-    assert "SEARCH_REQUIRED" in str(call(client, fresh, "validate_sql", URL, **query))
+    h = initialize(client, token, URL)
+    must_search()

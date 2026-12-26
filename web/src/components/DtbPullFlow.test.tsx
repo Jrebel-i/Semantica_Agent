@@ -1,57 +1,32 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
 function sessionOk() {
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess',
-    data: {
-      session_id: 'sess_dtb',
-      expires_at_utc: '2026-12-14T20:00:00Z',
-      user: {
-        user_id: 'usr_maint',
-        username: 'maint',
-        display_name: 'Maintainer',
-        auth_method: 'password',
-        status: 'active',
-        role_id: 'maintainer',
-        role_name: '知识与项目维护者',
-        permissions: ['ask:chat', 'builds:manage', 'knowledge:assets', 'personal:workspace'],
+  return activeSessionResponse('req_sess', {
+    session_id: 'sess_dtb',
+    user: {
+      user_id: 'usr_maint', username: 'maint', display_name: 'Maintainer',
+      role_id: 'maintainer', role_name: '知识与项目维护者',
+      permissions: ['ask:chat', 'builds:manage', 'knowledge:assets', 'personal:workspace'],
+    },
+    authorized_projects: [
+      {
+        project_id: 'proj_dw', name: '数仓甲', type: 'warehouse', status: 'active',
+        effective_permissions: ['ask:chat', 'builds:manage', 'knowledge:assets'],
       },
-      authorized_projects: [
-        {
-          project_id: 'proj_dw',
-          name: '数仓甲',
-          type: 'warehouse',
-          status: 'active',
-          effective_permissions: ['ask:chat', 'builds:manage', 'knowledge:assets'],
-        },
-        {
-          project_id: 'proj_kb',
-          name: '纯知识丙',
-          type: 'knowledge_only',
-          status: 'active',
-          effective_permissions: ['ask:chat', 'builds:manage', 'knowledge:assets'],
-        },
-      ],
-      credential_status: {
-        litellm_sk_bound: true,
-        litellm_sk_masked: 'sk-••••1234',
-        litellm_base_url: 'https://litellm-gateway.internal.corp/v1',
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
+      {
+        project_id: 'proj_kb', name: '纯知识丙', type: 'knowledge_only', status: 'active',
+        effective_permissions: ['ask:chat', 'builds:manage', 'knowledge:assets'],
       },
+    ],
+    credential_status: {
+      litellm_sk_bound: true,
+      litellm_sk_masked: 'sk-••••1234',
+      litellm_base_url: 'https://litellm-gateway.internal.corp/v1',
     },
   });
 }
@@ -91,6 +66,23 @@ describe('DtbPullFlow integration', () => {
       updated_at_utc: '2026-12-14T00:00:00Z',
     };
 
+    function integrityChecks(passed: boolean) {
+      return {
+        business_status_ok: passed, attachment_complete: passed, pagination_contiguous: passed,
+        total_count_matched: passed, scope_authorized: passed, snapshot_immutable_staged: passed,
+      };
+    }
+
+    function emptyArtifacts() {
+      return {
+        task_query_key: null,
+        table_row_count: 0, table_expected_total: null, table_pages_received: 0, table_pages_expected: null,
+        task_row_count: 0, task_expected_total: null, task_pages_received: 0, task_pages_expected: null,
+        table_artifact_sha256: null, table_artifact_bytes: 0, task_artifact_sha256: null, task_artifact_bytes: 0,
+        changed_table_count: 0, table_fqns: [], integrity_checks: integrityChecks(false),
+      };
+    }
+
     const batches: Array<Record<string, unknown>> = [
       {
         batch_id: 'dtb_fail_old',
@@ -109,29 +101,7 @@ describe('DtbPullFlow integration', () => {
         scope_changed: false,
         deletion_inference_allowed: false,
         table_query_key: 'qk_old',
-        task_query_key: null,
-        table_row_count: 0,
-        table_expected_total: null,
-        table_pages_received: 0,
-        table_pages_expected: null,
-        task_row_count: 0,
-        task_expected_total: null,
-        task_pages_received: 0,
-        task_pages_expected: null,
-        table_artifact_sha256: null,
-        table_artifact_bytes: 0,
-        task_artifact_sha256: null,
-        task_artifact_bytes: 0,
-        changed_table_count: 0,
-        table_fqns: [],
-        integrity_checks: {
-          business_status_ok: false,
-          attachment_complete: false,
-          pagination_contiguous: false,
-          total_count_matched: false,
-          scope_authorized: false,
-          snapshot_immutable_staged: false,
-        },
+        ...emptyArtifacts(),
         snapshot_status: 'rejected',
         build_status: 'not_triggered',
         deadline_at_utc: '2026-12-14T01:05:00Z',
@@ -150,63 +120,53 @@ describe('DtbPullFlow integration', () => {
 
       if (path === '/api/v1/auth/session') return sessionOk();
       if (path === '/api/v1/projects') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'req_p',
-          data: {
-            items: [
-              {
-                project_id: 'proj_dw',
-                name: '数仓甲',
-                description: '',
-                type: 'warehouse',
-                default_dialect: 'Doris',
-                git_repo_url: '',
-                dtb_pull_configured: true,
-                storage_backend: 'postgresql',
-                status: 'active',
-                provision_state: { postgresql: 'done' },
-                b_table_count: 0,
-                members_version: 1,
-                created_at_utc: '2026-12-14T00:00:00Z',
-                updated_at_utc: '2026-12-14T00:00:00Z',
-              },
-              {
-                project_id: 'proj_kb',
-                name: '纯知识丙',
-                description: '',
-                type: 'knowledge_only',
-                default_dialect: null,
-                git_repo_url: '',
-                dtb_pull_configured: false,
-                storage_backend: 'postgresql',
-                status: 'active',
-                provision_state: { postgresql: 'done' },
-                b_table_count: 0,
-                members_version: 1,
-                created_at_utc: '2026-12-14T00:00:00Z',
-                updated_at_utc: '2026-12-14T00:00:00Z',
-              },
-            ],
-            total: 2,
-          },
+        return okResponse('req_p', {
+          items: [
+            {
+              project_id: 'proj_dw',
+              name: '数仓甲',
+              description: '',
+              type: 'warehouse',
+              default_dialect: 'Doris',
+              git_repo_url: '',
+              dtb_pull_configured: true,
+              storage_backend: 'postgresql',
+              status: 'active',
+              provision_state: { postgresql: 'done' },
+              b_table_count: 0,
+              members_version: 1,
+              created_at_utc: '2026-12-14T00:00:00Z',
+              updated_at_utc: '2026-12-14T00:00:00Z',
+            },
+            {
+              project_id: 'proj_kb',
+              name: '纯知识丙',
+              description: '',
+              type: 'knowledge_only',
+              default_dialect: null,
+              git_repo_url: '',
+              dtb_pull_configured: false,
+              storage_backend: 'postgresql',
+              status: 'active',
+              provision_state: { postgresql: 'done' },
+              b_table_count: 0,
+              members_version: 1,
+              created_at_utc: '2026-12-14T00:00:00Z',
+              updated_at_utc: '2026-12-14T00:00:00Z',
+            },
+          ],
+          total: 2,
         });
       }
       if (path === '/api/v1/projects/proj_dw/warehouse-overview') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'req_wo',
-          data: {
-            project_id: 'proj_dw',
-            project_name: '数仓甲',
-            project_type: 'warehouse',
-            default_dialect: 'Doris',
-            status: 'active',
-            dtb_pull_configured: true,
-            b_table_count: 2,
-          },
+        return okResponse('req_wo', {
+          project_id: 'proj_dw',
+          project_name: '数仓甲',
+          project_type: 'warehouse',
+          default_dialect: 'Doris',
+          status: 'active',
+          dtb_pull_configured: true,
+          b_table_count: 2,
         });
       }
       if (path === '/api/v1/builds/proj_dw/dtb-pull' && method === 'GET') {
@@ -218,24 +178,19 @@ describe('DtbPullFlow integration', () => {
         }
         const page = Number(url.searchParams.get('page') ?? 1);
         const allowed = batches.filter((batch) => batch.scope_hash === config.scope_hash);
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'req_ov',
-          data: {
-            project_id: 'proj_dw',
-            project_name: '数仓甲',
-            project_type: 'warehouse',
-            config,
-            items: allowed.slice((page - 1) * 5, page * 5),
-            total: allowed.length,
-            page,
-            page_size: 5,
-            active_batch_id:
-              allowed.find((b) => b.status === 'polling')?.batch_id ?? null,
-            latest_succeeded_batch_id:
-              allowed.find((b) => b.status === 'succeeded')?.batch_id ?? null,
-          },
+        return okResponse('req_ov', {
+          project_id: 'proj_dw',
+          project_name: '数仓甲',
+          project_type: 'warehouse',
+          config,
+          items: allowed.slice((page - 1) * 5, page * 5),
+          total: allowed.length,
+          page,
+          page_size: 5,
+          active_batch_id:
+            allowed.find((b) => b.status === 'polling')?.batch_id ?? null,
+          latest_succeeded_batch_id:
+            allowed.find((b) => b.status === 'succeeded')?.batch_id ?? null,
         });
       }
       if (path === '/api/v1/builds/proj_dw/dtb-pull/config' && method === 'PUT') {
@@ -263,7 +218,7 @@ describe('DtbPullFlow integration', () => {
         config.max_deletions = body.max_deletions;
         config.catalog_whitelist = body.catalog_whitelist;
         config.scope_hash = 'hash_updated_9999';
-        return jsonResponse({ code: 'OK', message: 'updated', request_id: 'req_cfg', data: config });
+        return okResponse('req_cfg', config, 'updated');
       }
       if (path === '/api/v1/builds/proj_dw/dtb-pull/trigger' && method === 'POST') {
         const created = {
@@ -283,29 +238,7 @@ describe('DtbPullFlow integration', () => {
           scope_changed: true,
           deletion_inference_allowed: false,
           table_query_key: 'qk_tbl_resumable',
-          task_query_key: null,
-          table_row_count: 0,
-          table_expected_total: null,
-          table_pages_received: 0,
-          table_pages_expected: null,
-          task_row_count: 0,
-          task_expected_total: null,
-          task_pages_received: 0,
-          task_pages_expected: null,
-          table_artifact_sha256: null,
-          table_artifact_bytes: 0,
-          task_artifact_sha256: null,
-          task_artifact_bytes: 0,
-          changed_table_count: 0,
-          table_fqns: [],
-          integrity_checks: {
-            business_status_ok: false,
-            attachment_complete: false,
-            pagination_contiguous: false,
-            total_count_matched: false,
-            scope_authorized: false,
-            snapshot_immutable_staged: false,
-          },
+          ...emptyArtifacts(),
           snapshot_status: 'not_staged',
           build_status: 'not_triggered',
           deadline_at_utc: '2026-12-14T02:05:00Z',
@@ -335,15 +268,8 @@ describe('DtbPullFlow integration', () => {
         target.manifest_sha256 = 'f'.repeat(64);
         target.table_artifact_sha256 = 'abc123def456';
         target.snapshot_status = 'staged_readonly';
-        target.integrity_checks = {
-          business_status_ok: true,
-          attachment_complete: true,
-          pagination_contiguous: true,
-          total_count_matched: true,
-          scope_authorized: true,
-          snapshot_immutable_staged: true,
-        };
-        return jsonResponse({ code: 'OK', message: 'resumed', request_id: 'req_res', data: target });
+        target.integrity_checks = integrityChecks(true);
+        return okResponse('req_res', target, 'resumed');
       }
       if (path === '/api/v1/builds/proj_dw/dtb-pull/batches/dtb_poll_01/confirm-import' &&
           method === 'POST') {
@@ -356,7 +282,7 @@ describe('DtbPullFlow integration', () => {
         batch.snapshot_status = 'imported';
         batch.build_status = 'queued';
         batch.build_job_id = 'job_candidate';
-        return jsonResponse({ code: 'OK', message: 'imported', request_id: 'req_ok', data: batch });
+        return okResponse('req_ok', batch, 'imported');
       }
       throw new Error(`Unexpected fetch: ${method} ${path}`);
     });
@@ -479,13 +405,16 @@ describe('DtbPullFlow integration', () => {
     expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('GET');
   });
 
-  it.each([true, false])('reconciles a lost configuration response against persisted scope, match=%s', async matches => {
+  it.each(['all', 'except cron', 'except catalog', 'except lineage'])('reconciles a lost configuration response against persisted scope, match=%s', async match => {
+    const matches = match === 'all';
     const { user, config, fetchMock, failReload } = openPullPanel();
     await user.click(await screen.findByTestId('btn-edit-dtb-config'));
     const cron = screen.getByTestId('input-dtb-cron');
     await user.clear(cron);
     await user.type(cron, '0 4 * * *');
-    if (matches) config.cron_expr = '0 4 * * *';
+    if (match !== 'except cron') config.cron_expr = '0 4 * * *';
+    if (match === 'except catalog') config.catalog_whitelist = ['hive.hotel_dw'];
+    if (match === 'except lineage') config.include_lineage = false;
     fetchMock.mockRejectedValueOnce(new TypeError('network'));
     failReload();
     await user.click(screen.getByTestId('btn-save-dtb-config'));
@@ -496,6 +425,7 @@ describe('DtbPullFlow integration', () => {
     expect(screen.getByTestId('dtb-pull-banner')).toHaveTextContent(matches ? /回读确认/ : /与草稿不一致/);
     if (!matches) {
       expect(cron).toHaveValue('0 4 * * *');
+      expect(screen.getByTestId('input-dtb-whitelist')).toHaveValue('hive.air_dw');
       expect(screen.getByTestId('btn-save-dtb-config')).toBeEnabled();
     }
     expect(fetchMock.mock.calls.filter(([,init]) => init?.method === 'PUT')).toHaveLength(1);

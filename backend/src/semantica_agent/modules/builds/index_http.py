@@ -1,7 +1,6 @@
 """Direct, non-redirecting embedding and rerank clients."""
 
 import json
-import struct
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import urlsplit
@@ -9,6 +8,19 @@ from urllib.parse import urlsplit
 from semantica_agent.modules.operations.models import InfraService
 
 _MAX_RESPONSE = 64 * 1024 * 1024
+
+
+def _endpoint(endpoint, kind):
+    url = urlsplit(endpoint)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError(f"Invalid {kind} endpoint")
+    return url, HTTPSConnection if url.scheme == "https" else HTTPConnection
 
 
 class ModelClient:
@@ -23,19 +35,11 @@ class ModelClient:
         self._secrets = secrets
 
     def _post(self, service: str, path: str, body: dict) -> dict:
-        url = urlsplit(self.services[service].endpoint)
-        if (
-            url.scheme not in ("http", "https")
-            or not url.hostname
-            or url.username is not None
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("Invalid index endpoint")
-        secret = self._secrets[service]
-        auth = "Bearer " + secret
-        connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-        headers = {"Content-Type": "application/json", "Authorization": auth}
+        url, connection = _endpoint(self.services[service].endpoint, "index")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + self._secrets[service],
+        }
         try:
             return _post_json(
                 connection(url.hostname, url.port, timeout=0.8 if service == "rerank" else 20),
@@ -72,29 +76,38 @@ def _post_json(connection, path: str, headers: dict, body: dict) -> dict:
             return json.loads(data)
 
 
+def indexed_values(rows: object, count: int, field: str, error: str) -> list:
+    """Return a complete batch in request order. JSON true and 1.0 are not positions."""
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ValueError(error)
+    ordered = [None] * count
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(error)
+        index, value = row.get("index"), row.get(field)
+        if type(index) is not int or not 0 <= index < count:
+            raise ValueError(error)
+        if value is None or ordered[index] is not None:
+            raise ValueError(error)
+        ordered[index] = value
+    return ordered
+
+
 def checked_embeddings(config: dict, response: dict, count: int) -> list:
+    if not isinstance(response, dict):
+        raise ValueError("Embedding batch mismatch")
     if config.get("model_version") and (
         response.get("model_version") != config["model_version"]
         or response.get("model", config["model"]) != config["model"]
     ):
         raise ValueError("Embedding model revision changed")
-    data = sorted(response["data"], key=lambda row: row["index"])
-    if "error" in response or [row["index"] for row in data] != list(range(count)):
+    if "error" in response:
         raise ValueError("Embedding batch mismatch")
-    return [row["embedding"] for row in data]
+    return indexed_values(response.get("data"), count, "embedding", "Embedding batch mismatch")
 
 
 def probe_embedding(endpoint: str, params: dict, secret: str | None, timeout: float) -> None:
-    url = urlsplit(endpoint)
-    if (
-        url.scheme not in ("http", "https")
-        or not url.hostname
-        or url.username is not None
-        or url.query
-        or url.fragment
-    ):
-        raise ValueError("Invalid embedding endpoint")
-    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    url, connection = _endpoint(endpoint, "embedding")
     headers = {"Content-Type": "application/json"}
     if secret:
         headers["Authorization"] = "Bearer " + secret.strip()
@@ -104,13 +117,20 @@ def probe_embedding(endpoint: str, params: dict, secret: str | None, timeout: fl
         headers,
         {"model": params["model"], "input": ["health check"], "encoding_format": "float"},
     )
-    vector = checked_embeddings(params, response, 1)[0]
-    if (
-        not isinstance(vector, list)
-        or len(vector) != params["dim"]
-        or not all(type(v) in (int, float) and abs(v) <= 3.4028234663852886e38 for v in vector)
-    ):
+    checked_vector_peak(checked_embeddings(params, response, 1)[0], params["dim"])
+
+
+def checked_vector_peak(vector, dim, *, zero_error="Zero embedding") -> float:
+    """Validate float32 components and return their largest absolute value."""
+    if not isinstance(vector, list) or len(vector) != dim:
         raise ValueError("Invalid embedding")
-    fmt = f"<{len(vector)}f"
-    if not any(struct.unpack(fmt, struct.pack(fmt, *vector))):
-        raise ValueError("Zero embedding")
+    peak = 0.0
+    for v in vector:
+        if type(v) not in (int, float) or not (magnitude := abs(v)) <= 3.4028234663852886e38:
+            raise ValueError("Invalid embedding")
+        if magnitude > peak:
+            peak = magnitude
+    # Half of the smallest float32 subnormal rounds to even (zero).
+    if peak <= 2.0**-150:
+        raise ValueError(zero_error)
+    return peak

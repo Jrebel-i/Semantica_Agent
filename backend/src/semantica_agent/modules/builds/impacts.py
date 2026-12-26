@@ -2,13 +2,16 @@
 
 import json
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from hashlib import sha256
 
-from sqlalchemy import select
+from sqlalchemy import event, select
+
+from semantica_agent.db.engine import database_session, read_snapshot
 
 from .diff import _walk
 from .models import RuntimeDisable
-from .visibility import effective_recall, source_failures
+from .visibility import effective_recall, recall_enabled, source_failures
 
 LABELS = {
     "business_conflict": "业务口径冲突",
@@ -61,10 +64,17 @@ def cause(view, ref, code, trigger, detail=None):
 
 
 def entries(db, view):
+    pid = view["project_id"]
+    # Only a fixed read snapshot shares rows. Legacy causes still depend on the view.
+    records = db.info.get("impact_snapshot", {})
+    key = "disables", pid
+    if key not in records:
+        row = RuntimeDisable
+        records[key] = db.execute(
+            select(row.ref, row.source_job_id, row.reasons).filter_by(project_id=pid)
+        ).all()
     result = {}
-    for row in db.scalars(
-        select(RuntimeDisable).where(RuntimeDisable.project_id == view["project_id"])
-    ):
+    for row in records[key]:
         for item in json.loads(row.reasons):
             if isinstance(item, str):
                 # Pre-S17 rows had no recovery proof. Keep them fenced for review.
@@ -73,19 +83,28 @@ def entries(db, view):
     return result
 
 
+def _group(rows, key):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row[key]].append(row)
+    return groups
+
+
 def save(db, build, items):
-    grouped = defaultdict(list)
-    for item in items.values():
-        grouped[item["ref"]].append(item)
-    for ref, values in grouped.items():
-        db.merge(
-            RuntimeDisable(
-                project_id=build.project_id,
-                ref=ref,
-                source_job_id=build.job_id,
-                reasons=json.dumps(values, ensure_ascii=False, sort_keys=True),
-            )
-        )
+    if not items:
+        return
+    # Writers hold the project lock. Fetch existing identities together so
+    # saving a damaged batch does not check for each key in a separate query.
+    pid = build.project_id
+    existing = db.scalars(select(RuntimeDisable).filter_by(project_id=pid))
+    current = {row.ref: row for row in existing}
+    for ref, values in _group(items.values(), "ref").items():
+        row = current.get(ref)
+        if row is None:
+            row = RuntimeDisable(project_id=pid, ref=ref)
+            db.add(row)
+        row.source_job_id = build.job_id
+        row.reasons = json.dumps(values, ensure_ascii=False, sort_keys=True)
 
 
 def imported_batch(db, batch):
@@ -161,6 +180,7 @@ def publication_proofs(db, previous, candidate, delta, repaired):
         items.setdefault(item["id"], item)
     accepted = {}
     inherited = {}
+    by_ref = None
     for key, item in items.items():
         ref = item["ref"]
         evidence = candidate["evidence"].get(ref, {})
@@ -168,7 +188,9 @@ def publication_proofs(db, previous, candidate, delta, repaired):
         review = candidate.get("asset_reviews", {}).get(ref, {})
         code = item["cause_code"]
         if code == "evidence_damaged":
-            records = [r for r in candidate["evidence_manifest"] if r["entity_ref"] == ref]
+            if by_ref is None:
+                by_ref = _group(candidate["evidence_manifest"], "entity_ref")
+            records = by_ref.get(ref)
             if records and not damaged_approvals(item, records):
                 accepted[key] = dict(
                     definition=definition(candidate, ref), basis=candidate["evidence_sha256"]
@@ -279,7 +301,6 @@ def dependencies(view):
     edges = defaultdict(set)
     metrics = {ref for ref in view["evidence"] if ref.startswith("metric:")}
     incoming = dict.fromkeys(metrics, 0)
-    unresolved = set()
     for ref, node in view["evidence"].items():
         data = node.get("payload", {})
         sources = set(node["sources"])
@@ -294,8 +315,6 @@ def dependencies(view):
                 continue
             edges[parent].add(ref)
             if ref in metrics and parent.startswith("metric:"):
-                if parent not in metrics:
-                    unresolved.add(ref)
                 incoming[ref] += 1
     # Unconsumed nodes are cycles, missing dependencies or their downstream users.
     ready = deque(ref for ref, count in incoming.items() if not count)
@@ -304,7 +323,8 @@ def dependencies(view):
             incoming[child] -= 1
             if not incoming[child]:
                 ready.append(child)
-    return edges, unresolved | {ref for ref, count in incoming.items() if count}
+    # Missing parents never enter the queue, so their edge counts remain positive.
+    return edges, {ref for ref, count in incoming.items() if count}
 
 
 def damaged_approvals(item, records):
@@ -315,58 +335,111 @@ def damaged_approvals(item, records):
     )
 
 
-def applies(view, item):
+def applies(view, item, by_ref=None):
     if item["cause_code"] in LOCAL_CAUSES:
         version = definition(view, item["ref"])
         return version == item["definition_sha256"]
     if item["cause_code"] == "evidence_damaged":
-        return damaged_approvals(item, view.get("evidence_manifest", []))
+        records = (
+            view.get("evidence_manifest", ()) if by_ref is None else by_ref.get(item["ref"], ())
+        )
+        return damaged_approvals(item, records)
     return True
 
 
-def remember_damage(db, view, items):
+def remember_damage(db, pid, seal, items):
     from ..warehouse.publication import lock_project
     from .models import Build
-    from .policy import digest
+    from .policy import verified_manifest
 
-    pid = view["project_id"]
     lock_project(db, pid)
-    build = db.scalar(
-        select(Build).filter_by(
-            project_id=pid,
-            stage="published",
-            published_digest=digest(
-                json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            ),
+    build = db.execute(
+        select(Build.project_id, Build.job_id, Build.manifest, Build.published_digest).filter_by(
+            project_id=pid, stage="published", published_digest=seal
         )
-    )
-    if not build:
-        raise ValueError("Unverified evidence manifest")
-    current = entries(db, view)
+    ).first()
+    current = entries(db, verified_manifest(build))
+    before = len(current)
     for item in items:
         current.setdefault(item["id"], item)
-    save(db, build, current)
-    db.flush()
+    if len(current) > before:
+        save(db, build, current)
+        db.flush()
     return current
+
+
+def _damage_committed(db):
+    # A savepoint may have rolled back findings even when the outer transaction commits.
+    if not db.in_nested_transaction() and not db.info.get("damage_in_savepoint"):
+        db.info["pending_evidence_damage"].clear()
+
+
+def _finish_damage(db, transaction):
+    if transaction.parent is not None:
+        return
+    db.info.pop("damage_in_savepoint", None)
+    pending = db.info["pending_evidence_damage"]
+    if pending:
+        # Only the original evidence findings survive a rejected action or read-only close.
+        # The old connection and its locks have been released before we re-read the ledger.
+        db.info["pending_evidence_damage"] = {}
+        with database_session(db.get_bind()) as writer, writer.begin():
+            for (pid, seal), items in pending.items():
+                remember_damage(writer, pid, seal, items)
+
+
+def _record_damage(db, view, damage):
+    from .policy import digest
+
+    # Capture the seal before a caller can restrict the in-memory SQL projection.
+    pid = view["project_id"]
+    seal = digest(json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    if "pending_evidence_damage" not in db.info:
+        db.info["pending_evidence_damage"] = {}
+        event.listen(db, "after_commit", _damage_committed)
+        event.listen(db, "after_transaction_end", _finish_damage)
+    if db.in_nested_transaction():
+        db.info["damage_in_savepoint"] = True
+    db.info["pending_evidence_damage"].setdefault((pid, seal), []).extend(damage)
+    if "impact_snapshot" not in db.info:
+        return remember_damage(db, pid, seal, damage)
+
+
+@contextmanager
+def impact_snapshot(engine):
+    """Keep damage found during a fixed read, including reads rejected as unavailable."""
+    with read_snapshot(engine) as session:
+        session.info["impact_snapshot"] = {}
+        try:
+            yield session
+        finally:
+            session.info.pop("impact_snapshot")
 
 
 def impacts(db, view, failures=None, *, online_recall=None):
     edges, unknown = dependencies(view)
     rows = entries(db, view)
+    # Several releases can share a Git commit. Keep earlier findings visible within this read.
+    for (pid, _), findings in db.info.get("pending_evidence_damage", {}).items():
+        if pid == view["project_id"]:
+            for item in findings:
+                rows.setdefault(item["id"], item)
     if failures is None:
         if online_recall is None:
             online_recall = effective_recall(db, view)
         failures = source_failures(db, view, online_recall=online_recall)
+    by_ref = None
     damage = []
     transient = {}
     for ref, findings in failures.items():
         for code, trigger in findings:
             if code == "evidence_damaged":
+                if by_ref is None:
+                    by_ref = _group(view["evidence_manifest"], "entity_ref")
                 approvals = [
                     [r["proposal_id"], r["revision"]]
-                    for r in view["evidence_manifest"]
-                    if r["entity_ref"] == ref
-                    and trigger in (r["source_evidence_sha256"], r["evidence_sha256"])
+                    for r in by_ref.get(ref, ())
+                    if trigger in (r["source_evidence_sha256"], r["evidence_sha256"])
                 ]
                 owner = sha256(json.dumps(sorted(approvals)).encode()).hexdigest()
                 item = cause(view, ref, code, f"{trigger} · {owner}")
@@ -377,7 +450,7 @@ def impacts(db, view, failures=None, *, online_recall=None):
                 item = cause(view, ref, code, trigger)
             transient[item["id"]] = item
     if damage:
-        rows = remember_damage(db, view, damage)
+        rows.update(_record_damage(db, view, damage) or {})
     rows.update(transient)
     for ref in unknown:
         item = cause(view, ref, "unknown", view["c_commit"])
@@ -389,7 +462,9 @@ def impacts(db, view, failures=None, *, online_recall=None):
         if pending and item["cause_code"] in LOCAL_CAUSES:
             item = dict(item, definition_sha256=pending)
         proof = view.get("recovery_proofs", {}).get(key) if key not in transient else None
-        if not proof and not applies(view, item):
+        if not proof and by_ref is None and item["cause_code"] == "evidence_damaged":
+            by_ref = _group(view.get("evidence_manifest", ()), "entity_ref")
+        if not proof and not applies(view, item, by_ref):
             continue
         root = item["ref"]
         targets = _walk(edges, [root])
@@ -415,26 +490,34 @@ def impacts(db, view, failures=None, *, online_recall=None):
 def commit_blocks(db, pid, sha, assets):
     """A commit cannot disambiguate evidence-only releases. Intersect topic visibility."""
     from .models import Build, CurrentRelease
-    from .policy import baseline
+    from .policy import baseline, verified_manifest
 
     current = db.get(CurrentRelease, pid)
+    live = None if current else False
     selected = None
     blocked = {}
     topics = {ref for ref, asset in assets.items() if asset.kind == "knowledge"}
-    visible = set(topics)
-    versions = db.scalars(
-        select(Build.release_id).filter_by(project_id=pid, c_commit=sha, stage="published")
-    ).all()
-    for version in versions:
-        view = baseline(db, pid, version)
-        restrictions = active_blocks(db, view)
+    visible = None
+    releases = (
+        select(Build.release_id, Build.manifest, Build.published_digest)
+        .filter_by(project_id=pid, c_commit=sha, stage="published")
+        .execution_options(yield_per=16)
+    )
+    for row in db.execute(releases):
+        view = verified_manifest(row)
+        pinned = recall_enabled(view)
+        is_current = current and row.release_id == current.release_id
+        if pinned and live is None:
+            live = is_current or recall_enabled(baseline(db, pid, current.release_id))
+        restrictions = active_blocks(db, view, online_recall=pinned and live)
+        if visible is None:
+            visible = topics.copy()
         visible.intersection_update(view.get("topics", {}))
         visible.difference_update(restrictions)
-        if current and current.release_id == version:
+        if is_current:
             selected, blocked = view, restrictions
     # Commit-only reads have no approved publication to attest an unpublished topic.
-    hidden = topics - visible if versions else topics
-    return selected, blocked, hidden
+    return selected, blocked, topics - (visible or set())
 
 
 def active_blocks(db, view, failures=None, *, online_recall=None):

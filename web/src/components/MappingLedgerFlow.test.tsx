@@ -1,19 +1,13 @@
+import { catalogWarehouse } from '../test/projectFixtures';
 import previews from '../test/mapping-previews.json';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import ledger from '../test/mapping-ledger.json';
+import ledger from '../test/mapping-ledger';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
-const project: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: ledger.project_id, name: '航线数仓', type: 'warehouse', status: 'active',
-  description: '', dtb_pull_configured: true, b_table_count: 3, members_version: 1,
-  git_repo_url: '',
-  created_at_utc: '', updated_at_utc: '', provision_state: { postgresql: 'done' },
-};
+const project = catalogWarehouse(ledger.project_id);
 const android = 'concept:channel__android_native_client';
 const table = 'hive.air_dw.dws_air_ticket_sales_1d';
 const binding = 'binding:air__sales_android';
@@ -147,12 +141,31 @@ it.each(['/preview','/drafts'])('adopts latest ledger after %s conflict and save
   expect(writes.at(-1)).toMatchObject({mapping_batch_id:'b2',mapping_commit_sha:'c2',base_commit:'file-v2',yaml_content:'updated preview'});
 });
 
-it('hides names and paths on denial', async () => {
-  openLedger(ledger, '/mapping?tab=mapping', 403);
+it.each([401, 403])('hides names, paths and edits on %i', async status => {
+  const { writes } = openLedger(ledger, '/mapping?tab=mapping', status);
   expect(await screen.findByRole('alert')).toHaveTextContent('无权');
   expect(document.body).not.toHaveTextContent('secret.yaml');
   expect(document.body).not.toHaveTextContent(table);
+  expect(screen.queryByTestId('mapping-new')).toBeNull();
+  expect(writes).toHaveLength(0);
 });
+
+it.each(['preview', 'save'].flatMap(action => [401, 403].map(status => ({ action, status }))))(
+  'clears the open mapping and editor after $action returns $status', async ({ action, status }) => {
+    const { user } = openLedger(ledger, '/mapping?' + new URLSearchParams({ ...version, entity_ref: refunded }));
+    await user.click(await screen.findByTestId('mapping-remap-' + refunded));
+    await user.selectOptions(screen.getByTestId('mapping-column'), 'refund_ticket_num');
+    if (action === 'save') await user.click(screen.getByTestId('mapping-preview'));
+    const submit = await screen.findByTestId('mapping-' + action);
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ code: 'DENIED', message: 'denied' }, { status }));
+    await user.click(submit);
+    expect(await screen.findByRole('alert')).toHaveTextContent('无权');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByTestId('mapping-new')).toBeNull();
+    expect(screen.queryByTestId('mapping-detail')).toBeNull();
+    expect(document.body).not.toHaveTextContent(table);
+  },
+);
 
 
 it('keeps historical dependency navigation on one snapshot and disables all physical edits', async () => {

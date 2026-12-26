@@ -51,7 +51,7 @@ def register(grants, release, node, locator, *, whole_topic=False):
 
 
 def unavailable():
-    return AppError(status_code=404, code="EVIDENCE_UNAVAILABLE", message="出处不可用，请重新检索")
+    return AppError.not_found("EVIDENCE_UNAVAILABLE", "出处不可用，请重新检索")
 
 
 def bind(context, release):
@@ -68,9 +68,7 @@ def bind(context, release):
 def search(state, actor, context, args):
     query = args["query"].strip()
     if not query or len(query) > 512:
-        raise AppError(
-            status_code=422, code="INVALID_QUERY", message="请输入 1 至 512 个字符的检索词"
-        )
+        raise AppError.invalid("INVALID_QUERY", "请输入 1 至 512 个字符的检索词")
     allowed = {"A", "C", "B"} if actor.project_type == "warehouse" else {"A", "C"}
     zones = sorted(allowed.intersection(args.get("zones", allowed)))
     shared = (state.engine, state.settings, context.project_id)
@@ -107,8 +105,8 @@ def search(state, actor, context, args):
         similar_tickets=[],
         ambiguity_candidates=[],
     )
-    chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"}
-    nodes = {n["id"]: n for n in view["graph"]}
+    chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"} if "A" in zones else {}
+    nodes = {n["id"]: n for n in view["graph"]} if "B" in zones or "C" in zones else {}
     evidence = dict(context.evidence)
     restricted = False
     for hit in hits:
@@ -200,17 +198,21 @@ def search(state, actor, context, args):
     return data, " ".join(notices)
 
 
-def matching_term(query, name, payload):
+def matching_term(query, name, payload, *, folded=None):
     """Keep the longest term, including a shared noun in a longer question."""
-    text = query.casefold()
+    text = query.casefold() if folded is None else folded
     labels = [name, *(payload.get("ai_context") or {}).get("synonyms", [])]
     matches = []
     for label in labels:
-        if label and label.casefold() in text:
+        if not label:
+            continue
+        normalized = label.casefold()
+        if normalized in text:
             matches.append(label)
-        elif label and text in label.casefold():
+        elif text in normalized:
             matches.append(query)
-        elif label and not label.isascii():
+        elif len(text) >= 3 and not label.isascii() and label[-3:].casefold() in text:
+            # Every allowed suffix contains the folded last three characters.
             # For example 按承运人统计净销售额 matches two carrier names and 机票净销售额.
             for size in range(min(len(text), len(label) - 1, 32), 2, -1):
                 if label[-size:].casefold() in text:
@@ -220,89 +222,122 @@ def matching_term(query, name, payload):
 
 
 def matched_entities(query, nodes):
+    text = query.casefold()
     matches = {}
     for ref, node in nodes.items():
         if node["zone"] != "C" or node["kind"] not in {"metric", "concept", "segment"}:
             continue
         payload = node["payload"]
         name = payload.get("display_name") or node.get("name") or ref
-        term = ref if ref.casefold() in query.casefold() else matching_term(query, name, payload)
+        term = ref if ref.casefold() in text else matching_term(query, name, payload, folded=text)
         if term:
             matches[ref] = term.casefold()
     # A specified name (e.g. 出票承运人) takes precedence over a shared suffix.
-    terms = set(matches.values())
-    matches = {
-        ref: term
-        for ref, term in matches.items()
-        if not any(term != other and term in other for other in terms)
-    }
-    for ref in matches:
-        for relation in nodes[ref]["payload"].get("relations", []):
-            target = relation["target"]
-            if (
-                relation["type"] == "mutually-exclusive"
-                and target in matches
-                and matches[ref] != matches[target]
-            ):
-                matches[ref] = matches[target] = matches[ref] + "或" + matches[target]
-    return matches
+    longest = set()
+    for term in sorted(set(matches.values()), key=len, reverse=True):
+        if not any(term in other for other in longest):
+            longest.add(term)
+    return {ref: term for ref, term in matches.items() if term in longest}
 
 
 def matching_bindings(query, nodes, evidence, matched):
     """Fix an explicit role before narrowing by the metric's approved dependencies."""
-    metrics = [nodes[ref] for ref in matched if nodes[ref]["kind"] == "metric"]
-    possible = defaultdict(list)
-    for node in nodes.values():
-        if node["kind"] == "binding" and node.get("sql_eligible"):
-            possible[node["payload"]["concept_ref"]].append(node)
     bindings = defaultdict(list)
-    for ref in matched:
-        rows = possible[ref]
-        specified = [
-            node
-            for node in rows
-            if any(
-                label and label.casefold() in query.casefold()
-                for label in (
-                    node["payload"].get("role_alias"),
-                    evidence.get(node["id"], {}).get("column"),
-                )
-            )
-        ]
-        for node in specified or rows:
-            if all(node["id"] in metric["sources"] for metric in metrics):
-                bindings[ref].append(node)
+    concepts = {ref for ref in matched if nodes[ref]["kind"] == "concept"}
+    if not concepts:
+        return bindings
+
+    sources = [nodes[ref]["sources"] for ref in matched if nodes[ref]["kind"] == "metric"]
+    common = set(sources[0]).intersection(*sources[1:]) if sources else None
+    if sources and not common:
+        return bindings
+
+    text = query.casefold()
+    specified = set()
+    for node in nodes.values():
+        if node["kind"] != "binding" or not node.get("sql_eligible"):
+            continue
+        payload = node["payload"]
+        ref = payload["concept_ref"]
+        if ref not in concepts:
+            continue
+        role = payload.get("role_alias")
+        item = evidence.get(node["id"])
+        column = item and item.get("column")
+        if (role and role.casefold() in text) or (column and column.casefold() in text):
+            if ref not in specified:
+                # Suppress defaults even if this requested role has no common metric.
+                bindings.pop(ref, None)
+                specified.add(ref)
+        elif ref in specified:
+            continue
+        if common is None or node["id"] in common:
+            bindings[ref].append(node)
     return bindings
+
+
+def _choice_groups(nodes, matched):
+    """An exclusive relation is symmetric, but a chain cannot imply a single choice."""
+    terms = defaultdict(list)
+    links = defaultdict(set)
+    for ref, term in matched.items():
+        if nodes[ref]["kind"] not in {"concept", "metric"}:
+            continue
+        terms[term].append(ref)
+        for relation in nodes[ref]["payload"].get("relations", []):
+            target = relation["target"]
+            if (
+                relation["type"] == "mutually-exclusive"
+                and target in matched
+                and nodes[target]["kind"] == "concept"
+            ):
+                links[ref].add(target)
+                links[target].add(ref)
+    # A component is a clique iff all its members have the same closed neighborhood.
+    neighborhoods = defaultdict(list)
+    for ref, peers in links.items():
+        neighborhoods[frozenset(peers | {ref})].append(ref)
+    for group, members in neighborhoods.items():
+        if len(members) == len(group):
+            labels = {matched[ref] for ref in members}
+            if len(labels) > 1:
+                for label in labels:
+                    if group.issuperset(terms[label]):
+                        del terms[label]
+                yield sorted(members)
+        else:
+            for ref in members:
+                for peer in links[ref]:
+                    if ref < peer and matched[ref] != matched[peer]:
+                        yield [ref, peer]
+    yield from terms.values()
 
 
 def ambiguities(query, nodes, evidence, warehouse):
     """Check visible meanings before top_k can suppress a competing role."""
     matched = matched_entities(query, nodes)
-    bindings = (
-        matching_bindings(query, nodes, evidence, matched) if warehouse else defaultdict(list)
-    )
-    choices = defaultdict(list)
-    for ref, node in nodes.items():
-        if node["zone"] != "C" or node["kind"] not in {"concept", "metric"}:
-            continue
-        payload = node["payload"]
-        name = payload.get("display_name") or node.get("name") or ref
-        if term := matched.get(ref):
-            for binding in bindings[ref] or [None]:
+    bindings = matching_bindings(query, nodes, evidence, matched) if warehouse else {}
+    choices = []
+    for refs in _choice_groups(nodes, matched):
+        group = []
+        for ref in refs:
+            node = nodes[ref]
+            name = node["payload"].get("display_name") or node.get("name") or ref
+            for binding in bindings.get(ref) or [None]:
+                if len(group) >= 20:
+                    break
                 item = dict(entity_ref=ref, display_name=name)
                 if binding:
                     if role := binding["payload"].get("role_alias"):
                         item["display_name"] += f"（{role}）"
                     if column := evidence.get(binding["id"], {}).get("column"):
                         item["column"] = column
-                group = choices[term.casefold()]
-                if len(group) < 20 and item not in group:
+                if item not in group:
                     group.append(item)
-    return [
-        dict(term=term, candidates=rows[:20])
-        for term, rows in sorted(choices.items())
-        if len(rows) > 1
-    ][:20]
+        if len(group) > 1:
+            term = "或".join(dict.fromkeys(matched[row["entity_ref"]] for row in group))
+            choices.append(dict(term=term, candidates=group))
+    return sorted(choices, key=lambda row: row["term"])[:20]
 
 
 @dataclass(frozen=True)
@@ -461,11 +496,9 @@ def read_c(release, context, refs, args, *, prior_usage=0):
             text = "\n".join(body.split("\n")[start - first : end - first + 1]).removesuffix("\r")
     else:
         if "start_line" in args or "end_line" in args:
-            raise AppError(status_code=422, code="YAML_LINES_FORBIDDEN", message="YAML 不支持行号")
+            raise AppError.invalid("YAML_LINES_FORBIDDEN", "YAML 不支持行号")
         if len(valid) != 1:
-            raise AppError(
-                status_code=422, code="ANCHOR_REQUIRED", message="请选择本次获准的资产锚点"
-            )
+            raise AppError.invalid("ANCHOR_REQUIRED", "请选择本次获准的资产锚点")
         if grant["anchor"] != node["id"]:
             raise unavailable()
         asset = definition(node, nodes)
@@ -507,7 +540,5 @@ def usage(grants):
 def charge(grants, size, *, prior_usage=0):
     used = usage(grants)
     if prior_usage + used + size > READ_LIMIT:
-        raise AppError(
-            status_code=422, code="READ_BUDGET_EXCEEDED", message="精读剩余预算不足，请分段读取"
-        )
+        raise AppError.invalid("READ_BUDGET_EXCEEDED", "精读剩余预算不足，请分段读取")
     grants[USAGE] = dict(zone="usage", characters=used + size)

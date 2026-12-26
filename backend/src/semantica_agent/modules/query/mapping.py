@@ -91,17 +91,20 @@ class Mapping:
             raise ValueError("字段映射失效")
         return key
 
+    def mapped_fields(self, origin):
+        return {
+            ref
+            for ref in self.fields[origin]
+            if self.datasets[origin[0]].intersection(self.items[ref]["sources"])
+        }
+
     def check_origins(self, analysis):
         for table in analysis.tables:
             if not self.datasets[table]:
                 raise ValueError(f"物理表没有可用数据集 · {table}")
             self.used.update(self.datasets[table])
         for origin in set(analysis.columns.values()):
-            fields = {
-                ref
-                for ref in self.fields[origin]
-                if self.datasets[origin[0]].intersection(self.items[ref]["sources"])
-            }
+            fields = self.mapped_fields(origin)
             if not fields:
                 raise ValueError(f"物理列未映射或已隔离 · {origin[0]}.{origin[1]}")
             self.used.update(fields)

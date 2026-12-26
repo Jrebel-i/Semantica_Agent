@@ -3,7 +3,7 @@ import {CliPlans} from './CliPlans';
 import {CliClarifications} from './CliClarifications';
 import {SharedConversation, SummaryText} from './ChatShares';
 import {ChatTranscript, EvidenceDrawer} from './ChatTranscript';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import type { SessionData } from '../lib/authApi';
 import type { ProjectItem } from '../lib/projectsApi';
@@ -34,7 +34,8 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const projectId = project.project_id;
   const canConfigure = canAccessView(session, 'settings', projectId);
   const composer = useAskDraft(models, canConfigure);
-  const {runs, attachments, current, draft, setDraft, error, evidence} = chat;
+  const {runs, attachments, current, draft, setDraft, error, evidence, setEvidence} = chat;
+  const showEvidence = useCallback((runId:string, trigger:HTMLButtonElement) => setEvidence({runId,trigger}), [setEvidence]);
   const pending = chat.pending || chat.rowTarget===current?.session_id || attachments.busy;
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
@@ -168,7 +169,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </div>}
     {readOnly && <p>已归档，只能查看历史配置。</p>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
-    <ChatTranscript showEvidence={(runId,trigger)=>chat.setEvidence({runId,trigger})} archived={project.status!=='active'} turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
+    <ChatTranscript showEvidence={showEvidence} archived={project.status!=='active'} turns={runs.turns} live={runs.live} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}
       disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>

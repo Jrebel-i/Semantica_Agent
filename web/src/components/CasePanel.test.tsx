@@ -117,9 +117,12 @@ it('adds a single pending knowledge question without warehouse fields or a run',
   expect(writes).toEqual([[root,'POST',{preview:false,items:[gold]}]]);
 });
 
-it('requires a clean server preview for an unchanged JSON batch and reports errors by row',async()=>{
+it.each(['order', 'question', 'answer'])('requires a fresh server preview after changing batch %s',async mode=>{
   const writes:unknown[]=[];
   const second={...gold,question:'退款订单如何界定'};
+  const changed = mode === 'order' ? [second, gold] : [gold, {
+    ...second, [mode === 'answer' ? 'expected_answer' : 'question']: '修订后的退款口径',
+  }];
   const user=setup((path,method,body)=>{
     if(method==='GET') return reply(empty);
     writes.push([path,body]);
@@ -139,13 +142,13 @@ it('requires a clean server preview for an unchanged JSON batch and reports erro
   await user.click(preview);
   expect(await screen.findByText(/可导入 2 题/)).toBeVisible();
   expect(confirm).toBeEnabled();
-  change([second,gold]);
+  change(changed);
   expect(confirm).toBeDisabled();
   await user.click(preview);
   expect(await screen.findByText(/可导入 2 题/)).toBeVisible();
   await user.dblClick(confirm);
   expect(await screen.findByText('已新增 2 题，待审未启用。')).toBeVisible();
-  expect(writes.slice(-2)).toEqual([true,false].map(preview=>[root,{preview,items:[second,gold]}]));
+  expect(writes.slice(-2)).toEqual([true,false].map(preview=>[root,{preview,items:changed}]));
   expect(writes).toHaveLength(4);
 });
 

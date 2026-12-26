@@ -36,80 +36,57 @@ def _occurrence(mention_id, **values):
 
 
 def test_target_triage_real_s04_shapes_and_precedence():
-    field_source = classify_target(
-        "样本",
-        [
-            _occurrence(
-                "m1",
-                statement_type="skip",
-                mention_role="note",
-                triage_category="SKIP_DISTILL",
-                summary_claim="| 物理字段 | `col_a` |",
-                _source_kind="FIELD_SOURCE",
-            )
-        ],
-    )
-    assert field_source.disposition == PHYSICAL_ONLY
-    assert field_source.classifier_version == TRIAGE_VERSION
+    from itertools import combinations, permutations
 
-    unannotated_prose = classify_target(
-        "col_a",
-        [
-            _occurrence(
-                "m2",
-                statement_type="skip",
-                mention_role="note",
-                triage_category="SKIP_DISTILL",
-                text="See Appendix",
-                summary_claim="See Appendix",
-                _source_kind=None,
-            )
-        ],
-    )
-    assert unannotated_prose.disposition == REVIEW_REQUIRED
-
-    heading_definition = classify_target(
-        "Example label",
-        [
-            _occurrence(
-                "m3",
-                statement_type="definition",
-                mention_role="primary_def",
-                triage_category="DEFINITIONAL",
-                summary_claim="# Example label is defined as a unique group",
-            )
-        ],
-    )
-    assert heading_definition.disposition == ELIGIBLE
-
-    enum_occ = classify_target(
-        "field_alpha",
-        [
-            _occurrence(
-                "m4",
-                statement_type="enum",
-                mention_role="enum_dict",
-                triage_category="ENUM",
-                summary_claim="Enumerated status values",
-            )
-        ],
-    )
-    assert enum_occ.disposition == REQUIRE_DISPLAY_LABEL
-
-    nav_only = classify_target(
-        "Example label",
-        [
-            _occurrence(
-                "m5",
-                statement_type="skip",
-                mention_role="note",
-                triage_category="SKIP_DISTILL",
-                summary_claim="[Example](doc.md)",
-                _source_kind="NAVIGATION_PREVIEW",
-            )
-        ],
-    )
-    assert nav_only.disposition == NAVIGATION_ONLY
+    note = dict(statement_type="skip", mention_role="note", triage_category="SKIP_DISTILL")
+    samples = [
+        _occurrence(
+            "m1", **note, summary_claim="| 物理字段 | `col_a` |", _source_kind="FIELD_SOURCE"
+        ),
+        _occurrence(
+            "m2", **note, text="See Appendix", summary_claim="See Appendix", _source_kind=None
+        ),
+        _occurrence(
+            "m3",
+            statement_type="definition",
+            mention_role="primary_def",
+            triage_category="DEFINITIONAL",
+            summary_claim="# Example label is defined as a unique group",
+        ),
+        _occurrence(
+            "m4",
+            statement_type="enum",
+            mention_role="enum_dict",
+            triage_category="ENUM",
+            summary_claim="Enumerated status values",
+        ),
+        _occurrence(
+            "m5", **note, summary_claim="[Example](doc.md)", _source_kind="NAVIGATION_PREVIEW"
+        ),
+    ]
+    labels = {
+        "样本": ELIGIBLE,
+        "Example label": ELIGIBLE,
+        "field_alpha": REQUIRE_DISPLAY_LABEL,
+        "col_a": REQUIRE_DISPLAY_LABEL,
+    }
+    singletons = {("m1",): PHYSICAL_ONLY, ("m5",): NAVIGATION_ONLY}
+    for size in range(len(samples) + 1):
+        for group in combinations(samples, size):
+            ids = tuple(row["mention_id"] for row in group)
+            for label, substantive in labels.items():
+                # Only a definition or enum can override an otherwise ambiguous mix.
+                expected = (
+                    substantive
+                    if {"m3", "m4"}.intersection(ids)
+                    else singletons.get(ids, REVIEW_REQUIRED)
+                )
+                decision = classify_target(label, group)
+                assert decision.disposition == expected
+                assert decision.classifier_version == TRIAGE_VERSION
+                assert decision.mention_ids == ids
+                for order in permutations(group):
+                    assert classify_target(label, order) == decision
 
 
 def test_apply_target_triage_is_linear_without_global_id_copying(monkeypatch):

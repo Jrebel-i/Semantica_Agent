@@ -6,14 +6,13 @@ from typing import Annotated
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.request_context import (
-    extract_bearer_token,
     get_request_id,
-    get_trace_id,
+    reply,
 )
 from semantica_agent.modules.builds.views import current_for_export
-from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import require_actor
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
     CreateZoneCDraftInput,
@@ -45,22 +44,10 @@ from .catalog import ScenarioCatalog, browse
 from .mapping_types import MappingChange, MappingLedger, MappingPreview
 from .scenario_drafts import ScenarioEditorData, editor_data
 
-router = APIRouter(tags=["zone-c-semantics"])
+router = APIRouter(prefix="/api/v1/knowledge/{project_id}", tags=["zone-c-semantics"])
 
 
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-
-
-@router.get(
-    "/api/v1/knowledge/{project_id}/zone-c/files",
-    response_model=ApiEnvelope[ZoneCFilesData],
-)
+@router.get("/zone-c/files")
 def get_knowledge_zone_c_files(
     request: Request,
     project_id: str,
@@ -71,7 +58,7 @@ def get_knowledge_zone_c_files(
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
 ) -> ApiEnvelope[ZoneCFilesData]:
     """Browse Zone C directory tree, paginated files, optional file detail, and drafts."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = get_zone_c_files(
         request.app.state.engine,
         project_id,
@@ -82,13 +69,7 @@ def get_knowledge_zone_c_files(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
 class PublishedAsset(BaseModel):
@@ -118,14 +99,14 @@ class PublishedCatalog(BaseModel):
     items: list[PublishedAsset]
 
 
-@router.get("/api/v1/knowledge/{project_id}/zone-c/published")
+@router.get("/zone-c/published")
 def published_catalog(
     request: Request,
     project_id: str,
     release_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> ApiEnvelope[PublishedCatalog]:
     """Read a fixed verified catalog, applying live access and withdrawal checks."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     state = request.app.state
     view = current_for_export(
         state.engine,
@@ -141,11 +122,7 @@ def published_catalog(
         key in view.manifest
         for key in ("build_contract_version", "evidence_sha256", "evidence_manifest")
     ):
-        raise AppError(
-            status_code=409,
-            code="EVIDENCE_MANIFEST_MISSING",
-            message="此发布缺少已审证据清单，请重新构建",
-        )
+        raise AppError.conflict("EVIDENCE_MANIFEST_MISSING", "此发布缺少已审证据清单，请重新构建")
     items = [
         PublishedAsset(
             entity_ref=node["id"],
@@ -170,12 +147,9 @@ def published_catalog(
         with create_session_factory(state.engine)() as db:
             token = evidence_base(db, project_id, view.release_id, view.manifest["c_commit"])
     visible = {n["id"] for n in view.manifest["graph"] if n["zone"] == "C"}
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=PublishedCatalog(
+    return reply(
+        request,
+        PublishedCatalog(
             build_contract_version=view.manifest["build_contract_version"],
             evidence_sha256=view.manifest["evidence_sha256"],
             evidence_base_sha256=token,
@@ -191,10 +165,7 @@ def published_catalog(
     )
 
 
-@router.get(
-    "/api/v1/knowledge/{project_id}/zone-c/entities",
-    response_model=ApiEnvelope[ZoneCEntitiesData],
-)
+@router.get("/zone-c/entities")
 def get_knowledge_zone_c_entities(
     request: Request,
     project_id: str,
@@ -207,7 +178,7 @@ def get_knowledge_zone_c_entities(
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
 ) -> ApiEnvelope[ZoneCEntitiesData]:
     """List Zone C concepts/metrics/mappings and inspect entity detail by `entity_ref`."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = get_zone_c_entities(
         request.app.state.engine,
         project_id,
@@ -220,79 +191,51 @@ def get_knowledge_zone_c_entities(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-c/validate",
-    response_model=ApiEnvelope[ValidateZoneCData],
-)
+@router.post("/zone-c/validate")
 def post_knowledge_zone_c_validate(
     request: Request,
     project_id: str,
     payload: ValidateZoneCInput,
 ) -> ApiEnvelope[ValidateZoneCData]:
     """Validate YAML or form payload strictly and return canonical conversions."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = validate_zone_c_payload(
         request.app.state.engine,
         project_id,
         payload,
         actor=actor,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-c/validate-batch",
-    response_model=ApiEnvelope[ValidateZoneCBatchData],
-)
+@router.post("/zone-c/validate-batch")
 def post_knowledge_zone_c_validate_batch(
     request: Request,
     project_id: str,
     payload: ValidateZoneCBatchInput,
 ) -> ApiEnvelope[ValidateZoneCBatchData]:
     """Validate a complete Zone C change batch over committed or fixed baseline trees."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = validate_zone_c_batch(
         request.app.state.engine,
         project_id,
         payload,
         actor=actor,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-c/drafts",
-    status_code=201,
-    response_model=ApiEnvelope[ZoneCDraftSummary],
-)
+@router.post("/zone-c/drafts", status_code=201)
 def post_knowledge_zone_c_drafts(
     request: Request,
     project_id: str,
     payload: CreateZoneCDraftInput,
 ) -> ApiEnvelope[ZoneCDraftSummary]:
     """Save a validated Zone C manual draft without creating any Git commit."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = create_zone_c_draft(
         request.app.state.engine,
         project_id,
@@ -300,26 +243,17 @@ def post_knowledge_zone_c_drafts(
         actor=actor,
         request_id=get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.put(
-    "/api/v1/knowledge/{project_id}/zone-c/files",
-    response_model=ApiEnvelope[ZoneCCommitData],
-)
+@router.put("/zone-c/files")
 def put_knowledge_zone_c_files(
     request: Request,
     project_id: str,
     payload: PutZoneCFileInput,
 ) -> ApiEnvelope[ZoneCCommitData]:
     """Commit a Zone C YAML file only after server-verified proposal approval."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = put_zone_c_file(
         request.app.state.engine,
         project_id,
@@ -328,52 +262,34 @@ def put_knowledge_zone_c_files(
         request_id=get_request_id(request),
         zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.get(
-    "/api/v1/knowledge/{project_id}/zone-c/commits",
-    response_model=ApiEnvelope[ZoneCCommitRunsData],
-)
+@router.get("/zone-c/commits")
 def get_knowledge_zone_c_commits(
     request: Request,
     project_id: str,
     proposal_id: Annotated[str | None, Query(max_length=64)] = None,
 ) -> ApiEnvelope[ZoneCCommitRunsData]:
     """List Zone C atomic commit runs and current Git HEAD for a project."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = list_zone_c_commits(
         request.app.state.engine,
         project_id,
         actor=actor,
         proposal_id=proposal_id,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-c/commits",
-    response_model=ApiEnvelope[ZoneCCommitRunDetail],
-)
+@router.post("/zone-c/commits")
 def post_knowledge_zone_c_commits(
     request: Request,
     project_id: str,
     payload: CommitApprovedRevisionInput,
 ) -> ApiEnvelope[ZoneCCommitRunDetail]:
     """Idempotently commit an S11-approved multi-file revision into Git & enqueue S07 build."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = commit_approved_revision(
         request.app.state.engine,
         project_id,
@@ -382,26 +298,17 @@ def post_knowledge_zone_c_commits(
         request_id=get_request_id(request),
         zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-c/commits/reconcile",
-    response_model=ApiEnvelope[ZoneCCommitRunDetail],
-)
+@router.post("/zone-c/commits/reconcile")
 def post_knowledge_zone_c_commits_reconcile(
     request: Request,
     project_id: str,
     payload: ReconcileZoneCCommitInput,
 ) -> ApiEnvelope[ZoneCCommitRunDetail]:
     """Recover an interrupted post-Git commit by verifying HEAD trailers, parent, and digests."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = reconcile_zone_c_commit(
         request.app.state.engine,
         project_id,
@@ -410,16 +317,10 @@ def post_knowledge_zone_c_commits_reconcile(
         request_id=get_request_id(request),
         zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.get("/api/v1/knowledge/{project_id}/zone-c/mapping-ledger")
+@router.get("/zone-c/mapping-ledger")
 def read_mapping_ledger(
     request: Request,
     project_id: str,
@@ -433,22 +334,16 @@ def read_mapping_ledger(
     data = read_ledger(
         request.app.state.engine,
         project_id,
-        actor=_require_actor(request),
+        actor=require_actor(request),
         batch_id=batch_id,
         commit_sha=commit_sha,
         entity_ref=entity_ref,
         git_root=request.app.state.settings.resolved_zone_c_git_root,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post("/api/v1/knowledge/{project_id}/zone-c/mapping-ledger/preview")
+@router.post("/zone-c/mapping-ledger/preview")
 def preview_mapping_change(
     request: Request, project_id: str, payload: MappingChange
 ) -> ApiEnvelope[MappingPreview]:
@@ -456,19 +351,13 @@ def preview_mapping_change(
     from .ledger import preview_change
 
     data = preview_change(
-        request.app.state.engine, project_id, payload, actor=_require_actor(request)
+        request.app.state.engine, project_id, payload, actor=require_actor(request)
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
 @router.get(
-    "/api/v1/knowledge/{project_id}/export/ossie",
+    "/export/ossie",
     response_model=ApiEnvelope[ossie.OssieReport],
     responses={
         200: {
@@ -495,7 +384,7 @@ def export_ossie(
     """Preview or download a verified current or historical native release."""
     from semantica_agent.core.errors import AppError
 
-    actor = _require_actor(request)
+    actor = require_actor(request)
     state = request.app.state
     view = current_for_export(
         state.engine,
@@ -508,17 +397,11 @@ def export_ossie(
     report, content = ossie.export(state.engine, state.settings, view, scope)
     digest = sha256(content).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
-        raise AppError(status_code=409, code="EXPORT_CHANGED", message="导出内容已变化，请重新预览")
+        raise AppError.conflict("EXPORT_CHANGED", "导出内容已变化，请重新预览")
     if preview:
         response.headers["X-Archive-SHA256"] = digest
         response.headers["Cache-Control"] = "no-store"
-        return make_envelope(
-            code="OK",
-            message="success",
-            request_id=get_request_id(request),
-            trace_id=get_trace_id(request),
-            data=report,
-        )
+        return reply(request, report)
     filename = f"ossie-{project_id}-{view.release_id}.zip"
     return Response(
         content,
@@ -531,7 +414,7 @@ def export_ossie(
     )
 
 
-@router.get("/api/v1/knowledge/{project_id}/zone-c/entities/scenarios")
+@router.get("/zone-c/entities/scenarios")
 def get_scenarios(
     request: Request,
     project_id: str,
@@ -547,7 +430,7 @@ def get_scenarios(
     data = browse(
         request.app.state.engine,
         project_id,
-        actor=_require_actor(request),
+        actor=require_actor(request),
         git_root=request.app.state.settings.resolved_zone_c_git_root,
         commit_sha=commit_sha,
         a_snapshot_ref=a_snapshot_ref,
@@ -557,17 +440,11 @@ def get_scenarios(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
 @router.get(
-    "/api/v1/knowledge/{project_id}/zone-c/scenario-editor",
+    "/zone-c/scenario-editor",
     response_model=ApiEnvelope[ScenarioEditorData],
 )
 def get_scenario_editor(
@@ -577,12 +454,6 @@ def get_scenario_editor(
     proposal_id: str | None = None,
 ):
     data = editor_data(
-        request.app.state.engine, project_id, _require_actor(request), scenario_ref, proposal_id
+        request.app.state.engine, project_id, require_actor(request), scenario_ref, proposal_id
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)

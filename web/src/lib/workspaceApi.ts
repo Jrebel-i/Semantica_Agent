@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiGet, apiRequest, apiWrite, querySuffix, type ApiResult } from './apiClient';
 
 export type PersonalSkillsListData = components['schemas']['PersonalSkillsListData'];
 export type PersonalSkillItem = components['schemas']['PersonalSkillItem'];
@@ -20,7 +20,7 @@ export type VerifiedMcpServiceAccount = components['schemas']['VerifiedMcpServic
 export async function fetchPersonalSkills(
   signal?: AbortSignal,
 ): Promise<ApiResult<PersonalSkillsListData>> {
-  return apiRequest<PersonalSkillsListData>('/api/v1/me/skills', { method: 'GET', signal });
+  return apiGet<PersonalSkillsListData>('/api/v1/me/skills', signal);
 }
 
 export async function createPersonalSkill(payload: {
@@ -29,10 +29,7 @@ export async function createPersonalSkill(payload: {
   content: string;
   enabled: boolean;
 }): Promise<ApiResult<PersonalSkillItem>> {
-  return apiRequest<PersonalSkillItem>('/api/v1/me/skills', {
-    method: 'POST',
-    body: payload,
-  });
+  return apiWrite<PersonalSkillItem>('POST', '/api/v1/me/skills', payload);
 }
 
 export async function uploadPersonalSkillPackage(payload: {
@@ -56,10 +53,7 @@ export async function uploadPersonalSkillPackage(payload: {
   form.set('preview_only', payload.previewOnly ? 'true' : 'false');
   form.set('enabled', (payload.enabled ?? true) ? 'true' : 'false');
 
-  return apiRequest<UploadPersonalSkillData>('/api/v1/me/skills/upload', {
-    method: 'POST',
-    body: form,
-  });
+  return apiWrite<UploadPersonalSkillData>('POST', '/api/v1/me/skills/upload', form);
 }
 
 export async function updatePersonalSkill(
@@ -70,12 +64,10 @@ export async function updatePersonalSkill(
     enabled?: boolean | null;
   },
 ): Promise<ApiResult<PersonalSkillItem>> {
-  return apiRequest<PersonalSkillItem>(
+  return apiWrite<PersonalSkillItem>(
+    'PATCH',
     `/api/v1/me/skills/${encodeURIComponent(skillId)}`,
-    {
-      method: 'PATCH',
-      body: payload,
-    },
+    payload,
   );
 }
 
@@ -93,16 +85,13 @@ export async function deletePersonalSkill(
 export async function fetchPersonalEnvVars(
   signal?: AbortSignal,
 ): Promise<ApiResult<PersonalEnvVarsData>> {
-  return apiRequest<PersonalEnvVarsData>('/api/v1/me/env-vars', { method: 'GET', signal });
+  return apiGet<PersonalEnvVarsData>('/api/v1/me/env-vars', signal);
 }
 
 export async function savePersonalEnvVars(
   envVars: Array<{ key: string; value?: string | null; secret: boolean }>,
 ): Promise<ApiResult<PersonalEnvVarsData>> {
-  return apiRequest<PersonalEnvVarsData>('/api/v1/me/env-vars', {
-    method: 'PUT',
-    body: { env_vars: envVars },
-  });
+  return apiWrite<PersonalEnvVarsData>('PUT', '/api/v1/me/env-vars', { env_vars: envVars });
 }
 
 export async function fetchPersonalServiceAccounts(
@@ -115,17 +104,14 @@ export async function fetchPersonalServiceAccounts(
   },
   signal?: AbortSignal,
 ): Promise<ApiResult<ServiceAccountListData>> {
-  const qs = new URLSearchParams();
-  if (params?.projectId) qs.set('project_id', params.projectId);
-  if (params?.search) qs.set('search', params.search);
-  if (params?.status && params.status !== 'all') qs.set('status', params.status);
-  if (params?.page) qs.set('page', String(params.page));
-  if (params?.pageSize) qs.set('page_size', String(params.pageSize));
-  const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiRequest<ServiceAccountListData>(`/api/v1/me/service-accounts${suffix}`, {
-    method: 'GET',
-    signal,
+  const suffix = querySuffix({
+    project_id: params?.projectId,
+    search: params?.search,
+    status: params?.status === 'all' ? undefined : params?.status,
+    page: params?.page,
+    page_size: params?.pageSize,
   });
+  return apiGet<ServiceAccountListData>(`/api/v1/me/service-accounts${suffix}`, signal);
 }
 
 export async function createPersonalServiceAccount(payload: {

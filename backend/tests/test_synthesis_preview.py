@@ -207,16 +207,26 @@ def test_concurrent_reviewers_cannot_adopt_the_same_preview_twice(review):
 
 
 def test_competing_preview_winner_is_visible_and_newest_acceptance_releases_approval(review):
+    # #83 d2f78dc. Earlier candidates remain stale regardless of adoption order.
     client, path, run = review
-    old = prepare(client, run)
-    with create_session_factory(client.app.state.engine).begin() as db:
-        run = db.get(Run, run.run_id)
-        run.version += 1
-    latest = prepare(client, run, changes("最后候选"))
-    assert data(client.get(path + "/re-reason"))["preview_id"] == latest.preview_id
-    assert adopt(client, path, old).status_code == 409
+    previews = [prepare(client, run)]
+    for label in ("次轮候选", "三轮候选", "最后候选"):
+        with create_session_factory(client.app.state.engine).begin() as db:
+            run = db.get(Run, run.run_id)
+            run.version += 1
+        latest = prepare(client, run, changes(label))
+        assert data(client.get(path + "/re-reason"))["preview_id"] == latest.preview_id
+        for old in reversed(previews):
+            assert adopt(client, path, old).status_code == 409
+        assert approve(client, data(client.get(path))).status_code == 409
+        previews.append(latest)
     accepted = data(adopt(client, path, latest))
     assert "最后候选" in accepted["files"][0]["yaml_content"]
+    for previous in previews:
+        assert adopt(client, path, previous).status_code == 409
+    current = data(client.get(path))
+    for key in ("files", "current_revision", "manifest_sha256", "decisions"):
+        assert current[key] == accepted[key]
     assert approve(client, accepted).status_code == 200
 
 

@@ -166,22 +166,40 @@ def plan_digest(
         for stage, model in zip(("generate", "verify"), models, strict=True):
             requests.append(serialize_request(stage, model.name, model.budget, **source).decode())
 
-    def hasher(*, exclude_none):
+    if frozen_digest:
+        # Only the budget element of the JSON array varies across older layouts.
+        # Reuse the request bytes and the exact default separator.
+        prefix = hashlib.sha256(json.dumps(identity, sort_keys=True)[:-1].encode() + b", ")
+        suffix = b", " + json.dumps(requests, sort_keys=True)[1:].encode() if requests else b"]"
+
+    def hasher(*, exclude_none, record_flag):
         excluded = {
             "target_input",
             "synthesis_output",
             "synthesis_response_bytes",
             "synthesis_reduce_bytes",
         }
+        if not record_flag:
+            excluded.add("omit_temperature")
         budgets = [
             (m.name, m.budget.model_dump(exclude=excluded, exclude_none=exclude_none))
             for m in models
         ]
-        data = json.dumps([*identity, budgets, *requests], sort_keys=True)
-        return hashlib.sha256(data.encode())
+        if frozen_digest:
+            state = prefix.copy()
+            state.update(json.dumps(budgets, sort_keys=True).encode() + suffix)
+            return state
+        return hashlib.sha256(json.dumps([*identity, budgets, *requests], sort_keys=True).encode())
 
-    with_null_audit_fields = hasher(exclude_none=False) if frozen_digest else None
-    state = hasher(exclude_none=True)
+    # Before Wave E the default temperature was implicit. Wave E also wrote
+    # explicit false values. Replay both layouts only on a full digest match.
+    enabled = any(model.budget.omit_temperature for model in models)
+    flags = (False, True) if frozen_digest and not enabled else (enabled,)
+    states = [
+        hasher(exclude_none=skip_nulls, record_flag=record_flag)
+        for record_flag in flags
+        for skip_nulls in ((True, False) if frozen_digest else (True,))
+    ]
     # Include per-piece guidance and physical scope without changing old checkpoints.
     profile = (
         original
@@ -190,12 +208,11 @@ def plan_digest(
     )
     for piece in pieces:
         payload = json.dumps(piece.payload(profile), sort_keys=True, ensure_ascii=False).encode()
-        state.update(payload)
-        if with_null_audit_fields:
-            with_null_audit_fields.update(payload)
-    if with_null_audit_fields and with_null_audit_fields.hexdigest() == frozen_digest:
-        return with_null_audit_fields.hexdigest()
-    return state.hexdigest()
+        for state in states:
+            state.update(payload)
+    if frozen_digest and any(state.hexdigest() == frozen_digest for state in states[1:]):
+        return frozen_digest
+    return states[0].hexdigest()
 
 
 def _context(
@@ -317,6 +334,27 @@ def plan(
                 )
             return Piece(rows, context, hints)
 
+        # Without formula or schema hints, extending whole rows only adds
+        # content. Bound the probe by a lower limit on the serialized size.
+        if (
+            not start
+            and len(lines) > 1
+            and not (
+                source.get("max_batch_bytes")
+                or source.get("reference_checks")
+                or source.get("formula_context")
+            )
+            and all(row.get("end_offset") is None for row in lines)
+            and sum(len(row["text"]) + len('{"line_no":1,"text":""}') for row in lines)
+            <= min(generate.budget.window, verify.budget.window)
+        ):
+            candidate = whole(len(lines))
+            try:
+                check(candidate)
+            except DualModelCallError:
+                pass
+            else:
+                return [candidate]
         count = _largest_fit(len(lines) - start, whole, check)
         if count:
             end = start + count
@@ -798,96 +836,72 @@ def plan_for_task(
     verifier_only = verifier in disable_thinking_models and verifier != models[0].name
     disabled = sorted({model.name for model in models}.intersection(disable_thinking_models))
     navigation_rule = F8A4D1E_SOURCE_RULE if historical_profile else SOURCE_RULE
-    if frozen_digest:
-        historical_source = dict(source)
-        historical_source.pop("preflight_policy", None)
-        historical = [
-            historical_source,
-            dict(historical_source, anchor_rule=ANCHOR_RULE),
-            dict(historical_source, anchor_rule=COMPACT_RULE),
-            dict(historical_source, anchor_rule=VERIFY_RULE),
-            dict(historical_source, preflight_policy=PREFLIGHT_BOUNDED_VERIFY),
-            dict(
-                historical_source,
-                anchor_rule=ANCHOR_RULE,
-                preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
-            ),
-            dict(
-                historical_source,
-                anchor_rule=COMPACT_RULE,
-                preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
-            ),
-            dict(
-                historical_source,
-                anchor_rule=VERIFY_RULE,
-                preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
-            ),
-        ]
-        if verifier_only:
-            historical.append(
-                dict(
-                    historical_source,
-                    anchor_rule=VERIFY_RULE,
-                    disable_thinking_models=[verifier],
-                )
-            )
-            historical.append(
-                dict(
-                    historical_source,
-                    anchor_rule=VERIFY_RULE,
-                    disable_thinking_models=[verifier],
-                    preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
-                )
-            )
-        if max_batch_bytes or navigation_context or disabled:
-            for rule in (navigation_rule, VERIFY_RULE):
-                for flags in (disabled, []):
-                    prior = dict(
-                        historical_source,
-                        anchor_rule=rule,
-                        preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
-                    )
-                    if flags:
-                        prior["disable_thinking_models"] = flags
-                    if prior not in historical:
-                        historical.append(prior)
-        for prior in historical:
-            try:
-                previous = plan(prior, lines, sections, *models)
-            except DualModelCallError:
-                continue
-            digest = plan_digest(
-                prior, parser, content_hash, endpoint, models, previous, frozen_digest=frozen_digest
-            )
-            if digest == frozen_digest:
-                if renew_verifier:
-                    return _renew_verifier(
-                        prior,
-                        previous,
-                        digest,
-                        lines,
-                        sections,
-                        parser,
-                        content_hash,
-                        endpoint,
-                        models,
-                        verifier_only,
-                    )
-                return prior, previous, digest
-    source = dict(
+    current = dict(
         source,
         anchor_rule=navigation_rule if navigation_context else VERIFY_RULE,
         preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
     )
     if max_batch_bytes:
-        source["max_batch_bytes"] = max_batch_bytes
+        current["max_batch_bytes"] = max_batch_bytes
     if disabled:
-        source["disable_thinking_models"] = disabled
-    pieces = plan(source, lines, sections, *models)
-    digest = plan_digest(
-        source, parser, content_hash, endpoint, models, pieces, frozen_digest=frozen_digest
-    )
-    return source, pieces, digest
+        current["disable_thinking_models"] = disabled
+
+    def evaluate(profile):
+        pieces = plan(profile, lines, sections, *models)
+        digest = plan_digest(
+            profile, parser, content_hash, endpoint, models, pieces, frozen_digest=frozen_digest
+        )
+        return profile, pieces, digest
+
+    if not frozen_digest:
+        return evaluate(current)
+    # Try the current wire first. It may no longer fit a historical window.
+    failure = None
+    try:
+        preferred = evaluate(current)
+        if preferred[2] == frozen_digest:
+            return preferred
+    except DualModelCallError as exc:
+        failure = exc
+
+    previous = dict(source)
+    previous.pop("preflight_policy", None)
+    bounded = dict(previous, preflight_policy=PREFLIGHT_BOUNDED_VERIFY)
+    historical = []
+    for profile in (previous, bounded):
+        historical.append(profile)
+        historical.extend(
+            dict(profile, anchor_rule=rule) for rule in (ANCHOR_RULE, COMPACT_RULE, VERIFY_RULE)
+        )
+    if verifier_only:
+        historical.extend(
+            dict(profile, anchor_rule=VERIFY_RULE, disable_thinking_models=[verifier])
+            for profile in (previous, bounded)
+        )
+    if max_batch_bytes or navigation_context or disabled:
+        for rule in (navigation_rule, VERIFY_RULE):
+            for flags in (disabled, []):
+                prior = dict(bounded, anchor_rule=rule)
+                if flags:
+                    prior["disable_thinking_models"] = flags
+                if prior not in historical:
+                    historical.append(prior)
+    for prior in historical:
+        if prior == current:
+            continue
+        try:
+            match = evaluate(prior)
+        except DualModelCallError:
+            continue
+        if match[2] == frozen_digest:
+            if renew_verifier:
+                return _renew_verifier(
+                    *match, lines, sections, parser, content_hash, endpoint, models, verifier_only
+                )
+            return match
+    if failure is not None:
+        raise failure
+    return preferred
 
 
 def _renew_verifier(
@@ -912,7 +926,9 @@ def _renew_verifier(
     return prior, previous, digest
 
 
-def smaller_plan(source, lines, sections, parser, content_hash, endpoint, models):
+def smaller_plan(
+    source, lines, sections, parser, content_hash, endpoint, models, *, frozen_digest=None
+):
     """Bound one replan to four pieces. Never loop on an oversized row."""
     limit = (len(json.dumps(lines, ensure_ascii=False).encode()) + 1) // 2
     revised = dict(source, max_batch_bytes=limit)
@@ -921,7 +937,13 @@ def smaller_plan(source, lines, sections, parser, content_hash, endpoint, models
     except DualModelCallError:
         return None
     if 2 <= len(pieces) <= 4:
-        return revised, pieces, plan_digest(revised, parser, content_hash, endpoint, models, pieces)
+        return (
+            revised,
+            pieces,
+            plan_digest(
+                revised, parser, content_hash, endpoint, models, pieces, frozen_digest=frozen_digest
+            ),
+        )
     return None
 
 
@@ -1056,24 +1078,13 @@ def _migration_plan(
             text += review.WAVE5_RULE
         return dict(source, review_guidance={k: text + v + hints for k, v in samples.items()})
 
+    candidates = []
     if frozen and overrides and all(name in baseline for name in names):
         old = [model(name, baseline[name]) for name in names]
-        # The pilot also used the disabled flag on both models. Only accept
-        # a historical configuration if the entire stored digest matches.
-        for old_source in (source, guided_profile(old)):
+        # The pilot also used the disabled flag on both models.
+        for profile in (source, guided_profile(old)):
             for flags in (opts["disable_thinking_models"], names):
-                try:
-                    previous = plan_for_task(
-                        old_source,
-                        *args[1:],
-                        old,
-                        frozen,
-                        **(opts | dict(disable_thinking_models=flags)),
-                    )
-                except DualModelCallError:
-                    continue
-                if previous[2] == frozen:
-                    return old, previous, False
+                candidates.append((old, profile, opts | dict(disable_thinking_models=flags), False))
     models = []
     for stage, name in zip(("generate", "verify"), names, strict=True):
         budget = overrides.get(name) or baseline.get(name)
@@ -1158,20 +1169,36 @@ def _migration_plan(
         configurations.append(
             opts | {"disable_thinking_models": set(opts["disable_thinking_models"]) - {names[1]}}
         )
-    for profile in profiles:
-        for config in configurations:
-            try:
-                current = plan_for_task(
-                    profile, *args[1:], models, frozen, renew_verifier=renew_verifier, **config
-                )
-            except DualModelCallError:
-                if frozen and (profile is not profiles[-1] or config is not configurations[-1]):
-                    continue
-                raise
-            if not frozen or current[2] == frozen:
-                return models, current, enabled
-            if enabled and len(current[1]) == 1:
-                smaller = smaller_plan(current[0], *args[1:], models)
-                if smaller and smaller[2] == frozen:
-                    return models, smaller, enabled
-    return models, current, enabled
+    # A pilot receipt can share the current budget and guidance. Prefer the
+    # pilot in that case, preserving its original recovery policy. Additional
+    # fields in the current profile make the two digest inputs distinct.
+    extra_fields = profiles[-1].keys() - source.keys() - {"review_guidance"}
+    prefer_live = not candidates or bool(extra_fields)
+    candidates.extend(
+        (models, profile, config, enabled) for profile in profiles for config in configurations
+    )
+    if frozen and prefer_live:
+        # First configuration of the most recent profile.
+        candidates.insert(0, candidates.pop(-len(configurations)))
+    for candidate in candidates:
+        pair, profile, config, recover = candidate
+        try:
+            current = plan_for_task(
+                profile,
+                *args[1:],
+                pair,
+                frozen,
+                renew_verifier=renew_verifier and pair is models,
+                **config,
+            )
+        except DualModelCallError:
+            if frozen and candidate is not candidates[-1]:
+                continue
+            raise
+        if not frozen or current[2] == frozen:
+            return pair, current, recover
+        if recover and len(current[1]) == 1:
+            smaller = smaller_plan(current[0], *args[1:], pair, frozen_digest=frozen)
+            if smaller and smaller[2] == frozen:
+                return pair, smaller, recover
+    return pair, current, recover

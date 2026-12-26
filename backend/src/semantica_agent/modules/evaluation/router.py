@@ -1,19 +1,20 @@
 """S12 successful ticket endpoints."""
 
+from contextlib import contextmanager
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import select
 
-from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
-from semantica_agent.core.request_context import (
-    extract_bearer_token,
-    get_request_id,
-    get_trace_id,
-    resolve_project_scope,
+from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
+from semantica_agent.core.request_context import reply, resolve_project_scope
+from semantica_agent.db.engine import (
+    begin_read_snapshot,
+    create_session_factory,
+    database_session,
+    scalar_page,
 )
-from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import require_actor
 
 from .models import Ticket, TicketItem, TicketReceipt
 from .tickets import authorize, missing, review, vote
@@ -24,10 +25,7 @@ ITEM = ROOT + "/{ticket_id}"
 
 
 def _uid(request, pid=None):
-    state = request.app.state
-    actor = resolve_authenticated_session(
-        state.engine, state.settings, extract_bearer_token(request)
-    )
+    actor = require_actor(request)
     if pid and resolve_project_scope(request, request.query_params.get("project_id")) not in (
         None,
         pid,
@@ -36,14 +34,14 @@ def _uid(request, pid=None):
     return actor.user.user_id
 
 
-def _reply(request, data):
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+@contextmanager
+def _list_snapshot(request: Request, project_id: str):
+    """Authorize and read count, page and related metadata against one snapshot."""
+    uid = _uid(request, project_id)
+    with database_session(request.app.state.engine) as db:
+        begin_read_snapshot(db)
+        authorize(db, uid, project_id, "eval:manage", write=False)
+        yield db, uid
 
 
 @router.post("/api/v1/chat/sessions/{session_id}/messages/{message_id}/upvote-ticket")
@@ -60,7 +58,7 @@ def upvote(
             resolve_project_scope(request, project_id),
             settings=request.app.state.settings,
         )
-        return _reply(request, TicketReceipt.model_validate(row))
+        return reply(request, TicketReceipt.model_validate(row))
 
 
 @router.get(ROOT)
@@ -72,9 +70,7 @@ def list_tickets(
     keyword: str = Query("", max_length=160),
     status: Literal["pending", "approved", "removed", "in_eval", "pending_eval"] | None = None,
 ) -> ApiEnvelope[PaginatedData[TicketItem]]:
-    uid = _uid(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
-        authorize(db, uid, project_id, "eval:manage", write=False)
+    with _list_snapshot(request, project_id) as (db, _):
         query = select(Ticket).where(Ticket.project_id == project_id)
         if status == "in_eval":
             query = query.where(Ticket.case_id.is_not(None))
@@ -87,28 +83,16 @@ def list_tickets(
                 Ticket.question.contains(keyword.strip(), autoescape=True)
                 | Ticket.ticket_id.contains(keyword.strip(), autoescape=True)
             )
-        total = db.scalar(select(func.count()).select_from(query.subquery()))
-        rows = db.scalars(
-            query.order_by(Ticket.created_at.desc(), Ticket.ticket_id)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-        return _reply(
-            request,
-            PaginatedData(
-                items=[TicketItem.model_validate(r) for r in rows],
-                page=page,
-                page_size=page_size,
-                total=total,
-                total_pages=(total + page_size - 1) // page_size,
-            ),
-        )
+        query = query.order_by(Ticket.created_at.desc(), Ticket.ticket_id)
+        total, rows = scalar_page(db, query, (page - 1) * page_size, page_size)
+        items = [TicketItem.model_validate(r) for r in rows]
+        return reply(request, PaginatedData[TicketItem].page_of(items, total, page, page_size))
 
 
 def _change(request, pid, key, action):
     uid = _uid(request, pid)
     with create_session_factory(request.app.state.engine).begin() as db:
-        return _reply(request, TicketItem.model_validate(review(db, uid, pid, key, action)))
+        return reply(request, TicketItem.model_validate(review(db, uid, pid, key, action)))
 
 
 @router.post(ITEM + "/approve")

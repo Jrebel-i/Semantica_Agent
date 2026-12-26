@@ -2,365 +2,154 @@
 
 from fastapi import APIRouter, Request, Response
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
-from semantica_agent.core.request_context import (
-    extract_bearer_token,
-    get_request_id,
-    get_trace_id,
-)
-from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
-from semantica_agent.modules.operations.runners import (
-    AgentRunnerItem,
-    AgentRunnersListData,
-    AgentRunnerVerifyData,
-    CreateAgentRunnerInput,
-    ModelCapabilitiesListData,
-    ModelCapabilityProbeResultData,
-    ProbeModelCapabilityInput,
-    UpdateAgentRunnerInput,
-    VerifyAgentRunnerInput,
-    create_agent_runner,
-    list_agent_runners,
-    list_model_capabilities,
-    probe_model_capability,
-    update_agent_runner,
-    verify_agent_runner,
-)
-from semantica_agent.modules.operations.usecases import (
-    ChangeAdminPasswordData,
-    ChangeAdminPasswordInput,
-    InfraServiceItem,
-    InfraServicesListData,
-    PlatformSkConfigData,
-    UpdateInfraServiceInput,
-    UpdatePlatformSkConfigInput,
-    change_admin_password,
-    get_platform_sk_config,
-    list_infra_services,
-    run_infra_service_healthcheck,
-    update_infra_service,
-    update_platform_sk_config,
-)
+from semantica_agent.core.envelope import ApiEnvelope
+from semantica_agent.core.request_context import reply
+from semantica_agent.modules.iam.dependencies import request_identity, require_actor
 
+from . import runners, usecases
 from .audit import ledger, ledger_export
 
-router = APIRouter(tags=["platform-operations"])
+router = APIRouter(prefix="/api/v1/admin", tags=["platform-operations"])
 
 
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
+def _read_reply(request, read):
+    state = request.app.state
+    actor = require_actor(request, view="platform")
+    return reply(request, read(state.engine, state.settings, actor=actor))
+
+
+def _change(request, operation, *args):
+    state = request.app.state
+    return operation(
+        state.engine, state.settings, *args, **request_identity(request, view="platform")
     )
 
 
-@router.put("/api/v1/admin/password", response_model=ApiEnvelope[ChangeAdminPasswordData])
+@router.put("/password")
 def put_admin_password(
-    request: Request,
-    payload: ChangeAdminPasswordInput,
-) -> ApiEnvelope[ChangeAdminPasswordData]:
+    request: Request, payload: usecases.ChangeAdminPasswordInput
+) -> ApiEnvelope[usecases.ChangeAdminPasswordData]:
     """Verify current password, update hash, and revoke all existing admin sessions."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = change_admin_password(
-        request.app.state.engine,
-        payload,
-        actor=actor,
-        request_id=request_id,
+    data = usecases.change_admin_password(
+        request.app.state.engine, payload, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="password_changed",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "password_changed")
 
 
-@router.get("/api/v1/admin/platform-sk", response_model=ApiEnvelope[PlatformSkConfigData])
-def get_admin_platform_model_config(request: Request) -> ApiEnvelope[PlatformSkConfigData]:
+@router.get("/platform-sk")
+def get_admin_platform_model_config(request: Request) -> ApiEnvelope[usecases.PlatformSkConfigData]:
     """Read masked Platform SK binding status, approved gateway, and default models."""
-    actor = _require_actor(request)
-    data = get_platform_sk_config(
-        request.app.state.engine,
-        request.app.state.settings,
-        actor=actor,
-    )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return _read_reply(request, usecases.get_platform_sk_config)
 
 
-@router.put("/api/v1/admin/platform-sk", response_model=ApiEnvelope[PlatformSkConfigData])
+@router.put("/platform-sk")
 def put_admin_platform_model_config(
-    request: Request,
-    payload: UpdatePlatformSkConfigInput,
-) -> ApiEnvelope[PlatformSkConfigData]:
+    request: Request, payload: usecases.UpdatePlatformSkConfigInput
+) -> ApiEnvelope[usecases.PlatformSkConfigData]:
     """Update Platform SK gateway/models while supporting keep, replace, or clear actions."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = update_platform_sk_config(
-        request.app.state.engine,
-        request.app.state.settings,
-        payload,
-        actor=actor,
-        request_id=request_id,
-    )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    data = _change(request, usecases.update_platform_sk_config, payload)
+    return reply(request, data, "updated")
 
 
-@router.get("/api/v1/admin/infra/services", response_model=ApiEnvelope[InfraServicesListData])
-def get_admin_infra_services(request: Request) -> ApiEnvelope[InfraServicesListData]:
+@router.get("/infra/services")
+def get_admin_infra_services(request: Request) -> ApiEnvelope[usecases.InfraServicesListData]:
     """List independent infra service configs, masked credentials, and probe snapshots."""
-    actor = _require_actor(request)
-    data = list_infra_services(
-        request.app.state.engine,
-        request.app.state.settings,
-        actor=actor,
-    )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return _read_reply(request, usecases.list_infra_services)
 
 
-@router.put(
-    "/api/v1/admin/infra/services/{service_id}",
-    response_model=ApiEnvelope[InfraServiceItem],
-)
+@router.put("/infra/services/{service_id}")
 def put_admin_infra_service(
-    request: Request,
-    service_id: str,
-    payload: UpdateInfraServiceInput,
-) -> ApiEnvelope[InfraServiceItem]:
+    request: Request, service_id: str, payload: usecases.UpdateInfraServiceInput
+) -> ApiEnvelope[usecases.InfraServiceItem]:
     """Validate candidate endpoint/credential first, then atomically save infra service config."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = update_infra_service(
-        request.app.state.engine,
-        request.app.state.settings,
-        request.app.state.infra_health_checker,
-        service_id,
-        payload,
-        actor=actor,
-        request_id=request_id,
+    state = request.app.state
+    data = _change(
+        request, usecases.update_infra_service, state.infra_health_checker, service_id, payload
     )
     if service_id == "langfuse":
-        request.app.state.traces.refresh()
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+        state.traces.refresh()
+    return reply(request, data, "updated")
 
 
-@router.post(
-    "/api/v1/admin/infra/services/{service_id}/healthcheck",
-    response_model=ApiEnvelope[InfraServiceItem],
-)
+@router.post("/infra/services/{service_id}/healthcheck")
 def post_admin_infra_healthcheck(
-    request: Request,
-    service_id: str,
-) -> ApiEnvelope[InfraServiceItem]:
+    request: Request, service_id: str
+) -> ApiEnvelope[usecases.InfraServiceItem]:
     """Run an isolated connectivity & health check against an infra service."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = run_infra_service_healthcheck(
-        request.app.state.engine,
-        request.app.state.settings,
+    data = _change(
+        request,
+        usecases.run_infra_service_healthcheck,
         request.app.state.infra_health_checker,
         service_id,
-        actor=actor,
-        request_id=request_id,
     )
-    return make_envelope(
-        code="OK",
-        message="checked",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "checked")
 
 
-@router.get(
-    "/api/v1/admin/agent-runners",
-    response_model=ApiEnvelope[AgentRunnersListData],
-)
-def get_admin_agent_runners(request: Request) -> ApiEnvelope[AgentRunnersListData]:
+@router.get("/agent-runners")
+def get_admin_agent_runners(request: Request) -> ApiEnvelope[runners.AgentRunnersListData]:
     """List built-in and custom agent runners with readiness and active digest status."""
-    actor = _require_actor(request)
-    data = list_agent_runners(
-        request.app.state.engine,
-        request.app.state.settings,
-        actor=actor,
-    )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return _read_reply(request, runners.list_agent_runners)
 
 
-@router.post(
-    "/api/v1/admin/agent-runners",
-    status_code=201,
-    response_model=ApiEnvelope[AgentRunnerItem],
-)
+@router.post("/agent-runners", status_code=201)
 def post_admin_agent_runner(
-    request: Request,
-    payload: CreateAgentRunnerInput,
-) -> ApiEnvelope[AgentRunnerItem]:
+    request: Request, payload: runners.CreateAgentRunnerInput
+) -> ApiEnvelope[runners.AgentRunnerItem]:
     """Register a custom NPM agent runner without allowing free-form shell commands."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = create_agent_runner(
-        request.app.state.engine,
-        request.app.state.settings,
-        payload,
-        actor=actor,
-        request_id=request_id,
-    )
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    data = _change(request, runners.create_agent_runner, payload)
+    return reply(request, data, "created")
 
 
-@router.patch(
-    "/api/v1/admin/agent-runners/{agent_id}",
-    response_model=ApiEnvelope[AgentRunnerItem],
-)
+@router.patch("/agent-runners/{agent_id}")
 def patch_admin_agent_runner(
-    request: Request,
-    agent_id: str,
-    payload: UpdateAgentRunnerInput,
-) -> ApiEnvelope[AgentRunnerItem]:
+    request: Request, agent_id: str, payload: runners.UpdateAgentRunnerInput
+) -> ApiEnvelope[runners.AgentRunnerItem]:
     """Update runner metadata/defaults or stage a candidate version upgrade."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = update_agent_runner(
-        request.app.state.engine,
-        request.app.state.settings,
-        agent_id,
-        payload,
-        actor=actor,
-        request_id=request_id,
-    )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    data = _change(request, runners.update_agent_runner, agent_id, payload)
+    return reply(request, data, "updated")
 
 
-@router.post(
-    "/api/v1/admin/agent-runners/{agent_id}/verify",
-    response_model=ApiEnvelope[AgentRunnerVerifyData],
-)
+@router.post("/agent-runners/{agent_id}/verify")
 def post_admin_verify_agent_runner(
-    request: Request,
-    agent_id: str,
-    payload: VerifyAgentRunnerInput,
-) -> ApiEnvelope[AgentRunnerVerifyData]:
+    request: Request, agent_id: str, payload: runners.VerifyAgentRunnerInput
+) -> ApiEnvelope[runners.AgentRunnerVerifyData]:
     """Verify runner startup and protocol handshake before marking it selectable."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = verify_agent_runner(
-        request.app.state.engine,
-        request.app.state.settings,
+    data = _change(
+        request,
+        runners.verify_agent_runner,
         request.app.state.agent_runner_verifier,
         agent_id,
         payload,
-        actor=actor,
-        request_id=request_id,
     )
-    return make_envelope(
-        code="OK",
-        message="verified" if data.runner.selectable else data.verification_status,
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "verified" if data.runner.selectable else data.verification_status)
 
 
-@router.get(
-    "/api/v1/admin/litellm/models/capabilities",
-    response_model=ApiEnvelope[ModelCapabilitiesListData],
-)
-def get_admin_model_capabilities(request: Request) -> ApiEnvelope[ModelCapabilitiesListData]:
-    """List measured LiteLLM model capability snapshots with staleness flags."""
-    actor = _require_actor(request)
-    data = list_model_capabilities(
-        request.app.state.engine,
-        request.app.state.settings,
-        actor=actor,
-    )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
-
-
-@router.post(
-    "/api/v1/admin/litellm/models/{model_id}/probe",
-    response_model=ApiEnvelope[ModelCapabilityProbeResultData],
-)
-def post_admin_probe_model_capability(
+@router.get("/litellm/models/capabilities")
+def get_admin_model_capabilities(
     request: Request,
-    model_id: str,
-    payload: ProbeModelCapabilityInput,
-) -> ApiEnvelope[ModelCapabilityProbeResultData]:
+) -> ApiEnvelope[runners.ModelCapabilitiesListData]:
+    """List measured LiteLLM model capability snapshots with staleness flags."""
+    return _read_reply(request, runners.list_model_capabilities)
+
+
+@router.post("/litellm/models/{model_id}/probe")
+def post_admin_probe_model_capability(
+    request: Request, model_id: str, payload: runners.ProbeModelCapabilityInput
+) -> ApiEnvelope[runners.ModelCapabilityProbeResultData]:
     """Probe model vision and thinking support using caller's personal LiteLLM SK only."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = probe_model_capability(
-        request.app.state.engine,
-        request.app.state.settings,
+    data = _change(
+        request,
+        runners.probe_model_capability,
         request.app.state.model_capability_prober,
         model_id,
         payload,
-        actor=actor,
-        request_id=request_id,
     )
-    return make_envelope(
-        code="OK",
-        message=data.probe_status,
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, data.probe_status)
 
 
-router.get("/api/v1/admin/audit-logs")(ledger)
+router.get("/audit-logs")(ledger)
 router.get(
-    "/api/v1/admin/audit-logs/export",
+    "/audit-logs/export",
     responses={200: {"content": {"text/csv": {}}}},
     response_class=Response,
 )(ledger_export)

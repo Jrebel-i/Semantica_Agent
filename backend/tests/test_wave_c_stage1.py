@@ -1,6 +1,7 @@
 import json
 from decimal import Decimal
 from hashlib import sha256
+from itertools import permutations
 from types import SimpleNamespace
 
 import pytest
@@ -147,7 +148,8 @@ def _quorum_decision(
     return span.source_id, _decide(spans, result, inventories, votes, evidence=index, legacy=legacy)
 
 
-def test_numeric_facts_reject_codes_and_preserve_legacy_behavior():
+@pytest.mark.parametrize("code", ["7C", "8B", "123X"])
+def test_numeric_facts_reject_codes_and_preserve_legacy_behavior(code):
     facts = extraction._literals("CASE WHEN x IN ('7C', '8B') THEN 8B (otherwise 0) >= -1.25%")
 
     assert (Decimal("7"), "") not in facts
@@ -156,25 +158,26 @@ def test_numeric_facts_reject_codes_and_preserve_legacy_behavior():
     assert (Decimal("-1.25"), "%") in facts
     assert extraction._literals("2024-03-07") == {"2024-03-07"}
 
-    sid_modern, dec_modern = _quorum_decision("7C", "value", kind="FACT", legacy=False)
+    sid_modern, dec_modern = _quorum_decision(code, "value", kind="FACT", legacy=False)
     assert sid_modern in dec_modern.accepted_source_ids
 
-    sid_legacy, dec_legacy = _quorum_decision("7C", "value", kind="FACT", legacy=True)
+    sid_legacy, dec_legacy = _quorum_decision(code, "value", kind="FACT", legacy=True)
     assert sid_legacy not in dec_legacy.accepted_source_ids
     assert any(d.code == "MISSING_OBLIGATION" for d in dec_legacy.defects_by_source[sid_legacy])
 
 
-def test_24_obligations_case_in_deduplicates_without_false_drift(monkeypatch):
+@pytest.mark.parametrize("count", [1, 2, 24])
+def test_24_obligations_case_in_deduplicates_without_false_drift(monkeypatch, count):
     source_text = "CASE WHEN x IN ('7C', '8B') THEN 1 ELSE 0 END"
     evidence = ResolvedEvidence("source", "section", 1, 1, 0, len(source_text), source_text)
     inventory = SourceObligationInventory(
         source_id="source",
-        obligations=[_obligation(f"o{i}", evidence, kind="FACT") for i in range(24)],
+        obligations=[_obligation(f"o{i}", evidence, kind="FACT") for i in range(count)],
     )
     vote = SourceAuditVerdict(
         source_id="source",
         verdict="PASS",
-        dispositions=[_disposition(f"o{i}") for i in range(24)],
+        dispositions=[_disposition(f"o{i}") for i in range(count)],
     )
     claims = {"c1": _claim("7C or 8B (otherwise 0)", statement_type="definition")}
     calls = []
@@ -190,7 +193,7 @@ def test_24_obligations_case_in_deduplicates_without_false_drift(monkeypatch):
             inventory,
             vote,
             claims,
-            evidence_by_id={f"o{i}": evidence for i in range(24)},
+            evidence_by_id={f"o{i}": evidence for i in range(count)},
             role="verifier_1",
         )
     )
@@ -224,14 +227,18 @@ def test_narrow_literal_never_suppresses_complete_evidence_drift(
     assert any(d.code == expected_code for d in decision.defects_by_source[sid])
 
 
-def test_effective_interval_drift_is_caught_without_literal():
+@pytest.mark.parametrize(
+    "start,end",
+    [("2025-02-01", "2025-02-02"), ("2025-01-01", "2025-04-30"), ("2025-01-02", "2025-05-01")],
+)
+def test_effective_interval_drift_is_caught_without_literal(start, end):
     sid, decision = _quorum_decision(
         "2025-01-01 to 2025-05-01",
         "2025-01-01 to 2025-05-01",
         literal=None,
         kind="PERIOD",
-        effective_from="2025-02-01",
-        effective_to="2025-02-02",
+        effective_from=start,
+        effective_to=end,
     )
 
     assert sid not in decision.accepted_source_ids
@@ -460,7 +467,8 @@ def test_trace_defects_supports_string_fallback_and_vote_without_source_id():
     assert any(d.code == "FORMULA_OR_UNIT_DRIFT" for d in found)
 
 
-def test_write_groups_use_public_aliases_transitive_connectivity_and_decode_round_trip():
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_write_groups_use_public_aliases_transitive_connectivity_and_decode_round_trip(order):
     spans = group_spans(
         Piece(
             [
@@ -516,9 +524,10 @@ def test_write_groups_use_public_aliases_transitive_connectivity_and_decode_roun
         (),
         base,
     )
+    related = (t_a, t_b, t_c)
     component = repair.RepairComponent(
         "comp_1",
-        (t_a, t_b, t_c, t_overlap_only),
+        (*(related[i] for i in order), t_overlap_only),
         frozenset({m1, m2, m3}),
         (),
     )
@@ -613,7 +622,10 @@ def test_retry_reasons_are_allowlisted_and_legacy_gated():
     )
 
 
-def test_inventory_ungrounded_literal_retry_preserves_execution_and_replays(env, monkeypatch):
+@pytest.mark.parametrize("index", [0, -1])
+def test_inventory_ungrounded_literal_retry_preserves_execution_and_replays(
+    env, monkeypatch, index
+):
     seen = []
     recorded_inv = []
     gateway = env[2]
@@ -646,7 +658,9 @@ def test_inventory_ungrounded_literal_retry_preserves_execution_and_replays(env,
         if stage == "inventory_w1" and model == MODELS[1]:
             seen.append(payload)
             if len(seen) == 1:
-                answer["inventories"][0]["obligations"][0]["value_or_operator"] = "NOT_IN_SOURCE"
+                entries = answer["inventories"]
+                assert len(entries) > 1
+                entries[index]["obligations"][0]["value_or_operator"] = "NOT_IN_SOURCE"
 
     with monkeypatch.context() as patch:
         stop_after_retry(patch)
@@ -748,7 +762,10 @@ def test_legacy_inventory_ungrounded_literal_keeps_legacy_retry_and_replay(env, 
         assert rows[0].request_sha256 == rows[1].request_sha256
 
 
-def test_repair_retry_emits_correction_instruction_for_patch_duplicate_question(env, monkeypatch):
+@pytest.mark.parametrize("copies", [2, 3])
+def test_repair_retry_emits_correction_instruction_for_patch_duplicate_question(
+    env, monkeypatch, copies
+):
     seen = []
 
     def transform(stage, model, payload, answer):
@@ -765,7 +782,7 @@ def test_repair_retry_emits_correction_instruction_for_patch_duplicate_question(
                         left_line=rows[0][0],
                         right_line=rows[-1][0],
                     )
-                ] * 2
+                ] * copies
 
     with monkeypatch.context() as patch:
         stop_after_retry(patch)
@@ -785,7 +802,10 @@ def test_repair_retry_emits_correction_instruction_for_patch_duplicate_question(
     assert "duplicate questions" in seen[1]["correction_instruction"]
 
 
-def test_inventory_correction_overflow_splits_and_replays_after_interruption(env, monkeypatch):
+@pytest.mark.parametrize("stop_path", ["L", "R"])
+def test_inventory_correction_overflow_splits_and_replays_after_interruption(
+    env, monkeypatch, stop_path
+):
     from semantica_agent.modules.documents.checkpoints import Checkpoints, Superseded
     from semantica_agent.modules.documents.migrator import DualModelCallError
 
@@ -811,15 +831,13 @@ def test_inventory_correction_overflow_splits_and_replays_after_interruption(env
             )
         return original_request(model, kind, payload, **kwargs)
 
-    def stop_before_right(
-        self, session, task, number, stage, role, model, digest, reservation=None
-    ):
+    def interrupt_split(self, session, task, number, stage, role, model, digest, reservation=None):
         nonlocal interrupted
         if (
             stage == "inventory_w1"
             and model == MODELS[1]
             and reservation
-            and reservation.get("path") == "R"
+            and reservation.get("path") == stop_path
             and not interrupted
         ):
             interrupted = True
@@ -839,13 +857,13 @@ def test_inventory_correction_overflow_splits_and_replays_after_interruption(env
         return answer
 
     monkeypatch.setattr(migration, "_request", overflow_corrected)
-    monkeypatch.setattr(Checkpoints, "_send", stop_before_right)
+    monkeypatch.setattr(Checkpoints, "_send", interrupt_split)
     monkeypatch.setattr(gateway, "call_semantic_stage", spy_call)
 
     task, audit = run(env, "# Alpha\n# Beta\n# Gamma\n# Delta")
     assert audit is None
     assert interrupted
-    assert seen_paths == ["", "L"]
+    assert seen_paths == ([""] if stop_path == "L" else ["", "L"])
 
     task, audit = resume(env, task)
     assert audit is not None, task

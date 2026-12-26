@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiGet, apiRequest, apiWrite, type ApiResult } from './apiClient';
 import type { WorkbenchViewId } from './routes';
 
 export type ProjectType = 'warehouse' | 'knowledge_only';
@@ -14,24 +14,18 @@ export type CreateProjectInput = components['schemas']['CreateProjectInput'];
 export type UpdateProjectInput = components['schemas']['UpdateProjectInput'];
 
 export async function listProjects(signal?: AbortSignal): Promise<ApiResult<ProjectListData>> {
-  return apiRequest<ProjectListData>('/api/v1/projects', { method: 'GET', signal });
+  return apiGet<ProjectListData>('/api/v1/projects', signal);
 }
 
 export async function createProject(input: CreateProjectInput): Promise<ApiResult<ProjectItem>> {
-  return apiRequest<ProjectItem>('/api/v1/projects', {
-    method: 'POST',
-    body: input,
-  });
+  return apiWrite<ProjectItem>('POST', '/api/v1/projects', input);
 }
 
 export async function updateProject(
   projectId: string,
   input: UpdateProjectInput,
 ): Promise<ApiResult<ProjectItem>> {
-  return apiRequest<ProjectItem>(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
-    method: 'PATCH',
-    body: input,
-  });
+  return apiWrite<ProjectItem>('PATCH', `/api/v1/projects/${encodeURIComponent(projectId)}`, input);
 }
 
 export async function retryProjectProvisioning(
@@ -47,9 +41,9 @@ export async function fetchWarehouseOverview(
   projectId: string,
   signal?: AbortSignal,
 ): Promise<ApiResult<WarehouseOverviewData>> {
-  return apiRequest<WarehouseOverviewData>(
+  return apiGet<WarehouseOverviewData>(
     `/api/v1/projects/${encodeURIComponent(projectId)}/warehouse-overview`,
-    { method: 'GET', signal },
+    signal,
   );
 }
 

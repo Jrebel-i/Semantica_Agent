@@ -13,11 +13,17 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Engine, case, func, select
+from sqlalchemy.exc import IntegrityError
 
+from semantica_agent.core.envelope import project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import (
+    begin_read_snapshot,
+    begin_sqlite_write,
+    database_session,
+)
+from semantica_agent.db.search import literal_page
 from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import PURPOSE_USER_DTB_DEV_KEY
 from semantica_agent.modules.iam.authz import (
@@ -32,8 +38,8 @@ from semantica_agent.modules.iam.usecases import (
     _as_utc,
     _format_utc,
     _parse_permissions,
-    _record_audit,
     _utc_now,
+    record_actor_audit,
 )
 from semantica_agent.modules.projects.models import Project, ProjectMember
 from semantica_agent.modules.workspace.models import McpServiceAccount
@@ -58,7 +64,6 @@ class _ScopeSpec:
     requires_dtb_key: bool = False
 
 
-_SCOPE_ORDER: tuple[str, ...] = ("knowledge_read", "knowledge_and_query", "retrieval_debug")
 _SCOPE_SPECS: dict[str, _ScopeSpec] = {
     "knowledge_read": _ScopeSpec(
         code="knowledge_read",
@@ -120,15 +125,10 @@ def _parse_sa_token(raw_token: str) -> str | None:
     return sa_id
 
 
-def _has_user_dtb_dev_key(session, user_id: str) -> bool:  # type: ignore[no-untyped-def]
-    cred_id = session.scalar(
-        select(Credential.credential_id).where(
-            Credential.owner_type == "user",
-            Credential.owner_id == user_id,
-            Credential.purpose == PURPOSE_USER_DTB_DEV_KEY,
-        )
+def _dtb_key(user_id: str):
+    return select(Credential.credential_id).filter_by(
+        owner_type="user", owner_id=user_id, purpose=PURPOSE_USER_DTB_DEV_KEY
     )
-    return cred_id is not None
 
 
 def _compute_sa_status(row: McpServiceAccount, ts: datetime) -> ServiceAccountStatus:
@@ -201,12 +201,7 @@ class CreateServiceAccountInput(BaseModel):
     scope: str = Field(min_length=1, max_length=64)
     expires_days: int = Field(default=90, ge=1, le=365)
 
-    @field_validator("project_id", "name_suffix", "scope", mode="before")
-    @classmethod
-    def _strip_strings(cls, value: object) -> object:
-        if isinstance(value, str):
-            return value.strip()
-        return value
+    _normalize = field_validator("project_id", "name_suffix", "scope", mode="before")(strip_text)
 
 
 class CreateServiceAccountData(BaseModel):
@@ -261,6 +256,11 @@ class VerifiedMcpServiceAccount(BaseModel):
     last_used_at_utc: str
 
 
+def _scope_label(scope: str) -> str:
+    spec = _SCOPE_SPECS.get(scope)
+    return spec.label if spec else scope
+
+
 def _serialize_sa_item(
     row: McpServiceAccount,
     *,
@@ -269,21 +269,14 @@ def _serialize_sa_item(
     project_type: str,
     ts: datetime,
 ) -> ServiceAccountItem:
-    spec = _SCOPE_SPECS.get(row.scope)
-    req_perms = _parse_permissions(row.required_permissions_json)
-    return ServiceAccountItem(
-        sa_id=row.sa_id,
-        owner_user_id=row.owner_user_id,
+    return project_row(
+        ServiceAccountItem,
+        row,
         owner_username=owner_username,
-        project_id=row.project_id,
         project_name=project_name,
         project_type=project_type,
-        client_id=row.client_id,
-        name_suffix=row.name_suffix,
-        scope=row.scope,
-        scope_label=spec.label if spec else row.scope,
-        required_permissions=req_perms,
-        secret_prefix=row.secret_prefix,
+        scope_label=_scope_label(row.scope),
+        required_permissions=_parse_permissions(row.required_permissions_json),
         status=_compute_sa_status(row, ts),
         expires_at_utc=_format_utc(row.expires_at),
         revoked_at_utc=_format_utc(row.revoked_at) if row.revoked_at is not None else None,
@@ -312,8 +305,7 @@ def _build_issuable_projects(
             continue
 
         scope_options: list[ServiceAccountScopeOption] = []
-        for scope_code in _SCOPE_ORDER:
-            spec = _SCOPE_SPECS[scope_code]
+        for spec in _SCOPE_SPECS.values():
             if not set(spec.required_permissions).issubset(eff_set):
                 continue
             disabled_reason: str | None = None
@@ -345,6 +337,26 @@ def _build_issuable_projects(
     return options
 
 
+def _account_session(engine: Engine, operation: str):
+    return database_session(engine, f"Database dependency unavailable while {operation}")
+
+
+def _check_scope(session, spec: _ScopeSpec, pid: str, kind: str, uid: str, *, issuing: bool):
+    if spec.requires_warehouse and kind != "warehouse":
+        reason = "does not support" if issuing else "forbids"
+        raise AppError.invalid(
+            "PROJECT_NO_WAREHOUSE_ZONE",
+            f"Project '{pid}' is knowledge_only and {reason} warehouse queries",
+        )
+    if spec.requires_dtb_key and session.scalar(_dtb_key(uid)) is None:
+        raise AppError.precondition_failed(
+            "CREDENTIAL_DTB_KEY_MISSING",
+            "Personal DTB Dev Key must be bound before issuing 'knowledge_and_query' SA"
+            if issuing
+            else "Owner personal DTB Dev Key is not bound for query execution",
+        )
+
+
 def list_service_accounts(
     engine: Engine,
     *,
@@ -359,76 +371,88 @@ def list_service_accounts(
     """List ONLY the authenticated caller's MCP service accounts without exposing secrets."""
     require_permission(actor, "personal:workspace")
     ts = _utc_now(now)
-    normalized_page = max(1, page)
-    normalized_size = min(max(1, page_size), 100)
-    search_needle = (search or "").strip().lower()
-    project_filter = (project_id or "").strip() or None
-
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            has_dtb = _has_user_dtb_dev_key(session, actor.user.user_id)
-            rows = list(
-                session.scalars(
-                    select(McpServiceAccount)
-                    .where(McpServiceAccount.owner_user_id == actor.user.user_id)
-                    .order_by(McpServiceAccount.created_at.desc(), McpServiceAccount.sa_id.desc())
-                ).all()
+    page, page_size = max(1, page), min(max(1, page_size), 100)
+    start = (page - 1) * page_size
+    needle = (search or "").strip().lower()
+    project_id = (project_id or "").strip()
+    account = McpServiceAccount
+    filters = [account.owner_user_id == actor.user.user_id]
+    if project_id:
+        # An impossible project ID must still yield an empty page. PostgreSQL cannot bind NUL.
+        filters.append("\x00" not in project_id and account.project_id == project_id)
+    if status == "revoked":
+        filters.append(account.revoked_at.is_not(None))
+    elif status in ("active", "expired"):
+        filters.extend(
+            (
+                account.revoked_at.is_(None),
+                account.expires_at > ts if status == "active" else account.expires_at <= ts,
             )
-            proj_ids = list({r.project_id for r in rows})
-            proj_map: dict[str, Project] = {}
-            if proj_ids:
-                proj_map = {
-                    p.project_id: p
-                    for p in session.scalars(
-                        select(Project).where(Project.project_id.in_(proj_ids))
-                    ).all()
-                }
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while listing service accounts",
-        ) from exc
-
-    filtered: list[ServiceAccountItem] = []
-    for row in rows:
-        if project_filter and row.project_id != project_filter:
-            continue
-        proj = proj_map.get(row.project_id)
-        item = _serialize_sa_item(
-            row,
-            owner_username=actor.user.username,
-            project_name=proj.name if proj else row.project_id,
-            project_type=proj.project_type if proj else "warehouse",
-            ts=ts,
         )
-        if status != "all" and item.status != status:
-            continue
-        if search_needle:
-            haystack = (
-                f"{item.client_id} {item.project_id} {item.project_name} {item.scope_label}"
-            ).lower()
-            if search_needle not in haystack:
-                continue
-        filtered.append(item)
+    elif status != "all":
+        filters.append(False)
 
-    total = len(filtered)
-    start = (normalized_page - 1) * normalized_size
-    sliced = filtered[start : start + normalized_size]
+    project_name = func.coalesce(Project.name, account.project_id)
+    query = (
+        select(account, project_name, func.coalesce(Project.project_type, "warehouse"))
+        .outerjoin(Project, Project.project_id == account.project_id)
+        .where(*filters)
+        .order_by(account.created_at.desc(), account.sa_id.desc())
+    )
+    with _account_session(engine, "listing service accounts") as session:
+        begin_read_snapshot(session)
+        credential = _dtb_key(actor.user.user_id)
+        if needle:
+            has_dtb = session.scalar(credential) is not None
+            label = case(
+                *((account.scope == key, spec.label) for key, spec in _SCOPE_SPECS.items()),
+                else_=account.scope,
+            )
+            text = account.client_id + " " + account.project_id + " " + project_name + " " + label
+            total, query = literal_page(
+                session, query, account.sa_id, start, page_size, needle, text
+            )
+        else:
+            total, has_dtb = session.execute(
+                select(func.count(), credential.exists()).select_from(account).where(*filters)
+            ).one()
+            query = query.offset(start).limit(page_size)
+        rows = session.execute(query).all() if start < total else []
+
     return ServiceAccountListData(
-        items=sliced,
+        items=[
+            _serialize_sa_item(
+                row,
+                owner_username=actor.user.username,
+                project_name=name,
+                project_type=kind,
+                ts=ts,
+            )
+            for row, name, kind in rows
+        ],
         total=total,
-        page=normalized_page,
-        page_size=normalized_size,
+        page=page,
+        page_size=page_size,
         issuable_projects=_build_issuable_projects(actor, has_dtb_dev_key=has_dtb),
     )
 
 
-def _audit_reference(row: McpServiceAccount) -> str:
+def _account_audit(
+    session, row: McpServiceAccount, actor: SessionData, request_id: str, ts: datetime, action: str
+):
     """The unique SA key identifies the owner, project and scope within the 64-char audit field."""
     reference = f"sa_id={row.sa_id};project={row.project_id};scope={row.scope}"
-    return reference if len(reference) <= 64 else f"sa_id={row.sa_id};scope={row.scope}"
+    record_actor_audit(
+        session,
+        actor,
+        action=action,
+        outcome="success",
+        request_id=request_id,
+        now=ts,
+        reason_code=reference if len(reference) <= 64 else f"sa_id={row.sa_id};scope={row.scope}",
+        project_id=row.project_id,
+        target_id=row.sa_id,
+    )
 
 
 def create_service_account(
@@ -442,23 +466,18 @@ def create_service_account(
     """Issue a project-scoped MCP SA bounded by caller permissions and return secret ONCE."""
     require_permission(actor, "personal:workspace")
     if not _NAME_SUFFIX_PATTERN.fullmatch(payload.name_suffix):
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="Service account suffix must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$",
+        raise AppError.invalid(
+            "VALIDATION_ERROR", "Service account suffix must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$"
         )
 
     if payload.scope not in _SCOPE_SPECS:
         if payload.scope in ALL_PERMISSIONS:
-            raise AppError(
-                status_code=403,
-                code="IAM_PRIVILEGE_ESCALATION_DENIED",
-                message=f"Service account scope cannot escalate to '{payload.scope}'",
+            raise AppError.forbidden(
+                "IAM_PRIVILEGE_ESCALATION_DENIED",
+                f"Service account scope cannot escalate to '{payload.scope}'",
             )
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message=f"Unsupported service account scope '{payload.scope}'",
+        raise AppError.invalid(
+            "VALIDATION_ERROR", f"Unsupported service account scope '{payload.scope}'"
         )
     spec = _SCOPE_SPECS[payload.scope]
 
@@ -467,122 +486,75 @@ def create_service_account(
     sa_id = f"sa_{uuid4().hex[:12]}"
     plaintext_secret = f"{_TOKEN_PREFIX}{sa_id}.{secrets.token_urlsafe(32)}"
     secret_salt = secrets.token_hex(16)
-    secret_hash = _hash_secret(secret_salt, plaintext_secret)
-    secret_prefix = _mask_sa_secret(plaintext_secret)
 
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            proj = session.scalar(select(Project).where(Project.project_id == payload.project_id))
-            if proj is None:
-                raise AppError(
-                    status_code=404,
-                    code="PROJECT_NOT_FOUND",
-                    message=f"Project '{payload.project_id}' was not found",
-                )
-            if proj.status != "active":
-                raise AppError(
-                    status_code=409,
-                    code="PROJECT_ARCHIVED",
-                    message=(
-                        f"Cannot issue service account for non-active project '{proj.project_id}'"
-                    ),
-                )
-
-            effective_perms = set(get_project_effective_permissions(actor, proj.project_id))
-            if not effective_perms:
-                raise AppError(
-                    status_code=403,
-                    code="IAM_PERMISSION_DENIED",
-                    message=f"User lacks access to project '{proj.project_id}'",
-                )
-            missing_perms = [p for p in spec.required_permissions if p not in effective_perms]
-            if missing_perms:
-                raise AppError(
-                    status_code=403,
-                    code="IAM_PRIVILEGE_ESCALATION_DENIED",
-                    message=(
-                        f"Caller lacks effective permissions {missing_perms} on "
-                        f"'{proj.project_id}' required for scope '{spec.code}'"
-                    ),
-                )
-
-            if spec.requires_warehouse and proj.project_type != "warehouse":
-                raise AppError(
-                    status_code=422,
-                    code="PROJECT_NO_WAREHOUSE_ZONE",
-                    message=(
-                        f"Project '{proj.project_id}' is knowledge_only "
-                        "and does not support warehouse queries"
-                    ),
-                )
-            if spec.requires_dtb_key and not _has_user_dtb_dev_key(session, actor.user.user_id):
-                raise AppError(
-                    status_code=412,
-                    code="CREDENTIAL_DTB_KEY_MISSING",
-                    message=(
-                        "Personal DTB Dev Key must be bound before issuing 'knowledge_and_query' SA"
-                    ),
-                )
-
-            client_id = f"sa_{proj.project_id}_{actor.user.username}_{payload.name_suffix}"
-            existing = session.scalar(
-                select(McpServiceAccount).where(McpServiceAccount.client_id == client_id)
+    with _account_session(engine, "creating service account") as session:
+        proj = session.get(Project, payload.project_id)
+        if proj is None:
+            raise AppError.not_found(
+                "PROJECT_NOT_FOUND", f"Project '{payload.project_id}' was not found"
             )
-            if existing is not None:
-                raise AppError(
-                    status_code=409,
-                    code="SA_NAME_CONFLICT",
-                    message=f"Service account '{client_id}' already exists",
-                )
+        if proj.status != "active":
+            raise AppError.conflict(
+                "PROJECT_ARCHIVED",
+                f"Cannot issue service account for non-active project '{proj.project_id}'",
+            )
 
-            row = McpServiceAccount(
-                sa_id=sa_id,
-                owner_user_id=actor.user.user_id,
-                project_id=proj.project_id,
-                client_id=client_id,
-                name_suffix=payload.name_suffix,
-                scope=spec.code,
-                required_permissions_json=json.dumps(list(spec.required_permissions)),
-                secret_prefix=secret_prefix,
-                secret_salt=secret_salt,
-                secret_hash=secret_hash,
-                expires_at=expires_at,
-                revoked_at=None,
-                revoke_reason=None,
-                last_used_at=None,
-                created_at=ts,
-                updated_at=ts,
+        effective_perms = set(get_project_effective_permissions(actor, proj.project_id))
+        if not effective_perms:
+            raise AppError.forbidden(
+                "IAM_PERMISSION_DENIED", f"User lacks access to project '{proj.project_id}'"
             )
-            session.add(row)
-            _record_audit(
-                session,
-                action="mcp_sa_created",
-                outcome="success",
-                request_id=request_id,
-                now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=_audit_reference(row),
-                project_id=row.project_id,
-                target_id=row.sa_id,
+        missing_perms = [p for p in spec.required_permissions if p not in effective_perms]
+        if missing_perms:
+            raise AppError.forbidden(
+                "IAM_PRIVILEGE_ESCALATION_DENIED",
+                f"Caller lacks effective permissions {missing_perms} on "
+                f"'{proj.project_id}' required for scope '{spec.code}'",
             )
+
+        _check_scope(
+            session, spec, proj.project_id, proj.project_type, actor.user.user_id, issuing=True
+        )
+
+        client_id = f"sa_{proj.project_id}_{actor.user.username}_{payload.name_suffix}"
+        row = McpServiceAccount(
+            sa_id=sa_id,
+            owner_user_id=actor.user.user_id,
+            project_id=proj.project_id,
+            client_id=client_id,
+            name_suffix=payload.name_suffix,
+            scope=spec.code,
+            required_permissions_json=json.dumps(list(spec.required_permissions)),
+            secret_prefix=_mask_sa_secret(plaintext_secret),
+            secret_salt=secret_salt,
+            secret_hash=_hash_secret(secret_salt, plaintext_secret),
+            expires_at=expires_at,
+            created_at=ts,
+            updated_at=ts,
+        )
+        session.add(row)
+        _account_audit(session, row, actor, request_id, ts, "mcp_sa_created")
+        try:
             session.commit()
-            session.refresh(row)
-            serialized = _serialize_sa_item(
-                row,
-                owner_username=actor.user.username,
-                project_name=proj.name,
-                project_type=proj.project_type,
-                ts=ts,
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while creating service account",
-        ) from exc
+        except IntegrityError:
+            session.rollback()
+            if (
+                session.scalar(
+                    select(McpServiceAccount.sa_id).where(McpServiceAccount.client_id == client_id)
+                )
+                is None
+            ):
+                raise
+            raise AppError.conflict(
+                "SA_NAME_CONFLICT", f"Service account '{client_id}' already exists"
+            ) from None
+        serialized = _serialize_sa_item(
+            row,
+            owner_username=actor.user.username,
+            project_name=proj.name,
+            project_type=proj.project_type,
+            ts=ts,
+        )
 
     return CreateServiceAccountData(
         service_account=serialized,
@@ -604,54 +576,59 @@ def revoke_service_account(
     """Idempotently revoke a caller-owned MCP Service Account so new calls are rejected."""
     require_permission(actor, "personal:workspace")
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            row = session.scalar(
-                select(McpServiceAccount).where(
-                    McpServiceAccount.sa_id == sa_id,
-                    McpServiceAccount.owner_user_id == actor.user.user_id,
-                )
-            )
-            if row is None:
-                raise AppError(
-                    status_code=404,
-                    code="SA_NOT_FOUND",
-                    message=f"Service account '{sa_id}' was not found",
-                )
-            already_revoked = row.revoked_at is not None
-            if not already_revoked:
-                row.revoked_at = ts
-                row.revoke_reason = "owner_revoked"
-                row.updated_at = ts
-                _record_audit(
-                    session,
-                    action="mcp_sa_revoked",
-                    outcome="success",
-                    request_id=request_id,
-                    now=ts,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
-                    reason_code=_audit_reference(row),
-                    project_id=row.project_id,
-                    target_id=row.sa_id,
-                )
-                session.commit()
-            effective_revoked_at = _format_utc(row.revoked_at or ts)
-            return RevokeServiceAccountData(
-                sa_id=row.sa_id,
-                client_id=row.client_id,
-                project_id=row.project_id,
-                revoked_at_utc=effective_revoked_at,
-                already_revoked=already_revoked,
-            )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while revoking service account",
-        ) from exc
+    with _account_session(engine, "revoking service account") as session:
+        begin_sqlite_write(session)
+        row = session.scalar(
+            select(McpServiceAccount)
+            .filter_by(sa_id=sa_id, owner_user_id=actor.user.user_id)
+            .with_for_update()
+        )
+        if row is None:
+            raise AppError.not_found("SA_NOT_FOUND", f"Service account '{sa_id}' was not found")
+        already_revoked = row.revoked_at is not None
+        if not already_revoked:
+            row.revoked_at = ts
+            row.revoke_reason = "owner_revoked"
+            row.updated_at = ts
+            _account_audit(session, row, actor, request_id, ts, "mcp_sa_revoked")
+            session.commit()
+        effective_revoked_at = _format_utc(row.revoked_at or ts)
+        return RevokeServiceAccountData(
+            sa_id=row.sa_id,
+            client_id=row.client_id,
+            project_id=row.project_id,
+            revoked_at_utc=effective_revoked_at,
+            already_revoked=already_revoked,
+        )
+
+
+# Read the account and its current roles in one snapshot. Missing joins are
+# distinguished below so each caller continues to receive the original error.
+_project_role = select(IamRole.role_id, IamRole.enabled, IamRole.permissions_json).subquery()
+_ACCOUNT_ACCESS = (
+    select(
+        McpServiceAccount,
+        Project.project_type,
+        Project.status.label("project_status"),
+        IamUser.username,
+        IamUser.status.label("user_status"),
+        IamRole.enabled,
+        IamRole.permissions_json,
+        ProjectMember.user_id.label("member_id"),
+        _project_role.c.enabled.label("project_role_enabled"),
+        _project_role.c.permissions_json.label("project_permissions"),
+    )
+    .select_from(McpServiceAccount)
+    .outerjoin(Project, Project.project_id == McpServiceAccount.project_id)
+    .outerjoin(IamUser, IamUser.user_id == McpServiceAccount.owner_user_id)
+    .outerjoin(IamRole, IamRole.role_id == IamUser.role_id)
+    .outerjoin(
+        ProjectMember,
+        (ProjectMember.project_id == McpServiceAccount.project_id)
+        & (ProjectMember.user_id == McpServiceAccount.owner_user_id),
+    )
+    .outerjoin(_project_role, _project_role.c.role_id == ProjectMember.role_id)
+)
 
 
 def verify_mcp_service_account_token(
@@ -666,179 +643,112 @@ def verify_mcp_service_account_token(
     """Authenticate an MCP SA token against expiry, revocation, project binding, and RBAC."""
     sa_id = _parse_sa_token(bearer_token)
     if sa_id is None:
-        raise AppError(
-            status_code=401,
-            code="MCP_SA_INVALID",
-            message="Invalid MCP service account credential format",
+        raise AppError.unauthorized(
+            "MCP_SA_INVALID", "Invalid MCP service account credential format"
         )
     ts = _utc_now(now)
     cleaned_project = project_id.strip()
 
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            row = session.scalar(select(McpServiceAccount).where(McpServiceAccount.sa_id == sa_id))
-            if row is None:
-                raise AppError(
-                    status_code=401,
-                    code="MCP_SA_INVALID",
-                    message="MCP service account credential is invalid",
-                )
-            expected_digest = _hash_secret(row.secret_salt, bearer_token.strip())
-            if not hmac.compare_digest(expected_digest, row.secret_hash):
-                raise AppError(
-                    status_code=401,
-                    code="MCP_SA_INVALID",
-                    message="MCP service account credential is invalid",
-                )
-            if row.revoked_at is not None:
-                raise AppError(
-                    status_code=401,
-                    code="MCP_SA_REVOKED",
-                    message="MCP service account has been revoked",
-                )
-            if _as_utc(row.expires_at) <= ts:
-                raise AppError(
-                    status_code=401,
-                    code="MCP_SA_EXPIRED",
-                    message="MCP service account has expired",
-                )
-            if row.project_id != cleaned_project:
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_PROJECT_MISMATCH",
-                    message=(
-                        f"Service account is bound to '{row.project_id}' "
-                        f"and cannot access '{cleaned_project}'"
-                    ),
-                )
-
-            proj = session.scalar(select(Project).where(Project.project_id == row.project_id))
-            if proj is None or proj.status != "active":
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_PROJECT_INACTIVE",
-                    message=f"Project '{row.project_id}' is archived or unavailable",
-                )
-
-            owner = session.scalar(select(IamUser).where(IamUser.user_id == row.owner_user_id))
-            if owner is None or owner.status != "active":
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_OWNER_INACTIVE",
-                    message="Service account owner account is disabled or unavailable",
-                )
-
-            plat_role = session.scalar(select(IamRole).where(IamRole.role_id == owner.role_id))
-            if plat_role is None or not plat_role.enabled:
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_PERMISSION_DOWNGRADED",
-                    message="Service account owner role is disabled or missing",
-                )
-            plat_perms = _parse_permissions(plat_role.permissions_json)
-            if "admin:platform" in plat_perms:
-                current_effective = plat_perms
-            else:
-                membership = session.scalar(
-                    select(ProjectMember).where(
-                        ProjectMember.project_id == row.project_id,
-                        ProjectMember.user_id == owner.user_id,
-                    )
-                )
-                if membership is None:
-                    raise AppError(
-                        status_code=403,
-                        code="MCP_SA_PERMISSION_DOWNGRADED",
-                        message="Service account owner is no longer a member of the bound project",
-                    )
-                proj_role = session.scalar(
-                    select(IamRole).where(IamRole.role_id == membership.role_id)
-                )
-                if proj_role is None or not proj_role.enabled:
-                    raise AppError(
-                        status_code=403,
-                        code="MCP_SA_PERMISSION_DOWNGRADED",
-                        message="Service account owner project role is disabled or missing",
-                    )
-                current_effective = compute_effective_project_permissions(
-                    plat_perms,
-                    _parse_permissions(proj_role.permissions_json),
-                )
-
-            spec = _SCOPE_SPECS.get(row.scope)
-            stored_required = _parse_permissions(row.required_permissions_json)
-            current_set = set(current_effective)
-            if (
-                spec is None
-                or not set(spec.required_permissions).issubset(current_set)
-                or not set(stored_required).issubset(current_set)
-            ):
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_PERMISSION_DOWNGRADED",
-                    message=(
-                        "Service account owner permissions have been downgraded below the SA scope"
-                    ),
-                )
-
-            if required_scope is not None and required_scope not in spec.covered_scopes:
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_SCOPE_INSUFFICIENT",
-                    message=(
-                        f"Service account scope '{row.scope}' does not permit '{required_scope}'"
-                    ),
-                )
-
-            allowed_sa_perms = [p for p in stored_required if p in current_set]
-            if required_permission is not None and required_permission not in allowed_sa_perms:
-                raise AppError(
-                    status_code=403,
-                    code="MCP_SA_SCOPE_INSUFFICIENT",
-                    message=(
-                        f"Service account scope '{row.scope}' "
-                        f"lacks permission '{required_permission}'"
-                    ),
-                )
-
-            effective_scope = required_scope or row.scope
-            if effective_scope == "knowledge_and_query":
-                if proj.project_type != "warehouse":
-                    raise AppError(
-                        status_code=422,
-                        code="PROJECT_NO_WAREHOUSE_ZONE",
-                        message=(
-                            f"Project '{proj.project_id}' is knowledge_only "
-                            "and forbids warehouse queries"
-                        ),
-                    )
-                if not _has_user_dtb_dev_key(session, owner.user_id):
-                    raise AppError(
-                        status_code=412,
-                        code="CREDENTIAL_DTB_KEY_MISSING",
-                        message="Owner personal DTB Dev Key is not bound for query execution",
-                    )
-
-            row.last_used_at = ts
-            row.updated_at = ts
-            session.commit()
-
-            return VerifiedMcpServiceAccount(
-                sa_id=row.sa_id,
-                client_id=row.client_id,
-                owner_user_id=owner.user_id,
-                owner_username=owner.username,
-                project_id=proj.project_id,
-                project_type=proj.project_type,
-                scope=row.scope,
-                effective_permissions=allowed_sa_perms,
-                expires_at_utc=_format_utc(row.expires_at),
-                last_used_at_utc=_format_utc(ts),
+    with _account_session(engine, "verifying service account") as session:
+        access = session.execute(
+            _ACCOUNT_ACCESS.where(McpServiceAccount.sa_id == sa_id)
+        ).one_or_none()
+        row = access[0] if access else None
+        if row is None or not hmac.compare_digest(
+            _hash_secret(row.secret_salt, bearer_token.strip()), row.secret_hash
+        ):
+            raise AppError.unauthorized(
+                "MCP_SA_INVALID", "MCP service account credential is invalid"
             )
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while verifying service account",
-        ) from exc
+        status = _compute_sa_status(row, ts)
+        if status == "revoked":
+            raise AppError.unauthorized("MCP_SA_REVOKED", "MCP service account has been revoked")
+        if status == "expired":
+            raise AppError.unauthorized("MCP_SA_EXPIRED", "MCP service account has expired")
+        if row.project_id != cleaned_project:
+            raise AppError.forbidden(
+                "MCP_SA_PROJECT_MISMATCH",
+                f"Service account is bound to '{row.project_id}' "
+                f"and cannot access '{cleaned_project}'",
+            )
+
+        if access.project_status != "active":
+            raise AppError.forbidden(
+                "MCP_SA_PROJECT_INACTIVE", f"Project '{row.project_id}' is archived or unavailable"
+            )
+
+        if access.user_status != "active":
+            raise AppError.forbidden(
+                "MCP_SA_OWNER_INACTIVE", "Service account owner account is disabled or unavailable"
+            )
+
+        if not access.enabled:
+            raise AppError.forbidden(
+                "MCP_SA_PERMISSION_DOWNGRADED", "Service account owner role is disabled or missing"
+            )
+        plat_perms = _parse_permissions(access.permissions_json)
+        if "admin:platform" in plat_perms:
+            current_effective = plat_perms
+        else:
+            if access.member_id is None:
+                raise AppError.forbidden(
+                    "MCP_SA_PERMISSION_DOWNGRADED",
+                    "Service account owner is no longer a member of the bound project",
+                )
+            if not access.project_role_enabled:
+                raise AppError.forbidden(
+                    "MCP_SA_PERMISSION_DOWNGRADED",
+                    "Service account owner project role is disabled or missing",
+                )
+            current_effective = compute_effective_project_permissions(
+                plat_perms,
+                _parse_permissions(access.project_permissions),
+            )
+
+        spec = _SCOPE_SPECS.get(row.scope)
+        stored_required = _parse_permissions(row.required_permissions_json)
+        current_set = set(current_effective)
+        if (
+            spec is None
+            or not current_set.issuperset(spec.required_permissions)
+            or not current_set.issuperset(stored_required)
+        ):
+            raise AppError.forbidden(
+                "MCP_SA_PERMISSION_DOWNGRADED",
+                "Service account owner permissions have been downgraded below the SA scope",
+            )
+
+        if required_scope is not None and required_scope not in spec.covered_scopes:
+            raise AppError.forbidden(
+                "MCP_SA_SCOPE_INSUFFICIENT",
+                f"Service account scope '{row.scope}' does not permit '{required_scope}'",
+            )
+
+        if required_permission is not None and required_permission not in stored_required:
+            raise AppError.forbidden(
+                "MCP_SA_SCOPE_INSUFFICIENT",
+                f"Service account scope '{row.scope}' lacks permission '{required_permission}'",
+            )
+
+        _check_scope(
+            session,
+            _SCOPE_SPECS[required_scope or row.scope],
+            row.project_id,
+            access.project_type,
+            row.owner_user_id,
+            issuing=False,
+        )
+
+        row.last_used_at = ts
+        row.updated_at = ts
+        session.commit()
+
+        return project_row(
+            VerifiedMcpServiceAccount,
+            row,
+            owner_username=access.username,
+            project_type=access.project_type,
+            effective_permissions=stored_required,
+            expires_at_utc=_format_utc(row.expires_at),
+            last_used_at_utc=_format_utc(ts),
+        )

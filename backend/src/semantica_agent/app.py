@@ -88,11 +88,7 @@ def _register_api_and_mcp_fallbacks(app: FastAPI) -> None:
         include_in_schema=False,
     )
     def api_not_found(rest: str) -> None:
-        raise AppError(
-            status_code=404,
-            code="NOT_FOUND",
-            message=f"API endpoint '/api/{rest}' not found",
-        )
+        raise AppError.not_found("NOT_FOUND", f"API endpoint '/api/{rest}' not found")
 
     @app.api_route(
         "/mcp/{rest:path}",
@@ -100,11 +96,7 @@ def _register_api_and_mcp_fallbacks(app: FastAPI) -> None:
         include_in_schema=False,
     )
     def mcp_not_found(rest: str) -> None:
-        raise AppError(
-            status_code=404,
-            code="NOT_FOUND",
-            message=f"MCP endpoint '/mcp/{rest}' not found",
-        )
+        raise AppError.not_found("NOT_FOUND", f"MCP endpoint '/mcp/{rest}' not found")
 
 
 def _register_static_spa_routes(app: FastAPI, static_dir: Path | None) -> None:

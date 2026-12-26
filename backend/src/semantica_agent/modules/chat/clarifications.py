@@ -2,15 +2,12 @@
 
 import json
 from datetime import timedelta
-from threading import Thread
-from types import SimpleNamespace
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import update
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import resolve_project_scope
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.credentials.crypto import decrypt_secret, encrypt_secret
@@ -19,7 +16,7 @@ from semantica_agent.modules.workspace.model_pool import personal_models
 
 from . import attachments, grants, journal
 from .models import ChatRun
-from .sandbox import SandboxRequest, context_sha256
+from .sandbox import context_sha256
 
 
 class ContinueAnswer(BaseModel):
@@ -32,9 +29,7 @@ class SelectMeaning(ContinueAnswer):
 
 
 def conflict():
-    return AppError(
-        status_code=409, code="CLARIFICATION_CHANGED", message="轮次或依据已变化，请刷新后重试"
-    )
+    return AppError.conflict("CLARIFICATION_CHANGED", "轮次或依据已变化，请刷新后重试")
 
 
 def _binding(run, settings):
@@ -92,7 +87,7 @@ def _choose(db, run, payload):
     if run.status not in ("clarifying", "planned") or card["revision"] != payload.expected_revision:
         raise conflict()
     if not any(item["key"] == payload.selected_option_key for item in card["options"]):
-        raise AppError(status_code=422, code="INVALID_CHOICE", message="请选择本轮提供的口径")
+        raise AppError.invalid("INVALID_CHOICE", "请选择本轮提供的口径")
     _claim(db, run)
     run.clarification = dict(
         card, selected=payload.selected_option_key, revision=card["revision"] + 1
@@ -139,17 +134,7 @@ def _resume(db, chat, run, actor, pool, settings):
             )
         )
     versions = {s["skill_id"]: s["version"] for s in run.context_manifest["skills"]}
-    _, skills, _ = attachments.consume(
-        db,
-        chat,
-        actor,
-        pool,
-        SimpleNamespace(
-            attachments=[],
-            active_personal_skill_ids=list(versions),
-            active_personal_skill_versions=versions,
-        ),
-    )
+    skills = attachments.load_skills(db, chat, actor, list(versions), versions)
     if context_sha256(files, skills) != run.context_manifest["sha256"]:
         raise conflict()
     if any(f["media_type"] == "image/png" for f in files):
@@ -161,32 +146,15 @@ def _resume(db, chat, run, actor, pool, settings):
     journal.append(
         db, run, "clarification.resumed", clarification_id=run.run_id, revision=card["revision"]
     )
-    return SandboxRequest(
-        run.run_id,
-        run.session_id,
-        run.user_id,
-        run.project_id,
-        run.release_id,
-        run.backend,
-        run.model_id,
-        run.thinking_level,
-        run.content,
-        grants.issue(run, "mcp"),
-        grants.issue(run, "model"),
-        attachments=files,
-        skills=skills,
-        agent_runner=run.agent_runner,
-        runner_build=run.runner_build,
-    )
+    return grants.sandbox_request(run, files, skills)
 
 
 def handle(request, sid, cid, pid, payload):
-    from .producer import produce
-    from .router import _actor, _audit, _build, _configuration, _owned, _reader
+    from .producer import launch
+    from .router import _actor_scope, _audit, _build, _configuration, _owned, _reader
 
     state = request.app.state
-    actor = _actor(request)
-    pid = resolve_project_scope(request, pid)
+    actor, pid = _actor_scope(request, pid)
     factory = create_session_factory(state.engine)
     choosing = isinstance(payload, SelectMeaning)
     pool = None if choosing else personal_models(state.engine, state.settings, actor=actor)
@@ -225,11 +193,7 @@ def handle(request, sid, cid, pid, payload):
             req = _resume(db, chat, run, actor, pool, state.settings)
             _audit(db, actor, request, "chat_resumed", chat)
     if req:
-        Thread(
-            target=produce,
-            args=(state, req, project.project_type, request.state.observation),
-            daemon=True,
-        ).start()
+        launch(request, req, project.project_type)
     return journal.subscribe(request, sid, cid, pid, 0, _reader)
 
 

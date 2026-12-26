@@ -30,27 +30,45 @@ export function isPlatformAdmin(session: SessionData | null): boolean {
   );
 }
 
-export function getEffectivePermissions(
-  session: SessionData | null,
-  projectId: string | null,
-): string[] {
-  if (!session?.user || session.user.status !== 'active') {
-    return [];
+function projectPermissions(grant?: Record<string, unknown>): string[] {
+  const permissions = grant?.effective_permissions;
+  return Array.isArray(permissions) ? permissions.map(String) : [];
+}
+
+export function getEffectivePermissions(session: SessionData | null, projectId: string | null): string[] {
+  if (session?.user?.status !== 'active') return [];
+  if (!projectId || isPlatformAdmin(session)) return session.user.permissions;
+  return projectPermissions(session.authorized_projects?.find(row => row.project_id === projectId));
+}
+
+// Preserve the first match, even for an empty or disabled first grant. Never cache across responses.
+export function firstProjectValues<T>(
+  grants: SessionData['authorized_projects'], value: (grant: Record<string, unknown>) => T,
+) {
+  const index = new Map<unknown, T>();
+  for (const row of grants ?? []) {
+    if (!index.has(row.project_id)) index.set(row.project_id, value(row));
   }
-  if (session.user.permissions.includes('admin:platform')) {
-    return session.user.permissions;
-  }
-  if (!projectId) {
-    return session.user.permissions;
-  }
-  const match = (session.authorized_projects ?? []).find(
-    (entry) => entry.project_id === projectId,
-  );
-  if (!match) {
-    return [];
-  }
-  const eff = (match as { effective_permissions?: unknown }).effective_permissions;
-  return Array.isArray(eff) ? eff.map(String) : [];
+  return index;
+}
+
+// Grant responses must contain each requested project exactly once, in any order.
+export function sameGrantProjects(requested: readonly string[], confirmed: readonly string[]): boolean {
+  if (!Array.isArray(confirmed) || requested.length !== confirmed.length) return false;
+  const remaining = new Set(confirmed);
+  return requested.every(id => remaining.delete(id));
+}
+
+export function visibleProjects<T extends { project_id: string }>(
+  session: SessionData | null, projects: T[], required?: PermissionCode,
+): T[] {
+  if (session?.user?.status !== 'active') return [];
+  if (isPlatformAdmin(session)) return projects.slice();
+  const allows = (permissions: string[]) => required ? permissions.includes(required) : permissions.length > 0;
+  // On a short project list scanning avoids building a map for the whole session.
+  if (projects.length <= 32) return projects.filter(p => allows(getEffectivePermissions(session, p.project_id)));
+  const allowed = firstProjectValues(session.authorized_projects, row => allows(projectPermissions(row)));
+  return projects.filter(p => p.project_id ? allowed.get(p.project_id) : allows(session.user.permissions));
 }
 
 export function hasAnyPermission(

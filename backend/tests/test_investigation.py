@@ -4,6 +4,8 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from test_document_snapshots import kb as kb
 
 from semantica_agent.modules.credentials.usecases import (
@@ -132,6 +134,26 @@ def test_timeout_preserves_prior_evidence_for_retry(worker):
     assert result.proposal is None and result.remaining
     assert result.rounds == 1 and result.calls == 2
     assert "gateway" not in repr(result)
+
+
+def test_claim_cannot_skip_a_negated_line_prefix(worker):
+    @settings(max_examples=8, deadline=None)
+    @given(st.integers(0, 240))
+    @example(0)
+    @example(1500)
+    def check(size):
+        worker.items = [section("甲" * size + "以下说法错误：" + CLAIM)]
+        page = json.dumps(dict(items=worker.items, next_offset=None), ensure_ascii=False)
+        before = len(worker.requests)
+        result = worker.run()
+        assert result.proposal is None
+        if len(page.encode()) > 2000:
+            assert len(worker.requests) == before and result.status == "BUDGET_EXHAUSTED"
+        else:
+            # The model returns CLAIM, omitting the negation on the same line.
+            assert len(worker.requests) == before + 1 and result.status == "SOURCE_UNAVAILABLE"
+
+    check()
 
 
 def test_duplicate_literal_queries_count_once_and_stop_at_12(worker):
@@ -338,14 +360,24 @@ def test_late_model_reply_and_repeated_rounds_never_resume_after_limits(worker, 
     clock = [0]
     monkeypatch.setattr(investigation, "monotonic", lambda: clock[0])
 
-    def late(**kw):
-        clock[0] = 90
-        return dict(definition=CLAIM, citations=[1])
+    @settings(max_examples=8, deadline=None)
+    @given(st.integers(1, 180))
+    @example(89)
+    @example(90)
+    def check(seconds):
+        clock[0] = 0
 
-    worker.complete = late
-    result = worker.run()
-    assert result.elapsed_ms == 90000 and result.status == "BUDGET_EXHAUSTED"
-    assert result.evidence and not result.proposal
+        def reply(**kw):
+            clock[0] = seconds
+            return dict(definition=CLAIM, citations=[1])
+
+        worker.complete = reply
+        result = worker.run()
+        assert result.elapsed_ms == seconds * 1000 and result.evidence
+        assert result.status == ("BUDGET_EXHAUSTED" if seconds >= 90 else "RESOLVED")
+        assert (result.proposal is None) == (seconds >= 90)
+
+    check()
 
 
 def test_frozen_release_integration(kb):

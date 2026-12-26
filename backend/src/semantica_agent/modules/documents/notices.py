@@ -1,13 +1,14 @@
 """Derive informational notes from the source. Never downgrade model findings."""
 
 import re
+from bisect import bisect_left
 
 from . import review
 from .references import LINK
 from .statements import (
+    MarkdownTables,
     is_clean_navigation_preview_row,
     narrative_restricted,
-    table_header_for_row,
     validate_statement_route,
 )
 
@@ -208,67 +209,59 @@ def guard(verification, notes, lines=None, *, legacy=False):
         or not isinstance(notes, list)
     ):
         return
-    previews = {
-        i["start_line"]
-        for i in notes
-        if isinstance(i, dict)
-        and type(i.get("start_line")) is int
-        and i.get("code") == "NAVIGATION_PREVIEW"
-    }
-
-    def clean_preview(item, start_line, end_line):
-        if lines is None or start_line != end_line or start_line not in previews:
-            return False
-        if item.get("start_offset") is not None or item.get("end_offset") is not None:
-            return False
-        n = start_line
-        if not 1 <= n <= len(lines) or not isinstance(item.get("summary_claim"), str):
-            return False
-        return item["summary_claim"].strip() == lines[n - 1]["text"].strip() and (
-            is_clean_navigation_preview_row(lines[n - 1]["text"], table_header_for_row(lines, n))
-        )
-
+    previews = sorted(
+        {
+            i["start_line"]
+            for i in notes
+            if isinstance(i, dict)
+            and type(i.get("start_line")) is int
+            and i.get("code") == "NAVIGATION_PREVIEW"
+        }
+    )
+    if not previews:
+        return
+    tables = MarkdownTables(lines) if lines is not None else None
     for item in verification["verified_mentions"]:
         if not isinstance(item, dict):
             continue
-        start_line, end_line = item.get("start_line"), item.get("end_line")
-        if type(start_line) is not int or type(end_line) is not int:
+        start, end = item.get("start_line"), item.get("end_line")
+        if type(start) is not int or type(end) is not int:
             continue
-        if not any(start_line <= n <= end_line for n in previews):
+        first = bisect_left(previews, start)
+        if first == len(previews) or previews[first] > end:
             continue
-        if legacy:
-            (triage, _role, statement), valid = validate_statement_route(item)
-            claim = item.get("summary_claim", "")
-            if not valid or triage == "DEFINITIONAL" or statement not in ("skip", "reference"):
-                code = "PREVIEW_AS_DEFINITION"
-            elif clean_preview(item, start_line, end_line):
-                continue
-            elif narrative_restricted(
-                claim if isinstance(claim, str) else "", statement_type=statement
-            ):
-                code = "RESTRICTED_STATEMENT"
-            else:
-                continue
+        route, valid = validate_statement_route(item, allow_defaults=legacy)
+        triage, _, statement = route
+        allowed = (
+            triage != "DEFINITIONAL" and statement in ("skip", "reference")
+            if legacy
+            else route == ("SKIP_DISTILL", "note", "skip")
+        )
+        if not valid or not allowed:
+            code = "PREVIEW_AS_DEFINITION"
         else:
-            (triage, role, statement), valid = validate_statement_route(item, allow_defaults=False)
-            if (triage, role, statement) != ("SKIP_DISTILL", "note", "skip") or not valid:
-                code = "PREVIEW_AS_DEFINITION"
-            elif clean_preview(item, start_line, end_line):
-                continue
-            elif (
-                lines is not None
-                and start_line == end_line in previews
+            claim = item.get("summary_claim")
+            whole = (
+                tables is not None
+                and start == end
                 and item.get("start_offset") is None
                 and item.get("end_offset") is None
+            )
+            if (
+                whole
+                and 1 <= start <= len(lines)
+                and isinstance(claim, str)
+                and claim.strip() == lines[start - 1]["text"].strip()
+                and is_clean_navigation_preview_row(
+                    lines[start - 1]["text"], tables.headers.get(start)
+                )
             ):
-                code = "RESTRICTED_STATEMENT"
-            elif narrative_restricted(
-                item.get("summary_claim", "") if isinstance(item.get("summary_claim"), str) else "",
-                statement_type=statement,
-            ):
-                code = "RESTRICTED_STATEMENT"
-            else:
                 continue
+            if (legacy or not whole) and not narrative_restricted(
+                claim if isinstance(claim, str) else "", statement_type=statement
+            ):
+                continue
+            code = "RESTRICTED_STATEMENT"
         verification["verification_diffs"].append(
             dict(
                 code=code,

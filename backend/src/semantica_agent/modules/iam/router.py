@@ -4,12 +4,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
 
-from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.request_context import (
     extract_bearer_token,
     get_request_id,
-    get_trace_id,
+    reply,
 )
+from semantica_agent.modules.iam.dependencies import request_identity, require_actor
 from semantica_agent.modules.iam.dingtalk_usecases import (
     DINGTALK_BIND_COOKIE_NAME,
     DingTalkCallbackData,
@@ -40,13 +41,12 @@ from semantica_agent.modules.iam.usecases import (
     SessionData,
     admin_login,
     logout_session,
-    resolve_authenticated_session,
 )
 
-router = APIRouter(tags=["auth"])
+router = APIRouter(prefix="/api/v1", tags=["auth"])
 
 
-@router.post("/api/v1/auth/admin/login", response_model=ApiEnvelope[AdminLoginData])
+@router.post("/auth/admin/login")
 def post_admin_login(
     request: Request,
     payload: AdminLoginInput,
@@ -59,16 +59,10 @@ def post_admin_login(
         payload,
         request_id=request_id,
     )
-    return make_envelope(
-        code="OK",
-        message="authenticated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "authenticated")
 
 
-@router.get("/api/v1/auth/dingtalk/start", response_model=ApiEnvelope[DingTalkStartData])
+@router.get("/auth/dingtalk/start")
 def get_dingtalk_start(
     request: Request,
     response: Response,
@@ -93,16 +87,10 @@ def get_dingtalk_start(
         samesite="lax",
         path="/api/v1/auth/dingtalk",
     )
-    return make_envelope(
-        code="OK",
-        message="started",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "started")
 
 
-@router.post("/api/v1/auth/dingtalk/callback", response_model=ApiEnvelope[DingTalkCallbackData])
+@router.post("/auth/dingtalk/callback")
 def post_dingtalk_callback(
     request: Request,
     response: Response,
@@ -120,34 +108,17 @@ def post_dingtalk_callback(
         request_id=request_id,
     )
     response.delete_cookie(key=DINGTALK_BIND_COOKIE_NAME, path="/api/v1/auth/dingtalk")
-    return make_envelope(
-        code="OK",
-        message="pending" if data.status == "pending" else "authenticated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "pending" if data.status == "pending" else "authenticated")
 
 
-@router.get("/api/v1/auth/session", response_model=ApiEnvelope[SessionData])
+@router.get("/auth/session")
 def get_auth_session(request: Request) -> ApiEnvelope[SessionData]:
     """Return current authenticated user profile, role permissions, and session metadata."""
-    token = extract_bearer_token(request)
-    data = resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    data = require_actor(request, view="profile")
+    return reply(request, data)
 
 
-@router.post("/api/v1/auth/logout", response_model=ApiEnvelope[LogoutData])
+@router.post("/auth/logout")
 def post_auth_logout(request: Request) -> ApiEnvelope[LogoutData]:
     """Revoke the active web session so subsequent requests with the same JWT are rejected."""
     token = extract_bearer_token(request)
@@ -158,93 +129,54 @@ def post_auth_logout(request: Request) -> ApiEnvelope[LogoutData]:
         token,
         request_id=request_id,
     )
-    return make_envelope(
-        code="OK",
-        message="logged out",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "logged out")
 
 
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-
-
-@router.get("/api/v1/auth/permissions/check", response_model=ApiEnvelope[PermissionCheckData])
+@router.get("/auth/permissions/check")
 def get_auth_permission_check(
     request: Request,
     permission: Annotated[str, Query(min_length=1, max_length=64)],
     project_id: Annotated[str | None, Query(max_length=48)] = None,
 ) -> ApiEnvelope[PermissionCheckData]:
     """Evaluate a canonical permission check globally or scoped to a project."""
-    actor = _require_actor(request)
-    data = check_user_permission(actor, permission=permission, project_id=project_id)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
+    actor = require_actor(
+        request, project_id=project_id, view="platform" if project_id is None else "permissions"
     )
+    data = check_user_permission(actor, permission=permission, project_id=project_id)
+    return reply(request, data)
 
 
-@router.get("/api/v1/iam/roles", response_model=ApiEnvelope[RoleListData])
+@router.get("/iam/roles")
 def get_iam_roles(request: Request) -> ApiEnvelope[RoleListData]:
     """Return built-in & custom roles plus the canonical 9-permission catalog."""
-    actor = _require_actor(request)
+    actor = require_actor(request, view="platform")
     data = list_roles(request.app.state.engine, actor=actor)
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post("/api/v1/iam/roles", status_code=201, response_model=ApiEnvelope[RoleItem])
+@router.post("/iam/roles", status_code=201)
 def post_iam_role(request: Request, payload: CreateRoleInput) -> ApiEnvelope[RoleItem]:
     """Create a custom RBAC role (`admin:platform`)."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
-    data = create_role(request.app.state.engine, payload, actor=actor, request_id=request_id)
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
+    data = create_role(
+        request.app.state.engine, payload, **request_identity(request, view="platform")
     )
+    return reply(request, data, "created")
 
 
-@router.put("/api/v1/iam/roles/{role_id}", response_model=ApiEnvelope[RoleItem])
+@router.put("/iam/roles/{role_id}")
 def put_iam_role(
     request: Request,
     role_id: str,
     payload: UpdateRoleInput,
 ) -> ApiEnvelope[RoleItem]:
     """Update a custom/built-in role while protecting `admin:platform` invariants."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = update_role(
-        request.app.state.engine, role_id, payload, actor=actor, request_id=request_id
+        request.app.state.engine, role_id, payload, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")
 
 
-@router.get("/api/v1/iam/users", response_model=ApiEnvelope[PaginatedData[IamUserItem]])
+@router.get("/iam/users")
 def get_iam_users(
     request: Request,
     status: Annotated[str | None, Query(max_length=32)] = None,
@@ -255,7 +187,7 @@ def get_iam_users(
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
 ) -> ApiEnvelope[PaginatedData[IamUserItem]]:
     """List paginated users scoped to the caller's grantable projects."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = list_users(
         request.app.state.engine,
         actor=actor,
@@ -266,33 +198,16 @@ def get_iam_users(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post("/api/v1/iam/dingtalk-grants", response_model=ApiEnvelope[IamUserItem])
+@router.post("/iam/dingtalk-grants")
 def post_iam_dingtalk_grant(
     request: Request,
     payload: GrantUserAccessInput,
 ) -> ApiEnvelope[IamUserItem]:
     """Replace grants unless the confirmed membership snapshot has changed (409)."""
-    actor = _require_actor(request)
-    request_id = get_request_id(request)
     data = grant_user_access(
-        request.app.state.engine,
-        payload,
-        actor=actor,
-        request_id=request_id,
+        request.app.state.engine, payload, **request_identity(request, view="platform")
     )
-    return make_envelope(
-        code="OK",
-        message="updated",
-        request_id=request_id,
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data, "updated")

@@ -1,6 +1,7 @@
 """Select targets from the published manifest. Evidence always spans the authorized release."""
 
 from datetime import datetime
+from functools import cache
 from typing import Literal
 from uuid import uuid4
 
@@ -80,18 +81,19 @@ class MigrationReceipt(BaseModel):
     task_id: str
 
 
-def _eligible_terms(doc):
-    decisions = {
-        item["target_key"]: item
-        for item in doc.get("_d4_triage", [])
-        if isinstance(item, dict) and item.get("target_key")
-    }
-    return [
-        term
-        for term in doc["terms"]
-        if decisions.get(target_key(term), {}).get("disposition")
-        not in {PHYSICAL_ONLY, NAVIGATION_ONLY}
-    ]
+def _eligible_terms(documents, target=None):
+    # Share only the key computation. A document keeps its own triage decisions.
+    key_for = cache(target_key)
+    for doc in documents:
+        decisions = {
+            item["target_key"]: item.get("disposition")
+            for item in doc.get("_d4_triage", ())
+            if isinstance(item, dict) and item.get("target_key")
+        }
+        for term in doc["terms"]:
+            if target is None or term.casefold() == target:
+                if decisions.get(key_for(term)) not in (PHYSICAL_ONLY, NAVIGATION_ONLY):
+                    yield term
 
 
 def _dependency_identity(doc):
@@ -102,6 +104,7 @@ def _apply_target_triage(docs, mentions, terms=None):
     if terms is None:
         terms = {term for doc in docs.values() for term in doc["terms"]}
     decisions = triage_targets(terms, mentions)
+    keys = {term: target_key(term) for term in decisions}
     local_ids: dict[tuple[str, str], list[str]] = {}
     for mention in mentions:
         doc_id = mention.get("doc_id")
@@ -114,19 +117,14 @@ def _apply_target_triage(docs, mentions, terms=None):
         for term in doc["terms"]:
             if term not in decisions:
                 continue
-            key = target_key(term)
             ids = sorted(set(local_ids.get((doc_id, term.casefold()), ())))
-            entries.append(decisions[term].as_local_dict(key, ids))
+            entries.append(decisions[term].as_local_dict(keys[term], ids))
         doc["_d4_triage"] = entries
     return decisions
 
 
 def conflict():
-    return AppError(
-        status_code=409,
-        code="SYNTHESIS_SCOPE_CHANGED",
-        message="范围或基准不可用，请重新预览或全量核对",
-    )
+    return AppError.conflict("SYNTHESIS_SCOPE_CHANGED", "范围或基准不可用，请重新预览或全量核对")
 
 
 def authorize(db, pid, user):
@@ -152,10 +150,8 @@ def linked(db, pid, scope, frozen, user):
     if db.scalar(
         select(ledger.Run.run_id).filter_by(project_id=pid, proposal_id=row.proposal_id).limit(1)
     ):
-        raise AppError(
-            status_code=409,
-            code="SYNTHESIS_ALREADY_LINKED",
-            message="提案已关联执行，请从迁移任务继续或重分析",
+        raise AppError.conflict(
+            "SYNTHESIS_ALREADY_LINKED", "提案已关联执行，请从迁移任务继续或重分析"
         )
     from .regeneration_sources import verify_link
 
@@ -228,19 +224,18 @@ def _select_targets(db, pid, scope, docs, frozen, *, expected_docs=None):
             t.casefold() not in names for doc in prior.dependencies.values() for t in doc["terms"]
         ):
             raise conflict()
-        eligible = {t.casefold(): t for doc in docs.values() for t in _eligible_terms(doc)}
+        eligible = {t.casefold(): t for t in _eligible_terms(docs.values())}
         return len(changed), sorted(eligible.values()), bool(names)
     if scope.baseline_task_id is not None:
         raise conflict()
-    raw_terms = {t for k in selected for t in docs[k]["terms"]}
-    terms = {t for k in selected for t in _eligible_terms(docs[k])}
-    if scope.target:
-        terms = {t for t in terms if t.casefold() == scope.target.strip().casefold()}
-        if not terms:
-            if any(t.casefold() == scope.target.strip().casefold() for t in raw_terms):
-                return len(selected), [], True
-            raise conflict()
-    return len(selected), sorted(terms), bool(raw_terms)
+    target = scope.target.strip().casefold() if scope.target else None
+    terms = set(_eligible_terms((docs[k] for k in selected), target))
+    if terms:
+        return len(selected), sorted(terms), True
+    raw = any(target is None or t.casefold() == target for k in selected for t in docs[k]["terms"])
+    if target is not None and not raw:
+        raise conflict()
+    return len(selected), [], raw
 
 
 def select_targets(db, pid, scope, docs, frozen):
@@ -356,7 +351,11 @@ def preview(engine, settings, pid, user, scope):
 
 def _existing(db, pid, user, body):
     authorize(db, pid, user)
-    task = db.scalar(select(Task).filter_by(project_id=pid, user_id=user, key=body.idempotency_key))
+    task = db.execute(
+        select(Task.task_id, Task.request_digest).filter_by(
+            project_id=pid, user_id=user, key=body.idempotency_key
+        )
+    ).one_or_none()
     if task and task.request_digest != digest(body.model_dump()):
         raise conflict()
     return task
@@ -463,7 +462,7 @@ def exclude(engine, settings, pid, user, rid, key, body):
     from .synthesis_records import Operation
 
     if scan_sensitive_content([ParsedLine(1, body.reason, "review")]):
-        raise AppError(status_code=422, code="INVALID_EXCLUSION", message="排除理由含敏感信息")
+        raise AppError.invalid("INVALID_EXCLUSION", "排除理由含敏感信息")
     factory = create_session_factory(engine)
     signature = digest([key, body.reason, body.expected_version])
 

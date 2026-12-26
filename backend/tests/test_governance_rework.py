@@ -125,16 +125,25 @@ def test_completed_preview_rebases_unrelated_edit_without_model(warehouse, monke
     monkeypatch.setattr(
         PlatformModels, "complete", lambda *a, **kw: pytest.fail("unexpected model")
     )
-    edited = ok(
-        client.patch(path + "/draft", json=dict(expected_revision=2, summary="人工补充说明"))
-    )
-    assert adopt(client, path, old).status_code == 409
-    refreshed = ok(client.get(path + "/re-reason"))
-    assert refreshed and refreshed["revision"] == edited["current_revision"] == 3
-    assert ok(client.get(url))["usage"] == usage
-    adopted = ok(adopt(client, path, refreshed))
+    current = _edit_without_rebilling(client, path, old, url, usage)
+    adopted = ok(adopt(client, path, current))
     assert adopted["summary"] == "人工补充说明"
     assert ok(client.post(path + "/decide", json=decision(adopted)))["status"] == "approved"
+
+
+def _edit_without_rebilling(client, path, preview, url, usage):
+    stale = []
+    for rev, summary in enumerate(("重分析中编辑", "人工补充说明"), 2):
+        stale.append(preview)
+        edited = ok(
+            client.patch(path + "/draft", json=dict(expected_revision=rev, summary=summary))
+        )
+        for previous in stale:
+            assert adopt(client, path, previous).status_code == 409
+        preview = ok(client.get(path + "/re-reason"))
+        assert preview and preview["revision"] == edited["current_revision"] == rev + 1
+        assert ok(client.get(url))["usage"] == usage
+    return preview
 
 
 def test_reopen_replans_without_billing_after_rejection(warehouse, monkeypatch):
@@ -232,6 +241,10 @@ def test_new_release_reanalysis_does_not_authorize_old_preview(warehouse, monkey
 
 
 def test_reads_check_payload_before_row_locks(warehouse, monkeypatch):
+    from sqlalchemy import update
+
+    from semantica_agent.modules.distillation import synthesis_records
+    from semantica_agent.modules.distillation.evidence_ledger import Run
     from semantica_agent.modules.documents import snapshots
 
     client = warehouse[0]
@@ -252,33 +265,62 @@ def test_reads_check_payload_before_row_locks(warehouse, monkeypatch):
     monkeypatch.setattr(snapshots, "read_snapshot", read)
     event.listen(Session, "do_orm_execute", observe)
     try:
-        for endpoint in [
-            url,
-            url + "/evidence",
-            TASKS + "/" + task["task_id"],
-            path + "/re-reason",
-            ROOT + "/synthesis-reviews/" + path.split("/")[-1] + "?expected_revision=2",
+        scope = ["projects", "distillation_proposals"]
+        runs = [*scope, "distillation_synthesis_runs"]
+        review = ROOT + "/synthesis-reviews/" + path.split("/")[-1] + "?expected_revision=2"
+        for endpoint, expected in [
+            (url, runs),
+            (url + "/evidence", runs),
+            (TASKS + "/" + task["task_id"], runs),
+            (path + "/re-reason", scope),
+            (review, scope),
         ]:
             locks.clear()
             reads.clear()
             ok(client.get(endpoint))
             assert reads, endpoint
-            assert not locks or "project" in locks[0], locks
+            assert locks[: len(expected)] == expected, (endpoint, locks)
+
+        # Simulate a stale read without updating the version in the ORM identity map.
+        verify = synthesis_records.verify_run_origin
+
+        def advance(db, run, user_id):
+            verify(db, run, user_id)
+            db.execute(
+                update(Run)
+                .where(Run.run_id == run.run_id)
+                .values(version=run.version + 1)
+                .execution_options(synchronize_session=False)
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(synthesis_records, "verify_run_origin", advance)
+            for endpoint in (url, url + "/evidence"):
+                locks.clear()
+                stale = client.get(endpoint)
+                assert (
+                    stale.status_code == 409 and stale.json()["code"] == "SYNTHESIS_VERSION_CHANGED"
+                )
+                assert not stale.json()["data"]
         locks.clear()
         ok(adopt(client, path, preview))
     finally:
         event.remove(Session, "do_orm_execute", observe)
 
 
-def test_edit_racing_worker_completion_does_not_read_storage_under_lock(warehouse, monkeypatch):
+@pytest.mark.parametrize("source", ("gaps", "correction"))
+def test_edit_racing_worker_completion_does_not_read_storage_under_lock(
+    warehouse, monkeypatch, source
+):
     from semantica_agent.modules.distillation import usecases as distill_usecases
     from semantica_agent.modules.documents import snapshots
 
     client = warehouse[0]
-    baseline(warehouse, "gaps")
-    prior = scanned(warehouse, "gaps", monkeypatch)
+    baseline(warehouse, source)
+    prior = scanned(warehouse, source, monkeypatch)
     path = ROOT + "/items/" + prior["proposal_id"]
     preview_ready = []
+    reads = []
     locks = []
     observing = [True]
     original_read = snapshots.read_snapshot
@@ -291,10 +333,12 @@ def test_edit_racing_worker_completion_does_not_read_storage_under_lock(warehous
     def read(*args, **kwargs):
         if observing[0]:
             assert not locks, locks
+            reads.append(True)
         return original_read(*args, **kwargs)
 
     def complete_before_lock(session, project_id, actor, permission):
         if not preview_ready:
+            assert reads and not locks
             preview_ready.append(True)
             observing[0] = False
             try:
@@ -310,6 +354,7 @@ def test_edit_racing_worker_completion_does_not_read_storage_under_lock(warehous
         edited = ok(
             client.patch(path + "/draft", json=dict(expected_revision=2, summary="并发补记"))
         )
+        assert preview_ready and locks
         assert edited["current_revision"] == 3
         locks.clear()
         refreshed = ok(client.get(path + "/re-reason"))
@@ -319,25 +364,23 @@ def test_edit_racing_worker_completion_does_not_read_storage_under_lock(warehous
 
 
 def test_edit_during_queued_reanalysis_rebases_parent_preview(warehouse, monkeypatch):
+    from semantica_agent.modules.distillation.semantic_batches import Calls
+
     client = warehouse[0]
     path, old, url, _ = setup(warehouse, monkeypatch, "coldstart")
     parent = ok(client.get(url))
     usage = parent["usage"]
-    ok(
+    monkeypatch.setattr(Calls, "invoke_request", lambda *a, **kw: pytest.fail("unexpected model"))
+    queued = ok(
         client.post(
             url + "/reanalyze",
             json=dict(expected_version=parent["version"], idempotency_key="queued-reanalysis"),
         )
     )
-    edited = ok(
-        client.patch(path + "/draft", json=dict(expected_revision=2, summary="重分析中编辑"))
-    )
-    assert edited["current_revision"] == 3
-    assert adopt(client, path, old).status_code == 409
-    refreshed = ok(client.get(path + "/re-reason"))
-    assert refreshed and refreshed["revision"] == 3
-    assert ok(client.get(url))["usage"] == usage
+    assert queued["phase"] == "queued" and queued["previous_id"] == parent["synthesis_run_id"]
+    refreshed = _edit_without_rebilling(client, path, old, url, usage)
     adopted = ok(adopt(client, path, refreshed))
+    assert adopted["summary"] == "人工补充说明"
     assert ok(client.post(path + "/decide", json=decision(adopted)))["status"] == "approved"
 
 
@@ -345,22 +388,33 @@ def test_post_adoption_contradictory_concept_edit_is_rejected_at_approval(wareho
     client = warehouse[0]
     path, preview, _, _ = setup(warehouse, monkeypatch, "gaps", unedited=True)
     adopted = ok(adopt(client, path, preview))
+    assert not adopted["synthesis_blocked"]
     files = [
         dict(file_path=f["file_path"], operation=f["operation"], structured_doc=f["structured_doc"])
         for f in adopted["files"]
     ]
     ont = next(f for f in files if f["file_path"].startswith("ontology/"))
-    ont["structured_doc"]["ontology"][0]["description"] = "包含测试单且未出票的订单。"
-    edited = ok(
-        client.patch(
-            path + "/draft", json=dict(expected_revision=adopted["current_revision"], files=files)
+    revision = adopted["current_revision"]
+    for claim in ("包含测试单且未出票的订单。", "仅统计未出票的测试订单。"):
+        ont["structured_doc"]["ontology"][0]["description"] = claim
+        edited = ok(
+            client.patch(path + "/draft", json=dict(expected_revision=revision, files=files))
         )
-    )
-    denied = client.post(path + "/decide", json=decision(edited))
-    assert denied.status_code == 409 and denied.json()["code"] == "SYNTHESIS_UNRESOLVED"
+        assert edited["current_revision"] == revision + 1
+        revision = edited["current_revision"]
+        denied = client.post(path + "/decide", json=decision(edited))
+        assert denied.status_code == 409 and denied.json()["code"] == "SYNTHESIS_UNRESOLVED"
+        current = ok(client.get(path))
+        assert current["status"] == "pending_review" and current["approved_revision"] is None
+        assert not current["commit_job_id"] and not current["build_job_id"]
+        for key in ("current_revision", "files", "decisions"):
+            assert current[key] == edited[key]
 
 
-def test_updated_existing_ontology_draft_reconciles_by_business_identity(warehouse, monkeypatch):
+@pytest.mark.parametrize("prepend", (False, True))
+def test_updated_existing_ontology_draft_reconciles_by_business_identity(
+    warehouse, monkeypatch, prepend
+):
     from sqlalchemy import select
 
     from semantica_agent.modules.semantics.models import ZoneCFile
@@ -376,7 +430,9 @@ def test_updated_existing_ontology_draft_reconciles_by_business_identity(warehou
             select(ZoneCFile.yaml_content).filter_by(project_id="proj_dw", file_path=ONTOLOGY)
         )
     existing = load_zone_c(ONTOLOGY, raw)
-    doc = dict(existing, ontology=[*existing["ontology"], draft_concept])
+    concepts = list(existing["ontology"])
+    concepts.insert(0 if prepend else len(concepts), draft_concept)
+    doc = dict(existing, ontology=concepts)
     current = ok(
         client.patch(
             path + "/draft",
@@ -390,11 +446,14 @@ def test_updated_existing_ontology_draft_reconciles_by_business_identity(warehou
     adopted = ok(adopt(client, path, preview))
     ont_files = [f for f in adopted["files"] if f["layer"] == "ontology"]
     assert [f["file_path"] for f in ont_files] == [ONTOLOGY]
-    names = [
-        c["annotations"]["semantica"]["display_name"]
-        for c in ont_files[0]["structured_doc"]["ontology"]
-    ]
+    merged = ont_files[0]["structured_doc"]
+    actual = merged["ontology"]
+    names = [c["annotations"]["semantica"]["display_name"] for c in actual]
     assert names.count("有效订单") == 1
+    assert len(actual) == len(concepts) and all(c in actual for c in concepts)
+    target = draft_concept["annotations"]["semantica"]["ref"]
+    rules = merged["annotations"]["semantica"]["rules"]
+    assert rules and all(r["concept_refs"] == [target] for r in rules)
 
 
 @pytest.mark.parametrize("source", ["conversation", "coldstart"])

@@ -22,11 +22,20 @@ MIMES = {"csv": "text/csv; charset=utf-8", "parquet": "application/vnd.apache.pa
 def cli(tmp_path):
     token = secrets.token_urlsafe()
     session = secrets.token_urlsafe()
-    result = dict(query_exec_id=EXECUTION, status="succeeded", workspace_result_csv="../remote")
+    result = {
+        "query_exec_id": EXECUTION,
+        "status": "succeeded",
+        "workspace_result_csv": "../remote",
+    }
     for fmt, body in FILES.items():
         result[f"{fmt}_sha256"] = hashlib.sha256(body).hexdigest()
     case = SimpleNamespace(
-        error=False, fault="", result=result, requests=[], workspace=tmp_path / "private"
+        error=False,
+        fault="",
+        result=result,
+        files=FILES.copy(),
+        requests=[],
+        workspace=tmp_path / "private",
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -42,7 +51,7 @@ def cli(tmp_path):
                 )
             )
             fmt = self.path.split("=")[-1]
-            data = FILES[fmt]
+            data = case.files[fmt]
             status = {"redirect": 307, "revoked": 403, "partial": 206}.get(case.fault, 200)
             self.send_response(status)
             if status == 307:
@@ -97,6 +106,7 @@ def cli(tmp_path):
             capture_output=True,
             text=True,
             timeout=8,
+            check=False,
             cwd=tmp_path,
         )
         assert all(s not in proc.stdout + proc.stderr for s in (token, session, "Traceback"))
@@ -114,12 +124,18 @@ def cli(tmp_path):
 
 
 @pytest.mark.parametrize("fmt", FILES)
-def test_fetch_original_session_and_verified_local_bytes(cli, fmt):
+@pytest.mark.parametrize("size", [None, 65535, 65536, 65537])
+def test_fetch_original_session_and_verified_local_bytes(cli, fmt, size):
+    """#64. The file published to the caller must not depend on the transfer boundaries."""
+    if size is not None:
+        data = FILES[fmt]
+        cli.files[fmt] = (data * (size // len(data) + 1))[:size]
+        cli.result[f"{fmt}_sha256"] = hashlib.sha256(cli.files[fmt]).hexdigest()
     proc = cli.run(fmt)
     assert proc.returncode == 0, proc.stderr
     path = cli.workspace / f"{EXECUTION}.{fmt}"
     assert proc.stdout.strip() == str(path)
-    assert path.read_bytes() == FILES[fmt]
+    assert path.read_bytes() == cli.files[fmt]
     assert path.stat().st_mode & 0o777 == 0o600
     assert cli.workspace.stat().st_mode & 0o777 == 0o700
     url = f"/api/v1/chat/queries/{EXECUTION}/workspace?project_id=project-1&format={fmt}"

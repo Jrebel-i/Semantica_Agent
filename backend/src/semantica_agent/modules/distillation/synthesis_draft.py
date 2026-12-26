@@ -1096,7 +1096,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     if any(r.blocker for r in runs):
         return None
     project = db.get(Project, live.project_id)
-    actor = resolve_job_actor(db, user_id=user_id, job_id=live.run_id)
+    actor = resolve_job_actor(db, user_id=user_id, job_id=live.run_id, project_id=live.project_id)
     for ref, metric in plan.unassigned.items():
         selected = [c for c in claims.values() if c.ref == ref]
         payload = CreateProposalRequest(

@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiRequest, querySuffix, type ApiResult } from './apiClient';
 
 export type DistillationProposalSummary = components['schemas']['DistillationProposalSummary'];
 export type DistillationProposalDetail = components['schemas']['DistillationProposalDetail'];
@@ -19,14 +19,14 @@ export async function listDistillationItems(
   params?: { source?: string; status?: string; layer?:string; keyword?:string; page?:number },
   signal?: AbortSignal,
 ): Promise<ApiResult<DistillationItemsListData>> {
-  const qs = new URLSearchParams();
-  if (params?.source) qs.set('source', params.source);
-  if (params?.status) qs.set('status', params.status);
-  if(params?.page){qs.set('page',String(params.page));qs.set('page_size','20');}
-  if(params?.layer) qs.set('layer',params.layer);
-  if(params?.keyword) qs.set('keyword',params.keyword);
-  const query = qs.toString();
-  const suffix = query ? `?${query}` : '';
+  const suffix = querySuffix({
+    source: params?.source,
+    status: params?.status,
+    page: params?.page,
+    page_size: params?.page ? 20 : undefined,
+    layer: params?.layer,
+    keyword: params?.keyword,
+  });
   return apiRequest<DistillationItemsListData>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/items${suffix}`,
     { method: 'GET', signal },

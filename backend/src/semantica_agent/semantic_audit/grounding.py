@@ -38,6 +38,8 @@ _CALENDAR_PARTS = re.compile(r"(?<!\d)(\d{4})([/-])(0?[1-9]|1[0-2])\2(0?[1-9]|[1
 
 
 def extract_calendar_date_list(text: str) -> list[str]:
+    if "-" not in text and "/" not in text:
+        return []
     return [
         f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
         for year, _, month, day in _CALENDAR_PARTS.findall(text)
@@ -45,45 +47,62 @@ def extract_calendar_date_list(text: str) -> list[str]:
 
 
 def extract_calendar_dates(text: str) -> set[tuple[int, int, int]]:
+    if "-" not in text and "/" not in text:
+        return set()
     return {
         (int(year), int(month), int(day)) for year, _, month, day in _CALENDAR_PARTS.findall(text)
     }
 
 
 def extract_numeric_facts(text: str) -> set[tuple[Decimal, str]]:
-    cleaned = _HYPHEN_CODE.sub(" ", _CALENDAR_DATE.sub(" ", text))
-    cleaned = _SCI_NOTATION.sub(" ", cleaned)
-    return {(Decimal(value), unit or "") for value, unit in _NUMERIC_FACT.findall(cleaned)}
+    if "-" in text or "/" in text:
+        text = _HYPHEN_CODE.sub(" ", _CALENDAR_DATE.sub(" ", text))
+    if "e" in text or "E" in text:
+        text = _SCI_NOTATION.sub(" ", text)
+    return {(Decimal(value), unit or "") for value, unit in _NUMERIC_FACT.findall(text)}
 
 
-def _strip_assignment(text: str) -> str:
-    stripped = re.sub(r"(?:[。；;]|(?<!\d)\.)+$", "", text.strip()).strip()
+def split_top_level_assignment(formula: str) -> tuple[str | None, str]:
+    """Return the optional business target and the original, trimmed expression."""
+    if "=" not in formula:
+        return None, formula.strip()
     stack = []
     quote = None
     assignment = None
-    for idx, ch in enumerate(stripped):
+    for i, char in enumerate(formula):
         if quote:
-            if ch == quote:
+            if char == quote:
                 quote = None
-        elif ch in "'\"`":
-            quote = ch
-        elif ch in "(（":
-            stack.append(")" if ch == "(" else "）")
-        elif ch in ")）":
-            if not stack or stack.pop() != ch:
-                return stripped
-        elif ch == "=" and not stack:
+        elif char in "'\"`":
+            quote = char
+        elif char in "(（":
+            stack.append(")" if char == "(" else "）")
+        elif char in ")）":
+            if not stack or stack.pop() != char:
+                return None, formula.strip()
+        elif char == "=" and not stack:
             if (
                 assignment is not None
-                or not idx
-                or stripped[idx - 1] in "!<>="
-                or stripped[idx + 1 : idx + 2] == "="
+                or not i
+                or formula[i - 1] in "!<>="
+                or formula[i + 1 : i + 2] == "="
             ):
-                return stripped
-            assignment = idx
+                return None, formula.strip()
+            assignment = i
     if quote or stack or assignment is None:
-        return stripped
-    lhs, rhs = stripped[:assignment].strip(), stripped[assignment + 1 :].strip()
+        return None, formula.strip()
+    return formula[:assignment].strip(), formula[assignment + 1 :].strip()
+
+
+def _strip_assignment(text: str) -> str:
+    text = text.strip()
+    end = len(text)
+    while end and text[end - 1] in "。；;.":
+        if text[end - 1] == "." and end > 1 and text[end - 2].isdecimal():
+            break
+        end -= 1
+    stripped = text[:end].rstrip()
+    lhs, rhs = split_top_level_assignment(stripped)
     return rhs if lhs and rhs else stripped
 
 
@@ -148,8 +167,13 @@ def _canonical_arg(value):
     return re.sub(r"\s*([(),+\-*/÷×=<>!]+)\s*", r"\1", " ".join(value.split())).casefold()
 
 
+_CALL_START = re.compile(r"[\w.]\s*\(")
+
+
 def _extract_calls(text):
     text = unicodedata.normalize("NFKC", text)
+    if "(" not in text or not _CALL_START.search(text):
+        return set()
     calls = set()
     stack = []
     for token in _CALL_TOKEN.finditer(text):
@@ -157,7 +181,8 @@ def _extract_calls(text):
             stack.append((token, [], token.end()))
         elif stack:
             start, args, offset = stack.pop()
-            argument = _canonical_arg(text[offset : token.start()])
+            # A bare group still delimits nested commas but never emits a call.
+            argument = _canonical_arg(text[offset : token.start()]) if start[2] else ""
             if token[0] == ",":
                 args.append(argument)
                 stack.append((start, args, token.end()))
@@ -178,6 +203,8 @@ def _facts(text):
     comparisons = {
         (op, Decimal(value), unit or "") for op, value, unit in _COMPARISON.findall(text)
     }
+    if "(" not in text:
+        return comparisons, set()
     calls = {
         (neg, name, tuple(parse_formula_ast(arg) or ("raw", arg) for arg in args))
         for neg, name, args in _extract_calls(text)
@@ -186,9 +213,13 @@ def _facts(text):
 
 
 def structured_defects(text, candidate, *, intervals=None, allow_subset=False):
+    return _structured_defects(text, candidate, intervals, allow_subset, _facts)
+
+
+def _structured_defects(text, candidate, intervals, allow_subset, facts):
     codes = []
-    before, calls = _facts(text)
-    after, expressions = _facts(candidate)
+    before, calls = facts(text)
+    after, expressions = facts(candidate)
     if before and after and not after <= before:
         codes.append("FORMULA_OR_UNIT_DRIFT")
     if calls and expressions:
@@ -198,7 +229,7 @@ def structured_defects(text, candidate, *, intervals=None, allow_subset=False):
         expected = {(name, args) for _, name, args in calls}
         if actual - expected if allow_subset else expected - actual:
             codes.append("FORMULA_OR_UNIT_DRIFT")
-    bounds = set(_INTERVAL.findall(text))
+    bounds = set(_INTERVAL.findall(text)) if "-" in text else set()
     if len(bounds) == 1:
         pair = next(iter(bounds))
         start, end = pair
@@ -342,17 +373,13 @@ def unwrap_markdown_sql(expression: str) -> str:
     return text
 
 
-def _tree_identifiers(tree: exp.Expression) -> set[str]:
+def _tree_identifiers(tree: exp.Expression, *, skip: str | None = None) -> set[str]:
     names = set()
-    for col in tree.find_all(exp.Column):
-        for part in (col.name, col.table, col.db, col.catalog):
-            if part:
-                names.add(part)
-    for table in tree.find_all(exp.Table):
-        for part in (table.name, table.db, table.catalog):
-            if part:
-                names.add(part)
-    return {n for n in names if n}
+    for node in tree.find_all(exp.Column, exp.Table):
+        names.update((node.name, node.db, node.catalog))
+        if isinstance(node, exp.Column):
+            names.add(node.table)
+    return {n for n in names if n and n != skip}
 
 
 def _fallback_sql_identifiers(expression: str) -> set[str]:
@@ -371,15 +398,14 @@ def _fallback_sql_identifiers(expression: str) -> set[str]:
 def formula_identifiers(expression: str | None) -> set[str]:
     if not expression:
         return set()
-    try:
-        tree = sqlglot.parse_one(unwrap_markdown_sql(expression), read="doris")
-    except (sqlglot.errors.SqlglotError, RecursionError):
+    tree = _parse_expression_tree(unwrap_markdown_sql(expression), allow_placeholder=False)
+    if tree is None:
         return set()
-    names = {c.name for c in tree.find_all(exp.Column) if c.name and _ASCII_IDENT.fullmatch(c.name)}
-    names.update(
-        t.name for t in tree.find_all(exp.Table) if t.name and _ASCII_IDENT.fullmatch(t.name)
-    )
-    return names
+    return {
+        name
+        for node in tree.find_all(exp.Column, exp.Table)
+        if (name := node.name) and _ASCII_IDENT.fullmatch(name)
+    }
 
 
 def _parse_expression_tree(text: str, *, allow_placeholder: bool) -> exp.Expression | None:
@@ -402,32 +428,23 @@ def expression_identifiers(expression: str | None, *, strict: bool = False) -> s
         return set()
     stripped = expression.strip()
     text = unwrap_markdown_sql(stripped)
-    if text != stripped:
-        inner_tree = _parse_expression_tree(text, allow_placeholder=not strict)
-        inner_ids = (
-            _tree_identifiers(inner_tree)
-            if inner_tree is not None and not isinstance(inner_tree, exp.Anonymous)
-            else set()
+    tree = _parse_expression_tree(text, allow_placeholder=not strict)
+    if text == stripped:
+        if tree is not None:
+            return _tree_identifiers(tree)
+    else:
+        names = (
+            set() if tree is None or isinstance(tree, exp.Anonymous) else _tree_identifiers(tree)
         )
-        if inner_ids:
-            if not stripped.startswith("```") and isinstance(inner_tree, exp.Alias):
-                raw_tree = _parse_expression_tree(stripped, allow_placeholder=False)
-                if isinstance(raw_tree, exp.Column):
-                    return inner_ids | _tree_identifiers(raw_tree)
-            return inner_ids
-        if not stripped.startswith("```"):
+        if not stripped.startswith("```") and (not names or isinstance(tree, exp.Alias)):
             raw_tree = _parse_expression_tree(stripped, allow_placeholder=False)
             if isinstance(raw_tree, exp.Column):
-                return _tree_identifiers(raw_tree)
-        if strict:
-            raise ValueError("物理表达式无法解析")
-        return _fallback_sql_identifiers(text)
-    tree = _parse_expression_tree(stripped, allow_placeholder=not strict)
-    if tree is not None:
-        return _tree_identifiers(tree)
+                return names | _tree_identifiers(raw_tree)
+        if names:
+            return names
     if strict:
         raise ValueError("物理表达式无法解析")
-    return _fallback_sql_identifiers(stripped)
+    return _fallback_sql_identifiers(text)
 
 
 def physical_identifiers(item):

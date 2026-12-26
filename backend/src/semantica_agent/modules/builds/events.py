@@ -19,6 +19,11 @@ from .models import Build, CurrentRelease
 from .schemas import BuildInput
 
 
+def _has_revision(record):
+    # Python would otherwise match true and 1.0 with revision 1.
+    return isinstance(record, dict) and type(record.get("revision")) is int
+
+
 def _owned(session: Session, row: BackgroundJob, approved=None) -> bool:
     try:
         data = json.loads(row.payload_json)
@@ -41,7 +46,7 @@ def _owned(session: Session, row: BackgroundJob, approved=None) -> bool:
             and batch.scope_hash == data.get("scope_hash")
             and batch.manifest_sha256 == data.get("manifest_sha256")
         )
-    if not isinstance(data.get("commit_sha"), str):
+    if not isinstance(data.get("commit_sha"), str) or not _has_revision(data):
         return False
     run = session.scalar(
         select(ZoneCCommitRun).where(
@@ -65,7 +70,8 @@ def matches_approval(row, data, a):
     return (
         row.job_id == a["build_job_id"]
         and row.user_id == a["user_id"]
-        and type(data.get("revision")) is int
+        and _has_revision(data)
+        and _has_revision(a)
         and data
         == dict(
             project_id=row.project_id,
@@ -80,27 +86,29 @@ def matches_approval(row, data, a):
 
 def covered(data, inputs):
     if "base_commit_sha" in data:
-        return inputs.get("evidence_coverage", {}).get(data["proposal_id"]) == {
-            k: data[k]
-            for k in ("revision", "base_commit_sha", "evidence_sha256", "manifest_sha256")
-        }
-    if "batch_id" in data:
+        record = inputs.get("evidence_coverage", {}).get(data["proposal_id"])
+        keys = ("revision", "base_commit_sha", "evidence_sha256", "manifest_sha256")
+    elif "batch_id" in data:
         return (
             data["batch_id"] == inputs["b_version"]
             and data["manifest_sha256"] == inputs["manifest_sha256"]
             and data["scope_hash"] == inputs["scope_hash"]
         )
-    return data["commit_sha"] == inputs["c_commit"] and inputs.get("commit_review") == {
-        k: data[k] for k in ("proposal_id", "revision", "manifest_sha256", "evidence_sha256")
-    }
+    else:
+        if data["commit_sha"] != inputs["c_commit"]:
+            return False
+        record = inputs.get("commit_review")
+        keys = ("proposal_id", "revision", "manifest_sha256", "evidence_sha256")
+    return _has_revision(data) and _has_revision(record) and record == {k: data[k] for k in keys}
 
 
 def check_approvals(session, pid, inputs):
     if "evidence_approvals" not in inputs:
         return
     live = approvals(session, pid)
-    if live != inputs["evidence_approvals"]:
-        raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="获批证据已变更")
+    frozen = inputs["evidence_approvals"]
+    if live != frozen or not all(map(_has_revision, frozen)):
+        raise AppError.conflict("BUILD_INPUT_CHANGED", "获批证据已变更")
     active = {item["proposal_id"] for item in inputs["evidence_manifest"]}
     for a in live:
         if a["proposal_id"] not in active:
@@ -112,11 +120,11 @@ def check_approvals(session, pid, inputs):
             or row.kind != "s07_build"
             or not matches_approval(row, json.loads(row.payload_json), a)
         ):
-            raise AppError(
-                status_code=409, code="BUILD_INPUT_INVALID", message="证据事件与审批不符"
-            )
+            raise AppError.conflict("BUILD_INPUT_INVALID", "证据事件与审批不符")
         if row.state != "succeeded":
-            actor = resolve_job_actor(session, user_id=row.user_id, job_id=row.job_id)
+            actor = resolve_job_actor(
+                session, user_id=row.user_id, job_id=row.job_id, project_id=pid
+            )
             for permission in ("distill:manage", "knowledge:assets", "builds:manage"):
                 require_permission(actor, permission, project_id=pid)
 
@@ -180,12 +188,10 @@ def bind(
     """Under the project lock, bind exactly the set observed before compilation."""
     events = actionable(session, pid)
     if not events or ids != [e.job_id for e in events] or actor.user.user_id != events[0].user_id:
-        raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="待构建来源已变化")
+        raise AppError.conflict("BUILD_INPUT_CHANGED", "待构建来源已变化")
     covered_events = [e for e in events if covered(json.loads(e.payload_json), inputs)]
     if not covered_events:
-        raise AppError(
-            status_code=409, code="BUILD_INPUT_CHANGED", message="当前清单未覆盖待构建来源"
-        )
+        raise AppError.conflict("BUILD_INPUT_CHANGED", "当前清单未覆盖待构建来源")
     if existing:
         complete_covered(session, existing)
         return None
@@ -261,7 +267,9 @@ def drain(engine: Engine, settings: Settings) -> None:
                 if not events:
                     continue
                 trigger = events[0]
-                actor = resolve_job_actor(session, user_id=trigger.user_id, job_id=trigger.job_id)
+                actor = resolve_job_actor(
+                    session, user_id=trigger.user_id, job_id=trigger.job_id, project_id=pid
+                )
                 require_permission(actor, "builds:manage", project_id=pid)
             submit_build(
                 engine,

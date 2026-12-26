@@ -10,9 +10,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import get_request_id
+from semantica_agent.core.request_context import get_request_id, reply
 from semantica_agent.db.base import Base
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.document_policy import DEFAULT, pending
 from semantica_agent.modules.builds.models import CurrentRelease
 from semantica_agent.modules.builds.policy import baseline
@@ -27,7 +27,7 @@ from semantica_agent.modules.warehouse.snapshot_store import digest as manifest_
 
 from .alignment_candidates import candidates
 from .feedback import digest
-from .feedback_router import authorized, reply
+from .feedback_router import authorized
 from .models import DistillationProposal, DistillationRevision
 from .usecases import (
     _maybe_auto_approve_in_session,
@@ -86,9 +86,7 @@ class Scan(Base):
 
 
 def stale():
-    return AppError(
-        status_code=409, code="ALIGNMENT_STALE", message="请核对授权范围及 A/B/C 基准后重新对齐"
-    )
+    return AppError.conflict("ALIGNMENT_STALE", "请核对授权范围及 A/B/C 基准后重新对齐")
 
 
 def _tables(db, pid, batch):
@@ -291,7 +289,7 @@ def _warehouse(db, pid, actor, write):
     require_permission(actor, "knowledge:assets", project_id=pid)
     project = _require_zone_c_project(db, pid, require_writable=write)
     if project.project_type != "warehouse":
-        raise AppError(status_code=422, code="WAREHOUSE_REQUIRED", message="仅数仓项目支持对齐")
+        raise AppError.invalid("WAREHOUSE_REQUIRED", "仅数仓项目支持对齐")
     return project, actor
 
 
@@ -366,7 +364,7 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
 @router.get("")
 def latest(request: Request, project_id: str) -> ApiEnvelope[AlignmentReport]:
     actor = authorized(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
+    with database_session(request.app.state.engine) as db:
         project, _ = _warehouse(db, project_id, actor, False)
         row = db.get(Scan, project_id)
         if row:

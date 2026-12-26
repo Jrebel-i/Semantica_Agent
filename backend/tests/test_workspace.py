@@ -7,19 +7,17 @@ import sqlite3
 import stat
 import zipfile
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from identity_helpers import seed_admin
+from identity_helpers import seed_user_headers as _seed_user
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
+from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.workspace.models import PersonalEnvVar
 from semantica_agent.modules.workspace.usecases import get_user_workspace_runtime_snapshot
 
@@ -42,55 +40,6 @@ def _build_skill_zip(
     return buf.getvalue()
 
 
-def _seed_user(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
-    )
-    return {"Authorization": f"Bearer {tok}"}
-
-
 def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
@@ -105,16 +54,7 @@ def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
             "skill_max_files": 20,
         }
     )
-    engine = create_db_engine(settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
+    seed_admin(settings)
 
     # Standard `user` role includes `personal:workspace`, `viewer` lacks it
     user_a_h = _seed_user(settings, user_id="usr_alice", username="alice", role_id="user")
@@ -170,12 +110,16 @@ def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
                 ("refund-helper/references/rules.md", b"Net clearing rules.\n", False),
             ]
         )
-        prev = client.post(
-            "/api/v1/me/skills/upload",
-            headers=user_a_h,
-            data={"preview_only": "true"},
-            files=[("files", ("refund-helper.zip", valid_zip, "application/zip"))],
-        )
+
+        def upload(content=valid_zip, **data):
+            return client.post(
+                "/api/v1/me/skills/upload",
+                headers=user_a_h,
+                data=data,
+                files=[("files", ("refund-helper.zip", content, "application/zip"))],
+            )
+
+        prev = upload(preview_only="true")
         assert prev.status_code == 200
         prev_d = prev.json()["data"]
         assert prev_d["mode"] == "preview"
@@ -186,26 +130,28 @@ def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
         }
 
         # Default error strategy yields 409 SKILL_NAME_CONFLICT leaving v2 untouched
-        conf_err = client.post(
-            "/api/v1/me/skills/upload",
-            headers=user_a_h,
-            data={"conflict_strategy": "error"},
-            files=[("files", ("refund-helper.zip", valid_zip, "application/zip"))],
-        )
+        conf_err = upload(conflict_strategy="error")
         assert conf_err.status_code == 409
         assert conf_err.json()["code"] == "SKILL_NAME_CONFLICT"
 
         # Rename strategy preserves v2 and adds renamed copy
-        ren = client.post(
-            "/api/v1/me/skills/upload",
-            headers=user_a_h,
-            data={"conflict_strategy": "rename", "custom_name": "refund-helper-zip"},
-            files=[("files", ("refund-helper.zip", valid_zip, "application/zip"))],
-        )
+        ren = upload(conflict_strategy="rename", custom_name="refund-helper-zip")
         assert ren.status_code == 200
         assert ren.json()["data"]["skill"]["name"] == "refund-helper-zip"
+        for version in (2, 3):
+            expected = f"refund-helper-v{version}"
+            assert (
+                upload(preview_only="true").json()["data"]["preview"]["suggested_rename"]
+                == expected
+            )
+            renamed = upload(conflict_strategy="rename").json()["data"]["skill"]
+            assert renamed["name"] == expected and renamed["version"] == 1
+            duplicate = upload(conflict_strategy="rename", custom_name=expected)
+            assert (
+                duplicate.status_code == 409 and duplicate.json()["code"] == "SKILL_NAME_CONFLICT"
+            )
 
-        # Invalid ZIPs (traversal, symlink, oversized bomb, duplicate entry, corrupt zip)
+        # Invalid ZIPs (traversal, symlink, oversized file, corrupt ZIP)
         # MUST fail with 422 AND keep Alice's existing `refund-helper` v2 completely intact!
         bad_zips = [
             (
@@ -228,29 +174,29 @@ def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
             ),
             (b"not-a-zip-file", "SKILL_INVALID_PACKAGE"),
         ]
+        before = client.get("/api/v1/me/skills", headers=user_a_h).json()["data"]
+        for blank in (" ", "\n\t"):
+            skills = "/api/v1/me/skills"
+            for rejected in (
+                client.post(skills, headers=user_a_h, json=dict(name="empty", content=blank)),
+                client.patch(f"{skills}/{skill_a_id}", headers=user_a_h, json=dict(content=blank)),
+            ):
+                assert rejected.status_code == 422
+                assert rejected.json()["code"] == "SKILL_INVALID_PACKAGE"
+            assert client.get(skills, headers=user_a_h).json()["data"] == before
         for bad_bytes, exp_code in bad_zips:
-            bad_resp = client.post(
-                "/api/v1/me/skills/upload",
-                headers=user_a_h,
-                data={"conflict_strategy": "overwrite"},
-                files=[("files", ("refund-helper.zip", bad_bytes, "application/zip"))],
-            )
+            bad_resp = upload(bad_bytes, conflict_strategy="overwrite")
             assert bad_resp.status_code == 422
             assert bad_resp.json()["code"] == exp_code
+            assert client.get("/api/v1/me/skills", headers=user_a_h).json()["data"] == before
 
         # Confirm Alice's `refund-helper` was NOT corrupted by failed overwrites
-        alice_skills = client.get("/api/v1/me/skills", headers=user_a_h).json()["data"]["items"]
-        alice_orig = next(s for s in alice_skills if s["name"] == "refund-helper")
+        alice_orig = next(s for s in before["items"] if s["name"] == "refund-helper")
         assert alice_orig["version"] == 2
         assert "Alice Helper v2" in alice_orig["skill_md_content"]
 
         # Valid overwrite bumps version -> v3 and preserves multi-file tree
-        ov = client.post(
-            "/api/v1/me/skills/upload",
-            headers=user_a_h,
-            data={"conflict_strategy": "overwrite"},
-            files=[("files", ("refund-helper.zip", valid_zip, "application/zip"))],
-        )
+        ov = upload(conflict_strategy="overwrite")
         assert ov.status_code == 200
         assert ov.json()["data"]["skill"]["version"] == 3
         assert ov.json()["data"]["skill"]["file_count"] == 2
@@ -282,28 +228,26 @@ def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
         assert client.delete(f"/api/v1/me/skills/{skill_a_id}", headers=user_b_h).status_code == 404
 
         # Runtime snapshot shows strictly each user's own Skill content
-        engine = create_db_engine(settings.database_url)
-        try:
-            snap_a = get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_alice")
-            snap_b = get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_bob")
-        finally:
-            engine.dispose()
+        engine = client.app.state.engine
+        snap_a = get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_alice")
+        snap_b = get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_bob")
         assert any("Zip V3 Body" in s.skill_md_content for s in snap_a.enabled_skills)
         assert all("Bob Helper" not in s.skill_md_content for s in snap_a.enabled_skills)
         assert any("Bob Helper" in s.skill_md_content for s in snap_b.enabled_skills)
 
         # 4. Personal Env Vars: reserved names rejected, secret never echoed, blank preserves secret
         secret_tok = "tok_test_private_9988776655"
-        put_ok = client.put(
-            "/api/v1/me/env-vars",
-            headers=user_a_h,
-            json={
-                "env_vars": [
-                    {"key": "REPORT_ENV_TAG", "value": "staging_sandbox", "secret": False},
-                    {"key": "PARTNER_TOKEN", "value": secret_tok, "secret": True},
-                ]
-            },
-        )
+
+        def put_env(*rows):
+            return client.put("/api/v1/me/env-vars", headers=user_a_h, json={"env_vars": rows})
+
+        def put_report(tag, token):
+            return put_env(
+                dict(key="REPORT_ENV_TAG", value=tag, secret=False),
+                dict(key="PARTNER_TOKEN", value=token, secret=True),
+            )
+
+        put_ok = put_report("staging_sandbox", secret_tok)
         assert put_ok.status_code == 200
         assert secret_tok not in put_ok.text
 
@@ -317,66 +261,38 @@ def test_personal_skills_packaging_isolation_and_encrypted_env_vars(
 
         # Reserved & duplicate names rejected WITHOUT mutating saved vars
         for bad_key in ("PATH", "SEMANTICA_AUTH_SECRET_KEY", "AUTH_SECRET", "LITELLM_SK"):
-            bad_env = client.put(
-                "/api/v1/me/env-vars",
-                headers=user_a_h,
-                json={"env_vars": [{"key": bad_key, "value": "evil", "secret": False}]},
-            )
+            bad_env = put_env(dict(key=bad_key, value="evil", secret=False))
             assert bad_env.status_code == 422
             assert bad_env.json()["code"] == "ENV_VAR_RESERVED_NAME"
 
-        dup_env = client.put(
-            "/api/v1/me/env-vars",
-            headers=user_a_h,
-            json={
-                "env_vars": [
-                    {"key": "MY_VAR", "value": "1", "secret": False},
-                    {"key": "my_var", "value": "2", "secret": False},
-                ]
-            },
+        dup_env = put_env(
+            dict(key="MY_VAR", value="1", secret=False), dict(key="my_var", value="2", secret=False)
         )
         assert dup_env.status_code == 422
         assert dup_env.json()["code"] == "ENV_VAR_DUPLICATE_KEY"
 
         # Editing plain var while leaving secret value blank preserves original encrypted secret!
-        keep_secret = client.put(
-            "/api/v1/me/env-vars",
-            headers=user_a_h,
-            json={
-                "env_vars": [
-                    {"key": "REPORT_ENV_TAG", "value": "prod_readonly", "secret": False},
-                    {"key": "PARTNER_TOKEN", "value": None, "secret": True},
-                ]
-            },
-        )
+        keep_secret = put_report("prod_readonly", None)
         assert keep_secret.status_code == 200
         assert secret_tok not in keep_secret.text
 
         # Runtime snapshot decrypts preserved secret cleanly for Alice
-        engine = create_db_engine(settings.database_url)
-        try:
-            snap_a2 = get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_alice")
-            assert snap_a2.env_vars["PARTNER_TOKEN"] == secret_tok
-            assert snap_a2.env_vars["REPORT_ENV_TAG"] == "prod_readonly"
-
-            # Verify zero plaintext secret in sqlite DB (`personal_env_vars` & `auth_audit_logs`)
-            with sqlite3.connect(db_path) as conn:
-                dump_rows = conn.execute(
-                    "SELECT plain_value, masked_value, ciphertext_b64 FROM personal_env_vars"
-                ).fetchall()
-                audit_rows = conn.execute(
-                    "SELECT action, reason_code FROM auth_audit_logs"
-                ).fetchall()
-            assert secret_tok not in str(dump_rows)
-            assert secret_tok not in str(audit_rows)
-
-            # AEAD AAD check: swapping owner_user_id on encrypted env row fails integrity check!
-            with create_session_factory(engine)() as session:
-                ev = session.query(PersonalEnvVar).filter_by(key="PARTNER_TOKEN").one()
-                ev.owner_user_id = "usr_bob"
-                session.commit()
-            with pytest.raises(AppError) as exc_info:
-                get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_bob")
-            assert exc_info.value.code == "CREDENTIAL_INTEGRITY_ERROR"
-        finally:
-            engine.dispose()
+        snap_a2 = get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_alice")
+        assert snap_a2.env_vars["PARTNER_TOKEN"] == secret_tok
+        assert snap_a2.env_vars["REPORT_ENV_TAG"] == "prod_readonly"
+        # Verify zero plaintext secret in sqlite DB (`personal_env_vars` & `auth_audit_logs`)
+        with sqlite3.connect(db_path) as conn:
+            dump_rows = conn.execute(
+                "SELECT plain_value, masked_value, ciphertext_b64 FROM personal_env_vars"
+            ).fetchall()
+            audit_rows = conn.execute("SELECT action, reason_code FROM auth_audit_logs").fetchall()
+        assert secret_tok not in str(dump_rows)
+        assert secret_tok not in str(audit_rows)
+        # AEAD AAD check: swapping owner_user_id on encrypted env row fails integrity check!
+        with create_session_factory(engine)() as session:
+            ev = session.query(PersonalEnvVar).filter_by(key="PARTNER_TOKEN").one()
+            ev.owner_user_id = "usr_bob"
+            session.commit()
+        with pytest.raises(AppError) as exc_info:
+            get_user_workspace_runtime_snapshot(engine, settings, user_id="usr_bob")
+        assert exc_info.value.code == "CREDENTIAL_INTEGRITY_ERROR"

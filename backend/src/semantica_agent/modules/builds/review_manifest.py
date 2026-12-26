@@ -14,15 +14,56 @@ from semantica_agent.modules.distillation.usecases import _zone_a_anchors
 from semantica_agent.modules.semantics.batch_validator import _own_payload
 
 
+def document_versions(view, revision, anchors, allow_stale):
+    """Classify reviewed document versions against the release snapshot."""
+    current, stale = set(), set()
+    for doc, version in anchors:
+        if revision.a_snapshot_ref == "a_snap_empty" and not version.startswith("ver_"):
+            continue
+        meta = view["documents"].get(doc)
+        if (
+            not meta
+            or meta["version_id"] != version
+            or meta["event_id"] > int(revision.a_snapshot_ref.split("_")[2])
+        ):
+            if not allow_stale:
+                raise ValueError("Stale approved evidence")
+            stale.add(doc)
+        else:
+            current.add(doc)
+    return current, stale
+
+
+def index_mentions(view):
+    mentions = defaultdict(list)
+    for mention in view["mentions"]:
+        mentions[mention["doc_id"]].append(mention)
+    return mentions
+
+
+def link_review_lines(view, mentions, item, links):
+    doc = item["doc_id"]
+    start, end = item.get("start_line"), item.get("end_line")
+    if start is None and end is None:
+        return
+    if not start or not end or not 1 <= start <= end <= view["documents"][doc]["line_count"]:
+        raise ValueError("Invalid review lines")
+    for mention in mentions[doc]:
+        if (
+            mention["start_line"] <= end
+            and mention["end_line"] >= start
+            and (not item.get("scope") or item["scope"] == mention["applicable_scope"])
+        ):
+            links.add(mention["mention_id"])
+
+
 def project_reviews(db, pid, files, assets, view, allow_stale):
     approved = approvals(db, pid)
     overlays = successors(db, pid, approved)
     view["evidence_approvals"] = approved
     records = {}
     originals = Originals(db, pid)
-    mentions = defaultdict(list)
-    for mention in view["mentions"]:
-        mentions[mention["doc_id"]].append(mention)
+    mentions = index_mentions(view)
     links = defaultdict(set)
     sections = {
         (ref, s["section_anchor"]): s
@@ -70,39 +111,15 @@ def project_reviews(db, pid, files, assets, view, allow_stale):
             records[key] = record
             if not anchor:
                 view.setdefault("asset_reviews", {})[ref] = record
-            for doc, version in pairs:
-                if rev.a_snapshot_ref == "a_snap_empty" and not version.startswith("ver_"):
-                    continue
-                meta = view["documents"].get(doc)
-                if (
-                    not meta
-                    or meta["version_id"] != version
-                    or meta["event_id"] > int(rev.a_snapshot_ref.split("_")[2])
-                ):
-                    if not allow_stale or anchor:
-                        raise ValueError("Stale approved evidence")
-                    stale_docs.add(doc)
-                    stale_targets.add(ref)
-                    continue
-                links[ref].add(doc)
+            current_docs, stale = document_versions(view, rev, pairs, allow_stale and not anchor)
+            if stale:
+                stale_docs.update(stale)
+                stale_targets.add(ref)
+            if current_docs:
+                links[ref].update(current_docs)
             for item in items:
-                doc = item.get("doc_id")
-                start, end = item.get("start_line"), item.get("end_line")
-                if doc not in links[ref] or (start is None and end is None):
-                    continue
-                if (
-                    not start
-                    or not end
-                    or not 1 <= start <= end <= view["documents"][doc]["line_count"]
-                ):
-                    raise ValueError("Invalid review lines")
-                for mention in mentions[doc]:
-                    if (
-                        mention["start_line"] <= end
-                        and mention["end_line"] >= start
-                        and (not item.get("scope") or item["scope"] == mention["applicable_scope"])
-                    ):
-                        links[ref].add(mention["mention_id"])
+                if item.get("doc_id") in links[ref]:
+                    link_review_lines(view, mentions, item, links[ref])
         review = view["reviews"][path]
         review["anchors"] = [list(pair) for pair in sorted(anchors)]
         if stale_docs:

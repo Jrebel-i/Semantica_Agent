@@ -2,28 +2,22 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
-from fastapi.testclient import TestClient
 from sqlalchemy import select
+from warehouse_gateway_helpers import (
+    MetadataGateway,
+    bind_metadata_source,
+    configure_metadata,
+    metadata_clients,
+    metadata_column,
+    pull_metadata,
+)
 
-from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.db.engine import create_db_engine, create_session_factory
-from semantica_agent.modules.iam.models import AuthSession, IamUser
-from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user
-from semantica_agent.modules.warehouse.gateway import (
-    DownloadedArtifact,
-    PollQueryResult,
-    SubmitQueryResult,
-    assert_approved_metadata_template,
-)
 from semantica_agent.modules.warehouse.lineage_parser import (
     decode_merge_onself_conf,
     decode_tasks_json_bytes,
@@ -37,111 +31,19 @@ from semantica_agent.modules.warehouse.models import (
 )
 from semantica_agent.modules.warehouse.parser import parse_zone_b_tables
 
-TEST_KEK = "v1:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 PROJECT_PULL_SECRET = "dtb-pull-lineage-secret-2026"
 
 
-class _LineageFakeGateway:
-    """Fake DTB gateway recording all submitted SQL to prove zero business-row reads."""
-
-    def __init__(self) -> None:
-        self.seq = 0
-        self.submitted_sqls: list[str] = []
-        self.tables_rows: list[dict[str, Any]] = []
-        self.tasks_rows: list[dict[str, Any]] = []
-
-    def submit_async_query(
-        self,
-        *,
-        agent_key: str,
-        template_id: str,
-        sql: str,
-        env_id: int,
-        data_source: str,
-        default_limit: int = 0,
-    ) -> SubmitQueryResult:
-        assert_approved_metadata_template(template_id, sql)
-        self.submitted_sqls.append(sql)
-        self.seq += 1
-        return SubmitQueryResult(query_key=f"q_{template_id}_{self.seq}")
-
-    def poll_query_result(self, *, agent_key: str, query_key: str) -> PollQueryResult:
-        rows = self.tables_rows if "tables" in query_key else self.tasks_rows
-        return PollQueryResult(
-            completed=True,
-            progress=1.0,
-            rows=rows,
-            total_count=len(rows),
-            pages_received=[1],
-            pages_expected=1,
-            truncated=False,
-        )
-
-    def download_query_artifact(
-        self, *, agent_key: str, query_key: str, fmt: str = "json"
-    ) -> DownloadedArtifact:
-        rows = self.tables_rows if "tables" in query_key else self.tasks_rows
-        body = json.dumps({"rows": rows}).encode("utf-8")
-        return DownloadedArtifact(
-            content_bytes=body,
-            sha256=hashlib.sha256(body).hexdigest(),
-            content_disposition="attachment; filename=meta.json",
-            content_type="application/json",
-            rows=rows,
-            total_count=len(rows),
-            pages_received=[1],
-            pages_expected=1,
-            truncated=False,
-        )
-
-
-def _seed_member_headers(
-    settings: Settings,
-    *,
-    user_id: str,
-    username: str,
-    role_id: str,
-) -> dict[str, str]:
-    engine = create_db_engine(settings.database_url)
-    now = datetime.now(UTC)
-    sid = f"sess_{user_id}"
-    try:
-        with create_session_factory(engine)() as session:
-            session.add(
-                IamUser(
-                    user_id=user_id,
-                    username=username,
-                    display_name=username,
-                    auth_method="password",
-                    status="active",
-                    role_id=role_id,
-                    password_hash=hash_password("MemberPass!2026"),
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            session.flush()
-            session.add(
-                AuthSession(
-                    session_id=sid,
-                    user_id=user_id,
-                    auth_method="password",
-                    issued_at=now,
-                    expires_at=now + timedelta(hours=8),
-                )
-            )
-            session.commit()
-    finally:
-        engine.dispose()
-
-    tok = issue_session_jwt(
-        secret=settings.auth_secret_key,
-        user_id=user_id,
-        session_id=sid,
-        issued_at=now,
-        expires_at=now + timedelta(hours=8),
+def _task(project, task_id, name, *, source="dtb", version="1", kind=3, **fields):
+    return dict(
+        source_system=source,
+        project_name=project,
+        task_id=task_id,
+        version_id=version,
+        task_name=name,
+        task_type=kind,
+        **fields,
     )
-    return {"Authorization": f"Bearer {tok}"}
 
 
 def test_static_spark_shell_merge_onself_determinism_redaction_and_hash_sensitivity() -> None:
@@ -170,54 +72,24 @@ def test_static_spark_shell_merge_onself_determinism_redaction_and_hash_sensitiv
     assert err5 is not None and err5["code"] == "TASK_CONF_PARSE_FAILED"
 
     # 3) SQL AST hash changes on macro, dialect, OR filter value, and fails safely on broken SQL
-    base_stmt = parse_sql_statement_static(
-        statement_index=1,
-        start_line=1,
-        end_line=3,
-        dialect="spark",
-        extractor="spark_sql",
-        raw_sql=(
-            "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
-            "SELECT o.amount AS gross_amt FROM hive.air_dw.orders o "
-            "WHERE o.status = 'PAID' AND o.dt = '${biz_dt}'"
-        ),
-    )
-    diff_filter = parse_sql_statement_static(
-        statement_index=1,
-        start_line=1,
-        end_line=3,
-        dialect="spark",
-        extractor="spark_sql",
-        raw_sql=(
-            "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
-            "SELECT o.amount AS gross_amt FROM hive.air_dw.orders o "
-            "WHERE o.status = 'REFUNDED' AND o.dt = '${biz_dt}'"
-        ),
-    )
-    diff_dialect = parse_sql_statement_static(
-        statement_index=1,
-        start_line=1,
-        end_line=3,
-        dialect="hive",
-        extractor="shell_beeline",
-        raw_sql=(
-            "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
-            "SELECT o.amount AS gross_amt FROM hive.air_dw.orders o "
-            "WHERE o.status = 'PAID' AND o.dt = '${biz_dt}'"
-        ),
-    )
-    diff_macro = parse_sql_statement_static(
-        statement_index=1,
-        start_line=1,
-        end_line=3,
-        dialect="spark",
-        extractor="spark_sql",
-        raw_sql=(
-            "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
-            "SELECT o.amount AS gross_amt FROM hive.air_dw.orders o "
-            "WHERE o.status = 'PAID' AND o.dt = '${other_dt}'"
-        ),
-    )
+    def parse(*, status="PAID", dialect="spark", extractor="spark_sql", macro="biz_dt"):
+        return parse_sql_statement_static(
+            statement_index=1,
+            start_line=1,
+            end_line=3,
+            dialect=dialect,
+            extractor=extractor,
+            raw_sql=(
+                "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
+                "SELECT o.amount AS gross_amt FROM hive.air_dw.orders o "
+                f"WHERE o.status = '{status}' AND o.dt = '${{{macro}}}'"
+            ),
+        )
+
+    base_stmt = parse()
+    diff_filter = parse(status="REFUNDED")
+    diff_dialect = parse(dialect="hive", extractor="shell_beeline")
+    diff_macro = parse(macro="other_dt")
     assert base_stmt.parse_status == "parsed"
     assert base_stmt.ast_hash is not None
     assert base_stmt.ast_hash != diff_filter.ast_hash
@@ -264,86 +136,57 @@ def test_static_spark_shell_merge_onself_determinism_redaction_and_hash_sensitiv
 
     tables = parse_zone_b_tables(
         raw_rows=[
-            {
-                "catalog_name": "hive",
-                "database_name": "air_ods",
-                "table_name": "raw_orders",
-                "column_name": "raw_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_dw",
-                "table_name": "orders",
-                "output_task_id": "201",
-                "column_name": "net_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_dws",
-                "table_name": "sales_summary",
-                "output_task_id": "202",
-                "column_name": "total_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
+            metadata_column("hive.air_ods.raw_orders", "raw_amt"),
+            metadata_column("hive.air_dw.orders", "net_amt", output_task_id="201"),
+            metadata_column("hive.air_dws.sales_summary", "total_amt", output_task_id="202"),
         ],
         whitelist=["hive"],
     )
 
     raw_tasks = [
-        {
-            "source_system": "dtb",
-            "project_name": "air_dw",
-            "task_id": "201",
-            "version_id": "1",
-            "task_name": "shared_task_name",
-            "task_type": 1,  # shell
-            "task_src": shell_script,
-            "modified_time": "2026-12-14T10:00:00Z",
-        },
-        {
-            "source_system": "dtb",
-            "project_name": "air_dw",
-            "task_id": "201",
-            "version_id": "2",
-            "task_name": "shared_task_name",  # version tie on same modified_time
-            "task_type": "shell",
-            "task_src": (
+        _task(
+            "air_dw",
+            "201",
+            "shared_task_name",
+            kind=1,  # shell
+            task_src=shell_script,
+            modified_time="2026-12-14T10:00:00Z",
+        ),
+        _task(
+            "air_dw",
+            "201",
+            "shared_task_name",
+            version="2",
+            kind="shell",  # version tie on same modified_time
+            task_src=(
                 'beeline -e "INSERT OVERWRITE TABLE hive.air_dw.orders '
                 'SELECT * FROM hive.air_ods.raw_orders"'
             ),
-            "modified_time": "2026-12-14T10:00:00Z",
-        },
-        {
-            "source_system": "dolphinscheduler",
-            "project_name": "air_dws",
-            "task_id": "202",
-            "version_id": "1",
-            "task_name": "shared_task_name",  # same task_name from different source/project
-            "task_type": "spark_sql",
-            "upstream_tasks": ["201"],
-            "output_table_name": "hive.air_dws.sales_summary",
-            "task_src": (
+            modified_time="2026-12-14T10:00:00Z",
+        ),
+        _task(
+            "air_dws",
+            "202",
+            "shared_task_name",
+            source="dolphinscheduler",
+            kind="spark_sql",  # same task_name from different source/project
+            upstream_tasks=["201"],
+            output_table_name="hive.air_dws.sales_summary",
+            task_src=(
                 "WITH base_ord AS (SELECT net_amt FROM hive.air_dw.orders)\n"
                 "INSERT OVERWRITE TABLE hive.air_dws.sales_summary\n"
                 "SELECT b.net_amt AS total_amt FROM base_ord b;"
             ),
-        },
-        {
-            "source_system": "dtb",
-            "project_name": "air_dw",
-            "task_id": "203",
-            "version_id": "1",
-            "task_name": "merge_orders",
-            "task_type": 2,  # merge_onself
-            "task_conf": json.dumps(
+        ),
+        _task(
+            "air_dw",
+            "203",
+            "merge_orders",
+            kind=2,  # merge_onself
+            task_conf=json.dumps(
                 json.dumps({"params": {"table": "hive.air_dw.orders"}, "table": "ignored.tbl"})
             ),
-        },
+        ),
     ]
 
     res1 = parse_zone_b_lineage(project_id="proj_dw", raw_task_rows=raw_tasks, parsed_tables=tables)
@@ -352,19 +195,8 @@ def test_static_spark_shell_merge_onself_determinism_redaction_and_hash_sensitiv
     # Static analysis NEVER executed shell $(touch ...)
     assert not sentinel_file.exists()
 
-    # Deterministic repeat parse
-    assert (
-        res1.table_bundles["hive.air_dw.orders"].lineage_hash
-        == res2.table_bundles["hive.air_dw.orders"].lineage_hash
-    )
-    assert (
-        res1.table_bundles["hive.air_dw.orders"].b3_etl_sql
-        == res2.table_bundles["hive.air_dw.orders"].b3_etl_sql
-    )
-    assert (
-        res1.table_bundles["hive.air_dws.sales_summary"].etl_ast_hash
-        == res2.table_bundles["hive.air_dws.sales_summary"].etl_ast_hash
-    )
+    # Every field of both runs, including B2/B3 hashes and redacted SQL, must agree.
+    assert res1 == res2
 
     # Same-name tasks preserved separately by source, project, task_id, and version
     assert len(res1.tasks) == 4
@@ -401,190 +233,50 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     """Verify /lineage-graph E2E: column upstream->B3 SQL, cycles, cross-catalog ambiguity, RBAC."""
-    base_settings, _db_path = migrated_settings_factory()
-    settings = base_settings.model_copy(
-        update={
-            "credential_master_keys": TEST_KEK,
-            "credential_active_key_version": "v1",
-            "dtb_pull_poll_interval_seconds": 0.0,
-            "dtb_pull_max_sync_polls": 1,
-        }
-    )
-    engine = create_db_engine(settings.database_url)
-    try:
-        bootstrap_admin_user(
-            engine,
-            username="ops-admin",
-            password="ValidAdminPass!2026",
-            display_name="平台管理员",
-        )
-    finally:
-        engine.dispose()
-
-    fake_gw = _LineageFakeGateway()
-    app = create_app(settings)
-    app.state.dtb_gateway_client = fake_gw
-
-    with TestClient(app) as client:
-        tok = client.post(
-            "/api/v1/auth/admin/login",
-            json={"username": "ops-admin", "password": "ValidAdminPass!2026"},
-        ).json()["data"]["access_token"]
-        admin_h = {"Authorization": f"Bearer {tok}"}
-
-        # Member WITHOUT personal DTB Dev Key must be allowed via knowledge:assets
-        maint_h = _seed_member_headers(
-            settings, user_id="usr_maint", username="maint", role_id="maintainer"
-        )
-        viewer_h = _seed_member_headers(
-            settings, user_id="usr_user", username="plain_user", role_id="user"
-        )
-
-        for pid, pname, ptype in (
-            ("proj_dw", "数仓甲", "warehouse"),
-            ("proj_kb", "纯知识乙", "knowledge_only"),
-        ):
-            proj_payload: dict[str, Any] = {
-                "id": pid,
-                "name": pname,
-                "type": ptype,
-                "initial_members": [{"user_id": "usr_maint", "role_id": "maintainer"}],
-            }
-            if ptype == "warehouse":
-                proj_payload["default_dialect"] = "Doris"
-            assert (
-                client.post("/api/v1/projects", headers=admin_h, json=proj_payload).status_code
-                == 201
-            )
-
-        assert (
-            client.put(
-                "/api/v1/projects/proj_dw/credentials/dtb-pull-key",
-                headers=admin_h,
-                json={"pull_key": PROJECT_PULL_SECRET},
-            ).status_code
-            == 200
-        )
-        assert (
-            client.put(
-                "/api/v1/builds/proj_dw/dtb-pull/config",
-                headers=maint_h,
-                json={
-                    "enabled": True,
-                    "cron_expr": "0 2 * * *",
-                    "timezone": "UTC",
-                    "catalog_whitelist": ["hive", "doris"],
-                    "include_lineage": True,
-                    "sync_dim_index": False,
-                },
-            ).status_code
-            == 200
-        )
-
+    fake_gw = MetadataGateway()
+    with metadata_clients(migrated_settings_factory, fake_gw) as context:
+        client, settings, admin_h, maint_h, viewer_h, _ = context
+        bind_metadata_source(client, admin_h, maint_h, PROJECT_PULL_SECRET)
         fake_gw.tables_rows = [
-            {
-                "catalog_name": "hive",
-                "database_name": "air_ods",
-                "table_name": "raw_orders",
-                "table_layer": "ODS",
-                "column_name": "raw_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_dw",
-                "table_name": "orders",
-                "table_layer": "DWD",
-                "output_task_id": "8001",
-                "column_name": "net_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "doris",
-                "database_name": "air_dw",
-                "table_name": "orders",
-                "table_layer": "ADS",
-                "query_policy": "lineage_only",
-                "column_name": "net_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_dws",
-                "table_name": "sales_summary",
-                "table_layer": "DWS",
-                "output_task_id": "8002",
-                "column_name": "total_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_ads",
-                "table_name": "board_metrics",
-                "table_layer": "ADS",
-                "output_task_id": "8003",
-                "column_name": "kpi_amt",
-                "data_type": "DOUBLE",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_dws",
-                "table_name": "cycle_a",
-                "output_task_id": "8010",
-                "column_name": "val",
-                "data_type": "INT",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_dws",
-                "table_name": "cycle_b",
-                "output_task_id": "8011",
-                "column_name": "val",
-                "data_type": "INT",
-                "seq_no": 1,
-            },
-            {
-                "catalog_name": "hive",
-                "database_name": "air_ads",
-                "table_name": "conflict_tbl",
-                "output_task_id": "8099",
-                "column_name": "c1",
-                "data_type": "INT",
-                "seq_no": 1,
-            },
+            metadata_column("hive.air_ods.raw_orders", "raw_amt", table_layer="ODS"),
+            metadata_column(
+                "hive.air_dw.orders", "net_amt", table_layer="DWD", output_task_id="8001"
+            ),
+            metadata_column(
+                "doris.air_dw.orders", "net_amt", table_layer="ADS", query_policy="lineage_only"
+            ),
+            metadata_column(
+                "hive.air_dws.sales_summary", "total_amt", table_layer="DWS", output_task_id="8002"
+            ),
+            metadata_column(
+                "hive.air_ads.board_metrics", "kpi_amt", table_layer="ADS", output_task_id="8003"
+            ),
+            metadata_column("hive.air_dws.cycle_a", "val", "INT", output_task_id="8010"),
+            metadata_column("hive.air_dws.cycle_b", "val", "INT", output_task_id="8011"),
+            metadata_column("hive.air_ads.conflict_tbl", "c1", "INT", output_task_id="8099"),
         ]
 
         fake_gw.tasks_rows = [
-            {
-                "source_system": "dtb",
-                "project_name": "air_dw",
-                "task_id": "8001",
-                "version_id": "1",
-                "task_name": "load_dwd_orders",
-                "task_type": 1,
-                "task_src": (
+            _task(
+                "air_dw",
+                "8001",
+                "load_dwd_orders",
+                kind=1,
+                task_src=(
                     'export API_KEY="demo-private-shell"\n'
                     'submit_sql_and_wait "INSERT OVERWRITE TABLE hive.air_dw.orders '
                     "SELECT r.raw_amt AS net_amt FROM hive.air_ods.raw_orders r "
                     "WHERE r.token = 'RawSecretToken999'\""
                 ),
-            },
-            {
-                "source_system": "dtb",
-                "project_name": "air_dws",
-                "task_id": "8002",
-                "version_id": "3",
-                "task_name": "build_sales_summary",
-                "task_type": 3,
-                "upstream_tasks": ["8001"],
-                "output_table_name": "hive.air_dws.sales_summary",
-                "task_src": (
+            ),
+            _task(
+                "air_dws",
+                "8002",
+                "build_sales_summary",
+                version="3",
+                upstream_tasks=["8001"],
+                output_table_name="hive.air_dws.sales_summary",
+                task_src=(
                     "SET api_key='demo-private-setting'; "
                     "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
                     "SELECT o.net_amt AS total_amt "
@@ -592,60 +284,47 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
                     "LEFT JOIN air_dw.orders amb ON o.net_amt = amb.net_amt "
                     "LEFT JOIN hive.ext_missing.other_tbl ext ON 1 = 1;"
                 ),
-            },
-            {
-                "source_system": "dtb",
-                "project_name": "air_ads",
-                "task_id": "8003",
-                "version_id": "2",
-                "task_name": "build_board_metrics",
-                "task_type": 3,
-                "upstream_tasks": ["8002"],
-                "output_table_name": "hive.air_ads.board_metrics",
-                "task_src": (
+            ),
+            _task(
+                "air_ads",
+                "8003",
+                "build_board_metrics",
+                version="2",
+                upstream_tasks=["8002"],
+                output_table_name="hive.air_ads.board_metrics",
+                task_src=(
                     "INSERT OVERWRITE TABLE hive.air_ads.board_metrics "
                     "SELECT s.total_amt AS kpi_amt FROM hive.air_dws.sales_summary s;"
                 ),
-            },
-            {
-                "source_system": "dtb",
-                "project_name": "air_dws",
-                "task_id": "8010",
-                "version_id": "1",
-                "task_name": "cycle_step_a",
-                "task_type": 3,
-                "task_src": (
+            ),
+            _task(
+                "air_dws",
+                "8010",
+                "cycle_step_a",
+                task_src=(
                     "INSERT OVERWRITE TABLE hive.air_dws.cycle_a "
                     "SELECT val FROM hive.air_dws.cycle_b;"
                 ),
-            },
-            {
-                "source_system": "dtb",
-                "project_name": "air_dws",
-                "task_id": "8011",
-                "version_id": "1",
-                "task_name": "cycle_step_b",
-                "task_type": 3,
-                "task_src": (
+            ),
+            _task(
+                "air_dws",
+                "8011",
+                "cycle_step_b",
+                task_src=(
                     "INSERT OVERWRITE TABLE hive.air_dws.cycle_b "
                     "SELECT val FROM hive.air_dws.cycle_a;"
                 ),
-            },
-            {
-                "source_system": "dtb",
-                "project_name": "air_ads",
-                "task_id": "8099",
-                "version_id": "1",
-                "task_name": "conflict_task",
-                "task_type": 3,
-                "output_table_name": "hive.air_dw.orders",  # conflicts with output_task_id=8099
-                "task_src": "INSERT OVERWRITE TABLE hive.air_dw.orders SELECT 1 AS c1;",
-            },
+            ),
+            _task(
+                "air_ads",
+                "8099",
+                "conflict_task",
+                output_table_name="hive.air_dw.orders",  # conflicts with output_task_id=8099
+                task_src="INSERT OVERWRITE TABLE hive.air_dw.orders SELECT 1 AS c1;",
+            ),
         ]
 
-        r_pull = client.post("/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h, json={})
-        assert r_pull.status_code == 201
-        batch_id = r_pull.json()["data"]["batch_id"]
+        batch_id = pull_metadata(client, maint_h, json={})["batch_id"]
 
         # Verify zero business-row reads on DTB gateway
         for submitted_sql in fake_gw.submitted_sqls:
@@ -673,27 +352,13 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
                     session, settings, "proj_dw", [dict(facts[0], batch="stale")]
                 )
                 assert not migration_lineage(session, settings, "another", facts)
-                persisted_tasks = list(
-                    session.scalars(
-                        select(ZoneBTaskSnapshot).where(
-                            ZoneBTaskSnapshot.project_id == "proj_dw",
-                            ZoneBTaskSnapshot.batch_id == batch_id,
-                        )
-                    ).all()
-                )
-                persisted_edges = list(
-                    session.scalars(
-                        select(ZoneBLineageEdge).where(
-                            ZoneBLineageEdge.project_id == "proj_dw",
-                            ZoneBLineageEdge.batch_id == batch_id,
-                        )
-                    ).all()
-                )
+                scope = dict(project_id="proj_dw", batch_id=batch_id)
+                persisted_tasks = session.scalars(
+                    select(ZoneBTaskSnapshot).filter_by(**scope)
+                ).all()
+                persisted_edges = session.scalars(select(ZoneBLineageEdge).filter_by(**scope)).all()
                 orders_row = session.scalar(
-                    select(ZoneBTableSnapshot).where(
-                        ZoneBTableSnapshot.batch_id == batch_id,
-                        ZoneBTableSnapshot.table_fqn == "hive.air_dw.orders",
-                    )
+                    select(ZoneBTableSnapshot).filter_by(**scope, table_fqn="hive.air_dw.orders")
                 )
                 assert len(persisted_tasks) == 6
                 for task in persisted_tasks:
@@ -707,42 +372,12 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
         finally:
             check_eng.dispose()
 
-        # RBAC & boundary gates on /lineage-graph
-        assert (
-            client.get(
-                "/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/lineage-graph",
-                headers=viewer_h,
-            ).status_code
-            == 403
-        )
-        assert (
-            client.get(
-                "/api/v1/knowledge/proj_kb/zone-b/tables/hive.air_dw.orders/lineage-graph",
-                headers=admin_h,
-            ).status_code
-            == 422
-        )
-        assert (
-            client.get(
-                "/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/lineage-graph?hops=6",
-                headers=maint_h,
-            ).status_code
-            == 422
-        )
-        assert (
-            client.get(
-                "/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/lineage-graph?hops=0",
-                headers=maint_h,
-            ).status_code
-            == 422
-        )
-        assert (
-            client.get(
-                "/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/lineage-graph?column_name=missing_col",
-                headers=maint_h,
-            ).status_code
-            == 404
-        )
+        orders = "/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/lineage-graph"
+        assert client.get(orders, headers=viewer_h).status_code == 403
+        kb_orders = orders.replace("proj_dw", "proj_kb")
+        assert client.get(kb_orders, headers=admin_h).status_code == 422
+        for param, status in (("hops=6", 422), ("hops=0", 422), ("column_name=missing_col", 404)):
+            assert client.get(f"{orders}?{param}", headers=maint_h).status_code == status
 
         # Multi-hop column upstream trace from board_metrics.kpi_amt -> raw_orders.raw_amt
         r_col = client.get(
@@ -805,31 +440,9 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
         g_conf = r_conf.json()["data"]
         assert any(d["code"] == "REF_ID_FQN_CONFLICT" for d in g_conf["diagnostics"])
 
-        # Disable include_lineage -> recorded explicitly as uncollected without error
-        assert (
-            client.put(
-                "/api/v1/builds/proj_dw/dtb-pull/config",
-                headers=maint_h,
-                json={
-                    "enabled": True,
-                    "cron_expr": "0 2 * * *",
-                    "timezone": "UTC",
-                    "catalog_whitelist": ["hive", "doris"],
-                    "include_lineage": False,
-                    "confirm_scope_change": True,
-                    "sync_dim_index": False,
-                },
-            ).status_code
-            == 200
-        )
-        r_pull_disabled = client.post(
-            "/api/v1/builds/proj_dw/dtb-pull/trigger", headers=maint_h, json={}
-        )
-        assert r_pull_disabled.status_code == 201
-        r_no_lin = client.get(
-            "/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/lineage-graph",
-            headers=maint_h,
-        )
+        configure_metadata(client, maint_h, include_lineage=False, confirm_scope_change=True)
+        pull_metadata(client, maint_h, json={})
+        r_no_lin = client.get(orders, headers=maint_h)
         assert r_no_lin.status_code == 200
         g_no_lin = r_no_lin.json()["data"]
         assert g_no_lin["lineage_collected"] is False

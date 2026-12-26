@@ -2,34 +2,43 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, load_only
 
 from semantica_agent.config import Settings
+from semantica_agent.core.envelope import project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import (
+    begin_read_snapshot,
+    begin_sqlite_write,
+    database_session,
+)
 from semantica_agent.modules.credentials.crypto import (
     decrypt_secret,
     encrypt_secret,
     mask_secret,
 )
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.models import IamUser
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
-    _record_audit,
     _utc_now,
+    record_actor_audit,
 )
 from semantica_agent.modules.workspace.models import PersonalEnvVar, PersonalSkill
 from semantica_agent.modules.workspace.packaging import (
     RESERVED_ENV_NAMES,
     RESERVED_ENV_PREFIXES,
+    ParsedSkillPackage,
     build_single_skill_md_entry,
     parse_uploaded_skill_package,
     validate_env_var_key,
@@ -82,10 +91,7 @@ class CreatePersonalSkillInput(BaseModel):
     content: str = Field(min_length=1)
     enabled: bool = True
 
-    @field_validator("name", "description", mode="before")
-    @classmethod
-    def _strip_text(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _normalize = field_validator("name", "description", mode="before")(strip_text)
 
 
 class UpdatePersonalSkillInput(BaseModel):
@@ -95,10 +101,7 @@ class UpdatePersonalSkillInput(BaseModel):
     content: str | None = Field(default=None, min_length=1)
     enabled: bool | None = None
 
-    @field_validator("description", mode="before")
-    @classmethod
-    def _strip_desc(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _normalize = field_validator("description", mode="before")(strip_text)
 
 
 class DeletePersonalSkillData(BaseModel):
@@ -139,10 +142,7 @@ class PersonalEnvVarInputItem(BaseModel):
     value: str | None = None
     secret: bool = False
 
-    @field_validator("key", mode="before")
-    @classmethod
-    def _strip_key(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _normalize = field_validator("key", mode="before")(strip_text)
 
 
 class PutPersonalEnvVarsInput(BaseModel):
@@ -181,29 +181,20 @@ class RuntimeWorkspaceSnapshot(BaseModel):
 
 
 def _skill_to_item(row: PersonalSkill) -> PersonalSkillItem:
-    raw_files = json.loads(row.files_json or "[]")
-    return PersonalSkillItem(
-        skill_id=row.skill_id,
-        name=row.name,
-        description=row.description,
-        skill_md_content=row.skill_md_content,
-        files=[SkillFileEntryModel(**f) for f in raw_files],
-        file_count=int(row.file_count),
-        total_size_bytes=int(row.total_size_bytes),
-        source_type=row.source_type,
-        enabled=bool(row.enabled),
-        version=int(row.version),
-        content_sha256=row.content_sha256,
+    return project_row(
+        PersonalSkillItem,
+        row,
+        files=json.loads(row.files_json or "[]"),
         created_at_utc=_format_utc(row.created_at),
         updated_at_utc=_format_utc(row.updated_at),
     )
 
 
 def _next_available_skill_name(base_name: str, taken: set[str]) -> str:
-    candidate_base = base_name[:58]
     idx = 2
     while True:
-        cand = f"{candidate_base}-v{idx}"
+        suffix = f"-v{idx}"
+        cand = base_name[: min(58, 64 - len(suffix))] + suffix
         if cand not in taken:
             return cand
         idx += 1
@@ -216,7 +207,7 @@ def list_personal_skills(
 ) -> PersonalSkillsListData:
     """List personal skills belonging exclusively to `actor.user.user_id`."""
     require_permission(actor, "personal:workspace")
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         rows = session.scalars(
             select(PersonalSkill)
             .where(PersonalSkill.owner_user_id == actor.user.user_id)
@@ -224,6 +215,109 @@ def list_personal_skills(
         ).all()
         items = [_skill_to_item(r) for r in rows]
         return PersonalSkillsListData(items=items, total=len(items))
+
+
+def _workspace_audit(session, actor, request_id, ts, action, reason, *, target_id=None):
+    record_actor_audit(
+        session,
+        actor,
+        action=action,
+        outcome="success",
+        request_id=request_id,
+        now=ts,
+        reason_code=reason,
+        target_id=target_id,
+    )
+
+
+def _inspect_skill(
+    session: Session, uid: str, name: str, *, overwrite: bool = False
+) -> tuple[PersonalSkill | None, str]:
+    # Preview and rename only need metadata. Probe both indexed names in one round trip.
+    first = _next_available_skill_name(name, set())
+    owned = PersonalSkill.owner_user_id == uid
+    query = (
+        select(PersonalSkill)
+        .options(load_only(PersonalSkill.name, PersonalSkill.version, PersonalSkill.created_at))
+        .where(owned, PersonalSkill.name.in_((name, first)))
+    )
+    if overwrite and not begin_sqlite_write(session):
+        query = query.with_for_update()
+    found = {s.name: s for s in session.scalars(query)}
+    if first in found:
+        taken = set(session.scalars(select(PersonalSkill.name).where(owned)))
+        first = _next_available_skill_name(name, taken)
+    return found.get(name), first
+
+
+def _name_conflict(existing: PersonalSkill, suggested: str, advice: str) -> AppError:
+    return AppError.conflict(
+        "SKILL_NAME_CONFLICT",
+        f"Skill '{existing.name}' already exists; choose {advice}",
+        data={
+            "existing_skill_id": existing.skill_id,
+            "existing_name": existing.name,
+            "existing_version": existing.version,
+            "suggested_rename": suggested,
+        },
+    )
+
+
+def _save_skill(
+    session: Session,
+    actor: SessionData,
+    request_id: str,
+    ts: datetime,
+    package: ParsedSkillPackage,
+    name: str,
+    enabled: bool,
+    existing: PersonalSkill | None = None,
+) -> PersonalSkillItem:
+    if existing is None:
+        row = PersonalSkill(
+            skill_id=f"skl_{uuid4().hex[:14]}",
+            owner_user_id=actor.user.user_id,
+            name=name,
+            version=1,
+            created_at=ts,
+        )
+        session.add(row)
+        action = (
+            "personal_skill_created"
+            if package.source_type == "online"
+            else "personal_skill_uploaded"
+        )
+        reason = f"{row.skill_id}:{name}"
+    else:
+        row = existing
+        row.version += 1
+        action = "personal_skill_overwritten"
+        reason = f"{row.skill_id}:v{row.version}"
+    row.description = package.description
+    row.skill_md_content = package.skill_md_content
+    row.files_json = json.dumps([vars(f) for f in package.files], ensure_ascii=False)
+    row.file_count = len(package.files)
+    row.total_size_bytes = package.total_size_bytes
+    row.source_type = package.source_type
+    row.enabled = enabled
+    row.content_sha256 = package.content_sha256
+    row.updated_at = ts
+    _workspace_audit(session, actor, request_id, ts, action, reason, target_id=row.skill_id)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        if existing is None:
+            winner, suggested = _inspect_skill(session, actor.user.user_id, name)
+            if winner:
+                advice = (
+                    "another name or overwrite"
+                    if package.source_type == "online"
+                    else "overwrite or rename"
+                )
+                raise _name_conflict(winner, suggested, advice) from None
+        raise
+    return _skill_to_item(row)
 
 
 def create_personal_skill(
@@ -237,72 +331,19 @@ def create_personal_skill(
     """Create a new personal Skill online from `SKILL.md` text."""
     require_permission(actor, "personal:workspace")
     name = validate_skill_name(payload.name)
-    if not payload.content.strip():
-        raise AppError(
-            status_code=422,
-            code="SKILL_INVALID_PACKAGE",
-            message="SKILL.md content cannot be empty",
-        )
-    ts = _utc_now(now)
     entries, total_bytes, sha256 = build_single_skill_md_entry(payload.content)
-    description = payload.description or f"Personal skill {name}"
-
-    with create_session_factory(engine)() as session:
-        taken_names = set(
-            session.scalars(
-                select(PersonalSkill.name).where(PersonalSkill.owner_user_id == actor.user.user_id)
-            ).all()
-        )
-        existing = session.scalar(
-            select(PersonalSkill).where(
-                PersonalSkill.owner_user_id == actor.user.user_id,
-                PersonalSkill.name == name,
-            )
-        )
-        if existing is not None:
-            raise AppError(
-                status_code=409,
-                code="SKILL_NAME_CONFLICT",
-                message=f"Skill '{name}' already exists; choose another name or overwrite",
-                data={
-                    "existing_skill_id": existing.skill_id,
-                    "existing_name": existing.name,
-                    "existing_version": int(existing.version),
-                    "suggested_rename": _next_available_skill_name(name, taken_names),
-                },
-            )
-
-        row = PersonalSkill(
-            skill_id=f"skl_{uuid4().hex[:14]}",
-            owner_user_id=actor.user.user_id,
-            name=name,
-            description=description,
-            skill_md_content=payload.content,
-            files_json=json.dumps([asdict(e) for e in entries], ensure_ascii=False),
-            file_count=len(entries),
-            total_size_bytes=total_bytes,
-            source_type="online",
-            enabled=payload.enabled,
-            version=1,
-            content_sha256=sha256,
-            created_at=ts,
-            updated_at=ts,
-        )
-        session.add(row)
-        _record_audit(
-            session,
-            action="personal_skill_created",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{row.skill_id}:{name}",
-        )
-        session.commit()
-        session.refresh(row)
-        return _skill_to_item(row)
+    ts = _utc_now(now)
+    package = ParsedSkillPackage(
+        name=name,
+        description=payload.description or f"Personal skill {name}",
+        skill_md_content=payload.content,
+        files=entries,
+        total_size_bytes=total_bytes,
+        source_type="online",
+        content_sha256=sha256,
+    )
+    with database_session(engine) as session:
+        return _save_skill(session, actor, request_id, ts, package, name, payload.enabled)
 
 
 def upload_personal_skill_package(
@@ -328,27 +369,14 @@ def upload_personal_skill_package(
     )
     ts = _utc_now(now)
 
-    with create_session_factory(engine)() as session:
-        taken_names = set(
-            session.scalars(
-                select(PersonalSkill.name).where(PersonalSkill.owner_user_id == actor.user.user_id)
-            ).all()
-        )
-        existing = session.scalar(
-            select(PersonalSkill).where(
-                PersonalSkill.owner_user_id == actor.user.user_id,
-                PersonalSkill.name == pkg.name,
-            )
-        )
-        suggested = _next_available_skill_name(pkg.name, taken_names)
-        preview = SkillUploadPreviewData(
-            name=pkg.name,
-            description=pkg.description,
-            skill_md_content=pkg.skill_md_content,
-            files=[SkillFileEntryModel(**asdict(f)) for f in pkg.files],
-            total_size_bytes=pkg.total_size_bytes,
-            source_type=pkg.source_type,
-            content_sha256=pkg.content_sha256,
+    with database_session(engine) as session:
+        uid = actor.user.user_id
+        overwrite = not preview_only and conflict_strategy == "overwrite"
+        existing, suggested = _inspect_skill(session, uid, pkg.name, overwrite=overwrite)
+        preview = project_row(
+            SkillUploadPreviewData,
+            pkg,
+            files=[vars(f) for f in pkg.files],
             conflict=existing is not None,
             existing_skill_id=existing.skill_id if existing else None,
             existing_version=int(existing.version) if existing else None,
@@ -357,106 +385,45 @@ def upload_personal_skill_package(
         if preview_only:
             return UploadPersonalSkillData(mode="preview", preview=preview, skill=None)
 
-        files_json = json.dumps([asdict(f) for f in pkg.files], ensure_ascii=False)
-        target_name = pkg.name
+        if existing and conflict_strategy == "error":
+            raise _name_conflict(existing, suggested, "overwrite or rename")
 
-        if existing is not None:
-            if conflict_strategy == "error":
-                raise AppError(
-                    status_code=409,
-                    code="SKILL_NAME_CONFLICT",
-                    message=(f"Skill '{pkg.name}' already exists; choose overwrite or rename"),
+        target = pkg.name
+        if conflict_strategy == "rename" and custom_name:
+            target = validate_skill_name(custom_name)
+            taken, alternative = _inspect_skill(session, uid, target)
+            if taken:
+                raise AppError.conflict(
+                    "SKILL_NAME_CONFLICT",
+                    f"Target skill name '{target}' is already in use",
                     data={
-                        "existing_skill_id": existing.skill_id,
-                        "existing_name": existing.name,
-                        "existing_version": int(existing.version),
-                        "suggested_rename": suggested,
+                        "existing_name": target,
+                        "suggested_rename": alternative,
                     },
                 )
-            if conflict_strategy == "overwrite":
-                existing.description = pkg.description
-                existing.skill_md_content = pkg.skill_md_content
-                existing.files_json = files_json
-                existing.file_count = len(pkg.files)
-                existing.total_size_bytes = pkg.total_size_bytes
-                existing.source_type = pkg.source_type
-                existing.enabled = enabled
-                existing.version = int(existing.version) + 1
-                existing.content_sha256 = pkg.content_sha256
-                existing.updated_at = ts
-                _record_audit(
-                    session,
-                    action="personal_skill_overwritten",
-                    outcome="success",
-                    request_id=request_id,
-                    now=ts,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
-                    reason_code=f"{existing.skill_id}:v{existing.version}",
-                )
-                session.commit()
-                session.refresh(existing)
-                return UploadPersonalSkillData(
-                    mode="saved", preview=preview, skill=_skill_to_item(existing)
-                )
-
-            # conflict_strategy == "rename"
-            target_name = validate_skill_name(custom_name) if custom_name else suggested
-            if target_name in taken_names:
-                raise AppError(
-                    status_code=409,
-                    code="SKILL_NAME_CONFLICT",
-                    message=f"Target skill name '{target_name}' is already in use",
-                    data={
-                        "existing_name": target_name,
-                        "suggested_rename": _next_available_skill_name(target_name, taken_names),
-                    },
-                )
-        elif conflict_strategy == "rename" and custom_name:
-            target_name = validate_skill_name(custom_name)
-            if target_name in taken_names:
-                raise AppError(
-                    status_code=409,
-                    code="SKILL_NAME_CONFLICT",
-                    message=f"Target skill name '{target_name}' is already in use",
-                    data={
-                        "existing_name": target_name,
-                        "suggested_rename": _next_available_skill_name(target_name, taken_names),
-                    },
-                )
-
-        row = PersonalSkill(
-            skill_id=f"skl_{uuid4().hex[:14]}",
-            owner_user_id=actor.user.user_id,
-            name=target_name,
-            description=pkg.description,
-            skill_md_content=pkg.skill_md_content,
-            files_json=files_json,
-            file_count=len(pkg.files),
-            total_size_bytes=pkg.total_size_bytes,
-            source_type=pkg.source_type,
-            enabled=enabled,
-            version=1,
-            content_sha256=pkg.content_sha256,
-            created_at=ts,
-            updated_at=ts,
-        )
-        session.add(row)
-        _record_audit(
+        elif conflict_strategy == "rename" and existing:
+            target = suggested
+        saved = _save_skill(
             session,
-            action="personal_skill_uploaded",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{row.skill_id}:{target_name}",
+            actor,
+            request_id,
+            ts,
+            pkg,
+            target,
+            enabled,
+            existing if overwrite else None,
         )
-        session.commit()
-        session.refresh(row)
-        return UploadPersonalSkillData(mode="saved", preview=preview, skill=_skill_to_item(row))
+        return UploadPersonalSkillData(mode="saved", preview=preview, skill=saved)
+
+
+def _owned_skill(session: Session, uid: str, skill_id: str) -> PersonalSkill:
+    begin_sqlite_write(session)
+    skill = session.scalar(
+        select(PersonalSkill).filter_by(owner_user_id=uid, skill_id=skill_id).with_for_update()
+    )
+    if skill is None:
+        raise AppError.not_found("SKILL_NOT_FOUND", f"Skill '{skill_id}' not found")
+    return skill
 
 
 def update_personal_skill(
@@ -471,30 +438,18 @@ def update_personal_skill(
     """Update a caller-owned Skill's `SKILL.md`, description, or `enabled` state."""
     require_permission(actor, "personal:workspace")
     ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
-        skill = session.get(PersonalSkill, skill_id)
-        if skill is None or skill.owner_user_id != actor.user.user_id:
-            raise AppError(
-                status_code=404,
-                code="SKILL_NOT_FOUND",
-                message=f"Skill '{skill_id}' not found",
-            )
+    with database_session(engine) as session:
+        skill = _owned_skill(session, actor.user.user_id, skill_id)
         if payload.description is not None:
             skill.description = payload.description
         if payload.content is not None:
-            if not payload.content.strip():
-                raise AppError(
-                    status_code=422,
-                    code="SKILL_INVALID_PACKAGE",
-                    message="SKILL.md content cannot be empty",
-                )
+            new_entries, _, _ = build_single_skill_md_entry(payload.content)
             existing_files = [
                 f
                 for f in json.loads(skill.files_json or "[]")
                 if isinstance(f, dict) and f.get("path") != "SKILL.md"
             ]
-            new_entries, _, _ = build_single_skill_md_entry(payload.content)
-            merged_files = [asdict(new_entries[0]), *existing_files]
+            merged_files = [vars(new_entries[0]), *existing_files]
             merged_files.sort(key=lambda item: str(item["path"]))
             skill.skill_md_content = payload.content
             skill.files_json = json.dumps(merged_files, ensure_ascii=False)
@@ -502,31 +457,22 @@ def update_personal_skill(
             skill.total_size_bytes = sum(int(item["size_bytes"]) for item in merged_files)
             skill.version = int(skill.version) + 1
             digest_material = "|".join(f"{item['path']}:{item['sha256']}" for item in merged_files)
-            skill.content_sha256 = hashlib_sha256_str(digest_material)
+            skill.content_sha256 = hashlib.sha256(digest_material.encode()).hexdigest()
         if payload.enabled is not None:
             skill.enabled = payload.enabled
         skill.updated_at = ts
 
-        _record_audit(
+        _workspace_audit(
             session,
-            action="personal_skill_updated",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{skill.skill_id}:enabled={skill.enabled}:v{skill.version}",
+            actor,
+            request_id,
+            ts,
+            "personal_skill_updated",
+            f"{skill.skill_id}:enabled={skill.enabled}:v{skill.version}",
+            target_id=skill.skill_id,
         )
         session.commit()
-        session.refresh(skill)
         return _skill_to_item(skill)
-
-
-def hashlib_sha256_str(text: str) -> str:
-    import hashlib
-
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def delete_personal_skill(
@@ -540,32 +486,32 @@ def delete_personal_skill(
     """Delete a caller-owned personal Skill cleanly."""
     require_permission(actor, "personal:workspace")
     ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
-        skill = session.get(PersonalSkill, skill_id)
-        if skill is None or skill.owner_user_id != actor.user.user_id:
-            raise AppError(
-                status_code=404,
-                code="SKILL_NOT_FOUND",
-                message=f"Skill '{skill_id}' not found",
-            )
+    with database_session(engine) as session:
+        skill = _owned_skill(session, actor.user.user_id, skill_id)
         name = skill.name
         session.delete(skill)
-        _record_audit(
+        _workspace_audit(
             session,
-            action="personal_skill_deleted",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{skill_id}:{name}",
+            actor,
+            request_id,
+            ts,
+            "personal_skill_deleted",
+            f"{skill_id}:{name}",
+            target_id=skill_id,
         )
         session.commit()
         return DeletePersonalSkillData(deleted=True, skill_id=skill_id)
 
 
-def _env_vars_response(rows: list[PersonalEnvVar]) -> PersonalEnvVarsData:
+def _env_rows(session: Session, uid: str):
+    return session.scalars(
+        select(PersonalEnvVar)
+        .where(PersonalEnvVar.owner_user_id == uid)
+        .order_by(PersonalEnvVar.key)
+    )
+
+
+def _env_vars_response(session: Session, uid: str) -> PersonalEnvVarsData:
     items = [
         PersonalEnvVarItem(
             env_var_id=r.env_var_id,
@@ -576,7 +522,7 @@ def _env_vars_response(rows: list[PersonalEnvVar]) -> PersonalEnvVarsData:
             has_value=bool(r.ciphertext_b64) if r.is_secret else (r.plain_value is not None),
             updated_at_utc=_format_utc(r.updated_at),
         )
-        for r in rows
+        for r in _env_rows(session, uid)
     ]
     return PersonalEnvVarsData(
         items=items,
@@ -593,13 +539,8 @@ def list_personal_env_vars(
 ) -> PersonalEnvVarsData:
     """List caller's environment variables (secret values are ALWAYS masked/omitted)."""
     require_permission(actor, "personal:workspace")
-    with create_session_factory(engine)() as session:
-        rows = session.scalars(
-            select(PersonalEnvVar)
-            .where(PersonalEnvVar.owner_user_id == actor.user.user_id)
-            .order_by(PersonalEnvVar.key.asc())
-        ).all()
-        return _env_vars_response(list(rows))
+    with database_session(engine) as session:
+        return _env_vars_response(session, actor.user.user_id)
 
 
 def put_personal_env_vars(
@@ -622,117 +563,71 @@ def put_personal_env_vars(
         key = validate_env_var_key(entry.key)
         upper = key.upper()
         if upper in seen_upper:
-            raise AppError(
-                status_code=422,
-                code="ENV_VAR_DUPLICATE_KEY",
-                message=f"Duplicate environment variable key '{key}'",
+            raise AppError.invalid(
+                "ENV_VAR_DUPLICATE_KEY",
+                f"Duplicate environment variable key '{key}'",
                 data={"key": key},
             )
         seen_upper.add(upper)
         normalized_inputs.append((key, entry.value, bool(entry.secret)))
 
-    with create_session_factory(engine)() as session:
-        existing_rows = session.scalars(
-            select(PersonalEnvVar).where(PersonalEnvVar.owner_user_id == actor.user.user_id)
-        ).all()
-        existing_by_key = {r.key: r for r in existing_rows}
-
-        staged: list[PersonalEnvVar] = []
+    with database_session(engine) as session:
+        uid = actor.user.user_id
+        # PUT replaces the whole set. Even an empty set needs a stable lock target.
+        if not begin_sqlite_write(session):
+            session.scalar(select(IamUser.user_id).where(IamUser.user_id == uid).with_for_update())
+        by_key = {r.key: r for r in _env_rows(session, uid)}
         for key, raw_val, is_secret in normalized_inputs:
+            row = by_key.pop(key, None)
+            if is_secret and not raw_val:
+                if not (
+                    row
+                    and row.is_secret
+                    and row.key_version
+                    and row.nonce_b64
+                    and row.ciphertext_b64
+                ):
+                    raise AppError.invalid(
+                        "ENV_VAR_VALUE_REQUIRED",
+                        f"Secret variable '{key}' requires an initial non-empty value",
+                        data={"key": key},
+                    )
+                row.updated_at = ts
+                continue
+            if row is None:
+                row = PersonalEnvVar(
+                    env_var_id=f"env_{uuid4().hex[:14]}", owner_user_id=uid, key=key, created_at=ts
+                )
+                session.add(row)
+            row.is_secret = is_secret
+            row.updated_at = ts
             if is_secret:
-                if raw_val is not None and raw_val != "":
-                    key_ver, nonce_b64, cipher_b64 = encrypt_secret(
-                        raw_val,
-                        settings=settings,
-                        owner_type="user",
-                        owner_id=actor.user.user_id,
-                        purpose=f"personal_env:{key}",
-                    )
-                    masked = mask_secret(raw_val)
-                else:
-                    prev = existing_by_key.get(key)
-                    if (
-                        prev is None
-                        or not prev.is_secret
-                        or not prev.key_version
-                        or not prev.nonce_b64
-                        or not prev.ciphertext_b64
-                    ):
-                        raise AppError(
-                            status_code=422,
-                            code="ENV_VAR_VALUE_REQUIRED",
-                            message=f"Secret variable '{key}' requires an initial non-empty value",
-                            data={"key": key},
-                        )
-                    key_ver = prev.key_version
-                    nonce_b64 = prev.nonce_b64
-                    cipher_b64 = prev.ciphertext_b64
-                    masked = prev.masked_value
-                staged.append(
-                    PersonalEnvVar(
-                        env_var_id=existing_by_key[key].env_var_id
-                        if key in existing_by_key
-                        else f"env_{uuid4().hex[:14]}",
-                        owner_user_id=actor.user.user_id,
-                        key=key,
-                        is_secret=True,
-                        plain_value=None,
-                        masked_value=masked,
-                        key_version=key_ver,
-                        nonce_b64=nonce_b64,
-                        ciphertext_b64=cipher_b64,
-                        created_at=existing_by_key[key].created_at
-                        if key in existing_by_key
-                        else ts,
-                        updated_at=ts,
-                    )
+                row.plain_value = None
+                row.key_version, row.nonce_b64, row.ciphertext_b64 = encrypt_secret(
+                    raw_val,
+                    settings=settings,
+                    owner_type="user",
+                    owner_id=uid,
+                    purpose=f"personal_env:{key}",
                 )
+                row.masked_value = mask_secret(raw_val)
             else:
-                staged.append(
-                    PersonalEnvVar(
-                        env_var_id=existing_by_key[key].env_var_id
-                        if key in existing_by_key
-                        else f"env_{uuid4().hex[:14]}",
-                        owner_user_id=actor.user.user_id,
-                        key=key,
-                        is_secret=False,
-                        plain_value=raw_val or "",
-                        masked_value=None,
-                        key_version=None,
-                        nonce_b64=None,
-                        ciphertext_b64=None,
-                        created_at=existing_by_key[key].created_at
-                        if key in existing_by_key
-                        else ts,
-                        updated_at=ts,
-                    )
-                )
-
-        for row in existing_rows:
+                row.plain_value = raw_val or ""
+                row.masked_value = row.key_version = row.nonce_b64 = row.ciphertext_b64 = None
+        for row in by_key.values():
             session.delete(row)
-        session.flush()
-        for new_row in staged:
-            session.add(new_row)
-
-        _record_audit(
+        _workspace_audit(
             session,
-            action="personal_env_vars_updated",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{len(staged)}_vars",
+            actor,
+            request_id,
+            ts,
+            "personal_env_vars_updated",
+            f"{len(normalized_inputs)}_vars",
         )
+        session.flush()
+        result = _env_vars_response(session, uid)
         session.commit()
-
-        saved_rows = session.scalars(
-            select(PersonalEnvVar)
-            .where(PersonalEnvVar.owner_user_id == actor.user.user_id)
-            .order_by(PersonalEnvVar.key.asc())
-        ).all()
-        return _env_vars_response(list(saved_rows))
+        return result
 
 
 def get_user_workspace_runtime_snapshot(
@@ -742,7 +637,8 @@ def get_user_workspace_runtime_snapshot(
     user_id: str,
 ) -> RuntimeWorkspaceSnapshot:
     """Resolve enabled Skills and decrypted env vars for a specific user sandbox session."""
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
+        begin_read_snapshot(session)
         skills = session.scalars(
             select(PersonalSkill)
             .where(
@@ -751,14 +647,8 @@ def get_user_workspace_runtime_snapshot(
             )
             .order_by(PersonalSkill.name.asc())
         ).all()
-        env_rows = session.scalars(
-            select(PersonalEnvVar)
-            .where(PersonalEnvVar.owner_user_id == user_id)
-            .order_by(PersonalEnvVar.key.asc())
-        ).all()
-
         resolved_env: dict[str, str] = {}
-        for row in env_rows:
+        for row in _env_rows(session, user_id):
             if row.is_secret:
                 if not row.key_version or not row.nonce_b64 or not row.ciphertext_b64:
                     continue

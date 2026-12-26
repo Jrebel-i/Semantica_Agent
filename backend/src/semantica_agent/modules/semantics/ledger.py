@@ -9,7 +9,8 @@ from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import read_snapshot
+from semantica_agent.modules.builds.impacts import commit_blocks, impact_snapshot
 from semantica_agent.modules.distillation.models import DistillationRevision
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
@@ -17,6 +18,8 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
+from .baselines import current_files as _current_files
+from .baselines import load_documents, parse_file
 from .dependencies import impact_refs, link_dependencies
 from .join_proofs import approved_proof, report_for, scope
 from .mapping_types import MappingAsset, MappingChange, MappingLedger, MappingPreview, build_assets
@@ -27,18 +30,7 @@ from .validator import load_zone_c, validate_zone_c_document
 
 
 def _not_found():
-    return AppError(status_code=404, code="MAPPING_NOT_FOUND", message="未找到该版本的映射资产")
-
-
-def _current_files(session: Session, project_id: str) -> dict[str, ZoneCFile]:
-    return {
-        row.file_path: row
-        for row in session.scalars(
-            select(ZoneCFile)
-            .where(ZoneCFile.project_id == project_id)
-            .order_by(ZoneCFile.file_path)
-        )
-    }
+    return AppError.not_found("MAPPING_NOT_FOUND", "未找到该版本的映射资产")
 
 
 def _review_baselines(
@@ -182,10 +174,7 @@ def analyze(
 def require_promotions(session, project, files, batch_id, impact):
     if not (promotions := impact.get("promotions")):
         return
-    docs = {
-        p: load_zone_c(p, row.yaml_content)
-        for p, row in _current_files(session, project.project_id).items()
-    }
+    docs = load_documents(_current_files(session, project.project_id).values())
     for f in files:
         path = f["file_path"]
         if f["operation"] == "delete":
@@ -203,11 +192,7 @@ def require_promotions(session, project, files, batch_id, impact):
     )
     for ref in promotions:
         if not items[ref].sql_eligible:
-            raise AppError(
-                status_code=409,
-                code="PROMOTION_UNVERIFIED",
-                message=f"{ref} 转正缺少 B1 物理或映射证明",
-            )
+            raise AppError.conflict("PROMOTION_UNVERIFIED", f"{ref} 转正缺少 B1 物理或映射证明")
 
 
 def read_ledger(
@@ -221,12 +206,10 @@ def read_ledger(
     git_root: Path | None,
 ) -> MappingLedger:
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine).begin() as session:
+    with impact_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         if project.project_type != "warehouse":
-            raise AppError(
-                status_code=422, code="PROJECT_NO_WAREHOUSE_ZONE", message="纯知识项目没有物理映射"
-            )
+            raise AppError.invalid("PROJECT_NO_WAREHOUSE_ZONE", "纯知识项目没有物理映射")
         head = project.git_head or "empty_tree"
         target = commit_sha or head
         latest = _resolve_target_succeeded_batch(session, project_id, None)
@@ -234,7 +217,7 @@ def read_ledger(
             _resolve_target_succeeded_batch(session, project_id, batch_id) if batch_id else latest
         )
         if target == head:
-            raw = {k: v.yaml_content for k, v in _current_files(session, project_id).items()}
+            docs = load_documents(_current_files(session, project_id).values())
         else:
             known = session.scalar(
                 select(ZoneCCommit.commit_sha).where(
@@ -244,12 +227,11 @@ def read_ledger(
             if not known:
                 raise _not_found()
             raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(known)
-        docs = {path: load_zone_c(path, text) for path, text in raw.items()}
+            docs = {path: parse_file(project_id, path, text) for path, text in raw.items()}
         version = batch.batch_id if batch else None
         items = analyze(
             session, project, docs, version, current_tree=target == head and batch == latest
         )
-        from ..builds.impacts import commit_blocks
         from ..builds.visibility import clean_links
 
         _, blocked, hidden = commit_blocks(session, project_id, target, items)
@@ -290,31 +272,27 @@ def require_mapping_versions(
     session: Session, project: Project, batch_id: str | None, commit_sha: str | None
 ) -> None:
     if project.project_type != "warehouse":
-        raise AppError(
-            status_code=422, code="PROJECT_NO_WAREHOUSE_ZONE", message="纯知识项目没有物理映射"
-        )
+        raise AppError.invalid("PROJECT_NO_WAREHOUSE_ZONE", "纯知识项目没有物理映射")
     batch = _resolve_target_succeeded_batch(session, project.project_id, None)
     if not batch or batch.batch_id != batch_id or (project.git_head or "empty_tree") != commit_sha:
-        raise AppError(
-            status_code=409,
-            code="MAPPING_VERSION_STALE",
-            message="映射版本或 B1 快照已变化，请刷新后重新核对",
+        raise AppError.conflict(
+            "MAPPING_VERSION_STALE", "映射版本或 B1 快照已变化，请刷新后重新核对"
         )
 
 
 def _invalid(message: str) -> AppError:
-    return AppError(status_code=422, code="MAPPING_INVALID_CHANGE", message=message)
+    return AppError.invalid("MAPPING_INVALID_CHANGE", message)
 
 
 def preview_change(
     engine: Engine, project_id: str, change: MappingChange, *, actor: SessionData
 ) -> MappingPreview:
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
         require_mapping_versions(session, project, change.batch_id, change.commit_sha)
         files = _current_files(session, project_id)
-        docs = {k: load_zone_c(k, v.yaml_content) for k, v in files.items()}
+        docs = load_documents(files.values())
         assets = analyze(session, project, docs, change.batch_id, include_yaml=False)
         field = assets.get(f"field:{change.dataset}.{change.field}")
         if not field:
@@ -353,9 +331,7 @@ def preview_change(
         )
         if not validation.valid or validation.normalized_yaml is None:
             issue = validation.issues[0]
-            raise AppError(
-                status_code=422, code=issue.code, message=f"{issue.path} · {issue.message}"
-            )
+            raise AppError.invalid(issue.code, f"{issue.path} · {issue.message}")
         proposed = analyze(
             session, project, {**docs, path: doc}, change.batch_id, include_yaml=False
         )
@@ -411,10 +387,8 @@ def _append_binding(mapping, concept, binding):
             and existing["fields"][0].split(".")[0] == fields[0].split(".")[0]
             and existing.get("role_alias", "default") == binding.get("role_alias", "default")
         ):
-            raise AppError(
-                status_code=422,
-                code="SEMANTIC_DUPLICATE_BINDING",
-                message="同一概念、数据集和角色只能绑定一次",
+            raise AppError.invalid(
+                "SEMANTIC_DUPLICATE_BINDING", "同一概念、数据集和角色只能绑定一次"
             )
     if len(fields) == 1:
         target = dict(expression=fields[0])
@@ -448,10 +422,7 @@ def validate_ledger_draft(
     session: Session, project: Project, batch_id: str, path: str, doc: dict[str, Any]
 ) -> None:
     """Recheck a single ledger edit against the frozen source, including unchanged metrics."""
-    docs = {
-        k: load_zone_c(k, v.yaml_content)
-        for k, v in _current_files(session, project.project_id).items()
-    }
+    docs = load_documents(_current_files(session, project.project_id).values())
     if path not in docs or not path.startswith(("semantic_models/", "mappings/")):
         raise _invalid("映射台账仅支持修改现有映射文件")
     before = analyze(session, project, docs, batch_id, include_yaml=False)

@@ -611,10 +611,9 @@ def test_gateway_allows_slow_reply_and_distinguishes_truncation(monkeypatch):
     assert 49 < observed[0] < 120
 
 
-def test_pre_contract_plan_can_resume_only_its_original_prompt():
+def _frozen_navigation_settings():
     from types import SimpleNamespace
 
-    from semantica_agent.modules.documents import batches
     from semantica_agent.request_budget import ModelBudget
 
     names = ("g", "v")
@@ -626,6 +625,13 @@ def test_pre_contract_plan_can_resume_only_its_original_prompt():
         zone_a_max_batch_bytes=None,
         zone_a_disable_thinking_models=(),
     )
+    return names, budget, settings
+
+
+def test_pre_contract_plan_can_resume_only_its_original_prompt():
+    from semantica_agent.modules.documents import batches
+
+    names, budget, settings = _frozen_navigation_settings()
     args = (
         [dict(line_no=1, text="标题", section_id="s")],
         [dict(title="标题", start_line=1, level=1)],
@@ -651,15 +657,7 @@ def test_frozen_guided_navigation_plan_replays_pre_phase_three_prompt():
     from semantica_agent.modules.documents import batches, notices, references, review
     from semantica_agent.request_budget import ModelBudget
 
-    names = ("g", "v")
-    budget = ModelBudget(window=16000, output=1024, margin=512)
-    settings = SimpleNamespace(
-        platform_model_budgets=dict.fromkeys(names, budget),
-        zone_a_model_budgets={},
-        zone_a_navigation_context=False,
-        zone_a_max_batch_bytes=None,
-        zone_a_disable_thinking_models=(),
-    )
+    names, _, settings = _frozen_navigation_settings()
     lines = [dict(line_no=1, text="标题", section_id="s")]
     args = (lines, [dict(title="标题", start_line=1, level=1)], "v", "sha", "url")
     source = dict(review_notices=[dict(code="NAVIGATION_PREVIEW", start_line=1)])
@@ -1601,10 +1599,8 @@ def test_review_request_supplies_physical_scope_and_incremental_feedback(kb, mon
     assert "${period}" not in generate + verify
 
 
-def test_other_piece_column_is_context_only_for_literal_mentions():
-    from semantica_agent.modules.documents import batches
-
-    fact = dict(
+def _column_fact():
+    return dict(
         reason="column_exists",
         line=1,
         table="hive.air_dw.orders",
@@ -1612,6 +1608,12 @@ def test_other_piece_column_is_context_only_for_literal_mentions():
         batch="test-batch",
         proof=1,
     )
+
+
+def test_other_piece_column_is_context_only_for_literal_mentions():
+    from semantica_agent.modules.documents import batches
+
+    fact = _column_fact()
     source = dict(reference_checks=[fact], review_protocol="physical-scope-v1")
     piece = batches.Piece([dict(line_no=7, text="SUM(net_amt)")], [])
     payload = piece.payload(source)
@@ -1632,14 +1634,7 @@ def test_frozen_review_identity_includes_cross_piece_guidance(monkeypatch):
     from semantica_agent.modules.documents import batches, review
     from semantica_agent.request_budget import ModelBudget
 
-    fact = dict(
-        reason="column_exists",
-        line=1,
-        table="hive.air_dw.orders",
-        column="net_amt",
-        batch="test-batch",
-        proof=1,
-    )
+    fact = _column_fact()
     source = dict(
         review_protocol="physical-scope-v1",
         review_guidance={"generate": "g", "verify": "v"},
@@ -1867,6 +1862,30 @@ def test_sql_literal_comparison_is_not_a_parameter_marker():
     }
 
 
+def _shorthand_fact(*, line=3, expression_line=2, field="net_amt"):
+    return dict(
+        reason="aggregate_shorthand",
+        proof=1,
+        line=line,
+        shorthand_line=line,
+        expression_line=expression_line,
+        heading_line=1,
+        function="SUM",
+        field=field,
+        expression=f"SUM({field})",
+    )
+
+
+def _verified_reference(term, **options):
+    return dict(
+        **options,
+        verified_mentions=[{"normalized_term": term}],
+        confirmed_proofs=[1],
+        verification_diffs=[],
+        pending_verification_items=[],
+    )
+
+
 @pytest.mark.parametrize(
     "pending",
     [
@@ -1879,27 +1898,9 @@ def test_typed_reconciliation_rejects_non_exact_questions(pending):
     from semantica_agent.modules.documents import batches, references
 
     piece = batches.Piece(_indexed_lines("# Metric\nSUM(net_amt)\nSUM(...)"), [])
-    facts = [
-        dict(
-            reason="aggregate_shorthand",
-            proof=1,
-            line=3,
-            shorthand_line=3,
-            expression_line=2,
-            heading_line=1,
-            function="SUM",
-            field="net_amt",
-            expression="SUM(net_amt)",
-        )
-    ]
+    facts = [_shorthand_fact()]
     gen = dict(pending_verification_items=[pending])
-    verified = dict(
-        status="ok",
-        verified_mentions=[{"normalized_term": "metric"}],
-        confirmed_proofs=[1],
-        verification_diffs=[],
-        pending_verification_items=[],
-    )
+    verified = _verified_reference("metric", status="ok")
     result = references.reconcile(piece, gen, verified, facts)
     assert result["pending_verification_items"] == [pending]
     valid_gen = dict(pending_verification_items=[dict(reason="aggregate_shorthand", proof=1)])
@@ -1926,17 +1927,7 @@ def test_typed_reconciliation_rejects_non_exact_questions(pending):
             field="x y",
             expression="anything",
         ),
-        dict(
-            reason="aggregate_shorthand",
-            proof=1,
-            line=3,
-            shorthand_line=3,
-            expression_line=2,
-            heading_line=1,
-            function="SUM",
-            field="other_amt",
-            expression="SUM(other_amt)",
-        ),
+        _shorthand_fact(field="other_amt"),
     ):
         assert (
             references.reconcile(piece, valid_gen, verified, [bad_fact])[
@@ -1945,19 +1936,7 @@ def test_typed_reconciliation_rejects_non_exact_questions(pending):
             == valid_gen["pending_verification_items"]
         )
     reversed_piece = batches.Piece(_indexed_lines("# Metric\nSUM(...)\nSUM(net_amt)"), [])
-    reversed_fact = [
-        dict(
-            reason="aggregate_shorthand",
-            proof=1,
-            line=2,
-            shorthand_line=2,
-            expression_line=3,
-            heading_line=1,
-            function="SUM",
-            field="net_amt",
-            expression="SUM(net_amt)",
-        )
-    ]
+    reversed_fact = [_shorthand_fact(line=2, expression_line=3)]
     assert (
         references.reconcile(reversed_piece, valid_gen, verified, reversed_fact)[
             "pending_verification_items"
@@ -1968,19 +1947,7 @@ def test_typed_reconciliation_rejects_non_exact_questions(pending):
         [dict(line_no=20, text="- 聚合: `SUM(...)`", section_id="s")],
         [dict(line_no=1, text="# Metric", section_id="s")],
     )
-    cross_fact = [
-        dict(
-            reason="aggregate_shorthand",
-            proof=1,
-            line=20,
-            shorthand_line=20,
-            expression_line=5,
-            heading_line=1,
-            function="SUM",
-            field="net_amt",
-            expression="SUM(net_amt)",
-        )
-    ]
+    cross_fact = [_shorthand_fact(line=20, expression_line=5)]
     assert (
         references.reconcile(window2, valid_gen, verified, cross_fact)["pending_verification_items"]
         == []
@@ -1992,13 +1959,7 @@ def test_distribution_reconciliation_requires_the_whole_table_window():
 
     facts = [dict(reason="observed_distribution", proof=1, line=2, end_line=4)]
     gen = dict(pending_verification_items=[dict(reason="observed_distribution", proof=1)])
-    verified = dict(
-        status="ok",
-        verified_mentions=[{"normalized_term": "distribution"}],
-        confirmed_proofs=[1],
-        verification_diffs=[],
-        pending_verification_items=[],
-    )
+    verified = _verified_reference("distribution", status="ok")
     partial = batches.Piece(_indexed_lines("title\n| status | frequency |\n|---|---|"), [])
     full = batches.Piece(_indexed_lines("title\n| status | frequency |\n|---|---|\n| ok | 4 |"), [])
     assert partial.payload(dict(reference_checks=facts))["reference_checks"] == []
@@ -2011,26 +1972,9 @@ def test_typed_reconciliation_rejects_warning_or_unconfirmed_verifier():
     from semantica_agent.modules.documents import batches, references
 
     piece = batches.Piece(_indexed_lines("# Metric\nSUM(net_amt)\nSUM(...)"), [])
-    facts = [
-        dict(
-            reason="aggregate_shorthand",
-            proof=1,
-            line=3,
-            shorthand_line=3,
-            expression_line=2,
-            heading_line=1,
-            function="SUM",
-            field="net_amt",
-            expression="SUM(net_amt)",
-        )
-    ]
+    facts = [_shorthand_fact()]
     gen = dict(pending_verification_items=[dict(reason="aggregate_shorthand", proof=1)])
-    base = dict(
-        verified_mentions=[{"normalized_term": "metric"}],
-        confirmed_proofs=[1],
-        verification_diffs=[],
-        pending_verification_items=[],
-    )
+    base = _verified_reference("metric")
     for verified in (dict(base, status="warning"), dict(base, status="ok", confirmed_proofs=[])):
         assert references.reconcile(piece, gen, verified, facts)["pending_verification_items"]
 

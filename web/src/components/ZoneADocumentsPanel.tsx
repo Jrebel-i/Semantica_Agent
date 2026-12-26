@@ -1,3 +1,4 @@
+import { FormActions, FormError, TextField } from './ui/FormControls';
 import { ModelRecord } from './MigrationModels';
 import { migrationIssue } from './useMigration';
 import { PageHeader } from './ui/PageHeader';
@@ -20,8 +21,8 @@ import {
   Search,
   Upload,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { RequestGenerationGuard } from '../lib/apiClient';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { reportUnauthorized, RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import {
   confirmZoneAImport,
   createZoneAFolder,
@@ -46,13 +47,14 @@ import { RequestStateView } from './RequestStateView';
 import {
   areAllFoldersExpanded,
   collectAllFolderPaths,
-  collectFolderPathSet,
   defaultExpandedFolders,
   directFolderCount,
   expandPathMap,
   extractCompleteFolderDocs,
   folderNeedsFetch,
+  foldersInOrder,
   groupDocumentsByFolder,
+  documentSelection,
   shouldShowRootPager,
   ZONE_A_TREE_PAGE_SIZE,
 } from './zoneATree';
@@ -89,7 +91,6 @@ function statusTone(status: string): 'green' | 'amber' | 'danger' | 'neutral' {
 interface FolderPageState {
   items: ZoneADocumentListItem[];
   page: number;
-  total: number;
   totalPages: number;
   loading: boolean;
   error?: string;
@@ -100,6 +101,136 @@ interface ZoneADocumentsPanelProps {
   canMigrate?: boolean;
   project: ProjectItem;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+}
+
+interface DocumentBodyProps {
+  lines: ZoneADocumentDetailData['lines'];
+  format: 'markdown' | 'raw';
+  highlight: ZoneADocumentDetailData['highlighted_range'];
+  jump: SourceRange | null;
+  first: RefObject<HTMLDivElement | null>;
+}
+
+// Tree searches and migration progress can change independently of the open version.
+const DocumentBody = memo(function DocumentBody(props: DocumentBodyProps) {
+  const canDefer = props.lines.length >= 128 && typeof ResizeObserver !== 'undefined' &&
+    typeof IntersectionObserver !== 'undefined' && window.CSS?.supports?.('content-visibility', 'auto') &&
+    window.CSS.supports('contain-intrinsic-block-size', 'auto 1px');
+  return canDefer ? <MeasuredDocumentBody {...props} /> : renderDocumentBody(props);
+});
+
+// Only reuse measured heights for this document and selection. Guessing breaks wrapped text.
+function MeasuredDocumentBody(props: DocumentBodyProps) {
+  const { lines, format, highlight, jump } = props;
+  const range = jump ?? highlight;
+  const article = useRef<HTMLElement>(null);
+  const layout = useMemo<{ saved?: { width: number; height: number; rows: number[] } }>(() => ({}), [lines, range]);
+  useLayoutEffect(() => {
+    const root = article.current;
+    const saved = layout.saved;
+    if (!root && !saved) return;
+    const rows = Array.from(root?.querySelectorAll<HTMLElement>('[data-paragraph]') ?? []);
+    let nearby: IntersectionObserver | undefined;
+    const reveal = (row: HTMLElement) => {
+      nearby?.unobserve(row);
+      row.style.contentVisibility = '';
+      row.style.containIntrinsicBlockSize = '';
+    };
+    const restore = () => {
+      observer.disconnect();
+      nearby?.disconnect();
+      if (saved) rows.forEach(reveal);
+    };
+    const invalidate = (event?: Event) => {
+      // During viewport resize the full layout keeps the scroll offset. Suppress
+      // anchoring only while replacing the offscreen placeholders in that layout.
+      const resizing = event?.type === 'resize' && saved ? root : null;
+      if (resizing) resizing.style.overflowAnchor = 'none';
+      delete layout.saved;
+      restore();
+      if (resizing) {
+        resizing.getBoundingClientRect();
+        resizing.style.overflowAnchor = '';
+      }
+    };
+    const observer = new ResizeObserver(([{ contentRect: { width, height } }]) => {
+      if (layout.saved) {
+        if (width !== layout.saved.width || height !== layout.saved.height) invalidate();
+      } else if (width && document.fonts?.status !== 'loading') {
+        const heights = rows.map(row => row.getBoundingClientRect().height);
+        if (heights.every(n => n > 0)) layout.saved = { width, height, rows: heights };
+      }
+    });
+    if (root && rows.length) {
+      if (saved?.rows.length === rows.length) {
+        rows.forEach((row, i) => {
+          row.style.containIntrinsicBlockSize = `auto ${saved.rows[i]}px`;
+          row.style.contentVisibility = 'auto';
+        });
+        // A sidebar toggle changes wrapping without firing a window resize.
+        if (root.getBoundingClientRect().width !== saved.width) return invalidate();
+        // Paint nearby text normally. CSS containment can change font antialiasing.
+        nearby = new IntersectionObserver(entries => {
+          for (const entry of entries) if (entry.isIntersecting) reveal(entry.target as HTMLElement);
+        }, { root: root.closest('main'), rootMargin: '100% 0px' });
+        for (const row of rows) nearby.observe(row);
+        const visible = rows.filter(row => {
+          const { top, bottom } = row.getBoundingClientRect();
+          return (bottom > -innerHeight && top < innerHeight * 2) || row.querySelector('[data-highlighted=true]') !== null;
+        });
+        visible.forEach(reveal);
+      }
+      observer.observe(root);
+    }
+    window.addEventListener('resize', invalidate, { capture: true, once: true });
+    window.addEventListener('beforeprint', invalidate);
+    document.fonts?.addEventListener('loading', invalidate);
+    return () => {
+      window.removeEventListener('resize', invalidate, true);
+      window.removeEventListener('beforeprint', invalidate);
+      document.fonts?.removeEventListener('loading', invalidate);
+      restore();
+    };
+  }, [layout, format]);
+  return renderDocumentBody(props, article);
+}
+
+function renderDocumentBody(
+  { lines, format, highlight, jump, first }: DocumentBodyProps,
+  article?: RefObject<HTMLElement | null>,
+) {
+  const range = jump ?? highlight;
+  if (format === 'markdown') {
+    return <ZoneAMarkdownView articleRef={article} lines={lines} activeRange={range} firstHighlightedRef={first} />;
+  }
+  return (
+    <article
+      data-testid="zone-a-raw-article"
+      className="min-w-0 max-w-[820px] overflow-x-auto rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] py-2 font-mono text-[13px] leading-[1.75]"
+    >
+      {lines.map((ln) => {
+        const hl = range && ln.line_no >= range.start_line && ln.line_no <= range.end_line;
+        return (
+          <div
+            key={ln.line_no}
+            ref={ln.line_no === range?.start_line ? first : null}
+            data-testid={`doc-line-${ln.line_no}`}
+            data-highlighted={hl ? 'true' : 'false'}
+            className={`flex items-start gap-3 px-3 py-0.5 ${hl ? 'bg-[var(--tint)]' : ''}`}
+          >
+            <span className="w-12 shrink-0 select-none text-right text-[11px] text-[var(--muted)]">
+              L{ln.line_no}
+              {ln.page_number ? `·P${ln.page_number}` : ''}
+              {ln.paragraph_index ? `·¶${ln.paragraph_index}` : ''}
+            </span>
+            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[var(--ink)]">
+              <SourceLine text={ln.text} range={hl ? jump : null} />
+            </span>
+          </div>
+        );
+      })}
+    </article>
+  );
 }
 
 export function ZoneADocumentsPanel(props: ZoneADocumentsPanelProps) {
@@ -141,7 +272,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   } | null>(null);
 
   const [documentPaths, setDocumentPaths] = useState<Record<string,string>>({});
-  const selectedDocIds = Object.keys(documentPaths);
+  const selection = useMemo(() => documentSelection(documentPaths), [documentPaths]);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
@@ -175,7 +306,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     return true;
   }
   const pendingKeys = useRef(new Map<string, string>());
-  const migrationProps = { platformAdmin, documentPaths, projectId, documents: selectedDocIds,
+  const migrationProps = { platformAdmin, documentPaths, projectId, documents: selection.ids,
     folder: selectedFolder, onAccessLost: revoke, onUnauthorized, pendingKeys: pendingKeys.current };
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
@@ -234,6 +365,17 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     clearFolderPages();
   }, [clearFolderPages, projectId, statusFilter, searchInput, treeRevision]);
 
+  const fetchTreePage = useCallback(
+    (folderPath: string, page: number, signal: AbortSignal) => fetchZoneATree(projectId, {
+      folderPath,
+      status: statusFilter,
+      search: searchInput,
+      page,
+      pageSize: ZONE_A_TREE_PAGE_SIZE,
+    }, signal),
+    [projectId, searchInput, statusFilter],
+  );
+
   const loadFolderDocs = useCallback(
     async (folderPath: string, targetPage = 1) => {
       let guard = folderGuardsRef.current.get(folderPath);
@@ -242,62 +384,28 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         folderGuardsRef.current.set(folderPath, guard);
       }
       const { generation, signal } = guard.next();
-      setFolderPages((prev) => ({
-        ...prev,
-        [folderPath]: {
-          items: prev[folderPath]?.items ?? [],
-          page: targetPage,
-          total: prev[folderPath]?.total ?? 0,
-          totalPages: prev[folderPath]?.totalPages ?? 1,
-          loading: true,
-        },
-      }));
-      const res = await fetchZoneATree(
-        projectId,
-        {
-          folderPath,
-          status: statusFilter,
-          search: searchInput,
-          page: targetPage,
-          pageSize: ZONE_A_TREE_PAGE_SIZE,
-        },
-        signal,
-      );
+      const store = (entry: FolderPageState) =>
+        setFolderPages(prev => ({ ...prev, [folderPath]: entry }));
+      const emptyPage = { items: [], page: targetPage, totalPages: 1 };
+      store({ ...emptyPage, loading: true });
+      const res = await fetchTreePage(folderPath, targetPage, signal);
       if (!guard.isCurrent(generation) || res.aborted) {
         return;
       }
       if (res.kind === 'forbidden' || res.kind === 'unauthorized') revoke();
-      if (res.kind === 'unauthorized') {
-        onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-        return;
-      }
+      if (reportUnauthorized(res, onUnauthorized)) return;
       if (res.ok && res.data && res.data.project_id === projectId) {
-        const directItems = (res.data.items ?? []).filter((item) => item.folder_path === folderPath);
-        setFolderPages((prev) => ({
-          ...prev,
-          [folderPath]: {
-            items: directItems,
-            page: res.data!.page ?? targetPage,
-            total: res.data!.total ?? directItems.length,
-            totalPages: res.data!.total_pages ?? 1,
-            loading: false,
-          },
-        }));
-        return;
-      }
-      setFolderPages((prev) => ({
-        ...prev,
-        [folderPath]: {
-          items: [],
-          page: targetPage,
-          total: 0,
-          totalPages: 1,
+        store({
+          items: (res.data.items ?? []).filter(item => item.folder_path === folderPath),
+          page: res.data.page ?? targetPage,
+          totalPages: res.data.total_pages ?? 1,
           loading: false,
-          error: res.message || '目录加载失败',
-        },
-      }));
+        });
+      } else {
+        store({ ...emptyPage, loading: false, error: res.message || '目录加载失败' });
+      }
     },
-    [onUnauthorized, projectId, revoke, searchInput, statusFilter],
+    [fetchTreePage, onUnauthorized, projectId, revoke],
   );
 
   const loadTree = useCallback(
@@ -305,26 +413,13 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       const { generation, signal } = treeGuardRef.current.next();
       setTreeLoading(true);
       setTreeError(null);
-      const res = await fetchZoneATree(
-        projectId,
-        {
-          folderPath: selectedFolder,
-          status: statusFilter,
-          search: searchInput,
-          page,
-          pageSize: ZONE_A_TREE_PAGE_SIZE,
-        },
-        signal,
-      );
+      const res = await fetchTreePage(selectedFolder, page, signal);
       if (!treeGuardRef.current.isCurrent(generation) || res.aborted) {
         return;
       }
       setTreeLoading(false);
       if (res.kind === 'forbidden' || res.kind === 'unauthorized') revoke();
-      if (res.kind === 'unauthorized') {
-        onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-        return;
-      }
+      if (reportUnauthorized(res, onUnauthorized)) return;
       if (res.ok && res.data && Array.isArray(res.data.folders) && res.data.project_id === projectId) {
         setTreeData(res.data);
         const totalDocs = res.data.total ?? res.data.status_counts?.all ?? res.data.items.length;
@@ -340,7 +435,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               next[folderPath] = {
                 items: folderItems,
                 page: 1,
-                total: folderItems.length,
                 totalPages: 1,
                 loading: false,
               };
@@ -369,7 +463,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         });
       }
     },
-    [onUnauthorized, page, projectId, revoke, searchInput, selectedFolder, statusFilter],
+    [fetchTreePage, onUnauthorized, page, projectId, revoke, searchInput, selectedFolder, statusFilter],
   );
 
   useEffect(() => {
@@ -417,10 +511,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       }
       setDocLoading(false);
       if (res.kind === 'forbidden' || res.kind === 'unauthorized') revoke();
-      if (res.kind === 'unauthorized') {
-        onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-        return;
-      }
+      if (reportUnauthorized(res, onUnauthorized)) return;
       if (res.ok && res.data && Array.isArray(res.data.lines)) {
         if (
           res.data.doc_id !== docId ||
@@ -462,19 +553,23 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     void loadDocDetail(activeDocId, selectedVersionId, selectedSectionId);
   }, [activeDocId, loadDocDetail, selectedSectionId, selectedVersionId]);
 
-  const handleOpenDocument = (docId: string) => {
-    if (listContainerRef.current) {
-      savedScrollTopRef.current = listContainerRef.current.scrollTop;
-    }
+  function openVersion(docId: string, versionId: string | null) {
     setActiveDocId(docId);
-    setSelectedVersionId(null);
+    setSelectedVersionId(versionId);
     setSelectedSectionId(null);
     setJumpRange(null);
     setReaderTab('original');
     setReaderFormat('auto');
     setMigrationDetailsOpen(false);
-    setTaskActionError(null);
     setMobileReading(true);
+  }
+
+  const handleOpenDocument = (docId: string) => {
+    if (listContainerRef.current) {
+      savedScrollTopRef.current = listContainerRef.current.scrollTop;
+    }
+    openVersion(docId, null);
+    setTaskActionError(null);
   };
 
   const handleJumpToLines = (startLine: number, endLine: number, range?: SourceRange) => {
@@ -486,6 +581,23 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setReaderFormat('raw');
   };
 
+  function renderLineJump(item: Record<string, unknown>, kind: 'notice' | 'pending' | 'diff', index: number) {
+    const start = item.start_line;
+    if (typeof start !== 'number') return null;
+    return (
+      <button
+        type="button"
+        data-testid={kind === 'notice' ? undefined : `btn-jump-${kind}-${index}`}
+        onClick={() => handleJumpToLines(start, kind === 'notice' ? start : Number(item.end_line ?? start))}
+        className={kind === 'diff'
+          ? 'shrink-0 rounded border border-[var(--line)] bg-[var(--sheet)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--hover)]'
+          : 'shrink-0 rounded border border-[var(--line)] px-2 py-0.5 text-[11px]'}
+      >
+        {kind === 'diff' ? '跳转原文' : '定位原文'} L{start}
+      </button>
+    );
+  }
+
   // A completed write can affect the active list even after its reader has changed.
   const currentAction = (generation: number, succeeded: boolean) => {
     const current = actionGuardRef.current.isCurrent(generation);
@@ -493,22 +605,37 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     return current;
   };
 
-  const handleToggleFlag = async (field: 'is_deprecated' | 'is_frozen') => {
-    if (!docDetail || isArchived) return;
+  function beginAction() {
     const { generation } = actionGuardRef.current.next();
     setTaskActionPending(true);
     setTaskActionError(null);
+    return generation;
+  }
+
+  function finishAction(generation: number, res: ApiResult<unknown>) {
+    if (!currentAction(generation, res.ok)) return false;
+    setTaskActionPending(false);
+    if (reportUnauthorized(res, onUnauthorized)) return false;
+    if (res.kind === 'forbidden') {
+      revoke();
+      return false;
+    }
+    return true;
+  }
+
+  function refreshDocument(detail: ZoneADocumentDetailData) {
+    refreshTree();
+    return loadDocDetail(detail.doc_id, detail.active_version.version_id, selectedSectionId);
+  }
+
+  const handleToggleFlag = async (field: 'is_deprecated' | 'is_frozen') => {
+    if (!docDetail || isArchived) return;
+    const generation = beginAction();
     const nextVal = field === 'is_deprecated' ? !docDetail.is_deprecated : !docDetail.is_frozen;
     const res = await updateZoneADocumentFlags(projectId, docDetail.doc_id, {
       [field]: nextVal,
     });
-    if (!currentAction(generation, res.ok)) return;
-    setTaskActionPending(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (res.kind === 'forbidden') return revoke();
+    if (!finishAction(generation, res)) return;
     if (!res.ok) {
       setTaskActionError('状态更新失败，请刷新后重试。');
       return;
@@ -520,8 +647,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         return next;
       });
     }
-    refreshTree();
-    await loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId);
+    await refreshDocument(docDetail);
   };
 
   const task = docDetail?.latest_task;
@@ -587,24 +713,15 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     if (!docDetail || !task || isArchived || taskActionPending) return;
     if ((restaging || staged) && docDetail.is_deprecated) return;
     if (operation === 'confirm' && !manifest) return;
-    const { generation } = actionGuardRef.current.next();
-    setTaskActionPending(true);
-    setTaskActionError(null);
+    const generation = beginAction();
     const res = operation === 'run'
       ? await runZoneAMigrationTask(projectId, task.task_id)
       : await confirmZoneAImport(projectId, task.task_id, manifest!);
-    if (!currentAction(generation, res.ok)) return;
-    setTaskActionPending(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (res.kind === 'forbidden') return revoke();
+    if (!finishAction(generation, res)) return;
     if (!res.ok) {
       setTaskActionError(migrationIssue(res.code) || '单篇核验或导入失败，请核对原文版本与任务进度。');
     }
-    refreshTree();
-    await loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId);
+    await refreshDocument(docDetail);
   };
 
   const handleRetryMigration = async () => {
@@ -612,9 +729,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     if (uncertain && !window.confirm(
       `请核对后台模型网关记录（${task?.outstanding_call_id}），确认调用已停止且没有可恢复的结果。重复调用可能产生费用。已核对并重试？`
     )) return;
-    const { generation } = actionGuardRef.current.next();
-    setTaskActionPending(true);
-    setTaskActionError(null);
+    const generation = beginAction();
     const retryRes = await retryZoneAMigrationTask(
       projectId, docDetail.latest_task.task_id, docDetail.latest_task.outstanding_call_id ?? undefined,
     );
@@ -642,8 +757,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     if (!runRes.ok) {
       setTaskActionError(migrationIssue(runRes.code) || '核验失败，请核对分片进度。');
     }
-    refreshTree();
-    await loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId);
+    await refreshDocument(docDetail);
   };
 
   const handleMobileBackToList = () => {
@@ -658,6 +772,20 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     }
   }, [mobileReading]);
 
+  function acceptSubmission<T>(
+    res: ApiResult<T>,
+    close: (open: boolean) => void,
+    showError: (message: string) => void,
+  ): res is ApiResult<T> & { data: T } {
+    if (res.kind === 'forbidden') revoke();
+    else if (res.kind === 'unauthorized') {
+      close(false);
+      reportUnauthorized(res, onUnauthorized);
+    } else if (res.ok && res.data) return true;
+    else showError(`${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`);
+    return false;
+  }
+
   const handleCreateFolderSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!newFolderInput.trim()) {
@@ -668,18 +796,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setFolderModalError(null);
     const res = await createZoneAFolder(projectId, newFolderInput);
     setFolderSubmitting(false);
-    if (res.kind === 'forbidden') return revoke();
-    if (res.kind === 'unauthorized') {
-      setFolderModalOpen(false);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setFolderModalError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
-      return;
-    }
+    if (!acceptSubmission(res, setFolderModalOpen, setFolderModalError)) return;
     const createdPath = res.data.path;
     setFolderModalOpen(false);
     setNewFolderInput('');
@@ -699,18 +816,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setUploadError(null);
     const res = await uploadZoneADocuments(projectId, pickedFiles, uploadFolderInput);
     setUploadSubmitting(false);
-    if (res.kind === 'forbidden') return revoke();
-    if (res.kind === 'unauthorized') {
-      setUploadModalOpen(false);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setUploadError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
-      return;
-    }
+    if (!acceptSubmission(res, setUploadModalOpen, setUploadError)) return;
     setUploadResult(res.data);
     setSelectedFolder(res.data.folder_path);
     setPage(1);
@@ -724,14 +830,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     );
     if (firstDoc?.doc_id) {
       opener.current = null;
-      setMobileReading(true);
-      setActiveDocId(firstDoc.doc_id);
-      setSelectedVersionId(firstDoc.version_id ?? null);
-      setJumpRange(null);
-      setReaderTab('original');
-      setReaderFormat('auto');
-      setMigrationDetailsOpen(false);
-      setSelectedSectionId(null);
+      openVersion(firstDoc.doc_id, firstDoc.version_id ?? null);
     }
   };
 
@@ -743,35 +842,38 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const folders = useMemo(() => treeData?.folders ?? [], [treeData]);
   const isFiltering = Boolean(searchInput.trim() || statusFilter !== 'ALL');
   const effectiveTotal = treeData?.total ?? items.length;
-  const knownFolderPaths = useMemo(() => collectFolderPathSet(folders), [folders]);
+  const foldersByPath = useMemo(() => {
+    const index = new Map<string, ZoneAFolderNode>();
+    for (const node of foldersInOrder(folders)) {
+      if (!index.has(node.path)) index.set(node.path, node);
+    }
+    return index;
+  }, [folders]);
   const { byFolder: treeItemsByFolder, rootItems } = useMemo(
-    () => groupDocumentsByFolder(items, knownFolderPaths),
-    [items, knownFolderPaths],
+    () => groupDocumentsByFolder(items, foldersByPath),
+    [items, foldersByPath],
   );
   const allFoldersExpanded = useMemo(
     () => areAllFoldersExpanded(folders, expandedFolders),
     [folders, expandedFolders],
   );
 
+  const needsPage = useCallback((node: ZoneAFolderNode) =>
+    folderNeedsFetch(node, {
+      selectedFolder,
+      total: effectiveTotal,
+      loadedCount: items.length,
+      useMatching: isFiltering,
+      cached: Object.prototype.hasOwnProperty.call(folderPages, node.path),
+    }), [selectedFolder, effectiveTotal, items.length, isFiltering, folderPages]);
+
   // Auto-load direct files for expanded folders that are outside the current paginated items window.
   useEffect(() => {
     if (!treeData || treeLoading) return;
     const needed: ZoneAFolderNode[] = [];
-    const walk = (node: ZoneAFolderNode) => {
-      if (!expandedFolders[node.path]) return;
-      const needs = folderNeedsFetch(node, {
-        selectedFolder,
-        total: effectiveTotal,
-        loadedCount: items.length,
-        useMatching: isFiltering,
-        cached: Object.prototype.hasOwnProperty.call(folderPages, node.path),
-      });
-      if (needs) needed.push(node);
-      for (const child of node.children ?? []) {
-        walk(child);
-      }
-    };
-    for (const node of folders) walk(node);
+    for (const node of foldersInOrder(folders, expandedFolders)) {
+      if (needsPage(node)) needed.push(node);
+    }
     if (!needed.length) return;
     const autoTargets =
       needed.length <= 3
@@ -782,12 +884,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     }
   }, [
     docDetail?.folder_path,
-    effectiveTotal,
     expandedFolders,
-    folderPages,
     folders,
-    isFiltering,
-    items.length,
+    needsPage,
     loadFolderDocs,
     selectedFolder,
     treeData,
@@ -804,7 +903,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
 
   const renderDocRow = (item: ZoneADocumentListItem, showFolderHint = false) => {
     const path = item.folder_path ? `${item.folder_path}/${item.filename}` : item.filename;
-    const checked = selectedDocIds.includes(item.doc_id);
+    const checked = selection.includes(item.doc_id);
     const isActive = activeDocId === item.doc_id;
     return (
       <div
@@ -910,6 +1009,39 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     );
   };
 
+  function renderPager(current: number, pages: number, folder?: string) {
+    const inline = folder !== undefined;
+    const primary = !inline || folder === selectedFolder;
+    const button = inline
+      ? 'inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--hover)] disabled:opacity-40'
+      : 'inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 disabled:opacity-40';
+    const icon = inline ? 'h-3 w-3' : 'h-3.5 w-3.5';
+    function turn(step: -1 | 1) {
+      const next = (p: number) => step < 0 ? Math.max(1, p - 1) : p + 1;
+      if (primary) setPage(next);
+      else void loadFolderDocs(folder, next(current));
+    }
+    return (
+      <div className={inline
+        ? 'flex items-center justify-between px-2 py-1.5 text-[11px] text-[var(--muted)]'
+        : 'flex items-center justify-between border-t border-[var(--line)] pt-2 text-[12px]'}>
+        <button type="button" className={button} disabled={current <= 1}
+          data-testid={primary ? 'btn-zone-a-prev' : undefined} onClick={() => turn(-1)}>
+          <ChevronLeft className={icon} />
+          <span>上一页</span>
+        </button>
+        <span data-testid={primary ? 'zone-a-page-indicator' : undefined} className={inline ? 'tabular-nums' : 'font-mono'}>
+          {current} / {pages}
+        </span>
+        <button type="button" className={button} disabled={current >= pages}
+          data-testid={primary ? 'btn-zone-a-next' : undefined} onClick={() => turn(1)}>
+          <span>下一页</span>
+          <ChevronRight className={icon} />
+        </button>
+      </div>
+    );
+  }
+
   const renderFolderTree = (nodes: ZoneAFolderNode[]) => (
     <div className="space-y-0.5">
       {nodes.map((node) => {
@@ -922,26 +1054,12 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         const childFolders = node.children ?? [];
         const directCount = directFolderCount(node, isFiltering);
         const cachedFolder = folderPages[node.path];
-        const useSelectedTreeItems = isSelected;
-        const folderDocs = useSelectedTreeItems
-          ? (treeItemsByFolder.get(node.path) ?? [])
-          : cachedFolder
-            ? cachedFolder.items
-            : (treeItemsByFolder.get(node.path) ?? []);
-        const needsManualLoad =
-          !useSelectedTreeItems &&
-          !cachedFolder &&
-          folderNeedsFetch(node, {
-            selectedFolder,
-            total: effectiveTotal,
-            loadedCount: items.length,
-            useMatching: isFiltering,
-            cached: false,
-          });
-        const inlineTotalPages = useSelectedTreeItems
-          ? (treeData?.total_pages ?? 1)
-          : (cachedFolder?.totalPages ?? 1);
-        const inlinePage = useSelectedTreeItems ? page : (cachedFolder?.page ?? 1);
+        const folderDocs = !isSelected && cachedFolder
+          ? cachedFolder.items
+          : (treeItemsByFolder.get(node.path) ?? []);
+        const needsManualLoad = !isSelected && !cachedFolder && needsPage(node);
+        const inlineTotalPages = isSelected ? (treeData?.total_pages ?? 1) : (cachedFolder?.totalPages ?? 1);
+        const inlinePage = isSelected ? page : (cachedFolder?.page ?? 1);
         const showInlinePager = childFolders.length === 0 && inlineTotalPages > 1;
         const isEmptyLeaf = !isFiltering && childFolders.length === 0 && directCount === 0 && folderDocs.length === 0;
 
@@ -1028,42 +1146,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                 ) : (
                   <>
                     {folderDocs.map((docItem) => renderDocRow(docItem, false))}
-                    {showInlinePager && (
-                      <div className="flex items-center justify-between px-2 py-1.5 text-[11px] text-[var(--muted)]">
-                        <button
-                          type="button"
-                          disabled={inlinePage <= 1}
-                          data-testid={useSelectedTreeItems ? 'btn-zone-a-prev' : undefined}
-                          onClick={() => {
-                            if (useSelectedTreeItems) setPage((p) => Math.max(1, p - 1));
-                            else void loadFolderDocs(node.path, Math.max(1, inlinePage - 1));
-                          }}
-                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--hover)] disabled:opacity-40"
-                        >
-                          <ChevronLeft className="h-3 w-3" />
-                          <span>上一页</span>
-                        </button>
-                        <span
-                          data-testid={useSelectedTreeItems ? 'zone-a-page-indicator' : undefined}
-                          className="tabular-nums"
-                        >
-                          {inlinePage} / {inlineTotalPages}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={inlinePage >= inlineTotalPages}
-                          data-testid={useSelectedTreeItems ? 'btn-zone-a-next' : undefined}
-                          onClick={() => {
-                            if (useSelectedTreeItems) setPage((p) => p + 1);
-                            else void loadFolderDocs(node.path, inlinePage + 1);
-                          }}
-                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--hover)] disabled:opacity-40"
-                        >
-                          <span>下一页</span>
-                          <ChevronRight className="h-3 w-3" />
-                        </button>
-                      </div>
-                    )}
+                    {showInlinePager && renderPager(inlinePage, inlineTotalPages, node.path)}
                     {isEmptyLeaf && (
                       <button
                         type="button"
@@ -1109,25 +1192,11 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       docDetail?.active_version.snapshot_sha256 ||
       docDetail?.active_version.content_sha256,
   );
-  const activeHighlightRange = jumpRange ?? docDetail?.highlighted_range ?? null;
 
   const totalPages = treeData?.total_pages ?? 0;
+  const target = foldersByPath.get(selectedFolder);
   const selectedLeafHasInlinePager = Boolean(
-    selectedFolder &&
-      totalPages > 1 &&
-      expandedFolders[selectedFolder] &&
-      (() => {
-        const findNode = (list: ZoneAFolderNode[]): ZoneAFolderNode | undefined => {
-          for (const n of list) {
-            if (n.path === selectedFolder) return n;
-            const nested = findNode(n.children ?? []);
-            if (nested) return nested;
-          }
-          return undefined;
-        };
-        const target = findNode(folders);
-        return Boolean(target && (target.children?.length ?? 0) === 0);
-      })(),
+    selectedFolder && totalPages > 1 && expandedFolders[selectedFolder] && target && !target.children?.length,
   );
 
   const showRootPager = shouldShowRootPager(folders, {
@@ -1210,12 +1279,12 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
             </select>
           </div>
 
-          {selectedDocIds.length > 0 && (
+          {selection.ids.length > 0 && (
             <div
               data-testid="zone-a-selected-bar"
               className="flex items-center justify-between rounded-lg bg-[var(--tint2)] px-3 py-1.5 text-[12px]"
             >
-              <span>已勾选 {selectedDocIds.length} 篇文档</span>
+              <span>已勾选 {selection.ids.length} 篇文档</span>
               <button
                 type="button"
                 onClick={() => setDocumentPaths({})}
@@ -1302,33 +1371,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               )}
             </div>
 
-            {showRootPager && (
-              <div className="flex items-center justify-between border-t border-[var(--line)] pt-2 text-[12px]">
-                <button
-                  type="button"
-                  disabled={page <= 1}
-                  data-testid="btn-zone-a-prev"
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 disabled:opacity-40"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                  <span>上一页</span>
-                </button>
-                <span data-testid="zone-a-page-indicator" className="font-mono">
-                  {page} / {totalPages}
-                </span>
-                <button
-                  type="button"
-                  disabled={page >= totalPages}
-                  data-testid="btn-zone-a-next"
-                  onClick={() => setPage((p) => p + 1)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 disabled:opacity-40"
-                >
-                  <span>下一页</span>
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
+            {showRootPager && renderPager(page, totalPages)}
           </div>
         </div>
 
@@ -1707,15 +1750,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                         {(docDetail.review_notices ?? []).map((note, index) => (
                           <div key={index} className="flex items-center justify-between gap-2">
                             <span className="break-all">{String(note.message ?? '')}</span>
-                            {typeof note.start_line === 'number' && (
-                              <button
-                                type="button"
-                                className="shrink-0 rounded border border-[var(--line)] px-2 py-0.5 text-[11px]"
-                                onClick={() => handleJumpToLines(Number(note.start_line), Number(note.start_line))}
-                              >
-                                定位原文 L{note.start_line}
-                              </button>
-                            )}
+                            {renderLineJump(note, 'notice', index)}
                           </div>
                         ))}
                       </section>
@@ -1728,21 +1763,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                         {(docDetail.pending_verification_items ?? []).map((pend, idx) => (
                           <div key={idx} className="flex items-center justify-between gap-2">
                             <span>{String(pend.reason ?? '')}</span>
-                            {typeof pend.start_line === 'number' && (
-                              <button
-                                type="button"
-                                data-testid={`btn-jump-pending-${idx}`}
-                                onClick={() =>
-                                  handleJumpToLines(
-                                    Number(pend.start_line),
-                                    Number(pend.end_line ?? pend.start_line),
-                                  )
-                                }
-                                className="shrink-0 rounded border border-[var(--line)] px-2 py-0.5 text-[11px]"
-                              >
-                                定位原文 L{Number(pend.start_line)}
-                              </button>
-                            )}
+                            {renderLineJump(pend, 'pending', idx)}
                           </div>
                         ))}
                       </details>
@@ -1799,21 +1820,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                             </span>
                             : {String(diff.message ?? '')}
                           </div>
-                          {typeof diff.start_line === 'number' && (
-                            <button
-                              type="button"
-                              data-testid={`btn-jump-diff-${idx}`}
-                              onClick={() =>
-                                handleJumpToLines(
-                                  Number(diff.start_line),
-                                  Number(diff.end_line ?? diff.start_line),
-                                )
-                              }
-                              className="shrink-0 rounded border border-[var(--line)] bg-[var(--sheet)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
-                            >
-                              跳转原文 L{Number(diff.start_line)}
-                            </button>
-                          )}
+                          {renderLineJump(diff, 'diff', idx)}
                         </div>
                       ))
                     )}
@@ -1858,51 +1865,10 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   </nav>
                 )}
 
-                {/* Document Body: Rendered Markdown (Default for .md) or Numbered Raw Source */}
-                {readerTab === 'original' &&
-                  (effectiveFormat === 'markdown' ? (
-                    <ZoneAMarkdownView
-                      lines={docDetail.lines}
-                      activeRange={activeHighlightRange}
-                      firstHighlightedRef={firstHighlightedLine}
-                    />
-                  ) : (
-                    <article
-                      data-testid="zone-a-raw-article"
-                      className="min-w-0 max-w-[820px] overflow-x-auto rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] py-2 font-mono text-[13px] leading-[1.75]"
-                    >
-                      {docDetail.lines.map((ln) => {
-                        const hl =
-                          activeHighlightRange &&
-                          ln.line_no >= activeHighlightRange.start_line &&
-                          ln.line_no <= activeHighlightRange.end_line;
-                        return (
-                          <div
-                            key={ln.line_no}
-                            ref={
-                              ln.line_no === activeHighlightRange?.start_line
-                                ? firstHighlightedLine
-                                : null
-                            }
-                            data-testid={`doc-line-${ln.line_no}`}
-                            data-highlighted={hl ? 'true' : 'false'}
-                            className={`flex items-start gap-3 px-3 py-0.5 ${
-                              hl ? 'bg-[var(--tint)]' : ''
-                            }`}
-                          >
-                            <span className="w-12 shrink-0 select-none text-right text-[11px] text-[var(--muted)]">
-                              L{ln.line_no}
-                              {ln.page_number ? `·P${ln.page_number}` : ''}
-                              {ln.paragraph_index ? `·¶${ln.paragraph_index}` : ''}
-                            </span>
-                            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[var(--ink)]">
-                              <SourceLine text={ln.text} range={hl ? jumpRange : null} />
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </article>
-                  ))}
+                {readerTab === 'original' && (
+                  <DocumentBody lines={docDetail.lines} format={effectiveFormat}
+                    highlight={docDetail.highlighted_range} jump={jumpRange} first={firstHighlightedLine} />
+                )}
               </div>
             ) : null}
           </div>
@@ -1936,45 +1902,18 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         onClose={() => !folderSubmitting && setFolderModalOpen(false)}
       >
         <form onSubmit={(e) => void handleCreateFolderSubmit(e)} className="space-y-3">
-          {folderModalError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {folderModalError}
-            </div>
-          )}
-          <div>
-            <label htmlFor="new-folder-path" className="block text-[13px] font-medium">
-              目录路径
-            </label>
-            <input
-              id="new-folder-path"
-              data-testid="input-new-folder-path"
-              type="text"
-              value={newFolderInput}
-              onChange={(e) => setNewFolderInput(e.target.value)}
-              placeholder="例如 air/出票规则"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[13px]"
-            />
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setFolderModalOpen(false)}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={folderSubmitting}
-              data-testid="btn-submit-create-folder"
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white"
-            >
-              创建目录
-            </button>
-          </div>
+          <FormError message={folderModalError} />
+          <TextField
+            id="new-folder-path" data-testid="input-new-folder-path" label="目录路径" size="large" mono
+            value={newFolderInput} onValue={setNewFolderInput}
+            placeholder="例如 air/出票规则"
+          />
+          <FormActions
+            submitId="btn-submit-create-folder" onCancel={() => setFolderModalOpen(false)}
+            submitDisabled={folderSubmitting}
+          >
+            创建目录
+          </FormActions>
         </form>
       </AccessibleModal>
 
@@ -1990,30 +1929,14 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           onSubmit={(e) => void handleUploadSubmit(e)}
           className="space-y-3.5"
         >
-          {uploadError && (
-            <div
-              role="alert"
-              data-testid="upload-form-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {uploadError}
-            </div>
-          )}
+          <FormError message={uploadError} testId="upload-form-error" />
 
-          <div>
-            <label htmlFor="upload-folder-path" className="block text-[13px] font-medium">
-              目标目录（已带出当前选中目录）
-            </label>
-            <input
-              id="upload-folder-path"
-              data-testid="input-upload-folder-path"
-              type="text"
-              value={uploadFolderInput}
-              onChange={(e) => setUploadFolderInput(e.target.value)}
-              placeholder="留空则写入根目录，或输入 air/rules"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[13px]"
-            />
-          </div>
+          <TextField
+            id="upload-folder-path" data-testid="input-upload-folder-path" label="目标目录（已带出当前选中目录）"
+            size="large" mono
+            value={uploadFolderInput} onValue={setUploadFolderInput}
+            placeholder="留空则写入根目录，或输入 air/rules"
+          />
 
           <div>
             <label htmlFor="upload-zone-a-files" className="block text-[13px] font-medium">

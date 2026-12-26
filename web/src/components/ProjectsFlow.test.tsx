@@ -1,80 +1,23 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse, systemResponses } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
 function sessionOk() {
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess_ok',
-    data: {
-      session_id: 'sess_1',
-      expires_at_utc: '2026-12-14T20:00:00Z',
-      user: {
-        user_id: 'usr_admin',
-        username: 'ops-admin',
-        display_name: '平台管理员',
-        auth_method: 'password',
-        status: 'active',
-        role_id: 'admin',
-        role_name: '平台管理员',
-        permissions: ['ask:chat', 'admin:platform'],
-      },
-      authorized_projects: [],
-      credential_status: {
-        litellm_sk_bound: false,
-        litellm_sk_masked: null,
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
-      },
+  return activeSessionResponse('req_sess_ok', {
+    session_id: 'sess_1',
+    user: {
+      user_id: 'usr_admin', username: 'ops-admin', display_name: '平台管理员',
+      role_id: 'admin', role_name: '平台管理员',
+      permissions: ['ask:chat', 'admin:platform'],
     },
   });
 }
 
-function versionAndReady(url: string) {
-  if (url.includes('/api/v1/system/version')) {
-    return jsonResponse({
-      code: 'OK',
-      message: 'success',
-      request_id: 'req_ver',
-      data: {
-        app_version: '0.1.0',
-        git_sha: 'abc1234',
-        build_id: '0.1.0+abc1234',
-        migration_head: '0005_projects_isolation',
-        web_build: null,
-        build_aligned: true,
-        alignment_status: 'aligned',
-        alignment_reason: 'ok',
-        server_time_utc: '2026-12-14T00:00:00Z',
-      },
-    });
-  }
-  return jsonResponse({
-    code: 'OK',
-    message: 'ready',
-    request_id: 'req_ready',
-    data: {
-      status: 'ready',
-      ready: true,
-      checks: { database: 'ok', migrations: 'ok' },
-      migration_head: '0005_projects_isolation',
-      expected_migration_head: '0005_projects_isolation',
-      detail: 'ready',
-      checked_at_utc: '2026-12-14T00:00:00Z',
-    },
-  });
-}
+const versionAndReady = systemResponses('0005_projects_isolation');
 
 describe('Projects lifecycle and pure-knowledge gating UI', () => {
   beforeEach(() => {
@@ -114,12 +57,9 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
           created_at_utc: '2026-12-14T00:00:00Z', updated_at_utc: '2026-12-14T00:00:00Z',
           archived_at_utc: null,
         });
-        return jsonResponse({ code: 'OK', message: 'success', request_id: 'req_create', data: projects[0] });
+        return okResponse('req_create', projects[0]);
       }
-      return jsonResponse({
-        code: 'OK', message: 'success', request_id: 'req_list',
-        data: { items: projects, total: projects.length },
-      });
+      return okResponse('req_list', { items: projects, total: projects.length });
     });
 
     render(<App />);
@@ -158,14 +98,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
           return Promise.resolve(sessionOk());
         }
         if (url.endsWith('/api/v1/projects') && method === 'GET') {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_list_1',
-              data: { items: projectsState, total: projectsState.length },
-            }),
-          );
+          return Promise.resolve(okResponse('req_list_1', { items: projectsState, total: projectsState.length }));
         }
         if (url.endsWith('/api/v1/projects') && method === 'POST') {
           createAttempt += 1;
@@ -230,28 +163,14 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
                 }
               : p,
           );
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'provisioned',
-              request_id: 'req_retry_ok',
-              data: projectsState[0],
-            }),
-          );
+          return Promise.resolve(okResponse('req_retry_ok', projectsState[0], 'provisioned'));
         }
         if (url.includes('/api/v1/projects/dw_alpha') && method === 'PATCH') {
           const body = JSON.parse(String(init?.body || '{}'));
           projectsState = projectsState.map((p) =>
             p.project_id === 'dw_alpha' ? { ...p, status: body.status } : p,
           );
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'updated',
-              request_id: 'req_patch_ok',
-              data: projectsState[0],
-            }),
-          );
+          return Promise.resolve(okResponse('req_patch_ok', projectsState[0], 'updated'));
         }
         return Promise.resolve(versionAndReady(url));
       }),
@@ -316,10 +235,12 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     });
   });
 
-  it.each([
-    { warehouseAccess: ['builds:manage', 'retrieval:debug'], knowledgeAccess: [] },
-    { warehouseAccess: ['retrieval:debug'], knowledgeAccess: ['builds:manage'] },
-  ])('shows PostgreSQL storage and project-specific guidance when switching to knowledge_only', async ({
+  const grants = Array.from({ length: 4 }, (_, mask) =>
+    ['builds:manage', 'retrieval:debug'].filter((_, i) => mask & (1 << i)),
+  );
+  it.each(grants.flatMap(warehouseAccess => grants.map(knowledgeAccess => ({
+    warehouseAccess, knowledgeAccess,
+  }))))('shows PostgreSQL storage and project-specific guidance for $warehouseAccess → $knowledgeAccess', async ({
     warehouseAccess, knowledgeAccess,
   }) => {
     const user = userEvent.setup();
@@ -391,32 +312,18 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
           return Promise.resolve(jsonResponse(member));
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_list_2',
-              data: { items: projects, total: 2 },
-            }),
-          );
+          return Promise.resolve(okResponse('req_list_2', { items: projects, total: 2 }));
         }
         if (url.includes('/api/v1/projects/dw_alpha/warehouse-overview')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_wh_alpha',
-              data: {
-                project_id: 'dw_alpha',
-                storage_backend: 'postgresql',
-                project_type: 'warehouse',
-                default_dialect: 'Presto',
-                dtb_pull_configured: true,
-                b_table_count: 12,
-                git_head: null,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_wh_alpha', {
+            project_id: 'dw_alpha',
+            storage_backend: 'postgresql',
+            project_type: 'warehouse',
+            default_dialect: 'Presto',
+            dtb_pull_configured: true,
+            b_table_count: 12,
+            git_head: null,
+          }));
         }
         return Promise.resolve(versionAndReady(url));
       }),
@@ -467,37 +374,30 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
           return Promise.resolve(sessionOk());
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_list_3',
-              data: {
-                items: [
-                  {
-                    project_id: 'kb_gamma',
-                    name: '纯知识丙',
-                    description: '',
-                    type: 'knowledge_only',
-                    default_dialect: null,
-                    git_repo_url: '',
-                    dtb_pull_configured: false,
-                    storage_backend: 'postgresql',
-                    status: 'active',
-                    provision_state: { postgresql: 'done' },
-                    last_error: null,
-                    git_head: null,
-                    b_table_count: 0,
-                    members_version: 1,
-                    created_at_utc: '2026-12-14T00:00:00Z',
-                    updated_at_utc: '2026-12-14T00:00:00Z',
-                    archived_at_utc: null,
-                  },
-                ],
-                total: 1,
+          return Promise.resolve(okResponse('req_list_3', {
+            items: [
+              {
+                project_id: 'kb_gamma',
+                name: '纯知识丙',
+                description: '',
+                type: 'knowledge_only',
+                default_dialect: null,
+                git_repo_url: '',
+                dtb_pull_configured: false,
+                storage_backend: 'postgresql',
+                status: 'active',
+                provision_state: { postgresql: 'done' },
+                last_error: null,
+                git_head: null,
+                b_table_count: 0,
+                members_version: 1,
+                created_at_utc: '2026-12-14T00:00:00Z',
+                updated_at_utc: '2026-12-14T00:00:00Z',
+                archived_at_utc: null,
               },
-            }),
-          );
+            ],
+            total: 1,
+          }));
         }
         return Promise.resolve(versionAndReady(url));
       }),

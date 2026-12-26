@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from semantica_agent.modules.builds.index_http import probe_embedding
+from semantica_agent.modules.operations.probing import _elapsed_ms, _is_timeout_error
 
 InfraHealthStatus = Literal["unconfigured", "healthy", "degraded", "unhealthy", "unknown"]
 
@@ -68,12 +69,20 @@ class HttpInfraHealthChecker:
         secret: str | None,
     ) -> InfraProbeResult:
         probe_id = f"test_hc_{service_id}_{uuid4().hex[:8]}"
-        parsed = urlparse(endpoint)
-        scheme = parsed.scheme.lower()
+        scheme = urlparse(endpoint).scheme.lower()
         start = time.monotonic()
         if scheme not in {"http", "https"} or service_id not in {"embedding", "rerank", "langfuse"}:
             return InfraProbeResult(
                 ok=False, status="unhealthy", message="Unsupported probe target"
+            )
+
+        def finish(status: InfraHealthStatus, message: str | None = None) -> InfraProbeResult:
+            return InfraProbeResult(
+                ok=status == "healthy",
+                status=status,
+                latency_ms=_elapsed_ms(start),
+                message=message,
+                test_resource_id=probe_id,
             )
 
         if service_id == "langfuse":
@@ -81,31 +90,17 @@ class HttpInfraHealthChecker:
 
             try:
                 export(endpoint, secret, [], timeout=self._timeout, test_mode=self._test_mode)
-                ok = True
             except (ValueError, TypeError, AttributeError, OSError, HTTPException):
-                ok = False
-            return InfraProbeResult(
-                ok=ok,
-                status="healthy" if ok else "unhealthy",
-                latency_ms=max(1, int((time.monotonic() - start) * 1000)),
-                message=None if ok else "Langfuse OTLP 探测失败",
-                test_resource_id=probe_id,
-            )
+                return finish("unhealthy", "Langfuse OTLP 探测失败")
+            return finish("healthy")
         if service_id == "embedding":
-            message = None
             try:
                 probe_embedding(endpoint, params, secret, self._timeout)
             except (HTTPException, OSError):
-                message = "向量服务连接失败或超时"
+                return finish("unhealthy", "向量服务连接失败或超时")
             except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-                message = "无法核验向量服务返回的模型版本、维度或向量值"
-            return InfraProbeResult(
-                ok=message is None,
-                status="healthy" if message is None else "unhealthy",
-                latency_ms=max(1, int((time.monotonic() - start) * 1000)),
-                message=message,
-                test_resource_id=probe_id,
-            )
+                return finish("unhealthy", "无法核验向量服务返回的模型版本、维度或向量值")
+            return finish("healthy")
         headers = {
             "Accept": "application/json",
             "X-Semantica-Probe-Resource": probe_id,
@@ -115,55 +110,13 @@ class HttpInfraHealthChecker:
         req = urllib.request.Request(endpoint, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                _ = resp.read(256)
-                elapsed = int((time.monotonic() - start) * 1000)
-                ok = 200 <= int(resp.status) < 400
-                return InfraProbeResult(
-                    ok=ok,
-                    status="healthy" if ok else "unhealthy",
-                    latency_ms=max(1, elapsed),
-                    message=f"HTTP {resp.status}",
-                    test_resource_id=probe_id,
-                    cleaned_up=True,
-                )
+                resp.read(256)
+                status = "healthy" if 200 <= int(resp.status) < 400 else "unhealthy"
+                return finish(status, f"HTTP {resp.status}")
         except urllib.error.HTTPError as exc:
-            elapsed = int((time.monotonic() - start) * 1000)
-            msg = scrub_secret_from_text(f"HTTP {exc.code}: {exc.reason}", secret)
-            return InfraProbeResult(
-                ok=False,
-                status="unhealthy",
-                latency_ms=max(1, elapsed),
-                message=msg,
-                test_resource_id=probe_id,
-                cleaned_up=True,
-            )
-        except TimeoutError:
-            elapsed = int((time.monotonic() - start) * 1000)
-            return InfraProbeResult(
-                ok=False,
-                status="unknown",
-                latency_ms=max(1, elapsed),
-                message="Health probe timed out; status unknown",
-                test_resource_id=probe_id,
-                cleaned_up=True,
-            )
+            message = f"HTTP {exc.code}: {exc.reason}"
         except (urllib.error.URLError, OSError) as exc:
-            elapsed = int((time.monotonic() - start) * 1000)
-            if isinstance(getattr(exc, "reason", None), TimeoutError):
-                return InfraProbeResult(
-                    ok=False,
-                    status="unknown",
-                    latency_ms=max(1, elapsed),
-                    message="Health probe timed out; status unknown",
-                    test_resource_id=probe_id,
-                    cleaned_up=True,
-                )
-            msg = scrub_secret_from_text(f"Connection failed: {exc}", secret)
-            return InfraProbeResult(
-                ok=False,
-                status="unhealthy",
-                latency_ms=max(1, elapsed),
-                message=msg,
-                test_resource_id=probe_id,
-                cleaned_up=True,
-            )
+            if _is_timeout_error(exc):
+                return finish("unknown", "Health probe timed out; status unknown")
+            message = f"Connection failed: {exc}"
+        return finish("unhealthy", scrub_secret_from_text(message, secret))

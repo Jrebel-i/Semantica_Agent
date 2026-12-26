@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from hashlib import sha256
 
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
@@ -11,10 +12,12 @@ from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_
 from semantica_agent.modules.query.syntax import parse_readonly
 
 _MASK = "[已脱敏]"
-_CONTACT = re.compile(
-    r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|"
-    r"\+?(?:\d[ -]?){6,}\d[xX]?"
+_TABLE_REF = re.compile(
+    r"(?<![a-z0-9_.])[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*(?![a-z0-9_.])"
 )
+_NON_ALNUM = re.compile(r"[\W_]+")
+_PHONE = re.compile(r"\+?(?:\d[ -]?){6,}\d[xX]?")
+_CONTACT = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|" + _PHONE.pattern)
 _SECRET = re.compile(
     r"(?i)sda_sa_|bearer|authorization|cookie|passwd|password|pwd|token|secret|credential|"
     r"(?:api|access|private|client|dev|pull)[_ -]?key|"
@@ -39,7 +42,12 @@ _UNSAFE = re.compile(
 
 
 def _unsafe() -> AppError:
-    return AppError(status_code=422, code="TICKET_UNSAFE", message="该内容无法安全收录为工单")
+    return AppError.invalid("TICKET_UNSAFE", "该内容无法安全收录为工单")
+
+
+def _mask_contacts(value: str) -> str:
+    # Without @ the email alternative can only backtrack through every identifier prefix.
+    return (_CONTACT if "@" in value else _PHONE).sub(_MASK, value)
 
 
 def _redact(text: str, limit: int) -> str:
@@ -57,7 +65,7 @@ def _redact(text: str, limit: int) -> str:
         )
     ):
         raise _unsafe()
-    masked = _CONTACT.sub(_MASK, normalized)
+    masked = _mask_contacts(normalized)
     check = masked.replace(_MASK, "")
     if (
         not re.search(r"[一-龥a-zA-Z]", check)
@@ -109,14 +117,9 @@ def sql(text: str, dialect: str) -> str:
 
 def variant_key(text: str) -> str:
     """Align source questions with masked examples before candidate selection."""
-    from hashlib import sha256
-
     value = unicodedata.normalize("NFKC", text).casefold()
-    value = _CONTACT.sub(_MASK, value)
-    value = re.sub(
-        r"(?<![a-z0-9_.])[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*(?![a-z0-9_.])",
-        "引用表",
-        value,
-    )
-    normalized = "".join(c for c in value if c.isalnum())
+    value = _mask_contacts(value)
+    if "." in value:
+        value = _TABLE_REF.sub("引用表", value)
+    normalized = _NON_ALNUM.sub("", value)
     return sha256(normalized.encode()).hexdigest()

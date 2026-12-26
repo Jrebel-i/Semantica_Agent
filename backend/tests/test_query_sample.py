@@ -1,12 +1,16 @@
 """Sample only after real authorization and publication, with a deterministic Gov double."""
 
 import secrets
+from dataclasses import replace
+from itertools import product
 
+import pytest
 from sqlalchemy import select
 from test_build_sources import prepare_warehouse
 from test_join_proofs import release
 from test_mcp_metadata import SALES, URL, cli, search_warehouse
 from test_project_mcp import ACCOUNTS, call
+from test_zone_b_publication import BASE, CONFIG
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.iam.models import AuthAuditLog
@@ -81,13 +85,7 @@ def test_sample_is_explicit_bounded_and_not_in_shared_evidence(warehouse):
     assert len(calls) == 3
 
 
-def test_cli_personal_sample_needs_query_scope_and_disappears_after_unbinding(warehouse):
-    client = warehouse[0]
-    _, key, calls, body = setup(warehouse)
-    assert client.put(KEY, json=dict(dev_key=key)).is_success
-    args = dict(table_fqn=SALES, columns=body["columns"], limit=20)
-    assert cli(client)("sample_table_data", **args)["isError"]
-    assert not calls
+def _query_headers(client):
     issued = client.post(
         ACCOUNTS,
         json=dict(
@@ -95,13 +93,23 @@ def test_cli_personal_sample_needs_query_scope_and_disappears_after_unbinding(wa
         ),
     )
     assert issued.is_success, issued.text
-    headers = search_warehouse(
+    return search_warehouse(
         client,
         {
             "Authorization": "Bearer " + issued.json()["data"]["client_secret"],
             "Accept": "application/json, text/event-stream",
         },
     )
+
+
+def test_cli_personal_sample_needs_query_scope_and_disappears_after_unbinding(warehouse):
+    client = warehouse[0]
+    _, key, calls, body = setup(warehouse)
+    assert client.put(KEY, json=dict(dev_key=key)).is_success
+    args = dict(table_fqn=SALES, columns=body["columns"], limit=20)
+    assert cli(client)("sample_table_data", **args)["isError"]
+    assert not calls
+    headers = _query_headers(client)
 
     def sample():
         return call(client, headers, "sample_table_data", url=URL, **args)
@@ -128,19 +136,23 @@ def test_sample_rechecks_personal_key_before_read_and_disclosure(warehouse):
     client, gateway, _, _ = warehouse
     _, key, calls, body = setup(warehouse)
     original = gateway.poll_query_result
-    for stage in ("partition", "sample"):
+    for stage, rebind in product(("partition", "sample"), (False, True)):
         calls.clear()
         assert client.put(KEY, json=dict(dev_key=key)).is_success
 
-        def revoke(stage=stage, **kwargs):
+        def revoke(stage=stage, rebind=rebind, **kwargs):
             result = original(**kwargs)
             if len(calls) == (1 if stage == "partition" else 2):
                 assert client.delete(KEY).is_success
+                if rebind:
+                    # #52. Recreating a credential with the same value starts a new binding.
+                    assert client.put(KEY, json=dict(dev_key=key)).is_success
             return result
 
         gateway.poll_query_result = revoke
         response = client.post(DETAIL + "/sample", json=body)
-        assert response.status_code == 412 and "sample-only-value" not in response.text
+        assert response.status_code == (403 if rebind else 412)
+        assert "sample-only-value" not in response.text
         assert len(calls) == (1 if stage == "partition" else 2)
 
 
@@ -179,23 +191,71 @@ def test_existing_lineage_only_table_is_rejected_before_submission(warehouse):
     assert client.post(table + "/sample", json=dict(batch_id=batch)).status_code == 403
 
 
-def test_incomplete_sample_cannot_be_disclosed(warehouse):
-    from dataclasses import replace
-
+@pytest.mark.parametrize("catalog", ("doris_ai", "presto-emr"))
+def test_sampling_keeps_catalog_and_single_page_rules_for_web_and_mcp(
+    warehouse, monkeypatch, catalog
+):
+    """#52, #70. A malformed partition page must stop the subsequent data request."""
     client, gateway, _, _ = warehouse
+    monkeypatch.setattr(client.app.state.settings, "dtb_gateway_default_data_source", catalog)
+    assert client.put(BASE + "/config", json=dict(CONFIG, confirm_scope_change=True)).is_success
     _, key, calls, body = setup(warehouse)
+    tables, tasks = gateway.submit_calls
+    assert tables["data_source"] == tasks["data_source"] == catalog
+    if catalog == "doris_ai":
+        for submitted in (tables, tasks):
+            sql = submitted["sql"]
+            assert "t.catalog_type = 'HIVE'" in sql and "t.status = '在用'" in sql
+            assert "dtb_row_no" in sql and "dtb_row_count" in sql
+        assert "tv.task_id IN (SELECT t.output_task_id" in tasks["sql"]
+    else:
+        assert "t.catalog_name" in tables["sql"] and "p.catalog_name IN" in tasks["sql"]
     assert client.put(KEY, json=dict(dev_key=key)).is_success
+    headers = _query_headers(client)
+    submit = gateway.submit_personal_query
     poll = gateway.poll_query_result
+    sources = []
 
-    def partial(**kwargs):
-        result = poll(**kwargs)
-        if len(calls) == 2:
-            return replace(result, total_count=None, pages_expected=2, pages_received=[1])
-        return result
+    def record(**kwargs):
+        sources.append(kwargs["data_source"])
+        return submit(**kwargs)
 
-    gateway.poll_query_result = partial
-    response = client.post(DETAIL + "/sample", json=body)
-    assert not response.is_success and "sample-only-value" not in response.text
+    def request(mcp):
+        if mcp:
+            result = call(
+                client, headers, "sample_table_data", URL, table_fqn=SALES, columns=body["columns"]
+            )
+            return not result["isError"], str(result)
+        response = client.post(DETAIL + "/sample", json=body)
+        return response.is_success, response.text
+
+    gateway.submit_personal_query = record
+    for mcp in (False, True):
+        calls.clear()
+        sources.clear()
+        ok, text = request(mcp)
+        assert ok and "sample-only-value" in text, text
+        assert sources == ["presto-emr", "doris_ai"]
+        metadata = calls[0]
+        assert "t.catalog_type = 'HIVE'" in metadata and "t.status = '在用'" in metadata
+        assert ("t.catalog_name" in metadata) == (catalog != "doris_ai")
+        assert ("t.is_deleted" in metadata) == (catalog != "doris_ai")
+
+    for mcp, stage, patch in product(
+        (False, True),
+        (1, 2),
+        (dict(total_count=True), dict(total_count=None, pages_expected=2, pages_received=[1])),
+    ):
+        calls.clear()
+
+        def partial(stage=stage, patch=patch, **kwargs):
+            result = poll(**kwargs)
+            return replace(result, **patch) if len(calls) == stage else result
+
+        gateway.poll_query_result = partial
+        ok, text = request(mcp)
+        assert not ok and "sample-only-value" not in text
+        assert len(calls) == stage
 
 
 def test_knowledge_only_sample_denied_before_release(warehouse):
@@ -207,18 +267,36 @@ def test_knowledge_only_sample_denied_before_release(warehouse):
         json=dict(id="proj_books", name="Books", type="knowledge_only", initial_members=[]),
     )
     assert created.is_success, created.text
-    response = client.post(
-        DETAIL.replace("proj_dw", "proj_books") + "/sample", json=dict(batch_id="none")
-    )
-    assert response.status_code == 422 and response.json()["code"] == "PROJECT_NO_WAREHOUSE_ZONE"
+    for table, limit, columns in product(
+        (SALES, "hive.air_dw.missing"), (1, 5, 20), (None, ["net_sales_amt"])
+    ):
+        endpoint = DETAIL.replace("proj_dw", "proj_books").replace(SALES, table) + "/sample"
+        response = client.post(endpoint, json=dict(batch_id="none", limit=limit, columns=columns))
+        assert response.status_code == 422
+        assert response.json()["code"] == "PROJECT_NO_WAREHOUSE_ZONE"
     assert not calls
 
 
 def test_typed_partition_literals():
-    import pytest
-
     from semantica_agent.modules.query.sample import _literal
 
+    for kind, width in (
+        ("tinyint", 8),
+        ("SmallInt", 16),
+        ("INT", 32),
+        ("INTEGER", 32),
+        ("bigint", 64),
+    ):
+        bound = 2 ** (width - 1)
+        for value in (0, 1, bound - 1):
+            assert _literal(kind, str(value)) == str(value)
+            with pytest.raises(ValueError):
+                _literal(kind, "0" + str(value))
+        for value in (-1, bound, bound + 1):
+            with pytest.raises(ValueError):
+                _literal(kind, str(value))
+    for kind, value in product(("CHAR", "VARCHAR", "varchar(8)", "string"), ("01", "20261201")):
+        assert _literal(kind, value) == f"'{value}'"
     assert _literal("bigint", "20261201") == "20261201"
     assert _literal("DATE", "2026-12-01") == "DATE '2026-12-01'"
     assert _literal("varchar(8)", "20261201") == "'20261201'"

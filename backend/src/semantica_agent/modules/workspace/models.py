@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -67,7 +67,6 @@ class McpServiceAccount(Base):
     """Owner-and-project-scoped MCP service account storing only a salted secret digest."""
 
     __tablename__ = "mcp_service_accounts"
-    __table_args__ = (UniqueConstraint("client_id", name="uq_mcp_service_accounts_client_id"),)
 
     sa_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     owner_user_id: Mapped[str] = mapped_column(
@@ -82,7 +81,7 @@ class McpServiceAccount(Base):
         nullable=False,
         index=True,
     )
-    client_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    client_id: Mapped[str] = mapped_column(String(149), nullable=False)
     name_suffix: Mapped[str] = mapped_column(String(32), nullable=False)
     scope: Mapped[str] = mapped_column(String(32), nullable=False)
     required_permissions_json: Mapped[str] = mapped_column(Text, nullable=False)
@@ -95,6 +94,11 @@ class McpServiceAccount(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("client_id", name="uq_mcp_service_accounts_client_id"),
+        Index("ix_mcp_service_accounts_owner_page", owner_user_id, created_at.desc(), sa_id.desc()),
+    )
 
 
 class PersonalModelCatalog(Base):

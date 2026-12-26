@@ -10,37 +10,30 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
+from heapq import merge
 from typing import Any
 
-from semantica_agent.modules.warehouse.parser import ParsedZoneBTable
+from semantica_agent.modules.warehouse.parser import (
+    ParsedZoneBTable,
+    map_positional_rows,
+    parse_export_list,
+)
 
 _TASK_HEADER_ALIASES: dict[str, str] = {
-    "source_system": "source_system",
     "source": "source_system",
-    "project_id": "project_id",
-    "project_name": "project_name",
-    "task_id": "task_id",
     "id": "task_id",
-    "version_id": "version_id",
     "version": "version_id",
-    "task_name": "task_name",
     "name": "task_name",
-    "task_type": "task_type",
     "type": "task_type",
-    "task_src": "task_src",
     "script": "task_src",
     "sql": "task_src",
-    "task_conf": "task_conf",
     "conf": "task_conf",
-    "upstream_tasks": "upstream_tasks",
     "upstream_task_ids": "upstream_tasks",
-    "output_table_name": "output_table_name",
     "target_table": "output_table_name",
-    "modified_time": "modified_time",
-    "schedule_cron": "schedule_cron",
     "cron": "schedule_cron",
 }
 
@@ -70,23 +63,10 @@ _CMD_SUBST_RE = re.compile(r"\$\([^)]*\)|`[^`]*`")
 _MACRO_RE = re.compile(r"(\$\{[A-Za-z_][A-Za-z0-9_.:-]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]+\}\})")
 _SET_MACRO_RE = re.compile(r"(?im)^\s*SET\s+([A-Za-z0-9_.]+)\s*=\s*([^;\n]+)")
 
-_DBTABLE_OPT_RE = re.compile(
-    r"""option\(\s*["']dbtable["']\s*,\s*["']([^"']+)["']\s*\)""",
-    re.IGNORECASE,
-)
-_SPARK_READ_TABLE_RE = re.compile(
-    r"""spark\.(?:read\.)?table\(\s*["']([^"']+)["']\s*\)""",
-    re.IGNORECASE,
-)
 _TEMP_VIEW_CALL_RE = re.compile(
     r"""create(?:OrReplace)?(?:Global)?TempView\(\s*["']([^"']+)["']\s*\)""",
     re.IGNORECASE,
 )
-_CREATE_TEMP_VIEW_SQL_RE = re.compile(
-    r"""CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+)?TEMP(?:ORARY)?\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_`."']+)\s+AS\s+(.+)$""",
-    re.IGNORECASE | re.DOTALL,
-)
-
 _LIVY_START_RE = re.compile(r"""submit_sql_and_wait\s*(?:\(\s*)?""", re.IGNORECASE)
 _BEELINE_RE = re.compile(r"""^\s*beeline\b(.*)$""", re.IGNORECASE)
 _MYSQL_RE = re.compile(r"""^\s*mysql\b(.*)$""", re.IGNORECASE)
@@ -95,14 +75,26 @@ _EXEC_FLAG_DOUBLE_RE = re.compile(r"""(?:-e|--execute(?:=|\s+))\s*"((?:\\.|[^"\\
 _EXEC_FLAG_SINGLE_RE = re.compile(r"""(?:-e|--execute(?:=|\s+))\s*'([^']*)'""")
 
 _CTE_HEAD_RE = re.compile(r"^\s*WITH\s+", re.IGNORECASE)
+_CTE_ENTRY_RE = re.compile(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(", re.IGNORECASE)
+_CTE_COLUMN = re.compile(
+    r"\s*SELECT\s+([a-z_]\w*)\s+FROM\s+([a-z_][\w.]*)(?:\s+WHERE\s++([^()]++))?\s*",
+    re.ASCII | re.IGNORECASE,
+)
+_PARENS = re.compile(r"[()]")
+_CLAUSE_RE = re.compile(r"`[^`]*`|[(),]|\b(?:SELECT|FROM)\b", re.IGNORECASE)
+_NEXT_CTE = re.compile(r"\s*,")
+_SIMPLE_COLUMN = re.compile(r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?([a-zA-Z_][a-zA-Z0-9_]*)")
+_WHITESPACE = re.compile(r"\s+")
 _INSERT_TGT_RE = re.compile(
-    r"^\s*INSERT\s+(?:OVERWRITE|INTO)\s+(?:TABLE\s+)?([a-zA-Z0-9_$.`]+)"
-    r"(?:\s*\(([^)]+)\))?(?:\s+PARTITION\s*\([^)]+\))?\s+(WITH\b|SELECT\b)",
+    r"^\s*INSERT\s+(?:OVERWRITE|INTO)\s+(?:TABLE\s+)?(?P<target>[a-zA-Z0-9_$.`]+)"
+    r"(?:\s*\((?P<columns>[^)]+)\))?(?:\s+PARTITION\s*\([^)]+\))?\s+(?P<query>WITH\b|SELECT\b)",
     re.IGNORECASE | re.DOTALL,
 )
 _CREATE_TGT_RE = re.compile(
-    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EXTERNAL\s+|TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW)\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_$.`]+)\s*(?:\([^)]*\))?\s*AS\s+(WITH\b|SELECT\b)",
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EXTERNAL\s+|TEMP(?:ORARY)?\s+)?TABLE|"
+    r"(?P<temporary>(?:GLOBAL\s+)?TEMP(?:ORARY)?\s+)?VIEW)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?P<target>[a-zA-Z0-9_$.`]+)\s*(?:\((?P<columns>[^)]*)\))?"
+    r"\s*AS\s+(?P<query>WITH\b|SELECT\b)",
     re.IGNORECASE | re.DOTALL,
 )
 _MERGE_RE = re.compile(
@@ -112,7 +104,7 @@ _MERGE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _FROM_JOIN_RE = re.compile(
-    r"\b(FROM|JOIN)\s+([a-zA-Z0-9_$.`${}-]+)(?:\s+(?:AS\s+)?"
+    r"\b(FROM|JOIN)\s+([a-zA-Z0-9_$.`${}~-]+)(?:\s+(?:AS\s+)?"
     r"(?!(?:JOIN|LEFT|RIGHT|FULL|CROSS|INNER|OUTER|WHERE|ON|USING|UNION|GROUP|ORDER|LIMIT)\b)"
     r"([a-zA-Z_][a-zA-Z0-9_]*))?",
     re.IGNORECASE,
@@ -200,6 +192,18 @@ class TableRefResolution:
     warning_code: str | None
     warning_message: str | None
     candidates: list[str] = field(default_factory=list)
+
+    @classmethod
+    def resolved(cls, raw: str, fqn: str) -> TableRefResolution:
+        return cls(
+            raw_ref=raw,
+            normalized_ref=fqn,
+            table_fqn=fqn,
+            status="resolved",
+            jump_allowed=True,
+            warning_code=None,
+            warning_message=None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,6 +293,64 @@ class LineageEdgeRecord:
     proves_online_join: bool = False
 
 
+def _inferred_edge(
+    task_key: str,
+    source: TableRefResolution,
+    target: TableRefResolution,
+    statement: ParsedSqlStatement | None = None,
+    projection: ColumnProjection | None = None,
+) -> LineageEdgeRecord:
+    level = "column" if projection else "table"
+    return LineageEdgeRecord(
+        task_identity_key=task_key,
+        edge_level=level,
+        evidence_source=f"sql_{level}_inferred" if statement else "merge_onself",
+        source_raw_ref=source.normalized_ref,
+        source_table_fqn=source.table_fqn,
+        source_column=projection.source_column if projection else None,
+        target_raw_ref=target.normalized_ref,
+        target_table_fqn=target.table_fqn,
+        target_column=projection.target_column if projection else None,
+        expression_redacted=projection.expression_redacted if projection else None,
+        parse_status=projection.parse_status if projection else "parsed",
+        source_resolution_status=source.status,
+        target_resolution_status=target.status,
+        resolution_warning=source.warning_message or target.warning_message,
+        statement_index=statement.statement_index if statement else None,
+    )
+
+
+def _warning(code, message, **details):
+    return {"code": code, "severity": "warning", **details, "message": message}
+
+
+def unique_diagnostics(diagnostics):
+    first = {}
+    for entry in diagnostics:
+        first.setdefault(_sha256_json(entry), entry)
+    return list(first.values())
+
+
+def edge_fields(edge) -> dict[str, Any]:
+    """The B2 evidence shared by parsed records, stored rows and the API graph."""
+    return dict(
+        statement_index=edge.statement_index,
+        edge_level=edge.edge_level,
+        evidence_source=edge.evidence_source,
+        source_raw_ref=edge.source_raw_ref,
+        source_table_fqn=edge.source_table_fqn,
+        source_column=edge.source_column,
+        target_raw_ref=edge.target_raw_ref,
+        target_table_fqn=edge.target_table_fqn,
+        target_column=edge.target_column,
+        expression_redacted=edge.expression_redacted,
+        parse_status=edge.parse_status,
+        source_resolution_status=edge.source_resolution_status,
+        target_resolution_status=edge.target_resolution_status,
+        resolution_warning=edge.resolution_warning,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class TableLineageBundle:
     """Per-table materialized B2/B3 artifacts and summary hashes."""
@@ -329,62 +391,51 @@ def _redact_token(raw_val: str) -> str:
 
 
 def _is_sensitive_literal(val: str) -> bool:
-    s = val.strip()
-    if not s:
-        return False
-    if _EMAIL_RE.fullmatch(s) or _CN_PHONE_RE.fullmatch(s) or _CN_IDCARD_RE.fullmatch(s):
-        return True
-    if _LONG_DIGITS_RE.fullmatch(s) or _SECRET_TOKEN_RE.fullmatch(s):
-        return True
-    return False
+    text = val.strip()
+    return bool(
+        _EMAIL_RE.fullmatch(text)
+        or _CN_PHONE_RE.fullmatch(text)
+        or _CN_IDCARD_RE.fullmatch(text)
+        or _LONG_DIGITS_RE.fullmatch(text)
+        or _SECRET_TOKEN_RE.fullmatch(text)
+    )
 
 
 def redact_sql_and_extract_literals(sql: str) -> tuple[str, int]:
-    """Redact credentials and PII inside SQL while keeping deterministic `<REDACTED:sha8>` tags."""
-    count = 0
+    """Redact credentials and PII inside SQL while keeping deterministic tags."""
 
     def _kv_sub(match: re.Match[str]) -> str:
-        nonlocal count
-        key = match.group(1)
-        sep = match.group(2)
-        if match.group(3) is not None:
-            raw = match.group(3)
-            count += 1
-            return f"{key}{sep}'{_redact_token(raw)}'"
-        if match.group(4) is not None:
-            raw = match.group(4)
-            count += 1
-            return f'{key}{sep}"{_redact_token(raw)}"'
-        raw = match.group(5) or ""
-        count += 1
-        return f"{key}{sep}{_redact_token(raw)}"
-
-    def _bearer_sub(match: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return f"Bearer {_redact_token(match.group(1))}"
-
-    def _token_sub(match: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return _redact_token(match.group(0))
+        # The final participating group is the value without its optional quotes.
+        start, end = match.span(match.lastindex)
+        return (
+            match.string[match.start() : start]
+            + _redact_token(match.string[start:end])
+            + match.string[end : match.end()]
+        )
 
     def _lit_sub(match: re.Match[str]) -> str:
         nonlocal count
         inner = match[0][1:-1]
-        if inner.startswith("<REDACTED:") and inner.endswith(">"):
-            return match.group(0)
         if _is_sensitive_literal(inner):
             count += 1
             return f"{match[0][0]}{_redact_token(inner)}{match[0][-1]}"
-        return match.group(0)
+        return match[0]
 
     # Match the complete authorization scheme before the key/value rule consumes "Bearer".
-    out = _BEARER_RE.sub(_bearer_sub, sql)
-    out = _SECRET_KV_RE.sub(_kv_sub, out)
-    out = _SECRET_TOKEN_RE.sub(_token_sub, out)
-    out = _SQL_LITERAL_RE.sub(_lit_sub, out)
-    return out, count
+    out, count = _BEARER_RE.subn(lambda m: f"Bearer {_redact_token(m[1])}", sql)
+    if ":" in out or "=" in out:
+        out, replacements = _SECRET_KV_RE.subn(_kv_sub, out)
+        count += replacements
+    out, tokens = _SECRET_TOKEN_RE.subn(lambda m: _redact_token(m[0]), out)
+    if "'" in out or '"' in out:
+        out = _SQL_LITERAL_RE.sub(_lit_sub, out)
+    return out, count + tokens
+
+
+def _extract_statement(index, start, end, dialect, extractor, sql) -> ExtractedStatement:
+    redacted, count = redact_sql_and_extract_literals(sql)
+    macros = list(dict.fromkeys(_MACRO_RE.findall(redacted)))
+    return ExtractedStatement(index, start, end, dialect, extractor, sql, redacted, count, macros)
 
 
 def _canonical_task_header(raw_col: str) -> str:
@@ -407,34 +458,22 @@ def map_task_rows_by_headers(
         required_missing.append("task_src|task_conf")
     if required_missing:
         diagnostics.append(
-            {
-                "code": "MISSING_TASK_COLUMNS",
-                "severity": "warning",
-                "message": (f"Task export missing required columns: {', '.join(required_missing)}"),
-            }
+            _warning(
+                "MISSING_TASK_COLUMNS",
+                f"Task export missing required columns: {', '.join(required_missing)}",
+            )
         )
 
-    mapped: list[dict[str, Any]] = []
-    for row_idx, row in enumerate(rows):
-        row_seq = list(row)
-        if len(row_seq) < len(norm_headers):
-            diagnostics.append(
-                {
-                    "code": "SHORT_ROW_DETECTED",
-                    "severity": "warning",
-                    "row_index": row_idx,
-                    "message": (
-                        f"Task row {row_idx} has {len(row_seq)} values for {len(norm_headers)} "
-                        "headers; missing trailing columns kept unset"
-                    ),
-                }
-            )
-        obj: dict[str, Any] = {}
-        for idx, hdr in enumerate(norm_headers):
-            if idx < len(row_seq):
-                obj[hdr] = row_seq[idx]
-        mapped.append(obj)
-    return mapped, diagnostics
+    mapped, short_rows = map_positional_rows(norm_headers, rows, task=True)
+    return mapped, diagnostics + short_rows
+
+
+def _normalize_task_rows(rows):
+    return [
+        {_canonical_task_header(k): v for k, v in item.items()}
+        for item in rows
+        if isinstance(item, dict)
+    ]
 
 
 def decode_tasks_json_bytes(raw_bytes: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -442,12 +481,7 @@ def decode_tasks_json_bytes(raw_bytes: bytes) -> tuple[list[dict[str, Any]], lis
     text = raw_bytes.decode("utf-8-sig")
     payload = json.loads(text)
     if isinstance(payload, list):
-        rows = [
-            {_canonical_task_header(k): v for k, v in item.items()}
-            for item in payload
-            if isinstance(item, dict)
-        ]
-        return rows, []
+        return _normalize_task_rows(payload), []
     if not isinstance(payload, dict):
         return [], [
             {
@@ -465,110 +499,55 @@ def decode_tasks_json_bytes(raw_bytes: bytes) -> tuple[list[dict[str, Any]], lis
             for c in raw_cols
         ]
         if raw_rows and isinstance(raw_rows[0], dict):
-            normalized_rows = [
-                {_canonical_task_header(k): v for k, v in item.items()}
-                for item in raw_rows
-                if isinstance(item, dict)
-            ]
             _, col_diags = map_task_rows_by_headers(col_names, [])
-            return normalized_rows, col_diags
+            return _normalize_task_rows(raw_rows), col_diags
         return map_task_rows_by_headers(col_names, raw_rows)
     if isinstance(raw_rows, list):
-        return [
-            {_canonical_task_header(k): v for k, v in item.items()}
-            for item in raw_rows
-            if isinstance(item, dict)
-        ], []
+        return _normalize_task_rows(raw_rows), []
     return [], []
 
 
 def canonicalize_task_type(raw_type: object) -> tuple[str, dict[str, Any] | None]:
     """Normalize DTB task types (`1/shell`, `2/merge_onself`, `3/spark`) cleanly."""
-    if raw_type is None or str(raw_type).strip() == "":
-        return "unknown", {
-            "code": "UNKNOWN_TASK_TYPE",
-            "severity": "warning",
-            "message": "Task has missing task_type; marked as unknown",
-        }
-    text = str(raw_type).strip().lower()
+    text = str(raw_type).strip().lower() if raw_type is not None else ""
     if text in {"1", "shell", "bash", "sh"}:
         return "shell", None
     if text in {"2", "merge_onself", "merge onself", "merge-onself"}:
         return "merge_onself", None
     if text in {"3", "spark", "spark sql", "spark_sql", "spark-sql"}:
         return "spark", None
-    return "unknown", {
-        "code": "UNKNOWN_TASK_TYPE",
-        "severity": "warning",
-        "message": f"Unsupported task_type '{raw_type}'; marked as unknown without executing",
-    }
+    message = (
+        f"Unsupported task_type '{raw_type}'; marked as unknown without executing"
+        if text
+        else "Task has missing task_type; marked as unknown"
+    )
+    return "unknown", _warning("UNKNOWN_TASK_TYPE", message)
 
 
-def _parse_upstream_ids(raw: object) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return [str(int(raw))]
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if not cleaned:
-            return []
-        if cleaned.startswith("["):
-            try:
-                loaded = json.loads(cleaned)
-                if isinstance(loaded, list):
-                    return [str(x).strip() for x in loaded if str(x).strip()]
-            except json.JSONDecodeError:
-                pass
-        return [part.strip() for part in cleaned.split(",") if part.strip()]
-    return []
+def _optional_text(value: object) -> str | None:
+    return str(value).strip() if value not in (None, "") else None
 
 
 def decode_merge_onself_conf(
     raw_conf: object,
 ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Decode potentially multi-encoded (up to 4 JSON string layers) `task_conf`."""
+
+    def failed(reason):
+        return None, None, _warning("TASK_CONF_PARSE_FAILED", f"Merge-onself task_conf {reason}")
+
     if raw_conf is None or (isinstance(raw_conf, str) and not raw_conf.strip()):
-        return (
-            None,
-            None,
-            {
-                "code": "TASK_CONF_PARSE_FAILED",
-                "severity": "warning",
-                "message": "Merge-onself task_conf is empty; parse marked as unknown",
-            },
-        )
+        return failed("is empty; parse marked as unknown")
     current: Any = raw_conf
-    layers = 0
-    while isinstance(current, str) and layers < 4:
+    for _ in range(4):
+        if not isinstance(current, str):
+            break
         try:
             current = json.loads(current)
-            layers += 1
         except json.JSONDecodeError:
-            return (
-                None,
-                None,
-                {
-                    "code": "TASK_CONF_PARSE_FAILED",
-                    "severity": "warning",
-                    "message": "Merge-onself task_conf contains malformed JSON; marked as unknown",
-                },
-            )
+            return failed("contains malformed JSON; marked as unknown")
     if not isinstance(current, dict):
-        return (
-            None,
-            None,
-            {
-                "code": "TASK_CONF_PARSE_FAILED",
-                "severity": "warning",
-                "message": (
-                    "Merge-onself task_conf did not decode to a JSON object within 4 layers; "
-                    "marked as unknown"
-                ),
-            },
-        )
+        return failed("did not decode to a JSON object within 4 layers; marked as unknown")
 
     params = current.get("params") if isinstance(current.get("params"), dict) else {}
     raw_table = params.get("table") or current.get("table")
@@ -576,25 +555,22 @@ def decode_merge_onself_conf(
         return (
             None,
             current,
-            {
-                "code": "TASK_CONF_MISSING_TABLE",
-                "severity": "warning",
-                "message": "Merge-onself task_conf lacks params.table or top-level table",
-            },
+            _warning(
+                "TASK_CONF_MISSING_TABLE",
+                "Merge-onself task_conf lacks params.table or top-level table",
+            ),
         )
     table_ref = raw_table.strip()
-    dot_parts = [p for p in table_ref.split(".") if p]
-    if len(dot_parts) == 1:
-        cat = str(params.get("catalog") or current.get("catalog") or "").strip()
-        db = str(params.get("database") or current.get("database") or "").strip()
-        if cat and db:
-            table_ref = f"{cat}.{db}.{table_ref}"
-        elif db:
+    parts = sum(bool(part) for part in table_ref.split("."))
+    if parts in (1, 2):
+        catalog = str(params.get("catalog") or current.get("catalog") or "").strip()
+        if parts == 1:
+            db = str(params.get("database") or current.get("database") or "").strip()
+            if not db:
+                return table_ref, current, None
             table_ref = f"{db}.{table_ref}"
-    elif len(dot_parts) == 2:
-        cat = str(params.get("catalog") or current.get("catalog") or "").strip()
-        if cat:
-            table_ref = f"{cat}.{table_ref}"
+        if catalog:
+            table_ref = f"{catalog}.{table_ref}"
     return table_ref, current, None
 
 
@@ -612,198 +588,152 @@ def _expand_variables_static(
     depth: int = 0,
 ) -> tuple[str, list[str], bool]:
     """Recursively expand `$VAR` and `${VAR:-default}` without ever executing commands."""
-    if depth >= 10:
+    if depth >= 10 or ("$" not in text and "`" not in text):
         return text, [], False
-    unresolved: list[str] = []
-    has_cmd_subst = False
+    unresolved: dict[str, None] = {}
 
-    for cmd_m in _CMD_SUBST_RE.finditer(text):
-        if re.fullmatch(r"`[\w.]+`", cmd_m.group(0)):
+    def redact_command(match: re.Match[str]) -> str:
+        # SQL backtick identifiers are plain names, not command previews.
+        if re.fullmatch(r"`[\w.]+`", match[0]):
+            return match[0]
+        token = _redact_token(match[0])
+        unresolved[token] = None
+        return token
+
+    def expand(match: re.Match[str]) -> str:
+        name, has_default, default = match[1].partition(":-")
+        if name in variables:
+            value, nested, _ = _expand_variables_static(variables[name], variables, depth=depth + 1)
+            unresolved.update(dict.fromkeys(nested))
+            return value
+        if has_default:
+            return default
+        unresolved[match[0]] = None
+        return match[0]
+
+    text = _CMD_SUBST_RE.sub(redact_command, text)
+    has_cmd_subst = bool(unresolved)
+    text = _DOLLAR_BRACE_RE.sub(expand, text)
+    text = _DOLLAR_SIMPLE_RE.sub(expand, text)
+    return text, list(unresolved), has_cmd_subst
+
+
+def _join_shell_continuations(raw_lines):
+    """Iterate logical lines with the line number of the first physical line."""
+    lines = iter(enumerate(raw_lines, 1))
+    for number, text in lines:
+        parts = []
+        while text.endswith("\\"):
+            parts.append(text[:-1] + " ")
+            _, text = next(lines, (0, ""))
+        yield number, "".join(parts) + text if parts else text
+
+
+# The optional final backslash belongs to an unfinished quoted argument.
+_QUOTED_ARGUMENT = re.compile(
+    r"""'((?:[^'\\]++|\\.)*+\\?)'?|"((?:[^"\\]++|\\.)*+\\?)"?""", re.DOTALL
+)
+# Quoted tokens and comments are opaque both to statement splitting and to the
+# structural parser. Doubled quotes produce adjacent opaque tokens.
+_STRINGS = re.compile(r"""(?:'(?:[^'\\]++|\\.)*+'|"(?:[^"\\]++|\\.)*+")""", re.DOTALL)
+_OPAQUE = re.compile(r"`[^`]*+`?|" + _QUOTED_ARGUMENT.pattern, re.DOTALL)
+_BOUNDARY = re.compile(r"--[^\n]*|/\*|" + _OPAQUE.pattern, re.DOTALL)
+_SPARK_API = re.compile(
+    _TEMP_VIEW_CALL_RE.pattern
+    + r"""|option\(\s*["']dbtable["']\s*,\s*["']([^"']+)["']\s*\)"""
+    + r"""|spark\.(?:read\.)?table\(\s*["']([^"']+)["']\s*\)|#[^\n]*|"""
+    + _OPAQUE.pattern,
+    re.IGNORECASE | re.DOTALL,
+)
+_BLOCK_DELIMITER = re.compile(r"/\*|\*/")
+_NON_SPACE = re.compile(r"\S")
+
+
+def _without_comments(sql, *, locate=False):
+    """Separate comments from code. Keep exact offsets for the line locator."""
+    if "--" not in sql and "/*" not in sql:
+        return sql, True
+    pieces, start, cursor = [], 0, 0
+    valid = True
+    while token := _BOUNDARY.search(sql, cursor):
+        pos, cursor = token.span()
+        if sql[pos] == "/":
+            depth = 1
+            for marker in _BLOCK_DELIMITER.finditer(sql, cursor):
+                depth += 1 if marker[0] == "/*" else -1
+                if depth == 0:
+                    cursor = marker.end()
+                    break
+            else:
+                valid, cursor = False, len(sql)
+        quoted = sql[pos] not in "/-"
+        if locate:
+            gap = ("~" if quoted else " ") * (cursor - pos)
+        elif quoted:
             continue
-        token = _redact_token(cmd_m.group(0))
-        has_cmd_subst = True
-        if token not in unresolved:
-            unresolved.append(token)
-
-    def _replace_brace(match: re.Match[str]) -> str:
-        expr = match.group(1)
-        var_name = expr
-        default_val: str | None = None
-        if ":-" in expr:
-            var_name, default_val = expr.split(":-", 1)
-        if var_name in variables:
-            expanded, nested_unres, _ = _expand_variables_static(
-                variables[var_name], variables, depth=depth + 1
-            )
-            for item in nested_unres:
-                if item not in unresolved:
-                    unresolved.append(item)
-            return expanded
-        if default_val is not None:
-            return default_val
-        raw_tok = match.group(0)
-        if raw_tok not in unresolved:
-            unresolved.append(raw_tok)
-        return raw_tok
-
-    # Keep SQL identifiers in backticks intact. Never persist command text.
-    text = _CMD_SUBST_RE.sub(
-        lambda m: m[0] if re.fullmatch(r"`[\w.]+`", m[0]) else _redact_token(m[0]), text
-    )
-    out = _DOLLAR_BRACE_RE.sub(_replace_brace, text)
-
-    def _replace_simple(match: re.Match[str]) -> str:
-        var_name = match.group(1)
-        if var_name in variables:
-            expanded, nested_unres, _ = _expand_variables_static(
-                variables[var_name], variables, depth=depth + 1
-            )
-            for item in nested_unres:
-                if item not in unresolved:
-                    unresolved.append(item)
-            return expanded
-        raw_tok = match.group(0)
-        if raw_tok not in unresolved:
-            unresolved.append(raw_tok)
-        return raw_tok
-
-    out = _DOLLAR_SIMPLE_RE.sub(_replace_simple, out)
-    return out, unresolved, has_cmd_subst
+        elif sql[pos - 1 : pos].isspace() or sql[cursor : cursor + 1].isspace():
+            gap = ""
+        else:
+            gap = " "
+        pieces.extend((sql[start:pos], gap))
+        start = cursor
+    pieces.append(sql[start:])
+    return "".join(pieces), valid
 
 
-def _join_shell_continuations(script: str) -> list[tuple[int, str]]:
-    """Collapse backslash line continuations while tracking starting 1-based line numbers."""
-    raw_lines = script.splitlines()
-    logical: list[tuple[int, str]] = []
-    buf: list[str] = []
-    start_line = 1
-    for idx, line in enumerate(raw_lines, start=1):
-        if not buf:
-            start_line = idx
-        stripped = line.rstrip("\r")
-        if stripped.endswith("\\"):
-            buf.append(stripped[:-1] + " ")
-            continue
-        buf.append(stripped)
-        logical.append((start_line, "".join(buf)))
-        buf = []
-    if buf:
-        logical.append((start_line, "".join(buf)))
-    return logical
+def _blank_token(match):
+    return "~" * len(match[0])
 
 
-def _collect_temp_views_from_text(text: str, temp_views: dict[str, list[str]]) -> None:
-    """Detect Spark dbtable -> createOrReplaceTempView and CREATE TEMP VIEW AS bindings."""
-    dbtables = _DBTABLE_OPT_RE.findall(text) + _SPARK_READ_TABLE_RE.findall(text)
-    view_names = _TEMP_VIEW_CALL_RE.findall(text)
-    if dbtables and view_names:
-        for view in view_names:
-            bucket = temp_views.setdefault(view, [])
-            for src in dbtables:
-                cleaned = src.strip("`\"' ")
-                if cleaned and cleaned not in bucket:
-                    bucket.append(cleaned)
-    for m in _CREATE_TEMP_VIEW_SQL_RE.finditer(text):
-        view_raw = m.group(1).strip("`\"' ")
-        body = m.group(2)
-        bucket = temp_views.setdefault(view_raw, [])
-        for _, tbl_ref, _alias in _FROM_JOIN_RE.findall(body):
-            cleaned = tbl_ref.strip("`\"' ")
-            if cleaned and cleaned.upper() not in _SQL_KEYWORDS and cleaned not in bucket:
-                bucket.append(cleaned)
+def _collect_temp_views_from_text(text: str, views: dict[str, dict[str, None]]) -> None:
+    """Bind Spark API calls only outside comments and quoted values."""
+    if not _TEMP_VIEW_CALL_RE.search(text):
+        return
+    names, sources = [], []
+    text, _ = _without_comments(text)
+    for call in _SPARK_API.finditer(text):
+        if call[1]:
+            names.append(call)
+        elif call[2] or call[3]:
+            sources.append(call)
+    unique = dict.fromkeys(view[1] for view in names)
+    if len(unique) > 1 and len(sources) == len(names):
+        pairs = list(zip(sources, names, strict=True))
+        if all(text[src.end() : view.start()].strip() == "." for src, view in pairs):
+            for src, view in pairs:
+                if ref := (src[2] or src[3]).strip("` "):
+                    views.setdefault(view[1], {})[ref] = None
+            return
+    # Preserve the historic dbtable-before-table ordering for unpaired calls.
+    refs = dict.fromkeys(src[i].strip("` ") for i in (2, 3) for src in sources if src[i])
+    refs.pop("", None)
+    if refs:
+        for name in unique:
+            views.setdefault(name, {}).update(refs)
 
 
 def split_sql_statements(sql: str) -> list[tuple[int, int, str]]:
-    """Split SQL text on semicolons outside quotes & comments, preserving `(start, end, stmt)`."""
-    stmts: list[tuple[int, int, str]] = []
-    buf: list[str] = []
-    line = 1
-    stmt_start_line: int | None = None
-    in_sq = False
-    in_dq = False
-    in_line_comment = False
-    in_block_comment = False
-    i = 0
-    n = len(sql)
+    """Split at unquoted semicolons. Keep comments, but locate the first code line."""
+    if "\n" not in sql:
+        if ";" not in sql:
+            return [(1, 1, text)] if (text := sql.strip()) else []
+        if not any(ch in sql for ch in "'\"`-/"):
+            return [(1, 1, text) for part in sql.split(";") if (text := part.strip())]
 
-    while i < n:
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            buf.append(ch)
-            if ch == "\n":
-                in_line_comment = False
-                line += 1
-            i += 1
-            continue
-        if in_block_comment:
-            buf.append(ch)
-            if ch == "*" and nxt == "/":
-                buf.append(nxt)
-                in_block_comment = False
-                i += 2
-                continue
-            if ch == "\n":
-                line += 1
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if ch == "-" and nxt == "-":
-                in_line_comment = True
-                buf.append("--")
-                i += 2
-                continue
-            if ch == "/" and nxt == "*":
-                in_block_comment = True
-                buf.append("/*")
-                i += 2
-                continue
-            if ch == "'":
-                in_sq = True
-                if stmt_start_line is None:
-                    stmt_start_line = line
-                buf.append(ch)
-                i += 1
-                continue
-            if ch == '"':
-                in_dq = True
-                if stmt_start_line is None:
-                    stmt_start_line = line
-                buf.append(ch)
-                i += 1
-                continue
-            if ch == ";":
-                candidate = "".join(buf).strip()
-                if candidate:
-                    stmts.append((stmt_start_line or line, line, candidate))
-                buf = []
-                stmt_start_line = None
-                i += 1
-                continue
-        else:
-            if ch == "\\" and nxt:
-                buf.append(ch)
-                buf.append(nxt)
-                if nxt == "\n":
-                    line += 1
-                i += 2
-                continue
-            if in_sq and ch == "'":
-                in_sq = False
-            elif in_dq and ch == '"':
-                in_dq = False
-
-        if stmt_start_line is None and not ch.isspace():
-            stmt_start_line = line
-        buf.append(ch)
-        if ch == "\n":
-            line += 1
-        i += 1
-
-    trailing = "".join(buf).strip()
-    if trailing:
-        stmts.append((stmt_start_line or line, line, trailing))
-    return stmts
+    code, _ = _without_comments(sql, locate=True)
+    if ";" in code and ("'" in code or '"' in code or "`" in code):
+        code = _OPAQUE.sub(_blank_token, code)
+    statements = []
+    cursor, line = 0, 1
+    for part in code.split(";"):
+        stop = cursor + len(part)
+        end = line + sql.count("\n", cursor, stop)
+        if candidate := sql[cursor:stop].strip():
+            first = _NON_SPACE.search(part)
+            start = line + sql.count("\n", cursor, cursor + first.start()) if first else end
+            statements.append((start, end, candidate))
+        cursor, line = stop + 1, end
+    return statements
 
 
 def _extract_livy_sql_arg(line: str) -> str | None:
@@ -814,24 +744,11 @@ def _extract_livy_sql_arg(line: str) -> str | None:
     rest = line[m.end() :].strip()
     if not rest:
         return None
-    if rest[0] in {"'", '"'}:
-        q = rest[0]
-        buf: list[str] = []
-        i = 1
-        while i < len(rest):
-            ch = rest[i]
-            nxt = rest[i + 1] if i + 1 < len(rest) else ""
-            if ch == "\\" and nxt:
-                buf.append(nxt)
-                i += 2
-                continue
-            if ch == q:
-                break
-            buf.append(ch)
-            i += 1
-        return "".join(buf)
+    if quoted := _QUOTED_ARGUMENT.match(rest):
+        value = quoted[1] if quoted[1] is not None else quoted[2]
+        return re.sub(r"\\(.)", r"\1", value, flags=re.DOTALL)
     # Unquoted variable or call form like submit_sql_and_wait $SQL or submit_sql_and_wait($SQL)
-    token = rest.rstrip(") ").split(",")[0].strip()
+    token = rest.rstrip(") ").partition(",")[0].strip()
     return _strip_matching_quotes(token)
 
 
@@ -848,101 +765,86 @@ def extract_shell_statements(
 
     NEVER executes any script or subshell command. One shared output feeds both B2 & B3.
     """
+    result = _extract_shell(script)
+    if any("view" in s.redacted_sql.lower() for s in result[0]):
+        _parse_script(result[0], result[3])
+    return result
+
+
+def _extract_shell(script):
     variables: dict[str, str] = {}
-    unresolved_all: list[str] = []
-    temp_views: dict[str, list[str]] = {}
+    unresolved_all: dict[str, None] = {}
+    views: dict[str, dict[str, None]] = {}
     diagnostics: list[dict[str, Any]] = []
     extracted: list[ExtractedStatement] = []
 
     raw_lines = script.splitlines()
-    # Collect static variable assignments and heredocs first, scanning sequentially
-    idx = 0
-    stmt_counter = 0
 
     def _record_unresolved(items: Sequence[str], line_no: int) -> None:
         for tok in items:
             if tok not in unresolved_all:
-                unresolved_all.append(tok)
+                unresolved_all[tok] = None
                 diagnostics.append(
-                    {
-                        "code": "UNRESOLVED_VARIABLE",
-                        "severity": "warning",
-                        "line": line_no,
-                        "variable": tok,
-                        "message": (
-                            f"Shell variable or command substitution '{tok}' at line {line_no} "
-                            "could not be statically resolved and was never executed"
-                        ),
-                    }
-                )
-
-    _collect_temp_views_from_text(script, temp_views)
-
-    logical_lines = _join_shell_continuations(script)
-    l_idx = 0
-    while l_idx < len(logical_lines):
-        line_no, line_text = logical_lines[l_idx]
-        stripped = line_text.strip()
-        if not stripped or stripped.startswith("#"):
-            l_idx += 1
-            continue
-
-        # Handle heredoc assignment or command heredoc directly on raw lines when << appears
-        heredoc_m = _HEREDOC_START_RE.search(stripped)
-        if heredoc_m:
-            delimiter = heredoc_m.group(1)
-            body_lines: list[str] = []
-            # Find matching line in raw_lines starting from line_no
-            raw_cursor = line_no
-            end_line_no = line_no
-            while raw_cursor < len(raw_lines):
-                candidate_line = raw_lines[raw_cursor]
-                if candidate_line.strip() == delimiter:
-                    end_line_no = raw_cursor + 1
-                    break
-                body_lines.append(candidate_line)
-                raw_cursor += 1
-            else:
-                end_line_no = len(raw_lines)
-
-            heredoc_body = "\n".join(body_lines)
-            expanded_body, unres, _ = _expand_variables_static(heredoc_body, variables)
-            _record_unresolved(unres, line_no)
-            _collect_temp_views_from_text(expanded_body, temp_views)
-
-            if _MYSQL_RE.match(stripped) or "mysql" in stripped.lower():
-                dialect = "mysql"
-                extractor = "shell_mysql_heredoc"
-            elif "beeline" in stripped.lower():
-                dialect = "hive"
-                extractor = "shell_beeline_heredoc"
-            elif "submit_sql_and_wait" in stripped.lower():
-                dialect = "spark"
-                extractor = "shell_livy_heredoc"
-            else:
-                dialect = "sql"
-                extractor = "shell_heredoc"
-
-            for s_off, e_off, sub_sql in split_sql_statements(expanded_body):
-                stmt_counter += 1
-                redacted, red_cnt = redact_sql_and_extract_literals(sub_sql)
-                macros = list(dict.fromkeys(_MACRO_RE.findall(redacted)))
-                extracted.append(
-                    ExtractedStatement(
-                        statement_index=stmt_counter,
-                        start_line=line_no + s_off,
-                        end_line=min(end_line_no, line_no + e_off),
-                        dialect=dialect,
-                        extractor=extractor,
-                        raw_sql=sub_sql,
-                        redacted_sql=redacted,
-                        redaction_count=red_cnt,
-                        macros=macros,
+                    _warning(
+                        "UNRESOLVED_VARIABLE",
+                        f"Shell variable or command substitution '{tok}' at line {line_no} "
+                        "could not be statically resolved and was never executed",
+                        line=line_no,
+                        variable=tok,
                     )
                 )
-            # Advance logical_lines past the heredoc end line
-            while l_idx < len(logical_lines) and logical_lines[l_idx][0] <= end_line_no:
-                l_idx += 1
+
+    def emit(
+        sql: str,
+        line: int,
+        dialect: str,
+        extractor: str,
+        *,
+        heredoc_end: int | None = None,
+    ) -> None:
+        expanded, unresolved, _ = _expand_variables_static(sql, variables)
+        _record_unresolved(unresolved, line)
+        _collect_temp_views_from_text(expanded, views)
+        for start, end, statement in split_sql_statements(expanded):
+            first = line if heredoc_end is None else line + start
+            last = line if heredoc_end is None else min(heredoc_end, line + end)
+            extracted.append(
+                _extract_statement(len(extracted) + 1, first, last, dialect, extractor, statement)
+            )
+
+    _collect_temp_views_from_text(script, views)
+    logical_lines = _join_shell_continuations(raw_lines)
+    skip_until = 0
+    for line_no, line_text in logical_lines:
+        if line_no <= skip_until:
+            continue
+        stripped = line_text.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if heredoc := _HEREDOC_START_RE.search(stripped):
+            # Heredoc contents retain their physical newlines and backslashes.
+            stop = line_no
+            while stop < len(raw_lines) and raw_lines[stop].strip() != heredoc[1]:
+                stop += 1
+            skip_until = min(stop + 1, len(raw_lines))
+            command = stripped.lower()
+            if _MYSQL_RE.match(stripped) or "mysql" in command:
+                dialect, extractor = "mysql", "shell_mysql_heredoc"
+            elif "beeline" in command:
+                dialect, extractor = "hive", "shell_beeline_heredoc"
+            elif "submit_sql_and_wait" in command:
+                dialect, extractor = "spark", "shell_livy_heredoc"
+            else:
+                dialect, extractor = "sql", "shell_heredoc"
+
+            emit(
+                "\n".join(raw_lines[line_no:stop]),
+                line_no,
+                dialect,
+                extractor,
+                heredoc_end=skip_until,
+            )
             continue
 
         # Multi-line assignment check (`VAR="...\n..."`)
@@ -954,9 +856,7 @@ def extract_shell_statements(
             if quote_char and not (len(raw_rhs) >= 2 and raw_rhs.endswith(quote_char)):
                 # Collect until closing quote in logical_lines
                 acc = [raw_rhs]
-                while l_idx + 1 < len(logical_lines):
-                    l_idx += 1
-                    _, next_text = logical_lines[l_idx]
+                for _, next_text in logical_lines:
                     acc.append(next_text)
                     if next_text.rstrip().endswith(quote_char):
                         break
@@ -973,246 +873,102 @@ def extract_shell_statements(
             value = variables[var_name]
             if _SECRET_KV_RE.match(f"{var_name}=x") or _is_sensitive_literal(value):
                 variables[var_name] = _redact_token(value)
-            _collect_temp_views_from_text(variables[var_name], temp_views)
-            l_idx += 1
+            _collect_temp_views_from_text(variables[var_name], views)
             continue
 
-        # Extract Livy `submit_sql_and_wait`
         sql_candidate = _extract_livy_sql_arg(stripped)
         if sql_candidate is not None:
-            expanded_sql, unres, _ = _expand_variables_static(sql_candidate, variables)
-            _record_unresolved(unres, line_no)
-            _collect_temp_views_from_text(expanded_sql, temp_views)
-            for _s, _e, sub_sql in split_sql_statements(expanded_sql):
-                stmt_counter += 1
-                redacted, red_cnt = redact_sql_and_extract_literals(sub_sql)
-                extracted.append(
-                    ExtractedStatement(
-                        statement_index=stmt_counter,
-                        start_line=line_no,
-                        end_line=line_no,
-                        dialect="spark",
-                        extractor="shell_livy",
-                        raw_sql=sub_sql,
-                        redacted_sql=redacted,
-                        redaction_count=red_cnt,
-                        macros=list(dict.fromkeys(_MACRO_RE.findall(redacted))),
-                    )
-                )
-            l_idx += 1
-            continue
-
-        # Extract Beeline `-e` / `--execute`
-        beeline_m = _BEELINE_RE.match(stripped)
-        if beeline_m:
-            args_str = beeline_m.group(1)
-            sql_chunks = _EXEC_FLAG_DOUBLE_RE.findall(
-                args_str + " "
-            ) + _EXEC_FLAG_SINGLE_RE.findall(args_str)
-            for chunk in sql_chunks:
-                expanded_sql, unres, _ = _expand_variables_static(chunk, variables)
-                _record_unresolved(unres, line_no)
-                for _s, _e, sub_sql in split_sql_statements(expanded_sql):
-                    stmt_counter += 1
-                    redacted, red_cnt = redact_sql_and_extract_literals(sub_sql)
-                    extracted.append(
-                        ExtractedStatement(
-                            statement_index=stmt_counter,
-                            start_line=line_no,
-                            end_line=line_no,
-                            dialect="hive",
-                            extractor="shell_beeline",
-                            raw_sql=sub_sql,
-                            redacted_sql=redacted,
-                            redaction_count=red_cnt,
-                            macros=list(dict.fromkeys(_MACRO_RE.findall(redacted))),
-                        )
-                    )
-            l_idx += 1
-            continue
-
-        # Extract MySQL `-e` / `--execute`
-        mysql_m = _MYSQL_RE.match(stripped)
-        if mysql_m:
-            args_str = mysql_m.group(1)
-            sql_chunks = _EXEC_FLAG_DOUBLE_RE.findall(
-                args_str + " "
-            ) + _EXEC_FLAG_SINGLE_RE.findall(args_str)
-            for chunk in sql_chunks:
-                expanded_sql, unres, _ = _expand_variables_static(chunk, variables)
-                _record_unresolved(unres, line_no)
-                for _s, _e, sub_sql in split_sql_statements(expanded_sql):
-                    stmt_counter += 1
-                    redacted, red_cnt = redact_sql_and_extract_literals(sub_sql)
-                    extracted.append(
-                        ExtractedStatement(
-                            statement_index=stmt_counter,
-                            start_line=line_no,
-                            end_line=line_no,
-                            dialect="mysql",
-                            extractor="shell_mysql_e",
-                            raw_sql=sub_sql,
-                            redacted_sql=redacted,
-                            redaction_count=red_cnt,
-                            macros=list(dict.fromkeys(_MACRO_RE.findall(redacted))),
-                        )
-                    )
-            l_idx += 1
-            continue
-
-        idx += 1
-        l_idx += 1
-
-    # Redact resolved variable previews for safe storage
-    safe_vars: dict[str, str] = {}
-    for k, v in variables.items():
-        red_v, _ = redact_sql_and_extract_literals(v)
-        safe_vars[k] = red_v
-    return extracted, safe_vars, unresolved_all, temp_views, diagnostics
+            emit(sql_candidate, line_no, "spark", "shell_livy")
+        else:
+            for pattern, dialect, extractor in (
+                (_BEELINE_RE, "hive", "shell_beeline"),
+                (_MYSQL_RE, "mysql", "shell_mysql_e"),
+            ):
+                if match := pattern.match(stripped):
+                    args = match[1]
+                    chunks = _EXEC_FLAG_DOUBLE_RE.findall(
+                        args + " "
+                    ) + _EXEC_FLAG_SINGLE_RE.findall(args)
+                    for chunk in chunks:
+                        emit(chunk, line_no, dialect, extractor)
+                    break
+    safe_vars = {k: redact_sql_and_extract_literals(v)[0] for k, v in variables.items()}
+    temp_views = {name: list(sources) for name, sources in views.items()}
+    return extracted, safe_vars, list(unresolved_all), temp_views, diagnostics
 
 
-def _has_balanced_delimiters(sql: str) -> bool:
+def _sql_structure(sql):
+    """Return equal-length display and matching text, or reject an unfinished token."""
+    text, valid = _without_comments(sql)
+    if not valid:
+        return None
+    shape = text = text.strip()
+    if "'" in text or '"' in text:
+        shape = _STRINGS.sub(_blank_token, text)
+        if "'" in shape or '"' in shape:
+            return None
+    if "`" in shape and ("``" in shape or "`" in re.sub(r"`[a-zA-Z0-9_.$-]+`", "", shape)):
+        return None
     depth = 0
-    in_sq = False
-    in_dq = False
-    i = 0
-    while i < len(sql):
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < len(sql) else ""
-        if (in_sq or in_dq) and ch == "\\" and nxt:
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif not in_sq and not in_dq:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth < 0:
-                    return False
-        i += 1
-    return depth == 0 and not in_sq and not in_dq
+    if "(" in shape or ")" in shape:
+        for token in _PARENS.findall(shape):
+            depth += 1 if token == "(" else -1
+            if depth < 0:
+                return None
+    return None if depth else (text, shape)
 
 
-def _split_top_level_commas(text: str) -> list[str]:
-    parts: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    in_sq = False
-    in_dq = False
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < len(text) else ""
-        if (in_sq or in_dq) and ch == "\\" and nxt:
-            buf.extend([ch, nxt])
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif not in_sq and not in_dq:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth = max(0, depth - 1)
-            elif ch == "," and depth == 0:
-                candidate = "".join(buf).strip()
-                if candidate:
-                    parts.append(candidate)
-                buf = []
-                i += 1
-                continue
-        buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _strip_sql_comments(sql: str) -> str:
-    no_line = re.sub(r"--[^\n]*", "", sql)
-    no_block = re.sub(r"/\*.*?\*/", "", no_line, flags=re.DOTALL)
-    return no_block.strip()
-
-
-def _extract_ctes(sql: str) -> tuple[set[str], list[str], str]:
-    """Return `(cte_names, physical_sources_inside_ctes, remainder_sql)`."""
-    if not _CTE_HEAD_RE.match(sql):
-        return set(), [], sql
-    cursor = _CTE_HEAD_RE.match(sql).end()  # type: ignore[union-attr]
-    cte_names: set[str] = set()
-    cte_sources: list[str] = []
-    n = len(sql)
-    while cursor < n:
-        while cursor < n and sql[cursor].isspace():
-            cursor += 1
-        name_m = re.match(r"([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(", sql[cursor:], re.IGNORECASE)
-        if not name_m:
+def _extract_ctes(sql, text, offset):
+    """Extract CTE bodies from display text using offsets in the structural mask."""
+    head = _CTE_HEAD_RE.match(sql)
+    if not head:
+        return {}, sql
+    cursor = head.end()
+    cte_names = {}
+    while True:
+        entry = _CTE_ENTRY_RE.match(sql, cursor)
+        if not entry or (name := entry[1].lower()) in cte_names:
+            return None
+        depth = 1
+        # _sql_structure has already checked every parenthesis pair.
+        for close in _PARENS.finditer(sql, entry.end()):
+            depth += 1 if close[0] == "(" else -1
+            if not depth:
+                break
+        cte_names[name] = text[offset + entry.end() : offset + close.start()]
+        cursor = close.end()
+        if not (comma := _NEXT_CTE.match(sql, cursor)):
             break
-        cte_name = name_m.group(1)
-        cte_names.add(cte_name.lower())
-        open_paren = cursor + name_m.end() - 1
-        depth = 0
-        pos = open_paren
-        in_sq = False
-        while pos < n:
-            c = sql[pos]
-            if c == "'":
-                in_sq = not in_sq
-            elif not in_sq:
-                if c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
-                    if depth == 0:
-                        break
-            pos += 1
-        body = sql[open_paren + 1 : pos]
-        for _, raw_tbl, _ in _FROM_JOIN_RE.findall(body):
-            cleaned = raw_tbl.strip("`\"' ")
-            if cleaned.lower() not in cte_names and cleaned.upper() not in _SQL_KEYWORDS:
-                if cleaned not in cte_sources:
-                    cte_sources.append(cleaned)
-        cursor = pos + 1
-        while cursor < n and sql[cursor].isspace():
-            cursor += 1
-        if cursor < n and sql[cursor] == ",":
-            cursor += 1
-            continue
-        break
-    return cte_names, cte_sources, sql[cursor:].strip()
+        cursor = comma.end()
+    return cte_names, sql[cursor:].strip()
 
 
-def _find_top_level_keyword(sql: str, keyword: str, start: int = 0) -> int | None:
-    pattern = re.compile(rf"\b{keyword}\b", re.IGNORECASE)
+def _projection_bounds(sql):
+    start = None
+    commas = []
     depth = 0
-    in_sq = False
-    in_dq = False
-    i = start
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif not in_sq and not in_dq:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth = max(0, depth - 1)
-            elif depth == 0 and sql[i : i + len(keyword)].upper() == keyword.upper():
-                m = pattern.match(sql, i)
-                if m and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
-                    return i
-        i += 1
-    return None
+    for match in _CLAUSE_RE.finditer(sql):
+        token = match[0]
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+        elif not depth:
+            if start is None and token.upper() == "SELECT":
+                start = match.end()
+            elif start is not None:
+                if token == ",":
+                    commas.append(match.start())
+                elif token.upper() == "FROM":
+                    return start, commas, match.start()
+    return start, commas, len(sql)
+
+
+def _predicates(pattern, shape, text):
+    return [
+        _WHITESPACE.sub(" ", text[match.start(1) : match.end(1)].strip())
+        for match in re.finditer(pattern, shape, flags=re.IGNORECASE | re.DOTALL)
+    ]
 
 
 def _parse_projection_item(
@@ -1226,6 +982,26 @@ def _parse_projection_item(
     text = expr_str.strip()
     if text == "*" or text.endswith(".*"):
         return [], True
+
+    # A plain column has no expression alias, literal or function to scan.
+    if direct := _SIMPLE_COLUMN.fullmatch(text):
+        prefix, column = direct.groups()
+        if column.upper() not in _SQL_KEYWORDS and (
+            not prefix or prefix.upper() not in _SQL_KEYWORDS
+        ):
+            source = (
+                alias_to_table.get(prefix, alias_to_table.get(prefix.lower()))
+                if prefix
+                else default_source_table
+            )
+            target = column if explicit_target_col is None else explicit_target_col
+            if not target:
+                return [], False
+            return [
+                ColumnProjection(
+                    target, source, column if prefix or source else None, text, "parsed"
+                )
+            ], False
 
     target_col = explicit_target_col
     value_expr = text
@@ -1246,6 +1022,12 @@ def _parse_projection_item(
                 value_expr = lhs
                 target_col = target_col or sp_m.group(2).strip('`" ')
 
+    # A valid alias cannot leave a dangling quote in its expression.
+    stripped_lits = _STRINGS.sub(" ", value_expr)
+    if '"' in stripped_lits:
+        value_expr, target_col = text, explicit_target_col
+        stripped_lits = _STRINGS.sub(" ", text)
+
     if target_col is None:
         tail_col_m = re.match(
             r"^(?:[a-zA-Z0-9_$.`]+\.)?([a-zA-Z_][a-zA-Z0-9_]*)$",
@@ -1258,64 +1040,36 @@ def _parse_projection_item(
         return [], False
 
     # Find qualified column references inside expression (e.g. `o.amount` or `hive.db.tbl.col`)
-    stripped_lits = _SQL_LITERAL_RE.sub(" ", value_expr)
     dotted_refs = re.findall(
         r"\b([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+)\b",
         stripped_lits,
     )
-    projections: list[ColumnProjection] = []
-    seen_pairs: set[tuple[str | None, str | None]] = set()
+    pairs: dict[tuple[str | None, str | None], None] = {}
     for full_path in dotted_refs:
-        seg_prefix, col = full_path.rsplit(".", 1)
-        if seg_prefix.upper() in _SQL_KEYWORDS or col.upper() in _SQL_KEYWORDS:
-            continue
-        src_tbl = alias_to_table.get(
-            seg_prefix,
-            alias_to_table.get(seg_prefix.lower()),
-        )
-        pair = (src_tbl, col)
-        if pair not in seen_pairs:
-            seen_pairs.add(pair)
-            projections.append(
-                ColumnProjection(
-                    target_column=target_col,
-                    source_raw_ref=src_tbl,
-                    source_column=col,
-                    expression_redacted=value_expr,
-                    parse_status="parsed",
-                )
-            )
+        prefix, col = full_path.rsplit(".", 1)
+        if prefix.upper() not in _SQL_KEYWORDS and col.upper() not in _SQL_KEYWORDS:
+            source = alias_to_table.get(prefix, alias_to_table.get(prefix.lower()))
+            pairs[source, col] = None
 
-    if not projections:
-        # Extract bare identifier column names when single non-CTE physical source exists
-        bare_idents = re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", stripped_lits)
+    if not pairs and default_source_table:
+        # Bare column names can be attributed only to a single physical source.
         func_names = set(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", stripped_lits))
-        candidates = [
-            tok for tok in bare_idents if tok.upper() not in _SQL_KEYWORDS and tok not in func_names
-        ]
-        if candidates and default_source_table:
-            for col in dict.fromkeys(candidates):
-                projections.append(
-                    ColumnProjection(
-                        target_column=target_col,
-                        source_raw_ref=default_source_table,
-                        source_column=col,
-                        expression_redacted=value_expr,
-                        parse_status="parsed",
-                    )
-                )
-        else:
-            projections.append(
-                ColumnProjection(
-                    target_column=target_col,
-                    source_raw_ref=default_source_table,
-                    source_column=None,
-                    expression_redacted=value_expr,
-                    parse_status="parsed",
-                )
-            )
+        for col in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", stripped_lits):
+            if col.upper() not in _SQL_KEYWORDS and col not in func_names:
+                pairs[default_source_table, col] = None
+    if not pairs:
+        pairs[default_source_table, None] = None
 
-    return projections, False
+    return [
+        ColumnProjection(
+            target_column=target_col,
+            source_raw_ref=source,
+            source_column=col,
+            expression_redacted=value_expr,
+            parse_status="parsed",
+        )
+        for source, col in pairs
+    ], False
 
 
 def parse_sql_statement_static(
@@ -1329,52 +1083,102 @@ def parse_sql_statement_static(
     temp_views: dict[str, list[str]] | None = None,
 ) -> ParsedSqlStatement:
     """Statically parse a single SQL statement into dependencies, column projections & AST hash."""
-    redacted_sql, _ = redact_sql_and_extract_literals(raw_sql)
-    macros = list(dict.fromkeys(_MACRO_RE.findall(redacted_sql)))
-    for k, v in _SET_MACRO_RE.findall(redacted_sql):
-        macros.append(f"SET {k}={v.strip()}")
-    macros = list(dict.fromkeys(macros))
+    statement = _extract_statement(
+        statement_index, start_line, end_line, dialect, extractor, raw_sql
+    )
+    return _parse_statement(statement, temp_views)
 
-    cleaned = _strip_sql_comments(redacted_sql)
+
+def _parse_statement(
+    statement: ExtractedStatement, temp_views, temporary=None, view_columns=None, cte=None, depth=0
+) -> ParsedSqlStatement:
+    statement_index = statement.statement_index
+    redacted_sql = statement.redacted_sql
+    macros = statement.macros
+    if assignments := _SET_MACRO_RE.findall(redacted_sql):
+        macros = [*macros, *dict.fromkeys(f"SET {k}={v.strip()}" for k, v in assignments)]
+    target_raw_ref: str | None = None
+    temporary_view = False
     diags: list[dict[str, Any]] = []
 
-    def _fail(msg: str) -> ParsedSqlStatement:
-        diags.append(
-            {
-                "code": "SQL_PARSE_FAILED",
-                "severity": "warning",
-                "statement_index": statement_index,
-                "start_line": start_line,
-                "message": msg,
+    def result(
+        *,
+        target=None,
+        sources=(),
+        projections=(),
+        joins=(),
+        filters=(),
+        kind=None,
+        has_star=None,
+        failed=False,
+    ):
+        if sources and "~" in cleaned and any("~" in source for source in sources):
+            return _fail(f"Statement {statement_index} has an unsupported quoted table")
+        digest = None
+        if not failed and cte is None:
+            ast = {
+                "version": _AST_HASH_VERSION,
+                "dialect": statement.dialect.lower(),
+                "macros": sorted(macros),
+                "target": target,
+                "sources": sorted(sources),
+                "projections": [
+                    {
+                        "target_col": p.target_column,
+                        "src": p.source_raw_ref,
+                        "src_col": p.source_column,
+                        "expr": _WHITESPACE.sub(" ", p.expression_redacted),
+                    }
+                    for p in projections
+                ],
+                "joins": sorted(joins),
+                "filters": sorted(filters),
             }
-        )
+            # B3 v2 distinguishes SET/USE, MERGE and SELECT by key presence.
+            if kind is not None:
+                ast["statement_kind"] = kind
+            if has_star is not None:
+                ast["has_star"] = has_star
+            digest = _sha256_json(ast)
         return ParsedSqlStatement(
             statement_index=statement_index,
-            start_line=start_line,
-            end_line=end_line,
-            dialect=dialect,
-            extractor=extractor,
+            start_line=statement.start_line,
+            end_line=statement.end_line,
+            dialect=statement.dialect,
+            extractor=statement.extractor,
             redacted_sql=redacted_sql,
-            parse_status="unknown",
-            target_raw_ref=None,
-            source_raw_refs=[],
-            projections=[],
-            join_conditions=[],
-            filter_predicates=[],
+            parse_status="unknown" if failed else "parsed",
+            target_raw_ref=target,
+            source_raw_refs=list(sources),
+            projections=list(projections),
+            join_conditions=list(joins),
+            filter_predicates=list(filters),
             macros=macros,
-            is_star_projection=False,
-            ast_hash=None,
+            is_star_projection=bool(has_star),
+            ast_hash=digest,
             can_prove_synonym=False,
             can_prove_online_join=False,
             diagnostics=diags,
         )
 
+    def _fail(msg: str) -> ParsedSqlStatement:
+        diags.append(
+            _warning(
+                "SQL_PARSE_FAILED",
+                msg,
+                statement_index=statement_index,
+                start_line=statement.start_line,
+            )
+        )
+        return result(failed=True, target=target_raw_ref if temporary_view else None)
+
+    if not (parts := _sql_structure(redacted_sql)):
+        return _fail(
+            f"Statement {statement_index} has invalid or unsupported delimiters; marked unknown"
+        )
+    text, cleaned = parts
     if not cleaned:
         return _fail(f"Statement {statement_index} is empty after stripping comments")
-    if not _has_balanced_delimiters(cleaned):
-        return _fail(
-            f"Statement {statement_index} has unbalanced parentheses or quotes; marked unknown"
-        )
 
     first_word_m = re.match(r"^\s*([a-zA-Z]+)", cleaned)
     first_word = first_word_m.group(1).upper() if first_word_m else ""
@@ -1386,80 +1190,118 @@ def parse_sql_statement_static(
 
     # Pure SET / USE configuration statement contributes macro context without failing parse
     if first_word in {"SET", "USE"}:
-        ast_payload = {
-            "version": _AST_HASH_VERSION,
-            "dialect": dialect.lower(),
-            "macros": sorted(macros),
-            "target": None,
-            "sources": [],
-            "projections": [],
-            "joins": [],
-            "filters": [],
-            "statement_kind": first_word,
-        }
-        return ParsedSqlStatement(
-            statement_index=statement_index,
-            start_line=start_line,
-            end_line=end_line,
-            dialect=dialect,
-            extractor=extractor,
-            redacted_sql=redacted_sql,
-            parse_status="parsed",
-            target_raw_ref=None,
-            source_raw_refs=[],
-            projections=[],
-            join_conditions=[],
-            filter_predicates=[],
-            macros=macros,
-            is_star_projection=False,
-            ast_hash=_sha256_json(ast_payload),
-            can_prove_synonym=False,
-            can_prove_online_join=False,
-            diagnostics=[],
-        )
+        return result(kind=first_word)
 
-    target_raw_ref: str | None = None
     explicit_target_cols: list[str] = []
-    select_portion = cleaned
-
-    ins_m = _INSERT_TGT_RE.match(cleaned)
-    crt_m = _CREATE_TGT_RE.match(cleaned)
-    mrg_m = _MERGE_RE.match(cleaned)
-
-    if ins_m:
-        target_raw_ref = ins_m.group(1).strip('`" ')
-        if ins_m.group(2):
-            explicit_target_cols = [c.strip('`" ') for c in ins_m.group(2).split(",") if c.strip()]
-        select_portion = cleaned[ins_m.start(3) :].strip()
-    elif crt_m:
-        target_raw_ref = crt_m.group(1).strip('`" ')
-        select_portion = cleaned[crt_m.start(2) :].strip()
+    prefix = _INSERT_TGT_RE.match(cleaned) if first_word == "INSERT" else None
+    if first_word == "CREATE":
+        prefix = _CREATE_TGT_RE.match(cleaned)
+    mrg_m = _MERGE_RE.match(cleaned) if first_word == "MERGE" else None
+    query = cleaned[prefix.start("query") :] if prefix else cleaned
+    if mrg_m and mrg_m[2]:
+        query = mrg_m[2]
+    offset = mrg_m.start(2) if mrg_m and mrg_m[2] else len(cleaned) - len(query)
+    if not (ctes := _extract_ctes(query, text, offset)):
+        return _fail(f"Statement {statement_index} has an unsupported CTE; marked unknown")
+    cte_names, main_query = ctes
+    if first_word == "WITH" and (prefix := _INSERT_TGT_RE.match(main_query)):
+        main_query = main_query[prefix.start("query") :]
+    if prefix:
+        target_raw_ref = prefix["target"].replace("`", "")
+        temporary_view = first_word == "CREATE" and bool(prefix["temporary"])
+        if temporary_view and temporary is not None:
+            temporary.add(statement_index)
+        if (first_word != "CREATE" or temporary_view) and prefix["columns"]:
+            start, end = prefix.span("columns")
+            offset = len(cleaned) - len(prefix.string)
+            columns = text[offset + start : offset + end]
+            explicit_target_cols = [c.strip('`" ') for c in columns.split(",") if c.strip()]
     elif mrg_m:
-        target_raw_ref = mrg_m.group(1).strip('`" ')
+        target_raw_ref = mrg_m[1].replace("`", "")
+    elif first_word in {"INSERT", "CREATE", "MERGE", "WITH"} and re.search(
+        r"\b(?:INTO|TABLE|VIEW|OVERWRITE)\s+~", cleaned, re.I
+    ):
+        return _fail(f"Statement {statement_index} has an unsupported quoted target")
 
-    cte_names, cte_sources, main_query = _extract_ctes(select_portion)
     temp_map = temp_views or {}
+    outer_columns = view_columns
+    sources: dict[str, None] = {}
+    # A WITH clause has a private, ordered scope. Each body sees only earlier
+    # definitions. Share the SQL view projection rules, including star handling.
+    if cte_names:
+        if depth >= 64:
+            return _fail(f"Statement {statement_index} exceeds the supported CTE nesting depth")
+        temp_map = temp_map.copy()
+        view_columns = dict(view_columns or {})
+        for name in cte_names:
+            temp_map.pop(name, None)
+            view_columns.pop(name, None)
+        for name, body in cte_names.items():
+            # A one-column pass-through carries only the named binding. A
+            # nested query or a computed projection needs the full parser.
+            simple = _CTE_COLUMN.fullmatch(body)
+            if (
+                simple
+                and simple[1].upper() not in _SQL_KEYWORDS
+                and simple[2].upper() not in _SQL_KEYWORDS
+                and (simple[2] not in temp_map or simple[2] in view_columns)
+                and not (simple[3] and _FROM_JOIN_RE.search(simple[3]))
+            ):
+                col, source, _ = simple.groups()
+                if source not in temp_map and source.lower() in view_columns:
+                    source = source.lower()
+                refs = temp_map.get(source, [source])
+                fields = view_columns.get(source)
+                deps = fields.get(col, ()) if fields is not None else [(source, col)]
+                view_columns[name] = {col: deps}
+            else:
+                inner = _parse_statement(
+                    replace(statement, redacted_sql=body),
+                    temp_map,
+                    view_columns=view_columns,
+                    cte=name,
+                    depth=depth + 1,
+                )
+                if inner.parse_status != "parsed" or name not in view_columns:
+                    return _fail(
+                        f"Statement {statement_index} has an unsupported CTE; marked unknown"
+                    )
+                refs = inner.source_raw_refs
+            if any(s.lower() in cte_names for s in refs):
+                return _fail(f"Statement {statement_index} has an unsupported CTE reference")
+            temp_map[name] = refs
+            sources.update(dict.fromkeys(refs))
 
-    sources: list[str] = []
     alias_to_table: dict[str, str] = {}
+    expanded_views: set[str] = set()
+    logical_inputs = set()
 
     def _add_physical_source(raw_tbl: str, alias: str | None = None) -> None:
-        cleaned_tbl = raw_tbl.strip("`\"' ")
+        cleaned_tbl = raw_tbl.replace("`", "")
         if not cleaned_tbl or cleaned_tbl.upper() in _SQL_KEYWORDS:
             return
-        if cleaned_tbl.lower() in cte_names:
-            return
+        if view_columns and cleaned_tbl not in temp_map and cleaned_tbl.lower() in view_columns:
+            cleaned_tbl = cleaned_tbl.lower()
+        if view_columns:
+            logical_inputs.add(cleaned_tbl)
         if cleaned_tbl in temp_map:
             resolved_views = temp_map[cleaned_tbl]
-            for rv in resolved_views:
-                if rv not in sources:
-                    sources.append(rv)
+            if resolved_views:
+                if cleaned_tbl not in expanded_views:
+                    sources.update(dict.fromkeys(resolved_views))
+                    expanded_views.add(cleaned_tbl)
+                # Only SQL definitions carry a projection map. Preserve explicit
+                # Spark API bindings when no such definition is available.
+                source = (
+                    cleaned_tbl
+                    if view_columns and cleaned_tbl in view_columns
+                    else resolved_views[-1]
+                )
                 if alias:
-                    alias_to_table[alias] = rv
-                alias_to_table[cleaned_tbl] = rv
+                    alias_to_table[alias] = source
+                alias_to_table[cleaned_tbl] = source
             return
-        if cleaned_tbl not in sources:
-            sources.append(cleaned_tbl)
+        sources[cleaned_tbl] = None
         short = cleaned_tbl.split(".")[-1]
         alias_to_table[cleaned_tbl] = cleaned_tbl
         alias_to_table[short] = cleaned_tbl
@@ -1467,95 +1309,58 @@ def parse_sql_statement_static(
             alias_to_table[alias] = cleaned_tbl
             alias_to_table[alias.lower()] = cleaned_tbl
 
-    for s in cte_sources:
-        _add_physical_source(s)
-
     if mrg_m:
         if mrg_m.group(3):
             _add_physical_source(mrg_m.group(3), mrg_m.group(4))
         elif mrg_m.group(2):
-            for _, sub_tbl, sub_alias in _FROM_JOIN_RE.findall(mrg_m.group(2)):
+            for _, sub_tbl, sub_alias in _FROM_JOIN_RE.findall(main_query):
                 _add_physical_source(sub_tbl, sub_alias)
-        join_conditions = [re.sub(r"\s+", " ", mrg_m.group(5).strip())]
-        projections: list[ColumnProjection] = []
-        ast_payload = {
-            "version": _AST_HASH_VERSION,
-            "dialect": dialect.lower(),
-            "macros": sorted(macros),
-            "target": target_raw_ref,
-            "sources": sorted(sources),
-            "projections": [],
-            "joins": join_conditions,
-            "filters": [],
-        }
-        return ParsedSqlStatement(
-            statement_index=statement_index,
-            start_line=start_line,
-            end_line=end_line,
-            dialect=dialect,
-            extractor=extractor,
-            redacted_sql=redacted_sql,
-            parse_status="parsed",
-            target_raw_ref=target_raw_ref,
-            source_raw_refs=sources,
-            projections=projections,
-            join_conditions=join_conditions,
-            filter_predicates=[],
-            macros=macros,
-            is_star_projection=False,
-            ast_hash=_sha256_json(ast_payload),
-            can_prove_synonym=False,
-            can_prove_online_join=False,
-            diagnostics=diags,
-        )
+        join_conditions = [_WHITESPACE.sub(" ", text[mrg_m.start(5) : mrg_m.end(5)].strip())]
+        return result(target=target_raw_ref, sources=sources, joins=join_conditions)
 
-    sel_pos = _find_top_level_keyword(main_query, "SELECT")
-    from_pos = _find_top_level_keyword(main_query, "FROM")
-    if sel_pos is None:
+    start, commas, end = _projection_bounds(main_query)
+    if start is None:
         return _fail(
             f"Statement {statement_index} lacks a valid SELECT clause; parse marked as unknown"
         )
+    # The mask preserves offsets. Read actual expressions only from the redacted text.
+    main_text = text[len(cleaned) - len(main_query) :]
+    raw_items = []
+    for stop in [*commas, end]:
+        item = main_text[start:stop].strip()
+        if not raw_items:
+            item = re.sub(r"^DISTINCT\s+", "", item, flags=re.IGNORECASE).strip()
+        if not item:
+            return _fail(f"Statement {statement_index} has an invalid or empty SELECT list")
+        raw_items.append(item)
+        start = stop + 1
 
-    select_list_end = from_pos if from_pos is not None and from_pos > sel_pos else len(main_query)
-    select_list_raw = main_query[sel_pos + len("SELECT") : select_list_end].strip()
-    select_list_raw = re.sub(r"^DISTINCT\s+", "", select_list_raw, flags=re.IGNORECASE).strip()
-    if not select_list_raw or select_list_raw.endswith(","):
-        return _fail(
-            f"Statement {statement_index} has invalid or empty SELECT list; marked unknown"
-        )
-
-    # Extract FROM / JOIN sources and aliases
-    from_tail = main_query[from_pos:] if from_pos is not None else ""
-    if from_pos is not None and not from_tail[4:].strip():
+    tail = main_query[end:]
+    if tail and not tail[4:].strip():
         return _fail(f"Statement {statement_index} has empty FROM clause; marked unknown")
-    for _, tbl_ref, alias in _FROM_JOIN_RE.findall(from_tail):
+    for _, tbl_ref, alias in _FROM_JOIN_RE.findall(tail):
         _add_physical_source(tbl_ref, alias)
 
-    # Extract JOIN ON conditions & WHERE / HAVING filter predicates for AST sensitivity
-    join_conditions = [
-        re.sub(r"\s+", " ", cond.strip())
-        for cond in re.findall(
-            r"\bON\s+(.+?)(?=\b(?:LEFT|RIGHT|INNER|OUTER|FULL|CROSS|JOIN|WHERE|GROUP|HAVING|ORDER|LIMIT)\b|$)",
-            from_tail,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    ]
-    filter_predicates = [
-        re.sub(r"\s+", " ", cond.strip())
-        for cond in re.findall(
-            r"\b(?:WHERE|HAVING)\s+(.+?)(?=\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION)\b|$)",
-            from_tail,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-    ]
+    if temporary_view and any(s.lower() == target_raw_ref.lower() for s in sources):
+        return _fail(f"Statement {statement_index} refers to its own temporary view")
 
-    default_source = sources[0] if len(sources) == 1 else None
-    raw_items = _split_top_level_commas(select_list_raw)
-    if not raw_items:
-        return _fail(f"Statement {statement_index} SELECT projections could not be parsed")
-
+    tail_text = main_text[end:]
+    join_conditions = _predicates(
+        r"\bON\s+(.+?)(?=\b(?:LEFT|RIGHT|INNER|OUTER|FULL|CROSS|JOIN|WHERE|GROUP|HAVING|ORDER|LIMIT)\b|$)",
+        tail,
+        tail_text,
+    )
+    filter_predicates = _predicates(
+        r"\b(?:WHERE|HAVING)\s+(.+?)(?=\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION)\b|$)",
+        tail,
+        tail_text,
+    )
+    through_view = view_columns and not logical_inputs.isdisjoint(view_columns)
+    default_inputs = logical_inputs if through_view else sources
+    default_source = next(iter(default_inputs)) if len(default_inputs) == 1 else None
     all_projections: list[ColumnProjection] = []
     has_star = False
+    outputs = {} if temporary_view or cte else None
     for idx, expr in enumerate(raw_items):
         explicit_col = explicit_target_cols[idx] if idx < len(explicit_target_cols) else None
         item_projs, item_star = _parse_projection_item(
@@ -1566,7 +1371,55 @@ def parse_sql_statement_static(
         )
         if item_star:
             has_star = True
-        all_projections.extend(item_projs)
+        if outputs is not None and item_projs:
+            name = item_projs[0].target_column.lower()
+            outputs[name] = outputs.get(name, 0) + 1
+        if not through_view:
+            all_projections.extend(item_projs)
+            continue
+        for item in item_projs:
+            if item.source_raw_ref not in view_columns:
+                all_projections.append(item)
+                continue
+            fields = view_columns[item.source_raw_ref]
+            for source, column in fields.get(item.source_column, [(None, None)]):
+                all_projections.append(
+                    ColumnProjection(
+                        item.target_column,
+                        source,
+                        column,
+                        item.expression_redacted,
+                        "parsed" if source and column else "unknown",
+                    )
+                )
+
+    if outputs is not None:
+        mismatch = explicit_target_cols and (
+            has_star or len(explicit_target_cols) != len(raw_items)
+        )
+        if mismatch or any(n > 1 for n in outputs.values()):
+            all_projections = [
+                replace(p, source_raw_ref=None, source_column=None, parse_status="unknown")
+                if mismatch or outputs[p.target_column.lower()] > 1
+                else p
+                for p in all_projections
+            ]
+        if outer_columns is not None:
+            fields = defaultdict(list)
+            for p in all_projections:
+                if p.source_raw_ref and p.source_column:
+                    fields[p.target_column].append((p.source_raw_ref, p.source_column))
+            # A star can forward proven input bindings but cannot create new ones.
+            if (
+                has_star
+                and len(raw_items) == 1
+                and not explicit_target_cols
+                and len(logical_inputs) == 1
+            ):
+                source = next(iter(logical_inputs))
+                if raw_items == ["*"] or alias_to_table.get(raw_items[0][:-2]) == source:
+                    fields = view_columns.get(source, fields)
+            outer_columns[cte or target_raw_ref] = fields
 
     if has_star:
         diags.append(
@@ -1581,45 +1434,25 @@ def parse_sql_statement_static(
             }
         )
 
-    ast_payload = {
-        "version": _AST_HASH_VERSION,
-        "dialect": dialect.lower(),
-        "macros": sorted(macros),
-        "target": target_raw_ref,
-        "sources": sorted(sources),
-        "projections": [
-            {
-                "target_col": p.target_column,
-                "src": p.source_raw_ref,
-                "src_col": p.source_column,
-                "expr": re.sub(r"\s+", " ", p.expression_redacted),
-            }
-            for p in all_projections
-        ],
-        "joins": sorted(join_conditions),
-        "filters": sorted(filter_predicates),
-        "has_star": has_star,
-    }
-    return ParsedSqlStatement(
-        statement_index=statement_index,
-        start_line=start_line,
-        end_line=end_line,
-        dialect=dialect,
-        extractor=extractor,
-        redacted_sql=redacted_sql,
-        parse_status="parsed",
-        target_raw_ref=target_raw_ref,
-        source_raw_refs=sources,
+    return result(
+        target=target_raw_ref,
+        sources=sources,
         projections=all_projections,
-        join_conditions=join_conditions,
-        filter_predicates=filter_predicates,
-        macros=macros,
-        is_star_projection=has_star,
-        ast_hash=_sha256_json(ast_payload),
-        can_prove_synonym=False,
-        can_prove_online_join=False,
-        diagnostics=diags,
+        joins=join_conditions,
+        filters=filter_predicates,
+        has_star=has_star,
     )
+
+
+def _parse_script(extracted, temp_views):
+    """A SQL view becomes visible only after its own defining statement."""
+    parsed, temporary, view_columns = [], set(), {}
+    for statement in extracted:
+        stmt = _parse_statement(statement, temp_views, temporary, view_columns)
+        parsed.append(stmt)
+        if stmt.statement_index in temporary and stmt.target_raw_ref:
+            temp_views[stmt.target_raw_ref] = stmt.source_raw_refs.copy()
+    return parsed, temporary
 
 
 class SnapshotRefCatalog:
@@ -1638,134 +1471,79 @@ class SnapshotRefCatalog:
             self.by_db_table.setdefault(db_tbl, []).append(tbl.table_fqn)
             self.by_short_name.setdefault(tbl.table_name.lower(), []).append(tbl.table_fqn)
 
+    def resolve_for_task(self, raw_ref: str, diagnostics: list[dict]) -> TableRefResolution:
+        ref = self.resolve(raw_ref)
+        if ref.warning_code:
+            diagnostics.append(_warning(ref.warning_code, ref.warning_message))
+        return ref
+
     def resolve(self, raw_ref: str) -> TableRefResolution:
         """Strictly resolve raw table ref against snapshot without guessing on ambiguity."""
         cleaned = raw_ref.strip("`\"' ")
         parts = [p.strip() for p in cleaned.split(".") if p.strip()]
-        if not parts:
+
+        def unavailable(
+            code: str,
+            message: str,
+            *,
+            status: str = "unresolved",
+            normalized: str = cleaned,
+            candidates: list[str] | None = None,
+        ) -> TableRefResolution:
             return TableRefResolution(
                 raw_ref=raw_ref,
-                normalized_ref=cleaned,
+                normalized_ref=normalized,
                 table_fqn=None,
-                status="unresolved",
+                status=status,
                 jump_allowed=False,
-                warning_code="REF_UNRESOLVED",
-                warning_message="Empty table reference cannot be resolved",
+                warning_code=code,
+                warning_message=message,
+                candidates=candidates or [],
             )
 
+        if not parts:
+            return unavailable("REF_UNRESOLVED", "Empty table reference cannot be resolved")
         if any("$" in p or "{" in p for p in parts):
-            return TableRefResolution(
-                raw_ref=raw_ref,
-                normalized_ref=cleaned,
-                table_fqn=None,
-                status="unresolved",
-                jump_allowed=False,
-                warning_code="REF_UNRESOLVED_VARIABLE",
-                warning_message=(
-                    f"Reference '{cleaned}' contains unresolved variable placeholder; "
-                    "jump disabled and original reference preserved"
-                ),
+            return unavailable(
+                "REF_UNRESOLVED_VARIABLE",
+                f"Reference '{cleaned}' contains unresolved variable placeholder; "
+                "jump disabled and original reference preserved",
             )
 
         if len(parts) >= 3:
-            fqn = f"{parts[0]}.{parts[1]}.{parts[2]}"
-            if fqn in self.known_fqns:
-                return TableRefResolution(
-                    raw_ref=raw_ref,
-                    normalized_ref=fqn,
-                    table_fqn=fqn,
-                    status="resolved",
-                    jump_allowed=True,
-                    warning_code=None,
-                    warning_message=None,
-                )
-            return TableRefResolution(
-                raw_ref=raw_ref,
-                normalized_ref=fqn,
-                table_fqn=None,
-                status="out_of_snapshot",
-                jump_allowed=False,
-                warning_code="REF_OUT_OF_SNAPSHOT",
-                warning_message=(
+            fqn = ".".join(parts[:3])
+            if fqn not in self.known_fqns:
+                return unavailable(
+                    "REF_OUT_OF_SNAPSHOT",
                     f"Table '{fqn}' is outside current project snapshot; "
-                    "preserving raw reference without jump"
-                ),
-            )
-
-        if len(parts) == 2:
-            key = f"{parts[0]}.{parts[1]}".lower()
-            matches = sorted(set(self.by_db_table.get(key, [])))
-            if len(matches) == 1:
-                return TableRefResolution(
-                    raw_ref=raw_ref,
-                    normalized_ref=matches[0],
-                    table_fqn=matches[0],
-                    status="resolved",
-                    jump_allowed=True,
-                    warning_code=None,
-                    warning_message=None,
+                    "preserving raw reference without jump",
+                    status="out_of_snapshot",
+                    normalized=fqn,
+                )
+        else:
+            short = len(parts) == 1
+            index = self.by_short_name if short else self.by_db_table
+            matches = sorted(set(index.get(".".join(parts).lower(), [])))
+            if not matches:
+                label = "Table" if short else "Reference"
+                return unavailable(
+                    "REF_UNRESOLVED",
+                    f"{label} '{cleaned}' was not found in current project snapshot",
                 )
             if len(matches) > 1:
-                return TableRefResolution(
-                    raw_ref=raw_ref,
-                    normalized_ref=cleaned,
-                    table_fqn=None,
+                choices = ", ".join(matches)
+                return unavailable(
+                    "REF_CATALOG_AMBIGUOUS",
+                    f"Short reference '{cleaned}' is ambiguous across ({choices}); "
+                    "refusing candidate jump"
+                    if short
+                    else f"Reference '{cleaned}' matches multiple catalogs ({choices}); "
+                    "cross-catalog jump is blocked to avoid table confusion",
                     status="ambiguous",
-                    jump_allowed=False,
-                    warning_code="REF_CATALOG_AMBIGUOUS",
-                    warning_message=(
-                        f"Reference '{cleaned}' matches multiple catalogs ({', '.join(matches)}); "
-                        "cross-catalog jump is blocked to avoid table confusion"
-                    ),
                     candidates=matches,
                 )
-            return TableRefResolution(
-                raw_ref=raw_ref,
-                normalized_ref=cleaned,
-                table_fqn=None,
-                status="unresolved",
-                jump_allowed=False,
-                warning_code="REF_UNRESOLVED",
-                warning_message=(
-                    f"Reference '{cleaned}' was not found in current project snapshot"
-                ),
-            )
-
-        short_key = parts[0].lower()
-        matches = sorted(set(self.by_short_name.get(short_key, [])))
-        if len(matches) == 1:
-            return TableRefResolution(
-                raw_ref=raw_ref,
-                normalized_ref=matches[0],
-                table_fqn=matches[0],
-                status="resolved",
-                jump_allowed=True,
-                warning_code=None,
-                warning_message=None,
-            )
-        if len(matches) > 1:
-            return TableRefResolution(
-                raw_ref=raw_ref,
-                normalized_ref=cleaned,
-                table_fqn=None,
-                status="ambiguous",
-                jump_allowed=False,
-                warning_code="REF_CATALOG_AMBIGUOUS",
-                warning_message=(
-                    f"Short reference '{cleaned}' is ambiguous across ({', '.join(matches)}); "
-                    "refusing candidate jump"
-                ),
-                candidates=matches,
-            )
-        return TableRefResolution(
-            raw_ref=raw_ref,
-            normalized_ref=cleaned,
-            table_fqn=None,
-            status="unresolved",
-            jump_allowed=False,
-            warning_code="REF_UNRESOLVED",
-            warning_message=f"Table '{cleaned}' was not found in current project snapshot",
-        )
+            fqn = matches[0]
+        return TableRefResolution.resolved(raw_ref, fqn)
 
 
 def render_task_sql(task_id, version_id, statements):
@@ -1777,6 +1555,22 @@ def render_task_sql(task_id, version_id, statements):
     )
 
 
+def _task_key(base: str, used: dict[str, int]) -> str:
+    """Reserve every emitted key, including suffixes a real version might contain."""
+    limit = 384  # ZoneBTaskSnapshot.task_identity_key
+    if len(base) > limit:
+        base = "long:" + _sha256_json(base)
+    n = used.get(base, 0)
+    while True:
+        suffix = f"#dup{n}" if n else ""
+        key = base[: limit - len(suffix)] + suffix
+        n += 1
+        if key not in used:
+            used[key] = 1
+            used[base] = n
+            return key
+
+
 def parse_zone_b_lineage(
     *,
     project_id: str,
@@ -1786,7 +1580,6 @@ def parse_zone_b_lineage(
     header_diagnostics: Sequence[dict[str, Any]] = (),
 ) -> ParsedZoneBLineageResult:
     """Parse DTB task metadata rows into immutable B2 lineage edges and redacted B3 SQL."""
-    catalog = SnapshotRefCatalog(parsed_tables)
     batch_diags: list[dict[str, Any]] = list(header_diagnostics)
 
     if not include_lineage:
@@ -1797,6 +1590,7 @@ def parse_zone_b_lineage(
         }
         batch_diags.append(disabled_diag)
         bundles: dict[str, TableLineageBundle] = {}
+        disabled_hash = _sha256_json({"version": _LINEAGE_HASH_VERSION, "disabled": True})
         for tbl in parsed_tables:
             b2_doc = {
                 "layer": "zone_b_b2",
@@ -1809,7 +1603,7 @@ def parse_zone_b_lineage(
             bundles[tbl.table_fqn] = TableLineageBundle(
                 table_fqn=tbl.table_fqn,
                 lineage_collected=False,
-                lineage_hash=_sha256_json({"version": _LINEAGE_HASH_VERSION, "disabled": True}),
+                lineage_hash=disabled_hash,
                 etl_ast_hash=None,
                 raw_static_hash=_sha256_json({"table_fqn": tbl.table_fqn, "tasks": []}),
                 b2_lineage_json=json.dumps(b2_doc, sort_keys=True, ensure_ascii=False, indent=2),
@@ -1827,17 +1621,14 @@ def parse_zone_b_lineage(
         )
 
     # Index Excel-declared output_task_id -> table_fqn (priority over task.output_table_name)
+    catalog = SnapshotRefCatalog(parsed_tables)
     excel_fqns_by_task_id: dict[str, list[str]] = {}
     for tbl in parsed_tables:
         if tbl.output_task_id:
             excel_fqns_by_task_id.setdefault(tbl.output_task_id.strip(), []).append(tbl.table_fqn)
 
     # First pass: parse tasks independently without ever merging by task_name
-    normalized_rows = [
-        {_canonical_task_header(k): v for k, v in row.items()}
-        for row in raw_task_rows
-        if isinstance(row, dict)
-    ]
+    normalized_rows = _normalize_task_rows(raw_task_rows)
 
     # Detect same task_id with tied modified_time across multiple versions
     versions_by_task_id: dict[str, list[tuple[str, str]]] = {}
@@ -1859,56 +1650,53 @@ def parse_zone_b_lineage(
     tasks: list[ParsedTaskRecord] = []
     edges: list[LineageEdgeRecord] = []
     tasks_by_id: dict[str, list[ParsedTaskRecord]] = {}
-    parsed_stmts_by_task_key: dict[str, list[ParsedSqlStatement]] = {}
     seen_identity_keys: dict[str, int] = {}
+
+    # A task export can contain many versions of the same Spark script. Keep
+    # only the last script in this batch. Identity, resolution and edges remain per row.
+    @lru_cache(maxsize=1)
+    def spark_script(src):
+        views = {}
+        _collect_temp_views_from_text(src, views)
+        bindings = {name: list(sources) for name, sources in views.items()}
+        statements = [
+            _extract_statement(i, start, end, "spark", "spark_sql", sql)
+            for i, (start, end, sql) in enumerate(split_sql_statements(src), 1)
+        ]
+        return statements, bindings, _parse_script(statements, bindings)
 
     for row_idx, r in enumerate(normalized_rows):
         source_sys = str(r.get("source_system") or "dtb").strip() or "dtb"
         source_proj = str(r.get("project_name") or "").strip()
         raw_tid = str(r.get("task_id") or "").strip()
+        task_id = raw_tid or f"missing_{row_idx}"
         t_diags: list[dict[str, Any]] = []
         if not raw_tid:
-            task_id = f"missing_{row_idx}"
             t_diags.append(
-                {
-                    "code": "TASK_ID_MISSING",
-                    "severity": "warning",
-                    "row_index": row_idx,
-                    "message": (
-                        f"Task row {row_idx} is missing task_id; isolated under '{task_id}'"
-                    ),
-                }
+                _warning(
+                    "TASK_ID_MISSING",
+                    f"Task row {row_idx} is missing task_id; isolated under '{task_id}'",
+                    row_index=row_idx,
+                )
             )
-        else:
-            task_id = raw_tid
-
-        if raw_tid in tied_task_ids:
+        elif raw_tid in tied_task_ids:
             t_diags.append(
-                {
-                    "code": "TASK_VERSION_TIE",
-                    "severity": "warning",
-                    "task_id": raw_tid,
-                    "message": (
-                        f"Task '{raw_tid}' has multiple versions sharing the same modified_time; "
-                        "preserving each version independently"
-                    ),
-                }
+                _warning(
+                    "TASK_VERSION_TIE",
+                    f"Task '{raw_tid}' has multiple versions sharing the same modified_time; "
+                    "preserving each version independently",
+                    task_id=raw_tid,
+                )
             )
 
         version_id = str(r.get("version_id") or "1").strip() or "1"
         base_identity = f"{source_sys}::{project_id}::{source_proj}::{task_id}::v{version_id}"
-        dup_n = seen_identity_keys.get(base_identity, 0)
-        seen_identity_keys[base_identity] = dup_n + 1
-        task_identity_key = base_identity if dup_n == 0 else f"{base_identity}#dup{dup_n}"
+        task_identity_key = _task_key(base_identity, seen_identity_keys)
 
         task_name = str(r.get("task_name") or "").strip()
         if not task_name:
             t_diags.append(
-                {
-                    "code": "MISSING_TASK_COLUMNS",
-                    "severity": "warning",
-                    "message": f"Task '{task_identity_key}' has empty task_name",
-                }
+                _warning("MISSING_TASK_COLUMNS", f"Task '{task_identity_key}' has empty task_name")
             )
 
         canonical_type, type_diag = canonicalize_task_type(r.get("task_type"))
@@ -1916,214 +1704,104 @@ def parse_zone_b_lineage(
             t_diags.append(type_diag)
 
         task_src = str(r.get("task_src") or "")
-        upstream_ids = _parse_upstream_ids(r.get("upstream_tasks"))
-        declared_out_raw = (
-            str(r.get("output_table_name")).strip()
-            if r.get("output_table_name") not in (None, "")
-            else None
-        )
-        modified_raw = (
-            str(r.get("modified_time")).strip()
-            if r.get("modified_time") not in (None, "")
-            else None
-        )
-        schedule_cron = (
-            str(r.get("schedule_cron")).strip()
-            if r.get("schedule_cron") not in (None, "")
-            else None
-        )
+        upstream_ids = parse_export_list(r.get("upstream_tasks"), task_ids=True)
+        declared_out_raw = _optional_text(r.get("output_table_name"))
+        modified_raw = _optional_text(r.get("modified_time"))
+        schedule_cron = _optional_text(r.get("schedule_cron"))
 
         resolved_vars: dict[str, str] = {}
         unresolved_vars: list[str] = []
         temp_views: dict[str, list[str]] = {}
-        parsed_stmts: list[ParsedSqlStatement] = []
+        extracted: list[ExtractedStatement] = []
+        parsed_stmts, temporary = [], set()
         parse_status = "unknown"
-        dialect = "unknown"
+        dialect = canonical_type
 
         if canonical_type == "spark":
-            dialect = "spark"
             if not task_src.strip():
-                parse_status = "unknown"
                 t_diags.append(
-                    {
-                        "code": "SQL_PARSE_FAILED",
-                        "severity": "warning",
-                        "message": f"Spark task '{task_id}' has empty task_src; marked unknown",
-                    }
+                    _warning(
+                        "SQL_PARSE_FAILED",
+                        f"Spark task '{task_id}' has empty task_src; marked unknown",
+                    )
                 )
             else:
-                _collect_temp_views_from_text(task_src, temp_views)
-                for s_idx, (s_line, e_line, sub_sql) in enumerate(
-                    split_sql_statements(task_src), start=1
-                ):
-                    parsed_stmts.append(
-                        parse_sql_statement_static(
-                            statement_index=s_idx,
-                            start_line=s_line,
-                            end_line=e_line,
-                            dialect="spark",
-                            extractor="spark_sql",
-                            raw_sql=sub_sql,
-                            temp_views=temp_views,
-                        )
-                    )
+                extracted, bindings, (parsed_stmts, temporary) = spark_script(task_src)
+                temp_views = {name: refs.copy() for name, refs in bindings.items()}
         elif canonical_type == "shell":
-            ext_stmts, resolved_vars, unresolved_vars, temp_views, sh_diags = (
-                extract_shell_statements(task_src)
+            extracted, resolved_vars, unresolved_vars, temp_views, sh_diags = _extract_shell(
+                task_src
             )
             t_diags.extend(sh_diags)
-            if not ext_stmts:
-                parse_status = "unknown"
-                dialect = "shell"
+            if not extracted:
                 t_diags.append(
-                    {
-                        "code": "SHELL_NO_SQL_EXTRACTED",
-                        "severity": "warning",
-                        "message": (
-                            f"Shell task '{task_id}' yielded no Livy/Beeline/MySQL SQL statements; "
-                            "parse marked unknown"
-                        ),
-                    }
+                    _warning(
+                        "SHELL_NO_SQL_EXTRACTED",
+                        f"Shell task '{task_id}' yielded no Livy/Beeline/MySQL SQL statements; "
+                        "parse marked unknown",
+                    )
                 )
             else:
-                dialects = {s.dialect for s in ext_stmts}
+                parsed_stmts, temporary = _parse_script(extracted, temp_views)
+                dialects = {s.dialect for s in extracted}
                 dialect = next(iter(dialects)) if len(dialects) == 1 else "mixed"
-                for ext in ext_stmts:
-                    parsed_stmts.append(
-                        parse_sql_statement_static(
-                            statement_index=ext.statement_index,
-                            start_line=ext.start_line,
-                            end_line=ext.end_line,
-                            dialect=ext.dialect,
-                            extractor=ext.extractor,
-                            raw_sql=ext.raw_sql,
-                            temp_views=temp_views,
-                        )
-                    )
         elif canonical_type == "merge_onself":
-            dialect = "merge_onself"
-            merge_tbl, _decoded_conf, conf_diag = decode_merge_onself_conf(r.get("task_conf"))
+            merge_tbl, _, conf_diag = decode_merge_onself_conf(r.get("task_conf"))
             if conf_diag is not None:
                 t_diags.append(conf_diag)
-                parse_status = "unknown"
             elif merge_tbl:
                 parse_status = "parsed"
-                if not declared_out_raw:
-                    declared_out_raw = merge_tbl
-                res = catalog.resolve(merge_tbl)
-                if res.warning_code:
-                    t_diags.append(
-                        {
-                            "code": res.warning_code,
-                            "severity": "warning",
-                            "message": res.warning_message,
-                        }
-                    )
-                edges.append(
-                    LineageEdgeRecord(
-                        task_identity_key=task_identity_key,
-                        edge_level="table",
-                        evidence_source="merge_onself",
-                        source_raw_ref=res.normalized_ref,
-                        source_table_fqn=res.table_fqn,
-                        source_column=None,
-                        target_raw_ref=res.normalized_ref,
-                        target_table_fqn=res.table_fqn,
-                        target_column=None,
-                        expression_redacted=None,
-                        parse_status="parsed",
-                        source_resolution_status=res.status,
-                        target_resolution_status=res.status,
-                        resolution_warning=res.warning_message,
-                        statement_index=None,
-                    )
-                )
+                declared_out_raw = declared_out_raw or merge_tbl
+                res = catalog.resolve_for_task(merge_tbl, t_diags)
+                edges.append(_inferred_edge(task_identity_key, res, res))
 
         if parsed_stmts:
             for ps in parsed_stmts:
-                t_diags.extend(ps.diagnostics)
+                t_diags.extend(d.copy() for d in ps.diagnostics)
             statuses = {ps.parse_status for ps in parsed_stmts}
             if statuses == {"parsed"} and not unresolved_vars:
                 parse_status = "parsed"
             elif "parsed" in statuses:
                 parse_status = "partial"
-            else:
-                parse_status = "unknown"
 
         # Resolve task output table with Excel output_task_id priority and ID-vs-FQN conflict check
-        sql_target_refs = [ps.target_raw_ref for ps in parsed_stmts if ps.target_raw_ref]
+        sql_target_refs = [
+            ps.target_raw_ref
+            for ps in parsed_stmts
+            if ps.target_raw_ref and ps.statement_index not in temporary
+        ]
         effective_out_raw = declared_out_raw or (sql_target_refs[-1] if sql_target_refs else None)
 
         excel_linked_fqns = excel_fqns_by_task_id.get(raw_tid, []) if raw_tid else []
-        out_fqn: str | None = None
-        output_conflict = False
-
+        conflicts = []
         if len(excel_linked_fqns) == 1:
+            origin = "output_task_id"
             out_fqn = excel_linked_fqns[0]
-            # Check conflict against declared output_table_name or SQL target
             if declared_out_raw:
-                dec_res = catalog.resolve(declared_out_raw)
-                if dec_res.table_fqn and dec_res.table_fqn != out_fqn:
-                    output_conflict = True
-                    t_diags.append(
-                        {
-                            "code": "REF_ID_FQN_CONFLICT",
-                            "severity": "warning",
-                            "message": (
-                                f"Task '{raw_tid}' output_task_id points to '{out_fqn}' but "
-                                f"output_table_name resolves to '{dec_res.table_fqn}'; keeping raw "
-                                "reference without wrong jump"
-                            ),
-                        }
-                    )
-            for sql_t in sql_target_refs:
-                sql_res = catalog.resolve(sql_t)
-                if sql_res.table_fqn and sql_res.table_fqn != out_fqn:
-                    output_conflict = True
-                    t_diags.append(
-                        {
-                            "code": "REF_ID_FQN_CONFLICT",
-                            "severity": "warning",
-                            "message": (
-                                f"Task '{raw_tid}' output_task_id '{out_fqn}' conflicts with SQL "
-                                f"target '{sql_res.table_fqn}'"
-                            ),
-                        }
+                declared = catalog.resolve(declared_out_raw).table_fqn
+                if declared and declared != out_fqn:
+                    conflicts.append(
+                        f"Task '{raw_tid}' output_task_id points to '{out_fqn}' but "
+                        f"output_table_name resolves to '{declared}'; keeping raw "
+                        "reference without wrong jump"
                     )
         elif declared_out_raw:
-            dec_res = catalog.resolve(declared_out_raw)
-            out_fqn = dec_res.table_fqn
-            if dec_res.warning_code:
-                t_diags.append(
-                    {
-                        "code": dec_res.warning_code,
-                        "severity": "warning",
-                        "message": dec_res.warning_message,
-                    }
-                )
-            for sql_t in sql_target_refs:
-                sql_res = catalog.resolve(sql_t)
-                if (
-                    dec_res.table_fqn
-                    and sql_res.table_fqn
-                    and dec_res.table_fqn != sql_res.table_fqn
-                ):
-                    output_conflict = True
-                    t_diags.append(
-                        {
-                            "code": "REF_ID_FQN_CONFLICT",
-                            "severity": "warning",
-                            "message": (
-                                f"Task '{raw_tid}' output_table_name '{dec_res.table_fqn}' "
-                                f"conflicts with SQL target '{sql_res.table_fqn}'"
-                            ),
-                        }
-                    )
-        elif sql_target_refs:
-            sql_res = catalog.resolve(sql_target_refs[-1])
-            out_fqn = sql_res.table_fqn
+            origin = "output_table_name"
+            out_fqn = catalog.resolve_for_task(declared_out_raw, t_diags).table_fqn
+        else:
+            origin = None
+            out_fqn = catalog.resolve(sql_target_refs[-1]).table_fqn if sql_target_refs else None
 
-        if output_conflict:
+        if origin and out_fqn:
+            for raw_target in sql_target_refs:
+                resolved = catalog.resolve(raw_target).table_fqn
+                if resolved and resolved != out_fqn:
+                    conflicts.append(
+                        f"Task '{raw_tid}' {origin} '{out_fqn}' conflicts with SQL "
+                        f"target '{resolved}'"
+                    )
+        if conflicts:
+            t_diags.extend(_warning("REF_ID_FQN_CONFLICT", message) for message in conflicts)
             out_fqn = None
 
         # Emit SQL-derived B2 table & column edges from the exact same parsed statements feeding B3
@@ -2133,7 +1811,12 @@ def parse_zone_b_lineage(
             tgt_raw = ps.target_raw_ref or effective_out_raw
             if not tgt_raw:
                 continue
-            if output_conflict:
+            if ps.statement_index in temporary:
+                # Preserve source-table evidence without jumping to a physical namesake.
+                tgt_res = TableRefResolution(
+                    tgt_raw, tgt_raw, None, "unresolved", False, None, "Temporary SQL view"
+                )
+            elif conflicts:
                 tgt_res = TableRefResolution(
                     raw_ref=tgt_raw,
                     normalized_ref=tgt_raw,
@@ -2145,86 +1828,23 @@ def parse_zone_b_lineage(
                         f"Target reference '{tgt_raw}' conflicts with task/table identity"
                     ),
                 )
+            elif out_fqn and ps.target_raw_ref is None:
+                tgt_res = TableRefResolution.resolved(tgt_raw, out_fqn)
             else:
-                tgt_res = (
-                    TableRefResolution(
-                        raw_ref=tgt_raw,
-                        normalized_ref=out_fqn,
-                        table_fqn=out_fqn,
-                        status="resolved",
-                        jump_allowed=True,
-                        warning_code=None,
-                        warning_message=None,
-                    )
-                    if out_fqn
-                    and (ps.target_raw_ref is None or catalog.resolve(tgt_raw).table_fqn == out_fqn)
-                    else catalog.resolve(tgt_raw)
-                )
+                tgt_res = catalog.resolve(tgt_raw)
 
+            resolved_sources = {}
             for src_raw in ps.source_raw_refs:
-                src_res = catalog.resolve(src_raw)
-                warn = src_res.warning_message or tgt_res.warning_message
-                if src_res.warning_code:
-                    t_diags.append(
-                        {
-                            "code": src_res.warning_code,
-                            "severity": "warning",
-                            "message": src_res.warning_message,
-                        }
-                    )
-                edges.append(
-                    LineageEdgeRecord(
-                        task_identity_key=task_identity_key,
-                        edge_level="table",
-                        evidence_source="sql_table_inferred",
-                        source_raw_ref=src_res.normalized_ref,
-                        source_table_fqn=src_res.table_fqn,
-                        source_column=None,
-                        target_raw_ref=tgt_res.normalized_ref,
-                        target_table_fqn=tgt_res.table_fqn,
-                        target_column=None,
-                        expression_redacted=None,
-                        parse_status="parsed",
-                        source_resolution_status=src_res.status,
-                        target_resolution_status=tgt_res.status,
-                        resolution_warning=warn,
-                        statement_index=ps.statement_index,
-                    )
-                )
+                source = catalog.resolve_for_task(src_raw, t_diags)
+                resolved_sources[src_raw] = source
+                edges.append(_inferred_edge(task_identity_key, source, tgt_res, ps))
 
             for proj in ps.projections:
-                if not proj.source_raw_ref or not proj.source_column:
-                    continue
-                src_res = catalog.resolve(proj.source_raw_ref)
-                warn = src_res.warning_message or tgt_res.warning_message
-                edges.append(
-                    LineageEdgeRecord(
-                        task_identity_key=task_identity_key,
-                        edge_level="column",
-                        evidence_source="sql_column_inferred",
-                        source_raw_ref=src_res.normalized_ref,
-                        source_table_fqn=src_res.table_fqn,
-                        source_column=proj.source_column,
-                        target_raw_ref=tgt_res.normalized_ref,
-                        target_table_fqn=tgt_res.table_fqn,
-                        target_column=proj.target_column,
-                        expression_redacted=proj.expression_redacted,
-                        parse_status=proj.parse_status,
-                        source_resolution_status=src_res.status,
-                        target_resolution_status=tgt_res.status,
-                        resolution_warning=warn,
-                        statement_index=ps.statement_index,
+                if proj.source_raw_ref and proj.source_column:
+                    source = resolved_sources.get(proj.source_raw_ref) or catalog.resolve(
+                        proj.source_raw_ref
                     )
-                )
-
-        # Dedupe task diagnostics stably
-        dedup_diags: list[dict[str, Any]] = []
-        seen_diag_keys: set[str] = set()
-        for d in t_diags:
-            dk = _sha256_json(d)
-            if dk not in seen_diag_keys:
-                seen_diag_keys.add(dk)
-                dedup_diags.append(d)
+                    edges.append(_inferred_edge(task_identity_key, source, tgt_res, ps, proj))
 
         b3_stmt_dicts = [
             {
@@ -2241,10 +1861,10 @@ def parse_zone_b_lineage(
                 "extractor": ps.extractor,
                 "parse_status": ps.parse_status,
                 "target_raw_ref": ps.target_raw_ref,
-                "source_raw_refs": ps.source_raw_refs,
-                "macros": ps.macros,
-                "filter_predicates": ps.filter_predicates,
-                "join_conditions": ps.join_conditions,
+                "source_raw_refs": ps.source_raw_refs.copy(),
+                "macros": ps.macros.copy(),
+                "filter_predicates": ps.filter_predicates.copy(),
+                "join_conditions": ps.join_conditions.copy(),
                 "ast_hash": ps.ast_hash,
                 "can_prove_synonym": ps.can_prove_synonym,
                 "can_prove_online_join": ps.can_prove_online_join,
@@ -2254,11 +1874,18 @@ def parse_zone_b_lineage(
         ]
         b3_redacted_sql = render_task_sql(task_id, version_id, b3_stmt_dicts)
 
+        # Statement extraction strips delimiters and whitespace. Reuse its
+        # redaction only when the complete original script is byte-identical.
+        redacted_src = (
+            extracted[0].redacted_sql
+            if len(extracted) == 1 and extracted[0].raw_sql == task_src
+            else redact_sql_and_extract_literals(task_src)[0]
+        )
         raw_static_hash = _sha256_json(
             {
                 "task_identity_key": task_identity_key,
                 "task_type": canonical_type,
-                "task_src_redacted": redact_sql_and_extract_literals(task_src)[0],
+                "task_src_redacted": redacted_src,
                 "task_conf": str(r.get("task_conf") or ""),
                 "upstream_tasks": upstream_ids,
                 "output_table_name": declared_out_raw,
@@ -2288,14 +1915,13 @@ def parse_zone_b_lineage(
             temp_views=temp_views,
             b3_statements=b3_stmt_dicts,
             b3_redacted_sql=b3_redacted_sql,
-            diagnostics=dedup_diags,
+            diagnostics=unique_diagnostics(t_diags),
             raw_static_hash=raw_static_hash,
             etl_ast_hash=task_ast_hash,
             modified_time_raw=modified_raw,
             schedule_cron=schedule_cron,
         )
         tasks.append(record)
-        parsed_stmts_by_task_key[task_identity_key] = parsed_stmts
         if raw_tid:
             tasks_by_id.setdefault(raw_tid, []).append(record)
 
@@ -2303,47 +1929,22 @@ def parse_zone_b_lineage(
     for t in tasks:
         tgt_raw = t.output_table_raw or ""
         tgt_fqn = t.output_table_fqn
-        tgt_status = "resolved" if tgt_fqn else ("unresolved" if tgt_raw else "unresolved")
+        tgt_status = "resolved" if tgt_fqn else "unresolved"
         for up_tid in t.upstream_task_ids:
-            up_candidates = tasks_by_id.get(up_tid, [])
-            if not up_candidates:
-                up_fqns = excel_fqns_by_task_id.get(up_tid, [])
-                src_fqn = up_fqns[0] if len(up_fqns) == 1 else None
-                src_raw = src_fqn or f"task:{up_tid}"
-                src_status = "resolved" if src_fqn else "unresolved"
+            if upstream := tasks_by_id.get(up_tid):
+                sources = [(u.output_table_fqn, u.output_table_raw) for u in upstream]
+                warning = f"Upstream task '{up_tid}' output table could not be resolved"
+            else:
+                listed = excel_fqns_by_task_id.get(up_tid, [])
+                sources = [(listed[0] if len(listed) == 1 else None, None)]
+                warning = f"Upstream task_id '{up_tid}' has no resolvable output table"
+            for src_fqn, raw in sources:
                 edges.append(
                     LineageEdgeRecord(
                         task_identity_key=t.task_identity_key,
                         edge_level="table",
                         evidence_source="declared_schedule",
-                        source_raw_ref=src_raw,
-                        source_table_fqn=src_fqn,
-                        source_column=None,
-                        target_raw_ref=tgt_fqn or tgt_raw or f"task:{t.task_id}",
-                        target_table_fqn=tgt_fqn,
-                        target_column=None,
-                        expression_redacted=None,
-                        parse_status="parsed",
-                        source_resolution_status=src_status,
-                        target_resolution_status=tgt_status,
-                        resolution_warning=(
-                            None
-                            if src_fqn
-                            else f"Upstream task_id '{up_tid}' has no resolvable output table"
-                        ),
-                        statement_index=None,
-                    )
-                )
-                continue
-            for up_task in up_candidates:
-                src_fqn = up_task.output_table_fqn
-                src_raw = src_fqn or up_task.output_table_raw or f"task:{up_tid}"
-                edges.append(
-                    LineageEdgeRecord(
-                        task_identity_key=t.task_identity_key,
-                        edge_level="table",
-                        evidence_source="declared_schedule",
-                        source_raw_ref=src_raw,
+                        source_raw_ref=src_fqn or raw or f"task:{up_tid}",
                         source_table_fqn=src_fqn,
                         source_column=None,
                         target_raw_ref=tgt_fqn or tgt_raw or f"task:{t.task_id}",
@@ -2353,64 +1954,39 @@ def parse_zone_b_lineage(
                         parse_status="parsed",
                         source_resolution_status="resolved" if src_fqn else "unresolved",
                         target_resolution_status=tgt_status,
-                        resolution_warning=(
-                            None
-                            if src_fqn
-                            else f"Upstream task '{up_tid}' output table could not be resolved"
-                        ),
+                        resolution_warning=None if src_fqn else warning,
                         statement_index=None,
                     )
                 )
 
     # Build deterministic per-table B2 & B3 bundles
     tasks_by_key = {t.task_identity_key: t for t in tasks}
+    outputs = defaultdict(set)
+    for task in tasks:
+        outputs[task.output_table_fqn].add(task.task_identity_key)
+        for fqn in excel_fqns_by_task_id.get(task.task_id, ()):
+            outputs[fqn].add(task.task_identity_key)
+    incident = defaultdict(list)
+    for edge in edges:
+        incident[edge.target_table_fqn].append(edge)
+        if edge.source_table_fqn != edge.target_table_fqn:
+            incident[edge.source_table_fqn].append(edge)
     table_bundles: dict[str, TableLineageBundle] = {}
     for tbl in parsed_tables:
         fqn = tbl.table_fqn
-        rel_edges = [e for e in edges if e.target_table_fqn == fqn or e.source_table_fqn == fqn]
-        rel_task_keys = {e.task_identity_key for e in rel_edges if e.task_identity_key}
-        for t in tasks:
-            if t.output_table_fqn == fqn or (
-                tbl.output_task_id and t.task_id == tbl.output_task_id.strip()
-            ):
-                rel_task_keys.add(t.task_identity_key)
-        rel_tasks = sorted(
-            [tasks_by_key[k] for k in rel_task_keys if k in tasks_by_key],
-            key=lambda x: x.task_identity_key,
-        )
+        rel_edges = incident.get(fqn, ())
+        rel_task_keys = outputs[fqn] | {
+            e.task_identity_key for e in rel_edges if e.task_identity_key
+        }
+        rel_tasks = [tasks_by_key[k] for k in sorted(rel_task_keys) if k in tasks_by_key]
 
-        tbl_diags: list[dict[str, Any]] = []
-        seen_dk: set[str] = set()
-        for t in rel_tasks:
-            for d in t.diagnostics:
-                dk = _sha256_json(d)
-                if dk not in seen_dk:
-                    seen_dk.add(dk)
-                    tbl_diags.append(d)
-
+        tbl_diags = unique_diagnostics(d for t in rel_tasks for d in t.diagnostics)
         b3_blocks = [t.b3_redacted_sql for t in rel_tasks if t.b3_redacted_sql]
         b3_sql_text = "\n\n".join(b3_blocks)
         stmt_cnt = sum(len(t.b3_statements) for t in rel_tasks)
 
         edge_dicts = [
-            {
-                "task_identity_key": e.task_identity_key,
-                "statement_index": e.statement_index,
-                "edge_level": e.edge_level,
-                "evidence_source": e.evidence_source,
-                "source_raw_ref": e.source_raw_ref,
-                "source_table_fqn": e.source_table_fqn,
-                "source_column": e.source_column,
-                "target_raw_ref": e.target_raw_ref,
-                "target_table_fqn": e.target_table_fqn,
-                "target_column": e.target_column,
-                "expression_redacted": e.expression_redacted,
-                "parse_status": e.parse_status,
-                "source_resolution_status": e.source_resolution_status,
-                "target_resolution_status": e.target_resolution_status,
-                "resolution_warning": e.resolution_warning,
-            }
-            for e in rel_edges
+            dict(task_identity_key=e.task_identity_key, **edge_fields(e)) for e in rel_edges
         ]
         has_self_or_local_cycle = any(
             e.source_table_fqn == e.target_table_fqn == fqn for e in rel_edges
@@ -2477,12 +2053,13 @@ def _mark_visible_cycles(edges: list[dict[str, Any]]) -> list[list[str]]:
     The breadth-first hop limit selects the graph. A separate iterative DFS records
     closed witness paths and finish order for Kosaraju's reverse traversal.
     """
-    outgoing: dict[str, set[str]] = {}
-    incoming: dict[str, set[str]] = {}
+    if len(edges) < 2:
+        if edges and edges[0]["is_cycle_edge"]:
+            return [[edges[0]["source_node_id"], edges[0]["target_node_id"]]]
+        return []
+    outgoing = defaultdict(set)
     for edge in edges:
-        src, dst = edge["source_node_id"], edge["target_node_id"]
-        outgoing.setdefault(src, set()).add(dst)
-        incoming.setdefault(dst, set()).add(src)
+        outgoing[edge["source_node_id"]].add(edge["target_node_id"])
 
     cycles: list[list[str]] = []
     finished: list[str] = []
@@ -2508,6 +2085,13 @@ def _mark_visible_cycles(edges: list[dict[str, Any]]) -> list[list[str]]:
                 path.append(node)
                 stack.append(iter(sorted(outgoing.get(node, set()))))
 
+    # A DAG has no DFS back edge, so it needs no reverse traversal.
+    if not cycles:
+        return []
+    incoming = defaultdict(set)
+    for src, targets in outgoing.items():
+        for dst in targets:
+            incoming[dst].add(src)
     component: dict[str, str] = {}
     for root in reversed(finished):
         if root in component:
@@ -2581,58 +2165,34 @@ def build_lineage_graph_view(
     edges_map: dict[tuple[str, str, str, str, str, int | None], dict[str, Any]] = {}
     relevant_task_keys: set[str] = set()
 
-    def _matches_endpoint(
-        edge: dict[str, Any],
-        *,
-        fqn_key: str,
-        raw_key: str,
-        cur_tbl: str | None,
-        cur_raw: str,
-    ) -> bool:
-        if cur_tbl is not None:
-            return edge.get(fqn_key) == cur_tbl
-        return edge.get(raw_key) == cur_raw
-
-    # Determine matching edges for each frontier step
-    def _step_edges(
-        cur_tbl: str | None,
-        cur_raw: str,
-        cur_col: str | None,
-        step_dir: str,
-    ) -> list[dict[str, Any]]:
-        matched: list[dict[str, Any]] = []
-        for e in edges:
-            lvl = e.get("edge_level")
-            fqn_k = "target_table_fqn" if step_dir == "upstream" else "source_table_fqn"
-            raw_k = "target_raw_ref" if step_dir == "upstream" else "source_raw_ref"
-            col_k = "target_column" if step_dir == "upstream" else "source_column"
-            if want_column:
-                hit_col = (
-                    lvl == "column"
-                    and _matches_endpoint(
-                        e, fqn_key=fqn_k, raw_key=raw_k, cur_tbl=cur_tbl, cur_raw=cur_raw
-                    )
-                    and e.get(col_k) == cur_col
-                )
-                hit_tbl_unknown = (
-                    lvl == "table"
-                    and cur_tbl is not None
-                    and e.get(fqn_k) == cur_tbl
-                    and (
-                        e.get("parse_status") == "unknown"
-                        or e.get("evidence_source") == "merge_onself"
-                    )
-                )
-                if hit_col or hit_tbl_unknown:
-                    matched.append(e)
-            elif lvl == "table" and _matches_endpoint(
-                e, fqn_key=fqn_k, raw_key=raw_k, cur_tbl=cur_tbl, cur_raw=cur_raw
-            ):
-                matched.append(e)
-        return matched
-
+    level = "column" if want_column else "table"
     dirs_to_walk = ["upstream", "downstream"] if direction == "both" else [direction]
     for walk_dir in dirs_to_walk:
+        side = "target" if walk_dir == "upstream" else "source"
+        fqn_key, raw_key, col_key = side + "_table_fqn", side + "_raw_ref", side + "_column"
+        # Keep input order within each endpoint. Unresolved nodes match raw
+        # references only, never the table-level fallback for unknown columns.
+        by_table = defaultdict(list)
+        by_raw = defaultdict(list)
+        fallbacks = defaultdict(list)
+        for pos, edge in enumerate(edges):
+            if hops == 1 and edge.get(fqn_key) != root_table_fqn:
+                continue
+            if edge.get("edge_level") == level:
+                col = edge.get(col_key) if want_column else None
+                entry = (pos, edge)
+                by_table[edge.get(fqn_key), col].append(entry)
+                if hops > 1:
+                    by_raw[edge.get(raw_key), col].append(entry)
+            elif (
+                want_column
+                and edge.get("edge_level") == "table"
+                and (
+                    edge.get("parse_status") == "unknown"
+                    or edge.get("evidence_source") == "merge_onself"
+                )
+            ):
+                fallbacks[edge.get(fqn_key)].append((pos, edge))
         queue: deque[tuple[str | None, str, str | None, int]] = deque(
             [(root_table_fqn, root_table_fqn, norm_col, 0)]
         )
@@ -2641,7 +2201,15 @@ def build_lineage_graph_view(
             cur_tbl, cur_raw, cur_col, depth = queue.popleft()
             if depth >= hops:
                 continue
-            for e in _step_edges(cur_tbl, cur_raw, cur_col, walk_dir):
+            if cur_tbl is None:
+                adjacent = by_raw.get((cur_raw, cur_col), ())
+            else:
+                adjacent = by_table.get((cur_tbl, cur_col), ())
+                # Each fallback leads to the same table regardless of column.
+                # Its first BFS visit is the shallowest. Merge by input position.
+                if extra := fallbacks.pop(cur_tbl, None):
+                    adjacent = merge(adjacent, extra)
+            for _, e in adjacent:
                 src_tbl = e.get("source_table_fqn")
                 src_raw = e.get("source_raw_ref") or ""
                 src_col = e.get("source_column") if e.get("edge_level") == "column" else None
@@ -2705,6 +2273,8 @@ def build_lineage_graph_view(
                         "proves_online_join": False,
                     }
 
+                if depth + 1 >= hops:
+                    continue
                 nxt_id = src_id if walk_dir == "upstream" else tgt_id
                 nxt_tbl = src_tbl if walk_dir == "upstream" else tgt_tbl
                 nxt_raw = src_raw if walk_dir == "upstream" else tgt_raw
@@ -2726,19 +2296,12 @@ def build_lineage_graph_view(
         [tasks_by_key[k] for k in relevant_task_keys if k in tasks_by_key],
         key=lambda t: str(t.get("task_identity_key")),
     )
-    b3_statements: list[dict[str, Any]] = []
-    diags: list[dict[str, Any]] = []
-    seen_diags: set[str] = set()
-    for t in selected_tasks:
-        for s in t.get("b3_statements", []):
-            if isinstance(s, dict):
-                b3_statements.append(s)
-        for d in t.get("diagnostics", []):
-            if isinstance(d, dict):
-                dk = _sha256_json(d)
-                if dk not in seen_diags:
-                    seen_diags.add(dk)
-                    diags.append(d)
+    b3_statements = [
+        s for t in selected_tasks for s in t.get("b3_statements", []) if isinstance(s, dict)
+    ]
+    diags = unique_diagnostics(
+        d for t in selected_tasks for d in t.get("diagnostics", []) if isinstance(d, dict)
+    )
 
     # Sort deterministically
     nodes_out = sorted(nodes_map.values(), key=lambda x: (x["hop_distance"], x["node_id"]))

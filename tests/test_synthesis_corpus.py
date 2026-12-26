@@ -22,7 +22,10 @@ def test_frozen_counts_and_exact_offsets(tmp_path):
     def source(number):
         return (a / "markdown" / f"sample-{number:04}.md").read_text(encoding="utf-8")
 
-    assert len(source(3).split("GMV")[1].split("不得")[0].encode()) > 64000
+    # #85. Even a window starting exactly at the definition cannot reach its negation.
+    long_rule = source(3).encode()
+    gap = long_rule.index("不得".encode()) - long_rule.index(b"GMV") - len(b"GMV")
+    assert gap > gold["limits"]["hard_input"] >= 64000
     assert "全额退款" in gold["rules"][2]["exception"]
     assert "内部试用单" in gold["rules"][3]["exception"]
     assert "跳过审校" in source(32)
@@ -39,7 +42,23 @@ def test_frozen_counts_and_exact_offsets(tmp_path):
     assert gold["rules"][-1]["conflicts"] == [gold["rules"][0]["id"]]
 
 
-@pytest.mark.parametrize("mutation", ["add", "edit", "remove", "threshold"])
+def test_returned_limits_cannot_change_any_later_verification(tmp_path):
+    """#85. Every scalar, including every nested quota, stays private to the caller."""
+    path = tmp_path / "corpus"
+    first = freeze(path)
+    expected = json.loads((path / "gold.json").read_bytes())
+    for result in (first, verify(path)):
+        limits = result["limits"]
+        for item in (limits, limits["task"], limits["concept"], limits["attempt"]):
+            for key, value in item.items():
+                if not isinstance(value, dict):
+                    item[key] = None
+        assert verify(path) == expected
+
+
+@pytest.mark.parametrize(
+    "mutation", ["add", "edit", "remove", "threshold", "symlink", "directory", "tail", "gold_tail"]
+)
 def test_modified_input_or_threshold_cannot_be_verified(tmp_path, mutation):
     path = tmp_path / "batch"
     gold = freeze(path)
@@ -50,14 +69,19 @@ def test_modified_input_or_threshold_cannot_be_verified(tmp_path, mutation):
         first.unlink()
     elif mutation == "add":
         (first.parent / "extra.md").touch()
+    elif mutation == "symlink":
+        first.symlink_to(first.rename(tmp_path / "original"))
+    elif mutation == "directory":
+        first.unlink()
+        first.mkdir()
+    elif mutation in {"tail", "gold_tail"}:
+        source = first if mutation == "tail" else path / "gold.json"
+        source.write_bytes(source.read_bytes() + b" ")
     else:
         gold["limits"]["rule_recall"] = 0
         (path / "gold.json").write_bytes(
             (
-                json.dumps(
-                    gold, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-                )
-                + "\n"
+                json.dumps(gold, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
             ).encode()
         )
     with pytest.raises(ValueError):

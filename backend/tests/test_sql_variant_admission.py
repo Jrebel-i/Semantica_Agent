@@ -1,5 +1,6 @@
 import json
 import re
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -89,6 +90,20 @@ def test_distinct_evidence_cannot_be_rewritten(sql):
     assert not prove_sql_variant(evidence(sql), catalog(columns=["col_a"], grains=[])).is_admitted
 
 
+def test_whitespace_formula_keeps_the_original_endpoint_diagnostics():
+    for blank, reason in (
+        (" ", ""),
+        ("\t\r\n", ""),
+        ("\x0b", "control"),
+        ("\u00a0", "compatibility"),
+    ):
+        with pytest.raises(ValueError, match="expression is empty"):
+            rewrite_physical_to_logical(blank)
+        proof = prove_sql_variant(evidence(blank), catalog())
+        assert codes(proof) == ["FORMULA_REJECTED" if reason else "FORMULA_UNSUPPORTED"]
+        assert (reason or "unsupported aggregate") in proof.blockers[0].message
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -150,6 +165,68 @@ def test_three_part_and_unique_two_part_table_resolution():
     assert exact.admitted.source_table_fqn == unique.admitted.source_table_fqn
 
 
+@pytest.mark.parametrize("deep", [False, True])
+def test_catalog_lookup_is_pinned_ordered_and_independent_of_prior_lookups(deep):
+    tables = [
+        PinnedTableProof(table_fqn=f"{prefix}.{TABLE}", columns=["Order_ID"])
+        for prefix in ("hive", "lake")
+    ]
+    for order in (tables, tables[::-1]):
+        pinned = catalog(tables=order)
+        before, key = pinned.model_dump(), hash(pinned)
+        pinned.table_candidates(TABLE).clear()
+        assert pinned.resolve_table(TABLE.upper()).code == "TABLE_AMBIGUOUS"
+        assert pinned.table_candidates(TABLE) == list(pinned.tables)
+        first = pinned.tables[0]
+        assert pinned.resolve_table(first.table_fqn.upper()) is first
+        assert first.exact_column_name("ORDER_ID") == "Order_ID"
+        reduced = pinned.model_copy(deep=deep, update={"tables": (first,)})
+        denied = reduced.model_copy(
+            deep=deep, update={"excluded_tables": (pinned.tables[1].table_fqn,)}
+        )
+        assert reduced.resolve_table(TABLE) is first
+        assert denied.resolve_table(TABLE).code == "TABLE_POLICY_DENIED"
+        assert denied.resolve_table(first.table_fqn) is denied.tables[0]
+        assert denied.resolve_table(pinned.tables[1].table_fqn).code == "TABLE_POLICY_DENIED"
+        renamed = first.model_copy(deep=deep, update={"raw_columns": ("ORDER_ID",)})
+        assert renamed.exact_column_name("order_id") == "ORDER_ID"
+        moved = renamed.model_copy(
+            deep=deep, update={"columns": ("other",), "raw_columns": ("Other",)}
+        )
+        with pytest.raises(ValueError):
+            moved.exact_column_name("order_id")
+        assert moved.exact_column_name("other") == "Other"
+        assert pinned.model_dump() == before and hash(pinned) == key
+
+
+def test_corrupt_column_collections_are_rejected_as_invalid_pinned_metadata():
+    for value in (None, False, 17, {}, [], "x", [{"column_name": None}]):
+        with pytest.raises(ValueError, match="invalid pinned columns"):
+            catalog(tables=[dict(table_fqn=f"hive.{TABLE}", columns_json=json.dumps(value))])
+
+
+def test_raw_casing_and_partition_qualifiers_cannot_rebind_a_pinned_column():
+    schema = dict(table_fqn=f"hive.{TABLE}", columns=["order_id", "net_profit_amt"])
+    for change in (
+        dict(raw_columns=["Order_ID", "other.Net_Profit_Amt"]),
+        dict(raw_columns=["Order_ID", " Net_Profit_Amt "]),
+        dict(columns=["order_id", "other.net_profit_amt"]),
+        dict(partition_columns=["other.order_id"]),
+        dict(partition_columns=[f"lake.{TABLE}.order_id"]),
+    ):
+        with pytest.raises(ValueError):
+            PinnedTableProof(**(schema | change))
+        with pytest.raises(ValueError):
+            catalog(tables=[schema | change])
+    raw = ["Order_ID", "Net_Profit_Amt"]
+    for qualifier in ("dm_orders_d", TABLE, f"hive.{TABLE}"):
+        table = PinnedTableProof(
+            **schema, raw_columns=raw, partition_columns=[f"{qualifier}.Order_ID"]
+        )
+        assert table.partition_columns == ("order_id",)
+        assert [table.exact_column_name(c) for c in table.columns] == raw
+
+
 def test_table_not_found_ambiguous_and_formula_table_mismatch():
     missing = prove_sql_variant(evidence(source_table="dw.missing_table"), catalog())
     ambiguous = prove_sql_variant(
@@ -182,49 +259,24 @@ def test_table_not_found_ambiguous_and_formula_table_mismatch():
 @pytest.mark.parametrize(
     ("location", "columns", "formula", "kwargs"),
     [
-        ("formula", ["order_id"], "SUM(net_profit_amt)", {}),
-        (
-            "formula",
-            ["order_id", "net_profit_amt", "NET_PROFIT_AMT"],
-            "SUM(net_profit_amt)",
-            {},
-        ),
-        (
-            "filter",
-            ["order_id", "net_profit_amt"],
-            "SUM(net_profit_amt)",
-            {"required_filters": ["buyer_group = 'A'"]},
-        ),
-        (
-            "filter",
-            ["order_id", "net_profit_amt", "buyer_group", "BUYER_GROUP"],
-            "SUM(net_profit_amt)",
-            {"required_filters": ["buyer_group = 'A'"]},
-        ),
-        (
-            "dimension",
-            ["order_id", "net_profit_amt"],
-            "SUM(net_profit_amt)",
-            {"dimension_columns": ["biz_date"]},
-        ),
-        (
-            "dimension",
-            ["order_id", "net_profit_amt", "biz_date", "BIZ_DATE"],
-            "SUM(net_profit_amt)",
-            {"dimension_columns": ["biz_date"]},
-        ),
-        (
-            "grain",
-            ["net_profit_amt", "order_id"],
-            "SUM(net_profit_amt)",
-            {"grain_columns": ["biz_date"]},
-        ),
-        (
-            "grain",
-            ["net_profit_amt", "order_id", "biz_date", "BIZ_DATE"],
-            "SUM(net_profit_amt)",
-            {"grain_columns": ["biz_date"]},
-        ),
+        (location, columns + extra, "SUM(net_profit_amt)", arguments)
+        for location, columns, name, arguments in (
+            ("formula", ["order_id"], "net_profit_amt", {}),
+            (
+                "filter",
+                ["order_id", "net_profit_amt"],
+                "buyer_group",
+                {"required_filters": ["buyer_group = 'A'"]},
+            ),
+            (
+                "dimension",
+                ["order_id", "net_profit_amt"],
+                "biz_date",
+                {"dimension_columns": ["biz_date"]},
+            ),
+            ("grain", ["net_profit_amt", "order_id"], "biz_date", {"grain_columns": ["biz_date"]}),
+        )
+        for extra in ([], [name, name.upper()])
     ],
 )
 def test_missing_and_case_ambiguous_columns_are_blocked(location, columns, formula, kwargs):
@@ -276,6 +328,25 @@ def test_empty_grain_candidates_never_authorize_sql(columns):
     assert not result.is_admitted
     assert codes(result) == ["B_GRAIN_MISSING"]
     assert result.outcome.value == "missing_metadata"
+
+
+def test_malformed_grain_cannot_become_a_proof_or_a_metadata_fallback():
+    for malformed in (
+        "",
+        " ",
+        "not a column",
+        ".order_id",
+        "foreign.order_id",
+        f"lake.{TABLE}.order_id",
+    ):
+        for candidates in ([malformed], ["order_id", malformed], [malformed, "order_id"]):
+            pinned = catalog(grains=[candidates])
+            proof = prove_sql_variant(evidence(), pinned)
+            assert proof.outcome.value == "unsafe_or_ambiguous"
+            assert not proof.is_admitted and any(b.location == "grain" for b in proof.blockers)
+    for qualifier in ("dm_orders_d", TABLE, f"hive.{TABLE}"):
+        proof = prove_sql_variant(evidence(), catalog(grains=[[f"{qualifier}.Order_ID"]]))
+        assert proof.is_admitted and proof.admitted.grain_columns == ["order_id"]
 
 
 @pytest.mark.parametrize(
@@ -464,7 +535,8 @@ def _build(project_id, b_version, release_id="release-1"):
     )
 
 
-def _session_engine():
+@contextmanager
+def _committed(*rows):
     engine = create_engine("sqlite://")
     for model in (
         Project,
@@ -476,7 +548,10 @@ def _session_engine():
         CurrentRelease,
     ):
         model.__table__.create(engine)
-    return engine
+    with Session(engine) as db:
+        db.add_all(rows)
+        db.commit()
+        yield db
 
 
 def _table(snapshot_id, project_id, batch_id, fqn, policy="queryable"):
@@ -500,21 +575,16 @@ def _table(snapshot_id, project_id, batch_id, fqn, policy="queryable"):
 
 
 def test_from_session_is_snapshot_and_project_isolated_and_read_only():
-    engine = _session_engine()
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch(SNAPSHOT, "project-a"),
-                _batch("old-snapshot", "project-a", status="staged_readonly"),
-                _batch("staged-snapshot", "project-a", status="staged_readonly"),
-                _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
-                _table("lineage", "project-a", SNAPSHOT, "hive.dw.dm_lineage_d", "lineage_only"),
-                _table("old", "project-a", "old-snapshot", "hive.dw.dm_old_d"),
-                _table("staged", "project-a", "staged-snapshot", "hive.dw.dm_staged_d"),
-                _table("other-project", "project-b", SNAPSHOT, "hive.dw.dm_other_d"),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch(SNAPSHOT, "project-a"),
+        _batch("old-snapshot", "project-a", status="staged_readonly"),
+        _batch("staged-snapshot", "project-a", status="staged_readonly"),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+        _table("lineage", "project-a", SNAPSHOT, "hive.dw.dm_lineage_d", "lineage_only"),
+        _table("old", "project-a", "old-snapshot", "hive.dw.dm_old_d"),
+        _table("staged", "project-a", "staged-snapshot", "hive.dw.dm_staged_d"),
+        _table("other-project", "project-b", SNAPSHOT, "hive.dw.dm_other_d"),
+    ) as db:
         before = db.query(ZoneBTableSnapshot).count()
         pinned = PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
         after = db.query(ZoneBTableSnapshot).count()
@@ -579,6 +649,24 @@ def test_logical_field_map_collision_is_blocked():
     )
 
     assert codes(result) == ["LOGICAL_FIELD_COLLISION"]
+
+
+def test_physical_aliases_cannot_choose_a_logical_field_by_insertion_order():
+    source = evidence()
+    pinned = catalog()
+    for alias in ("NET_PROFIT_AMT", f"{TABLE}.net_profit_amt"):
+        for other in ("profit", "other"):
+            entries = [("net_profit_amt", "profit"), (alias, other)]
+            for order in (entries, entries[::-1]):
+                source.logical_field_map = dict(order)
+                proof = prove_sql_variant(source, pinned)
+                if other == "profit":
+                    assert proof.is_admitted and proof.admitted.logical_formula == "SUM(profit)"
+                else:
+                    assert codes(proof) == ["LOGICAL_FIELD_COLLISION"]
+                    assert proof.outcome.value == "unsafe_or_ambiguous"
+                    with pytest.raises(ValueError):
+                        rewrite_physical_to_logical(source.formula, TABLE, source.logical_field_map)
 
 
 def test_implicit_and_explicit_logical_field_collisions_are_blocked():
@@ -711,52 +799,37 @@ def test_unsafe_formula_text_is_rejected_by_rewrite(expression):
 
 
 def test_from_session_reads_without_autoflush_and_keeps_database_unchanged():
-    engine = _session_engine()
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch(SNAPSHOT, "project-a"),
-                _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch(SNAPSHOT, "project-a"),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+    ) as db:
         tracked = db.get(ZoneBTableSnapshot, "included")
         tracked.table_name = "changed-but-uncommitted"
         assert tracked in db.dirty
         PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
         assert tracked in db.dirty
-        with Session(engine) as verifier:
+        with Session(db.get_bind()) as verifier:
             assert verifier.get(ZoneBTableSnapshot, "included").table_name == "dm_orders_d"
 
 
 def test_from_session_rejects_historical_imported_batch_when_newer_batch_exists():
-    engine = _session_engine()
     older = datetime(2025, 1, 1, tzinfo=UTC)
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch("old-snapshot", "project-a", created_at=older),
-                _batch("new-snapshot", "project-a", created_at=older + timedelta(days=1)),
-                _table("old-table", "project-a", "old-snapshot", "hive.dw.dm_orders_d"),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch("old-snapshot", "project-a", created_at=older),
+        _batch("new-snapshot", "project-a", created_at=older + timedelta(days=1)),
+        _table("old-table", "project-a", "old-snapshot", "hive.dw.dm_orders_d"),
+    ) as db:
         with pytest.raises(ValueError, match="stale"):
             PinnedZoneBCatalog.from_session(db, "project-a", "old-snapshot")
 
 
 def test_from_session_rejects_snapshot_that_differs_from_published_build():
-    engine = _session_engine()
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch(SNAPSHOT, "project-a"),
-                _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
-                _build("project-a", "other-snapshot"),
-                CurrentRelease(project_id="project-a", release_id="release-1"),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch(SNAPSHOT, "project-a"),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+        _build("project-a", "other-snapshot"),
+        CurrentRelease(project_id="project-a", release_id="release-1"),
+    ) as db:
         with pytest.raises(ValueError, match="stale"):
             PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
 
@@ -768,21 +841,16 @@ def test_from_session_rejects_snapshot_that_differs_from_published_build():
 def test_from_session_rejects_pending_or_mismatched_dtb_baseline(
     baseline_pending, scope_hash, approved_scope_hash
 ):
-    engine = _session_engine()
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch(SNAPSHOT, "project-a"),
-                _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
-                _config(
-                    "project-a",
-                    baseline_pending=baseline_pending,
-                    scope_hash=scope_hash,
-                    approved_scope_hash=approved_scope_hash,
-                ),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch(SNAPSHOT, "project-a"),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+        _config(
+            "project-a",
+            baseline_pending=baseline_pending,
+            scope_hash=scope_hash,
+            approved_scope_hash=approved_scope_hash,
+        ),
+    ) as db:
         with pytest.raises(ValueError, match="baseline"):
             PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
 
@@ -818,27 +886,22 @@ def test_from_session_rejects_pending_or_mismatched_dtb_baseline(
     ],
 )
 def test_from_session_ignores_unflushed_orm_identity_map_guard_bypass(persisted, mutate, match):
-    engine = _session_engine()
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch(
-                    SNAPSHOT,
-                    "project-a",
-                    scope_hash=persisted.get("batch_scope_hash", "scope"),
-                ),
-                _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
-                _config(
-                    "project-a",
-                    baseline_pending=persisted.get("baseline_pending", False),
-                    scope_hash=persisted.get("config_scope_hash", "scope"),
-                    approved_scope_hash=persisted.get("approved_scope_hash", "scope"),
-                ),
-                _build("project-a", persisted.get("build_b_version", SNAPSHOT)),
-                CurrentRelease(project_id="project-a", release_id="release-1"),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch(
+            SNAPSHOT,
+            "project-a",
+            scope_hash=persisted.get("batch_scope_hash", "scope"),
+        ),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+        _config(
+            "project-a",
+            baseline_pending=persisted.get("baseline_pending", False),
+            scope_hash=persisted.get("config_scope_hash", "scope"),
+            approved_scope_hash=persisted.get("approved_scope_hash", "scope"),
+        ),
+        _build("project-a", persisted.get("build_b_version", SNAPSHOT)),
+        CurrentRelease(project_id="project-a", release_id="release-1"),
+    ) as db:
         subject, attr, new_value = mutate
         lookup = {
             "build": db.get(Build, "job-release-1"),
@@ -853,18 +916,13 @@ def test_from_session_ignores_unflushed_orm_identity_map_guard_bypass(persisted,
 
 
 def test_from_session_ignores_unflushed_orm_identity_map_column_mutations():
-    engine = _session_engine()
-    with Session(engine) as db:
-        db.add_all(
-            [
-                _batch(SNAPSHOT, "project-a"),
-                _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
-                _config("project-a", baseline_pending=False),
-                _build("project-a", SNAPSHOT),
-                CurrentRelease(project_id="project-a", release_id="release-1"),
-            ]
-        )
-        db.commit()
+    with _committed(
+        _batch(SNAPSHOT, "project-a"),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+        _config("project-a", baseline_pending=False),
+        _build("project-a", SNAPSHOT),
+        CurrentRelease(project_id="project-a", release_id="release-1"),
+    ) as db:
         tbl = db.get(ZoneBTableSnapshot, "included")
         tbl.columns_json = json.dumps([{"column_name": "injected_col"}])
         pinned = PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)

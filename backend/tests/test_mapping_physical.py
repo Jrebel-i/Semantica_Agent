@@ -1,12 +1,17 @@
 """B1 checks use the S05 parser and the same mapping examples as the ledger."""
 
 import json
+from copy import deepcopy
+from itertools import combinations, product
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from native_air import MAPPING, MODEL, ONTOLOGY, air_tree
 
-from semantica_agent.modules.semantics.mapping_types import build_assets
-from semantica_agent.modules.semantics.native import validate_tree
+from semantica_agent.modules.semantics.dependencies import impact_refs, link_dependencies
+from semantica_agent.modules.semantics.mapping_types import MappingAsset, build_assets
+from semantica_agent.modules.semantics.native import JoinData, Segment, validate_tree
 from semantica_agent.modules.semantics.physical import check_physical
 from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.parser import parse_zone_b_tables
@@ -187,11 +192,28 @@ def test_absent_table_never_falls_back_to_previous_schema():
 
 
 def test_nested_sum_cannot_bypass_numeric_check():
-    items, rows = _air()
-    metric = items["metric:air__net_ticket_cnt"]
-    metric.payload["expression"]["sql"] = "SUM(COALESCE(os_type, 0))"
-    check_physical(items, _tables(rows), {})
-    assert metric.status == "incompatible"
+    base, rows = _air()
+    tables = _tables(rows)
+    for function, field, template, variant in product(
+        ("SUM", "AVG"),
+        ("issued", "os_type"),
+        (
+            "{}",
+            "COALESCE({}, 0)",
+            "IF(os_type = 'issued', {}, 0)",
+            "CASE WHEN os_type = 'issued' THEN {} ELSE 0 END",
+        ),
+        (False, True),
+    ):
+        items = deepcopy(base)
+        metric = items["metric:air__net_ticket_cnt"]
+        sql = f"{function}({template.format(field)})"
+        if variant:
+            metric.payload["metric_variants"] = [dict(sql=sql)]
+        else:
+            metric.payload["expression"]["sql"] = sql
+        check_physical(items, tables, {})
+        assert metric.status == ("incompatible" if field == "os_type" else "valid"), sql
 
 
 def test_ambiguous_identity_relation_rejected():
@@ -231,3 +253,133 @@ def test_timestamp_binding_keeps_date_and_timezone_distinct(logical, physical, e
     next(row for row in rows if row["column_name"] == "os_type")["data_type"] = physical
     check_physical(items, _tables(rows), {})
     assert items["binding:air__sales_android"].sql_eligible is eligible
+
+
+def test_timestamp_precision_and_zone_never_convert_a_date_binding():
+    original, rows = _air()
+    tables = _tables(rows)
+    table = tables[original["dataset:air.sales"].table_ref]
+    columns = json.loads(table.columns_json)
+    os_type = next(c for c in columns if c["column_name"] == "os_type")
+    for logical, precision, suffix in product(
+        ("Timestamp", "Date"),
+        ("", "(0)", " (3)", "(6)", "(9)"),
+        ("", " with time zone", " without time zone"),
+    ):
+        items = {r: v.model_copy(deep=True) for r, v in original.items()}
+        items["concept:channel__android_native_client"].payload["extends"] = [logical]
+        os_type["data_type"] = f" TIMESTAMP{precision}{suffix} "
+        table.columns_json = json.dumps(columns)
+        check_physical(items, tables, {})
+        eligible = logical == "Timestamp" and not suffix
+        assert items["binding:air__sales_android"].sql_eligible is eligible
+
+
+def test_only_complete_unique_grain_and_distinct_join_pairs_can_reach_verification():
+    original, rows = _air()
+    tables = _tables(rows)
+    sale = original["dataset:air.sales"]
+    keys = sale.payload["grain"]
+    table = tables[sale.table_ref]
+    complete = set(json.loads(table.grain_candidates_json))
+    for size in range(len(keys) + 1):
+        for subset in combinations(keys, size):
+            for candidate in (list(subset), list(reversed(subset)), [*subset, *subset[:1]]):
+                items = {r: v.model_copy(deep=True) for r, v in original.items()}
+                items[sale.ref].payload["grain"] = candidate
+                check_physical(items, tables, {})
+                accepted = set(candidate) == complete and len(candidate) == len(complete)
+                assert items[sale.ref].sql_eligible is accepted
+                assert items["binding:air__sales_android"].sql_eligible is accepted
+    for repeat, alignment in product(range(4), (False, True)):
+        items = {r: v.model_copy(deep=True) for r, v in original.items()}
+        payload = items[JOIN].payload
+        payload["join_keys"] *= repeat
+        if not alignment:
+            del payload["partition_alignment"]
+        checked = []
+        check_physical(items, tables, {}, verify_join=checked.append)
+        assert bool(checked) == (repeat == 1 and alignment)
+
+
+def test_segment_and_join_identifiers_fit_the_entity_ledger():
+    for cls, prefix, values in (
+        (Segment, "segment:a__", dict(display_name="切片", dataset="a", filter_predicate="a=1")),
+        (JoinData, "join:a__", dict(schema_version=1, is_default_join=True)),
+    ):
+        for size in (len(prefix) + 1, 159, 160, 161, 192, 193, 256):
+            ref = prefix + "a" * (size - len(prefix))
+            if size <= 160:
+                assert cls(ref=ref, **values).ref == ref
+            else:
+                with pytest.raises(ValueError, match="160"):
+                    cls(ref=ref, **values)
+
+
+def _dependency(ref, **payload):
+    return MappingAsset(
+        ref=ref,
+        name=ref,
+        kind=ref.split(":")[0],
+        payload=payload,
+        file_path="test.yaml",
+        yaml_content="",
+    )
+
+
+@settings(derandomize=True, max_examples=80)
+@given(
+    arcs=st.sets(st.tuples(st.integers(0, 3), st.integers(0, 4))),
+    dependencies=st.sets(st.tuples(st.integers(0, 2), st.integers(0, 4))),
+    retired=st.booleans(),
+)
+def test_affected_metrics_match_reachability_with_cycles_and_missing_refs(
+    arcs, dependencies, retired
+):
+    concepts = [f"concept:{i}" for i in range(5)]
+    metrics = [f"metric:{i}" for i in range(3)]
+    items = {
+        c: _dependency(c, relations=[dict(target=concepts[j]) for k, j in arcs if i == k])
+        for i, c in enumerate(concepts[:-1])
+    }
+    for i, metric in reversed(list(enumerate(metrics))):
+        items[metric] = _dependency(
+            metric,
+            unsupported_dimensions=[concepts[j] for k, j in dependencies if i == k],
+            depends_on_metrics=metrics[:i],
+        )
+    if retired:
+        items[metrics[0]].payload["deprecated"] = dict(reason="历史定义")
+    closure = {(concepts[i], concepts[j]) for i, j in arcs if j < 4}
+    closure |= {(metrics[i], concepts[j]) for i, j in dependencies if j < 4}
+    closure |= {(metrics[i], m) for i in range(3) for m in metrics[:i]}
+    for via in items:
+        closure |= {(a, d) for a, b in closure for c, d in closure if b == via == c}
+    for include in (True, False, True):
+        link_dependencies(items, include_impact=include)
+        for key, item in items.items():
+            impacted = sorted(a for a, b in closure if a != b == key)
+            assert impact_refs(items, key) == impacted
+            assert item.affected_metrics == [r for r in impacted if r in metrics]
+
+
+def test_a_shared_dependency_chain_has_linear_asset_reads():
+    class Assets(dict):
+        reads = 0
+
+        def __getitem__(self, key):
+            self.reads += 1
+            return super().__getitem__(key)
+
+    for size in (4, 32, 256):
+        refs = [f"concept:{i}" for i in range(size)]
+        items = Assets(
+            {
+                r: _dependency(r, relations=[dict(target=refs[i - 1])] if i else [])
+                for i, r in enumerate(refs)
+            }
+        )
+        items["metric:last"] = _dependency("metric:last", unsupported_dimensions=[refs[-1]])
+        link_dependencies(items)
+        assert items[refs[0]].affected_metrics == ["metric:last"]
+        assert items.reads <= size * 10

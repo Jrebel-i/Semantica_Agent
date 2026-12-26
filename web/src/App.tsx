@@ -14,7 +14,7 @@ import {
 } from './lib/apiClient';
 import { fetchCurrentSession, logoutCurrentSession, type SessionData } from './lib/authApi';
 import { listProjects, type ProjectItem } from './lib/projectsApi';
-import { getEffectivePermissions, isPlatformAdmin } from './lib/rbac';
+import { getEffectivePermissions, visibleProjects } from './lib/rbac';
 import { buildWorkbenchPath, chatShareId, parseWorkbenchPath, sanitizeWorkbenchSearch } from './lib/routes';
 import { canOpen } from './lib/workbenchNavigation';
 import {
@@ -201,7 +201,7 @@ function Workspace({ onRefreshSession, onUnauthorized, failure, ...props }: Work
     if (res.kind === 'unauthorized') return onUnauthorized(res);
     if (res.ok && Array.isArray(res.data?.items)) {
       setVerified(target);
-      setProjects(res.data.items.filter(p => isPlatformAdmin(session) || getEffectivePermissions(session, p.project_id).length));
+      setProjects(visibleProjects(session, res.data.items));
     } else {
       if (res.kind === 'forbidden') setProjects([]);
       setError({ code: res.code, message: res.message, requestId: res.requestId, isForbidden: res.kind === 'forbidden' });

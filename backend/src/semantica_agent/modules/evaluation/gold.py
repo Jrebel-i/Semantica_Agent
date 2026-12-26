@@ -31,6 +31,11 @@ _SENSITIVE = re.compile(
 )
 
 
+def numeric_document(ref: str) -> bool:
+    # S04 takes 14 hex digits of a UUID4. Long digit runs resemble phone numbers.
+    return bool(re.fullmatch(r"doc_[0-9a-f]{12}4[0-9a-f]", ref) and _SENSITIVE.search(ref))
+
+
 def _check_text(value: str, project_type: str) -> None:
     text = unicodedata.normalize("NFKC", value)
     if (
@@ -78,11 +83,20 @@ class Gold(BaseModel):
     gold_sql: str | None = Field(default=None, min_length=1, max_length=8000)
     comparison: Comparison | None = None
 
-    def validate_scope(self, project_type: str, *, approve: bool = False) -> None:
+    def validate_scope(
+        self,
+        project_type: str,
+        *,
+        approve: bool = False,
+        document_ids: frozenset[str] = frozenset(),
+    ) -> None:
         if project_type not in ("knowledge_only", "warehouse"):
             raise ValueError("未知项目类型")
-        for value in (self.question, self.expected_answer, *self.references, *self.clarifications):
+        for value in (self.question, self.expected_answer, *self.clarifications):
             _check_text(value, project_type)
+        for ref in self.references:
+            if ref not in document_ids or not numeric_document(ref):
+                _check_text(ref, project_type)
         if approve and not (self.expected_answer or self.references):
             raise ValueError("审定前须填写预期答案或引用")
         if self.gold_sql is not None or self.dialect is not None or self.comparison is not None:

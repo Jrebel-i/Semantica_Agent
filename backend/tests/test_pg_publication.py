@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import pytest
 import test_postgres_projects as sandbox
 from native_air import reviewed
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 from test_build_incremental import submit
 from test_project_pg import BASE, PAYLOAD
@@ -17,8 +17,17 @@ from semantica_agent.modules.operations.models import InfraService
 
 pytestmark = sandbox.pytestmark
 pg = sandbox.pg
-PID = "pg_publication"
+PID = "pg_publication_long_project"
 URL = f"/api/v1/builds/{PID}/jobs"
+
+
+def test_pg_rules_preserve_long_scopes_and_bound_display_names(pg):
+    from test_semantic_extensions import assert_rule_lengths
+
+    client = pg[0]
+    project_id = "pg_rule_lengths"
+    client.post(BASE, json={**PAYLOAD, "id": project_id}).raise_for_status()
+    assert_rule_lengths(client, project_id)
 
 
 def test_pg_full_incremental_restart_and_rollback(pg, tmp_path, monkeypatch):
@@ -31,8 +40,35 @@ def test_pg_full_incremental_restart_and_rollback(pg, tmp_path, monkeypatch):
             text("SELECT created_by FROM projects WHERE project_id=:pid"), dict(pid=PID)
         )
 
+    def history():
+        response = client.get(URL)
+        response.raise_for_status()
+        return response.json()["data"]
+
     def current():
-        return client.get(URL).json()["data"]["current"]
+        return history()["current"]
+
+    def switch_during_read(change):
+        before = history()
+        switched = False
+
+        def after_pointer(conn, cursor, statement, *args):
+            nonlocal switched
+            if (
+                not switched
+                and "knowledge_current" in statement
+                and "knowledge_builds" in statement
+            ):
+                switched = True
+                change()
+
+        event.listen(state.engine, "after_cursor_execute", after_pointer)
+        try:
+            observed = history()
+        finally:
+            event.remove(state.engine, "after_cursor_execute", after_pointer)
+        assert switched and current() != before["current"]
+        assert observed == before
 
     def read(version=None):
         return read_release(state.engine, state.settings, PID, user_id=uid, release_id=version)
@@ -123,7 +159,7 @@ ontology:
 
     add("terminal")
     latest = submit(client, url=URL)
-    run(latest)
+    switch_during_read(lambda: run(latest))
     new = read()
     assert current()["reused_chunks"] == len(old.manifest["chunks"])
     assert submit(client, "full", URL) == latest
@@ -137,7 +173,11 @@ ontology:
     preview = client.get(path).json()["data"]
     assert preview["target"]["integrity"] == "verified"
     assert preview["current"]["reused_chunks"] == current()["reused_chunks"]
-    assert client.post(path, json=dict(expected_release_id=new.release_id)).is_success
+
+    def restore():
+        assert client.post(path, json=dict(expected_release_id=new.release_id)).is_success
+
+    switch_during_read(restore)
     assert read() == old and read(new.release_id) == new
 
     state.engine.dispose()
@@ -208,3 +248,24 @@ ontology:
     assert current()["document_mode"] == "frozen"
     assert not read().a_recall_enabled
     assert not read(published.release_id).a_recall_enabled
+
+    # #108. Composite reasons overflowed on long project IDs. Every publication,
+    # including recovery and a policy change, needs one structured audit entry.
+    with admin.connect() as conn:
+        versions = conn.scalars(
+            text(
+                "SELECT release_id FROM knowledge_builds WHERE project_id=:pid "
+                "AND release_id IS NOT NULL ORDER BY release_id"
+            ),
+            dict(pid=PID),
+        ).all()
+        audits = conn.execute(
+            text(
+                "SELECT release_id,reason_code FROM auth_audit_logs WHERE project_id=:pid "
+                "AND action IN ('build_published','zone_a_policy_published') ORDER BY release_id"
+            ),
+            dict(pid=PID),
+        ).all()
+    assert len(versions) > 1
+    assert all(len(f"project={PID};release={rid}") > 64 for rid in versions)
+    assert audits == [(rid, None) for rid in versions]

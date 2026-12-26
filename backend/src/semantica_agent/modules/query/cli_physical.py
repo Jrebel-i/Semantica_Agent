@@ -6,15 +6,14 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import safe_request_id
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.core.request_context import reply
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.iam.models import IamRole, IamUser
-from semantica_agent.modules.iam.usecases import _record_audit, _utc_now
+from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.modules.mcp.models import McpSession
 from semantica_agent.modules.projects.models import ProjectMember
 from semantica_agent.modules.workspace.models import McpServiceAccount
@@ -153,13 +152,8 @@ def declared(db, ctx, plan):
 
 def _pending(uid, pid):
     p = plans.QueryPlan
-    return select(p).where(
-        p.project_id == pid,
-        p.user_id == uid,
-        p.mcp_session.is_not(None),
-        p.validation.is_(None),
-        p.cli_request.is_not(None),
-        p.cli_request["request_id"].as_string().is_not(None),
+    return cli_plans.owner_slots(uid, pid).where(
+        p.validation.is_(None), p.cli_request["request_id"].as_string().is_not(None)
     )
 
 
@@ -181,17 +175,15 @@ def _card(db, plan):
 
 @router.get("")
 def pending(request: Request, project_id: str) -> ApiEnvelope[PhysicalRequests]:
-    from semantica_agent.modules.chat.router import _reply
-
     actor = cli_plans._owner(request, project_id)
     items = []
-    with create_session_factory(request.app.state.engine)() as db:
+    with database_session(request.app.state.engine) as db:
         for plan in db.scalars(_pending(actor.user.user_id, project_id)):
             try:
                 items.append(_card(db, plan))
             except AppError:
                 continue
-    return _reply(request, PhysicalRequests(items=items))
+    return reply(request, PhysicalRequests(items=items))
 
 
 @router.post("/{request_id}/{action}")
@@ -202,8 +194,6 @@ def resolve_purpose(
     action: Literal["declare", "cancel"],
     payload: PurposeDecision,
 ) -> ApiEnvelope[cli_plans.CliPlan | None]:
-    from semantica_agent.modules.chat.router import _reply
-
     state = request.app.state
     actor = cli_plans._owner(request, project_id)
     uid = actor.user.user_id
@@ -221,10 +211,8 @@ def resolve_purpose(
         plan.cli_request = dict(plan.cli_request, login_id=actor.session_id)
         result = plans.evaluate(state, plan, card.sql, card.dialect)
         if not plan.validation:
-            raise AppError(
-                status_code=409,
-                code="QUERY_TARGET_INVALID",
-                message=" · ".join(result["errors"]) or "无法核验物理范围",
+            raise AppError.conflict(
+                "QUERY_TARGET_INVALID", " · ".join(result["errors"]) or "无法核验物理范围"
             )
         plan.validation["expires_at"] = min(plan.validation["expires_at"], card.expires_at)
     response = None
@@ -242,18 +230,7 @@ def resolve_purpose(
             sa = cli_plans.eligible(db, live)
             plans.verify_submission(db, state.settings, live)
             response = cli_plans._view(live, sa)
-        _record_audit(
-            db,
-            action="cli_physical_" + action,
-            outcome="authorized",
-            actor_user_id=uid,
-            session_id=card.sa_id,
-            request_id=safe_request_id(request),
-            category="query",
-            project_id=project_id,
-            target_id=request_id,
-            release_id=card.release_id,
-            reason_code=project_id,
-            now=_utc_now(),
+        cli_plans.audit_decision(
+            db, request, live, card.sa_id, "cli_physical_" + action, request_id
         )
-    return _reply(request, response)
+    return reply(request, response)

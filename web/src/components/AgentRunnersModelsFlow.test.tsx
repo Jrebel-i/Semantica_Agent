@@ -1,52 +1,25 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, deferredResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
 function adminSessionResponse() {
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess',
-    data: {
-      session_id: 'sess_ops',
-      expires_at_utc: '2026-12-14T23:59:00Z',
-      user: {
-        user_id: 'usr_admin',
-        username: 'ops-admin',
-        display_name: 'Ops Admin',
-        auth_method: 'password',
-        status: 'active',
-        role_id: 'admin',
-        role_name: '平台管理员',
-        permissions: ['ask:chat', 'personal:workspace', 'iam:grant_users', 'admin:platform'],
-      },
-      authorized_projects: [],
-      credential_status: {
-        litellm_sk_bound: true,
-        litellm_sk_masked: 'sk-••••1111',
-        litellm_base_url: 'https://litellm-gateway.internal.corp/v1',
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
-      },
+  return activeSessionResponse('req_sess', {
+    session_id: 'sess_ops',
+    expires_at_utc: '2026-12-14T23:59:00Z',
+    user: {
+      user_id: 'usr_admin', username: 'ops-admin', display_name: 'Ops Admin',
+      role_id: 'admin', role_name: '平台管理员',
+      permissions: ['ask:chat', 'personal:workspace', 'iam:grant_users', 'admin:platform'],
+    },
+    credential_status: {
+      litellm_sk_bound: true,
+      litellm_sk_masked: 'sk-••••1111',
+      litellm_base_url: 'https://litellm-gateway.internal.corp/v1',
     },
   });
-}
-
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
 }
 
 describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
@@ -63,7 +36,7 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
 
   it.each(['probe-last','refresh-last','ignored','wrong-gateway'])('keeps capability results on the saved configuration (%s)',async mode=>{
     const user=userEvent.setup();
-    const delayed=createDeferred<Response>();
+    const delayed=deferredResponse();
     let version=1;
     const gateway='https://gateway.internal';
     const ok=(data:unknown)=>jsonResponse({code:'OK',data,request_id:'trace'});
@@ -113,7 +86,7 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
       pinned_version:'1.0.0',default_models:['sonnet#claude'],candidate_status:'unverified',
       readiness_status:'unverified',selectable:false,handshake_verified:false};
     vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
-      const ok=(data:unknown)=>jsonResponse({code:'OK',message:'ok',request_id:'r',data});
+      const ok=(data:unknown)=>okResponse('r', data, 'ok');
       if(path.endsWith('/auth/session')) return adminSessionResponse();
       if(path.endsWith('/platform-sk')) return ok({bound:false,version:1,approved_base_urls:[],base_url:''});
       if(path.endsWith('/agent-runners') && init.method==='GET') return ok({items:[
@@ -189,7 +162,7 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
       updated_at_utc: '2026-12-14T22:00:00Z',
     };
 
-    const slowDeferred = createDeferred<Response>();
+    const slowDeferred = deferredResponse();
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
@@ -198,70 +171,50 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
 
       if (path === '/api/v1/auth/session') return adminSessionResponse();
       if (path === '/api/v1/projects') {
-        return jsonResponse({ code: 'OK', message: 'success', request_id: 'r', data: { items: [], total: 0 } });
+        return okResponse('r', { items: [], total: 0 });
       }
       if (path === '/api/v1/admin/platform-sk') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'r',
-          data: {
-            bound: false,
-            masked_key: null,
-            key_version: null,
-            base_url: 'https://litellm-gateway.internal.corp/v1',
-            approved_base_urls: ['https://litellm-gateway.internal.corp/v1'],
-            default_distill_model: '',
-            default_verify_model: '',
-            version: 1,
-            updated_at_utc: '2026-12-14T22:00:00Z',
-          },
+        return okResponse('r', {
+          bound: false,
+          masked_key: null,
+          key_version: null,
+          base_url: 'https://litellm-gateway.internal.corp/v1',
+          approved_base_urls: ['https://litellm-gateway.internal.corp/v1'],
+          default_distill_model: '',
+          default_verify_model: '',
+          version: 1,
+          updated_at_utc: '2026-12-14T22:00:00Z',
         });
       }
       if (path === '/api/v1/admin/infra/services') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'r',
-          data: { items: [], stale_threshold_seconds: 600 },
-        });
+        return okResponse('r', { items: [], stale_threshold_seconds: 600 });
       }
       if (path === '/api/v1/admin/agent-runners' && method === 'GET') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'r',
-          data: { items: [piRunner], selectable_count: piRunner.selectable ? 1 : 0, platform_config_version: 1 },
-        });
+        return okResponse('r', { items: [piRunner], selectable_count: piRunner.selectable ? 1 : 0, platform_config_version: 1 });
       }
       if (path === '/api/v1/admin/litellm/models/capabilities' && method === 'GET') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'success',
-          request_id: 'r',
-          data: {
-            items: [
-              {
-                snapshot_id: 'mcap_stale',
-                model_id: 'legacy-model',
-                gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
-                gateway_config_version: 1,
-                vision_status: 'supported',
-                vision_supported: true,
-                thinking_status: 'unsupported',
-                thinking_levels: ['off'],
-                probe_status: 'ok',
-                snapshot_stale: true,
-                stale_reason: 'ttl_expired',
-                latency_ms: 21,
-                probed_at_utc: '2026-12-14T20:00:00Z',
-                diagnostic: null,
-              },
-            ],
-            platform_config_version: 1,
-            platform_gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
-            stale_threshold_seconds: 3600,
-          },
+        return okResponse('r', {
+          items: [
+            {
+              snapshot_id: 'mcap_stale',
+              model_id: 'legacy-model',
+              gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
+              gateway_config_version: 1,
+              vision_status: 'supported',
+              vision_supported: true,
+              thinking_status: 'unsupported',
+              thinking_levels: ['off'],
+              probe_status: 'ok',
+              snapshot_stale: true,
+              stale_reason: 'ttl_expired',
+              latency_ms: 21,
+              probed_at_utc: '2026-12-14T20:00:00Z',
+              diagnostic: null,
+            },
+          ],
+          platform_config_version: 1,
+          platform_gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
+          stale_threshold_seconds: 3600,
         });
       }
       if (path === '/api/v1/admin/agent-runners/pi/verify' && method === 'POST') {
@@ -280,19 +233,14 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
           piRunner.last_verified_at_utc = '2026-12-14T22:05:00Z';
           piRunner.last_latency_ms = 38;
           piRunner.version += 1;
-          return jsonResponse({
-            code: 'OK',
-            message: 'verified',
-            request_id: 'r_v1',
-            data: {
-              runner: { ...piRunner },
-              verification_status: 'ready',
-              startup_ok: true,
-              handshake_ok: true,
-              stale_ignored: false,
-              diagnostic: 'Handshake verified',
-            },
-          });
+          return okResponse('r_v1', {
+            runner: { ...piRunner },
+            verification_status: 'ready',
+            startup_ok: true,
+            handshake_ok: true,
+            stale_ignored: false,
+            diagnostic: 'Handshake verified',
+          }, 'verified');
         }
         // Failed upgrade keeps active_version=0.52.3 and selectable=true
         piRunner.candidate_version = body.candidate_version ?? '0.53.0';
@@ -300,55 +248,45 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
         piRunner.candidate_status = 'failed';
         piRunner.last_diagnostic = 'Candidate handshake failed ([REDACTED])';
         piRunner.version += 1;
-        return jsonResponse({
-          code: 'OK',
-          message: 'failed',
-          request_id: 'r_v2',
-          data: {
-            runner: { ...piRunner },
-            verification_status: 'failed',
-            startup_ok: true,
-            handshake_ok: false,
-            stale_ignored: false,
-            diagnostic: piRunner.last_diagnostic,
-          },
-        });
+        return okResponse('r_v2', {
+          runner: { ...piRunner },
+          verification_status: 'failed',
+          startup_ok: true,
+          handshake_ok: false,
+          stale_ignored: false,
+          diagnostic: piRunner.last_diagnostic,
+        }, 'failed');
       }
       if (path === '/api/v1/admin/litellm/models/model-slow/probe' && method === 'POST') {
         return slowDeferred.promise;
       }
       if (path === '/api/v1/admin/litellm/models/model-fast/probe' && method === 'POST') {
-        return jsonResponse({
-          code: 'OK',
-          message: 'timeout',
-          request_id: 'r_fast',
-          data: {
-            snapshot: {
-              snapshot_id: 'mcap_fast',
-              model_id: 'model-fast',
-              gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
-              gateway_config_version: 1,
-              vision_status: 'unknown',
-              vision_supported: null,
-              thinking_status: 'unknown',
-              thinking_levels: [],
-              probe_status: 'timeout',
-              snapshot_stale: false,
-              stale_reason: null,
-              latency_ms: 8001,
-              probed_at_utc: '2026-12-14T22:06:00Z',
-              diagnostic: 'Probe request timed out ([REDACTED])',
-            },
-            measured_at_utc: '2026-12-14T22:06:00Z',
-            probe_status: 'timeout',
+        return okResponse('r_fast', {
+          snapshot: {
+            snapshot_id: 'mcap_fast',
+            model_id: 'model-fast',
+            gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
+            gateway_config_version: 1,
             vision_status: 'unknown',
+            vision_supported: null,
             thinking_status: 'unknown',
             thinking_levels: [],
-            stale_ignored: false,
-            persisted: true,
+            probe_status: 'timeout',
+            snapshot_stale: false,
+            stale_reason: null,
+            latency_ms: 8001,
+            probed_at_utc: '2026-12-14T22:06:00Z',
             diagnostic: 'Probe request timed out ([REDACTED])',
           },
-        });
+          measured_at_utc: '2026-12-14T22:06:00Z',
+          probe_status: 'timeout',
+          vision_status: 'unknown',
+          thinking_status: 'unknown',
+          thinking_levels: [],
+          stale_ignored: false,
+          persisted: true,
+          diagnostic: 'Probe request timed out ([REDACTED])',
+        }, 'timeout');
       }
       throw new Error(`Unexpected fetch: ${method} ${path}`);
     });
@@ -409,37 +347,32 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
 
     // Now resolve late probe response for model-slow
     slowDeferred.resolve(
-      jsonResponse({
-        code: 'OK',
-        message: 'ok',
-        request_id: 'r_slow',
-        data: {
-          snapshot: {
-            snapshot_id: 'mcap_slow',
-            model_id: 'model-slow',
-            gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
-            gateway_config_version: 1,
-            vision_status: 'supported',
-            vision_supported: true,
-            thinking_status: 'supported',
-            thinking_levels: ['off', 'low', 'medium', 'high'],
-            probe_status: 'ok',
-            snapshot_stale: false,
-            stale_reason: null,
-            latency_ms: 410,
-            probed_at_utc: '2026-12-14T22:05:50Z',
-            diagnostic: null,
-          },
-          measured_at_utc: '2026-12-14T22:05:50Z',
-          probe_status: 'ok',
+      okResponse('r_slow', {
+        snapshot: {
+          snapshot_id: 'mcap_slow',
+          model_id: 'model-slow',
+          gateway_base_url: 'https://litellm-gateway.internal.corp/v1',
+          gateway_config_version: 1,
           vision_status: 'supported',
+          vision_supported: true,
           thinking_status: 'supported',
           thinking_levels: ['off', 'low', 'medium', 'high'],
-          stale_ignored: false,
-          persisted: true,
+          probe_status: 'ok',
+          snapshot_stale: false,
+          stale_reason: null,
+          latency_ms: 410,
+          probed_at_utc: '2026-12-14T22:05:50Z',
           diagnostic: null,
         },
-      }),
+        measured_at_utc: '2026-12-14T22:05:50Z',
+        probe_status: 'ok',
+        vision_status: 'supported',
+        thinking_status: 'supported',
+        thinking_levels: ['off', 'low', 'medium', 'high'],
+        stale_ignored: false,
+        persisted: true,
+        diagnostic: null,
+      }, 'ok'),
     );
 
     expect(await screen.findByTestId('cap-probed-at-model-slow')).toHaveTextContent(

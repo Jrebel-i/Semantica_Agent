@@ -2,12 +2,17 @@ from .contracts import AuditDefect
 
 
 def index_sources(rows, allowed, *, complete=True):
-    by_id = {r.source_id: r for r in rows}
-    if (
-        len(by_id) != len(rows)
-        or by_id.keys() - set(allowed)
-        or (complete and set(allowed) != by_id.keys())
-    ):
+    keys = tuple(allowed)
+    remaining = set(keys)
+    if len(remaining) != len(keys):
+        raise ValueError("来源缺失、重复或越界")
+    by_id = {}
+    for row in rows:
+        if row.source_id not in remaining:
+            raise ValueError("来源缺失、重复或越界")
+        remaining.remove(row.source_id)
+        by_id[row.source_id] = row
+    if complete and remaining:
         raise ValueError("来源缺失、重复或越界")
     return by_id
 
@@ -17,11 +22,12 @@ def validate_coverage(sources, claims, coverage):
     seen = set()
     for key, source in sources.items():
         row = rows[key]
-        ids = [c.id for c in claims[key]]
+        ids = {c.id for c in claims[key]}
         if (
-            len(ids) != len(set(ids))
-            or seen.intersection(ids)
-            or sorted(row.rule_ids) != sorted(ids)
+            len(ids) != len(claims[key])
+            or not seen.isdisjoint(ids)
+            or len(ids) != len(row.rule_ids)
+            or ids != set(row.rule_ids)
         ):
             raise ValueError("规则与来源映射不符")
         seen.update(ids)
@@ -33,9 +39,10 @@ def validate_coverage(sources, claims, coverage):
             matches = claim.mention_ids
             if matches is None and len(mentions) == 1:
                 matches = claim.mention_ids = list(mentions)
-            if not matches or len(matches) != len(set(matches)) or not set(matches) <= mentions:
+            unique = set(matches or ())
+            if not unique or len(matches) != len(unique) or not unique <= mentions:
                 raise ValueError("无效提及关联")
-            linked.update(matches)
+            linked.update(unique)
         if ids and linked != mentions:
             raise ValueError("提及覆盖不完整")
 
@@ -66,12 +73,13 @@ def validate_dispositions(
 
 
 def inventory_defects(inventory, verdict):
-    expected = [o.id for o in inventory.obligations] if inventory else []
+    obligations = inventory.obligations if inventory else ()
+    expected = {o.id for o in obligations}
     actual = {d.obligation_id: d.disposition for d in verdict.dispositions}
     if (
-        len(set(expected)) != len(expected)
+        len(expected) != len(obligations)
         or len(actual) != len(verdict.dispositions)
-        or actual.keys() - set(expected)
+        or not actual.keys() <= expected
     ):
         raise ValueError("义务引用重复或越界")
     return [
@@ -80,6 +88,6 @@ def inventory_defects(inventory, verdict):
             severity="SUBSTANTIVE",
             quote=o.source_span,
         )
-        for o in (inventory.obligations if inventory else [])
+        for o in obligations
         if actual.get(o.id) != "COVERED"
     ]

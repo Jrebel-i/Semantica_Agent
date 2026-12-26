@@ -1,3 +1,4 @@
+import { projectFixture } from '../test/projectFixtures';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -10,13 +11,7 @@ import { WorkbenchView } from './WorkbenchView';
 const created = '2026-12-15T02:00:00Z';
 function view(id = 'kb', allowed = true,
   type: ProjectItem['type'] = 'knowledge_only', assets = false) {
-  const project: ProjectItem = {
-    storage_backend: 'postgresql',
-    project_id: id, type, name: id, status: 'active', description: '', b_table_count: 0,
-    created_at_utc: created, updated_at_utc: created, dtb_pull_configured: false,
-    git_repo_url: '', members_version: 1,
-    provision_state: { postgresql: 'done' },
-  };
+  const project = projectFixture({ project_id: id, type, name: id }, created);
   return (
     <MemoryRouter>
       <WorkbenchView
@@ -233,8 +228,10 @@ const pgHit = {
   ranks: { exact: 1, lexical: 3, vector: 2 },
 };
 
-it('reports the actual backend, executed channels and per-channel scores independently of form selections', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], ['重排超时，已保留初排'], undefined, ["exact", "lexical", "vector"]));
+it.each([[0.86, '0.86'], [0.00001, '0.00001'], [0.01639344262295082, '0.01639'], [0, '0']] as const)(
+  'reports actual backend, executed channels and score %f independently of form selections', async (score, expected) => {
+  const hit = { ...pgHit, scores: { ...pgHit.scores, vector: score } };
+  const fetch = vi.fn().mockResolvedValueOnce(results([hit], ['重排超时，已保留初排'], undefined, ["exact", "lexical", "vector"]));
   vi.stubGlobal('fetch', fetch);
   const user = userEvent.setup();
   render(view());
@@ -247,7 +244,7 @@ it('reports the actual backend, executed channels and per-channel scores indepen
   await user.click(screen.getByText('检索路径与得分'));
   expect(screen.getByText('精确术语 · 1 · 第 1 名')).toBeVisible();
   expect(screen.getByText('全文关键词 · 0.7 · 第 3 名')).toBeVisible();
-  expect(screen.getByText('语义向量 · 0.86 · 第 2 名')).toBeVisible();
+  expect(screen.getByText(`语义向量 · ${expected} · 第 2 名`)).toBeVisible();
 });
 
 it.each([

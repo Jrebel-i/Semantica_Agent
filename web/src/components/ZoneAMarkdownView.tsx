@@ -13,6 +13,7 @@ interface HighlightRange {
 }
 
 interface ZoneAMarkdownViewProps {
+  articleRef?: RefObject<HTMLElement | null>;
   lines: readonly MarkdownSourceLine[];
   activeRange?: HighlightRange | null;
   firstHighlightedRef?: RefObject<HTMLDivElement | null>;
@@ -97,6 +98,7 @@ export function ZoneAMarkdownView({
   lines,
   activeRange,
   firstHighlightedRef,
+  articleRef,
 }: ZoneAMarkdownViewProps) {
   const blocks = useMemo(() => parseMarkdownLines(lines), [lines]);
 
@@ -311,6 +313,7 @@ export function ZoneAMarkdownView({
         return (
           <div
             key={`p-${block.startLine}-${idx}`}
+            data-paragraph={articleRef ? '' : undefined}
             ref={anchorRefFor(block.startLine, block.endLine)}
             className="my-2.5 text-[15px] leading-[1.88] text-[var(--ink)] [overflow-wrap:anywhere]"
           >
@@ -337,6 +340,7 @@ export function ZoneAMarkdownView({
 
   return (
     <article
+      ref={articleRef}
       data-testid="zone-a-markdown-article"
       className="min-w-0 max-w-[820px] pb-12"
     >

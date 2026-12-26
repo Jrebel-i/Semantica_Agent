@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiGet, apiRequest, apiWrite, type ApiResult } from './apiClient';
 
 export type PersonalCredentialsData = components['schemas']['PersonalCredentialsData'];
 export type CredentialBindResult = components['schemas']['CredentialBindResult'];
@@ -13,19 +13,13 @@ export type CredentialRotationRunData = components['schemas']['CredentialRotatio
 export async function fetchPersonalCredentials(
   signal?: AbortSignal,
 ): Promise<ApiResult<PersonalCredentialsData>> {
-  return apiRequest<PersonalCredentialsData>('/api/v1/me/credentials', {
-    method: 'GET',
-    signal,
-  });
+  return apiGet<PersonalCredentialsData>('/api/v1/me/credentials', signal);
 }
 
 export async function bindPersonalLiteLlmSk(
   input: BindLiteLlmSkInput,
 ): Promise<ApiResult<CredentialBindResult>> {
-  return apiRequest<CredentialBindResult>('/api/v1/me/credentials/litellm-sk', {
-    method: 'PUT',
-    body: input,
-  });
+  return apiWrite<CredentialBindResult>('PUT', '/api/v1/me/credentials/litellm-sk', input);
 }
 
 export async function unbindPersonalLiteLlmSk(): Promise<ApiResult<CredentialBindResult>> {
@@ -37,10 +31,7 @@ export async function unbindPersonalLiteLlmSk(): Promise<ApiResult<CredentialBin
 export async function bindPersonalDtbDevKey(
   input: BindDtbDevKeyInput,
 ): Promise<ApiResult<CredentialBindResult>> {
-  return apiRequest<CredentialBindResult>('/api/v1/me/credentials/dtb-dev-key', {
-    method: 'PUT',
-    body: input,
-  });
+  return apiWrite<CredentialBindResult>('PUT', '/api/v1/me/credentials/dtb-dev-key', input);
 }
 
 export async function unbindPersonalDtbDevKey(): Promise<ApiResult<CredentialBindResult>> {
@@ -52,19 +43,13 @@ export async function unbindPersonalDtbDevKey(): Promise<ApiResult<CredentialBin
 export async function fetchPlatformCredential(
   signal?: AbortSignal,
 ): Promise<ApiResult<CredentialBindResult>> {
-  return apiRequest<CredentialBindResult>('/api/v1/admin/credentials/platform-sk', {
-    method: 'GET',
-    signal,
-  });
+  return apiGet<CredentialBindResult>('/api/v1/admin/credentials/platform-sk', signal);
 }
 
 export async function bindPlatformCredential(
   input: BindPlatformSkInput,
 ): Promise<ApiResult<CredentialBindResult>> {
-  return apiRequest<CredentialBindResult>('/api/v1/admin/credentials/platform-sk', {
-    method: 'PUT',
-    body: input,
-  });
+  return apiWrite<CredentialBindResult>('PUT', '/api/v1/admin/credentials/platform-sk', input);
 }
 
 export async function unbindPlatformCredential(): Promise<ApiResult<CredentialBindResult>> {
@@ -76,8 +61,5 @@ export async function unbindPlatformCredential(): Promise<ApiResult<CredentialBi
 export async function rotateCredentialsKek(
   input: RotateCredentialsInput = {},
 ): Promise<ApiResult<CredentialRotationRunData>> {
-  return apiRequest<CredentialRotationRunData>('/api/v1/admin/credentials/rotate', {
-    method: 'POST',
-    body: input,
-  });
+  return apiWrite<CredentialRotationRunData>('POST', '/api/v1/admin/credentials/rotate', input);
 }

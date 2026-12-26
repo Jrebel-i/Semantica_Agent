@@ -1,10 +1,15 @@
 import json
+from itertools import product
 
 import pytest
 from test_sql_variant_integration import TABLE, claim
 
-from semantica_agent.modules.distillation.evidence_identity import semantic_fingerprint
-from semantica_agent.modules.distillation.native_plan import NativePlan
+from semantica_agent.modules.distillation.evidence_identity import (
+    Narrative,
+    Rule,
+    semantic_fingerprint,
+)
+from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
 from semantica_agent.modules.distillation.sql_variant_admission import (
     PhysicalOutcome,
     PinnedZoneBCatalog,
@@ -99,81 +104,175 @@ def test_structured_grain_controls_native_eligibility(grain, code):
     assert not list(validate_tree(plan.docs, "warehouse"))
 
 
+def business(kind, target, domain, obj, scope, assertion, *, conditions=(), exceptions=()):
+    return Claim(
+        Rule(
+            target=target,
+            business_domain=domain,
+            object=obj,
+            applicable_scope=scope,
+            effective_from=None,
+            effective_to=None,
+            statement_type=kind,
+            assertion=assertion,
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=list(conditions),
+            exceptions=list(exceptions),
+        )
+    )
+
+
 def test_boundary_attaches_to_existing_target_concept_or_materializes_structured_rule():
-    from semantica_agent.modules.distillation.evidence_identity import Rule
-    from semantica_agent.modules.distillation.native_plan import Claim
-
-    defn = Claim(
-        Rule(
-            target="订单结构",
-            business_domain="交易域",
-            object="主利润构成",
-            applicable_scope="订单内部项目",
-            effective_from=None,
-            effective_to=None,
-            statement_type="definition",
-            assertion="订单结构说明主利润内部构成项目。",
-            formula=None,
-            unit="不适用",
-            precision="不适用",
-            grain="不适用",
-            conditions=[],
-            exceptions=[],
-        )
+    defn = business(
+        "definition",
+        "订单结构",
+        "交易域",
+        "主利润构成",
+        "订单内部项目",
+        "订单结构说明主利润内部构成项目。",
     )
-    bnd = Claim(
-        Rule(
-            target="订单结构",
-            business_domain="交易域",
-            object="结构占比",
-            applicable_scope="需要结构占比时读取外层订单结构",
-            effective_from=None,
-            effective_to=None,
-            statement_type="boundary",
-            assertion="需要结构占比时读取外层订单结构，不另行定义分母。",
-            formula=None,
-            unit="不适用",
-            precision="不适用",
-            grain="不适用",
+    other = defn.statement.model_copy(update={"applicable_scope": "国际项目"})
+    projects = ("warehouse", "knowledge_only")
+    for kind in ("boundary", "exception"):
+        bnd = business(
+            kind,
+            "订单结构",
+            "交易域",
+            "结构占比",
+            "需要结构占比时读取外层订单结构",
+            "需要结构占比时读取外层订单结构，不另行定义分母。",
             conditions=["需要结构占比时"],
-            exceptions=[],
         )
-    )
-    plan = NativePlan({}, [defn, bnd], True)
-    assert plan.build() and not plan.review_blockers
-    onto = next(doc for path, doc in plan.docs.items() if path.startswith("ontology/"))
-    assert len(onto["ontology"]) == 1
-    assert len(onto["annotations"]["semantica"]["rules"]) == 2
-    assert not list(validate_tree(plan.docs, "warehouse"))
-
-    standalone = Claim(
-        Rule(
-            target="渠道筛选规则",
-            business_domain="渠道域",
-            object="渠道筛选规则",
-            applicable_scope="全渠道",
-            effective_from=None,
-            effective_to=None,
-            statement_type="boundary",
-            assertion="平台渠道数据不归属至直营渠道。",
-            formula=None,
-            unit="不适用",
-            precision="不适用",
-            grain="不适用",
-            conditions=[],
+        standalone = business(
+            kind,
+            "渠道筛选规则",
+            "渠道域",
+            "渠道筛选规则",
+            "全渠道",
+            "平台渠道数据不归属至直营渠道。",
             exceptions=["直营渠道除外"],
         )
-    )
-    plan2 = NativePlan({}, [standalone], True)
-    assert plan2.build() and not plan2.review_blockers
-    onto2 = next(doc for path, doc in plan2.docs.items() if path.startswith("ontology/"))
-    assert len(onto2["ontology"]) == 1
-    assert len(onto2["annotations"]["semantica"]["rules"]) == 1
-    assert standalone.destination == "rule"
-    assert not list(validate_tree(plan2.docs, "warehouse"))
+        for count, project, reverse in product(range(3), projects, (False, True)):
+            if not count and reverse:
+                continue
+            rule = Claim((bnd if count else standalone).statement)
+            definitions = [Claim(item) for item in (defn.statement, other)[:count]]
+            claims = [*definitions, rule]
+            if reverse:
+                claims.reverse()
+            plan = NativePlan({}, claims, project == "warehouse")
+            if count == 2:
+                with pytest.raises(ValueError, match="不唯一"):
+                    plan.build()
+                continue
 
-    dup_def1 = Claim(defn.statement)
-    dup_def2 = Claim(defn.statement.model_copy(update={"applicable_scope": "国际项目"}))
-    ambig_bnd = Claim(bnd.statement)
-    with pytest.raises(ValueError, match="不唯一"):
-        NativePlan({}, [dup_def1, dup_def2, ambig_bnd], True).build()
+            assert plan.build() and not plan.review_blockers
+            onto = next(doc for path, doc in plan.docs.items() if path.startswith("ontology/"))
+            assert len(onto["ontology"]) == 1
+            owner = onto["ontology"][0]["annotations"]["semantica"]["ref"]
+            rules = onto["annotations"]["semantica"]["rules"]
+            assert len(rules) == count + 1
+            assert all(r["concept_refs"] == [owner] for r in rules)
+            assert rule.destination == "rule"
+            assert not list(validate_tree(plan.docs, project))
+
+
+@pytest.mark.parametrize("linked", (True, False))
+def test_relabelled_boundary_uses_only_frozen_rules_that_cite_the_concept(linked):
+    # 2da9efb. A shared scope or another domain's label cannot prove the target's identity.
+    for reverse, dated in product((False, True), repeat=2):
+        definitions = []
+        for target, domain in (("客户", "运营"), ("门店", "运营"), ("客户", "销售")):
+            item = claim("definition", f"{target}归属本地业务。", target=target)
+            item.statement = item.statement.model_copy(
+                update=dict(
+                    display_label="原" + target,
+                    business_domain=domain,
+                    applicable_scope="本地 · 全量",
+                    effective_to="2025-12-31" if dated else None,
+                )
+            )
+            definitions.append(item)
+        frozen = NativePlan({}, definitions, False)
+        assert frozen.build()
+        owner = frozen.owner("运营")[1]
+        rules = owner["annotations"]["semantica"]["rules"]
+        by_ref = {r["ref"]: r for r in rules}
+        customer, store = (by_ref[item.ref] for item in definitions[:2])
+        expected = customer["concept_refs"]
+        if not linked:
+            customer["concept_refs"] = store["concept_refs"]
+        if reverse:
+            owner["ontology"].reverse()
+            rules.reverse()
+        assert not list(validate_tree(frozen.docs, "knowledge_only"))
+        current = claim("boundary", "排除取消订单。", target="客户")
+        current.statement = current.statement.model_copy(
+            update=dict(display_label="新标签", business_domain="运营", effective_from="2026-01-01")
+        )
+        plan = NativePlan(frozen.docs, [current], False)
+        assert plan.build() and current.destination == "rule"
+        owner = plan.owner("运营")[1]
+        added = owner["annotations"]["semantica"]["rules"][-1]
+        assert added["ref"] == current.ref
+        assert (added["concept_refs"] == expected) is linked
+        assert len(owner["ontology"]) == (2 if linked else 3)
+
+
+def test_imported_rule_refs_are_consulted_only_for_a_matching_target():
+    definition = claim("definition", "客户归属本地业务。", target="客户")
+    definition.statement = definition.statement.model_copy(update={"display_label": "原客户"})
+    frozen = NativePlan({}, [definition], False)
+    assert frozen.build()
+    (stored,) = frozen.owner("统计")[1]["annotations"]["semantica"]["rules"]
+    (ref,) = stored["concept_refs"]
+    for refs in (None, ref, [None, {}, ref], [[], {}]):
+        stored["concept_refs"] = refs
+        assert not NativePlan(frozen.docs, [], False).build()
+        current = claim("boundary", "排除取消订单。", target="客户")
+        current.statement = current.statement.model_copy(update={"applicable_scope": "本地"})
+        plan = NativePlan(frozen.docs, [current], False)
+        if refs is None:
+            with pytest.raises(TypeError):
+                plan.build()
+            continue
+        assert plan.build() and current.destination == "rule"
+        added = plan.owner("统计")[1]["annotations"]["semantica"]["rules"][-1]
+        assert (added["concept_refs"] == [ref]) == (ref in refs)
+
+
+def test_scenario_metric_identity_survives_other_labels_and_frozen_order():
+    # 2da9efb. The second metric's new display label is the first metric's actual target.
+    scenario = Narrative(
+        statement_type="scenario",
+        target="核对场景",
+        assertion="核对合计口径。",
+        business_domain="统计",
+        metric_names=["合计"],
+    )
+    for reverse, scoped, start, end in product((False, True), repeat=4):
+        owner = claim("definition", "订单按事件记录。", target="订单主体")
+        total = claim("formula", "合计 = 订单金额 + 运费", target="合计")
+        other = claim("formula", "差额 = 订单金额 - 退款", target="差额")
+        fields = dict(
+            applicable_scope="运营 · 国内" if scoped else "全部",
+            effective_from="2025-01-01" if start else None,
+            effective_to="2025-12-31" if end else None,
+        )
+        for item in (total, other):
+            item.statement = item.statement.model_copy(update=fields)
+        frozen = NativePlan({}, [owner, total, other], True)
+        assert frozen.build()
+        rows = frozen.owner("统计")[1]["annotations"]["semantica"]["pending_metrics"]
+        for row in rows:
+            row["display_name"] = "订单合计" if row["ref"] == total.ref else "合计"
+        if reverse:
+            rows.reverse()
+        assert not list(validate_tree(frozen.docs, "warehouse"))
+        current = NativePlan(frozen.docs, [Claim(scenario)], True)
+        assert current.build()
+        (stored,) = current.owner("统计")[1]["annotations"]["semantica"]["scenarios"]
+        assert stored["metric_groups"][0]["metrics"] == [total.ref]

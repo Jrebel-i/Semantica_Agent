@@ -32,12 +32,20 @@ from semantica_agent.modules.distillation.sql_variant_admission import (
     prove_sql_variant,
     stable_variant_metric_ref,
 )
-from semantica_agent.modules.distillation.sql_variant_plan import extract_sql_variant_evidence
+from semantica_agent.modules.distillation.sql_variant_plan import (
+    VariantRow,
+    document_variants,
+    extract_sql_variant_evidence,
+    supported_dimensions,
+    variant_siblings,
+)
+from semantica_agent.modules.distillation.statement_identity import same_metric
 from semantica_agent.modules.distillation.synthesis_draft import check_routes, materialize
 from semantica_agent.modules.distillation.usecases import verify_review_evidence
 from semantica_agent.modules.documents.models import ZoneADocumentVersion
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.ledger import analyze
+from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCFile
 from semantica_agent.modules.semantics.native import validate_tree
 from semantica_agent.modules.semantics.validator import numeric_aggregate_fields
@@ -104,6 +112,12 @@ def pinned(table=TABLE):
             )
         ],
         b_snapshot_ref="snapshot",
+    )
+
+
+def _pinned_document_plan(docs, claims, text, *, doc="a"):
+    return NativePlan(
+        docs, claims, True, zone_b_catalog=pinned(), document_texts={(doc, "v1"): text}
     )
 
 
@@ -217,9 +231,13 @@ def setup_release(warehouse, document=DOCUMENT, formula=FORMULA, *, grain="Event
     return freeze_sources(**params), params["user_id"], version["version_id"]
 
 
+def _new_run(db, user, task, frozen, *, target="合计", source="migration"):
+    return create(db, user_id=user, task_id=task, frozen=frozen, target=target, source=source)
+
+
 def merged_run(db, context, task="first", formula=FORMULA):
     frozen, user, version = context
-    run = create(db, user_id=user, task_id=task, frozen=frozen, target="合计", source="migration")
+    run = _new_run(db, user, task, frozen)
     run.phase = "merged"
     add_document(db, run, version, formula)
     return run
@@ -284,12 +302,17 @@ def add_document(db, run, version, formula=FORMULA, *, formula_only=False, extra
     db.flush()
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_same_formula_fingerprint_remains_scoped_to_its_document(warehouse, sources, mixed):
+@pytest.mark.parametrize(
+    "business,isolated",
+    [(None, False), ("Net = Sales - Refunds", True), ("Net = SUM(Amount)", False)],
+    ids=["eligible", "single_blocker", "all_blocked"],
+)
+def test_same_formula_fingerprint_remains_scoped_to_its_document(
+    warehouse, sources, business, isolated
+):
     client = warehouse[0]
     other = DOCUMENT.replace("'A'", "'B'")
-    business = "Net = Sales - Refunds"
-    if mixed:
+    if business:
         other = other.replace("- EventID", "未核实") + f"\n## 业务\n{business}\n"
     task = stage(client, f"\n统计范围。\n{FORMULA}\n{other}\n## 补充\n", "proj_dw", "other.md")
     second = confirm(client, client.app.state.settings, task)
@@ -297,21 +320,22 @@ def test_same_formula_fingerprint_remains_scoped_to_its_document(warehouse, sour
     with warehouse[2]() as db:
         run = merged_run(db, context)
         add_document(db, run, second["version_id"])
-        if mixed:
-            peer = create(
-                db,
-                user_id=run.user_id,
-                task_id=run.task_id,
-                frozen=run.frozen,
-                target="Net",
-                source="migration",
-            )
+        if business:
+            peer = _new_run(db, run.user_id, run.task_id, run.frozen, target="Net")
             peer.phase = "merged"
             add_document(db, peer, second["version_id"], business, formula_only=True)
         materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
         summary = coverage(db, run.run_id)
+        if isolated:
+            # F3 isolates the failing target. The business-only peer has no SQL binding.
+            assert run.phase == "blocked" and "GRAIN_UNPROVEN" in run.blocker
+            assert not run.proposal_id and summary["blocked"] and not summary["routed_statements"]
+            assert not peer.blocker and coverage(db, peer.run_id)["destinations"] == {
+                "unassigned": 1
+            }
+            return
         assert run.proposal_id and not summary["blocked"]
-        if mixed:
+        if business:
             assert coverage(db, peer.run_id)["destinations"] == {"review_blocker": 1}
             assert peer.proposal_id == run.proposal_id
             assert len(list(db.scalars(select(DistillationProposal)))) == 1
@@ -322,7 +346,7 @@ def test_same_formula_fingerprint_remains_scoped_to_its_document(warehouse, sour
         pid = run.proposal_id
         db.commit()
     item = data(client.get(f"{REVIEW}/items/{pid}"))
-    if mixed:
+    if business:
         assert item["files"] == [] and item["impact_summary"]["review_only_blocker"]
         assert decide(client, item).json()["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
     else:
@@ -361,9 +385,7 @@ def test_shorthand_and_equivalent_wrappers_keep_independent_routes(
     )
     frozen, user, version = setup_release(warehouse, document, assignment)
     with factory.begin() as db:
-        run = create(
-            db, user_id=user, task_id="group", frozen=frozen, target="合计", source="migration"
-        )
+        run = _new_run(db, user, "group", frozen)
         run.phase = "merged"
         add_document(
             db,
@@ -431,14 +453,7 @@ def test_reused_pending_metric_reviews_new_shorthand_evidence(warehouse, sources
     frozen, user, version = setup_release(warehouse, document)
     for initial in (True, False):
         with factory.begin() as db:
-            run = create(
-                db,
-                user_id=user,
-                task_id=str(initial),
-                frozen=frozen,
-                target="合计",
-                source="migration",
-            )
+            run = _new_run(db, user, str(initial), frozen)
             run.phase = "merged"
             add_document(
                 db, run, version, formula_only=initial, extra=[("definition", shorthand, "rule")]
@@ -746,9 +761,7 @@ def test_invalid_partition_metadata_is_not_an_empty_partition_list():
 def test_restricted_variants_require_review(restriction):
     parent = claim()
     parent.statement = parent.statement.model_copy(update=restriction)
-    plan = NativePlan(
-        {}, [parent], True, zone_b_catalog=pinned(), document_texts={("a", "v1"): DOCUMENT}
-    )
+    plan = _pinned_document_plan({}, [parent], DOCUMENT)
     assert plan.build() == [] and parent.destination == "review_blocker"
     assert plan.review_blockers[0]["code"] == "UNSUPPORTED_RESTRICTIONS"
     assert plan.review_blockers[0]["location"] == "restrictions"
@@ -771,13 +784,7 @@ def test_aggregate_shorthand_reuses_verified_metric(method):
     )
     docs = {}
     for expected in ("metric", "reuse"):
-        plan = NativePlan(
-            docs,
-            [meta, formula],
-            True,
-            zone_b_catalog=pinned(),
-            document_texts={("a", "v1"): SINGLE_TABLE},
-        )
+        plan = _pinned_document_plan(docs, [meta, formula], SINGLE_TABLE)
         plan.build()
         assert meta.destination == formula.destination == expected
         assert meta.ref == formula.ref and meta.ref
@@ -826,9 +833,7 @@ def test_aggregate_shorthand_requires_unique_document_formula(change):
     else:
         value = ["额外限制"] if change in ("conditions", "exceptions") else "不同"
         meta.statement = meta.statement.model_copy(update={change: value})
-    plan = NativePlan(
-        {}, claims, True, zone_b_catalog=pinned(), document_texts={("a", "v1"): SINGLE_TABLE}
-    )
+    plan = _pinned_document_plan({}, claims, SINGLE_TABLE)
     assert plan.build() == []
     assert plan.review_blockers and not plan.docs and not plan.bindings
     assert {c.destination for c in claims} == {"review_blocker"}
@@ -847,13 +852,7 @@ def test_aggregate_shorthand_requires_unique_document_formula(change):
 )
 def test_malformed_aggregate_shorthand_never_becomes_business_text(text):
     meta = _metric_claim("definition", text)
-    plan = NativePlan(
-        {},
-        [meta, _metric_claim()],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): SINGLE_TABLE},
-    )
+    plan = _pinned_document_plan({}, [meta, _metric_claim()], SINGLE_TABLE)
     assert plan.build() == [] and meta.destination == "review_blocker"
 
 
@@ -900,6 +899,31 @@ def test_time_function_requires_explicit_example_note(note, example):
     assert ev.required_filters == ([] if example else [predicate])
 
 
+_SHARED_SQL_FRAGMENTS = (
+    "zx ≥ 1",
+    "zx ≤ 1",
+    "zx ≠ 0",
+    "zx % 2",
+    "zx % -2",
+    "zx % - 2",
+    "zx % - -2",
+    "`zx` % - 2",
+    "zx * `price`",
+    "zx * `unit price`",
+    'zx / "tax"',
+    "2%zx",
+    "zx DIV 2",
+    "zx / .5",
+    "zx + -1",
+    "zx − .25",
+    "来源表 hive . demo . events",
+    "来源表 hive .demo",
+    "来源表 hive. demo",
+    "`hive`.`demo`",
+    '来源表 "hive"."demo"."events"',
+)
+
+
 @pytest.mark.parametrize(
     "predicate",
     [
@@ -909,31 +933,15 @@ def test_time_function_requires_explicit_example_note(note, example):
         "zx IS NULL",
         "zx IS NOT NULL",
         "zx IN (1,2)",
-        "zx ≥ 1",
-        "zx ≤ 1",
-        "zx ≠ 0",
-        "zx % 2",
-        "zx % -2",
-        "zx % - 2",
-        "zx % - -2",
-        "`zx` % - 2",
-        "zx * `price`",
-        "zx * `unit price`",
-        'zx / "tax"',
-        "2%zx",
-        "zx DIV 2",
-        "zx / .5",
-        "zx + -1",
-        "zx − .25",
-        "来源表 hive . demo . events",
-        "来源表 hive .demo",
-        "来源表 hive. demo",
-        "`hive`.`demo`",
-        '来源表 "hive"."demo"."events"',
+        *_SHARED_SQL_FRAGMENTS,
     ],
 )
 @pytest.mark.parametrize("kind", ["filter", "definition", "process"])
-def test_physical_predicates_never_enter_business_assets_or_topics(predicate, kind):
+@pytest.mark.parametrize("source_path", ["", " zone-a/readme"], ids=["grounded", "private"])
+def test_business_topics_preserve_physical_predicates_but_block_source_paths(
+    predicate, kind, source_path
+):
+    predicate += source_path
     docs = _mapped_docs()
     item = claim("filter", predicate, target="分类")
     item.statement = item.statement.model_copy(
@@ -948,6 +956,11 @@ def test_physical_predicates_never_enter_business_assets_or_topics(predicate, ki
     if kind == "process":
         item.statement = flow.statement.model_copy(update={"assertion": predicate})
     plan = NativePlan(docs, [item, flow], True)
+    if not source_path:
+        assert plan.build() and not plan.review_blockers
+        assert item.paragraph and plan.bindings
+        assert any(predicate in doc.get("markdown", "").splitlines() for doc in plan.docs.values())
+        return
     assert plan.build() == [] and plan.review_blockers
     assert item.destination == "review_blocker" and not item.paragraph
     assert plan.docs == docs and not plan.bindings
@@ -962,27 +975,7 @@ def test_physical_predicates_never_enter_business_assets_or_topics(predicate, ki
         "zx BETWEEN 1 AND 4",
         "LOWER(Category)",
         "SUM(...)",
-        "zx ≥ 1",
-        "zx ≤ 1",
-        "zx ≠ 0",
-        "zx % 2",
-        "zx % -2",
-        "zx % - 2",
-        "zx % - -2",
-        "`zx` % - 2",
-        "zx * `price`",
-        "zx * `unit price`",
-        'zx / "tax"',
-        "2%zx",
-        "zx DIV 2",
-        "zx / .5",
-        "zx + -1",
-        "zx − .25",
-        "来源表 hive . demo . events",
-        "来源表 hive .demo",
-        "来源表 hive. demo",
-        "`hive`.`demo`",
-        '来源表 "hive"."demo"."events"',
+        *_SHARED_SQL_FRAGMENTS,
     ],
 )
 @pytest.mark.parametrize("sibling", [False, True])
@@ -994,9 +987,7 @@ def test_sql_notes_block_before_publication(note, sibling):
         claims.append(claim("filter", row, line=8))
     else:
         document += row
-    plan = NativePlan(
-        {}, claims, True, zone_b_catalog=pinned(), document_texts={("a", "v1"): document}
-    )
+    plan = _pinned_document_plan({}, claims, document)
     assert plan.build() == [] and plan.review_blockers
     assert {c.destination for c in claims} == {"review_blocker"}
     assert not plan.docs and not plan.bindings
@@ -1031,12 +1022,18 @@ def test_approved_filter_headers_preserve_exploratory_and_time_labels(header):
 
 @pytest.mark.parametrize("component", ["object", "target", "applicable_scope"])
 @pytest.mark.parametrize("missing", [False, True])
-def test_variant_blocks_sql_in_public_description_components(component, missing):
-    item = _metric_claim(**{component: "范围 zx IS NOT NULL"})
+@pytest.mark.parametrize("source_path", ["", " zone-a/readme"], ids=["grounded", "private"])
+def test_variant_descriptions_preserve_sql_but_block_source_paths(component, missing, source_path):
+    label = "范围 zx IS NOT NULL" + source_path
+    item = _metric_claim(**{component: label})
     document = SINGLE_TABLE.replace(TABLE, "hive.demo.absent") if missing else SINGLE_TABLE
-    plan = NativePlan(
-        {}, [item], True, zone_b_catalog=pinned(), document_texts={("a", "v1"): document}
-    )
+    plan = _pinned_document_plan({}, [item], document)
+    if not source_path:
+        assert plan.build() and not plan.review_blockers
+        assert item.destination == ("pending_metrics" if missing else "metric")
+        assert label in json.dumps(plan.docs, ensure_ascii=False)
+        assert any(path.startswith("semantic_models/") for path in plan.docs) != missing
+        return
     assert plan.build() == [] and plan.review_blockers
     assert item.destination == "review_blocker" and not plan.docs
 
@@ -1046,9 +1043,7 @@ def test_shorthand_cannot_be_published_as_a_filter_note():
         SINGLE_TABLE
         + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n| Category = 'A' | `SUM(...)` |"
     )
-    plan = NativePlan(
-        {}, [_metric_claim()], True, zone_b_catalog=pinned(), document_texts={("a", "v1"): document}
-    )
+    plan = _pinned_document_plan({}, [_metric_claim()], document)
     assert plan.build() == [] and plan.review_blockers and not plan.docs
 
 
@@ -1120,6 +1115,30 @@ def test_equivalence_is_limited_to_exact_wrapper_and_context():
         assert not equivalent_formula_surfaces(restricted, restricted)
 
 
+def test_sibling_anchor_precedes_document_order_and_controls_exploratory_rows():
+    value = "category = 'A'"
+    first = VariantRow(2, [value, "固定"], predicate=value, filter_kind="required")
+    sample = VariantRow(3, [value, "示例"], predicate=value, filter_kind="example")
+    note = VariantRow(4, ["说明"], notes=[value])
+    group = [SimpleNamespace(claim=claim(target=t)) for t in ("Sales", "Refunds")]
+    for rows in ([first, sample, note], [note, sample, first]):
+        for line, text, expected in (
+            (2, value, first),
+            (3, value, sample),
+            (4, value, note),
+            (5, value, first),
+            (5, f"| {value} | 示例 |", sample),
+        ):
+            peer = claim("filter", text, target="SALES", line=line)
+            ((_, match, owners),) = variant_siblings([peer], group, {"sales", "refunds"}, rows)
+            assert match is expected and owners == [group[0]]
+        peer = claim("filter", value, target="Sales")
+        peer.sources = [claim(line=line).sources[0] for line in (2, 3, 4)]
+        peer.statement = peer.statement.model_copy(update={"object": "Refunds"})
+        ((_, match, owners),) = variant_siblings([peer], group, {"sales", "refunds"}, rows)
+        assert match is rows[0] and owners == group
+
+
 def test_filter_and_dimension_are_owned_by_one_target_only():
     a, b = claim(target="Sales"), claim(target="Refunds")
     sibling = claim("filter", FILTER, target="Refunds")
@@ -1128,14 +1147,10 @@ def test_filter_and_dimension_are_owned_by_one_target_only():
     prose = claim("filter", "仅计入有效订单", target="Sales")
     ev, peers = extract_sql_variant_evidence(a, [a, b, sibling, prose], SINGLE_TABLE)
     assert not peers and not ev.required_filters
-    plan = NativePlan(
+    plan = _pinned_document_plan(
         {},
         [b, a, sibling, dimension],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={
-            ("a", "v1"): SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + FILTER
-        },
+        SINGLE_TABLE + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + FILTER,
     )
     plan.build()
     assert a.ref == dimension.ref == stable_variant_metric_ref("统计", "Sales")
@@ -1145,9 +1160,7 @@ def test_filter_and_dimension_are_owned_by_one_target_only():
 @pytest.mark.parametrize("kind,text", [("filter", FILTER), ("boundary", DIMENSION)])
 def test_ambiguous_sibling_blocks_all_competing_formulas(kind, text):
     group = [claim(target="Sales"), claim(target="Refunds"), claim(kind, text)]
-    plan = NativePlan(
-        {}, group, True, zone_b_catalog=pinned(), document_texts={("a", "v1"): SINGLE_TABLE}
-    )
+    plan = _pinned_document_plan({}, group, SINGLE_TABLE)
     assert plan.build() == []
     assert {c.destination for c in group} == {"review_blocker"}
     assert [b["code"] for b in plan.review_blockers] == ["AMBIGUOUS_SIBLING_OWNER"] * 2
@@ -1167,13 +1180,7 @@ def test_business_dependencies_and_scenario_use_new_sql_variant():
             metric_names=["Sales", "Net"],
         )
     )
-    plan = NativePlan(
-        {},
-        [net, sales, refunds, scenario, owner],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): SINGLE_TABLE},
-    )
+    plan = _pinned_document_plan({}, [net, sales, refunds, scenario, owner], SINGLE_TABLE)
     plan.build()
     assert not list(validate_tree(plan.docs, "warehouse"))
     (root,) = [
@@ -1450,6 +1457,68 @@ def test_cross_document_variants_require_identical_measurements(mismatch):
     assert not plan.docs and not plan.physical
 
 
+def test_dimension_requires_unique_field_and_concept_in_either_binding_order():
+    assets = build_assets(_mapped_docs())
+    binding = assets["binding:demo__category"]
+    ref = binding.payload["concept_ref"]
+    fields = ["category", "missing", "category"]
+    for extra, accepted in (
+        (dict(dataset="other.events"), True),
+        (dict(payload=dict(binding.payload, concept_ref="absent")), False),
+        (dict(payload=dict(binding.payload, fields=["events.daykey"])), False),
+        (dict(payload=dict(binding.payload, fields=["events.category", "events.daykey"])), False),
+    ):
+        sibling = {"binding:demo__other": binding.model_copy(update=extra)}
+        for tree in (assets | sibling, sibling | assets):
+            result = supported_dimensions(tree, "demo", "events", fields)
+            assert result == ([ref, ref] if accepted else [])
+    for keys in (["events.category", "events.daykey"], ["events.category"] * 2):
+        multi = binding.model_copy(update=dict(payload=dict(binding.payload, fields=keys)))
+        assert not supported_dimensions(assets | {binding.ref: multi}, "demo", "events", fields)
+    concept = assets.pop(ref)
+    assert not supported_dimensions(assets, "demo", "events", fields)
+    assets[ref] = concept.model_copy(update=dict(payload=dict(ontology="other")))
+    assert not supported_dimensions(assets, "demo", "events", fields)
+
+
+def test_mixed_physical_evidence_separates_omitted_empty_and_conflicting_items():
+    legacy, empty, verified = [claim(target=target) for target in ("旧版", "无证据", "已核验")]
+    key = semantic_fingerprint(verified.statement)
+    empty.sources[0].rules = [
+        dict(fingerprint=semantic_fingerprint(empty.statement), physical_evidence=[])
+    ]
+    item = dict(candidate_id="c1", formula=FORMULA, formula_span=FORMULA, source_tables=[TABLE])
+    for table in (TABLE, "hive.demo.other"):
+        other = dict(item, candidate_id="c2", source_tables=[table])
+        verified.sources[0].rules = [
+            dict(fingerprint=key, physical_evidence=[raw]) for raw in (item, other)
+        ]
+        for group in ([legacy, empty, verified], [verified, empty, legacy]):
+            candidates, _ = document_variants(group, DOCUMENT, {}, {})
+            assert [c.claim for c in candidates] == [verified, legacy]
+            assert candidates[0].ambiguous == (table != TABLE)
+            assert candidates[0].evidence.source_tables == [TABLE]
+
+
+@pytest.mark.parametrize(
+    "formula, sql, expected",
+    [
+        (FORMULA, FORMULA, True),
+        (FORMULA, FORMULA.lower(), False),
+        ("SUM(amount)", "sum(amount)", True),
+        ("SUM((", "SUM((", False),
+        ("SUM(amount) -- comment", "SUM(amount) -- comment", False),
+    ],
+)
+def test_metric_identity_requires_parsed_equivalence_even_for_identical_text(
+    formula, sql, expected
+):
+    rule = claim(text=formula).statement
+    payload = dict(unit=rule.unit, description=formula + "\nscope", expression=dict(sql=sql))
+    asset = SimpleNamespace(dataset="demo.events", payload=payload)
+    assert same_metric(rule, asset, "scope", {}) is expected
+
+
 def test_dimension_needs_unique_existing_concept_and_mapping():
     docs = _mapped_docs()
     ref = "concept:demo__category"
@@ -1478,12 +1547,8 @@ def test_conflicting_dataset_never_leaves_partial_changes(code):
     else:
         ds["fields"][-1]["expression"]["sql"] = "daykey"
     group = [claim(), claim("filter", FILTER), claim("boundary", DIMENSION)]
-    plan = NativePlan(
-        {"semantic_models/demo.semantic_model.yaml": model},
-        group,
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): DOCUMENT},
+    plan = _pinned_document_plan(
+        {"semantic_models/demo.semantic_model.yaml": model}, group, DOCUMENT
     )
     assert plan.build() == []
     assert {c.destination for c in group} == {"review_blocker"}
@@ -1528,13 +1593,7 @@ def test_sibling_restrictions_and_cross_doc_target_isolation():
     filter_with_exc.statement = filter_with_exc.statement.model_copy(
         update={"exceptions": ["测试单除外"]}
     )
-    plan = NativePlan(
-        {},
-        [claim(), filter_with_exc],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): DOCUMENT},
-    )
+    plan = _pinned_document_plan({}, [claim(), filter_with_exc], DOCUMENT)
     assert plan.build() == []
     assert [b["code"] for b in plan.review_blockers] == ["UNSUPPORTED_RESTRICTIONS"]
 
@@ -1564,13 +1623,7 @@ def test_empty_grain_section_negated_example_and_missing_lines_provenance():
     single = f"## 涉及表\n- {TABLE}\n## 粒度\n"
     sales = claim(target="Sales", text="SUM(amount)")
     sales.statement = sales.statement.model_copy(update={"grain": "EventID"})
-    empty_grain_plan = NativePlan(
-        {},
-        [sales],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): single},
-    )
+    empty_grain_plan = _pinned_document_plan({}, [sales], single)
     assert empty_grain_plan.build() == []
     assert [b["code"] for b in empty_grain_plan.review_blockers] == ["GRAIN_UNPROVEN"]
 
@@ -1583,13 +1636,7 @@ def test_empty_grain_section_negated_example_and_missing_lines_provenance():
     negated_filter = claim(
         "filter", "| category = 'A' | 并非仅示例，必须执行 |", target="Sales", line=8
     )
-    plan = NativePlan(
-        {},
-        [negated_sales, negated_filter],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): negated_doc},
-    )
+    plan = _pinned_document_plan({}, [negated_sales, negated_filter], negated_doc)
     plan.build()
     assert not plan.review_blockers
     (model,) = [doc for path, doc in plan.docs.items() if path.startswith("semantic_models/")]
@@ -1600,13 +1647,7 @@ def test_empty_grain_section_negated_example_and_missing_lines_provenance():
 
 def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant():
     single = f"## 涉及表\n- {TABLE}\n## 粒度\n- EventID\n"
-    first = NativePlan(
-        {},
-        [claim(target="Sales", text="SUM(amount)")],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): single},
-    )
+    first = _pinned_document_plan({}, [claim(target="Sales", text="SUM(amount)")], single)
     first.build()
     sales_ref = next(iter(first.sql_variant_refs))
     net = claim(target="Net", text="Net=Sales-Refunds", doc="b")
@@ -1630,12 +1671,8 @@ def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant
         ),
         [SimpleNamespace(anchor=dict(doc_id="b", version_id="v1", start_line=1, end_line=1))],
     )
-    mixed_plan = NativePlan(
-        {},
-        [blocked_sales, scenario_claim],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): f"## 涉及表\n- {TABLE}\n## 粒度\n"},
+    mixed_plan = _pinned_document_plan(
+        {}, [blocked_sales, scenario_claim], f"## 涉及表\n- {TABLE}\n## 粒度\n"
     )
     assert mixed_plan.build() == []
     assert [b["code"] for b in mixed_plan.review_blockers] == ["GRAIN_UNPROVEN"]
@@ -1643,10 +1680,11 @@ def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant
     assert scenario_claim.destination == "review_blocker"
 
 
-def test_empty_zone_b_grain_candidates_only_allow_pending_metric(warehouse, sources):
+@pytest.mark.parametrize("declared", [False, True])
+def test_empty_zone_b_grain_candidates_only_allow_pending_metric(warehouse, sources, declared):
     _, _, factory, _ = warehouse
-    no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
-    context = setup_release(warehouse, document=no_grain_doc, grain="")
+    document = DOCUMENT if declared else DOCUMENT.split("## 物理粒度")[0]
+    context = setup_release(warehouse, document=document, grain="")
     item = propose(warehouse, context)
     assert item["status"] == "pending_review"
     docs = {f["file_path"]: f["structured_doc"] for f in item["files"]}
@@ -1756,13 +1794,7 @@ def test_unbound_fallback_scope_reuse_coexistence_and_legacy_one_part_scope():
         return c
 
     first = make_claim("变体A")
-    plan1 = NativePlan(
-        {},
-        [first],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): missing_doc},
-    )
+    plan1 = _pinned_document_plan({}, [first], missing_doc)
     assert plan1.build()
     assert not list(validate_tree(plan1.docs, "warehouse"))
     (ont_path,) = [p for p in plan1.docs if p.startswith("ontology/")]
@@ -1778,24 +1810,12 @@ def test_unbound_fallback_scope_reuse_coexistence_and_legacy_one_part_scope():
     ]
 
     same_again = make_claim("变体A")
-    plan_reuse = NativePlan(
-        plan1.docs,
-        [same_again],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): missing_doc},
-    )
+    plan_reuse = _pinned_document_plan(plan1.docs, [same_again], missing_doc)
     assert plan_reuse.build() == []
     assert same_again.destination == "reuse" and same_again.ref == pm1["ref"]
 
     other_scope = make_claim("变体B", doc="b", text="SUM(OtherAmount)")
-    plan_coexist = NativePlan(
-        plan1.docs,
-        [other_scope],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("b", "v1"): missing_doc},
-    )
+    plan_coexist = _pinned_document_plan(plan1.docs, [other_scope], missing_doc, doc="b")
     assert plan_coexist.build()
     assert not list(validate_tree(plan_coexist.docs, "warehouse"))
     pms = plan_coexist.docs[ont_path]["annotations"]["semantica"]["pending_metrics"]
@@ -1804,13 +1824,7 @@ def test_unbound_fallback_scope_reuse_coexistence_and_legacy_one_part_scope():
     legacy_docs = json.loads(json.dumps(plan1.docs))
     legacy_docs[ont_path]["annotations"]["semantica"]["pending_metrics"][0]["scope"] = "变体A"
     legacy_other = make_claim("变体B", doc="b", text="SUM(OtherAmount)")
-    legacy_plan = NativePlan(
-        legacy_docs,
-        [legacy_other],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("b", "v1"): missing_doc},
-    )
+    legacy_plan = _pinned_document_plan(legacy_docs, [legacy_other], missing_doc, doc="b")
     assert legacy_plan.build()
     assert len(legacy_plan.docs[ont_path]["annotations"]["semantica"]["pending_metrics"]) == 2
 
@@ -1836,13 +1850,7 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         )
         ev, _ = extract_sql_variant_evidence(claim(), [], fullwidth)
         assert ev.required_filters == ["Category = 'B'"]
-        plan = NativePlan(
-            {},
-            [_metric_claim()],
-            True,
-            zone_b_catalog=pinned(),
-            document_texts={("a", "v1"): fullwidth},
-        )
+        plan = _pinned_document_plan({}, [_metric_claim()], fullwidth)
         assert plan.build() and not plan.review_blockers
         (model,) = [d for p, d in plan.docs.items() if p.startswith("semantic_models/")]
         metric = model["datasets"][0]["metrics"][0]
@@ -1866,13 +1874,7 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         assert ev_pred.required_filters == [pred]
 
     not_sep = SINGLE_TABLE + "## WHERE 过滤条件\n| NOT Amount | 必须执行 |\n|---|---|\n"
-    not_plan = NativePlan(
-        {},
-        [_metric_claim()],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): not_sep},
-    )
+    not_plan = _pinned_document_plan({}, [_metric_claim()], not_sep)
     assert not_plan.build() == [] and not_plan.review_blockers and not not_plan.docs
 
     fenced_where = SINGLE_TABLE + "## WHERE 过滤条件\n```md\n| Category = 'B' | 必须执行 |\n```\n"
@@ -1913,14 +1915,8 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         assert unsafe_public_text(leaked)
     for safe_prose in ("仅统计已出票订单", "实付金额 - 退款金额", "A/B", "non-refundable"):
         assert not unsafe_public_text(safe_prose)
-    prose_default_plan = NativePlan(
-        {},
-        [_metric_claim()],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={
-            ("a", "v1"): SINGLE_TABLE + "## WHERE 过滤条件\n- 默认范围 >=90%\n",
-        },
+    prose_default_plan = _pinned_document_plan(
+        {}, [_metric_claim()], SINGLE_TABLE + "## WHERE 过滤条件\n- 默认范围 >=90%\n"
     )
     assert prose_default_plan.build() and not prose_default_plan.review_blockers
 
@@ -1949,13 +1945,7 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         SINGLE_TABLE + "## WHERE 过滤条件\n- 仅保留已付款订单\n",
         SINGLE_TABLE + "## WHERE 过滤条件\n| 说明 | 备注 |\n|---|---|\n| 限制条件 | 默认筛选 |\n",
     ):
-        note_only_plan = NativePlan(
-            {},
-            [_metric_claim()],
-            True,
-            zone_b_catalog=pinned(),
-            document_texts={("a", "v1"): bad_note_doc},
-        )
+        note_only_plan = _pinned_document_plan({}, [_metric_claim()], bad_note_doc)
         assert (
             note_only_plan.build() == []
             and note_only_plan.review_blockers
@@ -1978,13 +1968,7 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         SINGLE_TABLE + "## WHERE 过滤条件\n> Amount > 50\n--\n",
         SINGLE_TABLE + "## WHERE 过滤条件\n    Amount > 50\n---\n",
     ):
-        blocked = NativePlan(
-            {},
-            [_metric_claim()],
-            True,
-            zone_b_catalog=pinned(),
-            document_texts={("a", "v1"): bad_doc},
-        )
+        blocked = _pinned_document_plan({}, [_metric_claim()], bad_doc)
         assert blocked.build() == [] and blocked.review_blockers and not blocked.docs
 
 
@@ -2048,13 +2032,7 @@ def test_identical_fingerprint_cross_doc_and_single_doc_respects_physical_contex
     plan_b = NativePlan(docs, [single_b], True, zone_b_catalog=pinned(), document_texts=texts)
     assert plan_b.build() == [] and plan_b.review_blockers and plan_b.docs == docs
 
-    admitted_plan = NativePlan(
-        docs,
-        [first],
-        True,
-        zone_b_catalog=pinned(),
-        document_texts={("a", "v1"): texts[("a", "v1")]},
-    )
+    admitted_plan = _pinned_document_plan(docs, [first], texts[("a", "v1")])
     assert admitted_plan.build()
     reuse_b = _metric_claim(text="合计=SUM(amount)", **fields)
     reuse_b.sources[0].anchor["doc_id"] = "b"
@@ -2091,9 +2069,7 @@ def test_reused_variant_reconciles_superseded_doc_and_retains_valid_peer(warehou
     base_doc = f"## 涉及表\n- {table}\n## 粒度\n- EventID\n"
     frozen, user, v1 = setup_release(warehouse, base_doc)
     with factory.begin() as db:
-        run1 = create(
-            db, user_id=user, task_id="init", frozen=frozen, target="合计", source="migration"
-        )
+        run1 = _new_run(db, user, "init", frozen)
         run1.phase = "merged"
         add_document(db, run1, v1, formula_only=True, extra=[("definition", shorthand, "rule")])
         materialize(db, run1, settings=client.app.state.settings, user_id=user)
@@ -2106,9 +2082,7 @@ def test_reused_variant_reconciles_superseded_doc_and_retains_valid_peer(warehou
     v_b = confirm(client, client.app.state.settings, task_b)["version_id"]
     frozen_b = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        run_b = create(
-            db, user_id=user, task_id="add_b", frozen=frozen_b, target="合计", source="migration"
-        )
+        run_b = _new_run(db, user, "add_b", frozen_b)
         run_b.phase = "merged"
         add_document(db, run_b, v_b, formula_only=True, extra=[("definition", shorthand, "rule")])
         materialize(db, run_b, settings=client.app.state.settings, user_id=user)
@@ -2127,9 +2101,7 @@ def test_reused_variant_reconciles_superseded_doc_and_retains_valid_peer(warehou
     )
     v2 = confirm(client, client.app.state.settings, task_v2)["version_id"]
     with factory.begin() as db:
-        run2 = create(
-            db, user_id=user, task_id="v2", frozen=frozen, target="合计", source="migration"
-        )
+        run2 = _new_run(db, user, "v2", frozen)
         run2.phase = "merged"
         add_document(db, run2, v2, extra=[("definition", shorthand, "rule")])
         claims = _claims(db, [run2])
@@ -2180,9 +2152,7 @@ def test_reused_bound_and_pending_preview_adoption_and_approval(warehouse, sourc
     base_doc = f"## 涉及表\n- {table}\n## 粒度\n- EventID\n"
     frozen, user, v1 = setup_release(warehouse, base_doc)
     with factory.begin() as db:
-        run1 = create(
-            db, user_id=user, task_id="init", frozen=frozen, target="合计", source="migration"
-        )
+        run1 = _new_run(db, user, "init", frozen)
         run1.phase = "merged"
         add_document(db, run1, v1, formula_only=True, extra=[("definition", shorthand, "rule")])
         materialize(db, run1, settings=client.app.state.settings, user_id=user)
@@ -2200,9 +2170,7 @@ def test_reused_bound_and_pending_preview_adoption_and_approval(warehouse, sourc
     v_b1 = confirm(client, client.app.state.settings, task_b1)["version_id"]
     frozen2 = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        run2 = create(
-            db, user_id=user, task_id="v_b1", frozen=frozen2, target="合计", source="migration"
-        )
+        run2 = _new_run(db, user, "v_b1", frozen2)
         run2.phase = "merged"
         add_document(db, run2, v_b1, extra=[("definition", shorthand, "rule")])
         materialize(db, run2, settings=client.app.state.settings, user_id=user)
@@ -2252,14 +2220,7 @@ def test_reused_bound_and_pending_preview_adoption_and_approval(warehouse, sourc
     v_b2 = confirm(client, client.app.state.settings, task_b2)["version_id"]
     frozen3 = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        run3 = create(
-            db,
-            user_id=user,
-            task_id="v_b2",
-            frozen=frozen3,
-            target="合计",
-            source="migration",
-        )
+        run3 = _new_run(db, user, "v_b2", frozen3)
         run3.proposal_id = pid2
         run3.revision = 1
         run3.previous_id = run2_id
@@ -2296,9 +2257,7 @@ def test_unchanged_multi_owner_reused_variants_are_clean_noop(warehouse, sources
     f2 = "AVG(Amount)"
     frozen, user, v1 = setup_release(warehouse, base_doc, f1)
     with factory.begin() as db:
-        r1 = create(
-            db, user_id=user, task_id="m1", frozen=frozen, target="指标甲", source="migration"
-        )
+        r1 = _new_run(db, user, "m1", frozen, target="指标甲")
         r1.phase = "merged"
         add_document(db, r1, v1, formula=f1, formula_only=True)
         materialize(db, r1, settings=client.app.state.settings, user_id=user)
@@ -2310,9 +2269,7 @@ def test_unchanged_multi_owner_reused_variants_are_clean_noop(warehouse, sources
     v2 = confirm(client, client.app.state.settings, task2)["version_id"]
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        r2 = create(
-            db, user_id=user, task_id="m2", frozen=frozen, target="指标乙", source="migration"
-        )
+        r2 = _new_run(db, user, "m2", frozen, target="指标乙")
         r2.phase = "merged"
         add_document(db, r2, v2, formula=f2, formula_only=True)
         materialize(db, r2, settings=client.app.state.settings, user_id=user)
@@ -2321,12 +2278,8 @@ def test_unchanged_multi_owner_reused_variants_are_clean_noop(warehouse, sources
     frozen = freeze_sources(**publish(client, "proj_dw"))
 
     with factory.begin() as db:
-        re1 = create(
-            db, user_id=user, task_id="noop", frozen=frozen, target="指标甲", source="migration"
-        )
-        re2 = create(
-            db, user_id=user, task_id="noop", frozen=frozen, target="指标乙", source="migration"
-        )
+        re1 = _new_run(db, user, "noop", frozen, target="指标甲")
+        re2 = _new_run(db, user, "noop", frozen, target="指标乙")
         re1.phase = re2.phase = "merged"
         add_document(db, re1, v1, formula=f1, formula_only=True)
         add_document(db, re2, v2, formula=f2, formula_only=True)
@@ -2358,9 +2311,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
     doc_b_v2 = doc_a.replace("'A'", "'B'")
     frozen, user, v_a = setup_release(warehouse, doc_a)
     with factory.begin() as db:
-        r1 = create(
-            db, user_id=user, task_id="init_a", frozen=frozen, target="合计", source="migration"
-        )
+        r1 = _new_run(db, user, "init_a", frozen)
         r1.phase = "merged"
         add_document(db, r1, v_a, formula_only=True)
         materialize(db, r1, settings=client.app.state.settings, user_id=user)
@@ -2372,9 +2323,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
     v_b1 = confirm(client, client.app.state.settings, task_b1)["version_id"]
     frozen_b1 = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        r_b1 = create(
-            db, user_id=user, task_id="add_b1", frozen=frozen_b1, target="合计", source="migration"
-        )
+        r_b1 = _new_run(db, user, "add_b1", frozen_b1)
         r_b1.phase = "merged"
         add_document(db, r_b1, v_b1, formula_only=True)
         materialize(db, r_b1, settings=client.app.state.settings, user_id=user)
@@ -2389,9 +2338,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
     )
     v_b2 = confirm(client, client.app.state.settings, task_b2)["version_id"]
     with factory.begin() as db:
-        run_mix = create(
-            db, user_id=user, task_id="switch", frozen=frozen, target="合计", source="migration"
-        )
+        run_mix = _new_run(db, user, "switch", frozen)
         run_mix.phase = "merged"
         add_document(db, run_mix, v_a, formula_only=True)
         add_document(db, run_mix, v_b2, formula_only=True)
@@ -2413,9 +2360,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
         reused = _merge_reused_evidence(db, "proj_dw", baseline, plan, changes)
         assert {a["version_id"] for a in reused} == {v_a}
 
-        run_excl_doc = create(
-            db, user_id=user, task_id="excl_doc", frozen=frozen, target="合计", source="migration"
-        )
+        run_excl_doc = _new_run(db, user, "excl_doc", frozen)
         run_excl_doc.phase = "merged"
         add_document(db, run_excl_doc, v_a, formula_only=True)
         claims_e = _claims(db, [run_excl_doc])
@@ -2465,7 +2410,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
             ]
         )
         for src in ("b_zone_alignment", "correction"):
-            r_excl = create(db, user_id=user, task_id=src, frozen=frozen, target="合计", source=src)
+            r_excl = _new_run(db, user, src, frozen, source=src)
             r_excl.phase = "merged"
             add_document(
                 db,
@@ -2480,14 +2425,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
             db.flush()
             assert merged_anchors(db, r_excl) == {}
             assert _evidence(db, r_excl, rev_prior)[1] == []
-        r_pure_skip = create(
-            db,
-            user_id=user,
-            task_id="pure_skip",
-            frozen=frozen,
-            target="合计",
-            source="b_zone_alignment",
-        )
+        r_pure_skip = _new_run(db, user, "pure_skip", frozen, source="b_zone_alignment")
         r_pure_skip.phase = "merged"
         add_document(db, r_pure_skip, v_a, formula_only=False, extra=[("skip", "## 补充", "skip")])
         ps_rows = list(db.scalars(select(Evidence).filter_by(run_id=r_pure_skip.run_id)))
@@ -2542,14 +2480,7 @@ def test_superseded_doc_switching_variant_drops_stale_anchor_and_mixed_excluded_
         rev_prior.evidence_items_json = saved_items
         db.flush()
 
-        run_excl_hist = create(
-            db,
-            user_id=user,
-            task_id="excl_hist",
-            frozen=frozen_b1,
-            target="合计",
-            source="migration",
-        )
+        run_excl_hist = _new_run(db, user, "excl_hist", frozen_b1)
         run_excl_hist.phase = "merged"
         add_document(db, run_excl_hist, v_b1, formula_only=True)
         add_document(db, run_excl_hist, v_a, formula_only=True)
@@ -2594,9 +2525,7 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
     )
     frozen, user, v_a = setup_release(warehouse, doc_a)
     with factory.begin() as db:
-        r1 = create(
-            db, user_id=user, task_id="init_a", frozen=frozen, target="合计", source="migration"
-        )
+        r1 = _new_run(db, user, "init_a", frozen)
         r1.phase = "merged"
         add_document(db, r1, v_a, formula_only=True)
         materialize(db, r1, settings=client.app.state.settings, user_id=user)
@@ -2623,14 +2552,7 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
     v_other = confirm(client, client.app.state.settings, task_other)["version_id"]
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        r_other = create(
-            db,
-            user_id=user,
-            task_id="init_other",
-            frozen=frozen,
-            target="其他指标",
-            source="migration",
-        )
+        r_other = _new_run(db, user, "init_other", frozen, target="其他指标")
         r_other.phase = "merged"
         add_document(db, r_other, v_other, formula="其他指标 = SUM(amount)", formula_only=True)
         materialize(db, r_other, settings=client.app.state.settings, user_id=user)
@@ -2668,14 +2590,7 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
         assert err.value.code == "A_EVIDENCE_STALE"
 
     with factory.begin() as db:
-        run_worker = create(
-            db,
-            user_id=user,
-            task_id="worker_freeze",
-            frozen=frozen_c,
-            target="合计",
-            source="migration",
-        )
+        run_worker = _new_run(db, user, "worker_freeze", frozen_c)
         run_worker.phase = "merged"
         add_document(db, run_worker, v_c, formula_only=True)
         db.flush()
@@ -2693,14 +2608,7 @@ def test_worker_scoped_preload_ignores_unrelated_broken_doc_and_freezes_reused_e
     assert {item["version_id"] for item in approved_worker["evidence_items"]} == {v_a, v_c}
 
     with factory.begin() as db:
-        run_ns = create(
-            db,
-            user_id=user,
-            task_id="fresh_skip_topic",
-            frozen=frozen_c,
-            target="新指标",
-            source="migration",
-        )
+        run_ns = _new_run(db, user, "fresh_skip_topic", frozen_c, target="新指标")
         run_ns.phase = "merged"
         add_document(
             db,
@@ -2749,9 +2657,7 @@ def test_worker_preload_pending_same_name_variant_and_multitarget_manual_ref(war
     )
     frozen, user, v_a = setup_release(warehouse, doc_a)
     with factory.begin() as db:
-        r1 = create(
-            db, user_id=user, task_id="v1_a", frozen=frozen, target="合计", source="migration"
-        )
+        r1 = _new_run(db, user, "v1_a", frozen)
         r1.phase = "merged"
         add_document(db, r1, v_a, formula_only=True)
         materialize(db, r1, settings=client.app.state.settings, user_id=user)
@@ -2773,9 +2679,7 @@ def test_worker_preload_pending_same_name_variant_and_multitarget_manual_ref(war
     v_b = confirm(client, client.app.state.settings, task_b)["version_id"]
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        rb = create(
-            db, user_id=user, task_id="v1_b", frozen=frozen, target="合计", source="migration"
-        )
+        rb = _new_run(db, user, "v1_b", frozen)
         rb.phase = "merged"
         add_document(db, rb, v_b, formula_only=True)
         materialize(db, rb, settings=client.app.state.settings, user_id=user)
@@ -2792,9 +2696,7 @@ def test_worker_preload_pending_same_name_variant_and_multitarget_manual_ref(war
     v_u1 = confirm(client, client.app.state.settings, task_u1)["version_id"]
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        ru1 = create(
-            db, user_id=user, task_id="u1", frozen=frozen, target="待绑指标", source="migration"
-        )
+        ru1 = _new_run(db, user, "u1", frozen, target="待绑指标")
         ru1.phase = "merged"
         add_document(db, ru1, v_u1, formula="待绑指标 = SUM(amount)", formula_only=True)
         materialize(db, ru1, settings=client.app.state.settings, user_id=user)
@@ -2835,22 +2737,8 @@ def test_worker_preload_pending_same_name_variant_and_multitarget_manual_ref(war
         assert err.value.code == "A_EVIDENCE_STALE"
 
     with factory.begin() as db:
-        r_multi_a = create(
-            db,
-            user_id=user,
-            task_id="multi_freeze",
-            frozen=frozen_all,
-            target="合计",
-            source="migration",
-        )
-        r_multi_u = create(
-            db,
-            user_id=user,
-            task_id="multi_freeze",
-            frozen=frozen_all,
-            target="待绑指标",
-            source="migration",
-        )
+        r_multi_a = _new_run(db, user, "multi_freeze", frozen_all)
+        r_multi_u = _new_run(db, user, "multi_freeze", frozen_all, target="待绑指标")
         r_multi_a.phase = r_multi_u.phase = "merged"
         add_document(db, r_multi_a, v_c, formula_only=True)
         add_document(db, r_multi_u, v_u2, formula="待绑指标 = SUM(amount)", formula_only=True)
@@ -2892,22 +2780,8 @@ def test_worker_preload_pending_same_name_variant_and_multitarget_manual_ref(war
         assert manual_metric_owners == [expected_total_a_ref]
 
     with factory.begin() as db:
-        r_mix_a = create(
-            db,
-            user_id=user,
-            task_id="cross_file_mix",
-            frozen=frozen_all,
-            target="合计",
-            source="migration",
-        )
-        r_mix_new = create(
-            db,
-            user_id=user,
-            task_id="cross_file_mix",
-            frozen=frozen_all,
-            target="跨文件新待绑",
-            source="migration",
-        )
+        r_mix_a = _new_run(db, user, "cross_file_mix", frozen_all)
+        r_mix_new = _new_run(db, user, "cross_file_mix", frozen_all, target="跨文件新待绑")
         r_mix_a.phase = r_mix_new.phase = "merged"
         add_document(db, r_mix_a, v_c, formula_only=True)
         add_document(
@@ -3014,9 +2888,7 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
 
     frozen, user, v_all = setup_release(warehouse, doc_bound)
     with factory.begin() as db:
-        r_all = create(
-            db, user_id=user, task_id="sc_all", frozen=frozen, target="合计", source="migration"
-        )
+        r_all = _new_run(db, user, "sc_all", frozen)
         r_all.phase = "merged"
         _add_scoped(db, r_all, v_all, FORMULA, "全渠道")
         materialize(db, r_all, settings=client.app.state.settings, user_id=user)
@@ -3038,9 +2910,7 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
     v_ch = confirm(client, client.app.state.settings, t_ch)["version_id"]
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        r_ch = create(
-            db, user_id=user, task_id="sc_ch", frozen=frozen, target="合计", source="migration"
-        )
+        r_ch = _new_run(db, user, "sc_ch", frozen)
         r_ch.phase = "merged"
         _add_scoped(db, r_ch, v_ch, FORMULA, "渠道")
         materialize(db, r_ch, settings=client.app.state.settings, user_id=user)
@@ -3064,14 +2934,7 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
     v_tv2 = confirm(client, client.app.state.settings, t_tv2)["version_id"]
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        r_tv1 = create(
-            db,
-            user_id=user,
-            task_id="tv_1",
-            frozen=frozen,
-            target="Total_Value",
-            source="migration",
-        )
+        r_tv1 = _new_run(db, user, "tv_1", frozen, target="Total_Value")
         r_tv1.phase = "merged"
         _add_scoped(db, r_tv1, v_tv1, "Total_Value = SUM(amount)", "甲")
         materialize(db, r_tv1, settings=client.app.state.settings, user_id=user)
@@ -3079,14 +2942,7 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
     commit(client, data(client.get(f"{REVIEW}/items/{p_tv1}")))
     frozen = freeze_sources(**publish(client, "proj_dw"))
     with factory.begin() as db:
-        r_tv2 = create(
-            db,
-            user_id=user,
-            task_id="tv_2",
-            frozen=frozen,
-            target="Total_Value",
-            source="migration",
-        )
+        r_tv2 = _new_run(db, user, "tv_2", frozen, target="Total_Value")
         r_tv2.phase = "merged"
         _add_scoped(db, r_tv2, v_tv2, "Total_Value = SUM(amount)", "乙")
         materialize(db, r_tv2, settings=client.app.state.settings, user_id=user)
@@ -3122,13 +2978,8 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
         with factory.begin() as db:
             ver = db.get(ZoneADocumentVersion, ver_id)
             line = ver.normalized_text.splitlines().index(formula_text) + 1
-            run = create(
-                db,
-                user_id=user,
-                task_id=f"first_complete_{target_name}",
-                frozen=frozen_next,
-                target=target_name,
-                source="migration",
+            run = _new_run(
+                db, user, f"first_complete_{target_name}", frozen_next, target=target_name
             )
             anchor = dict(
                 project_id="proj_dw",
@@ -3194,217 +3045,82 @@ def test_first_completion_scope_narrowing_and_reintroduced_manual_ref(warehouse,
         p.chmod(0o640)
         p.write_bytes(raw)
 
-    t_re1 = stage(client, "\n业务规则。\n说明一。\n", "proj_dw", "re1.md")
-    v_re1 = confirm(client, client.app.state.settings, t_re1)["version_id"]
-    frozen_r = freeze_sources(**publish(client, "proj_dw"))
-    with factory.begin() as db:
-        rr1 = create(
-            db, user_id=user, task_id="re_1", frozen=frozen_r, target="新规则", source="migration"
-        )
-        rr1.phase = "merged"
-        ver = db.get(ZoneADocumentVersion, v_re1)
-        rule1 = Rule(
-            target="新规则",
-            business_domain="统计",
-            object="订单",
-            applicable_scope="全部",
-            effective_from=None,
-            effective_to=None,
-            statement_type="definition",
-            assertion="说明一。",
-            formula=None,
-            conditions=[],
-            exceptions=[],
-            grain="不适用",
-            unit="不适用",
-            precision="不适用",
-        )
-        anchor1 = dict(
-            project_id="proj_dw",
-            doc_id=ver.doc_id,
-            version_id=v_re1,
-            parser_version=ver.parser_version,
-            section_id=json.loads(ver.lines_json)[2]["section_id"],
-            start_line=3,
-            end_line=3,
-        )
-        key1 = semantic_fingerprint(rule1)
-        db.add(
-            Evidence(
-                run_id=rr1.run_id,
-                fingerprint=evidence_fingerprint(anchor1, "说明一。"),
-                status="MERGED",
-                required=True,
-                anchor=anchor1,
-                mentions=[dict(mention_id=key1)],
-                reason="核实",
-                rules=[
-                    dict(
-                        fingerprint=key1,
-                        mention_ids=[key1],
-                        rule=rule1.model_dump(),
-                        destination="rule",
-                        status="MERGED",
-                        reason="核实",
-                    )
-                ],
+    # Retire a manual reference between two independent approvals that use it.
+    for index, target, description, references in (
+        (1, "新规则", "说明一。", ["manual:cycle@v1"]),
+        (2, "新规则二", "说明二。", []),
+        (3, "新规则三", "说明三。", ["manual:cycle@v1"]),
+    ):
+        if index > 1:
+            freeze_sources(**publish(client, "proj_dw"))
+        task = stage(client, f"\n业务规则。\n{description}\n", "proj_dw", f"re{index}.md")
+        version_id = confirm(client, client.app.state.settings, task)["version_id"]
+        current = freeze_sources(**publish(client, "proj_dw"))
+        with factory.begin() as db:
+            rule_run = _new_run(db, user, f"re_{index}", current, target=target)
+            rule_run.phase = "merged"
+            ver = db.get(ZoneADocumentVersion, version_id)
+            definition = Rule(
+                target=target,
+                business_domain="统计",
+                object="订单",
+                applicable_scope="全部",
+                effective_from=None,
+                effective_to=None,
+                statement_type="definition",
+                assertion=description,
+                formula=None,
+                conditions=[],
+                exceptions=[],
+                grain="不适用",
+                unit="不适用",
+                precision="不适用",
+            )
+            anchor = dict(
+                project_id="proj_dw",
+                doc_id=ver.doc_id,
+                version_id=version_id,
+                parser_version=ver.parser_version,
+                section_id=json.loads(ver.lines_json)[2]["section_id"],
+                start_line=3,
+                end_line=3,
+            )
+            key = semantic_fingerprint(definition)
+            db.add(
+                Evidence(
+                    run_id=rule_run.run_id,
+                    fingerprint=evidence_fingerprint(anchor, description),
+                    status="MERGED",
+                    required=True,
+                    anchor=anchor,
+                    mentions=[dict(mention_id=key)],
+                    reason="核实",
+                    rules=[
+                        dict(
+                            fingerprint=key,
+                            mention_ids=[key],
+                            rule=definition.model_dump(),
+                            destination="rule",
+                            status="MERGED",
+                            reason="核实",
+                        )
+                    ],
+                )
+            )
+            materialize(db, rule_run, settings=client.app.state.settings, user_id=user)
+            proposal_id = rule_run.proposal_id
+        revision = data(client.get(f"{REVIEW}/items/{proposal_id}"))
+        edited = data(
+            client.patch(
+                f"{REVIEW}/items/{proposal_id}/draft",
+                json=dict(
+                    expected_revision=revision["current_revision"],
+                    evidence_refs=references,
+                ),
             )
         )
-        materialize(db, rr1, settings=client.app.state.settings, user_id=user)
-        p_re1 = rr1.proposal_id
-    rev_r1 = data(client.get(f"{REVIEW}/items/{p_re1}"))
-    edited_r1 = data(
-        client.patch(
-            f"{REVIEW}/items/{p_re1}/draft",
-            json=dict(
-                expected_revision=rev_r1["current_revision"],
-                evidence_refs=["manual:cycle@v1"],
-            ),
-        )
-    )
-    commit(client, edited_r1)
-    frozen_r = freeze_sources(**publish(client, "proj_dw"))
+        commit(client, edited)
 
-    t_re2 = stage(client, "\n业务规则。\n说明二。\n", "proj_dw", "re2.md")
-    v_re2 = confirm(client, client.app.state.settings, t_re2)["version_id"]
-    frozen_r = freeze_sources(**publish(client, "proj_dw"))
-    with factory.begin() as db:
-        rr2 = create(
-            db, user_id=user, task_id="re_2", frozen=frozen_r, target="新规则二", source="migration"
-        )
-        rr2.phase = "merged"
-        ver2 = db.get(ZoneADocumentVersion, v_re2)
-        rule2 = Rule(
-            target="新规则二",
-            business_domain="统计",
-            object="订单",
-            applicable_scope="全部",
-            effective_from=None,
-            effective_to=None,
-            statement_type="definition",
-            assertion="说明二。",
-            formula=None,
-            conditions=[],
-            exceptions=[],
-            grain="不适用",
-            unit="不适用",
-            precision="不适用",
-        )
-        anchor2 = dict(
-            project_id="proj_dw",
-            doc_id=ver2.doc_id,
-            version_id=v_re2,
-            parser_version=ver2.parser_version,
-            section_id=json.loads(ver2.lines_json)[2]["section_id"],
-            start_line=3,
-            end_line=3,
-        )
-        key2 = semantic_fingerprint(rule2)
-        db.add(
-            Evidence(
-                run_id=rr2.run_id,
-                fingerprint=evidence_fingerprint(anchor2, "说明二。"),
-                status="MERGED",
-                required=True,
-                anchor=anchor2,
-                mentions=[dict(mention_id=key2)],
-                reason="核实",
-                rules=[
-                    dict(
-                        fingerprint=key2,
-                        mention_ids=[key2],
-                        rule=rule2.model_dump(),
-                        destination="rule",
-                        status="MERGED",
-                        reason="核实",
-                    )
-                ],
-            )
-        )
-        materialize(db, rr2, settings=client.app.state.settings, user_id=user)
-        p_re2 = rr2.proposal_id
-    rev_r2 = data(client.get(f"{REVIEW}/items/{p_re2}"))
-    edited_r2 = data(
-        client.patch(
-            f"{REVIEW}/items/{p_re2}/draft",
-            json=dict(
-                expected_revision=rev_r2["current_revision"],
-                evidence_refs=[],
-            ),
-        )
-    )
-    commit(client, edited_r2)
-    frozen_r = freeze_sources(**publish(client, "proj_dw"))
-
-    t_re3 = stage(client, "\n业务规则。\n说明三。\n", "proj_dw", "re3.md")
-    v_re3 = confirm(client, client.app.state.settings, t_re3)["version_id"]
-    frozen_r = freeze_sources(**publish(client, "proj_dw"))
-    with factory.begin() as db:
-        rr3 = create(
-            db, user_id=user, task_id="re_3", frozen=frozen_r, target="新规则三", source="migration"
-        )
-        rr3.phase = "merged"
-        ver3 = db.get(ZoneADocumentVersion, v_re3)
-        rule3 = Rule(
-            target="新规则三",
-            business_domain="统计",
-            object="订单",
-            applicable_scope="全部",
-            effective_from=None,
-            effective_to=None,
-            statement_type="definition",
-            assertion="说明三。",
-            formula=None,
-            conditions=[],
-            exceptions=[],
-            grain="不适用",
-            unit="不适用",
-            precision="不适用",
-        )
-        anchor3 = dict(
-            project_id="proj_dw",
-            doc_id=ver3.doc_id,
-            version_id=v_re3,
-            parser_version=ver3.parser_version,
-            section_id=json.loads(ver3.lines_json)[2]["section_id"],
-            start_line=3,
-            end_line=3,
-        )
-        key3 = semantic_fingerprint(rule3)
-        db.add(
-            Evidence(
-                run_id=rr3.run_id,
-                fingerprint=evidence_fingerprint(anchor3, "说明三。"),
-                status="MERGED",
-                required=True,
-                anchor=anchor3,
-                mentions=[dict(mention_id=key3)],
-                reason="核实",
-                rules=[
-                    dict(
-                        fingerprint=key3,
-                        mention_ids=[key3],
-                        rule=rule3.model_dump(),
-                        destination="rule",
-                        status="MERGED",
-                        reason="核实",
-                    )
-                ],
-            )
-        )
-        materialize(db, rr3, settings=client.app.state.settings, user_id=user)
-        p_re3 = rr3.proposal_id
-    rev_r3 = data(client.get(f"{REVIEW}/items/{p_re3}"))
-    edited_r3 = data(
-        client.patch(
-            f"{REVIEW}/items/{p_re3}/draft",
-            json=dict(
-                expected_revision=rev_r3["current_revision"],
-                evidence_refs=["manual:cycle@v1"],
-            ),
-        )
-    )
-    commit(client, edited_r3)
     with factory.begin() as db:
         overlays_re = approved_evidence.successors(
             db, "proj_dw", approved_evidence.approvals(db, "proj_dw")

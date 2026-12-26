@@ -19,14 +19,18 @@ export function fileFolder(path: string): Folder | null {
 export function allowed(tab: Tab, knowledgeOnly: boolean) {
   return !knowledgeOnly || (tab !== 'mappings' && tab !== 'semantic_models');
 }
-export function groupPaths<T extends { file_path: string }>(items: T[]) {
+export function groupBy<T>(items: T[], keyOf: (item: T) => string) {
   const groups = new Map<string, T[]>();
   for (const item of items) {
-    const group = groups.get(item.file_path) ?? [];
-    group.push(item);
-    groups.set(item.file_path, group);
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
   }
-  return Array.from(groups);
+  return groups;
+}
+export function groupPaths<T extends { file_path: string }>(items: T[]) {
+  return Array.from(groupBy(items, item => item.file_path));
 }
 
 export type View = {

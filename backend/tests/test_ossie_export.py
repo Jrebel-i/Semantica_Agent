@@ -460,9 +460,11 @@ def test_empty_release(warehouse):
     client = warehouse[0]
     prepare(warehouse)
     build_release(client)
-    report = data(client.get(URL, params={"preview": True}))
-    assert report.get("files") == []
-    assert not report["compatible"] and exported(client) == (report, {})
+    for scope in (None, "bundle", "ontology", "mapping", "semantic"):
+        params = {} if scope is None else {"scope": scope}
+        report = data(client.get(URL, params={"preview": True, **params}))
+        assert report.get("files") == []
+        assert not report["compatible"] and exported(client, **params) == (report, {})
     create_project(client, "proj_other")
     data(
         client.put(

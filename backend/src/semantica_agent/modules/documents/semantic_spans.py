@@ -63,6 +63,7 @@ class SpanUnit:
 
 
 def subdivide_spans(spans: Sequence[SpanUnit]) -> tuple[list[SpanUnit], list[SpanUnit]] | None:
+    owned = [s.interval() for s in spans]
     if halves := bisect_items(spans):
         left, right = map(list, halves)
     elif spans:
@@ -90,6 +91,9 @@ def subdivide_spans(spans: Sequence[SpanUnit]) -> tuple[list[SpanUnit], list[Spa
             offsets = bisect_codepoint_range(base, base + len(span.text))
             if not offsets:
                 return None
+            if span.start_offset is None and span.end_offset is None:
+                # Check the actual endpoint without changing the frozen source interval.
+                owned[0] = replace(owned[0], start_offset=0, end_offset=len(span.text))
             left, right = (
                 child(
                     side,
@@ -106,7 +110,7 @@ def subdivide_spans(spans: Sequence[SpanUnit]) -> tuple[list[SpanUnit], list[Spa
             )
     else:
         return None
-    verify_subdivision_disjoint(*([s.interval() for s in group] for group in (spans, left, right)))
+    verify_subdivision_disjoint(owned, [s.interval() for s in left], [s.interval() for s in right])
     return left, right
 
 

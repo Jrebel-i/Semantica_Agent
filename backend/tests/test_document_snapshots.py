@@ -14,25 +14,33 @@ ZONE = "/api/v1/knowledge/proj_kb/zone-a"
 def seed(client, settings, project_id="proj_kb"):
     uid, headers = _bootstrap_admin_headers(client, settings)
     client.headers.update(headers)
-    client.app.state.zone_a_migration_client = _FakeDualModelClient()
     r = client.post(
         "/api/v1/projects",
         json=dict(id=project_id, name="知识库", type="knowledge_only", initial_members=[]),
     )
     assert r.status_code == 201, r.text
-    r = client.put(
+    configure_migration(client)
+    return uid
+
+
+def put_migration_models(client, *, api_key):
+    return client.put(
         "/api/v1/admin/platform-sk",
         json=dict(
             base_url="https://litellm-gateway.internal.corp/v1",
-            api_key="local-test-platform-key",
+            api_key=api_key,
             secret_action="replace",
             default_distill_model="qwen-plus",
             default_verify_model="qwen-max",
             expected_version=1,
         ),
     )
+
+
+def configure_migration(client):
+    client.app.state.zone_a_migration_client = _FakeDualModelClient()
+    r = put_migration_models(client, api_key="local-test-platform-key")
     assert r.status_code == 200, r.text
-    return uid
 
 
 def stage(client, text="初版", project_id="proj_kb", filename="orders.md"):
@@ -255,7 +263,9 @@ def test_upgrade_rechecks_legacy_mentions_and_can_recover_previous_version(kb, w
         assert latest["active_version"]["migration_status"] == "verify_warning"
 
 
-def test_late_worker_failure_does_not_reopen_confirmed_import(kb, monkeypatch):
+@pytest.mark.parametrize("outcome", ("timeout", "gateway_error", "success"))
+def test_late_worker_failure_does_not_reopen_confirmed_import(kb, monkeypatch, outcome):
+    # #39 3b53f16. No late outcome may change a completed import.
     from datetime import timedelta
 
     from semantica_agent.modules.documents import usecases
@@ -291,10 +301,15 @@ def test_late_worker_failure_does_not_reopen_confirmed_import(kb, monkeypatch):
             )
             early = client.post(url).json()["data"]
             committed.append(confirm(client, settings, early))
-            raise TimeoutError("delayed verification")
+            if outcome == "timeout":
+                raise TimeoutError("delayed verification")
+            self.fail_verify = outcome == "gateway_error"
+            return super().verify_structured_candidates(**kwargs)
 
     client.app.state.zone_a_migration_client = Late()
     late = stage(client)
     assert len(committed) == 1
     assert late["status"] == "synced" and late["stage"] == "import_confirmed"
+    assert late["version_id"] == committed[0]["version_id"]
+    assert late["candidate_manifest_sha256"] == committed[0]["candidate_manifest_sha256"]
     assert len(client.get(ZONE + "/snapshots").json()["data"]["events"]) == 1

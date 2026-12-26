@@ -20,7 +20,7 @@ from semantica_agent.modules.operations.usecases import (
 )
 from semantica_agent.modules.projects.models import Project
 
-from .index_http import ModelClient
+from .index_http import ModelClient, checked_vector_peak
 from .local_fixture import fixture_config
 
 
@@ -56,7 +56,7 @@ def lock_versions(session, config):
             .execution_options(populate_existing=True)
         )
         if {row.service_id: row.version for row in services} != versions:
-            raise AppError(status_code=409, code="BUILD_CONFIG_CHANGED", message="索引配置已变化")
+            raise AppError.conflict("BUILD_CONFIG_CHANGED", "索引配置已变化")
 
 
 class LocalStores:
@@ -103,19 +103,10 @@ def _digest(version: str, config: dict, rows: list[dict]) -> str:
         digest.update(json.dumps(row["source"], sort_keys=True, allow_nan=False).encode())
         if "vector" in row:
             vector = row["vector"]
-            if (
-                not isinstance(vector, list)
-                or len(vector) != config["dim"]
-                or not all(
-                    type(x) in (float, int) and abs(x) <= 3.4028234663852886e38 for x in vector
-                )
-            ):
-                raise ValueError("Invalid embedding")
-            fmt = f"<{len(vector)}f"
-            packed = struct.pack(fmt, *vector)
-            if not any(struct.unpack(fmt, packed)):
-                raise ValueError("Zero embedding after float32 conversion")
-            digest.update(packed)
+            checked_vector_peak(
+                vector, config["dim"], zero_error="Zero embedding after float32 conversion"
+            )
+            digest.update(struct.pack(f"<{len(vector)}f", *vector))
     return digest.hexdigest()
 
 
@@ -220,6 +211,17 @@ def open_embedder(settings: Settings, engine: Engine, project: Project, config: 
     if index_config(settings, engine, project) != current:
         raise ValueError("Index configuration changed")
     return ModelClient(config, {"embedding": service}, {"embedding": secret}).embed
+
+
+def query_embedding(embed, query: str, dim: int, *, pgvector=False) -> list[float]:
+    """Enforce the stored vectors' float32 contract before computing cosine similarity."""
+    (vector,) = embed([query])
+    peak = checked_vector_peak(vector, dim)
+    # pgvector accumulates squared components in float32. With <=16,000
+    # dimensions these bounds keep the sum normal without altering ordinary input.
+    if pgvector and not 2.0**-63 <= peak <= 2.0**56:
+        return [v / peak for v in vector]
+    return vector
 
 
 def _fixture(settings, engine, project, config):

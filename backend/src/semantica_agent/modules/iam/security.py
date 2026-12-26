@@ -39,25 +39,25 @@ class VerifiedJwtClaims:
     expires_at: int
 
 
+def _expired_token() -> AppError:
+    return AppError.unauthorized("AUTH_TOKEN_EXPIRED", "Authentication token is invalid or expired")
+
+
 def validate_admin_password_strength(password: str) -> None:
     """Enforce non-trivial administrator password length and reject default/common values."""
     if not password or password.strip() != password:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="Administrator password must not be empty or have leading/trailing spaces",
+        raise AppError.invalid(
+            "VALIDATION_ERROR",
+            "Administrator password must not be empty or have leading/trailing spaces",
         )
     if len(password) < _MIN_PASSWORD_LEN:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message=f"Administrator password must be at least {_MIN_PASSWORD_LEN} characters",
+        raise AppError.invalid(
+            "VALIDATION_ERROR",
+            f"Administrator password must be at least {_MIN_PASSWORD_LEN} characters",
         )
     if password.lower() in _TRIVIAL_PASSWORDS:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="Administrator password is too common; choose a stronger passphrase",
+        raise AppError.invalid(
+            "VALIDATION_ERROR", "Administrator password is too common; choose a stronger passphrase"
         )
 
 
@@ -160,29 +160,17 @@ def decode_and_verify_session_jwt(
     """Validate HS256 JWT signature, algorithm, audience, issuer, and expiration."""
     parts = token.strip().split(".")
     if len(parts) != 3:
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
-        )
+        raise _expired_token()
     header_b64, payload_b64, sig_b64 = parts
     try:
         header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
         provided_sig = _b64url_decode(sig_b64)
     except Exception as exc:
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
-        ) from exc
+        raise _expired_token() from exc
 
     if not isinstance(header, dict) or header.get("alg") != "HS256":
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
-        )
+        raise _expired_token()
 
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
     expected_sig = hmac.new(
@@ -191,18 +179,10 @@ def decode_and_verify_session_jwt(
         hashlib.sha256,
     ).digest()
     if not hmac.compare_digest(provided_sig, expected_sig):
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
-        )
+        raise _expired_token()
 
     if not isinstance(payload, dict):
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
-        )
+        raise _expired_token()
 
     sub = payload.get("sub")
     sid = payload.get("sid")
@@ -223,10 +203,6 @@ def decode_and_verify_session_jwt(
         or not isinstance(exp, int)
         or exp <= now_ts
     ):
-        raise AppError(
-            status_code=401,
-            code="AUTH_TOKEN_EXPIRED",
-            message="Authentication token is invalid or expired",
-        )
+        raise _expired_token()
 
     return VerifiedJwtClaims(user_id=sub, session_id=sid, issued_at=iat, expires_at=exp)

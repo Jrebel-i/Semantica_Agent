@@ -3,13 +3,11 @@
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope, PageModel
 from semantica_agent.core.request_context import (
-    extract_bearer_token,
     get_request_id,
-    get_trace_id,
+    reply,
 )
 from semantica_agent.modules.distillation.usecases import (
     CreateProposalRequest,
@@ -29,15 +27,15 @@ from semantica_agent.modules.distillation.usecases import (
     reopen_distillation_item,
     revoke_join,
 )
-from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import require_actor
 
 from .metric_impact import ImpactDecision, decide_impact
 from .topic_evidence import TopicComparison
 
-router = APIRouter(tags=["distillation"])
+router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillation"])
 
 
-@router.post("/api/v1/distillation/{project_id}/items/{proposal_id}/metric-impact")
+@router.post("/items/{proposal_id}/metric-impact")
 def confirm_metric_impact(
     request: Request, project_id: str, proposal_id: str, payload: ImpactDecision
 ) -> ApiEnvelope[str]:
@@ -45,20 +43,14 @@ def confirm_metric_impact(
         request.app.state.engine,
         project_id,
         proposal_id,
-        _require_actor(request),
+        require_actor(request),
         payload,
         get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=key,
-    )
+    return reply(request, key)
 
 
-class DistillationItemsListData(BaseModel):
+class DistillationItemsListData(PageModel[DistillationProposalSummary]):
     """Envelope payload for listing review queue items in a project."""
 
     items: list[DistillationProposalSummary]
@@ -68,19 +60,7 @@ class DistillationItemsListData(BaseModel):
     total_pages: int
 
 
-def _require_actor(request: Request) -> SessionData:
-    token = extract_bearer_token(request)
-    return resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-
-
-@router.get(
-    "/api/v1/distillation/{project_id}/items",
-    response_model=ApiEnvelope[DistillationItemsListData],
-)
+@router.get("/items")
 def get_distillation_queue_items(
     request: Request,
     project_id: str,
@@ -92,7 +72,7 @@ def get_distillation_queue_items(
     status: str | None = None,
 ) -> ApiEnvelope[DistillationItemsListData]:
     """List review queue items for a project with optional source/status filters."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     items, total = list_distillation_items(
         request.app.state.engine,
         project_id=project_id,
@@ -104,32 +84,17 @@ def get_distillation_queue_items(
         layer=layer,
         status=status,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=DistillationItemsListData(
-            items=items,
-            total=total,
-            page=page,
-            page_size=page_size,
-            total_pages=(total + page_size - 1) // page_size,
-        ),
-    )
+    return reply(request, DistillationItemsListData.page_of(items, total, page, page_size))
 
 
-@router.post(
-    "/api/v1/distillation/{project_id}/proposals",
-    response_model=ApiEnvelope[DistillationProposalDetail],
-)
+@router.post("/proposals")
 def post_distillation_proposal(
     request: Request,
     project_id: str,
     payload: CreateProposalRequest,
 ) -> ApiEnvelope[DistillationProposalDetail]:
     """Create a manual or b_zone_alignment review proposal."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     detail = create_distillation_proposal(
         request.app.state.engine,
         project_id=project_id,
@@ -137,45 +102,27 @@ def post_distillation_proposal(
         payload=payload,
         request_id=get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="proposal_created",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=detail,
-    )
+    return reply(request, detail, "proposal_created")
 
 
-@router.get(
-    "/api/v1/distillation/{project_id}/items/{proposal_id}",
-    response_model=ApiEnvelope[DistillationProposalDetail],
-)
+@router.get("/items/{proposal_id}")
 def get_distillation_queue_item_detail(
     request: Request,
     project_id: str,
     proposal_id: str,
 ) -> ApiEnvelope[DistillationProposalDetail]:
     """Inspect full multi-file diffs, manifest hash, base commits, and review history."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     detail = get_distillation_item(
         request.app.state.engine,
         project_id=project_id,
         proposal_id=proposal_id,
         actor=actor,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=detail,
-    )
+    return reply(request, detail)
 
 
-@router.patch(
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/draft",
-    response_model=ApiEnvelope[DistillationProposalDetail],
-)
+@router.patch("/items/{proposal_id}/draft")
 def patch_distillation_queue_item_draft(
     request: Request,
     project_id: str,
@@ -183,7 +130,7 @@ def patch_distillation_queue_item_draft(
     payload: PatchDraftRequest,
 ) -> ApiEnvelope[DistillationProposalDetail]:
     """Edit draft files/clarifications, validate atomically, and bump revision."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     detail = patch_distillation_draft(
         request.app.state.engine,
         settings=request.app.state.settings,
@@ -194,19 +141,10 @@ def patch_distillation_queue_item_draft(
         payload=payload,
         request_id=get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="draft_updated",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=detail,
-    )
+    return reply(request, detail, "draft_updated")
 
 
-@router.post(
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/decide",
-    response_model=ApiEnvelope[DistillationProposalDetail],
-)
+@router.post("/items/{proposal_id}/decide")
 def post_distillation_queue_item_decide(
     request: Request,
     project_id: str,
@@ -214,7 +152,7 @@ def post_distillation_queue_item_decide(
     payload: DecideProposalRequest,
 ) -> ApiEnvelope[DistillationProposalDetail]:
     """Approve or reject the current revision without performing Zone C Git writes."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     detail = decide_distillation_item(
         request.app.state.engine,
         project_id=project_id,
@@ -224,19 +162,10 @@ def post_distillation_queue_item_decide(
         settings=request.app.state.settings,
         request_id=get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="decision_recorded",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=detail,
-    )
+    return reply(request, detail, "decision_recorded")
 
 
-@router.post(
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/reopen",
-    response_model=ApiEnvelope[DistillationProposalDetail],
-)
+@router.post("/items/{proposal_id}/reopen")
 def post_distillation_queue_item_reopen(
     request: Request,
     project_id: str,
@@ -244,7 +173,7 @@ def post_distillation_queue_item_reopen(
     payload: ReopenProposalRequest,
 ) -> ApiEnvelope[DistillationProposalDetail]:
     """Reopen a decided proposal into revision + 1 as pending_review."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     detail = reopen_distillation_item(
         request.app.state.engine,
         settings=request.app.state.settings,
@@ -255,18 +184,10 @@ def post_distillation_queue_item_reopen(
         payload=payload,
         request_id=get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="proposal_reopened",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=detail,
-    )
+    return reply(request, detail, "proposal_reopened")
 
 
-@router.get(
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources"
-)
+@router.get("/items/{proposal_id}/revisions/{revision}/topic-sources")
 def topic_sources(
     request: Request, project_id: str, proposal_id: str, revision: int
 ) -> ApiEnvelope[list[TopicComparison]]:
@@ -280,7 +201,7 @@ def topic_sources(
     from .topic_evidence import invalid, verify_topics
     from .usecases import _require_project, reviewed_files, verify_review_evidence
 
-    actor = _require_actor(request)
+    actor = require_actor(request)
     with create_session_factory(request.app.state.engine).begin() as db:
         actor = lock_revision_actor(db, project_id, actor, "distill:manage")
         require_permission(actor, "knowledge:assets", project_id=project_id)
@@ -302,19 +223,10 @@ def topic_sources(
             comparison=True,
             fresh=True,
         )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=rows,
-    )
+    return reply(request, rows)
 
 
-@router.get(
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}",
-    response_model=ApiEnvelope[DistillationRevisionDetail],
-)
+@router.get("/items/{proposal_id}/revisions/{revision}")
 def get_distillation_queue_item_revision(
     request: Request,
     project_id: str,
@@ -322,7 +234,7 @@ def get_distillation_queue_item_revision(
     revision: int,
 ) -> ApiEnvelope[DistillationRevisionDetail]:
     """Inspect exact immutable files, evidence, and impact frozen at a given revision."""
-    actor = _require_actor(request)
+    actor = require_actor(request)
     data = get_distillation_revision(
         request.app.state.engine,
         project_id=project_id,
@@ -330,16 +242,10 @@ def get_distillation_queue_item_revision(
         revision=revision,
         actor=actor,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post("/api/v1/distillation/{project_id}/items/{proposal_id}/revoke-join")
+@router.post("/items/{proposal_id}/revoke-join")
 def revoke_join_proof(
     request: Request, project_id: str, proposal_id: str, payload: RevokeJoinRequest
 ) -> ApiEnvelope[bool]:
@@ -347,14 +253,8 @@ def revoke_join_proof(
         request.app.state.engine,
         project_id,
         proposal_id,
-        _require_actor(request),
+        require_actor(request),
         payload,
         get_request_id(request),
     )
-    return make_envelope(
-        code="OK",
-        message="关联证明已撤销",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=True,
-    )
+    return reply(request, True, "关联证明已撤销")

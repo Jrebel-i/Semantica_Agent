@@ -1,14 +1,16 @@
 """One immutable batch definition and one durable task per selected revision."""
 
+from collections import Counter
 from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, select
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, bindparam, case, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
+from semantica_agent.modules.chat.models import ChatEvent, ChatRun, RunEvent
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
 
@@ -16,6 +18,8 @@ from .cases import CaseRevision
 from .gold import Gold
 
 KIND = "evaluation.case"
+MAX_CASES = 100
+UNFINISHED = {"queued", "running", "querying"}
 
 
 class Batch(Base):
@@ -46,8 +50,8 @@ class Start(BaseModel):
     model_config = ConfigDict(extra="forbid")
     agent_runner: str = Field(min_length=1, max_length=64)
     model_id: str = Field(min_length=1, max_length=256)
-    case_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
-    expected_case_revisions: dict[str, StrictInt] | None = Field(default=None, max_length=100)
+    case_ids: list[str] | None = Field(default=None, min_length=1, max_length=MAX_CASES)
+    expected_case_revisions: dict[str, StrictInt] | None = Field(default=None, max_length=MAX_CASES)
     expected_release_id: str | None = None
     client_request_id: str = Field(pattern="^[A-Za-z0-9_-]{1,64}$")
 
@@ -131,19 +135,17 @@ class EvalReport(EvalSummary):
 
 
 def unavailable():
-    return AppError(
-        status_code=409, code="EVAL_SNAPSHOT_CHANGED", message="评测条件已变化，请重新发起"
-    )
+    return AppError.conflict("EVAL_SNAPSHOT_CHANGED", "评测条件已变化，请重新发起")
 
 
 def missing():
-    return AppError(status_code=404, code="EVAL_NOT_FOUND", message="评测记录不存在")
+    return AppError.not_found("EVAL_NOT_FOUND", "评测记录不存在")
 
 
 def _status(status, job_state, expiry, error=None):
     if status == "pending_confirmation" and _as_utc(datetime.fromisoformat(expiry)) <= _utc_now():
         status, error = "failed", "EVAL_CONFIRMATION_EXPIRED"
-    if status in {"queued", "running", "querying"} and job_state in {"failed", "needs_reconcile"}:
+    if status in UNFINISHED and job_state in {"failed", "needs_reconcile"}:
         status, error = "failed", "EVAL_JOB_INTERRUPTED"
     return status, error
 
@@ -179,60 +181,100 @@ def _metric(values):
     return EvalMetric(value=sum(values) / len(values) if values else None, denominator=len(values))
 
 
+_TASKS = (
+    select(Task, CaseRevision.gold, BackgroundJob.state)
+    .join(
+        CaseRevision,
+        (Task.case_id == CaseRevision.case_id) & (Task.revision == CaseRevision.revision),
+    )
+    .join(BackgroundJob, BackgroundJob.job_id == Task.job_id)
+    .where(Task.run_id == bindparam("rid"), CaseRevision.project_id == bindparam("pid"))
+)
+_LOCKED = _TASKS.where(Task.case_id == bindparam("cid")).with_for_update(of=Task)
+_TURN = (
+    (ChatRun.run_id == Task.turn_id)
+    & (ChatRun.project_id == bindparam("pid"))
+    & (ChatRun.user_id == bindparam("uid"))
+    & (ChatRun.release_id == bindparam("release"))
+    & ChatRun.is_evaluation.is_(True)
+)
+_SCORE = (
+    select(ChatRun)
+    .join(Task, _TURN)
+    .where(
+        Task.run_id == bindparam("rid"),
+        Task.case_id == bindparam("cid"),
+        Task.turn_id == bindparam("tid"),
+    )
+)
+_REPORT = (
+    _TASKS.add_columns(ChatRun.run_id, ChatRun.project_id, ChatRun.release_id, ChatEvent.payload)
+    .outerjoin(ChatRun, _TURN)
+    .outerjoin(
+        ChatEvent,
+        (ChatEvent.run_id == ChatRun.run_id)
+        & (ChatEvent.event == "tool.result")
+        & (ChatEvent.seq <= ChatRun.seq),
+    )
+    .order_by(Task.case_id, ChatEvent.seq)
+)
+
+
+def _scope(batch):
+    return dict(
+        rid=batch.run_id,
+        pid=batch.project_id,
+        uid=batch.user_id,
+        release=batch.snapshot["release_id"],
+    )
+
+
+def scoring_turn(db, batch, task):
+    return db.scalar(_SCORE, dict(_scope(batch), cid=task.case_id, tid=task.turn_id))
+
+
+def _item(row):
+    return result(row.Task, Gold.model_validate(row.gold), row.state)
+
+
+def locked_task(db, batch, key):
+    row = db.execute(_LOCKED, dict(rid=batch.run_id, pid=batch.project_id, cid=key)).one_or_none()
+    if row:
+        return row.Task, _item(row)
+
+
 def report(db, batch, settings):
     from semantica_agent.modules.chat.journal import visible_events
-    from semantica_agent.modules.chat.models import ChatEvent, ChatRun, RunEvent
 
-    locations = {}
+    items = []
     cache = {}
-    for run, payload in db.execute(
-        select(ChatRun, ChatEvent.payload)
-        .join(Task, Task.turn_id == ChatRun.run_id)
-        .join(ChatEvent, ChatEvent.run_id == ChatRun.run_id)
-        .where(
-            Task.run_id == batch.run_id,
-            ChatRun.project_id == batch.project_id,
-            ChatRun.release_id == batch.snapshot["release_id"],
-            ChatRun.is_evaluation.is_(True),
-            ChatEvent.event == "tool.result",
-        )
-    ):
-        event = RunEvent(event="tool.result", data=payload)
-        visible_events(db, run, [event], cache, settings=settings)
-        locations.setdefault(run.run_id, []).extend(
+    for row in db.execute(_REPORT, _scope(batch)):
+        # One task can contribute several events, but only one score.
+        if not items or items[-1].case_id != row.Task.case_id:
+            items.append(_item(row))
+        if row.payload is None:
+            continue
+        event = RunEvent(event="tool.result", data=row.payload)
+        visible_events(db, row, [event], cache, settings=settings)
+        items[-1].sources.extend(
             EvaluationSource.model_validate(c)
             for c in event.data.get("citations", [])
-            if c["zone"] == "C" and c.get("source_path") and c.get("release_id") == run.release_id
+            if c["zone"] == "C" and c.get("source_path") and c.get("release_id") == row.release_id
         )
-    rows = db.execute(
-        select(Task, CaseRevision.gold, BackgroundJob.state)
-        .join(
-            CaseRevision,
-            (Task.case_id == CaseRevision.case_id) & (Task.revision == CaseRevision.revision),
-        )
-        .join(BackgroundJob, BackgroundJob.job_id == Task.job_id)
-        .where(Task.run_id == batch.run_id, CaseRevision.project_id == batch.project_id)
-        .order_by(Task.case_id)
-    )
-    items = []
     recall = []
     choices = []
     verified = []
-    for task, raw, state in rows:
-        gold = Gold.model_validate(raw)
-        item = result(task, gold, state)
-        item.sources = locations.get(task.turn_id, [])
-        items.append(item)
+    for item in items:
         if item.status in {"queued", "running"}:
             continue
-        if gold.references:
+        if item.recall_denominator:
             recall.append(item.recall or 0)
-        if gold.clarifications:
+        if item.clarification_denominator:
             choices.append(bool(item.clarification_ok))
-        if task.execution_ids and item.status != "querying":
+        if item.consistency_denominator and item.status != "querying":
             verified.append(bool(item.result_ok))
     return EvalReport(
-        **_summary(batch, [i.status for i in items]).model_dump(),
+        **_summary(batch, Counter(i.status for i in items)),
         items=items,
         recall=_metric(recall),
         clarification=_metric(choices),
@@ -242,7 +284,7 @@ def report(db, batch, settings):
 
 def _summary(batch, statuses):
     scope = batch.snapshot
-    return EvalSummary(
+    return dict(
         run_id=batch.run_id,
         project_id=batch.project_id,
         created_at=_as_utc(batch.created_at),
@@ -250,27 +292,32 @@ def _summary(batch, statuses):
             k: scope[k]
             for k in ("release_id", "backend", "data_version", "agent_runner", "model_id", "k")
         },
-        total=len(statuses),
-        failed=sum(status == "failed" for status in statuses),
-        unfinished=sum(status in {"queued", "running", "querying"} for status in statuses),
-        unauthorized=sum(status in {"unauthorized", "pending_confirmation"} for status in statuses),
+        total=statuses.total(),
+        failed=statuses["failed"],
+        unfinished=sum(statuses[key] for key in UNFINISHED),
+        unauthorized=statuses["unauthorized"] + statuses["pending_confirmation"],
     )
 
 
+# Only pending confirmations can change status at their own deadline.
+_GROUPS = (
+    Task.run_id,
+    Task.status,
+    BackgroundJob.state,
+    case((Task.status == "pending_confirmation", Task.report["query"]["expires_at"].as_string())),
+)
+_HISTORY = (
+    select(*_GROUPS, func.count())
+    .join(BackgroundJob, BackgroundJob.job_id == Task.job_id)
+    .where(Task.run_id.in_(bindparam("ids")))
+    .group_by(*_GROUPS)
+)
+
+
 def summaries(db, batches):
-    # Keep both the gold and the SQL out of the history query.
-    grouped = {batch.run_id: [] for batch in batches}
+    grouped = {batch.run_id: Counter() for batch in batches}
     if grouped:
-        rows = db.execute(
-            select(
-                Task.run_id,
-                Task.status,
-                BackgroundJob.state,
-                Task.report["query"]["expires_at"].as_string(),
-            )
-            .join(BackgroundJob, BackgroundJob.job_id == Task.job_id)
-            .where(Task.run_id.in_(grouped))
-        )
-        for rid, status, state, expiry in rows:
-            grouped[rid].append(_status(status, state, expiry)[0])
-    return [_summary(batch, grouped[batch.run_id]) for batch in batches]
+        rows = db.execute(_HISTORY, dict(ids=list(grouped)))
+        for rid, status, state, expiry, count in rows:
+            grouped[rid][_status(status, state, expiry)[0]] += count
+    return [EvalSummary(**_summary(batch, grouped[batch.run_id])) for batch in batches]

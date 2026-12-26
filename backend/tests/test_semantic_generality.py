@@ -1,5 +1,6 @@
 import json
 from hashlib import sha256
+from itertools import product
 
 import pytest
 from sqlalchemy import select
@@ -164,7 +165,7 @@ def test_stage2_general_sources_skip_format_annotations(kb, monkeypatch):
         pytest.fail("general source recovery must not compute format metadata")
 
     monkeypatch.setattr(evidence_sources, "corroborated_metric_titles", forbidden)
-    monkeypatch.setattr(evidence_sources, "table_header_for_row", forbidden)
+    monkeypatch.setattr(evidence_sources, "MarkdownTables", forbidden)
     params = scope(client)
     (row,) = evidence_sources.iter_sources(**params, target="有效订单", semantic_annotations=False)
     assert not any(k.startswith("_") for k in row[0])
@@ -249,11 +250,14 @@ def test_historical_verify_v2_proposal_remains_readable_and_approvable(kb):
 def test_stage2_general_prompt_snapshot():
     from semantica_agent.modules.distillation import semantic_verify
 
+    # #85 cdaaea9 revised extraction, audit and repair together. Keep both
+    # the revision marker and byte identities pinned to the same protocol.
+    assert semantic_verify.STAGE2_BEHAVIOR_REVISION == "stage2-wave-e-v1"
     assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
-        "6f0b7eed5f058be5790fff07069eaf4424c3f333eecc32ad80483bbd81d383d4",
+        "ff14e308a080858f3962d4fb316cf4586538fa6c49300f648311803bbf8ef09f",
         "4225d05fa63195ff93b881b593c66ddf232a3222242009c069ca651c6286e5e8",
-        "e39b644390b92d29c28e99377d89f5800bd06603192ff080246c2b779830bd78",
-        "1fba90fb0a22c58dfebb097e49cf051a7815a72392a1f74cf1c70bb5dd43a393",
+        "057921ae1a71e89aa6579379a0ac83fbc3b9dbcfdb9a5538776614d42c7b941a",
+        "2ea477b11dc84351be1cb87dfd9293e268176bc2299d061112ebf4fc165cb540",
         "634243c2bf51aba03d7297b1d6b914a5dfbc41a19487428e88ad791723e46f91",
     ]
 
@@ -263,7 +267,7 @@ def test_prompt_has_no_domain_or_format_directives():
         "extract": "b05224c8fe92fad6f4abbd45e659f58c7b2a365db440c7fe338ca410314f1890",
         "repair": "706e8d9ed55e2bbf80269efb6d532780d437c0bc7ebf35ec404a5062a3874161",
         "inventory": "ced5e61fc38067fafd83f233cabcec53528be3d339533d991dab0c2d7128eaca",
-        "audit": "ffe37f55979f8b9c2c9f8ad33df947972804c0b351fbf5523343217ab3c1b7bb",
+        "audit": "4fd4241471dbe1abfdfed27eb1c36158da994e8368ff06f3acfe9b94e52b086b",
         "cross_piece_audit": "e290b549c9cefd4d06d4d2bfb962bba835383886e4e99a3e7856e43df4a389d5",
     }
     for prompts in (PROMPTS, _KNOWLEDGE_PROMPTS):
@@ -271,6 +275,21 @@ def test_prompt_has_no_domain_or_format_directives():
             k: sha256(v.split("{", 1)[0].encode()).hexdigest() for k, v in prompts.items()
         } == expected
     assert "proposed_column" not in _KNOWLEDGE_PROMPTS["extract"]
+
+
+def test_grounded_terms_exception_is_shared_by_auditors_and_never_permits_inference():
+    from semantica_agent.modules.distillation import semantic_verify
+
+    derive, _, audit, repair, _ = semantic_verify.PROMPTS
+    for prompt in (PROMPTS["audit"], _KNOWLEDGE_PROMPTS["audit"], audit):
+        assert (
+            "Do not report PHYSICAL_LEAK for supported table names, column names, "
+            "or SQL expressions present in the source." in " ".join(prompt.split())
+        )
+        assert "Use only the supplied evidence." in prompt
+    for prompt in (derive, repair):
+        assert "verbatim grounded in formula_span" in prompt
+        assert "Do not infer unsupported relationships or bindings." in prompt
 
 
 def test_parser_metadata_cannot_change_semantic_routing():
@@ -482,11 +501,18 @@ def test_semantic_requests_enforce_json_object_response_format():
     from semantica_agent.request_budget import ModelBudget
 
     budget = ModelBudget(window=64000, output=8000, margin=500, audit_output=4000)
-    s1 = json.loads(
-        serialize_semantic_request(
-            model="m", budget=budget, system_prompt="sys", payload={"k": "v"}, audit=True
+    for model, audit, disabled, length in product(
+        ("m", "provider/m2"), (True, False), (True, False), (0, 1, 257, 1024)
+    ):
+        payload = {"k": "订单" * length}
+        options = dict(audit=audit, disable_thinking=disabled)
+        stage1 = serialize_semantic_request(
+            model=model, budget=budget, system_prompt="sys", payload=payload, **options
         )
-    )
-    s2 = json.loads(synthesis.serialize(budget, "m", "sys", {"k": "v"}, audit=True))
-    assert s1["response_format"] == {"type": "json_object"}
-    assert s2["response_format"] == {"type": "json_object"}
+        stage2 = synthesis.serialize(budget, model, "sys", payload, **options)
+        for raw in (stage1, stage2):
+            body = json.loads(raw)
+            assert body["response_format"] == {"type": "json_object"}
+            assert body["model"] == model and ("thinking" in body) == disabled
+            assert body["max_tokens"] == (4000 if audit else 8000)
+            assert json.loads(body["messages"][1]["content"]) == payload

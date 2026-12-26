@@ -1,3 +1,5 @@
+import { deferredResponse } from '../test/httpFixtures';
+import { catalogWarehouse } from '../test/projectFixtures';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -7,21 +9,7 @@ import contract from '../generated/ossieContract.generated.json';
 import preview from '../test/adp-preview.json';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
-const project: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw',
-  name: '航线数仓',
-  type: 'warehouse',
-  status: 'active',
-  description: '',
-  dtb_pull_configured: true,
-  b_table_count: 3,
-  members_version: 1,
-  git_repo_url: '',
-  created_at_utc: '',
-  updated_at_utc: '',
-  provision_state: { postgresql: 'done' },
-};
+const project = catalogWarehouse();
 
 function panel(props: Partial<ProjectItem> = {}) {
   return (
@@ -41,6 +29,15 @@ function ok(data: unknown) {
 }
 const empty = () => ok({ items: { items: [], total: 0 }, folders: [] });
 
+function mockDownload(url: string) {
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = () => url;
+    static revokeObjectURL = vi.fn();
+  });
+  return click;
+}
+
 const air = contract.templates.ontology;
 const airFile = {
   file_path: air.path,
@@ -56,14 +53,7 @@ it('offers file tabs and a read-only offline contract in both project types', as
   const user = userEvent.setup();
   const fetcher = vi.fn(empty);
   vi.stubGlobal('fetch', fetcher);
-  const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-  vi.stubGlobal(
-    'URL',
-    class extends URL {
-      static createObjectURL = () => 'blob:file';
-      static revokeObjectURL = vi.fn();
-    },
-  );
+  const download = mockDownload('blob:file');
   const view = render(panel());
   const tabs = () => screen.getAllByRole('tab').map((t) => t.textContent);
   expect(tabs()).toEqual(['本体模型', '语义模型', '映射模型', '知识专题', '模型契约']);
@@ -104,14 +94,7 @@ it('offers file tabs and a read-only offline contract in both project types', as
 
 it('distinguishes a commit-filtered list from current file download and never submits it', async () => {
   const user = userEvent.setup();
-  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-  vi.stubGlobal(
-    'URL',
-    class extends URL {
-      static createObjectURL = () => 'blob:current';
-      static revokeObjectURL = vi.fn();
-    },
-  );
+  const click = mockDownload('blob:current');
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
     requests.push(url);
@@ -407,6 +390,15 @@ it.each([true, false])(
   },
 );
 
+function marginMetrics(ref: string) {
+  return {
+    metrics: [{
+      expression: { sql: 'SUM(profit) / SUM(income)' },
+      nonportable_extensions: [{ data: { ref } }],
+    }],
+  };
+}
+
 it.each(['identifier', 'formula', 'scenario', 'dependency'] as const)(
   'blocks pending metric %s loss in whole-file revisions',
   async (loss) => {
@@ -452,14 +444,7 @@ it.each(['identifier', 'formula', 'scenario', 'dependency'] as const)(
                 ? [
                     {
                       file_path: contract.templates.semantic.path,
-                      structured_doc: {
-                        metrics: [
-                          {
-                            expression: { sql: 'SUM(profit) / SUM(income)' },
-                            nonportable_extensions: [{ data: { ref } }],
-                          },
-                        ],
-                      },
+                      structured_doc: marginMetrics(ref),
                     },
                   ]
                 : []),
@@ -553,14 +538,7 @@ it('groups full-repository hits, preserves a pending formula and previews promot
           file_path: model.path,
           structured_doc: {
             datasets: [
-              {
-                metrics: [
-                  {
-                    expression: { sql: 'SUM(profit) / SUM(income)' },
-                    nonportable_extensions: [{ data: { ref } }],
-                  },
-                ],
-              },
+              marginMetrics(ref),
             ],
           },
         },
@@ -834,10 +812,7 @@ it('shows removed metrics even when there are no remaining scoped assets', async
 });
 
 it('reads a pinned release and discards a late response on project switch', async () => {
-  let finish!: (r: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
+  const { promise: pending, resolve: finish } = deferredResponse();
   const fetcher = vi.fn(async (url: string) => {
     if (url.includes('/other/zone-c/published'))
       return ok({
@@ -1009,11 +984,21 @@ it('caps the revision title without truncating the approved model display name',
   expect(submissions[0].files[0].yaml_content).toContain(name);
 });
 
-it('moves an existing topic and attaches a referencing YAML file in one atomic batch', async () => {
+it.each([
+  ['adp_settlement_v2', ''],
+  ['billing', ''],
+  ['fees', 'background'],
+  ['refunds', 'explanation'],
+])('moves a topic and updates its YAML reference to %s', async (key, purpose) => {
   const user = userEvent.setup();
   const oldPath = 'knowledge/air/adp_settlement.md';
-  const newPath = 'knowledge/air/adp_settlement_v2.md';
+  const newPath = `knowledge/air/${key}.md`;
   const ontPath = 'ontology/air.ontology.yaml';
+  function ontology(target: string) {
+    const ref = `knowledge:air__${target}`;
+    if (!purpose) return `name: air\n# ref: ${ref}\n`;
+    return `${air.text.trimEnd()}\n      knowledge_refs:\n        - ref: ${ref}\n          purpose: ${purpose}\n`;
+  }
   const topicDetail = {
     entity_id: 'ent_topic',
     entity_ref: 'knowledge:air__adp_settlement',
@@ -1024,7 +1009,9 @@ it('moves an existing topic and attaches a referencing YAML file in one atomic b
     source_file_yaml: '# ADP 结算\n\n结算口径说明。\n',
     structured_payload: {},
   };
-  const submissions: { files: { file_path: string; operation: string; yaml_content?: string }[] }[] = [];
+  type Change = { file_path: string; operation: string; yaml_content?: string };
+  const previews: Change[][] = [];
+  const submissions: { files: Change[]; preview_manifest_sha256: string }[] = [];
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (url.includes('/entities')) {
       return ok({ items: { items: [topicDetail], total: 1 }, selected_entity: topicDetail });
@@ -1048,11 +1035,12 @@ it('moves an existing topic and attaches a referencing YAML file in one atomic b
         selected_file: {
           file_path: ontPath,
           commit_sha: 'c1',
-          yaml_content: 'name: air\n# ref: knowledge:air__adp_settlement\n',
+          yaml_content: ontology('adp_settlement'),
         },
       });
     }
     if (url.endsWith('/validate-batch')) {
+      previews.push(JSON.parse(String(init?.body)).files);
       return ok({
         valid: true,
         manifest_sha256: 'b'.repeat(64),
@@ -1078,10 +1066,18 @@ it('moves an existing topic and attaches a referencing YAML file in one atomic b
   await user.type(path2, newPath);
   await user.type(screen.getByLabelText('关联已有文件路径'), ontPath);
   await user.click(screen.getByText('添加已有文件'));
-  await waitFor(() => expect(screen.getByLabelText(ontPath)).toBeVisible());
+  const updated = ontology(key);
+  const editor = await screen.findByLabelText(ontPath);
+  expect(editor).toHaveValue(ontology('adp_settlement'));
+  fireEvent.change(editor, { target: { value: updated } });
   await user.click(screen.getByText('预览校验'));
   await user.click(screen.getByText('保存草稿并送审'));
   expect(await screen.findByText(/move-1/)).toBeVisible();
+  expect(submissions).toHaveLength(1);
+  expect(previews).toEqual([submissions[0].files]);
+  expect(submissions[0].preview_manifest_sha256).toBe('b'.repeat(64));
+  expect(submissions[0].files[1].yaml_content).toBe(topicDetail.source_file_yaml);
+  expect(submissions[0].files[2].yaml_content).toBe(updated);
   expect(submissions[0].files.map((f) => [f.file_path, f.operation])).toEqual([
     [oldPath, 'delete'],
     [newPath, 'create'],

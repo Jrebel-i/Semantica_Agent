@@ -7,6 +7,9 @@ import sqlglot
 from sqlglot import exp
 
 from semantica_agent.modules.semantics.scoped import DIALECTS, _is_zero_literal, parse
+from semantica_agent.semantic_audit.grounding import (
+    split_top_level_assignment as split_top_level_assignment,
+)
 
 _AGGREGATE = re.compile(r"(?<![a-z0-9_])(?:SUM|COUNT|AVG|MIN|MAX)\s*\(", re.I)
 _ASCII_AGGREGATE = re.compile(
@@ -20,47 +23,54 @@ _MAX_DEPTH = 32
 _MAX_NODES = 256
 
 
-def split_top_level_assignment(formula: str) -> tuple[str | None, str]:
-    """Return the optional business target and the original, trimmed expression."""
-    stack = []
-    quote = None
-    assignment = None
-    for i, char in enumerate(formula):
-        if quote:
-            if char == quote:
-                quote = None
-        elif char in "'\"`":
-            quote = char
-        elif char in "(（":
-            stack.append(")" if char == "(" else "）")
-        elif char in ")）":
-            if not stack or stack.pop() != char:
-                return None, formula.strip()
-        elif char == "=" and not stack:
-            if (
-                assignment is not None
-                or not i
-                or formula[i - 1] in "!<>="
-                or formula[i + 1 : i + 2] == "="
-            ):
-                return None, formula.strip()
-            assignment = i
-    if quote or stack or assignment is None:
-        return None, formula.strip()
-    return formula[:assignment].strip(), formula[assignment + 1 :].strip()
-
-
 def _has_invisible_format(text: str) -> bool:
     return any(unicodedata.category(ch) in ("Cf", "Cc") and ch not in "\t\r\n" for ch in text)
 
 
-def looks_like_aggregate(expression: str) -> bool:
-    # Strip invisible format/control chars and normalize compatibility forms to fail closed.
-    probe = "".join(
-        " " if ch.isspace() else "" if unicodedata.category(ch) in ("Cf", "Cc") else ch
-        for ch in unicodedata.normalize("NFKC", expression)
+def is_bare_aggregate(node: exp.Expression | None) -> bool:
+    """Recognize a single unqualified aggregate, excluding conditional and multi-input calls."""
+    return (
+        node is not None
+        and type(node) in _ROOTS
+        and isinstance(node.this, exp.Column)
+        and list(node.iter_expressions()) == [node.this]
+        and not any(part.comments for part in node.walk())
     )
-    return bool(_AGGREGATE.search(probe))
+
+
+def _visible(ch: str) -> bool:
+    return ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")
+
+
+def _aggregate_probe(expression: str) -> tuple[str, str]:
+    text = unicodedata.normalize("NFKC", expression)
+    if "(" not in text:
+        return text, ""
+    return text, text if text.isprintable() else "".join(filter(_visible, text))
+
+
+def looks_like_aggregate(expression: str) -> bool:
+    return bool(_AGGREGATE.search(_aggregate_probe(expression)[1]))
+
+
+def aggregate_in_prose(expression: str) -> str | None:
+    """Expose aggregate heads for evidence scanning only. Keep identifiers and line breaks."""
+    text, probe = _aggregate_probe(expression)
+    if not probe:
+        return None
+    offsets = (
+        range(len(text)) if text == probe else [i for i, ch in enumerate(text) if _visible(ch)]
+    )
+    parts = []
+    cursor = 0
+    for match in _AGGREGATE.finditer(probe):
+        start = offsets[match.start()]
+        parts.append(text[cursor:start])
+        if start and text[start - 1].isalnum():  # e.g. 按SUM(金额)统计
+            parts.append(" ")
+        parts.append(match[0])
+        cursor = offsets[match.end() - 1] + 1
+    return "".join(parts) + text[cursor:] if parts else None
 
 
 class _Aggregate:

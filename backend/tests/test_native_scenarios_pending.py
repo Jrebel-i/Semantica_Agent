@@ -18,7 +18,7 @@ from native_adp_helpers import (
 )
 from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
 from test_document_migration import _FakeDualModelClient
-from test_document_snapshots import publish_version
+from test_document_snapshots import publish_version, put_migration_models
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.builds import diff
@@ -218,7 +218,56 @@ def test_cross_domain_and_blocked_derived_metric():
         assert "待绑定" in next(validate_tree(docs, "warehouse"))[2]
 
 
-def test_unassigned_merge_and_bind(warehouse):
+def test_unassigned_merge_preserves_legacy_duplicates_and_distinct_anchors():
+    from semantica_agent.modules.distillation.usecases import (
+        EvidenceAnchorInput,
+        _merge_unassigned_items,
+    )
+
+    old = EvidenceAnchorInput(
+        target_ref=PROFIT,
+        evidence_id="old",
+        doc_id="doc_a",
+        version_id="v1",
+        start_line=1,
+        end_line=3,
+        excerpt="相同口径",
+    ).model_dump()
+    history = [old, dict(reversed(old.items()), evidence_id="legacy")]
+    repeat = EvidenceAnchorInput(**dict(old, target_ref="", evidence_id="regenerated"))
+    other = EvidenceAnchorInput(**dict(old, excerpt="独立说明", evidence_id="other"))
+    variations = dict(
+        source_type="manual",
+        doc_id="doc_b",
+        version_id="v2",
+        start_line=2,
+        end_line=4,
+        excerpt="其他口径",
+        scope="退款",
+        effective_from="2026-01-01",
+        effective_to="2026-12-31",
+        authority="财务",
+    )
+    for field, value in variations.items():
+        new = old | {field: value}
+        left, right = (EvidenceAnchorInput(**dict(new, evidence_id=k)) for k in ("a", "b"))
+        for first, later in ((left, right), (right, left)):
+            saved = deepcopy(history)
+            batch = [repeat, first, other, later, repeat]
+            merged = _merge_unassigned_items(PROFIT, saved, batch)
+            assert saved == history and merged == [*history, first.model_dump(), other.model_dump()]
+            assert _merge_unassigned_items(PROFIT, merged, batch[::-1]) == merged
+
+
+@pytest.mark.parametrize(
+    "new_evidence",
+    [
+        {"evidence_refs": ["manual:finance"]},
+        {"evidence_items": [dict(source_type="manual", excerpt="已复核退款成本")]},
+    ],
+    ids=["ref", "item"],
+)
+def test_unassigned_merge_and_bind(warehouse, new_evidence):
     client = warehouse[0]
     metric = root(tree()[ONTOLOGY])["pending_metrics"][0]
     metric["scope"] = "仅适用于已结算机票，不含测试订单与跨月退票，按出票日汇总，结算日复核。" * 3
@@ -231,17 +280,38 @@ def test_unassigned_merge_and_bind(warehouse):
         evidence_items=[dict(source_type="manual", excerpt="已确认收入和成本口径")],
     )
     url = REVIEW + "/proposals"
-    first = data(client.post(url, json=request))
+    initial = request["evidence_items"]
+    first = data(client.post(url, json=request | {"evidence_items": initial * 2}))
     pid = first["proposal_id"]
+    assert first["current_revision"] == 1
+    assert len(first["evidence_items"]) == 1
     assert first["files"] == [] and first["impact_summary"]["unassigned_metric"] == metric
-    again = data(client.post(url, json=request))
-    assert again["proposal_id"] == pid and again["current_revision"] == 1
-    merged = data(client.post(url, json={**request, "evidence_refs": ["manual:finance"]}))
+
+    def replay(frozen, **evidence):
+        linked = data(client.post(url, json=request | evidence))
+        for field in (
+            "proposal_id",
+            "current_revision",
+            "status",
+            "files",
+            "evidence_sha256",
+            "evidence_refs",
+            "evidence_items",
+        ):
+            assert linked[field] == frozen[field], field
+
+    replay(first)
+    repeated = {k: values * 2 for k, values in new_evidence.items()}
+    repeated["evidence_items"] = initial + repeated.get("evidence_items", [])
+    merged = data(client.post(url, json=request | repeated))
     assert merged["proposal_id"] == pid and merged["current_revision"] == 2
-    assert (
-        merged["evidence_refs"] == ["manual:finance"]
-        and merged["evidence_items"] == first["evidence_items"]
-    )
+    assert merged["evidence_refs"] == new_evidence.get("evidence_refs", [])
+    assert merged["evidence_items"][:1] == first["evidence_items"]
+    items = initial + new_evidence.get("evidence_items", [])
+    assert [i["excerpt"] for i in merged["evidence_items"]] == [i["excerpt"] for i in items]
+    for batch in (items, items[::-1]):
+        replay(merged, evidence_items=batch, evidence_refs=merged["evidence_refs"])
+    replay(merged)
     assert decide(client, pid, 2).status_code == 409
     assert data(client.get(ZONE + "/files"))["items"]["total"] == 0
     assert data(client.get(ZONE + "/entities"))["items"]["total"] == 0
@@ -280,7 +350,8 @@ def test_unassigned_merge_and_bind(warehouse):
     assigned = data(client.patch(path, json=bind))
     assert assigned["current_revision"] == 3
     assert root(assigned["files"][0]["structured_doc"])["pending_metrics"] == [metric]
-    assert assigned["evidence_items"] == first["evidence_items"]
+    assert assigned["evidence_items"] == merged["evidence_items"]
+    assert assigned["evidence_refs"] == merged["evidence_refs"]
     duplicate_doc = assigned["files"][0]["structured_doc"]
     file_conflict = client.post(
         url,
@@ -318,13 +389,9 @@ def test_unassigned_merge_and_bind(warehouse):
     for status in ("pending_review", "approved"):
         if status == "approved":
             data(decide(client, pid, 3))
-        linked = data(client.post(url, json=request))
-        assert (linked["proposal_id"], linked["current_revision"], linked["status"]) == (
-            pid,
-            3,
-            status,
-        )
-        assert linked["files"] == assigned["files"]
+        frozen = assigned | {"status": status}
+        replay(frozen)
+        replay(frozen, evidence_refs=["manual:late"])
         assert (
             client.post(
                 url,
@@ -375,19 +442,7 @@ def test_withdrawal_after_scene_rename(warehouse, source):
     prepare(warehouse)
     state = client.app.state
     state.zone_a_migration_client = _FakeDualModelClient()
-    data(
-        client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                base_url="https://litellm-gateway.internal.corp/v1",
-                api_key=PLAT_LITELLM_SECRET,
-                secret_action="replace",
-                default_distill_model="qwen-plus",
-                default_verify_model="qwen-max",
-                expected_version=1,
-            ),
-        )
-    )
+    data(put_migration_models(client, api_key=PLAT_LITELLM_SECRET))
     task = publish_version(client, state.settings, "初版", "proj_dw")
     doc, version = task["doc_id"], task["version_id"]
     target = "concept:air__order_code"
@@ -456,7 +511,10 @@ def test_withdrawal_after_scene_rename(warehouse, source):
     assert "binding:air__order_code" in published["quarantine"]
 
 
-def test_split_promotion_still_requires_dependencies_and_physical_proof(warehouse, monkeypatch):
+@pytest.mark.parametrize("new_name", ("new_metric", "profit"))
+def test_split_promotion_still_requires_dependencies_and_physical_proof(
+    warehouse, monkeypatch, new_name
+):
     client = warehouse[0]
     prepare(warehouse)
     docs = tree()
@@ -469,7 +527,7 @@ def test_split_promotion_still_requires_dependencies_and_physical_proof(warehous
     empty = build_release(client)
     ds = docs[MODEL]["datasets"][0]
     extra = deepcopy(ds["metrics"][0])
-    extra["name"] = "new_metric"
+    extra["name"] = new_name
     ds["metrics"].append(extra)
     data_block = extra["nonportable_extensions"][0]["data"]
     data_block["ref"] = RATE
@@ -580,9 +638,10 @@ def test_promote_requires_approval_physical_proof_and_preserves_downstream(wareh
 
     with monkeypatch.context() as patch:
         patch.setattr(diff, "compare", disable_after_analysis)
-        rejected = client.post(JOBS, json={"mode": "full", "trigger_reason": "隔离转正项"})
-        assert rejected.status_code == 409 and rejected.json()["code"] == "BUILD_INPUT_INVALID"
-        assert data(client.get(JOBS))["current"]["release_id"] == before
+        for mode in ("full", "incremental"):
+            rejected = client.post(JOBS, json={"mode": mode, "trigger_reason": "隔离转正项"})
+            assert rejected.status_code == 409 and rejected.json()["code"] == "BUILD_INPUT_INVALID"
+            assert data(client.get(JOBS))["current"]["release_id"] == before
     current = release(warehouse, build_release(client))
     graph = {n["id"]: n for n in current["graph"]}
     assert graph[PROFIT]["sql_eligible"] and graph[PROFIT]["kind"] == "metric"

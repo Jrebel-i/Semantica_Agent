@@ -1,7 +1,11 @@
 """Owner-scoped drafts and a frozen, single-turn runtime context."""
 
 import base64
+from itertools import permutations
 
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from test_agent_runners_and_probes import _seed_user
 from test_chat_runs import BODY, events, setup
 from test_chat_sessions import API, KB, data
@@ -12,6 +16,22 @@ SKILLS = "/api/v1/me/skills"
 
 def upload(client, path, name="notes.txt", value=b"private memo"):
     return client.post(path + "/attachments", files={"file": (name, value)})
+
+
+@given(st.text(max_size=128))
+@example("\ufeff\u3000")
+@example("订单,备注\r\n1,\t已出票")
+def test_text_validation_preserves_bytes_and_only_allows_whitelisted_controls(text):
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.chat.attachments import validated
+
+    content = text.encode()
+    decoded = text.removeprefix("\ufeff")
+    if not decoded.strip() or any(ord(c) < 32 and c not in "\t\r\n" for c in decoded):
+        with pytest.raises(AppError):
+            validated("orders.csv", content)
+    else:
+        assert validated("orders.csv", content) == ("text/csv", content)
 
 
 def test_draft_access_and_removal_are_scoped_to_owner_and_session(chat):
@@ -72,6 +92,9 @@ def test_single_turn_consumption_and_same_name_skill_isolation(chat):
         return client.post(path + "/messages", json=body | changes)
 
     assert send(bob).status_code == 404
+    for order in permutations([alice["skill_id"], bob["skill_id"]]):
+        assert send(alice, active_personal_skill_ids=order).status_code == 404
+        assert data(client.get(path + "/attachments"))["items"] == [draft]
     assert not send(alice, attachments=[draft["attachment_id"]] * 2).is_success
     assert not pi.requests
     data(client.patch(SKILLS + "/" + alice["skill_id"], json=dict(enabled=False)))
@@ -128,11 +151,11 @@ def test_auxiliary_skill_files_never_use_a_truncated_preview(chat):
     from test_workspace import _build_skill_zip
 
     client, pi, path = setup(chat)
-    rules = "x" * 4300 + "完整规则"
+    files = {f"ref-{n}.md": "x" * n + "完整规则" for n in (4097, 4300, 8192)}
     archive = _build_skill_zip(
         [
             ("analysis/SKILL.md", b"---\nname: analysis\n---\ncontext", False),
-            ("analysis/ref.md", rules.encode(), False),
+            *((f"analysis/{name}", text.encode(), False) for name, text in files.items()),
         ]
     )
     skill = data(
@@ -145,7 +168,7 @@ def test_auxiliary_skill_files_never_use_a_truncated_preview(chat):
         path + "/messages", json=dict(BODY, active_personal_skill_ids=[skill["skill_id"]])
     )
     assert events(response)[0]["skills"][0]["version"] == 1
-    assert pi.requests[0].skills[0]["files"]["ref.md"] == rules
+    assert files.items() <= pi.requests[0].skills[0]["files"].items()
     assert "完整规则" not in response.text
 
 
@@ -194,3 +217,38 @@ def test_version_conflict_preserves_draft_before_run(chat):
     ready = events(client.post(path + "/messages", json=body))[0]
     assert ready["skills"][0]["version"] == 2
     assert data(client.get(path))["runs"][0]["client_request_id"] == BODY["client_request_id"]
+
+
+def test_skill_map_order_does_not_change_a_replayed_turn(chat):
+    from hashlib import sha256
+
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.chat.models import ChatRun, SendMessage
+
+    client, pi, path = setup(chat)
+    ids = [
+        data(client.post(SKILLS, json=dict(name=name, content=name)))["skill_id"]
+        for name in ("alpha", "bravo", "charlie")
+    ]
+    draft = data(upload(client, path))
+    body = dict(BODY, active_personal_skill_ids=ids, attachments=[draft["attachment_id"]])
+
+    def send(versions):
+        payload = dict(body, active_personal_skill_versions=versions)
+        return client.post(path + "/messages", json=payload)
+
+    frames = events(send(dict.fromkeys(ids, 1)))
+    for legacy in (False, True):
+        if legacy:
+            versions = dict.fromkeys(sorted(ids, reverse=True), 1)
+            sent = SendMessage(**body, active_personal_skill_versions=versions)
+            with Session(client.app.state.engine) as db, db.begin():
+                run = db.get(ChatRun, frames[0]["run_id"])
+                run.fingerprint = sha256(sent.model_dump_json().encode()).hexdigest()
+        for order in permutations(ids):
+            versions = dict.fromkeys(order, 1)
+            assert events(send(versions)) == frames
+            versions[order[0]] += 1
+            assert send(versions).json()["code"] == "CHAT_IDEMPOTENCY_CONFLICT"
+    assert len(pi.requests) == 1 and not data(client.get(path + "/attachments"))["items"]

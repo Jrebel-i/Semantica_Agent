@@ -9,23 +9,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 from sqlalchemy.orm.exc import StaleDataError
 
-from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
-    extract_bearer_token,
-    get_request_id,
-    get_trace_id,
+    reply,
     resolve_project_scope,
 )
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.builds.pg_retention import pin_release
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.builds.views import read_for_search
 from semantica_agent.modules.distillation.feedback import checked
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.dependencies import require_actor
 from semantica_agent.modules.iam.usecases import (
     _utc_now,
-    resolve_authenticated_session,
     resolve_job_actor,
 )
 from semantica_agent.modules.projects.models import Project
@@ -62,13 +60,11 @@ class CliResolution(BaseModel):
 
 
 def invalid():
-    return AppError(status_code=422, code="INVALID_CLARIFICATION", message="请核对口径和检索出处")
+    return AppError.invalid("INVALID_CLARIFICATION", "请核对口径和检索出处")
 
 
 def stale():
-    return AppError(
-        status_code=409, code="CLARIFICATION_CHANGED", message="口径已变化，请刷新后重试"
-    )
+    return AppError.conflict("CLARIFICATION_CHANGED", "口径已变化，请刷新后重试")
 
 
 def _line(state, ctx, ref):
@@ -328,13 +324,10 @@ def submit(state, db, context, args):
 
 
 def _owner(request, project_id):
-    state = request.app.state
     pid = resolve_project_scope(request, project_id)
     if not pid:
         raise invalid()
-    actor = resolve_authenticated_session(
-        state.engine, state.settings, extract_bearer_token(request)
-    )
+    actor = require_actor(request, project_id=pid)
     require_permission(actor, "ask:chat", project_id=pid)
     return (
         _live(actor.user.user_id, pid)
@@ -348,19 +341,13 @@ def _owner(request, project_id):
 
 def _reply(request, response, data):
     response.headers["Cache-Control"] = "no-store"
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
 @router.get("")
 def cards(request: Request, response: Response, project_id: str) -> ApiEnvelope[list[CliCard]]:
     query = _owner(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
+    with database_session(request.app.state.engine) as db:
         rows = []
         for ctx, card in db.execute(query.order_by(CliClarification.clarification_id)):
             _authorize(db, ctx)
@@ -397,9 +384,7 @@ def resolve(
                 _serialize_writes(db, snapshot[0].session_hash)
             row = db.execute(query.with_for_update()).one_or_none()
             if not row:
-                raise AppError(
-                    status_code=404, code="CLARIFICATION_NOT_FOUND", message="澄清单不存在或已过期"
-                )
+                raise AppError.not_found("CLARIFICATION_NOT_FOUND", "澄清单不存在或已过期")
             ctx, card = row
             _authorize(db, ctx)
             key = payload.selected_option_key

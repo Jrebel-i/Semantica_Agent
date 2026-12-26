@@ -94,6 +94,47 @@ def test_expired_lease_never_spends_platform_budget(review):
     assert hints == [""]
 
 
+@pytest.mark.parametrize("microseconds", (-1, 0, 1))
+def test_failure_write_requires_live_lease_after_the_final_read(review, monkeypatch, microseconds):
+    from datetime import timedelta
+
+    from semantica_agent.modules.distillation import regeneration_worker as worker
+    from semantica_agent.modules.distillation.regeneration import Regeneration
+    from semantica_agent.modules.jobs.usecases import claim_job
+
+    client, path, _, _ = review
+    state = client.app.state
+    preview = data(client.post(path + "/re-reason", json=REQUEST))
+    query = select(Regeneration).filter_by(preview_id=preview["preview_id"])
+    with Session(state.engine) as db:
+        job_id = db.scalar(query).job_id
+    job = claim_job(state.engine, job_id, lease_seconds=120)
+    with Session(state.engine) as db:
+        deadline = worker._as_utc(db.get(BackgroundJob, job_id).lease_until)
+    now = deadline - timedelta(seconds=1)
+    load = worker._load
+
+    def fail_at_write(db, expected, row):
+        nonlocal now
+        if now < deadline - timedelta(microseconds=1):
+            result = load(db, expected, row)
+            now = deadline - timedelta(microseconds=1)
+            return result
+        now = deadline + timedelta(microseconds=microseconds)
+        raise ValueError("invalidated while checking the preview")
+
+    monkeypatch.setattr(worker, "_utc_now", lambda: now)
+    monkeypatch.setattr(worker, "_load", fail_at_write)
+    monkeypatch.setattr(worker, "_investigation", lambda *_: None)
+    outcome = worker.run(state.engine, state.settings, job)
+    live = microseconds < 0
+    assert outcome.error_code == ("REGENERATION_FAILED" if live else "REGENERATION_LEASE_LOST")
+    with Session(state.engine) as db:
+        row = db.scalar(query)
+        assert row.error_code == ("REGENERATION_FAILED" if live else None)
+        assert row.draft is None and row.draft_digest is None
+
+
 def test_timeout_does_not_erase_the_reviewed_draft(review, monkeypatch):
     client, path, run, _ = review
     url = path + "/re-reason"

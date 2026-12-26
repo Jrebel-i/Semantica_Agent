@@ -12,8 +12,9 @@ from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.iam.authz import require_permission
 
 from .confirmation_scope import preserves
-from .plans import QueryPlan, evaluate, require_active, stale, web_slot
+from .plans import QueryPlan, evaluate, require_active, stale, web_plan, web_slot
 from .summary import PlanSummary
+from .targets import turn_scope
 
 
 class EditSQL(BaseModel):
@@ -35,32 +36,16 @@ def revalidate(state, actor, sid, mid, payload, pid=None):
     factory = create_session_factory(state.engine)
     try:
         with factory.begin() as db:
-            plan = db.get(QueryPlan, web_slot(sid, mid), with_for_update=True)
-            if (
-                not plan
-                or sid.startswith("eval_")
-                or (pid and pid != plan.project_id)
-                or (plan.user_id, plan.chat_session, plan.message_id)
-                != (
-                    actor.user.user_id,
-                    sid,
-                    mid,
-                )
-            ):
-                raise AppError(
-                    status_code=404, code="QUERY_MESSAGE_NOT_FOUND", message="查询消息不存在"
-                )
+            plan: QueryPlan = web_plan(
+                db, actor.user.user_id, web_slot(sid, mid), pid, lock=True, origin=(sid, mid)
+            )
             require_permission(actor, "ask:chat", project_id=plan.project_id)
             require_active(db, plan)
             source = (
                 select(ChatEvent.payload)
                 .join(ChatRun)
                 .where(
-                    ChatRun.message_id == mid,
-                    ChatRun.session_id == sid,
-                    ChatRun.user_id == plan.user_id,
-                    ChatRun.project_id == plan.project_id,
-                    ChatRun.release_id == plan.release_id,
+                    *turn_scope(plan),
                     ChatRun.status == "completed",
                     ChatRun.is_evaluation.is_(False),
                     ChatEvent.event == "sql.validated",
@@ -88,12 +73,7 @@ def revalidate(state, actor, sid, mid, payload, pid=None):
         with factory.begin() as db:
             require_active(db, plan)
             if not plan.validation:
-                raise AppError(
-                    status_code=422,
-                    code="SQL_VALIDATION_FAILED",
-                    message="请核对查询检查结果",
-                    data=result,
-                )
+                raise AppError.invalid("SQL_VALIDATION_FAILED", "请核对查询检查结果", data=result)
             if db.scalar(source.with_for_update()) != original:
                 raise stale()
             db.add(plan)

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
+import pytest
 import test_postgres_projects as sandbox
 from sqlalchemy import text
 from test_project_pg import BASE, PAYLOAD
@@ -47,14 +48,15 @@ def test_first_save_revision_races_and_revocation(pg):
     assert client.post(zone(url) + "/drafts", headers=member, json=body).status_code == 403
 
 
-def test_latest_yaml_after_another_writer_advances_the_baseline(pg, tmp_path):
+@pytest.mark.parametrize("writes", (1, 2, 3))
+def test_latest_yaml_after_another_writer_advances_the_baseline(pg, writes):
     from native_air import reviewed
     from sqlalchemy import event
     from test_scenario_catalog import BASE as original
     from test_scenario_catalog import PATH
 
-    client, admin, *_ = pg
-    pid = "pg_head"
+    client = pg[0]
+    pid = f"pg_head_{writes}"
     assert client.post(BASE, json=PAYLOAD | dict(id=pid)).status_code == 201
     engine = client.app.state.engine
 
@@ -68,8 +70,9 @@ def test_latest_yaml_after_another_writer_advances_the_baseline(pg, tmp_path):
 
     def race(conn, cursor, statement, params, context, many):
         if "FOR UPDATE" in statement and not updates:
-            updates.append(True)
-            advance(original.replace("机票业务", "新的基准说明"))
+            for index in range(1, writes + 1):
+                updates.append(f"新的基准说明{index}")
+                advance(original.replace("机票业务", updates[-1]))
 
     event.listen(engine, "before_cursor_execute", race)
     try:
@@ -87,8 +90,67 @@ def test_latest_yaml_after_another_writer_advances_the_baseline(pg, tmp_path):
         )
     finally:
         event.remove(engine, "before_cursor_execute", race)
-    assert updates and response.status_code == 409, response.text
-    assert "新的基准说明" in response.json()["data"]["current"]["yaml_content"]
+    assert len(updates) == writes and response.status_code == 409, response.text
+    current = response.json()["data"]["current"]["yaml_content"]
+    assert updates[-1] in current and not any(title in current for title in updates[:-1])
+
+
+@pytest.mark.parametrize("action", ["create", "update", "delete", "stale"])
+def test_save_keeps_the_conflicting_head_and_ontology_together(pg, action):
+    from native_air import reviewed
+    from sqlalchemy import event
+    from test_scenario_catalog import ADP, MARKET, PATH, read, scenes
+
+    client = pg[0]
+    pid = "pg_input_" + action
+    assert client.post(BASE, json=PAYLOAD | dict(id=pid)).is_success
+    url = zone(KB.replace("proj_kb", pid))
+    source = scenes(count=2)
+    prior = scenes() if action == "create" else source
+    reviewed(client, pid, {PATH: prior})
+
+    def current():
+        editor = read(client, url + "/scenario-editor", scenario_ref=ADP)
+        return {k: editor[k] for k in ("base_commit", "a_snapshot_ref", "yaml_content")}
+
+    before = current()
+    request = dict(
+        file_path=PATH,
+        scenario_ref=MARKET if action in {"create", "delete"} else ADP,
+        operation="update" if action == "stale" else action,
+        base_commit="stale" if action == "stale" else before["base_commit"],
+        a_snapshot_ref=before["a_snapshot_ref"],
+        expected_revision=0,
+        yaml_content=None if action == "delete" else source,
+    )
+    advanced = False
+
+    def advance(conn, cursor, statement, params, context, many):
+        nonlocal advanced
+        if "FROM zone_c_files" in statement and not advanced:
+            advanced = True
+            # Remove the selected entry, or change the unselected neighbor.
+            updated = (
+                scenes()
+                if action == "delete"
+                else prior.replace("机票 ADP" if action == "create" else "全量成交", "另一次提交")
+            )
+            reviewed(client, pid, {PATH: updated}, "update")
+
+    engine = client.app.state.engine
+    event.listen(engine, "before_cursor_execute", advance)
+    try:
+        response = client.post(url + "/drafts", json=request)
+    finally:
+        event.remove(engine, "before_cursor_execute", advance)
+    after = current()
+    assert advanced and before["base_commit"] != after["base_commit"]
+    assert (
+        response.status_code == 409 and response.json()["code"] == "SEMANTIC_BASE_COMMIT_CONFLICT"
+    )
+    # An already stale request can fail on the initial snapshot, before taking the write lock.
+    assert response.json()["data"]["current"] in ([before, after] if action == "stale" else [after])
+    assert not read(client, url + "/files")["drafts"]
 
 
 def test_scenario_review_cannot_replay_after_project_removal(pg, tmp_path, monkeypatch):
@@ -138,21 +200,31 @@ def test_scenario_review_cannot_replay_after_project_removal(pg, tmp_path, monke
     assert client.post(zone(url) + "/commits", headers=member, json=target).status_code == 403
 
 
-def test_opposite_decisions_are_serialized(pg):
+@pytest.mark.parametrize(
+    "actions",
+    [
+        ("approve", "reject"),
+        ("reject", "approve"),
+        ("approve", "reject", "reject"),
+        ("reject", "approve", "approve"),
+    ],
+)
+def test_opposite_decisions_are_serialized(pg, actions):
     import time
 
     from test_scenario_catalog import read
     from test_scenario_review import decision, post
 
     client, admin, *_ = pg
-    pid = "pg_decision_race"
+    pid = "pg_decision_" + "".join(action[0] for action in actions)
     assert client.post(BASE, json=PAYLOAD | dict(id=pid)).is_success
     url = KB.replace("proj_kb", pid)
     draft = post(client, zone(url) + "/drafts", **payload(client, url))
     item = f"/api/v1/distillation/{pid}/items/{draft['proposal_id']}"
     approve = decision(read(client, item))
     reject = dict(action="reject", expected_revision=1, comment="请补证")
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    payloads = {"approve": approve, "reject": reject}
+    with ThreadPoolExecutor(max_workers=len(actions)) as pool:
         with admin.begin() as db:
             db.execute(text("SELECT 1 FROM projects WHERE project_id=:p FOR UPDATE"), {"p": pid})
             db.execute(
@@ -160,22 +232,22 @@ def test_opposite_decisions_are_serialized(pg):
                 {"p": pid},
             )
             calls = [
-                pool.submit(client.post, item + "/decide", json=data) for data in (approve, reject)
+                pool.submit(client.post, item + "/decide", json=payloads[action])
+                for action in actions
             ]
             for _ in range(200):
                 db.execute(text("SELECT pg_stat_clear_snapshot()"))
-                if (
-                    db.scalar(
-                        text(
-                            "SELECT count(*) FROM pg_stat_activity "
-                            "WHERE cardinality(pg_blocking_pids(pid)) > 0"
-                        )
+                if db.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE cardinality(pg_blocking_pids(pid)) > 0"
                     )
-                    >= 2
-                ):
+                ) >= len(actions):
                     break
                 time.sleep(0.025)
             else:
-                raise AssertionError("Both decisions must reach the database lock")
-        assert sorted(c.result().status_code for c in calls) == [200, 409]
-    assert len(read(client, item)["decisions"]) == 1
+                raise AssertionError("All decisions must reach the database lock")
+        statuses = [call.result().status_code for call in calls]
+    assert sorted(statuses) == [200] + [409] * (len(actions) - 1)
+    (stored,) = read(client, item)["decisions"]
+    assert stored["action"] == actions[statuses.index(200)]

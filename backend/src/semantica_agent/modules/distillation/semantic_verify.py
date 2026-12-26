@@ -1,10 +1,13 @@
 """Stage 2 verification over authorized, immutable evidence spans."""
 
 import re
+import sys
+import unicodedata
 from collections import defaultdict, deque
-from functools import cache, partial
+from collections.abc import Iterator
+from functools import cache, lru_cache, partial
 from hashlib import sha256
-from itertools import zip_longest
+from itertools import chain, zip_longest
 
 import sqlglot
 from pydantic import Field
@@ -31,6 +34,7 @@ from semantica_agent.semantic_audit.coverage import (
     validate_dispositions,
 )
 from semantica_agent.semantic_audit.grounding import (
+    _strings,
     expression_identifiers,
     parse_formula_ast,
     physical_identifiers,
@@ -39,6 +43,7 @@ from semantica_agent.semantic_audit.grounding import (
     validate_public_content,
     validate_quote,
 )
+from semantica_agent.semantic_audit.grounding import _tree_identifiers as _tree_names
 from semantica_agent.semantic_audit.policy import evaluate_quorum
 from semantica_agent.semantic_audit.public_text import (
     unsafe_business_formula,
@@ -61,7 +66,12 @@ from semantica_agent.semantic_audit.wire import (
 
 from . import semantic_extract as legacy
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
-from .formula_syntax import looks_like_aggregate, split_top_level_assignment
+from .formula_syntax import (
+    aggregate_in_prose,
+    is_bare_aggregate,
+    looks_like_aggregate,
+    split_top_level_assignment,
+)
 from .semantic_batches import Batch
 from .semantic_wire import (
     Stage2EvidenceIndex,
@@ -218,10 +228,6 @@ _BARE_COLUMN_TOKEN = re.compile(r"^`?[^\s+\-*/÷×=%<>!()（）\[\]{},;:'\"`]+`?
 _SQL_EXPR_LEADER = re.compile(r"^(?:CASE|WHEN|SELECT|WHERE|IF)\b", re.I)
 
 
-def _sql_expression_identifiers(expression: str | None) -> set[str]:
-    return expression_identifiers(expression, strict=False)
-
-
 def _unique_nonempty(*values: str) -> list[str]:
     seen = []
     for value in values:
@@ -252,8 +258,8 @@ def _formula_candidates(formula: str) -> list[str]:
 
 _PREFIX_NEGATOR = re.compile(r"(?:(?<![A-Za-z0-9_])not(?:\s*\()+|(?<![A-Za-z0-9_])not|!)\s*$", re.I)
 _PREFIX_ARITH = re.compile(r"[+\-*/%×÷]\s*(?:\(\s*)*$")
-_SUFFIX_ARITH = re.compile(r"^(?:\s*\))*\s*(?:[+*/%×÷]|-(?=\s*[\w(.]))")
-_SUFFIX_TRUTH_TEST = re.compile(r"^\s*(?:\)\s*)*\bis\s+(?:not\s+)?(?:false|true|unknown)\b", re.I)
+_SUFFIX_ARITH = re.compile(r"(?:\s*\))*\s*(?:[+*/%×÷]|-(?=\s*[\w(.]))")
+_SUFFIX_TRUTH_TEST = re.compile(r"\s*(?:\)\s*)*is\s+(?:not\s+)?(?:false|true|unknown)\b", re.I)
 _CLAUSE_BREAK_CHARS = frozenset(";。，；：！？、")
 _SQL_CLAUSE_START = re.compile(
     r"^(?:SELECT|WHERE|HAVING|FROM|JOIN|ON|CASE|WHEN|AND|OR|NOT)\b", re.I
@@ -271,6 +277,8 @@ _EXPLICIT_AS_ALIAS = re.compile(r"\bAS\s+[A-Za-z_][A-Za-z0-9_]*\s*$", re.I)
 
 
 def _normalize_sql_parens(text: str) -> str:
+    if not any(char in text for char in _FULLWIDTH_SQL_MAP):
+        return text
     out = []
     quote = None
     i = 0
@@ -295,71 +303,52 @@ def _normalize_sql_parens(text: str) -> str:
     return "".join(out)
 
 
-def _sql_inactive_positions(text: str) -> tuple[set[int], set[int]]:
-    commented = set()
-    quoted = set()
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in ("'", '"', "`"):
-            q = ch
-            start = i
-            i += 1
-            while i < n:
-                if text[i] == "\\" and q in ("'", '"') and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == q:
-                    if i + 1 < n and text[i + 1] == q:
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
-            if q in ("'", '"'):
-                quoted.update(range(start + 1, min(i - 1, n)))
-        elif (ch == "-" and i + 1 < n and text[i + 1] == "-") or ch == "#":
-            start = i
-            i += 2 if ch == "-" else 1
-            while i < n and text[i] not in ("\r", "\n"):
-                i += 1
-            commented.update(range(start, i))
-        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
-            start = i
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i = min(n, i + 2)
-            commented.update(range(start, i))
-        else:
-            i += 1
-    return commented, quoted
+# Preserve SQL offsets, including doubled delimiters and unterminated
+# regions. Only string literals interpret a backslash as an escape.
+_SQL_REGIONS = re.compile(
+    r"'(?:''|\\.|[^'\\]++)*+(?:'|\\?\Z)"
+    r'|"(?:""|\\.|[^"\\]++)*+(?:"|\\?\Z)'
+    r"|`(?:``|[^`]++)*+`?"
+    r"|--[^\r\n]*|#[^\r\n]*|/\*.*?(?:\*/|\Z)",
+    re.S,
+)
+
+
+def _scan_sql(text: str) -> tuple[str, bytearray]:
+    """Comments (1) block both endpoints. Literal bodies (2) only block the start."""
+    mask = bytearray(len(text))
+
+    def replace(match):
+        token = match[0]
+        if token[0] in ("'", '"', "`"):
+            if token[0] != "`" and len(token) > 2:
+                mask[match.start() + 1 : match.end() - 1] = b"\x02" * (len(token) - 2)
+            return token
+        mask[match.start() : match.end()] = b"\x01" * len(token)
+        return " " * len(token)
+
+    return _SQL_REGIONS.sub(replace, text), mask
 
 
 def _strip_sql_comments(text: str) -> str:
-    commented, _ = _sql_inactive_positions(text)
-    if not commented:
+    if "#" not in text and "--" not in text and "/*" not in text:
         return text
-    return "".join(" " if idx in commented else ch for idx, ch in enumerate(text))
+    return _scan_sql(text)[0]
 
 
-def _matching_occurrences(
+def _iter_occurrences(
     value: str,
     text: str,
     *,
     semantic_expr: bool = False,
     reject_negation: bool = False,
-) -> list[tuple[int, int]]:
-    if not value or not text:
-        return []
-    commented, quoted = _sql_inactive_positions(text) if semantic_expr else (set(), set())
-    hits = []
-    start = 0
-    while True:
-        index = text.find(value, start)
-        if index < 0:
-            break
+    scan=_scan_sql,
+) -> Iterator[tuple[int, int]]:
+    if not value or not text or (index := text.find(value)) < 0:
+        return
+    if semantic_expr:
+        cleaned, mask = scan(text)
+    while index >= 0:
         before = text[index - 1] if index else ""
         after_index = index + len(value)
         after = text[after_index] if after_index < len(text) else ""
@@ -378,50 +367,54 @@ def _matching_occurrences(
             and not before_is_decimal
             and not after_is_decimal
         )
-        if (
-            ok
-            and semantic_expr
-            and (index in commented or (after_index - 1) in commented or index in quoted)
-        ):
+        if ok and semantic_expr and (mask[index] or mask[after_index - 1] == 1):
             ok = False
         if ok and semantic_expr:
-            cleaned = _strip_sql_comments(text)
-            prefix = cleaned[:index]
-            suffix = cleaned[after_index:]
-            if _PREFIX_ARITH.search(prefix) or _SUFFIX_ARITH.search(suffix):
+            # Prefixes end in whitespace and opening parentheses. The longest
+            # preceding operator is NOT. search(pos, endpos) keeps its lookbehind.
+            left = index
+            while left and (cleaned[left - 1] == "(" or cleaned[left - 1].isspace()):
+                left -= 1
+            pos = max(0, left - 3)
+            if _PREFIX_ARITH.search(cleaned, pos, index) or _SUFFIX_ARITH.match(
+                cleaned, after_index
+            ):
                 ok = False
             elif reject_negation and (
-                _PREFIX_NEGATOR.search(prefix) or _SUFFIX_TRUTH_TEST.search(suffix)
+                _PREFIX_NEGATOR.search(cleaned, pos, index)
+                or _SUFFIX_TRUTH_TEST.match(cleaned, after_index)
             ):
                 ok = False
         if ok:
-            hits.append((index, after_index))
-        start = index + 1
-    return hits
+            yield index, after_index
+        index = text.find(value, index + 1)
 
 
-def _exact_occurrence(
-    value: str,
-    text: str,
-    *,
-    semantic_expr: bool = False,
-    reject_negation: bool = False,
-) -> bool:
-    return bool(
-        _matching_occurrences(
-            value, text, semantic_expr=semantic_expr, reject_negation=reject_negation
-        )
-    )
+def _matching_occurrences(value: str, text: str, **options) -> list[tuple[int, int]]:
+    return list(_iter_occurrences(value, text, **options))
 
 
-def _positive_conjuncts(node: exp.Expression | None) -> list[exp.Expression]:
-    while isinstance(node, (exp.Paren, exp.Where)):
-        node = node.this
-    if node is None:
-        return []
-    if isinstance(node, exp.And):
-        return _positive_conjuncts(node.this) + _positive_conjuncts(node.expression)
-    return [node]
+def _exact_occurrence(value: str, text: str, **options) -> bool:
+    return any(_iter_occurrences(value, text, **options))
+
+
+def _boolean_terms(node, *, wrappers, branches):
+    """Walk a left-deep predicate in source order without consuming the Python stack."""
+    pending = [node]
+    while pending:
+        term = pending.pop()
+        if isinstance(term, wrappers):
+            pending.append(term.this)
+        elif isinstance(term, branches):
+            pending.extend((term.expression, term.this))
+        else:
+            yield term
+
+
+def _positive_conjuncts(node: exp.Expression) -> set[exp.Expression]:
+    # Neither side of OR, nor the argument of NOT, is independently required.
+    terms = _boolean_terms(node, wrappers=(exp.Paren, exp.Where), branches=exp.And)
+    return {term for term in terms if term is not None}
 
 
 def _is_clause_boundary(ch: str) -> bool:
@@ -446,8 +439,7 @@ def _is_colon_boundary(text: str, pos: int) -> bool:
     )
 
 
-def _has_prose_punctuation(text: str) -> bool:
-    uncommented = _strip_sql_comments(text)
+def _has_prose_punctuation(uncommented: str) -> bool:
     quote = None
     i = 0
     n = len(uncommented)
@@ -552,11 +544,8 @@ def _ast_confirms_positive(ast: exp.Expression, cand_ast: exp.Expression) -> boo
         return False
     if any(isinstance(node, exp.Alias) for node in ast.walk()):
         return False
-    cand_conjuncts = _positive_conjuncts(cand_ast)
-    if not cand_conjuncts:
-        return False
-    span_conjuncts = _positive_conjuncts(ast)
-    return all(any(item == target for item in span_conjuncts) for target in cand_conjuncts)
+    required = _positive_conjuncts(cand_ast)
+    return bool(required) and (ast is cand_ast or required <= _positive_conjuncts(ast))
 
 
 _FORMULA_PLACEHOLDER = re.compile(
@@ -572,20 +561,22 @@ _DANGLING_SQL_TAIL = re.compile(
 )
 
 
+def _parse_doris(text: str) -> exp.Expression | None:
+    try:
+        return sqlglot.parse_one(text, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+        return None
+
+
 def _parse_formula_ast(text: str) -> exp.Expression | None:
     stripped = _strip_sql_comments(text).strip().rstrip(";").strip()
     if not stripped or _TRAILING_PROJ_COMMA.search(stripped) or _DANGLING_SQL_TAIL.search(stripped):
         return None
-    try:
-        return sqlglot.parse_one(stripped, read="doris")
-    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-        normalized = _FORMULA_PLACEHOLDER.sub("'__placeholder__'", stripped)
-        if normalized == stripped:
-            return None
-        try:
-            return sqlglot.parse_one(normalized, read="doris")
-        except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-            return None
+    tree = _parse_doris(stripped)
+    if tree is not None:
+        return tree
+    normalized = _FORMULA_PLACEHOLDER.sub("'__placeholder__'", stripped)
+    return _parse_doris(normalized) if normalized != stripped else None
 
 
 def _unwrap_single_formula(node: exp.Expression, *, allow_alias: bool = False) -> exp.Expression:
@@ -631,132 +622,98 @@ def _assignment_rhs(text: str) -> str:
 
 
 def _grounded_formula_expression(formula: str, span: str) -> bool:
-    norm_span = _normalize_sql_parens(span)
-    cand_text = _normalize_sql_parens(unwrap_markdown_sql(formula) or formula)
-    span_text = _normalize_sql_parens(unwrap_markdown_sql(norm_span) or norm_span)
-    hits = _matching_occurrences(formula, norm_span, semantic_expr=True)
-    if not hits and cand_text != formula:
-        hits = _matching_occurrences(cand_text, span_text, semantic_expr=True)
-    if not hits:
-        return False
-    cand_ast = _parse_formula_ast(cand_text)
-    if cand_ast is None:
-        return False
-    cand_ast = _unwrap_formula_ast(cand_ast)
-    target_text = _assignment_rhs(span_text)
-    span_ast = _parse_formula_ast(target_text)
-    if span_ast is not None:
-        if _unwrap_formula_ast(span_ast, text=target_text) == cand_ast:
-            return True
-        if not _has_prose_punctuation(norm_span):
-            return False
-    if not _has_prose_boundary(norm_span):
-        return False
-    for start, end in hits:
-        clause = _extract_sql_clause(norm_span, start, end)
-        if not clause:
-            continue
-        clause_expr = _assignment_rhs(clause)
-        clause_ast = _parse_formula_ast(clause_expr)
-        if clause_ast is not None and _unwrap_formula_ast(clause_ast, text=clause_expr) == cand_ast:
-            return True
-    return False
+    return _grounded_sql(formula, span, predicate=False)
 
 
 def _grounded_filter_expression(expression: str, span: str) -> bool:
+    return _grounded_sql(expression, span, predicate=True)
+
+
+def _grounded_sql(expression: str, span: str, *, predicate: bool) -> bool:
     norm_span = _normalize_sql_parens(span)
     cand_text = _normalize_sql_parens(unwrap_markdown_sql(expression) or expression)
     span_text = _normalize_sql_parens(unwrap_markdown_sql(norm_span) or norm_span)
-    hits = _matching_occurrences(expression, norm_span, semantic_expr=True, reject_negation=True)
-    if not hits and cand_text != expression:
-        hits = _matching_occurrences(cand_text, span_text, semantic_expr=True, reject_negation=True)
-    if not hits:
+    scan = cache(_scan_sql)
+    matches = partial(_iter_occurrences, semantic_expr=True, reject_negation=predicate, scan=scan)
+    hits = matches(expression, norm_span)
+    first = next(hits, None)
+    if first is None and cand_text != expression:
+        hits = matches(cand_text, span_text)
+        first = next(hits, None)
+    if first is None:
         return False
-    try:
-        cand_ast = sqlglot.parse_one(cand_text, read="doris")
-    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+    parsed = _parse_doris(cand_text) if predicate else _parse_formula_ast(cand_text)
+    if parsed is None or (predicate and not _is_boolean_predicate(parsed)):
         return False
-    if not _is_boolean_predicate(cand_ast):
-        return False
-    while isinstance(cand_ast, exp.Paren):
-        cand_ast = cand_ast.this
-    span_expr = re.sub(
-        r"^(?:WHERE|HAVING)\b\s*", "", _strip_sql_comments(span_text).strip(), flags=re.I
-    )
-    span_clean = span_expr.rstrip(";").strip()
-    try:
-        span_ast = sqlglot.parse_one(span_clean, read="doris") if span_clean else None
-    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-        span_ast = None
-    if span_ast is not None:
-        if _ast_confirms_positive(span_ast, cand_ast):
-            return True
-        if not _has_prose_punctuation(norm_span):
-            return False
+    candidate = _unwrap_single_formula(parsed) if predicate else _unwrap_formula_ast(parsed)
+
+    def agrees(text: str) -> bool | None:
+        if predicate:
+            tree = parsed if text == cand_text else _parse_doris(text)
+            return None if tree is None else _ast_confirms_positive(tree, candidate)
+        target = _assignment_rhs(text)
+        tree = parsed if target == cand_text else _parse_formula_ast(target)
+        return None if tree is None else _unwrap_formula_ast(tree, text=target) == candidate
+
+    @cache
+    def whole_span() -> bool | None:
+        if not predicate:
+            return agrees(span_text)
+        text = re.sub(r"^(?:WHERE|HAVING)\b\s*", "", scan(span_text)[0].strip(), flags=re.I)
+        text = text.rstrip(";").strip()
+        return agrees(text) if text else None
+
+    # A parseable SQL span without prose punctuation decides the result.
+    # Within prose an independent clause may also prove the claim.
     if not _has_prose_boundary(norm_span):
-        return False
-    for start, end in hits:
+        return whole_span() is True
+    if not _has_prose_punctuation(scan(norm_span)[0]) and (result := whole_span()) is not None:
+        return result
+    for start, end in chain((first,), hits):
         clause = _extract_sql_clause(norm_span, start, end)
-        if not clause or (span_ast is not None and clause == span_text.strip()):
+        if not clause or (predicate and clause == span_text.strip() and whole_span() is not None):
             continue
-        try:
-            clause_ast = sqlglot.parse_one(clause, read="doris")
-        except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-            continue
-        if _ast_confirms_positive(clause_ast, cand_ast):
+        if agrees(clause):
             return True
-    return False
+    return whole_span() is True
+
+
+_PREDICATE_TERMS = (
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+    exp.In,
+    exp.Like,
+    exp.ILike,
+    exp.Is,
+    exp.Between,
+    exp.Exists,
+    exp.RegexpLike,
+    exp.RegexpILike,
+)
 
 
 def _is_boolean_predicate(node: exp.Expression | None) -> bool:
-    while isinstance(node, exp.Paren):
-        node = node.this
-    if node is None:
-        return False
-    if isinstance(node, (exp.And, exp.Or)):
-        return _is_boolean_predicate(node.this) and _is_boolean_predicate(node.expression)
-    if isinstance(node, exp.Not):
-        return _is_boolean_predicate(node.this)
-    return isinstance(
-        node,
-        (
-            exp.EQ,
-            exp.NEQ,
-            exp.GT,
-            exp.GTE,
-            exp.LT,
-            exp.LTE,
-            exp.In,
-            exp.Like,
-            exp.ILike,
-            exp.Is,
-            exp.Between,
-            exp.Exists,
-            exp.RegexpLike,
-            exp.RegexpILike,
-        ),
-    )
+    terms = _boolean_terms(node, wrappers=(exp.Paren, exp.Not), branches=(exp.And, exp.Or))
+    return all(isinstance(term, _PREDICATE_TERMS) for term in terms)
 
 
 def _is_required_predicate(expression: str) -> bool:
-    unwrapped = unwrap_markdown_sql(expression) or expression
-    try:
-        node = sqlglot.parse_one(unwrapped, read="doris")
-    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-        return False
-    return _is_boolean_predicate(node)
+    return _is_boolean_predicate(_parse_doris(unwrap_markdown_sql(expression) or expression))
 
 
 def _identifier_present(value, text):
-    if not value.strip():
+    # Keep mixed-script names distinct, e.g. 金额1 and 金额10.
+    if not value.strip() or value not in text:
         return False
-    if not value.isascii():
-        return value in text
     return bool(re.search(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])", text))
 
 
-def _grounded_expression(candidate, source_text):
-    names = _sql_expression_identifiers(candidate)
+def _grounded_expression(candidate, source_text, parse_identifiers=expression_identifiers):
+    names = parse_identifiers(candidate)
     if source_text is None or (
         _exact_occurrence(candidate, source_text) and not _BARE_COLUMN_TOKEN.fullmatch(candidate)
     ):
@@ -765,7 +722,11 @@ def _grounded_expression(candidate, source_text):
 
 
 def _physical_formula_identifiers(
-    formula: str | None, *, source_text: str | None = None, allow_column=False
+    formula: str | None,
+    *,
+    source_text: str | None = None,
+    allow_column=False,
+    parse_identifiers=expression_identifiers,
 ) -> set[str]:
     if not isinstance(formula, str) or not formula.strip():
         return set()
@@ -776,7 +737,7 @@ def _physical_formula_identifiers(
             or unsafe_business_formula(candidate)
             or (allow_column and _BARE_COLUMN_TOKEN.fullmatch(candidate))
         ):
-            found.update(_grounded_expression(candidate, source_text))
+            found.update(_grounded_expression(candidate, source_text, parse_identifiers))
     return found
 
 
@@ -918,19 +879,6 @@ def _is_bare_nonascii_column(node: exp.Expression) -> bool:
     )
 
 
-def _tree_names(tree: exp.Expression, *, skip: str | None = None) -> set[str]:
-    names = set()
-    for col in tree.find_all(exp.Column):
-        for part in (col.name, col.table, col.db, col.catalog):
-            if part and part != skip:
-                names.add(part)
-    for table in tree.find_all(exp.Table):
-        for part in (table.name, table.db, table.catalog):
-            if part and part != skip:
-                names.add(part)
-    return names
-
-
 def _parse_whole_sql_evidence(text: str, *, for_filter: bool = False) -> set[str] | None:
     stripped = text.strip()
     if not stripped:
@@ -942,10 +890,7 @@ def _parse_whole_sql_evidence(text: str, *, for_filter: bool = False) -> set[str
         and "`" not in stripped[1:-1]
         and not _SQL_FRAGMENT_HINT.search(stripped[1:-1])
     ):
-        try:
-            raw_tree = sqlglot.parse_one(stripped, read="doris")
-        except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-            raw_tree = None
+        raw_tree = _parse_doris(stripped)
         if raw_tree is not None:
             return _tree_names(raw_tree)
     fence = _FENCED_CODE.fullmatch(stripped)
@@ -966,9 +911,16 @@ def _parse_whole_sql_evidence(text: str, *, for_filter: bool = False) -> set[str
             )
         ):
             cleaned = unwrap_markdown_sql(rhs) or rhs
-    try:
-        tree = sqlglot.parse_one(cleaned, read="doris")
-    except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
+    # A chain of open calls deeper than the Python stack cannot be parsed
+    # recursively. Keep the fragment scanner for partial evidence below.
+    if (
+        cleaned.count("(") > sys.getrecursionlimit()
+        and re.fullmatch(r"(?:[A-Za-z_]\w*\s*\(\s*)+\w*", cleaned)
+        and not any(name.casefold() in _SQL_FUNCTIONS for name in _ASCII_FUNC_CALL.findall(cleaned))
+    ):
+        return None
+    tree = _parse_doris(cleaned)
+    if tree is None:
         return None
     if tree.find(exp.Alias) is not None and not _EXPLICIT_AS_KEYWORD.search(cleaned):
         return None
@@ -991,17 +943,18 @@ def _parse_whole_sql_evidence(text: str, *, for_filter: bool = False) -> set[str
     return _tree_names(tree)
 
 
+def _identifier_parts(value: str) -> set[str]:
+    return {part.strip("`\"' ") for part in value.split(".")} - {""}
+
+
 def _add_ident_chain(found: set[str], token: str, source_text: str, *, skip: str) -> None:
-    for part in token.split("."):
-        name = part.strip("`\"' ")
+    for name in _identifier_parts(token):
         if (
-            not name
-            or name == skip
-            or name.casefold() in _SQL_STOP_KEYWORDS
-            or not _identifier_present(name, source_text)
+            name != skip
+            and name.casefold() not in _SQL_STOP_KEYWORDS
+            and _identifier_present(name, source_text)
         ):
-            continue
-        found.add(name)
+            found.add(name)
 
 
 def _paren_bounds(text: str) -> tuple[dict[int, int], dict[int, int]]:
@@ -1061,10 +1014,7 @@ def _physical_evidence_fragments(text: str | None, *, for_filter: bool = False) 
             return " "
         qual_bt = match.group(2)
         if qual_bt is not None:
-            try:
-                tree = sqlglot.parse_one(qual_bt, read="doris")
-            except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-                tree = None
+            tree = _parse_doris(qual_bt)
             if tree is not None:
                 found.update(_tree_names(tree, skip=bt_tok))
             return f" {bt_tok} "
@@ -1084,10 +1034,7 @@ def _physical_evidence_fragments(text: str | None, *, for_filter: bool = False) 
                     if name != bt_tok and name.casefold() not in _SQL_STOP_KEYWORDS
                 )
                 return f" {bt_tok} "
-            try:
-                raw_tree = sqlglot.parse_one(match.group(0), read="doris")
-            except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-                raw_tree = None
+            raw_tree = _parse_doris(match.group(0))
             if raw_tree is not None:
                 found.update(_tree_names(raw_tree, skip=bt_tok))
             return f" {bt_tok} "
@@ -1111,10 +1058,7 @@ def _physical_evidence_fragments(text: str | None, *, for_filter: bool = False) 
         if open_idx in close_pos:
             end_idx = close_pos[open_idx]
             call_slice = masked[match.start() : end_idx]
-            try:
-                tree = sqlglot.parse_one(call_slice, read="doris")
-            except (sqlglot.errors.SqlglotError, RecursionError, TypeError, ValueError):
-                tree = None
+            tree = _parse_doris(call_slice)
             if tree is not None:
                 if (
                     isinstance(tree, exp.Anonymous)
@@ -1184,161 +1128,102 @@ def _physical_evidence_fragments(text: str | None, *, for_filter: bool = False) 
     return found
 
 
+def _harvest_rows(value, kind=dict):
+    if isinstance(value, list):
+        yield from (row for row in value if isinstance(row, kind))
+
+
+def _pointer_text(source, evidence):
+    if not isinstance(evidence, dict) or "index" not in source or "span" not in source:
+        return ""
+    try:
+        kind = IndexedPointer if "ref" in evidence else EvidencePointer
+        pointer = kind.model_validate(evidence)
+        return source["index"].resolve(source["span"].source_id, pointer).text.strip()
+    except (ValueError, TypeError, KeyError):
+        return ""
+
+
 def _harvest_grounded_physical(indexed, answer) -> set[str]:
     if not isinstance(answer, dict):
         return set()
     found = set()
-    fragment_cache: dict[tuple[str, bool], set[str]] = {}
+    fragments_for = cache(_physical_evidence_fragments)
+    parse_identifiers = lru_cache(maxsize=512)(expression_identifiers)
+    formula_ids = lru_cache(maxsize=512)(
+        partial(_physical_formula_identifiers, parse_identifiers=parse_identifiers)
+    )
 
-    def fragments_for(resolved_text: str, *, for_filter: bool) -> set[str]:
-        cache_key = (resolved_text, for_filter)
-        cached = fragment_cache.get(cache_key)
-        if cached is None:
-            cached = _physical_evidence_fragments(resolved_text, for_filter=for_filter)
-            fragment_cache[cache_key] = cached
-        return cached
+    @lru_cache(maxsize=512)
+    def filter_ids(expression, text):
+        unwrapped = unwrap_markdown_sql(expression) or expression
+        if not (looks_like_aggregate(unwrapped) or unsafe_business_formula(unwrapped)):
+            tree = parse_formula_ast(split_top_level_assignment(unwrapped)[1])
+            if tree and tree[0] in {"+", "-", "*", "/"}:
+                return ()
+        return _grounded_expression(unwrapped, text, parse_identifiers)
 
-    claims_by_id: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
-    claim_formulas_by_id: dict[str, list[str]] = defaultdict(list)
-    all_claim_formulas: list[str] = []
-    all_sources = list(indexed.values())
+    # Before validation, duplicate or unknown ids are possible. Collect the union
+    # for every plausible owner, including formulas whose own source is missing.
+    owners = defaultdict(set)
+    formulas = defaultdict(set)
     for group in legacy._GROUPS:
-        raw_claims = answer.get(group)
-        if not isinstance(raw_claims, list):
-            continue
-        for raw in raw_claims:
-            if not isinstance(raw, dict):
+        for claim in _harvest_rows(answer.get(group)):
+            cid, sid = claim.get("id"), claim.get("source_id")
+            known = isinstance(sid, str) and sid in indexed
+            if known and isinstance(cid, str):
+                owners[cid].add(sid)
+            rule = claim.get("rule")
+            if not isinstance(rule, dict) or not isinstance(rule.get("formula"), str):
                 continue
-            cid = raw.get("id")
-            sid = raw.get("source_id")
-            rule = raw.get("rule")
-            raw_formula = (
-                rule.get("formula")
-                if isinstance(rule, dict) and isinstance(rule.get("formula"), str)
-                else None
-            )
-            matched_sources = (
-                [indexed[sid]] if isinstance(sid, str) and sid in indexed else all_sources
-            )
-            if raw_formula is not None:
-                all_claim_formulas.append(raw_formula)
-                if isinstance(cid, str):
-                    claim_formulas_by_id[cid].append(raw_formula)
-                for source in matched_sources:
-                    found.update(
-                        _physical_formula_identifiers(raw_formula, source_text=source["text"])
-                    )
-            if isinstance(cid, str) and isinstance(sid, str) and sid in indexed:
-                claims_by_id[cid].append((sid, raw_formula))
-    raw_items = answer.get("physical_evidence")
-    if isinstance(raw_items, list):
-        for raw in raw_items:
-            if not isinstance(raw, dict):
-                continue
-            cid = raw.get("candidate_id")
-            candidates = claims_by_id.get(cid, ()) if isinstance(cid, str) else ()
-            candidate_sources = (
-                [indexed[sid] for sid, _ in candidates] if candidates else all_sources
-            )
-            candidate_formulas = (
-                claim_formulas_by_id.get(cid, ())
-                if isinstance(cid, str) and cid in claim_formulas_by_id
-                else all_claim_formulas
-            )
-            for source in candidate_sources:
-                phys_formulas = []
-                raw_phys = raw.get("formula")
-                if isinstance(raw_phys, str) and raw_phys.strip():
-                    phys_formulas.append(raw_phys)
-                elif raw_phys is None:
-                    for claim_formula in candidate_formulas:
-                        if isinstance(claim_formula, str) and claim_formula.strip():
-                            rhs = split_top_level_assignment(claim_formula)[1]
-                            found.update(
-                                _physical_formula_identifiers(
-                                    rhs, source_text=source["text"], allow_column=True
-                                )
-                            )
-                    if (
-                        isinstance(raw.get("evidence"), dict)
-                        and "index" in source
-                        and "span" in source
-                    ):
-                        try:
-                            raw_ev = raw["evidence"]
-                            pointer = (
-                                IndexedPointer.model_validate(raw_ev)
-                                if "ref" in raw_ev
-                                else EvidencePointer.model_validate(raw_ev)
-                            )
-                            resolved_text = (
-                                source["index"]
-                                .resolve(source["span"].source_id, pointer)
-                                .text.strip()
-                            )
-                            if resolved_text:
-                                found.update(fragments_for(resolved_text, for_filter=False))
-                        except (ValueError, TypeError, KeyError):
-                            pass
-                for phys_formula in phys_formulas:
-                    found.update(
-                        _physical_formula_identifiers(
-                            phys_formula, source_text=source["text"], allow_column=True
-                        )
-                    )
-                for field_name in ("source_tables", "grain_columns", "dimensions"):
-                    vals = raw.get(field_name)
-                    if not isinstance(vals, list):
-                        continue
-                    for value in vals:
-                        if not isinstance(value, str):
-                            continue
-                        for part in value.split("."):
-                            token = part.strip("`\"' ")
-                            if token and _identifier_present(token, source["text"]):
-                                found.add(token)
-                raw_filters = raw.get("filters")
-                if isinstance(raw_filters, list):
-                    for rf in raw_filters:
-                        if not isinstance(rf, dict):
-                            continue
-                        kind = rf.get("kind")
-                        if kind == "EXPLANATORY":
-                            continue
-                        expr = rf.get("expression")
-                        if expr is None:
-                            if (
-                                isinstance(rf.get("evidence"), dict)
-                                and "index" in source
-                                and "span" in source
-                            ):
-                                try:
-                                    raw_ev = rf["evidence"]
-                                    pointer = (
-                                        IndexedPointer.model_validate(raw_ev)
-                                        if "ref" in raw_ev
-                                        else EvidencePointer.model_validate(raw_ev)
-                                    )
-                                    resolved_text = (
-                                        source["index"]
-                                        .resolve(source["span"].source_id, pointer)
-                                        .text.strip()
-                                    )
-                                except (ValueError, TypeError, KeyError):
-                                    resolved_text = ""
-                                if resolved_text:
-                                    found.update(fragments_for(resolved_text, for_filter=True))
-                            continue
-                        if not isinstance(expr, str) or not expr.strip():
-                            continue
-                        unwrapped = unwrap_markdown_sql(expr) or expr
-                        if not (
-                            looks_like_aggregate(unwrapped) or unsafe_business_formula(unwrapped)
-                        ):
-                            tree = parse_formula_ast(split_top_level_assignment(unwrapped)[1])
-                            if tree and tree[0] in {"+", "-", "*", "/"}:
-                                continue
-                        found.update(_grounded_expression(unwrapped, source["text"]))
+            formula = rule["formula"]
+            formulas[None].add(formula)
+            if isinstance(cid, str):
+                formulas[cid].add(formula)
+            for key in (sid,) if known else indexed:
+                found.update(formula_ids(formula, source_text=indexed[key]["text"]))
+
+    inherited = set()
+    for raw in _harvest_rows(answer.get("physical_evidence")):
+        cid = raw.get("candidate_id")
+        if not isinstance(cid, str):
+            cid = None
+        formula = raw.get("formula")
+        names = {
+            name
+            for field in ("source_tables", "grain_columns", "dimensions")
+            for value in _harvest_rows(raw.get(field), str)
+            for name in _identifier_parts(value)
+        }
+        for key in owners.get(cid, indexed):
+            source = indexed[key]
+            text = source["text"]
+            if isinstance(formula, str) and formula.strip():
+                found.update(formula_ids(formula, source_text=text, allow_column=True))
+            elif formula is None:
+                owner = cid if cid in formulas else None
+                if (key, owner) not in inherited:
+                    inherited.add((key, owner))
+                    for candidate in formulas[owner]:
+                        if candidate.strip():
+                            rhs = split_top_level_assignment(candidate)[1]
+                            found.update(formula_ids(rhs, source_text=text, allow_column=True))
+                if value := _pointer_text(source, raw.get("evidence")):
+                    try:
+                        found.update(fragments_for(value, for_filter=False))
+                    except (ValueError, TypeError, KeyError):
+                        pass
+
+            found.update(name for name in names if _identifier_present(name, text))
+            for row in _harvest_rows(raw.get("filters")):
+                if row.get("kind") == "EXPLANATORY":
+                    continue
+                expression = row.get("expression")
+                if expression is None:
+                    if value := _pointer_text(source, row.get("evidence")):
+                        found.update(fragments_for(value, for_filter=True))
+                elif isinstance(expression, str) and expression.strip():
+                    found.update(filter_ids(expression, text))
     return found
 
 
@@ -1429,6 +1314,10 @@ def validate_primary_v2(
     seen = set()
     grounded = set()
 
+    @cache
+    def evidence_index(key):
+        return Stage2EvidenceIndex([indexed[key]])
+
     def record(items):
         if not items:
             return
@@ -1445,10 +1334,21 @@ def validate_primary_v2(
         validate_quote(source, item.formula_span)
         if not _grounded_formula_expression(item.formula, item.formula_span):
             raise ValueError("物理公式不符")
+        # A lone aggregate over a column cannot establish an extra filter.
+        # Leave conditional expressions and prose to the independent verifiers.
+        qualifiers = (*claim.rule.conditions, *claim.rule.exceptions)
+        if (
+            qualifiers
+            and not item.filters
+            and source["text"].strip() == item.formula
+            and is_bare_aggregate(_parse_doris(item.formula))
+            and any(not _exact_occurrence(q, item.formula) for q in qualifiers)
+        ):
+            raise ValueError("筛选依据不符")
         for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
             if not _identifier_present(value, source["text"]):
                 raise ValueError("引文不属于冻结来源")
-            record({part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")})
+            record(_identifier_parts(value))
         for f in item.filters:
             validate_quote(source, f.source_span)
             if f.kind == "EXPLANATORY":
@@ -1468,7 +1368,7 @@ def validate_primary_v2(
         if len(c.source_evidence_refs) != len(c.source_evidence_spans):
             raise ValueError("INVALID_EVIDENCE")
         for pointer, span in zip(c.source_evidence_refs, c.source_evidence_spans, strict=True):
-            resolved = Stage2EvidenceIndex([source]).resolve(c.source_id, pointer)
+            resolved = evidence_index(c.source_id).resolve(c.source_id, pointer)
             if resolved.text != span:
                 raise ValueError("INVALID_EVIDENCE")
         if c.rule.target != target:
@@ -1481,38 +1381,64 @@ def validate_primary_v2(
             if ids:
                 record(ids)
     restricted = set(extra_restricted) | grounded
-    if validate_public and _public_leaks_by_source(batch, restricted):
+    if validate_public and _public_leaks_by_source(batch, restricted, indexed):
         raise ValueError("PHYSICAL_LEAK")
     return batch
 
 
-def _public_leaks_by_source(batch, restricted):
-    leaking = set()
-    for claim_group in batch.grouped().values():
-        for claim in claim_group:
-            if _rule_leaks(claim.rule, restricted):
-                leaking.add(claim.source_id)
-    return leaking
+def _public_leaks_by_source(batch, restricted, indexed):
+    leaks = _isolation_check(restricted)
+    return {
+        key
+        for key, claims in batch.grouped().items()
+        if any(leaks(claim.rule, indexed[key]["text"]) for claim in claims)
+    }
 
 
-def _rule_leaks(rule, restricted):
-    return bool(
-        validate_public_content(
-            _rule_public_dump(rule, restricted=restricted), restricted_identifiers=restricted
-        )
-    )
+def _isolation_check(restricted):
+    """Wave E permits grounded identifiers, without transferring support between sources."""
+
+    def fold(text):
+        return unicodedata.normalize("NFKC", text).casefold()
+
+    names = {fold(item) for item in restricted if item}
+    simple = {name for name in names if re.fullmatch("[a-z0-9_]+", name)}
+    other = names - simple
+
+    @lru_cache(maxsize=512)
+    def public_names(public, assertion):
+        if validate_public_content(public):
+            return None
+        used = set()
+        if names:
+            text = fold("\n".join(public))
+            used.update(simple.intersection(re.findall("[a-z0-9_]+", text)))
+            used.update(name for name in other if _identifier_present(name, text))
+        # A split can be interrupted before its siblings contribute restrictions.
+        # An aggregate quoted as prose still needs support in its own source.
+        if (visible := aggregate_in_prose(assertion)) is not None:
+            used.update(
+                fold(name) for name in _physical_evidence_fragments(visible, for_filter=False)
+            )
+        return used
+
+    def leaks(rule, source):
+        # Cache only source-independent work. Evidence ownership is always checked per source.
+        used = public_names(tuple(_strings(_rule_public_dump(rule))), rule.assertion)
+        if used is None:
+            return True
+        if not used:
+            return False
+        original = fold(source or "")
+        return any(not _identifier_present(name, original) for name in used)
+
+    return leaks
 
 
-def _rule_public_dump(rule, *, restricted=()):
+def _rule_public_dump(rule):
     private = {"statement_type"}
-    if (
-        rule.display_label
-        and rule.display_label.strip()
-        and not validate_public_content(rule.display_label, restricted_identifiers=restricted)
-    ):
+    if rule.display_label and rule.display_label.strip():
         private.add("target")
-    if rule.statement_type == "formula":
-        private.update(("formula", "assertion"))
     return rule.model_dump(exclude=private)
 
 
@@ -1962,7 +1888,9 @@ def _audit(
     return decision
 
 
-def collect_restricted_from_links(links, *, source_text: str | None = None) -> set[str]:
+def collect_restricted_from_links(
+    links, *, source_text: str | None = None, formula_ids=_physical_formula_identifiers
+) -> set[str]:
     from .evidence_identity import parse_statement
 
     restricted = set()
@@ -1970,9 +1898,7 @@ def collect_restricted_from_links(links, *, source_text: str | None = None) -> s
         for raw in link.get("physical_evidence", ()):
             item = PhysicalEvidenceItem.model_validate(raw)
             for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
-                restricted.update(
-                    part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
-                )
+                restricted.update(_identifier_parts(value))
             restricted.update(physical_identifiers(item))
         raw_rule = link.get("rule")
         if isinstance(raw_rule, dict) and raw_rule.get("statement_type") == "formula":
@@ -1981,40 +1907,40 @@ def collect_restricted_from_links(links, *, source_text: str | None = None) -> s
             except (TypeError, ValueError):
                 parsed = None
             if parsed is not None:
-                restricted.update(
-                    _physical_formula_identifiers(parsed.formula, source_text=source_text)
-                )
+                restricted.update(formula_ids(parsed.formula, source_text=source_text))
     return restricted
 
 
-def collect_restricted_identifiers(metadata, *, source_texts: dict[str, str] | None = None):
+def collect_restricted_identifiers(
+    metadata, *, source_texts: dict[str, str] | None = None, rules=None
+):
+    parse_identifiers = lru_cache(maxsize=512)(expression_identifiers)
+    formula_ids = partial(_physical_formula_identifiers, parse_identifiers=parse_identifiers)
     restricted = set()
     for key, links in (metadata or {}).items():
         source_text = source_texts.get(key, "") if source_texts is not None else None
-        restricted.update(collect_restricted_from_links(links.values(), source_text=source_text))
-    return restricted
-
-
-def check_run_public_isolation(rules, metadata, *, extra_restricted=(), source_texts=None):
-    restricted = collect_restricted_identifiers(metadata, source_texts=source_texts) | set(
-        extra_restricted or ()
-    )
+        restricted.update(
+            collect_restricted_from_links(
+                links.values(), source_text=source_text, formula_ids=formula_ids
+            )
+        )
     for key, values in (rules or {}).items():
         source_text = source_texts.get(key, "") if source_texts is not None else None
         for rule in values:
             if rule.statement_type == "formula":
-                restricted.update(
-                    _physical_formula_identifiers(rule.formula, source_text=source_text)
-                )
-    if not restricted:
-        return {}
-    leaks = {}
-    for key, values in rules.items():
-        for rule in values:
-            if _rule_leaks(rule, restricted):
-                leaks[key] = "核验未通过 · PHYSICAL_LEAK"
-                break
-    return leaks
+                restricted.update(formula_ids(rule.formula, source_text=source_text))
+    return restricted
+
+
+def check_run_public_isolation(rules, metadata, *, extra_restricted=(), source_texts=None):
+    restricted = collect_restricted_identifiers(metadata, source_texts=source_texts, rules=rules)
+    restricted.update(extra_restricted or ())
+    leaks = _isolation_check(restricted)
+    return {
+        key: "核验未通过 · PHYSICAL_LEAK"
+        for key, values in (rules or {}).items()
+        if any(leaks(rule, (source_texts or {}).get(key)) for rule in values)
+    }
 
 
 def _merge_extract_batches(parts: list[BatchSemanticExtractV2]) -> BatchSemanticExtractV2:
@@ -2067,9 +1993,7 @@ def _batch_restricted(
     restricted = set()
     for item in batch.physical_evidence:
         for value in (*item.source_tables, *item.grain_columns, *item.dimensions):
-            restricted.update(
-                part.strip("`\"' ") for part in value.split(".") if part.strip("`\"' ")
-            )
+            restricted.update(_identifier_parts(value))
         restricted.update(physical_identifiers(item))
     for group in legacy._GROUPS:
         for claim in getattr(batch, group):
@@ -2184,7 +2108,7 @@ def _primary_tree(
     leak_reason = "核验未通过 · PHYSICAL_LEAK"
 
     def attribute(part):
-        leaking = _public_leaks_by_source(part, restricted)
+        leaking = _public_leaks_by_source(part, restricted, indexed)
         issues.update(dict.fromkeys(leaking, leak_reason))
         return leaking
 
@@ -2381,9 +2305,11 @@ def extract(
     if extra_restricted is not None:
         extra_restricted.update(batch_restricted)
     if batch_restricted and verified:
+        leaks = _isolation_check(batch_restricted)
+        texts = {source["id"]: source["text"] for source in packed.sources}
         for key in list(verified):
             for rule in verified[key]:
-                if _rule_leaks(rule, batch_restricted):
+                if leaks(rule, texts[key]):
                     verified.pop(key, None)
                     metadata.pop(key, None)
                     issues[key] = "核验未通过 · PHYSICAL_LEAK"

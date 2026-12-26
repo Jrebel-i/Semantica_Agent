@@ -1,6 +1,7 @@
 """Reverse dependencies and batch impact at logical-field granularity."""
 
 from copy import deepcopy
+from itertools import product
 
 import pytest
 import yaml
@@ -119,8 +120,16 @@ def test_function_named_field_and_excluded_dimensions_are_tracked(baseline):
 
     items = build_assets({k: v.structured_doc for k, v in baseline.items()})
     metric = items["metric:air__refund_ticket_cnt"]
-    metric.payload["expression"]["sql"] = "SUM(count)"
     metric.payload["unsupported_dimensions"] = ["concept:air__carrier_code"]
-    index_dependencies(items)
-    assert "field:air.sales.count" in metric.sources
-    assert metric.ref in items["concept:air__carrier_code"].reverse_refs
+    for function, field, template in product(
+        ("SUM", "COUNT", "AVG", "MIN", "MAX"),
+        ("count", "avg", "min", "sum", "max"),
+        ("{}", "COALESCE({}, 0)", "IF(os_type = 'not_a_column', {}, 0)"),
+    ):
+        metric.payload["expression"]["sql"] = f"{function}({template.format(field)})"
+        index_dependencies(items)
+        fields = {f"field:air.sales.{field}", "field:air.sales.day_num"}
+        if template.startswith("IF"):
+            fields.add("field:air.sales.os_type")
+        assert {s for s in metric.sources if s.startswith("field:")} == fields
+        assert metric.ref in items["concept:air__carrier_code"].reverse_refs

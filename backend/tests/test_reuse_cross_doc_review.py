@@ -62,6 +62,7 @@ def test_linked_rule_and_cross_file_dependencies_rechecked_before_approval(wareh
     release = baseline(warehouse, "coldstart")
     item = synthesize(warehouse, scanned(warehouse, "coldstart", monkeypatch))
     path = ROOT + "/items/" + item["proposal_id"]
+    before = ok(client.get(path))
     files = {
         f["file_path"]: dict(
             file_path=f["file_path"], operation="update", structured_doc=f["structured_doc"]
@@ -69,18 +70,24 @@ def test_linked_rule_and_cross_file_dependencies_rechecked_before_approval(wareh
         for f in item["files"]
     }
     mapping = files[MAPPING]["structured_doc"]
-    mapping["semantic_model_ref"]["name"] = "removed_model"
 
-    def patch():
+    def patch(order):
         return client.patch(
             path + "/draft",
-            json=dict(expected_revision=item["current_revision"], files=list(files.values())),
+            json=dict(expected_revision=item["current_revision"], files=[files[k] for k in order]),
         )
 
-    assert patch().status_code == 422
+    # #131. Changing file order must not hide a missing model or consume a revision.
+    for missing in ("z", "removed_model", "z" * 63):
+        mapping["semantic_model_ref"]["name"] = missing
+        for order in (files, reversed(files)):
+            assert patch(order).status_code == 422
+            after = ok(client.get(path))
+            for key in ("current_revision", "files", "decisions"):
+                assert after[key] == before[key]
     mapping["semantic_model_ref"]["name"] = files[MODEL]["structured_doc"]["name"]
     files[ONTOLOGY]["structured_doc"]["annotations"]["semantica"]["rules"][0]["scope"] = "任意范围"
-    edited = ok(patch())
+    edited = ok(patch(files))
     denied = client.post(path + "/decide", json=decision(edited))
     assert denied.status_code == 409 and denied.json()["code"] == "SYNTHESIS_UNRESOLVED"
     assert not ok(client.get(path))["decisions"]
@@ -176,6 +183,23 @@ def test_alignment_continues_twice_without_rebilling_completed_batches(warehouse
     scope = dict(
         mode="selected", target="有效订单", proposal_id=prior["proposal_id"], expected_revision=2
     )
+    # The reference here has a real scan receipt, so a stale revision is the only defect.
+    for revision in (1, 3):
+        response = client.post(TASKS + "/preview", json=dict(scope, expected_revision=revision))
+        assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
+    with factory() as db:
+        from semantica_agent.core.errors import AppError
+        from semantica_agent.modules.distillation.alignment import Target, _check_inputs
+        from semantica_agent.modules.projects.models import Project
+
+        target = db.scalars(select(Target).filter_by(proposal_id=prior["proposal_id"])).one()
+        project = db.get(Project, target.project_id)
+        db.expunge(project)
+        assert _check_inputs(db, project, target.inputs).batch_id == target.inputs["b_version"]
+        project.project_type = "knowledge_only"
+        with pytest.raises(AppError) as wrong_type:
+            _check_inputs(db, project, target.inputs)
+        assert wrong_type.value.code == "ALIGNMENT_STALE"
     preview = ok(client.post(TASKS + "/preview", json=scope))
     task = ok(
         client.post(
@@ -197,6 +221,11 @@ def test_alignment_continues_twice_without_rebilling_completed_batches(warehouse
         (run,) = page["runs"]
         assert run["usage"]["batches"] == run["coverage"]["verified"] == count, run
         assert run["usage"]["requests"] == len(model.requests) == count * 2
+        sent = {(role, s["id"]) for role, body in model.requests for s in body["sources"]}
+        verified = {
+            i["fingerprint"] for i in page["items"] if i["status"] in {"VERIFIED", "MERGED"}
+        }
+        assert len(sent) == 2 * count and {source for _, source in sent} == verified
         assert ok(client.get(path))["files"] == prior["files"]
         if count < 13:
             assert run["phase"] == "blocked" and "续扫" in run["blocker"]

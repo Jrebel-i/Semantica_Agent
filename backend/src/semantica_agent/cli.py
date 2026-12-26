@@ -1,25 +1,34 @@
 """CLI entry points for database migration, admin initialization, worker, and API server."""
 
 import argparse
-import logging
 import os
 import sys
 
-import uvicorn
 
-from semantica_agent.app import create_app
-from semantica_agent.config import get_settings
-from semantica_agent.db.engine import create_db_engine
-from semantica_agent.db.migrate import run_migrations
-from semantica_agent.modules.iam.usecases import bootstrap_admin_user, ensure_builtin_roles
-from semantica_agent.modules.system.usecases import ensure_bootstrap_state
+def _settings():
+    import logging
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from semantica_agent.config import get_settings
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    return get_settings()
+
+
+def create_app(settings=None):
+    """Keep the server factory replaceable without importing web routes for other commands."""
+    from semantica_agent.app import create_app as factory
+
+    return factory(settings)
 
 
 def migrate_main() -> None:
     """Run Alembic migrations to the unique head and seed built-in roles without default users."""
-    settings = get_settings()
+    from semantica_agent.db.engine import create_db_engine
+    from semantica_agent.db.migrate import run_migrations
+    from semantica_agent.modules.iam.usecases import ensure_builtin_roles
+    from semantica_agent.modules.system.usecases import ensure_bootstrap_state
+
+    settings = _settings()
     head = run_migrations(settings.database_url, migrations_dir=settings.migrations_dir)
     engine = create_db_engine(settings.database_url)
     try:
@@ -60,8 +69,10 @@ def init_admin_main() -> None:
         )
         sys.exit(2)
 
-    settings = get_settings()
-    engine = create_db_engine(settings.database_url)
+    from semantica_agent.db.engine import create_db_engine
+    from semantica_agent.modules.iam.usecases import bootstrap_admin_user
+
+    engine = create_db_engine(_settings().database_url)
     try:
         result = bootstrap_admin_user(
             engine,
@@ -77,7 +88,9 @@ def init_admin_main() -> None:
 
 def serve_main() -> None:
     """Start the FastAPI server using validated Settings."""
-    settings = get_settings()
+    import uvicorn
+
+    settings = _settings()
     app = create_app(settings)
 
     async def serve(scope, receive, send):
@@ -97,6 +110,4 @@ def worker_main() -> None:
     """Start the Celery worker process using the shared codebase and Redis broker."""
     from semantica_agent.modules.jobs.celery_app import create_celery_app
 
-    settings = get_settings()
-    celery_app = create_celery_app(settings)
-    celery_app.worker_main(argv=["worker", "--loglevel=INFO"])
+    create_celery_app(_settings()).worker_main(argv=["worker", "--loglevel=INFO"])

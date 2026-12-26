@@ -1,16 +1,13 @@
 import {
   AlertTriangle,
-  CheckCircle2,
   Eye,
   FileCode2,
   FolderArchive,
-  Pencil,
   Plus,
-  Trash2,
   Upload,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { RequestGenerationGuard } from '../lib/apiClient';
+import { reportUnauthorized, RequestGenerationGuard } from '../lib/apiClient';
 import {
   createPersonalSkill,
   deletePersonalSkill,
@@ -21,10 +18,12 @@ import {
   type SkillFileEntryModel,
   type SkillUploadPreviewData,
 } from '../lib/workspaceApi';
+import { FormActions, FormError, TextField } from './ui/FormControls';
 import { useChatSessions } from './ChatSessions';
 import { useUnsavedChanges } from './UnsavedChanges';
+import { PersonalDeleteDialog, PersonalItemActions } from './PersonalDeleteDialog';
 import { AccessibleModal } from './AccessibleModal';
-import { RequestStateView } from './RequestStateView';
+import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
 type PendingImport = {
   name: string;
@@ -59,14 +58,7 @@ description: 自定义问数分析辅助技能。
 
 export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkillsPanelProps) {
   const [skills, setSkills] = useState<PersonalSkillItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const [banner, setBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   // Create Modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -133,17 +125,10 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       return;
     }
     setLoading(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data || !Array.isArray(res.data.items)) {
-      setLoadError({
-        code: res.code || 'SKILL_LOAD_FAILED',
-        message: res.message || '无法加载个人技能列表',
-        requestId: res.requestId,
-        isForbidden: res.kind === 'forbidden',
-      });
+      setLoadError({ ...toErrorState(res), code: res.code || 'SKILL_LOAD_FAILED',
+        message: res.message || '无法加载个人技能列表' });
       return;
     }
     setSkills(res.data.items);
@@ -158,10 +143,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
 
   const handleToggleEnabled = async (skill: PersonalSkillItem) => {
     const res = await updatePersonalSkill(skill.skill_id, { enabled: !skill.enabled });
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data) {
       setBanner({ kind: 'error', text: `${res.code}: ${res.message}` });
       return;
@@ -173,57 +155,36 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
     });
   };
 
-  const handleCreateSubmit = async (e: FormEvent) => {
+  const saveSkill = async (e: FormEvent, target: PersonalSkillItem | 'create' | null) => {
     e.preventDefault();
+    if (target === null) return;
+    const creating = target === 'create';
+    const setError = creating ? setCreateError : setEditError;
     setSubmitting(true);
-    setCreateError(null);
-    const res = await createPersonalSkill({
-      name: createName,
-      description: createDesc,
-      content: createContent,
-      enabled: true,
-    });
+    setError(null);
+    const res = !creating
+      ? await updatePersonalSkill(target.skill_id, { description: editDesc, content: editContent })
+      : await createPersonalSkill({
+          name: createName,
+          description: createDesc,
+          content: createContent,
+          enabled: true,
+        });
     setSubmitting(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data) {
-      setCreateError(`${res.code}: ${res.message}`);
+      setError(`${res.code}: ${res.message}`);
       return;
     }
-    setCreateOpen(false);
-    setCreateName('');
-    setCreateDesc('');
-    setBanner({ kind: 'ok', text: `已新建个人技能「${res.data.name}」（v${res.data.version}）。` });
-    await loadSkills();
-  };
-
-  const handleEditSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editTarget) {
-      return;
+    if (!creating) {
+      setEditTarget(null);
+      setBanner({ kind: 'ok', text: `已更新技能「${res.data.name}」至 v${res.data.version}。` });
+    } else {
+      setCreateOpen(false);
+      setCreateName('');
+      setCreateDesc('');
+      setBanner({ kind: 'ok', text: `已新建个人技能「${res.data.name}」（v${res.data.version}）。` });
     }
-    setSubmitting(true);
-    setEditError(null);
-    const res = await updatePersonalSkill(editTarget.skill_id, {
-      description: editDesc,
-      content: editContent,
-    });
-    setSubmitting(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setEditError(`${res.code}: ${res.message}`);
-      return;
-    }
-    setEditTarget(null);
-    setBanner({
-      kind: 'ok',
-      text: `已更新技能「${res.data.name}」至 v${res.data.version}。`,
-    });
     await loadSkills();
   };
 
@@ -242,10 +203,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       previewOnly: true,
     });
     setSubmitting(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok || !res.data?.preview) {
       setUploadError(`无法预览，请检查文件格式和大小。请求号 ${res.requestId ?? '未知'}`);
       return;
@@ -301,10 +259,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       enabled: true,
     });
     setSubmitting(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (res.aborted) return;
     if (res.ok && res.data?.mode === 'saved' && res.data.skill && matchesImport(res.data.skill, pending)) {
       finishImport(res.data.skill);
@@ -329,10 +284,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
     setSubmitting(true);
     const res = await deletePersonalSkill(deleteTarget.skill_id);
     setSubmitting(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (reportUnauthorized(res, onUnauthorized)) return;
     if (!res.ok) {
       setBanner({ kind: 'error', text: `${res.code}: ${res.message}` });
       setDeleteTarget(null);
@@ -343,6 +295,58 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
     setBanner({ kind: 'ok', text: `已删除个人技能「${deletedName}」。` });
     await loadSkills();
   };
+
+  function renderSkillEditor(kind: 'create' | 'edit') {
+    const creating = kind === 'create';
+    const id = `skill-${kind}`;
+    const cancel = creating ? cancelCreate : cancelEdit;
+    const setContent = creating ? setCreateContent : setEditContent;
+    const description = (
+      <TextField
+        id={`${id}-desc`} data-testid={`input-${id}-desc`} label="简介说明" size="medium"
+        value={creating ? createDesc : editDesc} onValue={creating ? setCreateDesc : setEditDesc}
+        placeholder={creating ? '简要说明适用场景' : undefined}
+      />
+    );
+    return (
+      <AccessibleModal
+        open={creating ? createOpen : editTarget !== null}
+        maxWidthClass="max-w-2xl"
+        title={creating ? '新建个人 Skill' : `编辑技能 · ${editTarget?.name ?? ''}`}
+        description={creating
+          ? '仅需填写技能名称与 SKILL.md 正文，重名时将拦截并保留已有技能。'
+          : '修改简介或 SKILL.md 内容，保存后递增版本号；未修改的附件文件自动保留。'}
+        onClose={cancel}
+      >
+        <form data-testid={`${id}-modal`} onSubmit={e => void saveSkill(e, creating ? 'create' : editTarget)}
+          className="space-y-3">
+          <FormError message={creating ? createError : editError} testId={creating ? 'skill-create-error' : undefined} strong />
+          {creating ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <TextField
+                id="skill-create-name" data-testid="input-skill-create-name" label="技能名称" size="medium" mono
+                required value={createName} onValue={setCreateName}
+                placeholder="例如 airline-refund-helper"
+              />
+              {description}
+            </div>
+          ) : description}
+          <div>
+            <label htmlFor={`${id}-content`} className="block text-[12px] font-medium">SKILL.md 正文</label>
+            <textarea
+              id={`${id}-content`} data-testid={`textarea-${id}-content`}
+              rows={creating ? 8 : 9} required value={creating ? createContent : editContent}
+              onChange={e => setContent(e.target.value)}
+              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
+            />
+          </div>
+          <FormActions submitId={`btn-submit-${kind}-skill`} onCancel={cancel} pending={submitting}>
+            {creating ? (submitting ? '创建中…' : '创建技能') : (submitting ? '保存中…' : '保存修改')}
+          </FormActions>
+        </form>
+      </AccessibleModal>
+    );
+  }
 
   const activePreviewFile: SkillFileEntryModel | null = previewSkill
     ? (previewSkill.files.find((f) => f.path === selectedPreviewPath) ?? previewSkill.files[0] ?? null)
@@ -400,33 +404,12 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
         </div>
       </div>
 
-      {banner && (
-        <div
-          data-testid="skills-action-banner"
-          role={banner.kind === 'error' ? 'alert' : 'status'}
-          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            banner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-          <span>{banner.text}</span>
-        </div>
-      )}
+      <ActionBanner banner={banner} testId="skills-action-banner" icon />
 
       {loading ? (
         <RequestStateView state={{ kind: 'loading', label: '正在加载个人技能列表…' }} />
       ) : loadError ? (
-        <RequestStateView
-          state={{
-            kind: loadError.isForbidden ? 'forbidden' : 'error',
-            code: loadError.code,
-            message: loadError.message,
-            requestId: loadError.requestId,
-            onRetry: () => void loadSkills(),
-          }}
-        />
+        <RequestStateView state={{ ...loadError, onRetry: () => void loadSkills() }} />
       ) : skills.length === 0 ? (
         <RequestStateView
           state={{
@@ -502,199 +485,24 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                   <span>预览目录</span>
                 </button>
 
-                <button
-                  type="button"
-                  data-testid={`btn-edit-skill-${skill.name}`}
-                  onClick={() => {
+                <PersonalItemActions
+                  id={`skill-${skill.name}`}
+                  edit={() => {
                     setEditTarget(skill);
                     setEditDesc(skill.description);
                     setEditContent(skill.skill_md_content);
                     setEditError(null);
                   }}
-                  className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                  <span>编辑</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid={`btn-delete-skill-${skill.name}`}
-                  onClick={() => setDeleteTarget(skill)}
-                  className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/30 px-2.5 py-1.5 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>删除</span>
-                </button>
+                  remove={() => setDeleteTarget(skill)}
+                />
               </div>
             </div>
           );})}
         </div>
       )}
 
-      {/* Create Skill Modal */}
-      <AccessibleModal
-        open={createOpen}
-        maxWidthClass="max-w-2xl"
-        title="新建个人 Skill"
-        description="仅需填写技能名称与 SKILL.md 正文，重名时将拦截并保留已有技能。"
-        onClose={cancelCreate}
-      >
-        <form
-          data-testid="skill-create-modal"
-          onSubmit={(e) => void handleCreateSubmit(e)}
-          className="space-y-3"
-        >
-          {createError && (
-            <div
-              role="alert"
-              data-testid="skill-create-error"
-              className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {createError}
-            </div>
-          )}
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label htmlFor="skill-create-name" className="block text-[12px] font-medium">
-                技能名称
-              </label>
-              <input
-                id="skill-create-name"
-                data-testid="input-skill-create-name"
-                type="text"
-                required
-                value={createName}
-                onChange={(e) => setCreateName(e.target.value)}
-                placeholder="例如 airline-refund-helper"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[13px]"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="skill-create-desc" className="block text-[12px] font-medium">
-                简介说明
-              </label>
-              <input
-                id="skill-create-desc"
-                data-testid="input-skill-create-desc"
-                type="text"
-                value={createDesc}
-                onChange={(e) => setCreateDesc(e.target.value)}
-                placeholder="简要说明适用场景"
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="skill-create-content" className="block text-[12px] font-medium">
-              SKILL.md 正文
-            </label>
-            <textarea
-              id="skill-create-content"
-              data-testid="textarea-skill-create-content"
-              rows={8}
-              required
-              value={createContent}
-              onChange={(e) => setCreateContent(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
-            />
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={cancelCreate}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              data-testid="btn-submit-create-skill"
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white"
-            >
-              {submitting ? '创建中…' : '创建技能'}
-            </button>
-          </div>
-        </form>
-      </AccessibleModal>
-
-      {/* Edit Skill Modal */}
-      <AccessibleModal
-        open={editTarget !== null}
-        maxWidthClass="max-w-2xl"
-        title={`编辑技能 · ${editTarget?.name ?? ''}`}
-        description="修改简介或 SKILL.md 内容，保存后递增版本号；未修改的附件文件自动保留。"
-        onClose={cancelEdit}
-      >
-        <form
-          data-testid="skill-edit-modal"
-          onSubmit={(e) => void handleEditSubmit(e)}
-          className="space-y-3"
-        >
-          {editError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {editError}
-            </div>
-          )}
-
-          <div>
-            <label htmlFor="skill-edit-desc" className="block text-[12px] font-medium">
-              简介说明
-            </label>
-            <input
-              id="skill-edit-desc"
-              data-testid="input-skill-edit-desc"
-              type="text"
-              value={editDesc}
-              onChange={(e) => setEditDesc(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="skill-edit-content" className="block text-[12px] font-medium">
-              SKILL.md 正文
-            </label>
-            <textarea
-              id="skill-edit-content"
-              data-testid="textarea-skill-edit-content"
-              rows={9}
-              required
-              value={editContent}
-              onChange={(e) => setEditContent(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
-            />
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={cancelEdit}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              data-testid="btn-submit-edit-skill"
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white"
-            >
-              {submitting ? '保存中…' : '保存修改'}
-            </button>
-          </div>
-        </form>
-      </AccessibleModal>
+      {renderSkillEditor('create')}
+      {renderSkillEditor('edit')}
 
       {/* Preview Directory & Files Modal */}
       <AccessibleModal
@@ -778,15 +586,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               {submitting ? '正在核对…' : '重新核对技能列表'}
             </button>
           </div>}
-          {uploadError && (
-            <div
-              role="alert"
-              data-testid="skill-upload-error"
-              className="rounded-xl border border-red-500/35 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {uploadError}
-            </div>
-          )}
+          <FormError message={uploadError} testId="skill-upload-error" strong />
 
           {uploadPreview && (
             <div
@@ -912,39 +712,15 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       </AccessibleModal>
 
       {/* Delete Impact Confirmation Modal */}
-      <AccessibleModal
+      <PersonalDeleteDialog kind="skill"
         open={deleteTarget !== null}
         title={`确认删除技能「${deleteTarget?.name ?? ''}」？`}
         description="取消将完整保留技能包；确认删除后新会话将无法再挂载此技能。"
-        onClose={() => !submitting && setDeleteTarget(null)}
+        submitting={submitting} cancel={() => setDeleteTarget(null)} confirm={handleConfirmDelete}
       >
-        <div data-testid="skill-delete-confirm-modal" className="space-y-4 text-[13px]">
-          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3">
-            影响说明：已启动的历史会话按轮次固定当时版本，新会话与下次构建将不再加载「
-            <span className="font-mono font-semibold">{deleteTarget?.name}</span>」。
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              data-testid="btn-cancel-delete-skill"
-              disabled={submitting}
-              onClick={() => setDeleteTarget(null)}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5"
-            >
-              取消保留
-            </button>
-            <button
-              type="button"
-              data-testid="btn-confirm-delete-skill"
-              disabled={submitting}
-              onClick={() => void handleConfirmDelete()}
-              className="rounded-[9px] bg-red-600 px-4 py-1.5 font-medium text-white"
-            >
-              {submitting ? '删除中…' : '确认删除'}
-            </button>
-          </div>
-        </div>
-      </AccessibleModal>
+        影响说明：已启动的历史会话按轮次固定当时版本，新会话与下次构建将不再加载「
+        <span className="font-mono font-semibold">{deleteTarget?.name}</span>」。
+      </PersonalDeleteDialog>
     </section>
   );
 }

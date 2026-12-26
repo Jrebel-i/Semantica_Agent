@@ -5,20 +5,21 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
-from math import ceil
+from itertools import batched
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import Engine, Row, func, or_, select, update
 
-from semantica_agent.core.envelope import PaginatedData
+from semantica_agent.core.envelope import PaginatedData, project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import database_session, read_snapshot
+from semantica_agent.db.search import literal_page
 from semantica_agent.modules.iam.authz import (
     PERMISSION_CATALOG,
     PermissionCatalogItem,
     check_grant_bounds,
+    managed_projects,
     require_permission,
 )
 from semantica_agent.modules.iam.models import IamRole, IamUser
@@ -27,10 +28,10 @@ from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
     _parse_permissions,
-    _record_audit,
     _utc_now,
     audit_membership,
-    lock_membership_writes,
+    lock_grant_actor,
+    record_actor_audit,
     revoke_user_sessions,
 )
 from semantica_agent.modules.projects.models import Project, ProjectMember
@@ -67,10 +68,7 @@ class CreateRoleInput(BaseModel):
     description: str = Field(default="", max_length=300)
     permissions: list[str] = Field(min_length=1)
 
-    @field_validator("id", mode="before")
-    @classmethod
-    def _clean_id(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _clean_id = field_validator("id", mode="before")(strip_text)
 
 
 class UpdateRoleInput(BaseModel):
@@ -122,27 +120,18 @@ class PermissionCheckData(BaseModel):
 
 
 def _validate_permissions(raw_permissions: list[str]) -> list[str]:
-    ordered: list[str] = []
     seen: set[str] = set()
     for code in raw_permissions:
         if code not in _VALID_PERMISSION_SET:
-            raise AppError(
-                status_code=422,
-                code="VALIDATION_ERROR",
-                message=f"Unknown permission code '{code}'",
-            )
-        if code not in seen:
-            seen.add(code)
-            ordered.append(code)
-    order_idx = {code: idx for idx, code in enumerate(ALL_PERMISSIONS)}
-    return sorted(ordered, key=lambda c: order_idx.get(c, 999))
+            raise AppError.invalid("VALIDATION_ERROR", f"Unknown permission code '{code}'")
+        seen.add(code)
+    return [code for code in ALL_PERMISSIONS if code in seen]
 
 
 def _serialize_role(role: IamRole) -> RoleItem:
-    return RoleItem(
-        role_id=role.role_id,
-        name=role.name,
-        description=role.description,
+    return project_row(
+        RoleItem,
+        role,
         permissions=_parse_permissions(role.permissions_json),
         is_builtin=bool(role.is_builtin),
         enabled=bool(role.enabled),
@@ -158,38 +147,32 @@ def _count_other_active_admins(
     role_override: tuple[str, list[str], bool] | None = None,
 ) -> int:
     """Count active users holding an enabled role with `admin:platform`."""
-    roles = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
-    admin_role_ids: set[str] = set()
-    for role_id, role in roles.items():
-        if role_override is not None and role_override[0] == role_id:
-            perms, enabled = role_override[1], role_override[2]
+    admin_role_ids = set()
+    for role in session.scalars(select(IamRole)):
+        if role_override and role_override[0] == role.role_id:
+            _, perms, enabled = role_override
         else:
-            perms, enabled = _parse_permissions(role.permissions_json), bool(role.enabled)
+            perms, enabled = _parse_permissions(role.permissions_json), role.enabled
         if enabled and "admin:platform" in perms:
-            admin_role_ids.add(role_id)
+            admin_role_ids.add(role.role_id)
 
-    if not admin_role_ids:
-        return 0
-    users = session.scalars(select(IamUser).where(IamUser.status == "active")).all()
-    count = 0
-    for u in users:
-        if exclude_user_id and u.user_id == exclude_user_id:
-            continue
-        if u.role_id in admin_role_ids:
-            count += 1
-    return count
+    count = (
+        select(func.count())
+        .select_from(IamUser)
+        .where(IamUser.status == "active", IamUser.role_id.in_(admin_role_ids))
+    )
+    if exclude_user_id:
+        count = count.where(IamUser.user_id != exclude_user_id)
+    return session.scalar(count)
 
 
 def list_roles(engine: Engine, *, actor: SessionData) -> RoleListData:
     """List built-in and custom roles alongside the canonical 9-permission catalog."""
     require_permission(actor, "iam:grant_users")
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        rows = list(
-            session.scalars(
-                select(IamRole).order_by(IamRole.is_builtin.desc(), IamRole.role_id.asc())
-            ).all()
-        )
+    with database_session(engine) as session:
+        rows = session.scalars(
+            select(IamRole).order_by(IamRole.is_builtin.desc(), IamRole.role_id)
+        ).all()
     return RoleListData(
         items=[_serialize_role(row) for row in rows],
         permission_catalog=list(PERMISSION_CATALOG),
@@ -207,21 +190,13 @@ def create_role(
     """Create a custom RBAC role (`admin:platform` only)."""
     require_permission(actor, "admin:platform")
     if not _ROLE_ID_PATTERN.fullmatch(payload.id):
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="Role id must match ^[a-z][a-z0-9_-]{1,47}$",
-        )
+        raise AppError.invalid("VALIDATION_ERROR", "Role id must match ^[a-z][a-z0-9_-]{1,47}$")
     permissions = _validate_permissions(payload.permissions)
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
+        actor = lock_grant_actor(session, actor, "admin:platform", now=now)
         if session.get(IamRole, payload.id) is not None:
-            raise AppError(
-                status_code=409,
-                code="CONFLICT",
-                message=f"Role '{payload.id}' already exists",
-            )
+            raise AppError.conflict("CONFLICT", f"Role '{payload.id}' already exists")
         role = IamRole(
             role_id=payload.id,
             name=payload.name.strip() or payload.id,
@@ -234,15 +209,13 @@ def create_role(
             updated_at=ts,
         )
         session.add(role)
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="role_created",
             outcome="success",
             request_id=request_id,
             now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             target_id=payload.id,
             reason_code=payload.id,
         )
@@ -262,20 +235,17 @@ def update_role(
     """Update role permissions or enabled flag while protecting built-in `admin` & last admin."""
     require_permission(actor, "admin:platform")
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        role = session.get(IamRole, role_id)
+    with database_session(engine) as session:
+        actor = lock_grant_actor(session, actor, "admin:platform", now=now)
+        role = session.get(IamRole, role_id, with_for_update=True)
         if role is None:
-            raise AppError(status_code=404, code="NOT_FOUND", message=f"Role '{role_id}' not found")
+            raise AppError.not_found("NOT_FOUND", f"Role '{role_id}' not found")
 
         if payload.expected_version is not None and payload.expected_version != role.version:
-            raise AppError(
-                status_code=409,
-                code="CONFLICT",
-                message=(
-                    f"Role '{role_id}' version conflict: expected {payload.expected_version}, "
-                    f"current is {role.version}"
-                ),
+            raise AppError.conflict(
+                "CONFLICT",
+                f"Role '{role_id}' version conflict: expected {payload.expected_version}, "
+                f"current is {role.version}",
                 data={"current_version": role.version, "role": _serialize_role(role).model_dump()},
             )
 
@@ -288,10 +258,9 @@ def update_role(
 
         if role_id == "admin":
             if "admin:platform" not in next_perms or not next_enabled:
-                raise AppError(
-                    status_code=409,
-                    code="IAM_LAST_ADMIN_PROTECTED",
-                    message="Built-in 'admin' role must remain enabled with 'admin:platform'",
+                raise AppError.conflict(
+                    "IAM_LAST_ADMIN_PROTECTED",
+                    "Built-in 'admin' role must remain enabled with 'admin:platform'",
                 )
 
         if (
@@ -301,12 +270,9 @@ def update_role(
             )
             == 0
         ):
-            raise AppError(
-                status_code=409,
-                code="IAM_LAST_ADMIN_PROTECTED",
-                message=(
-                    "Cannot disable or strip admin permissions from the last active platform admin"
-                ),
+            raise AppError.conflict(
+                "IAM_LAST_ADMIN_PROTECTED",
+                "Cannot disable or strip admin permissions from the last active platform admin",
             )
 
         if payload.name is not None and payload.name.strip():
@@ -317,20 +283,31 @@ def update_role(
         role.enabled = next_enabled
         role.version = int(role.version) + 1
         role.updated_at = ts
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="role_updated",
             outcome="success",
             request_id=request_id,
             now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             target_id=role_id,
             reason_code=role_id,
         )
         session.commit()
         return _serialize_role(role)
+
+
+_DIRECTORY = select(
+    IamUser.user_id,
+    IamUser.username,
+    IamUser.display_name,
+    IamUser.auth_method,
+    IamUser.status,
+    IamUser.role_id,
+    IamUser.dingtalk_corp_id,
+    IamUser.created_at,
+    IamUser.updated_at,
+).order_by(IamUser.created_at.desc(), IamUser.username)
 
 
 def list_users(
@@ -347,91 +324,69 @@ def list_users(
     """List paginated users with project/status filtering and non-admin scope isolation."""
     require_permission(actor, "iam:grant_users", project_id=project_id)
     is_platform_admin = "admin:platform" in actor.user.permissions
-    managed_project_ids = {
-        str(entry["project_id"])
-        for entry in actor.authorized_projects
-        if isinstance(entry.get("effective_permissions"), list)
-        and "iam:grant_users" in entry["effective_permissions"]
-    }
-
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            users = list(
-                session.scalars(
-                    select(IamUser).order_by(IamUser.created_at.desc(), IamUser.username.asc())
-                ).all()
-            )
-            roles = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
-            memberships = list(session.scalars(select(ProjectMember)).all())
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while querying users",
-        ) from exc
-
-    user_projects: dict[str, list[str]] = {}
-    for m in memberships:
-        user_projects.setdefault(m.user_id, []).append(m.project_id)
-    for pid_list in user_projects.values():
-        pid_list.sort()
-
-    filtered: list[IamUserItem] = []
-    q = search.strip().lower() if search and search.strip() else None
-    for u in users:
-        u_projects = user_projects.get(u.user_id, [])
-        if not is_platform_admin:
-            # Project managers with at least one grantable project may browse active/pending
-            # directory candidates plus existing members of their managed projects, while
-            # unrelated project memberships remain redacted via `visible_projects`.
-            if not managed_project_ids:
-                continue
-            if u.status not in {"active", "pending"} and not (
-                set(u_projects) & managed_project_ids
-            ):
-                continue
-        if status and u.status != status:
-            continue
-        if role_id and u.role_id != role_id:
-            continue
-        if project_id and project_id not in u_projects:
-            continue
-        if q and q not in u.username.lower() and q not in u.display_name.lower():
-            continue
-
-        role_obj = roles.get(u.role_id)
-        visible_projects = (
-            u_projects
-            if is_platform_admin
-            else [pid for pid in u_projects if pid in managed_project_ids]
-        )
-        filtered.append(
-            IamUserItem(
-                user_id=u.user_id,
-                username=u.username,
-                display_name=u.display_name,
-                auth_method=u.auth_method,
-                status=u.status,
-                role_id=u.role_id,
-                role_name=role_obj.name if role_obj else u.role_id,
-                dingtalk_corp_id=u.dingtalk_corp_id,
-                authorized_projects=visible_projects,
-                created_at_utc=_format_utc(u.created_at),
-                updated_at_utc=_format_utc(u.updated_at),
+    visible = None if is_platform_admin else managed_projects(actor)
+    if engine.dialect.name == "postgresql" and any(
+        item and "\0" in item for item in (status, role_id, project_id)
+    ):
+        return PaginatedData.page_of([], 0, page, page_size)
+    filters = []
+    members = select(ProjectMember.user_id)
+    if visible is not None:
+        if not visible:
+            return PaginatedData.page_of([], 0, page, page_size)
+        filters.append(
+            or_(
+                IamUser.status.in_(("active", "pending")),
+                IamUser.user_id.in_(members.where(ProjectMember.project_id.in_(visible))),
             )
         )
+    if project_id:
+        filters.append(IamUser.user_id.in_(members.where(ProjectMember.project_id == project_id)))
+    if status:
+        filters.append(IamUser.status == status)
+    if role_id:
+        filters.append(IamUser.role_id == role_id)
 
-    total = len(filtered)
-    total_pages = ceil(total / page_size) if total > 0 else 0
     start = (page - 1) * page_size
-    page_items = filtered[start : start + page_size]
-    return PaginatedData(
-        items=page_items,
-        page=page,
-        page_size=page_size,
-        total=total,
-        total_pages=total_pages,
+    q = (search or "").strip().lower()
+    ordered = _DIRECTORY.where(*filters)
+    with read_snapshot(engine, "Database dependency unavailable while querying users") as session:
+        total, query = literal_page(
+            session,
+            ordered,
+            IamUser.user_id,
+            start,
+            page_size,
+            q,
+            IamUser.username,
+            IamUser.display_name,
+        )
+        items = []
+        if start < total:
+            rows = session.execute(
+                query.add_columns(IamRole.name.label("role_name")).outerjoin(
+                    IamRole, IamRole.role_id == IamUser.role_id
+                )
+            ).all()
+            projects = {user.user_id: [] for user in rows}
+            memberships = select(ProjectMember.user_id, ProjectMember.project_id).where(
+                ProjectMember.user_id.in_(projects)
+            )
+            for uid, pid in session.execute(memberships):
+                if visible is None or pid in visible:
+                    projects[uid].append(pid)
+            items = [_user_item(u, u.role_name, sorted(projects[u.user_id])) for u in rows]
+    return PaginatedData.page_of(items, total, page, page_size)
+
+
+def _user_item(user: IamUser | Row, role_name: str | None, projects: list[str]) -> IamUserItem:
+    return project_row(
+        IamUserItem,
+        user,
+        role_name=role_name if role_name is not None else user.role_id,
+        authorized_projects=projects,
+        created_at_utc=_format_utc(user.created_at),
+        updated_at_utc=_format_utc(user.updated_at),
     )
 
 
@@ -445,37 +400,23 @@ def grant_user_access(
 ) -> IamUserItem:
     """Update a user's platform role, admission status, and authorized project scope."""
     ts = _utc_now(now)
-    is_platform_admin = "admin:platform" in actor.user.permissions
-    managed_project_ids = {
-        str(entry["project_id"])
-        for entry in actor.authorized_projects
-        if isinstance(entry.get("effective_permissions"), list)
-        and "iam:grant_users" in entry["effective_permissions"]
-    }
-
-    session_factory = create_session_factory(engine)
-    target_projects = sorted(set(payload.authorized_projects))
-    with session_factory() as session:
-        lock_membership_writes(session)
-        user = session.get(IamUser, payload.user_id)
+    require_permission(actor, "iam:grant_users")
+    target_projects = set(payload.authorized_projects)
+    with database_session(engine) as session:
+        actor = lock_grant_actor(session, actor, "iam:grant_users", now=now)
+        is_platform_admin = "admin:platform" in actor.user.permissions
+        managed_project_ids = managed_projects(actor)
+        user = session.get(IamUser, payload.user_id, with_for_update=True)
         if user is None:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"User '{payload.user_id}' not found",
-            )
+            raise AppError.not_found("NOT_FOUND", f"User '{payload.user_id}' not found")
         if user.status == "disabled" and not is_platform_admin:
-            raise AppError(
-                status_code=403,
-                code="IAM_PERMISSION_DENIED",
-                message="Only platform administrators can change revoked access",
+            raise AppError.forbidden(
+                "IAM_PERMISSION_DENIED", "Only platform administrators can change revoked access"
             )
         role = session.get(IamRole, payload.role_id)
         if role is None or not role.enabled:
-            raise AppError(
-                status_code=422,
-                code="VALIDATION_ERROR",
-                message=f"Target role '{payload.role_id}' not found or disabled",
+            raise AppError.invalid(
+                "VALIDATION_ERROR", f"Target role '{payload.role_id}' not found or disabled"
             )
         target_perms = _parse_permissions(role.permissions_json)
 
@@ -483,27 +424,25 @@ def grant_user_access(
             actor,
             target_user_id=user.user_id,
             target_role_permissions=target_perms,
-            target_project_ids=target_projects,
+            target_project_ids=sorted(target_projects),
         )
 
-        for pid in target_projects:
-            if session.get(Project, pid) is None:
-                raise AppError(
-                    status_code=422,
-                    code="VALIDATION_ERROR",
-                    message=f"Project '{pid}' does not exist",
+        for group in batched(sorted(target_projects), 512):
+            found = session.scalars(select(Project.project_id).where(Project.project_id.in_(group)))
+            missing = set(group).difference(found)
+            if missing:
+                raise AppError.invalid(
+                    "VALIDATION_ERROR", f"Project '{min(missing)}' does not exist"
                 )
 
-        # Both membership editors take lock_membership_writes before reading this set.
-        existing_members = list(
-            session.scalars(select(ProjectMember).where(ProjectMember.user_id == user.user_id))
-        )
-        existing_map = {m.project_id: m for m in existing_members}
-        visible_memberships = {
-            m.project_id: m.role_id
-            for m in existing_members
+        # Both editors hold lock_membership_writes. Leave unmanageable memberships untouched.
+        members = select(ProjectMember).where(ProjectMember.user_id == user.user_id)
+        existing_map = {
+            m.project_id: m
+            for m in session.scalars(members)
             if is_platform_admin or m.project_id in managed_project_ids
         }
+        visible_memberships = {pid: m.role_id for pid, m in existing_map.items()}
         if (
             payload.expected_memberships is not None
             and payload.expected_memberships != visible_memberships
@@ -512,11 +451,7 @@ def grant_user_access(
             or payload.expected_role_id is not None
             and payload.expected_role_id != user.role_id
         ):
-            raise AppError(
-                status_code=409,
-                code="GRANT_CONFLICT",
-                message="成员当前授权范围已变化，请刷新后重新确认",
-            )
+            raise AppError.conflict("GRANT_CONFLICT", "成员当前授权范围已变化，请刷新后重新确认")
 
         # Protect the last active platform administrator from being demoted or disabled.
         current_role = session.get(IamRole, user.role_id)
@@ -529,10 +464,9 @@ def grant_user_access(
         will_be_active_admin = payload.status == "active" and "admin:platform" in target_perms
         if was_active_admin and not will_be_active_admin:
             if _count_other_active_admins(session, exclude_user_id=user.user_id) == 0:
-                raise AppError(
-                    status_code=409,
-                    code="IAM_LAST_ADMIN_PROTECTED",
-                    message="Cannot demote or disable the last active platform administrator",
+                raise AppError.conflict(
+                    "IAM_LAST_ADMIN_PROTECTED",
+                    "Cannot demote or disable the last active platform administrator",
                 )
 
         # Also invalidate sessions left by interrupted revocations before this upgrade.
@@ -550,77 +484,52 @@ def grant_user_access(
         user.status = payload.status
         user.updated_at = ts
 
-        for pid in sorted(set(existing_map) | set(target_projects)):
-            if not is_platform_admin and pid not in managed_project_ids:
-                continue
-            previous = existing_map[pid].role_id if pid in existing_map else None
-            updated = (
-                role.role_id if pid in target_projects and payload.status == "active" else None
-            )
-            if previous != updated:
-                project = session.get(Project, pid, with_for_update=True)
-                project.members_version += 1
+        granted = target_projects if payload.status == "active" else set()
+        changes = []
+        for pid in sorted(existing_map.keys() | granted):
+            old = existing_map.get(pid)
+            previous = visible_memberships.get(pid)
+            updated = role.role_id if pid in granted else None
+            if updated != previous:
+                changes.append(pid)
                 audit_membership(
                     session, actor, request_id, ts, pid, user.user_id, previous, updated
                 )
-
-        for pid, member_row in existing_map.items():
-            if not is_platform_admin and pid not in managed_project_ids:
-                continue
-            if pid not in target_projects or payload.status in {"disabled", "pending"}:
-                session.delete(member_row)
-            else:
-                member_row.role_id = role.role_id
-                member_row.updated_at = ts
-
-        if payload.status not in {"disabled", "pending"}:
-            for pid in target_projects:
-                if pid not in existing_map:
-                    session.add(
-                        ProjectMember(
-                            project_id=pid,
-                            user_id=user.user_id,
-                            role_id=role.role_id,
-                            created_at=ts,
-                            updated_at=ts,
-                        )
+            if old is None:
+                session.add(
+                    ProjectMember(
+                        project_id=pid,
+                        user_id=user.user_id,
+                        role_id=role.role_id,
+                        created_at=ts,
+                        updated_at=ts,
                     )
+                )
+            elif updated is None:
+                session.delete(old)
+            else:
+                old.role_id = updated
+                old.updated_at = ts
+        for group in batched(changes, 512):
+            session.execute(
+                update(Project)
+                .where(Project.project_id.in_(group))
+                .values(members_version=Project.members_version + 1)
+            )
 
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="user_grant_updated",
             outcome="success",
             request_id=request_id,
             now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             target_id=user.user_id,
             reason_code=f"{user.user_id}:{role.role_id}:{payload.status}",
         )
         session.commit()
 
-        final_projects = sorted(
-            pid
-            for pid in session.scalars(
-                select(ProjectMember.project_id).where(ProjectMember.user_id == user.user_id)
-            ).all()
-            if is_platform_admin or pid in managed_project_ids
-        )
-
-    return IamUserItem(
-        user_id=user.user_id,
-        username=user.username,
-        display_name=user.display_name,
-        auth_method=user.auth_method,
-        status=user.status,
-        role_id=role.role_id,
-        role_name=role.name,
-        dingtalk_corp_id=user.dingtalk_corp_id,
-        authorized_projects=final_projects,
-        created_at_utc=_format_utc(user.created_at),
-        updated_at_utc=_format_utc(user.updated_at),
-    )
+    return _user_item(user, role.name, sorted(granted))
 
 
 def check_user_permission(

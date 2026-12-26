@@ -1,51 +1,40 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { projectFixture } from '../test/projectFixtures';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse, systemResponses } from '../test/httpFixtures';
 import { App } from '../App';
 import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
+import type { ZoneADocumentListItem, ZoneAFolderNode } from '../lib/documentsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
+const versionAndReady = systemResponses('0009_zone_a_documents');
+
+function markdownItem(doc: Pick<ZoneADocumentListItem,
+  'doc_id' | 'project_id' | 'folder_path' | 'filename' | 'title' | 'latest_version_id' | 'updated_at_utc'
+> & Partial<ZoneADocumentListItem>) {
+  return {
+    doc_id: doc.doc_id, project_id: doc.project_id, folder_path: doc.folder_path,
+    filename: doc.filename, title: doc.title, file_format: 'markdown',
+    latest_version_id: doc.latest_version_id, latest_version_number: doc.latest_version_number ?? 1,
+    published_version_id: doc.published_version_id ?? null, migration_status: doc.migration_status ?? 'pending',
+    is_deprecated: false, is_frozen: false, latest_task_id: doc.latest_task_id ?? null,
+    updated_at_utc: doc.updated_at_utc,
+  };
 }
 
-function versionAndReady(url: string) {
-  if (url.includes('/api/v1/system/version')) {
-    return jsonResponse({
-      code: 'OK',
-      message: 'success',
-      request_id: 'req_ver',
-      data: {
-        app_version: '0.1.0',
-        git_sha: 'abc1234',
-        build_id: '0.1.0+abc1234',
-        migration_head: '0009_zone_a_documents',
-        web_build: null,
-        build_aligned: true,
-        alignment_status: 'aligned',
-        alignment_reason: 'ok',
-        server_time_utc: '2026-12-14T00:00:00Z',
-      },
-    });
+function folder(path: string, doc_count: number, matching_count = doc_count, children: ZoneAFolderNode[] = []): ZoneAFolderNode {
+  return { path, name: path.split('/').at(-1)!, doc_count, matching_count, children };
+}
+
+function folderBranch(path: string, count: number) {
+  const segments = path.split('/');
+  let children: ZoneAFolderNode[] = [];
+  for (let depth = segments.length; depth > 0; depth--) {
+    children = [folder(segments.slice(0, depth).join('/'), count, count, children)];
   }
-  return jsonResponse({
-    code: 'OK',
-    message: 'ready',
-    request_id: 'req_ready',
-    data: {
-      status: 'ready',
-      ready: true,
-      checks: { database: 'ok', migrations: 'ok' },
-      migration_head: '0009_zone_a_documents',
-      expected_migration_head: '0009_zone_a_documents',
-      detail: 'ready',
-      checked_at_utc: '2026-12-14T00:00:00Z',
-    },
-  });
+  return children[0];
 }
 
 describe('Zone A Documents multi-folder tree, search, upload, version reader, and switch reset', () => {
@@ -58,6 +47,65 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     vi.unstubAllGlobals();
   });
 
+  const versions = [null, 'ver_1', 'ver_2', 'ver_3'];
+  it.each(versions.flatMap(synced => versions.map(effective => ({ synced, effective }))))(
+    'separates latest, synced $synced and effective $effective document versions',
+    async ({ synced, effective }) => {
+      const project = { project_id: 'kb', name: '业务', status: 'active', type: 'knowledge_only' } as ProjectItem;
+      const doc = { project_id: 'kb', doc_id: 'd', folder_path: '', filename: '订单.md', migration_status: 'pending',
+        latest_version_number: 3, published_version_id: synced, effective_version_id: effective };
+      const history = [3, 2, 1].map(n => ({
+        version_id: 'ver_' + n, version_number: n, migration_status: 'pending', content_sha256: String(n).repeat(64),
+      }));
+      vi.stubGlobal('fetch', async (url: string) => jsonResponse({ code: 'OK', data: url.includes('/tree?')
+        ? { project_id: 'kb', folders: [], items: [doc], status_counts: { all: 1 } }
+        : { ...doc, active_version: history[0], versions: history, sections: [], mentions: [], verification_diffs: [],
+          lines: [{ line_no: 1, text: '第三版正文' }] },
+      }));
+      render(<ZoneADocumentsPanel project={project} />);
+      expect(await screen.findByText('第三版正文')).toBeVisible();
+      expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent(
+        `最近同步：${synced ?? '尚未同步'} · 当前生效：${effective ?? '暂无发布信息'}`,
+      );
+    },
+  );
+
+  it('keeps the selected version and its highlighted lines while searching other documents', async () => {
+    const count = 12;
+    const project = { project_id: 'kb', name: '业务', status: 'active', type: 'knowledge_only' } as ProjectItem;
+    const doc = { project_id: 'kb', doc_id: 'd', folder_path: '', filename: '订单.md', migration_status: 'pending' };
+    const version = { version_id: 'v', version_number: 1, content_sha256: 'hash', migration_status: 'pending' };
+    const lines = Array.from({ length: count }, (_, i) => ({
+      line_no: i + 1, text: i % 15 ? '订单 ' + i + ' 必须**已出票**且 *非测试*，见 [审批说明](#approval)。' : '## 出票规范',
+    }));
+    const searches: string[] = [];
+    let reads = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      const ok = (data: unknown) => okResponse('r', data, 'ok');
+      if (url.includes('/tree?')) {
+        searches.push(new URL(url, 'https://local.test').searchParams.get('search') ?? '');
+        return ok({ project_id: 'kb', folders: [], items: [doc], status_counts: { all: 1 }, total_pages: 1 });
+      }
+      reads++;
+      return ok({ ...doc, active_version: version, versions: [version], sections: [], lines,
+        highlighted_range: { start_line: 2, end_line: 3 }, mentions: [], verification_diffs: [] });
+    });
+    render(<ZoneADocumentsPanel project={project} />);
+    const input = screen.getByTestId('zone-a-search-input');
+    const article = await screen.findByTestId('zone-a-markdown-article');
+    for (let i = 0; i < 12; i++) {
+      const value = '订单' + i;
+      await act(async () => { fireEvent.change(input, { target: { value } }); });
+      expect(searches.at(-1)).toBe(value);
+      expect(input).toHaveValue(value);
+    }
+    expect(reads).toBe(1);
+    expect(article).toBeInTheDocument();
+    expect(article.querySelectorAll('[data-testid^="doc-line-"]')).toHaveLength(count);
+    expect(Array.from(article.querySelectorAll('[data-highlighted="true"]'), el => el.id || el.getAttribute('data-testid')))
+      .toEqual(['doc-line-2', 'doc-line-3']);
+  });
+
   it.each([720, 721])('opens only the first document above 720px and respects back at %i', async width => {
     vi.stubGlobal('innerWidth', width);
     const project = { project_id: 'kb', name: '业务', status: 'active', type: 'knowledge_only' } as ProjectItem;
@@ -65,7 +113,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     const version = { version_id: 'v', version_number: 1, content_sha256: 'hash', migration_status: 'pending' };
     const reads: string[] = [];
     vi.stubGlobal('fetch', async (url: string) => {
-      const ok = (data: unknown) => jsonResponse({code:'OK',message:'ok',request_id:'r',data});
+      const ok = (data: unknown) => okResponse('r', data, 'ok');
       if (url.includes('/tree?')) return ok({project_id:'kb',folders:[],items:[doc,{...doc,doc_id:'other',filename:'规则.md'}],status_counts:{all:2},total_pages:1});
       reads.push(url.split('/').at(-1)!);
       return ok({...doc,active_version:version,versions:[version],sections:[],lines:[{line_no:1,text:'订单范围'}],mentions:[],verification_diffs:[]});
@@ -93,7 +141,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     const doc={project_id:'kb',doc_id:'d',folder_path:'规则',filename:'订单.md',migration_status:'pending'};
     const version={version_id:'v',version_number:1,content_sha256:'hash',migration_status:'pending'};
     let finish!:(value:Response)=>void;
-    const ok=(data:unknown)=>jsonResponse({code:'OK',message:'ok',request_id:'r',data});
+    const ok=(data:unknown)=>okResponse('r', data, 'ok');
     vi.stubGlobal('fetch',async(url:string)=>{
       if(url.endsWith('/flags')) return new Promise<Response>(resolve=>{finish=resolve;});
       if(url.includes('/tree?')){
@@ -124,25 +172,10 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     let missing = false;
     let latestReturned = false;
     const ranges: string[] = [];
-    const kbProj: ProjectItem = {
-      storage_backend: 'postgresql',
-      project_id: 'proj_kb',
-      name: '纯知识甲',
-      description: '',
-      type: 'knowledge_only',
-      default_dialect: null,
-      git_repo_url: '',
-      dtb_pull_configured: false,
-      status: 'active',
-      provision_state: { postgresql: 'done' },
-      last_error: null,
-      git_head: null,
-      b_table_count: 0,
-      members_version: 1,
-      created_at_utc: '2026-12-14T00:00:00Z',
-      updated_at_utc: '2026-12-14T00:00:00Z',
-      archived_at_utc: null,
-    };
+    const kbProj = projectFixture({
+      project_id: 'proj_kb', name: '纯知识甲', type: 'knowledge_only', default_dialect: null,
+      last_error: null, git_head: null, archived_at_utc: null,
+    }, '2026-12-14T00:00:00Z');
     const dwProj: ProjectItem = {
       ...kbProj,
       project_id: 'proj_dw',
@@ -161,121 +194,55 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
         const method = (init?.method || 'GET').toUpperCase();
 
         if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_sess',
-              data: {
-                session_id: 'sess_docs',
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                user: {
-                  user_id: 'usr_maint',
-                  username: 'maint-1',
-                  display_name: '知识维护者',
-                  auth_method: 'password',
-                  status: 'active',
-                  role_id: 'admin',
-                  role_name: '平台管理员',
-                  permissions: ['ask:chat', 'personal:workspace', 'knowledge:assets', 'admin:platform'],
-                },
-                authorized_projects: [
-                  { project_id: 'proj_kb', name: '纯知识甲', effective_permissions: ['knowledge:assets', 'admin:platform'] },
-                  { project_id: 'proj_dw', name: '数仓乙', effective_permissions: ['knowledge:assets', 'admin:platform'] },
-                ],
-                credential_status: {
-                  litellm_sk_bound: false,
-                  litellm_sk_masked: null,
-                  litellm_base_url: null,
-                  dtb_dev_key_bound: false,
-                  dtb_dev_key_masked: null,
-                },
-              },
-            }),
-          );
+          return Promise.resolve(activeSessionResponse('req_sess', {
+            session_id: 'sess_docs',
+            user: {
+              user_id: 'usr_maint', username: 'maint-1', display_name: '知识维护者',
+              role_id: 'admin', role_name: '平台管理员',
+              permissions: ['ask:chat', 'personal:workspace', 'knowledge:assets', 'admin:platform'],
+            },
+            authorized_projects: [
+              { project_id: 'proj_kb', name: '纯知识甲', effective_permissions: ['knowledge:assets', 'admin:platform'] },
+              { project_id: 'proj_dw', name: '数仓乙', effective_permissions: ['knowledge:assets', 'admin:platform'] },
+            ],
+            credential_status: {
+              litellm_base_url: null,
+            },
+          }));
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_projs',
-              data: { items: [kbProj, dwProj], total: 2 },
-            }),
-          );
+          return Promise.resolve(okResponse('req_projs', { items: [kbProj, dwProj], total: 2 }));
         }
         if (url.includes('/api/v1/projects/proj_dw/warehouse-overview')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_wo',
-              data: {
-                project_id: 'proj_dw',
-                default_dialect: 'Doris',
-                storage_backend: 'postgresql',
-                dtb_pull_configured: false,
-                b_table_count: 0,
-                git_head: null,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_wo', {
+            project_id: 'proj_dw',
+            default_dialect: 'Doris',
+            storage_backend: 'postgresql',
+            dtb_pull_configured: false,
+            b_table_count: 0,
+            git_head: null,
+          }));
         }
         if (url.includes('/api/v1/knowledge/proj_kb/zone-a/tree')) {
           const parsed = new URL(url, 'http://localhost');
           const search = parsed.searchParams.get('search') || '';
           const folderFilter = parsed.searchParams.get('folder_path') || '';
           const baseItems = [
-            {
-              doc_id: 'doc_1',
-              project_id: 'proj_kb',
-              folder_path: 'air/rules',
-              filename: 'spec.md',
-              title: '出票规范',
-              file_format: 'markdown',
-              latest_version_id: 'ver_1',
-              latest_version_number: 1,
-              published_version_id: null,
-              migration_status: 'pending',
-              is_deprecated: false,
-              is_frozen: false,
-              latest_task_id: 'tsk_1',
-              updated_at_utc: '2026-12-14T00:00:00Z',
-            },
-            {
-              doc_id: 'doc_2',
-              project_id: 'proj_kb',
-              folder_path: 'air/archive',
-              filename: 'spec.md',
-              title: '历史归档规范',
-              file_format: 'markdown',
-              latest_version_id: 'ver_2',
-              latest_version_number: 1,
-              published_version_id: null,
-              migration_status: 'pending',
-              is_deprecated: false,
-              is_frozen: false,
-              latest_task_id: 'tsk_2',
-              updated_at_utc: '2026-12-14T00:00:00Z',
-            },
+            markdownItem({
+              doc_id: 'doc_1', project_id: 'proj_kb', folder_path: 'air/rules', filename: 'spec.md',
+              title: '出票规范', latest_version_id: 'ver_1', latest_task_id: 'tsk_1', updated_at_utc: '2026-12-14T00:00:00Z',
+            }),
+            markdownItem({
+              doc_id: 'doc_2', project_id: 'proj_kb', folder_path: 'air/archive', filename: 'spec.md',
+              title: '历史归档规范', latest_version_id: 'ver_2', latest_task_id: 'tsk_2', updated_at_utc: '2026-12-14T00:00:00Z',
+            }),
           ];
           if (uploadedDocCreated) {
-            baseItems.unshift({
-              doc_id: 'doc_new',
-              project_id: 'proj_kb',
-              folder_path: 'air/empty',
-              filename: 'new_guide.md',
-              title: '新导入指南',
-              file_format: 'markdown',
-              latest_version_id: 'ver_new_2',
-              latest_version_number: 2,
-              published_version_id: null,
-              migration_status: 'pending',
-              is_deprecated: false,
-              is_frozen: false,
-              latest_task_id: 'tsk_new',
+            baseItems.unshift(markdownItem({
+              doc_id: 'doc_new', project_id: 'proj_kb', folder_path: 'air/empty', filename: 'new_guide.md',
+              title: '新导入指南', latest_version_id: 'ver_new_2', latest_version_number: 2, latest_task_id: 'tsk_new',
               updated_at_utc: '2026-12-14T00:05:00Z',
-            });
+            }));
           }
           const filtered = baseItems.filter((item) => {
             if (folderFilter && item.folder_path !== folderFilter) {
@@ -286,114 +253,73 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
             }
             return true;
           });
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_tree_kb',
-              data: {
-                project_id: 'proj_kb',
-                project_type: 'knowledge_only',
-                folders: [
-                  {
-                    path: 'air',
-                    name: 'air',
-                    doc_count: baseItems.length,
-                    matching_count: filtered.length,
-                    children: [
-                      {
-                        path: 'air/rules',
-                        name: 'rules',
-                        doc_count: 1,
-                        matching_count: filtered.filter((i) => i.folder_path === 'air/rules').length,
-                        children: [],
-                      },
-                      {path:'air/empty',name:'empty',doc_count:uploadedDocCreated?1:0,matching_count:0,children:[]},
-                      {
-                        path: 'air/archive',
-                        name: 'archive',
-                        doc_count: 1,
-                        matching_count: filtered.filter((i) => i.folder_path === 'air/archive').length,
-                        children: [],
-                      },
-                    ],
-                  },
-                ],
-                status_counts: { all: baseItems.length, synced: 0, migrating: 0, verify_warning: 0, pending: baseItems.length, failed: 0 },
-                items: filtered,
-                page: 1,
-                page_size: 6,
-                total: filtered.length,
-                total_pages: 1,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_tree_kb', {
+            project_id: 'proj_kb',
+            project_type: 'knowledge_only',
+            folders: [folder('air', baseItems.length, filtered.length, [
+              folder('air/rules', 1, filtered.filter(i => i.folder_path === 'air/rules').length),
+              folder('air/empty', uploadedDocCreated ? 1 : 0, 0),
+              folder('air/archive', 1, filtered.filter(i => i.folder_path === 'air/archive').length),
+            ])],
+            status_counts: { all: baseItems.length, synced: 0, migrating: 0, verify_warning: 0, pending: baseItems.length, failed: 0 },
+            items: filtered,
+            page: 1,
+            page_size: 6,
+            total: filtered.length,
+            total_pages: 1,
+          }));
         }
         if (url.includes('/api/v1/knowledge/proj_dw/zone-a/tree')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_tree_dw',
-              data: {
-                project_id: 'proj_dw',
-                project_type: 'warehouse',
-                folders: [],
-                status_counts: { all: 0, synced: 0, migrating: 0, verify_warning: 0, pending: 0, failed: 0 },
-                items: [],
-                page: 1,
-                page_size: 6,
-                total: 0,
-                total_pages: 0,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_tree_dw', {
+            project_id: 'proj_dw',
+            project_type: 'warehouse',
+            folders: [],
+            status_counts: { all: 0, synced: 0, migrating: 0, verify_warning: 0, pending: 0, failed: 0 },
+            items: [],
+            page: 1,
+            page_size: 6,
+            total: 0,
+            total_pages: 0,
+          }));
         }
         if (url.includes('/api/v1/knowledge/proj_kb/zone-a/documents') && method === 'POST') {
           expect((init?.body as FormData).get('folder_path')).toBe('air/empty');
           uploadedDocCreated = true;
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'processed',
-              request_id: 'req_upload_ok',
-              data: {
-                project_id: 'proj_kb',
+          return Promise.resolve(okResponse('req_upload_ok', {
+            project_id: 'proj_kb',
+            folder_path: 'air/empty',
+            accepted_count: 1,
+            duplicate_count: 0,
+            failed_count: 1,
+            items: [
+              {
+                filename: 'new_guide.md',
                 folder_path: 'air/empty',
-                accepted_count: 1,
-                duplicate_count: 0,
-                failed_count: 1,
-                items: [
-                  {
-                    filename: 'new_guide.md',
-                    folder_path: 'air/empty',
-                    outcome: 'accepted',
-                    doc_id: 'doc_new',
-                    version_id: 'ver_new_2',
-                    version_number: 2,
-                    task_id: 'tsk_new',
-                    job_id: 'job_new',
-                    content_sha256: 'abc123',
-                    error_code: null,
-                    message: 'Imported version v2',
-                  },
-                  {
-                    filename: 'scanned.pdf',
-                    folder_path: 'air/empty',
-                    outcome: 'failed',
-                    doc_id: null,
-                    version_id: null,
-                    version_number: null,
-                    task_id: null,
-                    job_id: null,
-                    content_sha256: null,
-                    error_code: 'DOC_NO_READABLE_TEXT',
-                    message: 'PDF contains no readable text',
-                  },
-                ],
+                outcome: 'accepted',
+                doc_id: 'doc_new',
+                version_id: 'ver_new_2',
+                version_number: 2,
+                task_id: 'tsk_new',
+                job_id: 'job_new',
+                content_sha256: 'abc123',
+                error_code: null,
+                message: 'Imported version v2',
               },
-            }),
-          );
+              {
+                filename: 'scanned.pdf',
+                folder_path: 'air/empty',
+                outcome: 'failed',
+                doc_id: null,
+                version_id: null,
+                version_number: null,
+                task_id: null,
+                job_id: null,
+                content_sha256: null,
+                error_code: 'DOC_NO_READABLE_TEXT',
+                message: 'PDF contains no readable text',
+              },
+            ],
+          }, 'processed'));
         }
         if (url.includes('/api/v1/knowledge/proj_kb/zone-a/documents/doc_new')) {
           const isV1 = url.includes('version_id=ver_new_1') && !latestReturned;
@@ -402,66 +328,59 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
           }
           ranges.push(url.split('?')[1]);
           const sec1Highlighted = url.includes('section_id=sec_2');
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_doc_new',
-              data: {
-                doc_id: 'doc_new',
-                project_id: 'proj_kb',
-                folder_path: 'air/empty',
-                filename: 'new_guide.md',
-                title: isV1 ? '新导入指南 v1' : '新导入指南 v2',
+          return Promise.resolve(okResponse('req_doc_new', {
+            doc_id: 'doc_new',
+            project_id: 'proj_kb',
+            folder_path: 'air/empty',
+            filename: 'new_guide.md',
+            title: isV1 ? '新导入指南 v1' : '新导入指南 v2',
+            file_format: 'markdown',
+            is_deprecated: false,
+            is_frozen: false,
+            active_version: {
+              version_id: isV1 ? 'ver_new_1' : 'ver_new_2',
+              version_number: isV1 ? 1 : 2,
+              content_sha256: isV1 ? '1111aaaa' : '2222bbbb',
+              file_format: 'markdown',
+              file_size_bytes: 120,
+              parser_version: 'zone_a_parser_v1',
+              migration_status: 'pending',
+              created_at_utc: '2026-12-14T00:00:00Z',
+            },
+            versions: [
+              {
+                version_id: 'ver_new_2',
+                version_number: 2,
+                content_sha256: '2222bbbb',
                 file_format: 'markdown',
-                is_deprecated: false,
-                is_frozen: false,
-                active_version: {
-                  version_id: isV1 ? 'ver_new_1' : 'ver_new_2',
-                  version_number: isV1 ? 1 : 2,
-                  content_sha256: isV1 ? '1111aaaa' : '2222bbbb',
-                  file_format: 'markdown',
-                  file_size_bytes: 120,
-                  parser_version: 'zone_a_parser_v1',
-                  migration_status: 'pending',
-                  created_at_utc: '2026-12-14T00:00:00Z',
-                },
-                versions: [
-                  {
-                    version_id: 'ver_new_2',
-                    version_number: 2,
-                    content_sha256: '2222bbbb',
-                    file_format: 'markdown',
-                    file_size_bytes: 120,
-                    parser_version: 'zone_a_parser_v1',
-                    migration_status: 'pending',
-                    created_at_utc: '2026-12-14T00:05:00Z',
-                  },
-                  {
-                    version_id: 'ver_new_1',
-                    version_number: 1,
-                    content_sha256: '1111aaaa',
-                    file_format: 'markdown',
-                    file_size_bytes: 100,
-                    parser_version: 'zone_a_parser_v1',
-                    migration_status: 'synced',
-                    created_at_utc: '2026-12-14T00:00:00Z',
-                  },
-                ],
-                sections: [
-                  { section_id: 'sec_1', title: '概览', level: 1, start_line: 1, end_line: 1, page_number: null, paragraph_index: null, occurrence: 1 },
-                  { section_id: 'sec_2', title: '核心规则', level: 2, start_line: 2, end_line: 2, page_number: null, paragraph_index: null, occurrence: 1 },
-                ],
-                lines: [
-                  { line_no: 1, text: isV1 ? '# 新导入指南 v1' : '# 新导入指南 v2', section_id: 'sec_1', page_number: null, paragraph_index: null },
-                  { line_no: 2, text: '## 核心规则正文内容', section_id: 'sec_2', page_number: null, paragraph_index: null },
-                ],
-                mentions: [{ mention_id: 'men_1', normalized_term: '指南', start_line: 1, end_line: 2 }],
-                highlighted_range: sec1Highlighted ? { start_line: 2, end_line: 2, section_id: 'sec_2' } : null,
-                editable: false,
+                file_size_bytes: 120,
+                parser_version: 'zone_a_parser_v1',
+                migration_status: 'pending',
+                created_at_utc: '2026-12-14T00:05:00Z',
               },
-            }),
-          );
+              {
+                version_id: 'ver_new_1',
+                version_number: 1,
+                content_sha256: '1111aaaa',
+                file_format: 'markdown',
+                file_size_bytes: 100,
+                parser_version: 'zone_a_parser_v1',
+                migration_status: 'synced',
+                created_at_utc: '2026-12-14T00:00:00Z',
+              },
+            ],
+            sections: [
+              { section_id: 'sec_1', title: '概览', level: 1, start_line: 1, end_line: 1, page_number: null, paragraph_index: null, occurrence: 1 },
+              { section_id: 'sec_2', title: '核心规则', level: 2, start_line: 2, end_line: 2, page_number: null, paragraph_index: null, occurrence: 1 },
+            ],
+            lines: [
+              { line_no: 1, text: isV1 ? '# 新导入指南 v1' : '# 新导入指南 v2', section_id: 'sec_1', page_number: null, paragraph_index: null },
+              { line_no: 2, text: '## 核心规则正文内容', section_id: 'sec_2', page_number: null, paragraph_index: null },
+            ],
+            mentions: [{ mention_id: 'men_1', normalized_term: '指南', start_line: 1, end_line: 2 }],
+            highlighted_range: sec1Highlighted ? { start_line: 2, end_line: 2, section_id: 'sec_2' } : null,
+            editable: false,
+          }));
         }
         return Promise.resolve(versionAndReady(url));
       }),
@@ -589,38 +508,16 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     } as ProjectItem;
     const deepPath = 'business-scenarios/air/operating-analysis/profitability/order-profit-components';
     const deepDocs = [
-      {
-        doc_id: 'doc_ndc',
-        project_id: 'proj_big',
-        folder_path: deepPath,
-        filename: 'NDC航段奖励.md',
-        title: 'NDC航段奖励',
-        file_format: 'markdown',
-        latest_version_id: 'v_ndc',
-        latest_version_number: 1,
-        published_version_id: null,
-        migration_status: 'verify_warning',
-        is_deprecated: false,
-        is_frozen: false,
-        latest_task_id: null,
+      markdownItem({
+        doc_id: 'doc_ndc', project_id: 'proj_big', folder_path: deepPath, filename: 'NDC航段奖励.md',
+        title: 'NDC航段奖励', latest_version_id: 'v_ndc', migration_status: 'verify_warning',
         updated_at_utc: '2026-12-21T00:00:00Z',
-      },
-      {
-        doc_id: 'doc_vcc',
-        project_id: 'proj_big',
-        folder_path: deepPath,
-        filename: 'VCC后返.md',
-        title: 'VCC后返',
-        file_format: 'markdown',
-        latest_version_id: 'v_vcc',
-        latest_version_number: 1,
-        published_version_id: null,
-        migration_status: 'synced',
-        is_deprecated: false,
-        is_frozen: false,
-        latest_task_id: null,
+      }),
+      markdownItem({
+        doc_id: 'doc_vcc', project_id: 'proj_big', folder_path: deepPath, filename: 'VCC后返.md',
+        title: 'VCC后返', latest_version_id: 'v_vcc', migration_status: 'synced',
         updated_at_utc: '2026-12-21T00:00:00Z',
-      },
+      }),
     ];
     const metricPage1 = [
       {
@@ -642,86 +539,27 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
         migration_status: 'synced',
       },
     ];
-    const treeFolders = [
-      {
-        path: 'business-scenarios',
-        name: 'business-scenarios',
-        doc_count: 2,
-        matching_count: 2,
-        children: [
-          {
-            path: 'business-scenarios/air',
-            name: 'air',
-            doc_count: 2,
-            matching_count: 2,
-            children: [
-              {
-                path: 'business-scenarios/air/operating-analysis',
-                name: 'operating-analysis',
-                doc_count: 2,
-                matching_count: 2,
-                children: [
-                  {
-                    path: 'business-scenarios/air/operating-analysis/profitability',
-                    name: 'profitability',
-                    doc_count: 2,
-                    matching_count: 2,
-                    children: [
-                      {
-                        path: deepPath,
-                        name: 'order-profit-components',
-                        doc_count: 2,
-                        matching_count: 2,
-                        children: [],
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-      {
-        path: 'metric-semantics',
-        name: 'metric-semantics',
-        doc_count: 131,
-        matching_count: 131,
-        children: [],
-      },
-    ];
+    const treeFolders = [folderBranch(deepPath, 2), folder('metric-semantics', 131)];
 
     const treeQueries: string[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
       const url = String(input);
-      const ok = (data: unknown) => jsonResponse({ code: 'OK', message: 'ok', request_id: 'r_big', data });
+      const ok = (data: unknown) => okResponse('r_big', data, 'ok');
       if (url.includes('/zone-a/tree')) {
         const parsed = new URL(url, 'http://localhost');
         const fp = parsed.searchParams.get('folder_path') || '';
         const pg = Number(parsed.searchParams.get('page') || '1');
         treeQueries.push(`${fp}@${pg}`);
-        if (fp === 'metric-semantics') {
-          return ok({
-            project_id: 'proj_big',
-            project_type: 'warehouse',
-            folders: treeFolders,
-            status_counts: { all: 133, synced: 100, migrating: 0, verify_warning: 1, pending: 32, failed: 0 },
-            items: pg === 2 ? metricPage2 : metricPage1,
-            page: pg,
-            page_size: 50,
-            total: 131,
-            total_pages: 3,
-          });
-        }
+        const metrics = fp === 'metric-semantics';
         return ok({
           project_id: 'proj_big',
           project_type: 'warehouse',
           folders: treeFolders,
           status_counts: { all: 133, synced: 100, migrating: 0, verify_warning: 1, pending: 32, failed: 0 },
-          items: [...deepDocs, ...metricPage1],
+          items: metrics ? (pg === 2 ? metricPage2 : metricPage1) : [...deepDocs, ...metricPage1],
           page: pg,
           page_size: 50,
-          total: 133,
+          total: metrics ? 131 : 133,
           total_pages: 3,
         });
       }
@@ -777,46 +615,19 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       status: 'active',
       type: 'warehouse',
     } as ProjectItem;
-    const item = {
-      doc_id: 'doc_usd',
-      project_id: 'proj_md',
-      folder_path: 'metric-semantics/air',
-      filename: 'variant_001.md',
-      title: '口径变体：美元GMV',
-      file_format: 'markdown',
-      latest_version_id: 'ver_77596cfe',
-      latest_version_number: 1,
-      published_version_id: 'ver_77596cfe',
-      migration_status: 'synced',
-      is_deprecated: false,
-      is_frozen: false,
-      latest_task_id: 'tsk_usd',
-      updated_at_utc: '2026-12-21T00:00:00Z',
-    };
+    const item = markdownItem({
+      doc_id: 'doc_usd', project_id: 'proj_md', folder_path: 'metric-semantics/air', filename: 'variant_001.md',
+      title: '口径变体：美元GMV', latest_version_id: 'ver_77596cfe', published_version_id: 'ver_77596cfe',
+      migration_status: 'synced', latest_task_id: 'tsk_usd', updated_at_utc: '2026-12-21T00:00:00Z',
+    });
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
       const url = String(input);
-      const ok = (data: unknown) => jsonResponse({ code: 'OK', message: 'ok', request_id: 'r_md', data });
+      const ok = (data: unknown) => okResponse('r_md', data, 'ok');
       if (url.includes('/zone-a/tree')) {
         return ok({
           project_id: 'proj_md',
           project_type: 'warehouse',
-          folders: [
-            {
-              path: 'metric-semantics',
-              name: 'metric-semantics',
-              doc_count: 1,
-              matching_count: 1,
-              children: [
-                {
-                  path: 'metric-semantics/air',
-                  name: 'air',
-                  doc_count: 1,
-                  matching_count: 1,
-                  children: [],
-                },
-              ],
-            },
-          ],
+          folders: [folderBranch(item.folder_path, 1)],
           status_counts: { all: 1, synced: 1, migrating: 0, verify_warning: 0, pending: 0, failed: 0 },
           items: [item],
           page: 1,

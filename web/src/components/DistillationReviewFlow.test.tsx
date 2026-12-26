@@ -1,35 +1,16 @@
+import { projectFixture } from '../test/projectFixtures';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { components } from '../api/schema.generated';
+import { jsonResponse, okResponse } from '../test/httpFixtures';
+import type { DistillationProposalDetail } from '../lib/distillationApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { EvidenceConflictsTab, getStructuredPrimaryFields } from './DistillationReviewTabs';
 
-type ProjectItem = components['schemas']['ProjectItem'];
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-const WAREHOUSE_PROJECT: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw',
-  name: '数仓项目甲',
-  description: '',
-  type: 'warehouse',
-  status: 'active',
-  b_table_count: 0,
+const WAREHOUSE_PROJECT = projectFixture({
+  project_id: 'proj_dw', name: '数仓项目甲', type: 'warehouse',
   default_dialect: 'Doris',
-  dtb_pull_configured: false,
-  git_repo_url: '',
-  members_version: 1,
-  provision_state: { postgresql: 'done' },
-  created_at_utc: '2026-12-14T10:00:00Z',
-  updated_at_utc: '2026-12-14T10:00:00Z',
-};
+}, '2026-12-14T10:00:00Z');
 
 describe('DistillationReviewFlow', () => {
   afterEach(() => {
@@ -47,7 +28,7 @@ describe('DistillationReviewFlow', () => {
     const writes:string[]=[];
     vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
       if(init.method!=='GET') writes.push(url);
-      return jsonResponse({code:'OK',message:'ok',request_id:'r',data:url.includes('items?')?{items:[detail],total:1}:detail});
+      return okResponse('r', url.includes('items?')?{items:[detail],total:1}:detail, 'ok');
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign={false}/>);
     const row = await screen.findByTestId('distill-item-manual');
@@ -90,7 +71,7 @@ describe('DistillationReviewFlow', () => {
     vi.stubGlobal('fetch', async (url: string) => {
       const sp = new URL(url, location.origin).searchParams;
       queries.push([sp.get('status'), sp.get('page')]);
-      return jsonResponse({code:'OK',message:'ok',request_id:'r',data:{items:[],total:40}});
+      return okResponse('r', {items:[],total:40}, 'ok');
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
     expect(screen.queryByTestId('select-distill-status-filter')).toBeNull();
@@ -119,7 +100,7 @@ describe('DistillationReviewFlow', () => {
       files:[{file_path:path,operation:'create',layer:'knowledge',yaml_content:'# 结算\n\n核对付款。',structured_doc:{ref},diff_text:'+核对付款。'}]};
     let approval: unknown;
     vi.stubGlobal('fetch', async (url:string,init:RequestInit) => {
-      const ok = (data:unknown)=>jsonResponse({code:'OK',message:'success',request_id:'topic',data});
+      const ok = (data:unknown)=>okResponse('topic', data);
       if (url.endsWith('/revisions/1/topic-sources')) return ok([{...row,source_evidence_refs:[{excerpt:'原文仅审校可见'}]}]);
       if (url.endsWith('/decide')) approval=JSON.parse(String(init.body));
       return ok(url.includes('/items/flow')?detail:{items:[detail]});
@@ -225,10 +206,10 @@ describe('DistillationReviewFlow', () => {
 
         if (url.includes('/api/v1/distillation/proj_dw/items?') || url.endsWith('/items')) {
           const detail = makeDetail();
-          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r1', data: { items: [detail] } });
+          return okResponse('r1', { items: [detail] });
         }
         if (url.endsWith('/items/prop_align_1') && method === 'GET') {
-          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r2', data: makeDetail() });
+          return okResponse('r2', makeDetail());
         }
         if (url.endsWith('/items/prop_align_1/draft') && method === 'PATCH') {
           const body = JSON.parse(String(init?.body ?? '{}'));
@@ -241,7 +222,7 @@ describe('DistillationReviewFlow', () => {
           if (formDoc?.ontology?.[0]?.annotations?.semantica?.display_name) {
             currentDisplayName = formDoc.ontology[0].annotations.semantica.display_name;
           }
-          return jsonResponse({ code: 'OK', message: 'draft_updated', request_id: 'r3', data: makeDetail() });
+          return okResponse('r3', makeDetail(), 'draft_updated');
         }
         if (url.endsWith('/items/prop_align_1/decide') && method === 'POST') {
           const body = JSON.parse(String(init?.body ?? '{}'));
@@ -270,7 +251,7 @@ describe('DistillationReviewFlow', () => {
               created_at: '2026-12-14T10:05:00Z',
             },
           ];
-          return jsonResponse({ code: 'OK', message: 'decision_recorded', request_id: 'r4', data: makeDetail() });
+          return okResponse('r4', makeDetail(), 'decision_recorded');
         }
         if (url.endsWith('/items/prop_align_1/reopen') && method === 'POST') {
           currentRevision += 1;
@@ -289,7 +270,7 @@ describe('DistillationReviewFlow', () => {
               created_at: '2026-12-14T10:07:00Z',
             },
           ];
-          return jsonResponse({ code: 'OK', message: 'proposal_reopened', request_id: 'r5', data: makeDetail() });
+          return okResponse('r5', makeDetail(), 'proposal_reopened');
         }
         return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
       });
@@ -389,7 +370,12 @@ describe('DistillationReviewFlow', () => {
         yaml_content: 'name: original',
         structured_doc: ontology('订单金额'),
       }],
-      revisions: [{ revision_no: 1, status: 'pending_review', created_at: '2026-12-18T00:00:00Z' }],
+      revisions: [{
+        revision_id: 'drev_delay_1', revision: 1, summary_note: '',
+        manifest_sha256: 'a'.repeat(64), manifest_version: 'v1', evidence_sha256: '',
+        base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
+        edited_by_user_id: 'usr_admin', edited_by_username: 'ops-admin', created_at: '2026-12-18T00:00:00Z',
+      }] satisfies DistillationProposalDetail['revisions'],
       evidence_refs: [],
       field_pairs: [],
       conflicts: [],
@@ -403,14 +389,9 @@ describe('DistillationReviewFlow', () => {
       const url = String(input);
       if (url.includes('/items/prop_delay/decide') && init?.method === 'POST') return pendingApprove;
       if (url.includes('/items/prop_delay')) {
-        return jsonResponse({ code: 'OK', message: 'ok', request_id: 'r', data: { ...baseDetail, status } });
+        return okResponse('r', { ...baseDetail, status }, 'ok');
       }
-      return jsonResponse({
-        code: 'OK',
-        message: 'ok',
-        request_id: 'r',
-        data: { items: [{ proposal_id: 'prop_delay', project_id: WAREHOUSE_PROJECT.project_id, title: '延迟审批提案', source: 'manual', status, files_count: 1, blocking_count: 0 }], total: 1 },
-      });
+      return okResponse('r', { items: [{ proposal_id: 'prop_delay', project_id: WAREHOUSE_PROJECT.project_id, title: '延迟审批提案', source: 'manual', status, files_count: 1, blocking_count: 0 }], total: 1 }, 'ok');
     }));
 
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign />);
@@ -422,7 +403,7 @@ describe('DistillationReviewFlow', () => {
     await user.click(backBtn);
     expect(screen.getByTestId('distill-detail-panel')).toBeVisible();
     status = 'approved';
-    resolveApprove(jsonResponse({ code: 'OK', message: 'ok', request_id: 'r', data: { ...baseDetail, status: 'approved' } }));
+    resolveApprove(okResponse('r', { ...baseDetail, status: 'approved' }, 'ok'));
     await waitFor(() => expect(screen.getByTestId('detail-status')).toHaveTextContent('approved'));
     expect(backBtn).toBeEnabled();
   });

@@ -28,6 +28,27 @@ function catalog(release_id: string, evidence_base_sha256: string | null, entity
     evidence_manifest: [{ entity_ref, section_anchor, definition_sha256: initial, proposal_id: `approval-${release_id}`, revision: 2, source_evidence_sha256: refreshed, evidence_sha256: initial }] };
 }
 
+it.each([false, true])('preserves section order and never mixes evidence between assets, reversed=%s', async reversed => {
+  const first = catalog('current', initial, 'knowledge:air__one', 'p1');
+  const second = catalog('current', initial, 'knowledge:air__two', 'p2');
+  const evidence = [...first.evidence_manifest, ...second.evidence_manifest,
+    { ...first.evidence_manifest[0], section_anchor: 'p3' }];
+  const data = { ...first, items: [...first.items, ...second.items],
+    evidence_manifest: reversed ? evidence.reverse() : evidence };
+  vi.stubGlobal('fetch', async () => Response.json({ code: 'OK', data }));
+  const user = userEvent.setup();
+  render(<PublishedModels projectId="proj_dw" />);
+  await user.click(screen.getByText('读取发布'));
+  for (const asset of data.items) {
+    const summary = await screen.findByText('结算 · ' + asset.entity_ref);
+    await user.click(summary);
+    const labels = summary.closest('details')!.querySelectorAll(':scope > details > summary');
+    expect(Array.from(labels, label => label.textContent)).toEqual(
+      evidence.filter(row => row.entity_ref === asset.entity_ref).map(row => '更换依据 ' + row.section_anchor),
+    );
+  }
+});
+
 it.each([['metric:air__gmv', null], ['knowledge:air__flow', 'p1']] as const)('compares approvals and submits only sources for %s', async (entity_ref, section_anchor) => {
   const user = userEvent.setup();
   const requests: unknown[] = [];

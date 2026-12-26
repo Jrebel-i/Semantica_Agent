@@ -127,43 +127,43 @@ def require_permission(
 ) -> list[str]:
     """Enforce a canonical permission check globally or scoped to `project_id`."""
     if actor.user.status != "active":
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message="User account is not active",
-        )
+        raise AppError.forbidden("IAM_PERMISSION_DENIED", "User account is not active")
     if permission not in _PERM_ORDER:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message=f"Unknown RBAC permission code '{permission}'",
-        )
+        raise AppError.invalid("VALIDATION_ERROR", f"Unknown RBAC permission code '{permission}'")
     if "admin:platform" in actor.user.permissions:
         return _sort_perms(set(actor.user.permissions))
 
     if project_id is not None:
         effective = get_project_effective_permissions(actor, project_id)
         if not effective:
-            raise AppError(
-                status_code=403,
-                code="IAM_PERMISSION_DENIED",
-                message=f"User lacks access to project '{project_id}'",
+            raise AppError.forbidden(
+                "IAM_PERMISSION_DENIED", f"User lacks access to project '{project_id}'"
             )
         if permission not in effective:
-            raise AppError(
-                status_code=403,
-                code="IAM_PERMISSION_DENIED",
-                message=f"Missing permission '{permission}' on project '{project_id}'",
+            raise AppError.forbidden(
+                "IAM_PERMISSION_DENIED",
+                f"Missing permission '{permission}' on project '{project_id}'",
             )
         return effective
 
     if permission not in actor.user.permissions:
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message=f"Missing required permission '{permission}'",
+        raise AppError.forbidden(
+            "IAM_PERMISSION_DENIED", f"Missing required permission '{permission}'"
         )
     return _sort_perms(set(actor.user.permissions))
+
+
+def managed_projects(actor: SessionData) -> set[str]:
+    """Index one session only, using the same first membership as individual checks."""
+    grants = {}
+    for entry in actor.authorized_projects:
+        pid = entry.get("project_id")
+        if isinstance(pid, str):
+            permissions = entry.get("effective_permissions")
+            grants.setdefault(
+                pid, isinstance(permissions, list) and "iam:grant_users" in permissions
+            )
+    return {pid for pid, allowed in grants.items() if allowed}
 
 
 def check_grant_bounds(
@@ -179,27 +179,28 @@ def check_grant_bounds(
         return
 
     if target_user_id == actor.user.user_id:
-        raise AppError(
-            status_code=403,
-            code="IAM_SELF_ESCALATION_FORBIDDEN",
-            message="Non-admin grantors cannot modify or escalate their own role permissions",
+        raise AppError.forbidden(
+            "IAM_SELF_ESCALATION_FORBIDDEN",
+            "Non-admin grantors cannot modify or escalate their own role permissions",
         )
 
     actor_perms = set(actor.user.permissions)
     target_perms = set(target_role_permissions)
     if "admin:platform" in target_perms or not target_perms.issubset(actor_perms):
-        raise AppError(
-            status_code=403,
-            code="IAM_PRIVILEGE_ESCALATION_DENIED",
-            message="Cannot grant permissions exceeding grantor's effective platform role",
+        raise AppError.forbidden(
+            "IAM_PRIVILEGE_ESCALATION_DENIED",
+            "Cannot grant permissions exceeding grantor's effective platform role",
         )
 
-    if target_project_ids is not None:
+    if target_project_ids:
+        allowed = managed_projects(actor) if len(target_project_ids) > 1 else None
         for pid in target_project_ids:
-            effective = get_project_effective_permissions(actor, pid)
-            if "iam:grant_users" not in effective:
-                raise AppError(
-                    status_code=403,
-                    code="IAM_PERMISSION_DENIED",
-                    message=f"Grantor lacks 'iam:grant_users' authorization on project '{pid}'",
+            if not (
+                pid in allowed
+                if allowed is not None
+                else "iam:grant_users" in get_project_effective_permissions(actor, pid)
+            ):
+                raise AppError.forbidden(
+                    "IAM_PERMISSION_DENIED",
+                    f"Grantor lacks 'iam:grant_users' authorization on project '{pid}'",
                 )

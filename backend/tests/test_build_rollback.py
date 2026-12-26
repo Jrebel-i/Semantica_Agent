@@ -1,5 +1,6 @@
 """S07.3 exercises real versioned stores and current-pointer rollback."""
 
+import pytest
 from test_build_incremental import URL, execute, submit
 from test_document_snapshots import confirm, publish_version, stage
 from test_document_snapshots import kb as kb
@@ -12,14 +13,29 @@ def current(client, url=URL):
     return client.get(url).json()["data"]["current"]["release_id"]
 
 
+def _first_release(client, settings):
+    first = publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    return first, current(client)
+
+
+def _two_releases(client, settings):
+    _, old = _first_release(client, settings)
+    confirm(client, settings, stage(client, "补充", filename="hotel.md"))
+    execute(client, submit(client))
+    return old, current(client)
+
+
+def _rollback_url(version, url=URL):
+    return url.removesuffix("/jobs") + f"/snapshots/{version}/rollback"
+
+
 def test_rollback_pins_readers_rechecks_stores_and_keeps_newer_work(kb, monkeypatch):
     client, settings = kb
-    publish_version(client, settings)
-    execute(client, submit(client, "full"))
-    old = current(client)
+    _, old = _first_release(client, settings)
     confirm(client, settings, stage(client, "补充", filename="hotel.md"))
     job = submit(client)
-    path = URL.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    path = _rollback_url(old)
     assert (
         client.post(path, json=dict(expected_release_id=old)).json()["code"] == "BUILD_QUEUE_LOCKED"
     )
@@ -88,7 +104,7 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     new = read()
     gateway.tables_rows[0]["table_comment"] = "新变更"
     _next(warehouse)
-    path = url.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    path = _rollback_url(old, url)
     preview = client.get(path).json()["data"]
     assert metric in preview["disabled"] and metric in preview["dependencies"]
     assert preview["target"]["mapping_sha256"] == base.manifest["mapping_sha256"]
@@ -116,14 +132,9 @@ def test_roll_forward_reuses_verified_release_and_records_each_switch(kb):
     from semantica_agent.modules.builds.models import Rollback
 
     client, settings = kb
-    publish_version(client, settings)
-    execute(client, submit(client, "full"))
-    old = current(client)
-    confirm(client, settings, stage(client, "补充", filename="hotel.md"))
-    execute(client, submit(client))
-    new = current(client)
+    old, new = _two_releases(client, settings)
     for src, dst in ((new, old), (old, new)):
-        path = URL.removesuffix("/jobs") + f"/snapshots/{dst}/rollback"
+        path = _rollback_url(dst)
         assert client.get(path).json()["data"]["pending"] == (dst == old)
         assert client.post(path, json=dict(expected_release_id=src)).is_success
         if dst == old:
@@ -138,10 +149,8 @@ def test_rollback_requires_valid_credentials_on_both_endpoints(kb):
     from test_zone_c_git_commit import _seed_user_headers
 
     client, settings = kb
-    publish_version(client, settings)
-    execute(client, submit(client, "full"))
-    old = current(client)
-    path = URL.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    _, old = _first_release(client, settings)
+    path = _rollback_url(old)
     original = dict(client.headers)
     outsider = _seed_user_headers(
         settings, user_id="usr_view46", username="viewer46", role_id="user"
@@ -164,19 +173,15 @@ def test_rollback_requires_valid_credentials_on_both_endpoints(kb):
     assert current(client) == old
 
 
-def test_missing_historical_index_allows_clean_full_rebuild(kb):
+@pytest.mark.parametrize("kind", ["graph", "vectors"])
+def test_missing_historical_index_allows_clean_full_rebuild(kb, kind):
     from sqlalchemy import text
 
     from semantica_agent.db.engine import create_session_factory
 
     client, settings = kb
-    publish_version(client, settings)
-    execute(client, submit(client, "full"))
-    old = current(client)
-    confirm(client, settings, stage(client, "补充", filename="hotel.md"))
-    execute(client, submit(client))
-    new = current(client)
-    path = URL.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    old, new = _two_releases(client, settings)
+    path = _rollback_url(old)
     assert client.post(path, json=dict(expected_release_id=new)).is_success
     with create_session_factory(client.app.state.engine).begin() as session:
         session.execute(
@@ -184,7 +189,7 @@ def test_missing_historical_index_allows_clean_full_rebuild(kb):
                 "DELETE FROM fixture_indexes "
                 "WHERE project_id=:pid AND kind=:kind AND version=:version"
             ),
-            dict(pid="proj_kb", kind="graph", version=new),
+            dict(pid="proj_kb", kind=kind, version=new),
         )
     assert client.get(path.replace(old, new)).status_code == 409
     rebuild = submit(client, "full")
@@ -221,7 +226,7 @@ def test_document_effective_version_tracks_release_not_latest_import(kb):
     check(v2, v1)
     execute(client, submit(client))
     check(v2, v2)
-    path = URL.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    path = _rollback_url(old)
     assert client.post(path, json=dict(expected_release_id=current(client))).is_success
     check(v2, v1)
     flags = client.patch(doc + "/flags", json={"is_frozen": True})
@@ -239,9 +244,7 @@ def test_document_effective_version_is_project_local_and_damage_preserves_read_a
     from semantica_agent.modules.builds.models import Build
 
     client, settings = kb
-    first = publish_version(client, settings)
-    execute(client, submit(client, "full"))
-    old = current(client)
+    first, old = _first_release(client, settings)
     other = "proj_other"
     response = client.post(
         "/api/v1/projects",

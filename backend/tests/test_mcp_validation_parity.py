@@ -11,7 +11,7 @@ from test_cli_execution import ARGS
 from test_join_proofs import PID, approved, release, report
 from test_mcp_metadata import SALES, URL
 from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
-from test_project_mcp import ACCOUNTS, call, initialize, rpc
+from test_project_mcp import account, call, initialize, rpc
 from test_query_grain import LEFT, RIGHT, SQL
 from test_query_plans import CHECKS
 from test_query_sample import KEY, setup
@@ -70,7 +70,6 @@ def web_grant(client, factory, view, question=QUESTION):
 
 def test_native_binding_read_does_not_enable_sql(warehouse):
     from native_search_helpers import ANDROID, prepare_search
-    from test_project_mcp import account
 
     prepare_search(warehouse)
     client = warehouse[0]
@@ -174,15 +173,8 @@ def compare_clients(warehouse):
     approved(client)
     view = release(warehouse)()
     data(client.put(KEY, json=dict(dev_key=key)))
-    sa = data(
-        client.post(
-            ACCOUNTS,
-            json=dict(
-                project_id=PID, name_suffix="parity", scope="knowledge_and_query", expires_days=30
-            ),
-        )
-    )
-    cli = initialize(client, {"Authorization": "Bearer " + sa["client_secret"]}, URL)
+    token, _ = account(client, "parity", PID, scope="knowledge_and_query")
+    cli = initialize(client, {"Authorization": token["Authorization"]}, URL)
     expected = check_sql(client, cli)
     assert not submissions
     web = initialize(client, web_grant(client, factory, view), URL)

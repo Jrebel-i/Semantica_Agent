@@ -49,7 +49,8 @@ def _attempt(session, job, version, inputs, *, publishing=False):
     row = session.execute(
         text("""
         SELECT j.state,j.lease_token,j.lease_until>clock_timestamp() AS live,
-               b.release_id,b.stage,b.published_digest,b.manifest
+               b.release_id,b.stage,b.published_digest,
+               encode(sha256(convert_to(b.manifest,'UTF8')),'hex') AS manifest_digest
           FROM public.background_jobs j JOIN public.knowledge_builds b
             ON (j.project_id,j.job_id)=(b.project_id,b.job_id)
          WHERE j.project_id=:pid AND j.job_id=:jid AND j.attempt=:attempt
@@ -65,7 +66,7 @@ def _attempt(session, job, version, inputs, *, publishing=False):
             uid=job.user_id,
         ),
     ).one_or_none()
-    if not row or digest(row.manifest) != job.input_version:
+    if not row or row.manifest_digest != job.input_version:
         raise ValueError("Candidate not owned by this build")
     if publishing:
         if (row.state, row.stage, row.release_id, row.published_digest) != (
@@ -81,7 +82,7 @@ def _attempt(session, job, version, inputs, *, publishing=False):
         or not row.live
         or row.release_id
     ):
-        raise AppError(status_code=409, code="BUILD_LEASE_LOST", message="构建租约已失效")
+        raise AppError.conflict("BUILD_LEASE_LOST", "构建租约已失效")
 
 
 @dataclass
@@ -328,6 +329,8 @@ def _verify(session, version, inputs, job=None):
         raise ValueError("Missing or mismatched PostgreSQL candidate")
     data = _project(inputs)
     hashes = {}
+    # Each content key is unique. Keep both lookups correlated even when stale
+    # project statistics would make a repeated project-wide scan look cheap.
     for row in session.execute(
         text("""
         SELECT i.partition,i.item_id,i.source,i.card_hash,i.embedding_hash,
@@ -335,9 +338,19 @@ def _verify(session, version, inputs, job=None):
                e.model,e.model_version,e.dim,e.preprocessing_version,
                encode(sha256(public.vector_send(e.embedding)),'hex') AS vector_hash
           FROM semantica_search.knowledge_release_items i
-          LEFT JOIN semantica_search.knowledge_search_cards c USING(project_id,card_hash)
-          LEFT JOIN semantica_search.knowledge_embeddings e
-            USING(project_id,card_hash,embedding_hash)
+          LEFT JOIN LATERAL (
+            SELECT kind,name,aliases,source_ref,body,tokens
+              FROM semantica_search.knowledge_search_cards
+             WHERE project_id=i.project_id AND card_hash=i.card_hash
+             LIMIT 1
+          ) c ON true
+          LEFT JOIN LATERAL (
+            SELECT model,model_version,dim,preprocessing_version,embedding
+              FROM semantica_search.knowledge_embeddings
+             WHERE project_id=i.project_id AND embedding_hash=i.embedding_hash
+               AND card_hash=i.card_hash
+             LIMIT 1
+          ) e ON true
          WHERE i.project_id=:pid AND i.release_id=:rid
     """),
         scope,

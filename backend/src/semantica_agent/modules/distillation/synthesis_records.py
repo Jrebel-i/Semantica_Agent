@@ -3,13 +3,16 @@
 import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from hashlib import sha256
+from itertools import batched
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, select, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, bindparam, select, text
+from sqlalchemy.orm import Mapped, load_only, mapped_column
 
 from semantica_agent.core import llm_protocol
 from semantica_agent.core.errors import AppError
@@ -115,20 +118,42 @@ def _continues_validation_retry(attempts, index):
     )
 
 
+def _charged_attempts(stage, attempts):
+    """A replay has the same map charges during recovery and per-node validation."""
+    seen = set()
+    for index, entry in enumerate(attempts):
+        if not isinstance(entry, dict) or "job" not in entry:
+            raise invalid()
+        owner = entry["job"]
+        if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+            raise invalid()
+        if owner is None and "request" not in entry:
+            yield entry, None
+            continue
+        counted = entry.get("count_map_batch", True if stage == "map" else None)
+        if type(counted) is not bool:
+            raise invalid()
+        if stage == "extract":
+            version = entry.get("version")
+            if type(version) is not int or (
+                version not in seen
+                and not counted
+                and not _continues_escalation(attempts, index)
+                and not _continues_validation_retry(attempts, index)
+            ):
+                raise invalid()
+            seen.add(version)
+        yield entry, counted
+
+
 def _recorded_outcome(row, spec):
     extract_attempt_restricted_identifiers(row.attempts)
     if not row.attempts:
         if row.state == "rejected":
             raise invalid()
         return None
-    seen_extract_versions = set()
-    for index, attempt in enumerate(row.attempts):
-        if "job" not in attempt:
-            raise invalid()
-        owner_job = attempt["job"]
-        if owner_job is not None and (not isinstance(owner_job, str) or not owner_job.strip()):
-            raise invalid()
-        if owner_job is None and "request" not in attempt:
+    for attempt, counted in _charged_attempts(row.stage, row.attempts):
+        if counted is None:
             if (
                 len(row.attempts) != 1
                 or row.request_ids
@@ -140,25 +165,14 @@ def _recorded_outcome(row, spec):
                 return None
             if attempt.get("outcome") != "split":
                 raise invalid()
-        else:
-            if (
-                not isinstance(attempt.get("request"), str)
-                or not attempt["request"].strip()
-                or type(attempt.get("version")) is not int
-                or attempt.get("fenced_dispatch") is not True
-                or type(attempt.get("count_map_batch")) is not bool
-            ):
-                raise invalid()
-            if row.stage == "extract":
-                ver = attempt["version"]
-                if (
-                    ver not in seen_extract_versions
-                    and attempt["count_map_batch"] is not True
-                    and not _continues_escalation(row.attempts, index)
-                    and not _continues_validation_retry(row.attempts, index)
-                ):
-                    raise invalid()
-                seen_extract_versions.add(ver)
+        elif (
+            not isinstance(attempt.get("request"), str)
+            or not attempt["request"].strip()
+            or type(attempt.get("version")) is not int
+            or attempt.get("fenced_dispatch") is not True
+            or "count_map_batch" not in attempt
+        ):
+            raise invalid()
     marker = row.attempts[-1]
     kind = marker.get("outcome")
     if kind == "escalate_validation":
@@ -274,13 +288,42 @@ def has_sent_batches(db, run_id: str) -> bool:
     )
 
 
+_PROGRESS = (
+    select(BatchRecord.state, BatchRecord.attempts)
+    .where(BatchRecord.run_id == bindparam("rid"))
+    .execution_options(yield_per=32)
+)
+# Discard only arrays of objects that cannot mention the job. A JSON escape can
+# hide any part of the ID, and PostgreSQL cannot expand a JSON string containing
+# an escaped NUL. Keep all escaped or malformed records for the original check.
+_PG_PROGRESS = _PROGRESS.where(
+    text("""
+        CASE WHEN strpos(CAST(attempts AS text), chr(92)) > 0 THEN TRUE
+             WHEN strpos(CAST(attempts AS text), :jid) > 0 THEN TRUE
+             WHEN json_typeof(attempts) = 'array' THEN EXISTS (
+                 SELECT FROM json_array_elements(attempts) AS item
+                 WHERE json_typeof(item) <> 'object'
+             )
+             ELSE TRUE END
+    """)
+)
+
+
 def has_durable_job_progress(db, run_id: str, job_id: str) -> bool:
-    rows = db.execute(select(BatchRecord.state, BatchRecord.attempts).filter_by(run_id=run_id))
-    return any(
-        attempt.get("job") == job_id and (state == "verified" or attempt.get("outcome") == "split")
-        for state, attempts in rows
-        for attempt in attempts or ()
-    )
+    stmt, params = _PROGRESS, {"rid": run_id}
+    if (
+        db.get_bind().dialect.name == "postgresql"
+        and isinstance(job_id, str)
+        and "\x00" not in job_id
+    ):
+        stmt, params["jid"] = _PG_PROGRESS, job_id
+    with db.execute(stmt, params) as rows:
+        return any(
+            attempt.get("job") == job_id
+            and (state == "verified" or attempt.get("outcome") == "split")
+            for state, attempts in rows
+            for attempt in attempts or ()
+        )
 
 
 def budget_failure_kind(db, run: Run) -> str | None:
@@ -325,6 +368,17 @@ def extract_attempt_restricted_identifiers(attempts, *, strict: bool = True) -> 
     return found
 
 
+def _same_lineage(parent, run):
+    return (
+        parent is not None
+        and parent.project_id == run.project_id
+        and parent.target == run.target
+        and parent.proposal_id == run.proposal_id
+        and parent.source == run.source
+        and parent.frozen == run.frozen
+    )
+
+
 def eligible_ancestor_run_ids(db, run: Run) -> list[str]:
     ancestor_ids = []
     seen = set()
@@ -335,14 +389,7 @@ def eligible_ancestor_run_ids(db, run: Run) -> list[str]:
         if not cur.previous_id:
             break
         parent = db.get(Run, cur.previous_id)
-        if (
-            parent is None
-            or parent.project_id != run.project_id
-            or parent.target != run.target
-            or parent.proposal_id != run.proposal_id
-            or parent.source != run.source
-            or parent.frozen != run.frozen
-        ):
+        if not _same_lineage(parent, run):
             break
         cur = parent
     return ancestor_ids
@@ -376,15 +423,7 @@ def _has_valid_inheritance_provenance(db, run: Run, stage: str, record_digest: s
     seen = {run.run_id}
     while cur.previous_id and cur.previous_id not in seen:
         parent = db.get(Run, cur.previous_id)
-        if (
-            parent is None
-            or parent.project_id != run.project_id
-            or parent.target != run.target
-            or parent.proposal_id != run.proposal_id
-            or parent.source != run.source
-            or parent.frozen != run.frozen
-            or parent.config != run.config
-        ):
+        if not _same_lineage(parent, run) or parent.config != run.config:
             return False
         seen.add(parent.run_id)
         prior = db.get(BatchRecord, (parent.run_id, stage, record_digest))
@@ -419,7 +458,6 @@ def _validate_record_receipts(
     used = 0
     pending_parent = None
     seen_tokens = set()
-    has_local = False
     for index, attempt in enumerate(attempts):
         if not isinstance(attempt, dict):
             raise invalid()
@@ -428,14 +466,8 @@ def _validate_record_receipts(
             if not isinstance(token, str) or not token.strip() or token in seen_tokens:
                 raise invalid()
             seen_tokens.add(token)
-            has_local = True
         if pending_parent is not None:
-            if (
-                attempt.get("tier") != "escalation"
-                or attempt.get("parent_request") != pending_parent.get("request")
-                or attempt.get("escalation_fingerprint")
-                != pending_parent.get("escalation_fingerprint")
-            ):
+            if not _continues_escalation(attempts, index):
                 raise invalid()
             used += 1
             pending_parent = None
@@ -462,67 +494,39 @@ def _validate_record_receipts(
         if state != "rejected":
             raise invalid()
         used += 1
+    last = attempts[-1] if attempts else {}
+    token = last.get("request")
+    fenced = last.get("fenced_dispatch") is True
     if state == "verified":
-        if has_local or request_ids:
-            if not attempts:
+        if not seen_tokens and not request_ids:
+            if not _has_valid_inheritance_provenance(db, run, stage, record_digest):
                 raise invalid()
-            last = attempts[-1]
-            last_token = last.get("request")
-            if (
-                not isinstance(last_token, str)
-                or not last_token.strip()
-                or last.get("outcome") is not None
-                or last.get("budget_error")
-                or last.get("reconciled")
-                or request_ids != _expected_request_ids(run.run_id, stage, last_token)
-            ):
-                raise invalid()
-        elif not _has_valid_inheritance_provenance(db, run, stage, record_digest):
+            return used
+        if last.get("outcome") is not None or last.get("budget_error") or last.get("reconciled"):
             raise invalid()
     elif state == "rejected":
         if not attempts:
             raise invalid()
-        if request_ids:
-            last_token = attempts[-1].get("request")
-            if (
-                not isinstance(last_token, str)
-                or not last_token.strip()
-                or request_ids != _expected_request_ids(run.run_id, stage, last_token)
-            ):
+        if not request_ids:
+            if seen_tokens and last.get("outcome") in {"split", "terminal_invalid"}:
                 raise invalid()
-        elif has_local and attempts[-1].get("outcome") in {"split", "terminal_invalid"}:
-            raise invalid()
+            return used
     elif state == "retry":
-        if request_ids:
-            if not attempts:
+        if not request_ids:
+            if last.get("reconciled") and fenced:
                 raise invalid()
-            last = attempts[-1]
-            last_token = last.get("request")
-            if (
-                not isinstance(last_token, str)
-                or not last_token.strip()
-                or not last.get("reconciled")
-                or request_ids != _expected_request_ids(run.run_id, stage, last_token)
-            ):
-                raise invalid()
-        elif (
-            attempts
-            and attempts[-1].get("reconciled")
-            and attempts[-1].get("fenced_dispatch") is True
-        ):
+            return used
+        if not last.get("reconciled"):
             raise invalid()
     elif state == "sent":
-        if not attempts:
+        if not token:
             raise invalid()
-        last = attempts[-1]
-        last_token = last.get("request")
-        if not isinstance(last_token, str) or not last_token.strip():
-            raise invalid()
-        if last.get("fenced_dispatch") is True and request_ids != _expected_request_ids(
-            run.run_id, stage, last_token
-        ):
-            raise invalid()
+        if not fenced:
+            return used
     else:
+        raise invalid()
+    # Every remaining case requires the complete set of IDs for the last local send.
+    if not token or request_ids != _expected_request_ids(run.run_id, stage, token):
         raise invalid()
     return used
 
@@ -545,9 +549,15 @@ def _is_provably_unsent(
     return receipt_ids.isdisjoint(expected)
 
 
-def _sent_receipts(db, run: Run, records):
-    from .budget_ledger import _Reservation
+def _sent_records(db, run):
+    return db.scalars(
+        select(BatchRecord)
+        .filter_by(run_id=run.run_id, state="sent")
+        .options(load_only(BatchRecord.state, BatchRecord.request_ids, BatchRecord.attempts))
+    ).all()
 
+
+def _receipt_keys(run, records):
     for row in records:
         keys = list(row.request_ids or [])
         if row.attempts and isinstance(row.attempts[-1], dict):
@@ -557,10 +567,27 @@ def _sent_receipts(db, run: Run, records):
                 for key in derived:
                     if key not in keys:
                         keys.append(key)
-        for key in keys:
-            receipt = db.get(_Reservation, (run.project_id, run.task_id, f"{key}/model/1"))
-            if receipt:
-                yield key, receipt.status
+        yield from keys
+
+
+def _sent_receipts(db, run: Run, records):
+    from .budget_ledger import _Reservation
+
+    if not records:
+        return
+    # _expire may already have changed a loaded status in this non-autoflush transaction.
+    stmt = (
+        select(_Reservation)
+        .filter_by(project_id=run.project_id, task_id=run.task_id)
+        .options(load_only(_Reservation.status))
+    )
+    for keys in batched(_receipt_keys(run, records), 500):
+        ids = [f"{key}/model/1" for key in keys]
+        rows = db.scalars(stmt.where(_Reservation.request_id.in_(ids)))
+        statuses = {row.request_id: row.status for row in rows}
+        for key, rid in zip(keys, ids, strict=True):
+            if rid in statuses:
+                yield key, statuses[rid]
 
 
 def _refresh_iam(db) -> None:
@@ -573,7 +600,7 @@ def _refresh_iam(db) -> None:
 
 
 def uncertain_summary(db, run: Run) -> tuple[int, list[str]]:
-    records = list(db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent")))
+    records = _sent_records(db, run)
     request_ids = [key for key, _ in _sent_receipts(db, run, records)]
     receipt_ids = set(request_ids)
     uncertain = sum(not _is_provably_unsent(record, receipt_ids) for record in records)
@@ -736,8 +763,7 @@ def admit_registered_call(
 
 
 def pending_requests(db, run):
-    rows = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent"))
-    yield from _sent_receipts(db, run, rows)
+    yield from _sent_receipts(db, run, _sent_records(db, run))
 
 
 def reconcile(db, run, *, ack, bounded: bool = False):
@@ -756,7 +782,7 @@ def reconcile(db, run, *, ack, bounded: bool = False):
         if use_timeout:
             db.execute(text("SELECT set_config('lock_timeout', '0', true)"))
     budget_ledger._expire(db, task_key, _utc_now())
-    records = list(db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent")))
+    records = _sent_records(db, run)
     for record in records:
         _validate_record_receipts(
             db, run, record.stage, record.digest, record.state, record.request_ids, record.attempts
@@ -792,6 +818,12 @@ def digest(value):
     return sha256(encoded(value)).hexdigest()
 
 
+@cache
+def _protocol_digests(prompts, schemas):
+    """Only the fixed prompt strings and wire classes are shared between runs."""
+    return digest(prompts), digest([schema.model_json_schema() for schema in schemas])
+
+
 def configuration(
     models,
     *,
@@ -800,6 +832,20 @@ def configuration(
     partition_caps="default",
     reducer_revision=semantic_reduce.REDUCER_REVISION,
 ):
+    modern = policy and policy.protocol_version == "semantic_v2"
+    if modern:
+        from semantica_agent.semantic_audit.wire import GROUNDING_VERSION
+
+        from . import semantic_verify
+
+        prompt, schema = _protocol_digests(
+            tuple(semantic_verify.PROMPTS), tuple(semantic_verify.SCHEMAS)
+        )
+    else:
+        prompt, schema = _protocol_digests(
+            (semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM),
+            (semantic_extract.BatchSemanticExtract, Rule),
+        )
     config = dict(
         models=[
             dict(
@@ -810,19 +856,12 @@ def configuration(
             )
             for m in models
         ],
-        prompt=digest([semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM]),
-        rules="semantic-v9",
-        schema=digest(
-            [semantic_extract.BatchSemanticExtract.model_json_schema(), Rule.model_json_schema()]
-        ),
+        prompt=prompt,
+        rules=semantic_verify.RULES_V3 if modern else "semantic-v9",
+        schema=schema,
     )
-    if policy and policy.protocol_version == "semantic_v2":
-        from semantica_agent.semantic_audit.wire import GROUNDING_VERSION
-
-        from . import semantic_verify
-
+    if modern:
         config.update(
-            rules=semantic_verify.RULES_V3,
             behavior_revision=semantic_verify.STAGE2_BEHAVIOR_REVISION,
             planner=planning.PLANNER_VERSION,
             calibration={
@@ -835,8 +874,6 @@ def configuration(
             protocol=semantic_verify.PROTOCOL_V3,
             grounding=GROUNDING_VERSION,
             policy_digest=policy.policy_digest,
-            prompt=digest(semantic_verify.PROMPTS),
-            schema=digest([schema.model_json_schema() for schema in semantic_verify.SCHEMAS]),
         )
         if policy.escalation:
             config["escalation"] = policy.escalation.config_fingerprint
@@ -910,6 +947,19 @@ class StaleMapPlan(StaleExecutionConfig):
     pass
 
 
+def _validate_cached_result(result, validate, *, require_extract=False):
+    try:
+        if validate is not None:
+            validate(result)
+        elif require_extract:
+            from . import semantic_verify
+
+            parsed = semantic_verify.BatchSemanticExtractV2.model_validate(result)
+            semantic_verify._batch_restricted(parsed)
+    except (TypeError, ValueError, KeyError, IndexError) as exc:
+        raise invalid() from exc
+
+
 class Journal:
     """Reconcile missing receipts before retrying a model request."""
 
@@ -963,31 +1013,24 @@ class Journal:
                             )
                     if calls.policy and calls.policy.protocol_version == "semantic_v2":
                         if existing_config:
+                            raw_caps = existing_config.get("partition_caps")
                             if "partition_caps" in existing_config:
-                                raw_caps = existing_config["partition_caps"]
                                 if not (
                                     isinstance(raw_caps, dict)
                                     and set(raw_caps) == set(semantic_verify.DEFAULT_PARTITION_CAPS)
                                     and all(type(v) is int and v >= 1 for v in raw_caps.values())
                                 ):
                                     raise StaleExecutionConfig()
-                                self.partition_caps = dict(raw_caps)
-                                self.config = configuration(
-                                    calls.models,
-                                    policy=calls.policy,
-                                    settings=calls.settings,
-                                    partition_caps=self.partition_caps,
-                                    reducer_revision=reducer_revision,
-                                )
-                            else:
-                                self.partition_caps = dict(semantic_verify.LEGACY_PARTITION_CAPS)
-                                self.config = configuration(
-                                    calls.models,
-                                    policy=calls.policy,
-                                    settings=calls.settings,
-                                    partition_caps=None,
-                                    reducer_revision=reducer_revision,
-                                )
+                            self.partition_caps = dict(
+                                raw_caps or semantic_verify.LEGACY_PARTITION_CAPS
+                            )
+                            self.config = configuration(
+                                calls.models,
+                                policy=calls.policy,
+                                settings=calls.settings,
+                                partition_caps=raw_caps,
+                                reducer_revision=reducer_revision,
+                            )
                             if (
                                 stages
                                 and "map_plan" not in stages
@@ -1040,43 +1083,15 @@ class Journal:
                     calls.usage = run.usage
                     if job:
                         rows = db.execute(
-                            select(BatchRecord.stage, BatchRecord.attempts).filter_by(
-                                run_id=run.run_id
+                            select(BatchRecord.stage, BatchRecord.attempts).where(
+                                BatchRecord.run_id == run.run_id,
+                                BatchRecord.stage.in_(("map", "extract")),
                             )
                         )
                         for stage, attempts in rows:
-                            if stage not in ("map", "extract"):
-                                continue
-                            seen_versions = set()
-                            for index, entry in enumerate(attempts):
-                                if not isinstance(entry, dict) or "job" not in entry:
-                                    raise invalid()
-                                owner_job = entry["job"]
-                                if owner_job is not None and (
-                                    not isinstance(owner_job, str) or not owner_job.strip()
-                                ):
-                                    raise invalid()
-                                if owner_job is None and "request" not in entry:
-                                    continue
-                                counted = entry.get(
-                                    "count_map_batch", True if stage == "map" else None
-                                )
-                                if type(counted) is not bool:
-                                    raise invalid()
-                                if stage == "extract":
-                                    ver = entry.get("version")
-                                    if type(ver) is not int:
-                                        raise invalid()
-                                    if (
-                                        ver not in seen_versions
-                                        and counted is not True
-                                        and not _continues_escalation(attempts, index)
-                                        and not _continues_validation_retry(attempts, index)
-                                    ):
-                                        raise invalid()
-                                    seen_versions.add(ver)
-                                if owner_job == job.job_id:
-                                    self.remaining -= int(counted)
+                            for entry, counted in _charged_attempts(stage, attempts):
+                                if counted and entry["job"] == job.job_id:
+                                    self.remaining -= 1
                     break
             except DBAPIError as exc:
                 if (
@@ -1226,9 +1241,8 @@ class Journal:
             stage,
             digest([self.calls.run.frozen, self.config, [sha256(r).hexdigest() for r in requests]]),
         )
-        stages = ("map", "verify") if stage == "map" else (stage,)
         token = uuid4().hex
-        ids = [request_id(key[0], token, s) for s in stages]
+        ids = _expected_request_ids(key[0], stage, token)
         cached, _ = self._begin(key, inputs, token, ids, stage == "map")
         if cached is None:
             self.active = (key, token)
@@ -1265,30 +1279,23 @@ class Journal:
                 self.ordinal += 1
                 ordinal = self.ordinal
             row = db.get(BatchRecord, key)
+            if not row:
+                batch = dict(stage=stage, digest=key[2], ordinal=ordinal, inputs=inputs, **metadata)
             if not row and run.previous_id:
                 parent = db.get(Run, run.previous_id)
-                if (
-                    parent
-                    and parent.project_id == run.project_id
-                    and parent.target == run.target
-                    and parent.proposal_id == run.proposal_id
-                    and parent.source == run.source
-                    and parent.frozen == run.frozen
-                    and parent.config == self.config
-                ):
+                if _same_lineage(parent, run) and parent.config == self.config:
                     prior = db.get(BatchRecord, (parent.run_id, stage, key[2]))
-                    if (
+                    matches = (
                         prior
-                        and node_spec
-                        and (
-                            prior.inputs != inputs
-                            or any(getattr(prior, k) != v for k, v in metadata.items())
-                        )
-                    ):
-                        raise invalid()
+                        and prior.inputs == inputs
+                        and all(getattr(prior, k) == v for k, v in metadata.items())
+                    )
+                    split = None
                     if prior and node_spec:
+                        if not matches:
+                            raise invalid()
                         self._validate_tiers(db, parent, prior, esc, fallback_request)
-                    split = _recorded_outcome(prior, node_spec) if prior and node_spec else None
+                        split = _recorded_outcome(prior, node_spec)
                     if split and split.kind == "split":
                         inherited = dict(
                             outcome="split",
@@ -1303,54 +1310,31 @@ class Journal:
                         db.add(
                             BatchRecord(
                                 run_id=run.run_id,
-                                stage=stage,
-                                digest=key[2],
-                                ordinal=ordinal,
-                                inputs=inputs,
                                 state="rejected",
                                 result={},
                                 checksum=digest({}),
                                 attempts=[inherited],
-                                **metadata,
+                                **batch,
                             )
                         )
                         return split, False
-                    if (
-                        prior
-                        and prior.state == "verified"
-                        and prior.inputs == inputs
-                        and all(getattr(prior, k) == v for k, v in metadata.items())
-                    ):
+                    if matches and prior.state == "verified":
                         if digest(prior.result) != prior.checksum:
                             raise invalid()
-                        inherited_attempts = []
-                        if stage in ("extract", "repair"):
-                            prior_ids = extract_attempt_restricted_identifiers(
-                                prior.attempts, strict=True
-                            )
-                            try:
-                                if validate_prior is not None:
-                                    validate_prior(prior.result)
-                                else:
-                                    from . import semantic_verify
-
-                                    parsed_prior = (
-                                        semantic_verify.BatchSemanticExtractV2.model_validate(
-                                            prior.result
-                                        )
-                                    )
-                                    semantic_verify._batch_restricted(parsed_prior)
-                            except (TypeError, ValueError, KeyError, IndexError) as exc:
-                                raise invalid() from exc
-                            if prior_ids:
-                                inherited_attempts = [
-                                    {"job": None, "restricted_identifiers": sorted(prior_ids)}
-                                ]
-                        elif validate_prior is not None:
-                            try:
-                                validate_prior(prior.result)
-                            except (TypeError, ValueError, KeyError, IndexError) as exc:
-                                raise invalid() from exc
+                        extract = stage in ("extract", "repair")
+                        prior_ids = (
+                            extract_attempt_restricted_identifiers(prior.attempts)
+                            if extract
+                            else set()
+                        )
+                        _validate_cached_result(
+                            prior.result, validate_prior, require_extract=extract
+                        )
+                        inherited_attempts = (
+                            [{"job": None, "restricted_identifiers": sorted(prior_ids)}]
+                            if prior_ids
+                            else []
+                        )
                         if (
                             prior.run_id == run.run_id
                             or can_inherit is None
@@ -1359,15 +1343,11 @@ class Journal:
                             db.add(
                                 BatchRecord(
                                     run_id=run.run_id,
-                                    stage=stage,
-                                    digest=key[2],
-                                    ordinal=ordinal,
-                                    inputs=inputs,
                                     state="verified",
                                     result=prior.result,
                                     checksum=prior.checksum,
                                     attempts=inherited_attempts,
-                                    **metadata,
+                                    **batch,
                                 )
                             )
                             return prior.result, False
@@ -1449,15 +1429,7 @@ class Journal:
                         if attempts == 1:
                             count_map_batch = False
                 else:
-                    row = BatchRecord(
-                        run_id=key[0],
-                        stage=stage,
-                        digest=key[2],
-                        inputs=inputs,
-                        ordinal=ordinal,
-                        attempts=[],
-                        **metadata,
-                    )
+                    row = BatchRecord(run_id=key[0], attempts=[], **batch)
                     db.add(row)
                 if (
                     not dispatch
@@ -1495,11 +1467,7 @@ class Journal:
                     ),
                 ]
         if cached_result is not None:
-            if validate_prior is not None:
-                try:
-                    validate_prior(cached_result)
-                except (TypeError, ValueError, KeyError, IndexError) as exc:
-                    raise invalid() from exc
+            _validate_cached_result(cached_result, validate_prior)
             return cached_result, False
         return "escalate" if dispatch else None, count_map_batch
 
@@ -1523,6 +1491,13 @@ class Journal:
         parent = None
         versions = set()
         for index, attempt in enumerate(row.attempts):
+            if (
+                not parent
+                and attempt.get("tier") == "escalation"
+                and row.stage == "repair"
+                and attempt.get("parent_request") == "direct_repair"
+            ):
+                parent = {"request": "direct_repair"}
             if parent:
                 if not esc or request is None:
                     raise invalid()
@@ -1535,21 +1510,6 @@ class Journal:
                     raise invalid()
                 versions.add(attempt.get("version"))
                 parent = None
-            elif (
-                attempt.get("tier") == "escalation"
-                and row.stage == "repair"
-                and attempt.get("parent_request") == "direct_repair"
-            ):
-                if not esc or request is None:
-                    raise invalid()
-                expected = self._fallback_fields(esc, request, {"request": "direct_repair"})
-                if (
-                    not expected.items() <= attempt.items()
-                    or attempt.get("count_map_batch") is not False
-                    or attempt.get("version") in versions
-                ):
-                    raise invalid()
-                versions.add(attempt.get("version"))
             if attempt.get("outcome") == "escalate_validation":
                 if (
                     not esc
@@ -2006,8 +1966,6 @@ class Journal:
         return self._wave(specs, self.run_call)
 
     def _wave(self, specs, invoke):
-        if len(specs) <= 1:
-            return [invoke(**spec) for spec in specs]
         workers = min(len(specs), max(1, getattr(self, "max_parallel", 2)))
         if workers <= 1:
             return [invoke(**spec) for spec in specs]
@@ -2050,22 +2008,21 @@ class Journal:
             raise validation_error
         return results
 
-    def extract(self, batch, extract):
-        self.calls.preflight_request(self.calls.models[0], "map", batch.generate)
-        self.calls.preflight_request(self.calls.models[1], "verify", batch.verify)
-        cached = self.begin("map", [batch.generate, batch.verify], [s["id"] for s in batch.sources])
-        if cached is not None:
-            return {k: [parse_statement(v) for v in values] for k, values in cached.items()}, {}
+    @contextmanager
+    def _legacy_attempt(self, *, map_batch):
         try:
-            rules, issues = extract(batch, self.calls.run.target, self.calls)
+            yield
         except PreDispatchError:
-            if not self.calls.dispatched:
-                self._abort_unsent(*self.active, count_map_batch=True)
+            # A legacy map can already have sent its first request before verification fails.
+            if not map_batch or not self.calls.dispatched:
+                self._abort_unsent(*self.active, count_map_batch=map_batch)
                 self.active = None
             raise
         except PreDispatchAppError as exc:
             if not self.calls.dispatched:
-                self._abort_unsent(*self.active, count_map_batch=True, mark_budget_failed=False)
+                self._abort_unsent(
+                    *self.active, count_map_batch=map_batch, mark_budget_failed=False
+                )
                 self.active = None
             raise exc.original from None
         except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
@@ -2074,6 +2031,15 @@ class Journal:
             raise
         finally:
             self.calls.active_key = None
+
+    def extract(self, batch, extract):
+        self.calls.preflight_request(self.calls.models[0], "map", batch.generate)
+        self.calls.preflight_request(self.calls.models[1], "verify", batch.verify)
+        cached = self.begin("map", [batch.generate, batch.verify], [s["id"] for s in batch.sources])
+        if cached is not None:
+            return {k: [parse_statement(v) for v in values] for k, values in cached.items()}, {}
+        with self._legacy_attempt(map_batch=True):
+            rules, issues = extract(batch, self.calls.run.target, self.calls)
         data = {k: [v.model_dump() for v in values] for k, values in rules.items()}
         self.complete(data, valid=not issues)
         return rules, issues
@@ -2086,23 +2052,8 @@ class Journal:
         cached = self.begin(stage, [request], keys)
         if cached is not None:
             return cached
-        try:
+        with self._legacy_attempt(map_batch=False):
             result = self.calls(stage, request)
-        except PreDispatchError:
-            self._abort_unsent(*self.active)
-            self.active = None
-            raise
-        except PreDispatchAppError as exc:
-            if not self.calls.dispatched:
-                self._abort_unsent(*self.active, mark_budget_failed=False)
-                self.active = None
-            raise exc.original from None
-        except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
-            if self.calls.received:
-                self.complete({}, valid=False)
-            raise
-        finally:
-            self.calls.active_key = None
         self.complete(result, valid=result == {"review": []})
         return result
 

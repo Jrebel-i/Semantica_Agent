@@ -132,11 +132,23 @@ def test_document_anchors(refs, items, conflicts, expected):
 
 
 def test_unrelated_publication_does_not_invalidate_evidence(kb):
+    # #39 3b53f16. Events on another document cannot invalidate either anchor encoding.
     from test_document_snapshots import confirm
 
     client, settings = kb
     old = publish_version(client, settings)
-    item = proposal(client, evidence_items=[anchor(old)])
-    confirm(client, settings, stage(client, "独立资料", filename="other.md"))
-    response = approve(client, item)
-    assert response.status_code == 200, response.text
+    ref = f"{old['doc_id']}@{old['version_id']}#L2-L2"
+    for index, evidence in enumerate(
+        (dict(evidence_items=[anchor(old)]), dict(evidence_refs=[ref]))
+    ):
+        item = proposal(client, **evidence)
+        for i in range(2):
+            other = stage(client, f"独立资料{i}", filename=f"other-{index}.md")
+            confirm(client, settings, other)
+        for withdrawn in (True, False):
+            response = client.patch(
+                f"{DOCUMENTS}/{other['doc_id']}/flags", json={"is_deprecated": withdrawn}
+            )
+            assert response.status_code == 200
+        response = approve(client, item)
+        assert response.status_code == 200, response.text

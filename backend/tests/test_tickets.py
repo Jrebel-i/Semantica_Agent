@@ -1,5 +1,6 @@
 """Real, private chat operations feed separately governed ticket snapshots."""
 
+import pytest
 from test_agent_runners_and_probes import _seed_user
 from test_chat_runs import BODY, events, setup
 from test_chat_sessions import chat as chat
@@ -15,23 +16,25 @@ def prepare(chat):
     return client, path, vote
 
 
-def test_ticket_preserves_legacy_topic_without_guessing_anchor(chat):
+@pytest.mark.parametrize("topics", [("settlement",), ("b", "a"), ("a", "b", "a")])
+def test_ticket_preserves_legacy_topic_without_guessing_anchor(chat, topics):
     from sqlalchemy import select
     from sqlalchemy.orm import Session
 
     from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 
     client, _, vote = prepare(chat)
-    ref = "knowledge:air__settlement"
+    refs = [f"knowledge:air__{name}" for name in topics]
     with Session(client.app.state.engine) as db, db.begin():
         event = db.scalar(select(ChatEvent).filter_by(event="tool.result"))
         run = db.get(ChatRun, event.run_id)
         event.payload = dict(
-            event.payload, citations=[dict(ref=ref, zone="C", release_id=run.release_id)]
+            event.payload,
+            citations=[dict(ref=ref, zone="C", release_id=run.release_id) for ref in refs],
         )
     key = data(client.post(vote))["ticket_id"]
     row = next(t for t in data(client.get(ROOT))["items"] if t["ticket_id"] == key)
-    assert row["references"] == [ref]
+    assert row["references"] == sorted(set(refs))
 
 
 def test_review_owns_recall_and_transfers_are_independent(chat):

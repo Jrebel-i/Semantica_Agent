@@ -6,17 +6,17 @@ from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.core.request_context import reply
+from semantica_agent.db.engine import create_session_factory, scalar_page
 from semantica_agent.modules.builds.usecases import current_id
 
 from . import cases
 from .cases import CaseItem, CaseRevision, Change, Status
 from .gold import Gold
-from .router import _reply, _uid
+from .router import _list_snapshot, _uid
 from .tickets import authorize
 
 
@@ -81,9 +81,7 @@ def list_cases(
     keyword: str = Query("", max_length=160),
     status: Status | None = None,
 ) -> ApiEnvelope[EvalCasePage]:
-    uid = _uid(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
-        authorize(db, uid, project_id, "eval:manage", write=False)
+    with _list_snapshot(request, project_id) as (db, _):
         query = cases.latest(project_id)
         if status:
             query = query.where(CaseRevision.status == status)
@@ -92,23 +90,13 @@ def list_cases(
                 CaseRevision.gold["question"].as_string().contains(keyword.strip(), autoescape=True)
                 | CaseRevision.case_id.contains(keyword.strip(), autoescape=True)
             )
-        total = db.scalar(select(func.count()).select_from(query.subquery()))
-        rows = db.scalars(
-            query.order_by(CaseRevision.updated_at.desc(), CaseRevision.case_id)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+        query = query.order_by(CaseRevision.updated_at.desc(), CaseRevision.case_id)
+        total, rows = scalar_page(db, query, (page - 1) * page_size, page_size)
+        items = [CaseItem.model_validate(r) for r in rows]
+        result = EvalCasePage.page_of(
+            items, total, page, page_size, current_release_id=current_id(db, project_id)
         )
-        return _reply(
-            request,
-            EvalCasePage(
-                current_release_id=current_id(db, project_id),
-                items=[CaseItem.model_validate(r) for r in rows],
-                total=total,
-                page=page,
-                page_size=page_size,
-                total_pages=(total + page_size - 1) // page_size,
-            ),
-        )
+        return reply(request, result)
 
 
 @router.post("")
@@ -116,21 +104,30 @@ def import_cases(request: Request, project_id: str, payload: Batch) -> ApiEnvelo
     uid = _uid(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
         project, _ = authorize(db, uid, project_id, "eval:manage")
-        valid = []
-        errors = []
+        valid = {}
         for i, raw in enumerate(payload.items, 1):
             try:
-                gold = Gold.model_validate(raw)
-                gold.validate_scope(project.project_type)
-                valid.append(gold)
+                valid[i] = Gold.model_validate(raw)
             except ValueError:
-                errors.append(RowError(row=i, message="请检查题目、引用、金标与项目类型"))
+                continue
+        documents = cases.project_documents(db, project_id, valid.values())
+        for i, gold in list(valid.items()):
+            try:
+                gold.validate_scope(project.project_type, document_ids=documents)
+            except ValueError:
+                del valid[i]
+        errors = [
+            RowError(row=i, message="请检查题目、引用、金标与项目类型")
+            for i in range(1, len(payload.items) + 1)
+            if i not in valid
+        ]
         rows = []
         if not payload.preview and not errors:
             rows = [
-                CaseItem.model_validate(cases.create(db, project_id, uid, gold)) for gold in valid
+                CaseItem.model_validate(cases.create(db, project_id, uid, gold))
+                for gold in valid.values()
             ]
-        return _reply(request, Report(items=rows, errors=errors, valid_count=len(valid)))
+        return reply(request, Report(items=rows, errors=errors, valid_count=len(valid)))
 
 
 @router.put("/{case_id}")
@@ -141,4 +138,4 @@ def change_case(
     with create_session_factory(request.app.state.engine).begin() as db:
         project, _ = authorize(db, uid, project_id, "eval:manage")
         row = cases.change(db, project, uid, case_id, payload)
-        return _reply(request, CaseItem.model_validate(row))
+        return reply(request, CaseItem.model_validate(row))

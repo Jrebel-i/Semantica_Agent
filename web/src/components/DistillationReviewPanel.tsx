@@ -54,27 +54,9 @@ import {
   type PendingItemRecord,
   type ReviewTabKey,
 } from './DistillationReviewTabs';
-import { RequestStateView, type RequestViewState } from './RequestStateView';
+import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
 
 type ProjectItem = components['schemas']['ProjectItem'];
-type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
-
-function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
-  if (res.kind === 'forbidden' || res.httpStatus === 403) {
-    return {
-      kind: 'forbidden',
-      code: res.code,
-      message: res.message,
-      requestId: res.requestId,
-    };
-  }
-  return {
-    kind: 'error',
-    code: res.code,
-    message: res.message,
-    requestId: res.requestId,
-  };
-}
 
 interface DistillationReviewPanelProps {
   project: ProjectItem;
@@ -439,12 +421,36 @@ function ProposalReviewPanel({
     setInspectedRevision(res.data);
   };
 
-  const submitPatchDraft = async (includeFileEdits: boolean, joint?:BatchChange[], digest?:string) => {
-    if (!detail || !canAlign && (detail.impact_summary?.evidence_only || topicBindings.length || joint ||
-      (includeFileEdits && detail.source==='manual'))) return;
+  function beginReviewAction() {
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
+  }
+
+  function acceptRevision(
+    signal: AbortSignal,
+    res: ApiResult<DistillationProposalDetail>,
+    conflict?: 'draft' | 'decision',
+  ): res is ApiResult<DistillationProposalDetail> & { data: DistillationProposalDetail } {
+    if (signal.aborted) return false;
+    setSubmitting(false);
+    if (res.ok && res.data) return true;
+    if (res.httpStatus === 401 || res.httpStatus === 403) {
+      denyReview(res);
+    } else {
+      setActionError(toErrorState(res));
+      if (res.httpStatus === 409 &&
+          (conflict === 'decision' || (conflict === 'draft' && res.code === 'REVISION_CONFLICT'))) {
+        setConflictStale(true);
+      }
+    }
+    return false;
+  }
+
+  const submitPatchDraft = async (includeFileEdits: boolean, joint?:BatchChange[], digest?:string) => {
+    if (!detail || !canAlign && (detail.impact_summary?.evidence_only || topicBindings.length || joint ||
+      (includeFileEdits && detail.source==='manual'))) return;
+    beginReviewAction();
     setConflictStale(false);
 
     const filePayloads = includeFileEdits
@@ -491,17 +497,7 @@ function ProposalReviewPanel({
       clarifications: cleanedClarifications,
       decision_rationale: rationaleDraft,
     }, signal);
-    if (signal.aborted) return;
-    setSubmitting(false);
-
-    if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 || res.httpStatus === 403) return denyReview(res);
-      setActionError(toErrorState(res));
-      if (res.httpStatus === 409 && res.code === 'REVISION_CONFLICT') {
-        setConflictStale(true);
-      }
-      return;
-    }
+    if (!acceptRevision(signal, res, 'draft')) return;
     setDetail(res.data);
     syncDraftBuffers(res.data);
     setActionNotice(`已保存 rev ${res.data.current_revision}（未执行任何 Git 写入）。`);
@@ -524,9 +520,7 @@ function ProposalReviewPanel({
       }
     }
 
-    setSubmitting(true);
-    setActionError(null);
-    setActionNotice(null);
+    beginReviewAction();
     const {signal}=patchGuardRef.current.next();
     const res = await decideDistillationItem(project.project_id, detail.proposal_id, {
       action,
@@ -536,14 +530,7 @@ function ProposalReviewPanel({
       expected_evidence_sha256: detail.evidence_sha256 ?? null,
       comment: reviewComment.trim(),
     },signal);
-    if(signal.aborted) return;
-    setSubmitting(false);
-    if (!res.ok || !res.data) {
-      if ([401,403].includes(res.httpStatus)) return denyReview(res);
-      setActionError(toErrorState(res));
-      if(res.httpStatus===409) setConflictStale(true);
-      return;
-    }
+    if (!acceptRevision(signal, res, 'decision')) return;
     choose(detail.proposal_id);
     setDetail(res.data);
     setReviewComment('');
@@ -557,99 +544,51 @@ function ProposalReviewPanel({
     await loadQueue();
   };
 
-  const handleCommitApproved = async () => {
+  const handleCommit = async (action: 'commit' | 'reconcile') => {
     if (!detail) return;
-    setSubmitting(true);
-    setActionError(null);
-    setActionNotice(null);
-    const {signal}=patchGuardRef.current.next();
-    const res = await commitApprovedRevision(project.project_id, {
-      proposal_id: detail.proposal_id,
-      revision: detail.current_revision,
-      expected_manifest_sha256: detail.manifest_sha256,
-      commit_message: reviewComment.trim() || detail.title,
-    },signal);
-    if(signal.aborted) return;
+    beginReviewAction();
+    const { signal } = patchGuardRef.current.next();
+    const revision = { proposal_id: detail.proposal_id, revision: detail.current_revision };
+    const res = action === 'reconcile'
+      ? await reconcileZoneCCommit(project.project_id, revision, signal)
+      : await commitApprovedRevision(project.project_id, {
+          ...revision,
+          expected_manifest_sha256: detail.manifest_sha256,
+          commit_message: reviewComment.trim() || detail.title,
+        }, signal);
+    if (signal.aborted) return;
     setSubmitting(false);
-    if (!res.ok || !res.data) {
-      if ([401,403].includes(res.httpStatus)) return denyReview(res);
+    const data = res.ok && res.data;
+    if (!data) {
+      if ([401, 403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
-      // Refresh proposal conflict/status WITHOUT resetting local editedYamls/formBuffers
-      const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
-      if(signal.aborted) return;
-      if([401,403].includes(latest.httpStatus)) return denyReview(latest);
-      if (latest.ok && latest.data) {
-        setDetail(latest.data);
-      }
-      await loadQueue();
-      return;
     }
-    const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
-    if(signal.aborted) return;
-    if([401,403].includes(latest.httpStatus)) return denyReview(latest);
-    if (latest.ok && latest.data) {
-      setDetail(latest.data);
-    }
-    setActionNotice(
-      res.data.idempotent_replay
-        ? `命中幂等提交记录：Git commit ${res.data.commit_sha ?? ''}`
-        : `已原子提交至 Git (${res.data.commit_sha ?? ''})。${res.data.build_job_id ? '已登记构建任务 '+res.data.build_job_id : '构建状态待核对。'}`,
-    );
-    await loadQueue();
-  };
 
-  const handleReconcileCommit = async () => {
-    if (!detail) return;
-    setSubmitting(true);
-    setActionError(null);
-    setActionNotice(null);
-    const {signal}=patchGuardRef.current.next();
-    const res = await reconcileZoneCCommit(project.project_id, {
-      proposal_id: detail.proposal_id,
-      revision: detail.current_revision,
-    },signal);
-    if(signal.aborted) return;
-    setSubmitting(false);
-    if (!res.ok || !res.data) {
-      if([401,403].includes(res.httpStatus)) return denyReview(res);
-      setActionError(toErrorState(res));
-      const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
-      if(signal.aborted) return;
-      if([401,403].includes(latest.httpStatus)) return denyReview(latest);
-      if (latest.ok && latest.data) {
-        setDetail(latest.data);
-      }
-      return;
+    // Refresh the server status without discarding local YAML or form buffers.
+    const latest = await getDistillationItem(project.project_id, detail.proposal_id, signal);
+    if (signal.aborted) return;
+    if ([401, 403].includes(latest.httpStatus)) return denyReview(latest);
+    if (latest.ok && latest.data) setDetail(latest.data);
+    if (data) {
+      const sha = data.commit_sha ?? '';
+      setActionNotice(action === 'reconcile'
+        ? `已完成 Git 核验补记 (${sha})，等待构建发布。`
+        : data.idempotent_replay
+          ? `命中幂等提交记录：Git commit ${sha}`
+          : `已原子提交至 Git (${sha})。${data.build_job_id ? '已登记构建任务 ' + data.build_job_id : '构建状态待核对。'}`);
     }
-    const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
-    if(signal.aborted) return;
-    if([401,403].includes(latest.httpStatus)) return denyReview(latest);
-    if (latest.ok && latest.data) {
-      setDetail(latest.data);
-    }
-    setActionNotice(
-      `已完成 Git 核验补记 (${res.data.commit_sha ?? ''})，等待构建发布。`,
-    );
-    await loadQueue();
+    if (data || action === 'commit') await loadQueue();
   };
 
   const handleReopen = async () => {
     if (!detail) return;
-    setSubmitting(true);
-    setActionError(null);
-    setActionNotice(null);
+    beginReviewAction();
     const {signal}=patchGuardRef.current.next();
     const res = await reopenDistillationItem(project.project_id, detail.proposal_id, {
       expected_revision: detail.current_revision,
       comment: reviewComment.trim() || (detail.status==='rejected'?'重新提交审校':'重开审校'),
     },signal);
-    if(signal.aborted) return;
-    setSubmitting(false);
-    if (!res.ok || !res.data) {
-      if ([401,403].includes(res.httpStatus)) return denyReview(res);
-      setActionError(toErrorState(res));
-      return;
-    }
+    if (!acceptRevision(signal, res)) return;
     if(res.data.project_id!==project.project_id || res.data.proposal_id!==detail.proposal_id ||
       res.data.source!==detail.source || res.data.current_revision!==detail.current_revision+1 || res.data.status!=='pending_review') {
       setActionError({kind:'error',code:'REVISION_CONFLICT',message:'返回的修订与预期不符，请刷新核对。',requestId:null});
@@ -697,13 +636,7 @@ function ProposalReviewPanel({
       field_pairs: fieldPairs,
       decision_rationale: '',
     },signal);
-    if(signal.aborted) return;
-    setSubmitting(false);
-    if (!res.ok || !res.data) {
-      if ([401,403].includes(res.httpStatus)) return denyReview(res);
-      setActionError(toErrorState(res));
-      return;
-    }
+    if (!acceptRevision(signal, res)) return;
     setCreateOpen(false);
     setNewTitle('');
     setPendingMetric({ref:'',display_name:'',business_formula:'',pending_reason:'',dependencies:'',evidence:''});
@@ -1116,8 +1049,8 @@ function ProposalReviewPanel({
                     isKnowledgeOnly={project.type === 'knowledge_only'}
                     onJumpToBlockers={() => setActiveTab('evidence')}
                     onJumpToFiles={() => setActiveTab('files')}
-                    onCommitApproved={() => void handleCommitApproved()}
-                    onReconcileCommit={() => void handleReconcileCommit()}
+                    onCommitApproved={() => void handleCommit('commit')}
+                    onReconcileCommit={() => void handleCommit('reconcile')}
                     refreshProofs={() => void loadDetail(detail.proposal_id)}
                     onProofDenied={result => {
                       denyReview(result);

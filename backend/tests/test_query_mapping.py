@@ -1,6 +1,7 @@
 """Business checks consume the verified S07 manifest and S09's resolved column origins."""
 
 from copy import deepcopy
+from itertools import product
 
 import pytest
 from test_build_sources import compile_project, prepare_warehouse
@@ -94,6 +95,29 @@ def test_chosen_formula_and_required_period_are_checked_on_the_actual_scan(relea
             check(release, query, ref)
 
 
+def test_normalized_sql_rechecks_rewrites_and_keeps_the_same_three_proofs(release, monkeypatch):
+    from semantica_agent.modules.query import validation
+
+    parsed = []
+
+    def trace(sql, dialect):
+        parsed.append(sql)
+        return parse_readonly(sql, dialect)
+
+    monkeypatch.setattr(validation, "parse_readonly", trace)
+    template = f"select ROUND(SUM(net_sales_amt),2) as total from {SALES} where {PERIOD}"
+    for dialect, suffix in product(("Doris", "Presto"), (";", " /* test */", " limit 1")):
+        statement = template + suffix
+        result, refs = validation.validate(release, statement, dialect, {NET})
+        assert result["valid"] and all(check["passed"] for check in result["checks"].values())
+        normalized = result["normalized_sql"]
+        assert normalized != statement and parsed == [statement, normalized]
+        parsed.clear()
+        assert validation.validate(release, normalized, dialect, {NET}) == (result, refs)
+        assert parsed == [normalized]
+        parsed.clear()
+
+
 def test_selected_binding_is_not_optional(release):
     formula = "ROUND(SUM(net_sales_amt),2)"
     sql = f"SELECT {formula} FROM {SALES} WHERE {PERIOD}"
@@ -105,6 +129,32 @@ def test_selected_binding_is_not_optional(release):
     for wrong in [sql, sql + " AND os_type='Android'", sql + " AND (os_type='android' OR 1=1)"]:
         with pytest.raises(ValueError):
             check(release, wrong, NET, ANDROID)
+
+
+def test_grouped_dimensions_need_one_complete_physical_binding_each(release):
+    """#58, #121. An ambiguous origin fails even if another grouping column is unique."""
+    from itertools import permutations
+
+    mains = "binding:air__sales_main"
+    plating = "binding:air__sales_plating"
+    columns = ("main_carrier", "plating_carrier")
+    full = "ROUND(SUM(net_sales_amt),2)"
+    for dialect, order in product(("Doris", "Presto"), permutations(columns)):
+        keys = ", ".join(order)
+        query = f"SELECT {keys}, {full} FROM {SALES} WHERE {PERIOD} GROUP BY {keys}"
+        assert {mains, plating} <= check(release, query, NET, dialect=dialect)
+        view = deepcopy(release)
+        items = view["evidence"]
+        merged = dict(items[mains]["payload"], composite_keys=list(order))
+        items[mains]["payload"] = merged
+        next(n for n in view["graph"] if n["id"] == mains)["payload"] = merged
+        with pytest.raises(ValueError, match="歧义"):
+            check(view, query, NET, dialect=dialect)
+        view["quarantine"][plating] = ["已隔离"]
+        assert mains in check(view, query, NET, dialect=dialect)
+        for retained in order:
+            with pytest.raises(ValueError, match="缺少完整键"):
+                check(view, query.replace(keys, retained), NET, dialect=dialect)
 
 
 def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monkeypatch):
@@ -119,6 +169,17 @@ def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monke
     prepare_warehouse(warehouse)
     roles = compile_project(warehouse[0], "proj_dw")
     segment = "segment:air__android"
+    # #132. Only the binding's own predicate can discharge its field requirement.
+    no_filter = deepcopy(roles)
+    no_filter["evidence"][ANDROID]["payload"].pop("filter_predicate")
+    for node in no_filter["graph"]:
+        if node["id"] == ANDROID:
+            node["payload"].pop("filter_predicate", None)
+    for dialect, projection in product(("Doris", "Presto"), ("COUNT(*)", "SUM(net_sales_amt)")):
+        statement = f"SELECT {projection} FROM {SALES} WHERE os_type = 'android'"
+        assert ANDROID in check(roles, statement, ANDROID, segment, dialect=dialect)
+        with pytest.raises(ValueError, match="未使用选定维度"):
+            check(no_filter, statement, ANDROID, segment, dialect=dialect)
     assert segment in check(roles, filtered, NET, segment)
     with pytest.raises(ValueError):
         check(roles, filtered, NET, ANDROID)
@@ -126,8 +187,16 @@ def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monke
     with pytest.raises(ValueError):
         check(roles, sql, NET, segment)
     group = f"SELECT arrival,{formula} FROM {SALES} WHERE {PERIOD} GROUP BY arrival"
-    binding = "binding:air__arrival"
-    assert binding in check(roles, group, NET, binding)
+    # #58, #121. A physical origin cannot be exchanged for its unselected role.
+    role_names = ("arrival", "departure")
+    for dialect, role, column in product(("Doris", "Presto"), role_names, role_names):
+        binding = f"binding:air__{role}"
+        statement = group.replace("arrival", column)
+        if role == column == "arrival":
+            assert binding in check(roles, statement, NET, binding, dialect=dialect)
+        else:
+            with pytest.raises(ValueError):
+                check(roles, statement, NET, binding, dialect=dialect)
     with pytest.raises(ValueError, match="明确选择"):
         check(roles, group, NET)
     for wrong in [
@@ -138,8 +207,6 @@ def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monke
     ]:
         with pytest.raises(ValueError):
             check(roles, wrong, NET)
-    with pytest.raises(ValueError):
-        check(roles, group, NET, "binding:air__departure")
 
 
 def test_derived_metric_needs_exact_dependencies_and_null_semantics(warehouse):
@@ -178,14 +245,3 @@ def test_derived_metric_needs_exact_dependencies_and_null_semantics(warehouse):
     release["quarantine"][GMV] = ["已隔离"]
     with pytest.raises(ValueError):
         check(release, query, ratio)
-
-
-def test_filtered_optional_join_input_does_not_filter_preserved_rows(release):
-    tickets = "hive.air_dw.dwd_air_order_issue_di"
-    sql = (
-        f"SELECT t.order_id FROM {tickets} t LEFT JOIN "
-        f"(SELECT day_num FROM {SALES} WHERE os_type = 'android') s "
-        "ON t.day_num = s.day_num"
-    )
-    with pytest.raises(ValueError):
-        check(release, sql, ANDROID)

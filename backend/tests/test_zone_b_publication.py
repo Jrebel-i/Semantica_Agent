@@ -2,6 +2,9 @@
 
 import json
 import secrets
+from dataclasses import replace
+from datetime import UTC, datetime
+from itertools import product
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,7 +15,13 @@ from semantica_agent.app import create_app
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.jobs.models import BackgroundJob
-from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.gateway import DtbGatewayError
+from semantica_agent.modules.warehouse.models import (
+    DtbPullBatch,
+    ZoneBLineageEdge,
+    ZoneBTableSnapshot,
+)
+from semantica_agent.modules.warehouse.usecases import migration_columns, migration_lineage
 
 BASE = "/api/v1/builds/proj_dw/dtb-pull"
 CONFIG = {"catalog_whitelist": ["hive"], "enabled": True}
@@ -132,6 +141,113 @@ def test_concurrent_trigger_reuses_pending_query(warehouse):
     assert len(gw.submit_calls) == 1
 
 
+def test_history_pages_preserve_scope_and_global_status_without_loading_raw_exports(warehouse):
+    from sqlalchemy import event
+
+    client, gateway, factory, _ = warehouse
+    snapshots = [pull(client) for _ in range(3)]
+    gateway.mode = "poll_pending"
+    pending = pull(client)
+    with factory.begin() as session:
+        # Force tied timestamps, then exclude one batch through scope isolation.
+        session.get(DtbPullBatch, snapshots[0]["batch_id"]).scope_hash = "prior"
+        for row in session.scalars(select(DtbPullBatch)):
+            row.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    succeeded = [s["batch_id"] for s in snapshots[1:]]
+    ordered = sorted([pending["batch_id"], *succeeded], reverse=True)
+    statements = []
+
+    def capture(conn, cursor, statement, params, context, many):
+        if "dtb_pull_batches" in statement or "zone_b_table_snapshots" in statement:
+            statements.append(statement)
+
+    event.listen(client.app.state.engine, "before_cursor_execute", capture)
+    try:
+        assert pull(client) == pending
+        for batch in [*snapshots[1:], pending]:
+            path = f"{BASE}/batches/{batch['batch_id']}/resume"
+            resumed = client.post(path, json={}).raise_for_status().json()["data"]
+            assert resumed == batch
+        for page, size in product((1, 2, 3, 4), (1, 2)):
+            params = dict(page=page, page_size=size)
+            data = client.get(BASE, params=params).raise_for_status().json()["data"]
+            assert data["total"] == len(ordered)
+            assert data["active_batch_id"] == pending["batch_id"]
+            assert data["latest_succeeded_batch_id"] == max(succeeded)
+            expected = ordered[(page - 1) * size : page * size]
+            assert [item["batch_id"] for item in data["items"]] == expected
+        assert client.get(CATALOG).raise_for_status().json()["data"]["total_tables"] == 2
+    finally:
+        event.remove(client.app.state.engine, "before_cursor_execute", capture)
+    for body in (
+        "raw_tables_json",
+        "raw_tasks_json",
+        "manifest_json",
+        "b1_ossie_yaml",
+        "b3_etl_sql",
+    ):
+        assert statements and not any(body in query for query in statements)
+
+
+def test_table_and_task_poll_resumes_consume_one_submission_per_stage(warehouse):
+    client, gateway, _, _ = warehouse
+    poll = gateway.poll_query_result
+    pending = {}
+
+    def pause(**kwargs):
+        stage = kwargs["query_key"].split("_")[1]
+        answer = poll(**kwargs)
+        if not pending[stage]:
+            return answer
+        pending[stage] -= 1
+        if pending[stage] % 2:
+            raise DtbGatewayError(category="poll_transient", code="RETRY", message="稍后重试")
+        return replace(answer, completed=False)
+
+    gateway.poll_query_result = pause
+    for tables, tasks in ((0, 0), (1, 2), (3, 1), (2, 0)):
+        pending.update(tbl=tables, tsk=tasks)
+        gateway.submit_calls.clear()
+        gateway.download_calls.clear()
+        batch = pull(client)
+        path = f"{BASE}/batches/{batch['batch_id']}/resume"
+        for stage in ["tables"] * tables + ["tasks"] * tasks:
+            assert batch["status"] == "polling" and batch["current_stage"] == f"poll_{stage}"
+            assert len(gateway.submit_calls) == (1 if stage == "tables" else 2)
+            batch = (
+                client.post(path, json=dict(reconcile_action="continue_poll"))
+                .raise_for_status()
+                .json()["data"]
+            )
+        assert batch["status"] == "succeeded"
+        assert [call["template_id"] for call in gateway.submit_calls] == [
+            "metadata_tables_v1",
+            "metadata_tasks_v1",
+        ]
+        assert gateway.download_calls == [batch["table_query_key"], batch["task_query_key"]]
+
+
+@pytest.mark.parametrize("stage", ["tables", "tasks"])
+def test_ambiguous_submit_at_either_stage_never_retries_without_reconciliation(warehouse, stage):
+    client, gateway, _, _ = warehouse
+    submit = gateway.submit_async_query
+
+    def interrupt(**kwargs):
+        if kwargs["template_id"] == f"metadata_{stage}_v1":
+            gateway.mode = "submit_unknown"
+        return submit(**kwargs)
+
+    gateway.submit_async_query = interrupt
+    batch = pull(client)
+    assert batch["status"] == "needs_reconcile"
+    assert batch["failure_stage"] == f"submit_{stage}"
+    path = f"{BASE}/batches/{batch['batch_id']}/resume"
+    for _ in range(2):
+        assert client.post(path, json=dict(reconcile_action="continue_poll")).status_code == 409
+        assert client.post(BASE + "/trigger").status_code == 409
+    assert len(gateway.submit_calls) == (1 if stage == "tables" else 2)
+
+
 def test_only_verified_delivery_can_queue_a_candidate(warehouse):
     client, _, factory, root = warehouse
     batch = pull(client)
@@ -171,6 +287,57 @@ def test_scope_round_trip_requires_new_baseline(warehouse):
     fresh = pull(client)
     assert fresh["scope_changed"] and fresh["status"] == "succeeded"
     assert not fresh["deletion_inference_allowed"]
+
+
+@pytest.mark.parametrize("offset,step", list(product((-1, 0, 1), (-1, 1))))
+def test_published_scope_round_trip_requires_full_build(warehouse, monkeypatch, offset, step):
+    from datetime import timedelta
+    from itertools import count
+    from uuid import UUID
+
+    from test_build_diff import _next
+    from test_join_proofs import release
+
+    from semantica_agent.modules.warehouse import usecases
+
+    client, gw, factory, _ = warehouse
+    clock = datetime.now(UTC)
+    ids = count(100, step)
+    monkeypatch.setattr(usecases, "_utc_now", lambda now=None: clock)
+    monkeypatch.setattr(usecases, "uuid4", lambda: UUID(int=next(ids) << 80, version=4))
+    first = _next(warehouse)
+    assert release(warehouse)().manifest["b_version"] == first["b_version"]
+    for scope in (["hive.air_dw"], ["hive"]):
+        assert (
+            client.put(
+                BASE + "/config",
+                json={**CONFIG, "catalog_whitelist": scope, "confirm_scope_change": True},
+            ).status_code
+            == 200
+        )
+
+    def blocked(code):
+        reply = client.post(
+            "/api/v1/builds/proj_dw/jobs", json=dict(mode="incremental", trigger_reason="范围往返")
+        )
+        assert reply.status_code == 409 and reply.json()["code"] == code
+
+    gw.tables_rows.pop()
+    clock += timedelta(microseconds=offset)
+    if offset < 0 or (offset == 0 and step < 0):
+        # A reset that cannot become the latest batch must keep the old scope closed.
+        assert pull(client)["failure_category"] == "scope_changed"
+        blocked("SNAPSHOT_STALE")
+        clock += timedelta(seconds=1)
+    new = _next(warehouse)
+    with factory() as db:
+        fresh = db.get(DtbPullBatch, new["b_version"])
+        assert fresh.scope_changed and fresh.status == "succeeded"
+        assert not fresh.deletion_inference_allowed
+    blocked("FULL_BUILD_REQUIRED")
+    clock += timedelta(seconds=1)
+    repeated = pull(client)
+    assert repeated["status"] == "succeeded" and not repeated["deletion_candidates"]
 
 
 def test_late_worker_cannot_replace_new_owner(warehouse):
@@ -254,17 +421,20 @@ def test_unreconciled_submit_remains_visible_until_resolved(warehouse):
 def test_deletions_accumulate_until_release(warehouse):
     client, gw, _, _ = warehouse
     assert client.put(BASE + "/config", json={**CONFIG, "max_deletions": 1}).status_code == 200
-    gw.tables_rows.append({**gw.tables_rows[0], "table_name": "third"})
-    pull(client)
-    gw.tables_rows.pop()
-    assert pull(client)["status"] == "succeeded"
-    gw.tables_rows.pop()
-    assert pull(client)["failure_category"] == "deletion_limit_exceeded"
+    rows = [*gw.tables_rows, {**gw.tables_rows[0], "table_name": "third"}]
+    names = [f"hive.{r['database_name']}.{r['table_name']}" for r in rows]
+    # #41. A restored table no longer contributes to the cumulative deletion count.
+    for kept in ((0, 1, 2), (0, 1), (0,), (1, 2), (2,), (0, 2), (0, 1, 2)):
+        gw.tables_rows = [rows[i] for i in kept]
+        result = pull(client)
+        missing = sorted(name for i, name in enumerate(names) if i not in kept)
+        if len(missing) > 1:
+            assert result["failure_category"] == "deletion_limit_exceeded"
+        else:
+            assert result["status"] == "succeeded" and result["deletion_candidates"] == missing
 
 
 def test_conflicting_pagination_and_duplicate_columns_never_publish(warehouse):
-    from dataclasses import replace
-
     client, gw, _, _ = warehouse
     baseline = pull(client)
     poll = gw.poll_query_result
@@ -274,6 +444,143 @@ def test_conflicting_pagination_and_duplicate_columns_never_publish(warehouse):
     gw.tables_rows.append({**gw.tables_rows[0], "data_type": "changed"})
     assert pull(client)["failure_category"] == "duplicate_column"
     assert client.get(BASE).json()["data"]["latest_succeeded_batch_id"] == baseline["batch_id"]
+
+
+def test_only_exact_integers_can_attest_a_single_row_or_page(warehouse):
+    client, gateway, _, _ = warehouse
+    gateway.tables_rows = gateway.tables_rows[:1]
+    gateway.tasks_rows = gateway.tasks_rows[:1]
+    baseline = pull(client)
+    assert baseline["status"] == "succeeded"
+    download = gateway.download_query_artifact
+
+    def mutated_download(**kw):
+        artifact = download(**kw)
+        if not kw["query_key"].startswith(prefix):
+            return artifact
+        assert len(artifact.rows) == 1
+        return replace(artifact, **{key: [value] if key == "pages_received" else value})
+
+    gateway.download_query_artifact = mutated_download
+    for prefix, key, value in product(
+        ("qk_tbl", "qk_tsk"), ("total_count", "pages_expected", "pages_received"), (True, 1.0)
+    ):
+        result = pull(client)
+        assert result["status"] == "failed", (prefix, key, value)
+        assert result["error_code"] == "DTB_INTEGRITY_CHECK_FAILED"
+    assert client.get(BASE).json()["data"]["latest_succeeded_batch_id"] == baseline["batch_id"]
+
+
+def test_single_attachment_requires_every_ordinal_and_both_totals_before_publish(warehouse):
+    client, gateway, _, _ = warehouse
+    poll = gateway.poll_query_result
+    download = gateway.download_query_artifact
+    changes = {}
+
+    def unpaged(read, origin, **kwargs):
+        prefix, metadata = changes.get(origin, ("", {}))
+        updates = metadata if kwargs["query_key"].startswith(prefix) else {}
+        return replace(read(**kwargs), pages_received=None, pages_expected=None, **updates)
+
+    gateway.poll_query_result = lambda **kw: unpaged(poll, "poll", **kw)
+    gateway.download_query_artifact = lambda **kw: unpaged(download, "attachment", **kw)
+    for rows in (gateway.tables_rows, gateway.tasks_rows):
+        for i, row in enumerate(rows, 1):
+            row.update(dtb_row_no=i, dtb_row_count=len(rows))
+    baseline = pull(client)
+    assert baseline["status"] == "succeeded"
+
+    def assert_rejected():
+        rejected = pull(client)
+        assert rejected["status"] == "failed"
+        assert rejected["error_code"] == "DTB_INTEGRITY_CHECK_FAILED"
+        assert rejected["failure_stage"] == "verify_integrity"
+        assert rejected["snapshot_status"] == "rejected" and not rejected["manifest_sha256"]
+        current = client.get(BASE).json()["data"]["latest_succeeded_batch_id"]
+        assert current == baseline["batch_id"]
+
+    for row in gateway.tables_rows + gateway.tasks_rows:
+        for key in ("dtb_row_no", "dtb_row_count"):
+            original = row.pop(key)
+            assert_rejected()
+            row[key] = original + 1
+            assert_rejected()
+            row[key] = original
+    # Exercise task metadata independently, after the tables pass verification.
+    for prefix, origin, metadata in product(
+        ("", "qk_tsk"),
+        ("poll", "attachment"),
+        (dict(total_count=3), dict(total_count=None), dict(truncated=True)),
+    ):
+        changes[origin] = prefix, metadata
+        assert_rejected()
+        changes.clear()
+    restored = pull(client)
+    assert restored["status"] == "succeeded" and restored["manifest_sha256"]
+    assert client.get(BASE).json()["data"]["latest_succeeded_batch_id"] == restored["batch_id"]
+
+
+def test_migration_facts_require_unique_scope_current_batch_and_resolved_columns(warehouse):
+    client, gateway, factory, _ = warehouse
+    settings = client.app.state.settings
+    for row in gateway.tables_rows:
+        row.update(table_name="sales", column_name="amount")
+    old = pull(client)
+    current = pull(client)
+    pid, batch = "proj_dw", current["batch_id"]
+    names = {"sales", "dw.sales", "air_dw.sales", "hive.air_dw.sales", "hive.unknown.sales"}
+    valid = {"air_dw.sales", "hive.air_dw.sales"}
+    with factory() as db:
+        for project, requested in product(
+            (pid, "other"), ({"amount"}, {"missing"}, {"amount", "missing"})
+        ):
+            expected = [
+                (t, "amount", batch)
+                for t in sorted(valid)
+                if project == pid and "amount" in requested
+            ]
+            assert list(migration_columns(db, settings, project, names, requested)) == expected
+        for i, (level, parsed, source, target, warning) in enumerate(
+            product(
+                ("column", "table"),
+                ("parsed", "unknown"),
+                ("resolved", "unresolved"),
+                ("resolved", "unresolved"),
+                (None, "待核对"),
+            )
+        ):
+            db.add(
+                ZoneBLineageEdge(
+                    project_id=pid,
+                    batch_id=batch,
+                    edge_id=f"edge{i}",
+                    edge_level=level,
+                    evidence_source="sql",
+                    parse_status=parsed,
+                    source_table_fqn="hive.hotel_dw.sales",
+                    source_raw_ref="hotel_dw.sales",
+                    source_column=f"value{i}",
+                    source_resolution_status=source,
+                    target_table_fqn="hive.air_dw.sales",
+                    target_raw_ref="air_dw.sales",
+                    target_column="amount",
+                    target_resolution_status=target,
+                    resolution_warning=warning,
+                    created_at=datetime.now(UTC),
+                )
+            )
+        db.flush()
+        for project, snapshot, table in product((pid, "other"), (batch, old["batch_id"]), valid):
+            fact = dict(
+                reason="column_exists", table=table, column="amount", batch=snapshot, line=8
+            )
+            expected = [
+                dict(line=8, target="hive.air_dw.sales.amount", source="hive.hotel_dw.sales.value0")
+            ]
+            if project != pid or snapshot != batch:
+                expected = []
+            assert migration_lineage(db, settings, project, [fact]) == expected
+            assert migration_lineage(db, settings, project, [fact, dict(fact, batch="stale")]) == []
 
 
 def test_composite_key_and_column_order_are_not_sorted_away():

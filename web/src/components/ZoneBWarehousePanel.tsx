@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -25,11 +24,11 @@ import {
   type ZoneBCatalogTreeData,
   type ZoneBTableDetailData,
 } from '../lib/warehouseApi';
-import { RequestStateView, type RequestViewState } from './RequestStateView';
+import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
 import { ZoneBSamplePanel } from './ZoneBSamplePanel';
-import { ZoneBLineagePanel, type LineageControls } from './ZoneBLineagePanel';
+import { ZoneBDiagnostics, ZoneBLineagePanel, type LineageControls } from './ZoneBLineagePanel';
 
 interface LineageStep {
   tableFqn: string;
@@ -41,12 +40,16 @@ interface LineageStep {
 }
 const defaultControls: LineageControls = { direction: 'both', hops: 2 };
 
-type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
 
 interface ZoneBWarehousePanelProps {
   project: ProjectItem;
   canSample?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+}
+
+// Different (catalog, database) pairs may have the same dotted display name.
+function databaseId(catalog: string, database: string) {
+  return JSON.stringify([catalog, database]);
 }
 
 function renderPartitionCell(status: 'partition' | 'non_partition' | 'unknown') {
@@ -57,23 +60,6 @@ function renderPartitionCell(status: 'partition' | 'non_partition' | 'unknown') 
     return <StatusBadge tone="amber">未知分区</StatusBadge>;
   }
   return <span className="text-[12px] text-[var(--muted)]">非分区</span>;
-}
-
-function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
-  if (res.kind === 'forbidden' || res.httpStatus === 403) {
-    return {
-      kind: 'forbidden',
-      code: res.code,
-      message: res.message,
-      requestId: res.requestId,
-    };
-  }
-  return {
-    kind: 'error',
-    code: res.code,
-    message: res.message,
-    requestId: res.requestId,
-  };
 }
 
 export function ZoneBWarehousePanel(props: ZoneBWarehousePanelProps) {
@@ -90,8 +76,8 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
   const [treeLoading, setTreeLoading] = useState<boolean>(true);
   const [treeError, setTreeError] = useState<ErrorBannerState | null>(null);
 
-  const [expandedCatalogs, setExpandedCatalogs] = useState<Record<string, boolean>>({});
-  const [expandedDbs, setExpandedDbs] = useState<Record<string, boolean>>({});
+  // New branches open by default. Search preserves collapsed branches until an explicit toggle-all.
+  const [collapsed, setCollapsed] = useState(() => new Set<string>());
   const [selectedFqn, setSelectedFqn] = useState<string | null>(null);
 
   const [detailData, setDetailData] = useState<ZoneBTableDetailData | null>(null);
@@ -130,8 +116,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     setSelectedFqn(null);
     setSearchText('');
     setPolicyFilter('');
-    setExpandedCatalogs({});
-    setExpandedDbs({});
+    setCollapsed(new Set());
     setActiveTab('schema');
     setDetailError(null);
     setShowDetail(false);
@@ -256,15 +241,11 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
         return;
       }
       setTreeData(res.data);
-      const nextCats: Record<string, boolean> = {};
-      const nextDbs: Record<string, boolean> = {};
       let firstFqn: string | null = null;
       let stillPresent = false;
       const identities = new Set<string>();
       for (const cat of res.data.catalogs ?? []) {
-        nextCats[cat.catalog_name] = true;
         for (const db of cat.databases ?? []) {
-          nextDbs[`${cat.catalog_name}.${db.database_name}`] = true;
           for (const tbl of db.tables ?? []) {
             if (tbl.table_fqn !== `${cat.catalog_name}.${db.database_name}.${tbl.table_name}` ||
                 tbl.catalog_name !== cat.catalog_name || tbl.database_name !== db.database_name || identities.has(tbl.table_fqn)) {
@@ -278,8 +259,6 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
           }
         }
       }
-      setExpandedCatalogs((prev) => ({ ...nextCats, ...prev }));
-      setExpandedDbs((prev) => ({ ...nextDbs, ...prev }));
       const next = stillPresent ? selectedFqn : firstFqn;
       setSelectedFqn(next);
       if (next && res.data.batch_id) void loadDetail(next, res.data.batch_id);
@@ -345,27 +324,44 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
   if (treeError?.kind === 'forbidden') return <RequestStateView state={treeError} />;
 
   const catalogs = treeData?.catalogs ?? [];
-  const allCatalogNodesExpanded =
-    catalogs.length > 0 &&
-    catalogs.every(
-      (cat) =>
-        (expandedCatalogs[cat.catalog_name] ?? true) &&
-        (cat.databases ?? []).every((db) => expandedDbs[`${cat.catalog_name}.${db.database_name}`] ?? true),
-    );
+  const allCatalogNodesExpanded = catalogs.length > 0 && (!collapsed.size || catalogs.every(cat =>
+    !collapsed.has(`catalog:${cat.catalog_name}`) &&
+    (cat.databases ?? []).every(db => !collapsed.has(databaseId(cat.catalog_name, db.database_name))),
+  ));
 
-  const handleToggleAllCatalogs = () => {
-    const nextOpen = !allCatalogNodesExpanded;
-    const nextCats: Record<string, boolean> = {};
-    const nextDbs: Record<string, boolean> = {};
-    for (const cat of catalogs) {
-      nextCats[cat.catalog_name] = nextOpen;
-      for (const db of cat.databases ?? []) {
-        nextDbs[`${cat.catalog_name}.${db.database_name}`] = nextOpen;
+  function handleToggleAllCatalogs() {
+    const next = new Set<string>();
+    if (allCatalogNodesExpanded) {
+      for (const cat of catalogs) {
+        next.add(`catalog:${cat.catalog_name}`);
+        for (const db of cat.databases ?? []) next.add(databaseId(cat.catalog_name, db.database_name));
       }
     }
-    setExpandedCatalogs(nextCats);
-    setExpandedDbs(nextDbs);
-  };
+    setCollapsed(next);
+  }
+
+  function renderBranch(id: string, open: boolean, label: string, count: number) {
+    const catalog = id.startsWith('catalog:');
+    const Chevron = open ? ChevronDown : ChevronRight;
+    const Icon = catalog ? Database : open ? FolderOpen : Folder;
+    const toggle = () => setCollapsed(prev => {
+      const next = new Set(prev);
+      if (open) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+    return (
+      <button type="button" aria-expanded={open} onClick={toggle}
+        className={`flex w-full items-center gap-1 rounded-[7px] px-1 py-1.5 text-left ${catalog ? 'text-[13.5px]' : 'text-[13px]'} text-[var(--ink)] transition-colors hover:bg-[var(--tint2)]`}>
+        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--muted)]">
+          <Chevron className="h-3.5 w-3.5" />
+        </span>
+        <Icon aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--warning)]" />
+        <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+        <span className="shrink-0 pl-1 text-[11px] tabular-nums text-[var(--muted)]">{count}</span>
+      </button>
+    );
+  }
 
   return (
     <section
@@ -478,80 +474,20 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                 </div>
               ) : (
                 catalogs.map((cat) => {
-                  const catOpen = expandedCatalogs[cat.catalog_name] ?? true;
+                  const catId = `catalog:${cat.catalog_name}`;
+                  const catOpen = !collapsed.has(catId);
                   return (
                     <div key={cat.catalog_name} data-testid={`zone-b-catalog-${cat.catalog_name}`}>
-                      <button
-                        type="button"
-                        aria-expanded={catOpen}
-                        onClick={() =>
-                          setExpandedCatalogs((prev) => ({
-                            ...prev,
-                            [cat.catalog_name]: !catOpen,
-                          }))
-                        }
-                        className="flex w-full items-center gap-1 rounded-[7px] px-1 py-1.5 text-left text-[13.5px] text-[var(--ink)] transition-colors hover:bg-[var(--tint2)]"
-                      >
-                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--muted)]">
-                          {catOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          )}
-                        </span>
-                        <Database
-                          aria-hidden="true"
-                          className="h-4 w-4 shrink-0 text-[var(--warning)]"
-                        />
-                        <span className="min-w-0 flex-1 truncate font-medium">
-                          {cat.catalog_name}
-                        </span>
-                        <span className="shrink-0 pl-1 text-[11px] tabular-nums text-[var(--muted)]">
-                          {cat.table_count}
-                        </span>
-                      </button>
-
+                      {renderBranch(catId, catOpen, cat.catalog_name, cat.table_count)}
                       {catOpen && (
                         <div className="my-0.5 ml-[13px] space-y-0.5 border-l border-[var(--line)] pl-[8px]">
                           {(cat.databases ?? []).map((db) => {
                             const dbKey = `${cat.catalog_name}.${db.database_name}`;
-                            const dbOpen = expandedDbs[dbKey] ?? true;
+                            const dbId = databaseId(cat.catalog_name, db.database_name);
+                            const dbOpen = !collapsed.has(dbId);
                             return (
                               <div key={dbKey} data-testid={`zone-b-db-${dbKey}`}>
-                                <button
-                                  type="button"
-                                  aria-expanded={dbOpen}
-                                  onClick={() =>
-                                    setExpandedDbs((prev) => ({ ...prev, [dbKey]: !dbOpen }))
-                                  }
-                                  className="flex w-full items-center gap-1 rounded-[7px] px-1 py-1.5 text-left text-[13px] text-[var(--ink)] transition-colors hover:bg-[var(--tint2)]"
-                                >
-                                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--muted)]">
-                                    {dbOpen ? (
-                                      <ChevronDown className="h-3.5 w-3.5" />
-                                    ) : (
-                                      <ChevronRight className="h-3.5 w-3.5" />
-                                    )}
-                                  </span>
-                                  {dbOpen ? (
-                                    <FolderOpen
-                                      aria-hidden="true"
-                                      className="h-4 w-4 shrink-0 text-[var(--warning)]"
-                                    />
-                                  ) : (
-                                    <Folder
-                                      aria-hidden="true"
-                                      className="h-4 w-4 shrink-0 text-[var(--warning)]"
-                                    />
-                                  )}
-                                  <span className="min-w-0 flex-1 truncate font-medium">
-                                    {db.database_name}
-                                  </span>
-                                  <span className="shrink-0 pl-1 text-[11px] tabular-nums text-[var(--muted)]">
-                                    {db.table_count}
-                                  </span>
-                                </button>
-
+                                {renderBranch(dbId, dbOpen, db.database_name, db.table_count)}
                                 {dbOpen && (
                                   <div className="my-0.5 ml-[13px] space-y-0.5 border-l border-[var(--line)] pl-[8px]">
                                     {(db.tables ?? []).map((tbl) => {
@@ -927,24 +863,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                       </div>
                     )}
 
-                    {(detailData.diagnostics ?? []).length > 0 && (
-                      <div
-                        data-testid="zone-b-diagnostics"
-                        className="space-y-1.5 rounded-[10px] bg-[var(--warm)] p-3.5 text-[12.5px]"
-                      >
-                        <div className="flex items-center gap-1.5 font-semibold text-[var(--warning)]">
-                          <AlertTriangle className="h-4 w-4 shrink-0" />
-                          <span>解析与序号诊断 ({(detailData.diagnostics ?? []).length})</span>
-                        </div>
-                        <ul className="space-y-1 font-mono text-[11.5px] text-[var(--sub)]">
-                          {(detailData.diagnostics ?? []).map((diag, idx) => (
-                            <li key={idx}>
-                              [{String(diag.code)}] {String(diag.message)}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
+                    <ZoneBDiagnostics items={detailData.diagnostics} />
 
                     <div
                       data-testid="zone-b-cross-candidates"

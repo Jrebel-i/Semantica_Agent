@@ -5,12 +5,15 @@ import {
   collectAllFolderPaths,
   collectAncestorPaths,
   collectFolderPathSet,
+  countFolderNodes,
   defaultExpandedFolders,
   directFolderCount,
   expandPathMap,
   extractCompleteFolderDocs,
   folderNeedsFetch,
+  foldersInOrder,
   groupDocumentsByFolder,
+  documentSelection,
   shouldShowRootPager,
 } from './zoneATree';
 
@@ -51,6 +54,65 @@ function doc(docId: string, folderPath: string, filename: string): ZoneADocument
 }
 
 describe('zoneATree pure helpers', () => {
+  it('checks exactly the document IDs sent in a migration, including names inherited by plain objects', () => {
+    const keys = ['', '1', '中文', '__proto__', 'constructor', 'toString'];
+    for (const count of [0, 32, 33]) for (let mask = 0; mask < 1 << keys.length; mask++) {
+      const selected = keys.filter((_, i) => mask & (1 << i));
+      const ids = [...selected, ...Array.from({ length: count }, (_, i) => 'doc-' + i)];
+      const paths = Object.fromEntries(ids.map(id => [id, '']));
+      Object.defineProperty(paths, 'hidden', { value: 'a.md' });
+      const selection = documentSelection(paths);
+      expect(selection.ids).toEqual(Object.keys(paths));
+      for (const id of [...keys, 'doc-0', 'hidden', 1, null, undefined]) {
+        expect(selection.includes(id)).toBe(selection.ids.some(key => key === id));
+      }
+    }
+  });
+
+  it('walks only open branches in display order for every expansion subset', () => {
+    const nodes = [
+      folder('a', 3, 2, [
+        folder('a/b', 2, 1, [folder('a/b/c', 1, 0)]),
+        folder('a/d', 1, 1),
+      ]),
+      folder('x', 0),
+    ];
+    const paths = ['a', 'a/b', 'a/b/c', 'a/d', 'x'];
+    const all = Object.fromEntries(paths.map(path => [path, true]));
+    expect(countFolderNodes(nodes)).toBe(paths.length);
+    expect([...collectFolderPathSet(nodes)]).toEqual(paths);
+    expect(collectAllFolderPaths(nodes, false)).toEqual(all);
+    expect(collectAllFolderPaths(nodes, true)).toEqual({ a: true, 'a/b': true, 'a/d': true });
+    for (let mask = 0; mask < 2 ** paths.length; mask++) {
+      const expanded = Object.fromEntries(paths.map((path, i) => [path, Boolean(mask & (1 << i))]));
+      const visible = paths.filter(path => collectAncestorPaths(path).every(part => expanded[part]));
+      expect(Array.from(foldersInOrder(nodes, expanded), node => node.path)).toEqual(visible);
+      expect(areAllFoldersExpanded(nodes, expanded)).toBe(visible.length === paths.length);
+    }
+    expect(areAllFoldersExpanded([], {})).toBe(false);
+  });
+
+  it('partitions each page independently of unknown folders and preserves original item order', () => {
+    const paths = ['a', 'a/b', 'a/b', 'unknown', ''];
+    const nodes = [folder('a', 3, 3, [folder('a/b', 2)])];
+    const known = collectFolderPathSet(nodes);
+    const docs = paths.map((path, i) => doc(String(i), path, i + '.md'));
+    for (let mask = 0; mask < 2 ** docs.length; mask++) {
+      const page = docs.filter((_, i) => mask & (1 << i));
+      const { byFolder, rootItems } = groupDocumentsByFolder(page, known);
+      const complete = extractCompleteFolderDocs(nodes, page, {
+        selectedFolder: '', useMatching: false, total: docs.length,
+      });
+      expect(rootItems).toEqual(page.filter(item => !known.has(item.folder_path)));
+      for (const path of known) {
+        const items = page.filter(item => item.folder_path === path);
+        expect(byFolder.get(path) ?? []).toEqual(items);
+        const all = docs.filter(item => item.folder_path === path);
+        expect(complete[path]).toEqual(items.length === all.length ? all : undefined);
+      }
+    }
+  });
+
   it.each([
     ['', []],
     ['  /  ', []],

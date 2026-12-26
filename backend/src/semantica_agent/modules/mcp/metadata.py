@@ -15,11 +15,16 @@ TOOLS = frozenset({"describe_tables", "lookup_dim_values", "trace_lineage"})
 
 
 def _describe(view, tables, names):
+    requested = set(names)
+    if not requested <= tables.keys():
+        raise unavailable()
     bindings = defaultdict(set)
     for node in view["graph"]:
         if node["kind"] not in ("field", "binding") or not node["sql_eligible"]:
             continue
         evidence = view["evidence"][node["id"]]
+        if evidence["table_ref"] not in requested:
+            continue
         key = (evidence["table_ref"], evidence["column"])
         bindings[key].add(node["id"])
         if node["kind"] == "binding":
@@ -28,7 +33,7 @@ def _describe(view, tables, names):
     for ref, proof in view.get("join_proofs", {}).items():
         scope = proof["scope"]
         start, end = scope["tables"]
-        if start in tables and end in tables:
+        if start in requested and end in tables:
             joins[start].append(
                 dict(
                     ref=ref,
@@ -40,8 +45,6 @@ def _describe(view, tables, names):
             )
     rows = []
     for name in names:
-        if name not in tables:
-            raise unavailable()
         table = tables[name]
         columns = []
         for c in table["columns"]:
@@ -65,8 +68,12 @@ def _describe(view, tables, names):
     return dict(tables=rows), "表粒度仅供核对。未映射列仅供发现，加工血缘不能证明关联键。"
 
 
-def _concept_matches(concepts, keyword):
-    for ref, concept in concepts.items():
+def _concepts(view):
+    return {n["id"]: n["payload"] for n in view["graph"] if n["kind"] == "concept"}
+
+
+def _concept_matches(view, keyword):
+    for ref, concept in _concepts(view).items():
         for alias in concept.get("ai_context", {}).get("synonyms", []):
             if keyword in alias.casefold():
                 yield dict(
@@ -77,16 +84,17 @@ def _concept_matches(concepts, keyword):
                 )
 
 
-def _physical_matches(view, tables, concepts, keyword, args):
+def _physical_matches(view, tables, keyword, args):
     table, column = args.get("table_fqn"), args.get("column_name")
-    if table and table not in tables:
-        raise unavailable()
+    if table:
+        if table not in tables:
+            raise unavailable()
+        tables = {table: tables[table]}
     matches = []
     roles = set()
     inline = set()
+    # Both sets can only grow. Once ambiguous, top_k cannot select a meaning.
     for fqn, b1 in tables.items():
-        if table and fqn != table:
-            continue
         for field in b1["columns"]:
             name = field["name"]
             if column and name != column:
@@ -94,6 +102,8 @@ def _physical_matches(view, tables, concepts, keyword, args):
             for record in field.get("inline_enum_values", []):
                 if any(keyword in value.casefold() for value in record.values()):
                     inline.add((fqn, name))
+                    if len(inline) > 1:
+                        return None
                     matches.append(
                         dict(
                             table_fqn=fqn,
@@ -103,14 +113,17 @@ def _physical_matches(view, tables, concepts, keyword, args):
                             confidence=1.0,
                         )
                     )
+    concepts = None
     for node in view["graph"]:
         if node["kind"] != "binding" or not node["sql_eligible"]:
             continue
         data = node["payload"]
         mapping = view["evidence"][node["id"]]
         fqn, field = mapping["table_ref"], mapping["column"]
-        if fqn not in tables or table and fqn != table or column and field != column:
+        if fqn not in tables or column and field != column:
             continue
+        if concepts is None:
+            concepts = _concepts(view)
         concept = concepts[data["concept_ref"]]
         name = concept["display_name"]
         value = binding_literal(node)
@@ -118,6 +131,8 @@ def _physical_matches(view, tables, concepts, keyword, args):
         relevant = any(keyword in label.casefold() for label in [name, *aliases, value or ""])
         if relevant or (fqn, field) in inline:
             roles.add((data["concept_ref"], data.get("role_alias", "default")))
+            if len(roles) > 1:
+                return None
         if relevant and value:
             matches.append(
                 dict(
@@ -129,9 +144,6 @@ def _physical_matches(view, tables, concepts, keyword, args):
                     confidence=1.0,
                 )
             )
-    # Resolve ambiguity before applying top_k, including columns without a literal predicate.
-    if len(roles) > 1 or len(inline) > 1:
-        return None
     return matches
 
 
@@ -143,12 +155,11 @@ def _lookup(view, tables, args, knowledge):
         or limit < 1
         or any(k in args and not args[k].strip() for k in ("table_fqn", "column_name"))
     ):
-        raise AppError(status_code=422, code="INVALID_TOOL_ARGUMENTS", message="请核对关键词与数量")
-    concepts = {n["id"]: n["payload"] for n in view["graph"] if n["kind"] == "concept"}
+        raise AppError.invalid("INVALID_TOOL_ARGUMENTS", "请核对关键词与数量")
     if knowledge:
-        matches = list(_concept_matches(concepts, keyword))
+        matches = list(_concept_matches(view, keyword))
     else:
-        matches = _physical_matches(view, tables, concepts, keyword, args)
+        matches = _physical_matches(view, tables, keyword, args)
         if matches is None:
             return dict(matches=[]), "存在多个概念或角色，请先澄清数据集和字段。"
     matches.sort(
@@ -185,17 +196,19 @@ def query(state, context, project_type, name, args):
         "knowledge_only",
     }:
         raise unavailable()
-    tables = {
-        n["payload"]["table_fqn"]: n["payload"]
-        for n in view["graph"]
-        if n["kind"] == "table" and n["zone"] == "B" and n["payload"]["query_policy"] == "queryable"
-    }
     if name == "trace_lineage":
         with Session(state.engine) as session:
             result = trace(session, view, args)
         return result, "仅用于加工血缘追溯，不授予查询或关联权限。" + (
             "展开受限，结果不完整。" if result["truncated"] else ""
         )
+    if name == "lookup_dim_values" and project_type == "knowledge_only":
+        return _lookup(view, {}, args, True)
+    tables = {
+        n["payload"]["table_fqn"]: n["payload"]
+        for n in view["graph"]
+        if n["kind"] == "table" and n["zone"] == "B" and n["payload"]["query_policy"] == "queryable"
+    }
     if name == "lookup_dim_values":
-        return _lookup(view, tables, args, project_type == "knowledge_only")
+        return _lookup(view, tables, args, False)
     return _describe(view, tables, args["table_fqns"])

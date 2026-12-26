@@ -125,3 +125,89 @@ def test_b_only_ticket_does_not_lose_warehouse_references():
     ticket.references = [f"doc-{i}" for i in range(32)]
     promote(SimpleNamespace(add=rows.append), project, "actor", ticket)
     assert rows[1].gold["references"] == []
+
+
+def _numeric_document(chat, monkeypatch):
+    from uuid import UUID, uuid4
+
+    from semantica_agent.modules.documents import usecases
+
+    # A UUID4 prefix can contain an uninterrupted run of eleven or more digits.
+    first = UUID("12345678-9012-4abc-8123-456789abcdef")
+    with monkeypatch.context() as patch:
+        ids = iter([first])
+        patch.setattr(usecases, "uuid4", lambda: next(ids, None) or uuid4())
+        client, _, vote = prepare(chat)
+    ticket = ROOT + "/" + data(client.post(vote))["ticket_id"]
+    ref = "doc_" + first.hex[:14]
+    assert ref in data(client.post(ticket + "/approve"))["references"]
+    return client, ticket, ref
+
+
+def test_numeric_document_survives_transfer_review_and_recall(chat, monkeypatch):
+    from test_eval_runs import ROOT as RUNS
+    from test_eval_runs import START, process
+
+    from semantica_agent.modules.chat import sandbox
+
+    client, ticket, ref = _numeric_document(chat, monkeypatch)
+    key = data(client.post(ticket + "/promote-to-eval"))["case_id"]
+    url = URL + "/" + key
+    for revision, action in enumerate(("approve", "disable", "enable", "edit", "approve"), 1):
+        payload = dict(expected_revision=revision, action=action)
+        if action == "edit":
+            payload["gold"] = dict(question="订单口径", references=[ref, ref])
+        row = data(client.put(url, json=payload))
+        assert row["revision"] == revision + 1 and ref in row["gold"]["references"]
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: client.app.state.chat_sandbox)
+    run = data(client.post(RUNS, json=START))
+    assert process(client) == "succeeded"
+    report = data(client.get(RUNS + "/" + run["run_id"]))
+    assert report["recall"] == dict(denominator=1, value=1)
+    assert report["items"][0]["missing_refs"] == []
+
+
+def test_numeric_document_exemption_is_project_and_field_specific(chat, monkeypatch):
+    client, _, ref = _numeric_document(chat, monkeypatch)
+    same = dict(GOLD, references=[ref])
+    other = URL.replace("kb_gamma", "dw_alpha")
+    altered = [ref[:-1] + "b", ref.upper(), "ｄ" + ref[1:], "x" + ref, ref + "x", "13800000000"]
+    mixed = [
+        same,
+        None,
+        *(dict(same, references=[ref, value]) for value in altered),
+        dict(same, question=ref),
+        dict(same, expected_answer=ref),
+        dict(same, clarifications=[ref]),
+        same,
+    ]
+    for preview in (True, False):
+        report = data(client.post(URL, json=dict(preview=preview, items=mixed)))
+        assert report["valid_count"] == 2
+        assert [e["row"] for e in report["errors"]] == list(range(2, len(mixed)))
+        assert not report["items"] and not data(client.get(URL))["total"]
+        foreign = data(client.post(other, json=dict(preview=preview, items=[same])))
+        assert foreign["valid_count"] == 0 and not foreign["items"]
+        assert [e["row"] for e in foreign["errors"]] == [1]
+        imported = data(client.post(URL, json=dict(preview=preview, items=[same])))
+        assert imported["valid_count"] == 1 and len(imported["items"]) == int(not preview)
+    (item,) = imported["items"]
+    assert item["gold"]["references"] == [ref]
+    approved = client.put(
+        URL + "/" + item["case_id"], json=dict(action="approve", expected_revision=1)
+    )
+    assert data(approved)["status"] == "approved"
+
+    from sqlalchemy import event
+
+    reads = []
+
+    @event.listens_for(client.app.state.engine, "before_cursor_execute")
+    def track(conn, cursor, statement, params, context, many):
+        if "zone_a_documents" in statement:
+            reads.append(statement)
+
+    for gold, expected in ((GOLD, 0), (dict(GOLD, references=[ref] * 32), 1)):
+        reads.clear()
+        batch = data(client.post(URL, json=dict(preview=True, items=[gold] * 100)))
+        assert batch["valid_count"] == 100 and len(reads) == expected

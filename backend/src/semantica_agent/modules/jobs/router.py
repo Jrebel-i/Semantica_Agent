@@ -4,11 +4,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
+from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
-    get_request_id,
-    get_trace_id,
+    reply,
     resolve_project_scope,
 )
 from semantica_agent.modules.iam.dependencies import require_platform_session
@@ -30,14 +29,12 @@ from semantica_agent.modules.jobs.usecases import (
 )
 from semantica_agent.modules.projects.usecases import require_project_access
 
-router = APIRouter(tags=["jobs"])
-
-
-@router.get(
-    "/api/v1/system/jobs",
-    response_model=ApiEnvelope[PaginatedData[JobItem]],
-    dependencies=[Depends(require_platform_session)],
+router = APIRouter(
+    prefix="/api/v1/system/jobs", tags=["jobs"], dependencies=[Depends(require_platform_session)]
 )
+
+
+@router.get("")
 def get_jobs(
     request: Request,
     project_id: Annotated[str | None, Query(max_length=64)] = None,
@@ -56,20 +53,10 @@ def get_jobs(
         page=page,
         page_size=page_size,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.get(
-    "/api/v1/system/jobs/{job_id}",
-    response_model=ApiEnvelope[JobDetailItem],
-    dependencies=[Depends(require_platform_session)],
-)
+@router.get("/{job_id}")
 def get_job(
     request: Request,
     job_id: str,
@@ -82,21 +69,10 @@ def get_job(
         job_id,
         project_id=resolved_project,
     )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
+    return reply(request, data)
 
 
-@router.post(
-    "/api/v1/system/jobs",
-    status_code=201,
-    response_model=ApiEnvelope[JobDetailItem],
-    dependencies=[Depends(require_platform_session)],
-)
+@router.post("", status_code=201)
 def post_job(
     request: Request,
     payload: SubmitJobInput,
@@ -112,10 +88,8 @@ def post_job(
     )
     settings = request.app.state.settings
     if payload.kind in BUSINESS_KINDS:
-        raise AppError(
-            status_code=403,
-            code="IAM_PERMISSION_DENIED",
-            message="Business jobs must be submitted through their owning workflow",
+        raise AppError.forbidden(
+            "IAM_PERMISSION_DENIED", "Business jobs must be submitted through their owning workflow"
         )
     created = submit_job(engine, payload)
 
@@ -136,20 +110,10 @@ def post_job(
         )
 
     detail = get_job_detail(engine, created.job_id, project_id=payload.project_id)
-    return make_envelope(
-        code="OK",
-        message="created",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=detail,
-    )
+    return reply(request, detail, "created")
 
 
-@router.post(
-    "/api/v1/system/jobs/recover",
-    response_model=ApiEnvelope[RecoverySummary],
-    dependencies=[Depends(require_platform_session)],
-)
+@router.post("/recover")
 def post_recover_jobs(
     request: Request,
     payload: RecoverJobsInput | None = None,
@@ -184,10 +148,4 @@ def post_recover_jobs(
             settings=settings,
         )
 
-    return make_envelope(
-        code="OK",
-        message="recovered",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=summary,
-    )
+    return reply(request, summary, "recovered")

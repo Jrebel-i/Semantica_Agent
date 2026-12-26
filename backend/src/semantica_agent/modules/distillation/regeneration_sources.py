@@ -67,7 +67,7 @@ def verify_link(db, proposal, frozen, user_id, *, provenance_only=False, refresh
             raise stale()
         if provenance_only:
             return
-        actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence")
+        actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence", project_id=pid)
         check_alignment(db, project, proposal.proposal_id, actor)
     elif provenance_only or refreshed:
         feedback_origin(db, proposal)

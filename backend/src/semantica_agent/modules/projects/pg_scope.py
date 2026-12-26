@@ -19,6 +19,13 @@ SearchPermission = Literal["ask:chat", "knowledge:assets", "retrieval:debug", "b
 _RUNTIME = "semantica_runtime"
 _BUILDER = "semantica_builder"
 
+_SERVER = text("""
+SELECT current_setting('server_version_num')::integer, current_setting('server_version'),
+       max(extversion) FILTER (WHERE extname='vector'),
+       max(extversion) FILTER (WHERE extname='pg_trgm')
+FROM pg_extension
+WHERE extname IN ('vector','pg_trgm') AND extnamespace='public'::regnamespace
+""")
 _ROLES = text("""
 SELECT r.rolname, current_user AS connection_role,
        has_schema_privilege(r.oid,'semantica_search','USAGE') AS usable,
@@ -28,8 +35,11 @@ SELECT r.rolname, current_user AS connection_role,
            OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=r.oid)) AS safe
 FROM pg_roles r WHERE r.rolname IN ('semantica_runtime','semantica_builder')
 """)
+# Privileges depend on the table and role, not the number of policies on the table.
+# Treat NULL as a failed check for either login, just as for separate result rows.
 _POLICIES = text("""
-SELECT c.relname, p.policyname,p.qual,p.with_check,p.cmd,p.roles,p.permissive,
+WITH acl AS MATERIALIZED (
+SELECT n.nspname, c.relname, count(*)=2 AND bool_and((
        c.relrowsecurity AND c.relforcerowsecurity AND c.relkind='r'
        AND c.relowner <> r.oid AND row_security_active(c.oid)
        AND has_table_privilege(r.oid,c.oid,'SELECT')
@@ -49,12 +59,16 @@ SELECT c.relname, p.policyname,p.qual,p.with_check,p.cmd,p.roles,p.permissive,
        AND has_any_column_privilege(r.oid,c.oid,'INSERT') =
            has_table_privilege(r.oid,c.oid,'INSERT')
        AND has_table_privilege(r.oid,c.oid,'INSERT') =
-           ((r.rolname='semantica_runtime') = (c.relname IN ('projects','release_holders'))) AS safe
+           ((r.rolname='semantica_runtime') = (c.relname IN ('projects','release_holders')))
+    ) IS TRUE) AS safe
 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-JOIN pg_policies p ON p.schemaname=n.nspname AND p.tablename=c.relname
 CROSS JOIN pg_roles r
 WHERE n.nspname='semantica_search' AND c.relname = ANY(:tables)
 AND r.rolname IN ('semantica_runtime','semantica_builder')
+GROUP BY n.nspname, c.relname
+)
+SELECT a.relname,p.policyname,p.qual,p.with_check,p.cmd,p.roles,p.permissive,a.safe
+FROM acl a JOIN pg_policies p ON p.schemaname=a.nspname AND p.tablename=a.relname
 """)
 
 
@@ -70,19 +84,11 @@ def preflight(session: Session, role: str, *, dimensions: tuple[int, ...] = ()) 
     """Only inspect installed features. Generated search columns require PG 12 or later."""
     if session.get_bind().dialect.name != "postgresql":
         raise _failure("当前连接不是 PostgreSQL")
-    version = int(session.scalar(text("SHOW server_version_num")))
+    version, server, vector, trgm = session.execute(_SERVER).one()
     if version < 120000:
         raise _failure("PostgreSQL 版本不支持生成列，至少需要 12")
-    installed = dict(
-        session.execute(
-            text("""
-        SELECT extname, extversion FROM pg_extension
-         WHERE extname IN ('vector','pg_trgm') AND extnamespace='public'::regnamespace
-    """)
-        ).all()
-    )
-    for name in ("vector", "pg_trgm"):
-        if name not in installed:
+    for name, installed in (("vector", vector), ("pg_trgm", trgm)):
+        if installed is None:
             raise _failure(f"请由数据库管理员在 public 安装 {name} 扩展")
     roles = session.execute(_ROLES).all()
     if len(roles) != 2 or not all(r.safe and r.usable and r.connection_role == role for r in roles):
@@ -168,8 +174,6 @@ def preflight(session: Session, role: str, *, dimensions: tuple[int, ...] = ()) 
         None,
     )
     rows = session.execute(_POLICIES, {"tables": sorted(tables)}).all()
-    if len(rows) != 2 * len(expected):
-        raise _failure()
     for row in rows:
         key = row.relname, row.policyname
         actual = (
@@ -178,10 +182,12 @@ def preflight(session: Session, role: str, *, dimensions: tuple[int, ...] = ()) 
             " ".join(row.qual.split()) if row.qual else None,
             " ".join(row.with_check.split()) if row.with_check else None,
         )
-        if not row.safe or row.roles != ["public"] or actual != expected.get(key):
+        if not row.safe or row.roles != ["public"] or actual != expected.pop(key, None):
             raise _failure()
+    if expected:
+        raise _failure()
 
-    return {"server_version": session.scalar(text("SHOW server_version")), **installed}
+    return {"server_version": server, "pg_trgm": trgm, "vector": vector}
 
 
 def _bind(session: Session, pid: str, release: str = ""):
@@ -200,11 +206,7 @@ def _verify(session: Session, project: Project):
         {"pid": project.project_id},
     )
     if not owner or owner != project.owner_token:
-        raise AppError(
-            status_code=409,
-            code="PROJECT_PG_OWNER_CONFLICT",
-            message="无法确认 PostgreSQL 项目归属",
-        )
+        raise AppError.conflict("PROJECT_PG_OWNER_CONFLICT", "无法确认 PostgreSQL 项目归属")
 
 
 def register(session: Session, project: Project, *, restore: bool = False):
@@ -240,13 +242,11 @@ def authorize_scope(
         or (building and permission != "builds:manage")
     ):
         raise _failure()
-    actor = resolve_job_actor(session, user_id=user_id, job_id="pg_search")
+    actor = resolve_job_actor(session, user_id=user_id, job_id="pg_search", project_id=project_id)
     require_permission(actor, permission, project_id=project_id)
     project = session.get(Project, project_id)
     if not project or project.status != "active":
-        raise AppError(
-            status_code=409, code="PROJECT_NOT_READY", message="项目未开通 PostgreSQL 检索"
-        )
+        raise AppError.conflict("PROJECT_NOT_READY", "项目未开通 PostgreSQL 检索")
     preflight(session, _BUILDER if building else _RUNTIME)
     if not building:
         # Shared for the entire authenticated read, including exception paths.
@@ -291,5 +291,5 @@ def search_transaction(
                 ),
                 {"pid": project_id, "rid": release_id},
             ):
-                raise AppError(status_code=404, code="RELEASE_NOT_FOUND", message="未找到指定发布")
+                raise AppError.not_found("RELEASE_NOT_FOUND", "未找到指定发布")
         yield session

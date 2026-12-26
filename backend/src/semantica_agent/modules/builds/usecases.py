@@ -1,14 +1,15 @@
 """Project builds pin the exact verified inputs before competing for the project slot."""
 
 import json
-from math import ceil
 
 from sqlalchemy import Engine, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from semantica_agent.config import Settings
+from semantica_agent.core.envelope import project_row
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.impacts import impact_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.builds.policy import (
     assess,
@@ -31,9 +32,9 @@ def project_for(session: Session, pid: str, actor: SessionData, *, write=False) 
     require_permission(actor, "builds:manage", project_id=pid)
     project = session.get(Project, pid)
     if not project:
-        raise AppError(status_code=404, code="PROJECT_NOT_FOUND", message="项目不存在")
+        raise AppError.not_found("PROJECT_NOT_FOUND", "项目不存在")
     if write and project.status != "active":
-        raise AppError(status_code=409, code="PROJECT_INACTIVE", message="项目未启用，无法构建")
+        raise AppError.conflict("PROJECT_INACTIVE", "项目未启用，无法构建")
     return project
 
 
@@ -48,7 +49,7 @@ def check_scope(session: Session, settings: Settings, pid: str, inputs: dict) ->
         or cfg.approved_scope_hash != cfg.scope_hash
         or _scope(cfg, settings) != (inputs["scope"], True)
     ):
-        raise AppError(status_code=409, code="BUILD_SCOPE_CHANGED", message="数仓授权范围已变更")
+        raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓授权范围已变更")
     return cfg
 
 
@@ -66,32 +67,24 @@ def active_job(session: Session, pid: str) -> str | None:
 
 def _item(build: Build, job: BackgroundJob) -> BuildItem:
     failed = job.state == "failed" or build.stage == "missing_index"
-    return BuildItem(
-        storage_backend=build.storage_backend,
-        document_mode=build.document_mode,
-        online_recall=build.online_recall,
+    return project_row(
+        BuildItem,
+        build,
         integrity="failed" if failed else "verified" if build.stage == "published" else "pending",
-        job_id=build.job_id,
-        mode=build.mode,
-        reused_chunks=build.reused_chunks,
-        trigger_reason=build.trigger_reason,
         status=job.state,
         stage="failed" if job.state == "failed" else build.stage,
         created_at=_format_utc(job.created_at),
-        graph_count=build.graph_count,
-        graph_total=build.graph_total,
-        chunk_count=build.chunk_count,
-        chunk_total=build.chunk_total,
-        a_version=build.a_version,
-        b_version=build.b_version,
-        c_commit=build.c_commit,
-        release_id=build.release_id,
         failure=job.error_code if job.state == "failed" else None,
     )
 
 
 def _history(pid: str):
-    return select(Build, BackgroundJob).join(BackgroundJob).where(Build.project_id == pid)
+    return (
+        select(Build, BackgroundJob)
+        .join(BackgroundJob)
+        .options(defer(BackgroundJob.payload_json), defer(BackgroundJob.result_json))
+        .where(Build.project_id == pid)
+    )
 
 
 def list_builds(
@@ -106,7 +99,7 @@ def list_builds(
     risk: str | None = None,
     cursor: int = 0,
 ) -> BuildPage:
-    with create_session_factory(engine).begin() as session:
+    with impact_snapshot(engine) as session:
         project = project_for(session, pid, actor)
         current = session.execute(
             _history(pid).join(
@@ -119,41 +112,47 @@ def list_builds(
             session.scalar(select(func.count()).select_from(Build).where(Build.project_id == pid))
             or 0
         )
-        rows = session.execute(
-            _history(pid)
-            .order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
-            .offset((page - 1) * size)
-            .limit(size)
-        )
-        query = _history(pid)
+        offset = (page - 1) * size
+        query = _history(pid).order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
+        rows = session.execute(query.offset(offset).limit(size)).all() if offset < total else []
         if job_id:
-            query = query.where(Build.job_id == job_id)
-        target = session.execute(
-            query.order_by(BackgroundJob.created_at.desc(), Build.job_id.desc()).limit(1)
-        ).first()
+            target = session.execute(query.where(Build.job_id == job_id)).first()
+        elif rows and offset == 0:
+            target = rows[0]
+        else:
+            target = session.execute(query.limit(1)).first() if total else None
         if job_id and not target:
-            raise AppError(status_code=404, code="BUILD_NOT_FOUND", message="未找到指定构建")
+            raise AppError.not_found("BUILD_NOT_FOUND", "未找到指定构建")
         from .schemas import AssetImpact
         from .views import runtime_impacts
+        from .visibility import effective_recall
 
         affected = []
+        version = current[0].release_id if current else None
         verified = not current or current[0].published_digest == digest(current[0].manifest)
         if current and verified:
             view = json.loads(current[0].manifest)
-            for ref, causes in sorted(runtime_impacts(session, settings, project, view).items()):
+            pinned = version if current[0].stage == "published" else None
+            impacts = runtime_impacts(
+                session,
+                settings,
+                project,
+                view,
+                online_recall=effective_recall(session, view, pinned),
+            )
+            for ref, causes in sorted(impacts.items()):
                 status = "hidden" if ref in view.get("topics", {}) else "quarantine"
                 if all(c["recovery_basis"] for c in causes) and ref not in view["quarantine"]:
                     status = "recovered"
                 affected.append(AssetImpact(ref=ref, status=status, causes=causes))
-        return BuildPage(
+        return BuildPage.page_of(
             impacts_verified=verified,
             impacts=affected,
-            report=report_for(target, current_id(session, pid), risk, cursor),
+            report=report_for(target, version, risk, cursor),
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,
             total=total,
-            total_pages=ceil(total / size),
             active_job_id=active_job(session, pid),
             current=_item(*current) if current else None,
         )
@@ -161,12 +160,7 @@ def list_builds(
 
 def _available(session: Session, pid: str) -> None:
     if job_id := active_job(session, pid):
-        raise AppError(
-            status_code=409,
-            code="BUILD_QUEUE_LOCKED",
-            message="已有构建作业",
-            data={"job_id": job_id},
-        )
+        raise AppError.conflict("BUILD_QUEUE_LOCKED", "已有构建作业", data={"job_id": job_id})
 
 
 def compile_manifest(
@@ -211,10 +205,8 @@ def compile_manifest(
             inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
         ), delta
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        raise AppError(
-            status_code=409,
-            code="BUILD_INPUT_INVALID",
-            message="无法核验构建来源或索引配置，请检查快照与平台设置",
+        raise AppError.conflict(
+            "BUILD_INPUT_INVALID", "无法核验构建来源或索引配置，请检查快照与平台设置"
         ) from exc
 
 
@@ -226,9 +218,7 @@ def _missing_history(engine, settings, project, version, inputs, user_id):
     except MissingIndex:
         return True
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-        raise AppError(
-            status_code=409, code="RELEASE_UNAVAILABLE", message="无法核验历史发布"
-        ) from exc
+        raise AppError.conflict("RELEASE_UNAVAILABLE", "无法核验历史发布") from exc
     return False
 
 
@@ -249,9 +239,7 @@ def submit_build(
         _available(session, pid)
         base = current_id(session, pid)
         if payload.mode == "incremental" and not base:
-            raise AppError(
-                status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
-            )
+            raise AppError.conflict("FULL_BUILD_REQUIRED", "首次请执行全量构建")
         if change:
             from .document_policy import authorize, validate
 
@@ -290,7 +278,10 @@ def submit_build(
             from semantica_agent.modules.iam.usecases import resolve_job_actor
 
             authorize(
-                resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id), pid
+                resolve_job_actor(
+                    session, user_id=actor.user.user_id, job_id=request_id, project_id=pid
+                ),
+                pid,
             )
             validate(session, live, change)
         _available(session, pid)
@@ -298,9 +289,7 @@ def submit_build(
             _history(pid).where(Build.published_digest == fingerprint)
         ).one_or_none()
         if current_id(session, pid) != base:
-            raise AppError(
-                status_code=409, code="BUILD_BASE_CHANGED", message="生效版本已变更，请重试"
-            )
+            raise AppError.conflict("BUILD_BASE_CHANGED", "生效版本已变更，请重试")
         now = _utc_now()
         blocked = (delta and delta["gate"] == "blocked") or (
             settings.build_strict_isolation and inputs["quarantine"]
@@ -313,10 +302,9 @@ def submit_build(
             existing[0].published_digest = None
             existing = None
         if existing and existing[0].release_id != base:
-            raise AppError(
-                status_code=409,
-                code="RELEASE_ALREADY_BUILT",
-                message=f"来源已有完整版本，请对比并回滚至 {existing[0].release_id}",
+            raise AppError.conflict(
+                "RELEASE_ALREADY_BUILT",
+                f"来源已有完整版本，请对比并回滚至 {existing[0].release_id}",
             )
         from .events import check_approvals
 

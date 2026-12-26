@@ -3,13 +3,14 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Annotated, Literal, get_args
+from typing import Annotated, get_args
 
 from pydantic import Field, field_validator, model_validator
 
 from .contracts import (
     AdvisoryDefectCode,
     AuditDefect,
+    DefectCode,
     InventoryResponse,
     Key,
     ObligationDisposition,
@@ -20,10 +21,12 @@ from .contracts import (
     SemanticAuditResponse,
     SourceAuditVerdict,
     SourceObligationInventory,
-    SubstantiveDefectCode,
     Text,
+    Verdict,
 )
+from .contracts import SubstantiveDefectCode as SubstantiveDefectCode
 from .coverage import index_sources, validate_dispositions
+from .quarantine import valid_coordinates
 
 PositiveLine = Annotated[int, Field(strict=True, ge=1)]
 
@@ -110,31 +113,13 @@ class InventoryWireV3(Record):
     )
 
 
-Verdict = Literal[
-    "PASS",
-    "FAIL_REPAIRABLE",
-    "FAIL_BLOCKING",
-    "INCOMPLETE",
-]
-
-
-class WireDisposition(Record):
-    obligation_id: Key
-
-    disposition: Literal[
-        "COVERED",
-        "MISSING",
-        "DISTORTED",
-    ]
-
-    claim_ids: list[Key] = Field(
-        default_factory=list,
-        max_length=128,
-    )
+class WireDisposition(ObligationDisposition):
+    # Keep the published schema name while sharing the canonical field constraints.
+    pass
 
 
 class WireDefect(Record):
-    code: SubstantiveDefectCode | AdvisoryDefectCode
+    code: DefectCode
     evidence: EvidenceRef | None = None
 
     claim_id: Key | None = None
@@ -182,7 +167,7 @@ class DefectBinding:
 
 
 class CrossDefect(Record):
-    code: SubstantiveDefectCode | AdvisoryDefectCode
+    code: DefectCode
 
     evidence: list[SourcePointer] = Field(
         min_length=1,
@@ -243,56 +228,43 @@ class EvidenceIndex:
         self._include_literals = include_literals
         self._sources = {}
         self._refs = {}
+        self._ref_names = {}
+        self._literal_refs = {}
+        self._positions = {}
         self.obligation_evidence = {}
         self.bindings: list[DefectBinding] = []
         for span in self.spans:
             key = span.source_id
+            first, last = span.start_line, span.end_line
             rows = tuple(r["text"] for r in span.lines)
             if (
                 key in self._sources
                 or not rows
-                or span.start_line < 1
-                or len(rows) != span.end_line - span.start_line + 1
+                or not valid_coordinates(first, last, None, None)
+                or len(rows) != last - first + 1
                 or "\n".join(rows) != span.text
-                or any(
-                    type(r["line_no"]) is not int
-                    or r["line_no"] != span.start_line + i
-                    or r.get("section_id", span.section_id) != span.section_id
-                    for i, r in enumerate(span.lines)
-                )
             ):
                 raise ValueError("INVALID_SOURCE")
             start, end = span.start_offset, span.end_offset
-            if start is not None or end is not None:
-                if (
-                    len(rows) != 1
-                    or type(start) is not int
-                    or type(end) is not int
-                    or start < 0
-                    or end - start != len(rows[0])
-                ):
-                    raise ValueError("INVALID_FRAGMENT")
-            if any(
-                (r.get("start_offset", start), r.get("end_offset", end)) != (start, end)
-                for r in span.lines
+            if not valid_coordinates(first, last, start, end) or (
+                start is not None and end - start != len(rows[0])
             ):
                 raise ValueError("INVALID_FRAGMENT")
+            for line, row in enumerate(span.lines, first):
+                if (
+                    type(row["line_no"]) is not int
+                    or row["line_no"] != line
+                    or row.get("section_id", span.section_id) != span.section_id
+                ):
+                    raise ValueError("INVALID_SOURCE")
+                left, right = row.get("start_offset", start), row.get("end_offset", end)
+                if (left, right) != (start, end) or (
+                    start is not None and (type(left) is not int or type(right) is not int)
+                ):
+                    raise ValueError("INVALID_FRAGMENT")
             self._sources[key] = (span, rows)
             refs = self._refs[key] = {}
-            literals = self._literal_refs = getattr(self, "_literal_refs", {})
-            literal_refs = literals[key] = {}
             for line, text in enumerate(rows, span.start_line):
-                for match in self._LITERAL_RE.finditer(text):
-                    ref = f"l{len(literal_refs) + 1}"
-                    literal_refs[ref] = ResolvedEvidence(
-                        key,
-                        span.section_id,
-                        line,
-                        line,
-                        (start or 0) + match.start(),
-                        (start or 0) + match.end(),
-                        match.group(),
-                    )
                 if len(text) > 256:
                     for i in range(0, len(text), 256):
                         a = (start or 0) + i
@@ -300,9 +272,27 @@ class EvidenceIndex:
                         refs[f"e{len(refs) + 1}"] = ResolvedEvidence(
                             key, span.section_id, line, line, a, a + len(part), part
                         )
+            self._ref_names[key] = {ev: name for name, ev in refs.items()}
 
     def __contains__(self, key: str) -> bool:
         return key in self._sources
+
+    def _literals(self, key):
+        """Receipt replay only needs evidence coordinates. Index literals on first use."""
+        if key not in self._literal_refs:
+            span, rows = self._sources[key]
+            base = span.start_offset or 0
+            literals = {}
+            for line, text in enumerate(rows, span.start_line):
+                for match in self._LITERAL_RE.finditer(text):
+                    literals[f"l{len(literals) + 1}"] = (
+                        line,
+                        base + match.start(),
+                        base + match.end(),
+                        match.group(),
+                    )
+            self._literal_refs[key] = literals
+        return self._literal_refs[key]
 
     def payload(self, key):
         span, rows = self._sources[key]
@@ -311,31 +301,35 @@ class EvidenceIndex:
             data["refs"] = [
                 [k, v.start_line, v.start_offset, v.end_offset] for k, v in refs.items()
             ]
-        if self._include_literals and (literals := self._literal_refs[key]):
-            data["literals"] = [
-                [k, v.start_line, v.start_offset, v.end_offset, v.text] for k, v in literals.items()
-            ]
+        if self._include_literals and (literals := self._literals(key)):
+            data["literals"] = [[ref, *literal] for ref, literal in literals.items()]
         return data
 
     def resolve_literal(self, source_id: str, ref: str, evidence: ResolvedEvidence) -> str:
-        literal = self._literal_refs.get(source_id, {}).get(ref)
-        if (
-            literal is None
-            or not self.contains(source_id, evidence)
-            or not (
-                evidence.start_line <= literal.start_line <= evidence.end_line
-                and (
-                    evidence.start_offset is None
-                    or (
-                        literal.start_offset is not None
-                        and evidence.start_offset <= literal.start_offset
-                        and literal.end_offset <= evidence.end_offset
-                    )
-                )
-            )
+        literal = self._literals(source_id).get(ref) if source_id in self else None
+        if literal is None or not self.contains(source_id, evidence):
+            raise ValueError("UNGROUNDED_LITERAL")
+        line, start, end, text = literal
+        if not evidence.start_line <= line <= evidence.end_line or (
+            evidence.start_offset is not None
+            and not evidence.start_offset <= start < end <= evidence.end_offset
         ):
             raise ValueError("UNGROUNDED_LITERAL")
-        return literal.text
+        return text
+
+    def _line_evidence(self, key, first, last):
+        span, rows = self._sources[key]
+        if not span.start_line <= first <= last <= span.end_line:
+            raise ValueError("INVALID_RANGE")
+        offset = first - span.start_line
+        text = (
+            rows[offset] if first == last else "\n".join(rows[offset : last - span.start_line + 1])
+        )
+        if not text.strip():
+            raise ValueError("INVALID_EVIDENCE")
+        return ResolvedEvidence(
+            key, span.section_id, first, last, span.start_offset, span.end_offset, text
+        )
 
     def resolve(
         self, source_id: str, pointer: EvidenceRef, *, require_full_line=False
@@ -344,27 +338,17 @@ class EvidenceIndex:
             isinstance(pointer, SourcePointer) and pointer.source_id != source_id
         ):
             raise ValueError("UNKNOWN_SOURCE")
-        span, rows = self._sources[source_id]
         if isinstance(pointer, IndexedPointer):
             result = self._refs[source_id].get(pointer.ref)
             if not result:
                 raise ValueError("UNKNOWN_REF")
+            if not result.text.strip():
+                raise ValueError("INVALID_EVIDENCE")
         else:
-            a, b = pointer.lines
-            if not span.start_line <= a <= b <= span.end_line:
-                raise ValueError("INVALID_RANGE")
-            result = ResolvedEvidence(
-                source_id,
-                span.section_id,
-                a,
-                b,
-                span.start_offset,
-                span.end_offset,
-                "\n".join(rows[a - span.start_line : b - span.start_line + 1]),
-            )
-        if not result.text.strip() or (
-            require_full_line
-            and (result.start_offset is not None or result.start_line != result.end_line)
+            first, last = pointer.lines
+            result = self._line_evidence(source_id, first, last)
+        if require_full_line and (
+            result.start_offset is not None or result.start_line != result.end_line
         ):
             raise ValueError("INVALID_EVIDENCE")
         return result
@@ -376,10 +360,18 @@ class EvidenceIndex:
         return self.resolve(owners[0], EvidencePointer(lines=[line, line]), require_full_line=True)
 
     def contains(self, source_id: str, evidence: ResolvedEvidence) -> bool:
+        if source_id != evidence.source_id or source_id not in self._sources:
+            return False
+        if not valid_coordinates(
+            evidence.start_line, evidence.end_line, evidence.start_offset, evidence.end_offset
+        ):
+            return False
+        if evidence in self._ref_names[source_id]:
+            return bool(evidence.text.strip())
         try:
-            return evidence == self.resolve(
-                source_id, EvidencePointer(lines=[evidence.start_line, evidence.end_line])
-            ) or (bool(evidence.text.strip()) and evidence in self._refs[source_id].values())
+            return evidence == self._line_evidence(
+                source_id, evidence.start_line, evidence.end_line
+            )
         except ValueError:
             return False
 
@@ -387,18 +379,23 @@ class EvidenceIndex:
         span, rows = self._sources[key]
         parts = tuple(text.split("\n"))
         width = len(parts)
-        for idx, row in enumerate(rows):
-            if row == parts[0] and rows[idx : idx + width] == parts:
+        if key not in self._positions:
+            positions, fragments = {}, {}
+            for idx, row in enumerate(rows):
+                positions.setdefault(row, []).append(idx)
+            for ev in self._refs[key].values():
+                fragments.setdefault(ev.text, []).append(ev)
+            self._positions[key] = positions, fragments
+        positions, fragments = self._positions[key]
+        for idx in positions.get(parts[0], ()):
+            if width == 1 or rows[idx : idx + width] == parts:
                 first = span.start_line + idx
-                yield self.resolve(key, EvidencePointer(lines=[first, first + width - 1]))
-        for ev in self._refs[key].values():
-            if ev.text == text:
-                yield ev
+                yield self._line_evidence(key, first, first + width - 1)
+        yield from fragments.get(text, ())
 
     def pointer(self, item):
-        for ref, value in self._refs[item.source_id].items():
-            if item == value:
-                return {"ref": ref}
+        if ref := self._ref_names[item.source_id].get(item):
+            return {"ref": ref}
         return {"lines": [item.start_line, item.end_line]}
 
 
@@ -419,20 +416,46 @@ def _obligation_identity(role, item, evidence, counts, *, value_or_operator=_UNS
 
 
 def restore_inventory_evidence(response: InventoryResponse, *, role, sources, expected_source_ids):
-    """Recover the exact owned occurrence from the canonical receipt, including repeated lines."""
+    """Scan each obligation shape once. Per anchor the ordinals must be 0, 1, ... in order."""
     rows = index_sources(response.inventories, expected_source_ids)
     sidecar = {}
     for key, row in rows.items():
-        counts = Counter()
+        if key not in sources:
+            raise ValueError("UNKNOWN_SOURCE")
+        groups = {}
         for item in row.obligations:
-            for ev in sources.matching_evidence(key, item.source_span):
-                oid, parts = _obligation_identity(role, item, ev, counts)
-                if oid == item.id:
-                    counts[parts] += 1
-                    sidecar[role, key, oid] = ev
-                    break
-            else:
+            shape = (
+                item.source_span,
+                item.kind,
+                item.polarity,
+                item.value_or_operator,
+                item.applies_to,
+            )
+            groups.setdefault(shape, []).append(item)
+        matched = {}
+        for group in groups.values():
+            pending = {item.id: i for i, item in enumerate(group)}
+            if len(pending) != len(group):
                 raise ValueError("INVALID_EVIDENCE")
+            counts = Counter()
+            for ev in sources.matching_evidence(key, group[0].source_span):
+                previous = -1
+                while pending:
+                    oid, parts = _obligation_identity(role, group[0], ev, counts)
+                    pos = pending.pop(oid, None)
+                    if pos is None:
+                        break
+                    if pos <= previous:
+                        raise ValueError("INVALID_EVIDENCE")
+                    previous = pos
+                    matched[oid] = ev
+                    counts[parts] += 1
+                if not pending:
+                    break
+            if pending:
+                raise ValueError("INVALID_EVIDENCE")
+        for item in row.obligations:
+            sidecar[role, key, item.id] = matched[item.id]
     sources.obligation_evidence.update(sidecar)
 
 
@@ -443,6 +466,7 @@ def materialize_inventory_v3(
     sources: EvidenceIndex,
     expected_source_ids: tuple[str, ...],
 ) -> InventoryResponse:
+    expected_source_ids = tuple(expected_source_ids)
     rows = index_sources(wire.inventories, expected_source_ids)
     result = []
     sidecar = {}
@@ -472,7 +496,9 @@ def materialize_inventory_v3(
                 ObligationItem(
                     id=oid,
                     source_span=evidence.text,
-                    **item.model_dump(exclude={"evidence", "value_ref", "value_or_operator"}),
+                    kind=item.kind,
+                    polarity=item.polarity,
+                    applies_to=item.applies_to,
                     value_or_operator=value,
                 )
             )
@@ -506,7 +532,7 @@ def materialize_audit_v3(
     claim_evidence=None,
     expected_source_ids=None,
 ) -> SemanticAuditResponse:
-    keys = tuple(claim_aliases) if expected_source_ids is None else expected_source_ids
+    keys = tuple(claim_aliases if expected_source_ids is None else expected_source_ids)
     votes = index_sources(wire.verdicts, keys)
     result = []
     bindings = []
@@ -538,6 +564,7 @@ def materialize_audit_v3(
             )
             for d in vote.dispositions
         ]
+        links = {row.obligation_id: tuple(row.claim_ids) for row in rows} if vote.defects else {}
         defects = []
         for d in vote.defects:
             mid = lookup(claims, d.claim_id) if d.claim_id else None
@@ -552,11 +579,7 @@ def materialize_audit_v3(
             if ev and not sources.contains(key, ev):
                 raise ValueError("FOREIGN_EVIDENCE")
             defects.append(_defect(d.code, ev, d.detail, mid))
-            linked = (
-                (mid,)
-                if mid
-                else tuple(c for row in rows if row.obligation_id == oid for c in row.claim_ids)
-            )
+            linked = (mid,) if mid else links.get(oid, ())
             bindings.append(DefectBinding(key, role, d.code, oid, linked, ev, d.detail))
         normalized = SourceAuditVerdict(
             source_id=key,

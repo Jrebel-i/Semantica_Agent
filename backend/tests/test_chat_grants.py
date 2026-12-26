@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from test_agent_runners_and_probes import PLAT_LITELLM_SECRET, _seed_user
 from test_chat_sessions import API, KB, data
 from test_chat_sessions import chat as chat
@@ -100,6 +102,12 @@ def test_rechecks_login_owner_project_permission_and_run_state(chat):
     _seed_user(chat[1], user_id="usr_other", username="other", role_id="admin")
     with factory() as db:
         run = db.get(ChatRun, "r1")
+        # A write outside this session's identity map must be visible on the next read.
+        for ready in (False, True):
+            db.execute(
+                ChatRun.__table__.update().where(ChatRun.run_id == "r1").values(search_done=ready)
+            )
+            assert verify(db, mcp, "mcp", "kb_gamma", "r1").search_done is ready
         for kind, key, value in (
             (ChatRun, "status", "stopped"),
             (ChatRun, "active_slot", None),
@@ -416,9 +424,10 @@ def test_skill_grant_revoked_even_when_chat_remains_allowed(chat):
     with factory.begin() as db:
         run = db.get(ChatRun, "r1")
         run.context_manifest = {"skills": [{"name": "personal"}]}
-        token = issue(run, "mcp")
+        grants = {a: issue(run, a) for a in ("mcp", "model")}
         db.flush()
-        verify(db, token, "mcp", "kb_gamma", "r1")
+        for audience, token in grants.items():
+            verify(db, token, audience, "kb_gamma", "r1")
         db.get(IamRole, "admin").permissions_json = json.dumps(["ask:chat"])
         now = datetime.now(UTC)
         db.merge(
@@ -433,8 +442,9 @@ def test_skill_grant_revoked_even_when_chat_remains_allowed(chat):
         db.flush()
         actor = resolve_job_actor(db, user_id=run.user_id, job_id="r1")
         require_permission(actor, "ask:chat", project_id="kb_gamma")
-        with pytest.raises(AppError):
-            verify(db, token, "mcp", "kb_gamma", "r1")
+        for audience, token in grants.items():
+            with pytest.raises(AppError):
+                verify(db, token, audience, "kb_gamma", "r1")
 
 
 def test_pi_rpc_wire_options_without_storage_or_tools(chat, gateway):
@@ -455,8 +465,25 @@ def test_pi_rpc_wire_options_without_storage_or_tools(chat, gateway):
         dict(max_tokens=1024),
         dict(max_completion_tokens=0),
         dict(max_completion_tokens=True),
+        dict(unsupported=True),
     ):
         assert client.post(ENDPOINT, headers=headers, json=payload | override).status_code == 422
     assert not gateway[0]
-    assert client.post(ENDPOINT, headers=headers, json=payload).status_code == 200
-    assert gateway[0][0][2] == dict(BODY, max_tokens=16384, stream_options={"include_usage": True})
+
+    @settings(max_examples=12, deadline=None)
+    @given(st.integers(1, 65536), st.sets(st.sampled_from(("store", "tools", "stream_options"))))
+    @example(16384, {"store", "tools", "stream_options"})
+    def replay(limit, defaults):
+        body = dict(BODY, max_completion_tokens=limit, **{k: payload[k] for k in defaults})
+        before = len(gateway[0])
+        assert client.post(ENDPOINT, headers=headers, json=body).status_code == 200
+        assert len(gateway[0]) == before + 1
+        expected = dict(BODY, max_tokens=limit, stream_options={"include_usage": True})
+        assert gateway[0][-1][2] == expected
+        assert (
+            client.post(ENDPOINT, headers=headers, json=dict(body, max_tokens=limit)).status_code
+            == 422
+        )
+        assert len(gateway[0]) == before + 1
+
+    replay()

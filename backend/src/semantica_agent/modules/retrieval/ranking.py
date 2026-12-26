@@ -6,13 +6,14 @@ import re
 from collections import Counter
 from datetime import UTC, datetime
 from functools import lru_cache
+from sys import float_info
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.builds.index_http import ModelClient
-from semantica_agent.modules.builds.indexes import open_indexes
+from semantica_agent.modules.builds.index_http import ModelClient, indexed_values
+from semantica_agent.modules.builds.indexes import open_indexes, query_embedding
 from semantica_agent.modules.credentials.usecases import resolve_credential_secret
 from semantica_agent.modules.operations.models import InfraService
 from semantica_agent.modules.operations.usecases import (
@@ -127,10 +128,8 @@ def vector_scores(engine, settings, release, units, query):
     with Session(engine, expire_on_commit=False) as session:
         project = session.get(Project, release.project_id)
     indexes = open_indexes(settings, engine, project, view["index_config"])
-    query_vector = indexes.stores.embed([query])[0]
+    query_vector = query_embedding(indexes.stores.embed, query, view["index_config"]["dim"])
     norm = math.hypot(*query_vector)
-    if not norm or not math.isfinite(norm) or len(query_vector) != view["index_config"]["dim"]:
-        raise ValueError("Malformed embedding")
     scores = {}
     for chunk in view["chunks"]:
         ref = chunk["id"] if chunk["zone"] == "A" else chunk["source"]
@@ -166,12 +165,10 @@ def rerank(engine, settings, pid, query, texts):
             raise ValueError("Configuration changed")
     client = ModelClient({}, {"rerank": service}, {"rerank": secret})
     data = client.rerank(query, texts)
-    rows = sorted(data, key=lambda row: row["index"])
-    if [row["index"] for row in rows] != list(range(len(texts))) or not all(
-        math.isfinite(r["score"]) for r in rows
-    ):
+    scores = indexed_values(data, len(texts), "score", "Incomplete reranking")
+    if not all(type(score) in (int, float) and abs(score) <= float_info.max for score in scores):
         raise ValueError("Incomplete reranking")
-    return [r["score"] for r in rows]
+    return scores
 
 
 def search(
@@ -191,8 +188,8 @@ def search(
         results = rank(engine, settings, release, request, user_id=user_id, permission=permission)
         return (results, release) if include_release else results
     except (SQLAlchemyError, ValueError, TypeError, KeyError, OSError, IndexError) as exc:
-        raise AppError(
-            status_code=503, code="RETRIEVAL_UNAVAILABLE", message="发布检索来源不可用，请稍后重试"
+        raise AppError.unavailable(
+            "RETRIEVAL_UNAVAILABLE", "发布检索来源不可用，请稍后重试"
         ) from exc
 
 
@@ -203,16 +200,17 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
     )
     if not a_recall_enabled:
         zones.discard("A")
-    units = catalog(release.manifest, zones)
     q = request.query.casefold()
     scores = {}
     ranks = {}
     is_pg = release.vectors is None
     selected = dict.fromkeys(request.channels)
+    channels = None
     if is_pg:
         channels = candidates(
             engine, settings, release, user_id, permission, request.query, sorted(zones), selected
         )
+    units = catalog(release.manifest, zones, candidates=channels)
     by_channel = {}
     for kind in selected:
         if kind == "c_graph":
@@ -241,20 +239,32 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             try:
                 results = vector_scores(engine, settings, release, units, request.query)
             except (AppError, ValueError, TypeError, KeyError, OSError, IndexError) as exc:
-                raise AppError(
-                    status_code=503,
-                    code="RETRIEVAL_UNAVAILABLE",
-                    message="向量检索不可用，请稍后重试",
+                raise AppError.unavailable(
+                    "RETRIEVAL_UNAVAILABLE", "向量检索不可用，请稍后重试"
                 ) from exc
         by_channel[kind] = results
     for channel, results in by_channel.items():
         for i, ref in enumerate(sorted(results, key=lambda k: (-results[k], k))[:CHANNEL_LIMIT], 1):
             scores.setdefault(ref, {})[channel] = results[ref]
             ranks.setdefault(ref, {})[channel] = i
-    more = supplements(release.manifest, units, set(scores), datetime.now(UTC).date(), q)
+    more = {}
+    if "A" in zones and scores:
+        more = supplements(release.manifest, units, set(scores), datetime.now(UTC).date(), q)
+    fused = {
+        ref: sum((1.5 if k == "exact" else 1) / (_RRF_K + r) for k, r in ranks.get(ref, {}).items())
+        for ref in scores.keys() | more.keys()
+    }
+    if request.evidence_ref:
+        if request.evidence_ref not in fused:
+            raise AppError.not_found("EVIDENCE_UNAVAILABLE", "出处不可用，请重新检索")
+        selected_refs = [request.evidence_ref]
+    else:
+        # Reranking only permutes the first batch. Later rows cannot affect this page.
+        limit = max(request.top_k, CHANNEL_LIMIT if request.rerank_enabled else 0)
+        selected_refs = sorted(fused, key=lambda r: (_ORDER[units[r].zone], -fused[r], r))[:limit]
     hits = []
     terms = set(tokens(q))
-    for ref in sorted(set(scores) | more.keys()):
+    for ref in selected_refs:
         u = units[ref]
         paths = [f"{ref} → {link}" for link in u.links if link in units]
         paths.extend(sorted(more.get(ref, ())))
@@ -273,22 +283,18 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 paths=paths,
                 scores=scores.get(ref, {}),
                 ranks=ranks.get(ref, {}),
-                score=sum(
-                    (1.5 if k == "exact" else 1) / (_RRF_K + r)
-                    for k, r in ranks.get(ref, {}).items()
-                ),
+                score=fused[ref],
                 rerank_score=None,
                 supplemental=ref in more,
                 sql_eligible=u.eligible,
                 reasons=list(u.reasons),
-                evidence=None,
+                evidence=u.text if request.evidence_ref else None,
             )
         )
 
     def order(hit):
         return (_ORDER[hit.zone], -(hit.rerank_score or 0), -hit.score, hit.ref)
 
-    hits.sort(key=order)
     degraded = []
     if hits and request.rerank_enabled and not request.evidence_ref:
         try:
@@ -319,14 +325,6 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             )
         except (AppError, ValueError, KeyError, OSError, TypeError):
             degraded.append("重排不可用，已保留初排")
-    if request.evidence_ref:
-        hit = next((h for h in hits if h.ref == request.evidence_ref), None)
-        if not hit:
-            raise AppError(
-                status_code=404, code="EVIDENCE_UNAVAILABLE", message="出处不可用，请重新检索"
-            )
-        hit.evidence = units[hit.ref].text
-        hits = [hit]
     return DebugResults(
         a_recall_enabled=a_recall_enabled,
         storage_backend=release.storage_backend,

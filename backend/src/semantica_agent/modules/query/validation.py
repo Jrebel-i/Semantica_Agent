@@ -21,8 +21,10 @@ def validate(view, sql, dialect, selected_refs, *, physical_scope=None, collect_
     try:
         tree = parse_readonly(sql, dialect)
         normalized = tree.sql(dialect=dialect.lower(), comments=False)
-        # Validate the exact SQL the client can copy, including dialect rewrites.
-        tree = parse_readonly(normalized, dialect)
+        # Every dialect rewrite must pass the grammar again. An unchanged string
+        # was already checked, and sqlglot renders from a copy of the parsed tree.
+        if normalized != sql:
+            tree = parse_readonly(normalized, dialect)
         syntax.update(passed=True, detail=f"{dialect} 单条只读 SELECT")
         tables = {
             n["payload"]["table_fqn"]: n["payload"]

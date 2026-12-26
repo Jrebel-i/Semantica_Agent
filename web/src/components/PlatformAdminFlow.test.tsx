@@ -1,45 +1,26 @@
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
+import { SearchBackendStatus, type SearchBackends } from './SearchBackendStatus';
 
 function sessionForRole(roleId: 'admin' | 'maintainer') {
   const isAdmin = roleId === 'admin';
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess',
-    data: {
-      session_id: 'sess_ops',
-      expires_at_utc: '2026-12-14T20:00:00Z',
-      user: {
-        user_id: isAdmin ? 'usr_admin' : 'usr_maint',
-        username: isAdmin ? 'ops-admin' : 'maint',
-        display_name: isAdmin ? 'Ops Admin' : 'Maintainer',
-        auth_method: 'password',
-        status: 'active',
-        role_id: roleId,
-        role_name: isAdmin ? '平台管理员' : '知识与项目维护者',
-        permissions: isAdmin
-          ? ['ask:chat', 'personal:workspace', 'iam:grant_users', 'admin:platform']
-          : ['ask:chat', 'personal:workspace', 'iam:grant_users'],
-      },
-      authorized_projects: [],
-      credential_status: {
-        litellm_sk_bound: false,
-        litellm_sk_masked: null,
-        litellm_base_url: null,
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
-      },
+  return activeSessionResponse('req_sess', {
+    session_id: 'sess_ops',
+    user: {
+      user_id: isAdmin ? 'usr_admin' : 'usr_maint',
+      username: isAdmin ? 'ops-admin' : 'maint',
+      display_name: isAdmin ? 'Ops Admin' : 'Maintainer',
+      role_id: roleId, role_name: isAdmin ? '平台管理员' : '知识与项目维护者',
+      permissions: isAdmin
+        ? ['ask:chat', 'personal:workspace', 'iam:grant_users', 'admin:platform']
+        : ['ask:chat', 'personal:workspace', 'iam:grant_users'],
+    },
+    credential_status: {
+      litellm_base_url: null,
     },
   });
 }
@@ -55,6 +36,29 @@ describe('PlatformAdminFlow integration', () => {
     vi.unstubAllGlobals();
   });
 
+  it('labels each project independently and shows a model only for an inspected release', () => {
+    const projects: SearchBackends = Array.from({ length: 16 }, (_, i) => ({
+      project_id: `project-${i}`,
+      backend: i & 1 ? 'postgresql' : 'unknown',
+      release_id: i & 2 ? `release-${i}` : null,
+      error: i & 4 ? 'unavailable' : null,
+      requires_rebuild: Boolean(i & 8),
+      model: `model-${i}`,
+      required_services: ['postgresql', 'embedding'],
+    }));
+    render(<SearchBackendStatus projects={projects} />);
+    for (const project of projects) {
+      const row = screen.getByTestId(`search-backend-${project.project_id}`);
+      const active = Boolean(project.release_id && !project.error);
+      expect(row).toHaveTextContent(project.release_id ?? '尚未发布');
+      expect(row).toHaveTextContent(project.backend === 'postgresql' ? '存储后端 · PostgreSQL' : '存储后端 · 未核验');
+      expect(row).toHaveTextContent(project.error ? '无法核验检索依赖' : '必需服务 PostgreSQL · Embedding');
+      expect(row.textContent?.includes('生效版本')).toBe(active);
+      expect(row.textContent?.includes('采用新配置需重建候选')).toBe(active && project.requires_rebuild);
+      if (active) expect(row).toHaveTextContent(project.model!);
+    }
+  });
+
   it(
     'hides platform tab for non-admin, preserves Platform SK on field edits, rejects failing infra candidate, probes live health, and logs out on password change',
     async () => {
@@ -68,23 +72,13 @@ describe('PlatformAdminFlow integration', () => {
           const url = new URL(typeof input === 'string' ? input : input.toString(), 'http://localhost');
           if (url.pathname === '/api/v1/auth/session') return sessionForRole('maintainer');
           if (url.pathname === '/api/v1/projects') {
-            return jsonResponse({ code: 'OK', message: 'success', request_id: 'r', data: { items: [], total: 0 } });
+            return okResponse('r', { items: [], total: 0 });
           }
           if (url.pathname === '/api/v1/iam/users') {
-            return jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'r',
-              data: { items: [], total: 0, page: 1, page_size: 20 },
-            });
+            return okResponse('r', { items: [], total: 0, page: 1, page_size: 20 });
           }
           if (url.pathname === '/api/v1/iam/roles') {
-            return jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'r',
-              data: { items: [], permission_catalog: [] },
-            });
+            return okResponse('r', { items: [], permission_catalog: [] });
           }
           throw new Error(`Unexpected maintainer fetch: ${url.pathname}`);
         }),
@@ -138,10 +132,10 @@ describe('PlatformAdminFlow integration', () => {
 
         if (path === '/api/v1/auth/session') return sessionForRole('admin');
         if (path === '/api/v1/projects') {
-          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r', data: { items: [], total: 0 } });
+          return okResponse('r', { items: [], total: 0 });
         }
         if (path === '/api/v1/admin/platform-sk' && method === 'GET') {
-          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r', data: platformState });
+          return okResponse('r', platformState);
         }
         if (path === '/api/v1/admin/platform-sk' && method === 'PUT') {
           const body = JSON.parse(String(init?.body || '{}')) as {
@@ -155,48 +149,33 @@ describe('PlatformAdminFlow integration', () => {
           }
           platformState.default_distill_model = body.default_distill_model;
           platformState.version += 1;
-          return jsonResponse({ code: 'OK', message: 'updated', request_id: 'r', data: platformState });
+          return okResponse('r', platformState, 'updated');
         }
         if (path === '/api/v1/admin/infra/services' && method === 'GET') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'r',
-            data: {
-              items: [embeddingState, {
-                ...embeddingState, service_id: 'postgresql', display_name: 'PostgreSQL 检索',
-                health_status: 'unhealthy', last_error: '请由数据库管理员在 public 安装 pg_trgm 扩展',
-              }],
-              stale_threshold_seconds: 600,
-              search_backends: [
-                { project_id: 'north', release_id: 'north-3', backend: 'postgresql',
-                  required_services: ['embedding', 'postgresql'], model_version: 'v7', dim: 768,
-                  requires_rebuild: true },
-                { project_id: 'south', release_id: 'south-1', backend: 'postgresql',
-                  required_services: ['embedding', 'postgresql'], model: 'bge', model_version: 'v1', dim: 384 },
-              ],
-            },
+          return okResponse('r', {
+            items: [embeddingState, {
+              ...embeddingState, service_id: 'postgresql', display_name: 'PostgreSQL 检索',
+              health_status: 'unhealthy', last_error: '请由数据库管理员在 public 安装 pg_trgm 扩展',
+            }],
+            stale_threshold_seconds: 600,
+            search_backends: [
+              { project_id: 'north', release_id: 'north-3', backend: 'postgresql',
+                required_services: ['embedding', 'postgresql'], model_version: 'v7', dim: 768,
+                requires_rebuild: true },
+              { project_id: 'south', release_id: 'south-1', backend: 'postgresql',
+                required_services: ['embedding', 'postgresql'], model: 'bge', model_version: 'v1', dim: 384 },
+            ],
           });
         }
         if (path === '/api/v1/admin/agent-runners' && method === 'GET') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'r',
-            data: { items: [], selectable_count: 0, platform_config_version: platformState.version },
-          });
+          return okResponse('r', { items: [], selectable_count: 0, platform_config_version: platformState.version });
         }
         if (path === '/api/v1/admin/litellm/models/capabilities' && method === 'GET') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'r',
-            data: {
-              items: [],
-              platform_config_version: platformState.version,
-              platform_gateway_base_url: platformState.base_url,
-              stale_threshold_seconds: 3600,
-            },
+          return okResponse('r', {
+            items: [],
+            platform_config_version: platformState.version,
+            platform_gateway_base_url: platformState.base_url,
+            stale_threshold_seconds: 3600,
           });
         }
         if (path === '/api/v1/admin/infra/services/embedding' && method === 'PUT') {
@@ -219,36 +198,26 @@ describe('PlatformAdminFlow integration', () => {
           embeddingState.last_checked_at_utc = '2026-12-14T01:00:00Z';
           embeddingState.last_probe_resource = 'test_hc_embedding_1';
           embeddingState.version += 1;
-          return jsonResponse({ code: 'OK', message: 'updated', request_id: 'r', data: embeddingState });
+          return okResponse('r', embeddingState, 'updated');
         }
         if (path === '/api/v1/admin/infra/services/embedding/healthcheck' && method === 'POST') {
           embeddingState.health_status = 'healthy';
           embeddingState.last_latency_ms = 9;
           embeddingState.last_checked_at_utc = '2026-12-14T01:05:00Z';
-          return jsonResponse({ code: 'OK', message: 'checked', request_id: 'r', data: embeddingState });
+          return okResponse('r', embeddingState, 'checked');
         }
         if (path === '/api/v1/admin/password' && method === 'PUT') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'password_changed',
-            request_id: 'r_pw',
-            data: {
-              changed: true,
-              user_id: 'usr_admin',
-              username: 'ops-admin',
-              revoked_sessions_count: 1,
-              requires_relogin: true,
-              updated_at_utc: '2026-12-14T01:10:00Z',
-            },
-          });
+          return okResponse('r_pw', {
+            changed: true,
+            user_id: 'usr_admin',
+            username: 'ops-admin',
+            revoked_sessions_count: 1,
+            requires_relogin: true,
+            updated_at_utc: '2026-12-14T01:10:00Z',
+          }, 'password_changed');
         }
         if (path === '/api/v1/auth/logout' && method === 'POST') {
-          return jsonResponse({
-            code: 'OK',
-            message: 'logged_out',
-            request_id: 'r_out',
-            data: { revoked: true, session_id: 'sess_ops' },
-          });
+          return okResponse('r_out', { revoked: true, session_id: 'sess_ops' }, 'logged_out');
         }
         throw new Error(`Unexpected admin fetch: ${method} ${path}`);
       });
@@ -330,7 +299,7 @@ const auditPath='/api/v1/admin/audit-logs';
 const auditRow={audit_id:'audit-17',category:'query',request_id:'req-51',created_at:'2026-04-01T00:30:00+08:00',
   actor_user_id:'usr-1',project_id:'proj-a',target_id:'exec-23',release_id:'rel-4',action:'download',outcome:'authorized'};
 const auditList={total_pages:1,cutoff:'snap+1',items:[auditRow],total:1,page:1,page_size:20,traces_dropped:7};
-const reply=(data:unknown)=>jsonResponse({code:'OK',message:'success',request_id:'req-2',data});
+const reply=(data:unknown)=>okResponse('req-2', data);
 
 describe('audit ledger',()=>{
   afterEach(()=>{

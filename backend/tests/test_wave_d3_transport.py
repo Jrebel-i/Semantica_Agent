@@ -41,6 +41,32 @@ def budget():
     )
 
 
+def _stage1_request_fields(budget, *, call_id):
+    return dict(
+        base_url="https://llm.example.test/v1",
+        api_key="token",
+        model="fallback-model",
+        budget=budget,
+        call_id=call_id,
+        system_prompt="system",
+        payload={},
+    )
+
+
+def _stage2_request_fields(request):
+    return dict(
+        base_url="https://llm.example.test/v1",
+        model="fallback-model",
+        api_key="token",
+        request=request,
+        timeout=2,
+    )
+
+
+def _empty_prompt():
+    return dict(model="fallback-model", system_prompt="system", user_content="{}")
+
+
 def _envelope(protocol: str, text: str, *, usage: dict | None = None, truncated: bool = False):
     if protocol == "openai_chat":
         return json.dumps(
@@ -377,13 +403,7 @@ def test_strict_semantic_json_rejected_across_all_protocols_in_both_clients(
     with pytest.raises(DualModelCallError) as exc:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="generate",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="req-bad",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="req-bad"),
             protocol=protocol,
             connection_factory=lambda h, p, timeout: _FakeConnection(raw),
             **extra_s1,
@@ -392,20 +412,14 @@ def test_strict_semantic_json_rejected_across_all_protocols_in_both_clients(
 
     prepared = prepare_request(
         protocol=protocol,
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=64,
         anthropic_version="2024-01-01" if protocol == "anthropic_messages" else None,
     )
     harvested = []
     with pytest.raises(synthesis.InvalidResponse):
         HttpInvestigator(harvest=harvested.append).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=prepared.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(prepared.body_bytes),
             protocol=protocol,
             extra_headers=prepared.extra_headers,
             connection_factory=lambda h, p, timeout: _FakeConnection(raw),
@@ -416,9 +430,7 @@ def test_strict_semantic_json_rejected_across_all_protocols_in_both_clients(
 def test_stage2_usage_overrun_rejected_envelope_accounting_and_harvest_before_rejection():
     prepared = prepare_request(
         protocol="anthropic_messages",
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=10,
         auth_mode="x_api_key",
         anthropic_version="2024-01-01",
@@ -447,11 +459,7 @@ def test_stage2_usage_overrun_rejected_envelope_accounting_and_harvest_before_re
             harvest=harvested.append,
             metrics=metrics,
         ).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=prepared.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(prepared.body_bytes),
             protocol="anthropic_messages",
             auth_mode="x_api_key",
             extra_headers=prepared.extra_headers,
@@ -473,9 +481,7 @@ def test_stage2_usage_overrun_rejected_envelope_accounting_and_harvest_before_re
     ).encode()
     chat_req = prepare_request(
         protocol="openai_chat",
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=10,
     )
     attempt2 = synthesis.Attempt("run-2", None)
@@ -484,11 +490,7 @@ def test_stage2_usage_overrun_rejected_envelope_accounting_and_harvest_before_re
         attempt2.model(1, len(chat_req.body_bytes), 10, 1),
     ):
         HttpInvestigator(attempt2, semantic=True).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=chat_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(chat_req.body_bytes),
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(empty_stop),
         )
@@ -500,13 +502,7 @@ def test_zero_byte_limits_and_reasoning_only_truncation_and_deadline_enforced(bu
     with pytest.raises(DualModelCallError) as exc:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="generate",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="req-zero",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="req-zero"),
             protocol="openai_chat",
             response_byte_limit=0,
             connection_factory=lambda h, p, timeout: _FakeConnection(raw),
@@ -517,13 +513,7 @@ def test_zero_byte_limits_and_reasoning_only_truncation_and_deadline_enforced(bu
     with pytest.raises(DualModelCallError) as wire_exc:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="generate",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="req-wire-zero",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="req-wire-zero"),
             protocol="openai_chat",
             wire_limit=0,
             connection_factory=lambda h, p, timeout: _FakeConnection(raw),
@@ -532,18 +522,12 @@ def test_zero_byte_limits_and_reasoning_only_truncation_and_deadline_enforced(bu
 
     chat_req = prepare_request(
         protocol="openai_chat",
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=64,
     )
     with pytest.raises(synthesis.OutputCapacityError) as s2_zero:
         HttpInvestigator(split_capacity=True).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=chat_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(chat_req.body_bytes),
             protocol="openai_chat",
             response_byte_limit=0,
             connection_factory=lambda h, p, timeout: _FakeConnection(raw),
@@ -554,13 +538,7 @@ def test_zero_byte_limits_and_reasoning_only_truncation_and_deadline_enforced(bu
     with pytest.raises(DualModelCallError) as trunc_exc:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="generate",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="req-trunc",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="req-trunc"),
             protocol="openai_responses",
             connection_factory=lambda h, p, timeout: _FakeConnection(trunc_raw),
         )
@@ -594,13 +572,7 @@ def test_reserved_headers_and_missing_anthropic_version_and_timeout_status(budge
     with pytest.raises(ValueError, match="reserved transport header"):
         HttpPlatformDualModelClient().call_protocol_stage(
             stage="generate",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="request",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="request"),
             protocol="openai_chat",
             extra_headers={"authorization": "attacker"},
             connection_factory=lambda *args, **kwargs: None,
@@ -608,30 +580,20 @@ def test_reserved_headers_and_missing_anthropic_version_and_timeout_status(budge
 
     anth_req = prepare_request(
         protocol="anthropic_messages",
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=16,
         anthropic_version="2024-01-01",
     )
     with pytest.raises(ValueError, match="anthropic_version"):
         HttpInvestigator().complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=anth_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(anth_req.body_bytes),
             protocol="anthropic_messages",
             connection_factory=lambda *args, **kwargs: _FakeConnection(b"{}"),
         )
 
     with pytest.raises(ValueError, match="anthropic_version"):
         HttpInvestigator().complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=anth_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(anth_req.body_bytes),
             protocol="anthropic_messages",
             extra_headers={"Anthropic-Version": ""},
             connection_factory=lambda *args, **kwargs: _FakeConnection(b"{}"),
@@ -664,11 +626,7 @@ def test_reserved_headers_and_missing_anthropic_version_and_timeout_status(budge
 
     with pytest.raises(TimeoutError):
         HttpInvestigator().complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=anth_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(anth_req.body_bytes),
             protocol="anthropic_messages",
             anthropic_version="2024-01-01",
             connection_factory=lambda *args, **kwargs: _FakeConnection(b"", status=504),
@@ -699,13 +657,7 @@ def test_stage1_fallback_overrun_precedence_and_timeout_status_classification(bu
         with pytest.raises(DualModelCallError) as exc:
             HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
                 stage="extract",
-                base_url="https://llm.example.test/v1",
-                api_key="token",
-                model="fallback-model",
-                budget=budget,
-                call_id="req-overrun",
-                system_prompt="system",
-                payload={},
+                **_stage1_request_fields(budget, call_id="req-overrun"),
                 protocol=protocol,
                 connection_factory=lambda h, p, timeout, r=probe_raw: _FakeConnection(r),
                 **extra_s1,
@@ -723,13 +675,7 @@ def test_stage1_fallback_overrun_precedence_and_timeout_status_classification(bu
         with pytest.raises(DualModelCallError) as status_exc:
             HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
                 stage="extract",
-                base_url="https://llm.example.test/v1",
-                api_key="token",
-                model="fallback-model",
-                budget=budget,
-                call_id=f"req-{status}",
-                system_prompt="system",
-                payload={},
+                **_stage1_request_fields(budget, call_id=f"req-{status}"),
                 protocol=protocol,
                 connection_factory=lambda h, p, timeout, s=status: _FakeConnection(b"", status=s),
                 **extra_s1,
@@ -750,20 +696,14 @@ def test_stage2_protocol_harvests_before_usage_rejection_and_policy_refusal(prot
     raw = _envelope(protocol, payload_text, usage=bad_usage)
     prepared = prepare_request(
         protocol=protocol,
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=64,
         anthropic_version="2024-01-01" if protocol == "anthropic_messages" else None,
     )
     harvested = []
     with pytest.raises(synthesis.InvalidResponse) as err:
         HttpInvestigator(harvest=harvested.append, semantic=True).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=prepared.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(prepared.body_bytes),
             protocol=protocol,
             extra_headers=prepared.extra_headers,
             connection_factory=lambda h, p, timeout: _FakeConnection(raw),
@@ -811,11 +751,7 @@ def test_stage2_protocol_harvests_before_usage_rejection_and_policy_refusal(prot
     refusal_harvested = []
     with pytest.raises(PolicyRejectionResponse):
         HttpInvestigator(harvest=refusal_harvested.append, semantic=True).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=prepared.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(prepared.body_bytes),
             protocol=protocol,
             extra_headers=prepared.extra_headers,
             connection_factory=lambda h, p, timeout: _FakeConnection(refusal_raw),
@@ -931,13 +867,7 @@ def test_stage1_partially_malformed_usage_and_input_overrun_precedence(budget):
     with pytest.raises(DualModelCallError) as exc:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="extract",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="req-partial",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="req-partial"),
             protocol="openai_chat",
             wire_limit=len(partial_raw) - 1,
             connection_factory=lambda h, p, timeout: _FakeConnection(partial_raw),
@@ -953,13 +883,7 @@ def test_stage1_partially_malformed_usage_and_input_overrun_precedence(budget):
     with pytest.raises(DualModelCallError) as in_exc:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="extract",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=budget,
-            call_id="req-in-over",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(budget, call_id="req-in-over"),
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(input_over_raw),
         )
@@ -972,9 +896,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
 
     chat_req = prepare_request(
         protocol="openai_chat",
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=128,
     )
     overrun_raw = _envelope(
@@ -995,11 +917,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             split_capacity=True,
             harvest=harvested.append,
         ).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=chat_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(chat_req.body_bytes),
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(overrun_raw),
         )
@@ -1017,11 +935,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             semantic=True,
             split_capacity=True,
         ).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=chat_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(chat_req.body_bytes),
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(overrun_raw),
         )
@@ -1058,11 +972,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         amb_harvest = []
         with pytest.raises(synthesis.InvalidResponse):
             HttpInvestigator(harvest=amb_harvest.append, semantic=True).complete_protocol(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
                 protocol="openai_chat",
                 connection_factory=lambda h, p, timeout, r=ambiguous_raw: _FakeConnection(r),
             )
@@ -1111,19 +1021,13 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
     for proto, bad_raw, anth_ver in malformed_cases:
         req = prepare_request(
             protocol=proto,
-            model="fallback-model",
-            system_prompt="system",
-            user_content="{}",
+            **_empty_prompt(),
             max_output_tokens=64,
             anthropic_version=anth_ver,
         )
         with pytest.raises(synthesis.InvalidResponse):
             HttpInvestigator(harvest=lambda _x: None, semantic=True).complete_protocol(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(req.body_bytes),
                 protocol=proto,
                 extra_headers=req.extra_headers,
                 connection_factory=lambda h, p, timeout, r=bad_raw: _FakeConnection(r),
@@ -1136,11 +1040,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         )
         with pytest.raises(synthesis.InvalidResponse):
             HttpInvestigator(semantic=True).complete(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
             )
 
         primary_overrun = synthesis.Attempt("run-primary-over-wire", None)
@@ -1157,11 +1057,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
                 semantic=True,
                 split_capacity=True,
             ).complete(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
             )
         assert list(primary_overrun._actual.values()) == [{"input_tokens": 5, "output_tokens": 129}]
 
@@ -1186,11 +1082,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         )
         with pytest.raises(synthesis.InvalidResponse):
             HttpInvestigator(harvest=primary_amb_harvest.append, semantic=True).complete(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
             )
         assert primary_amb_harvest == []
     finally:
@@ -1198,9 +1090,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
 
     anth_req = prepare_request(
         protocol="anthropic_messages",
-        model="fallback-model",
-        system_prompt="system",
-        user_content="{}",
+        **_empty_prompt(),
         max_output_tokens=128,
         anthropic_version="2024-01-01",
     )
@@ -1229,11 +1119,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             anth_attempt.model(1, len(anth_req.body_bytes), 128, 1),
         ):
             HttpInvestigator(anth_attempt, semantic=True).complete_protocol(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=anth_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(anth_req.body_bytes),
                 protocol="anthropic_messages",
                 extra_headers=anth_req.extra_headers,
                 connection_factory=lambda h, p, timeout, r=partial_anth_raw: _FakeConnection(r),
@@ -1262,11 +1148,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             anth_over_attempt.model(1, len(anth_req.body_bytes), 128, 1),
         ):
             HttpInvestigator(anth_over_attempt, semantic=True).complete_protocol(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=anth_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(anth_req.body_bytes),
                 protocol="anthropic_messages",
                 extra_headers=anth_req.extra_headers,
                 connection_factory=lambda h, p, timeout, r=partial_anth_over_raw: _FakeConnection(
@@ -1315,11 +1197,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         )
         with pytest.raises(synthesis.InvalidResponse):
             HttpInvestigator(semantic=True).complete(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
             )
     finally:
         __import__("http.client").client.HTTPSConnection = orig_https2
@@ -1337,19 +1215,13 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         trunc_bad_raw = _envelope(proto, "", usage=bad_trunc_usage, truncated=True)
         req = prepare_request(
             protocol=proto,
-            model="fallback-model",
-            system_prompt="system",
-            user_content="{}",
+            **_empty_prompt(),
             max_output_tokens=64,
             anthropic_version=anth_ver,
         )
         with pytest.raises(synthesis.OutputCapacityError) as s2_trunc:
             HttpInvestigator(split_capacity=True, semantic=True).complete_protocol(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(req.body_bytes),
                 protocol=proto,
                 extra_headers=req.extra_headers,
                 connection_factory=lambda h, p, timeout, r=trunc_bad_raw: _FakeConnection(r),
@@ -1359,13 +1231,9 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         with pytest.raises(DualModelCallError) as s1_trunc:
             HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
                 stage="extract",
-                base_url="https://llm.example.test/v1",
-                api_key="token",
-                model="fallback-model",
-                budget=ModelBudget(window=4096, output=64, margin=1),
-                call_id="req-trunc-bad",
-                system_prompt="system",
-                payload={},
+                **_stage1_request_fields(
+                    ModelBudget(window=4096, output=64, margin=1), call_id="req-trunc-bad"
+                ),
                 protocol=proto,
                 anthropic_version=anth_ver,
                 connection_factory=lambda h, p, timeout, r=trunc_bad_raw: _FakeConnection(r),
@@ -1380,24 +1248,16 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
     )
     with pytest.raises(synthesis.InvalidResponse):
         HttpInvestigator(semantic=True).complete_protocol(
-            base_url="https://llm.example.test/v1",
-            model="fallback-model",
-            api_key="token",
-            request=chat_req.body_bytes,
-            timeout=2,
+            **_stage2_request_fields(chat_req.body_bytes),
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(surrogate_raw),
         )
     with pytest.raises(DualModelCallError) as sur_s1:
         HttpPlatformDualModelClient(timeout_seconds=2).call_protocol_stage(
             stage="extract",
-            base_url="https://llm.example.test/v1",
-            api_key="token",
-            model="fallback-model",
-            budget=ModelBudget(window=4096, output=64, margin=1),
-            call_id="req-surrogate",
-            system_prompt="system",
-            payload={},
+            **_stage1_request_fields(
+                ModelBudget(window=4096, output=64, margin=1), call_id="req-surrogate"
+            ),
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(surrogate_raw),
         )
@@ -1423,11 +1283,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         sur_client._response_byte_limit = 100
         with pytest.raises(synthesis.InvalidResponse):
             sur_client.complete(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
             )
 
         __import__("http.client").client.HTTPSConnection = lambda *args, **kwargs: _FakeConnection(
@@ -1437,11 +1293,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
         list_client._response_byte_limit = 100
         with pytest.raises(synthesis.OutputCapacityError) as list_cap:
             list_client.complete(
-                base_url="https://llm.example.test/v1",
-                model="fallback-model",
-                api_key="token",
-                request=chat_req.body_bytes,
-                timeout=2,
+                **_stage2_request_fields(chat_req.body_bytes),
             )
         assert list_cap.value.reason == "content_bytes"
     finally:

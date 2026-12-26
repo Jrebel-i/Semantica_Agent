@@ -1,4 +1,5 @@
 // Captured from authenticated S17.11 releases in test_ossie_export.py.
+import { catalogWarehouse } from '../test/projectFixtures';
 import empty from '../test/ossie-empty.json';
 import mapping from '../test/ossie-mapping.json';
 import bundle from '../test/ossie-report.json';
@@ -11,13 +12,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCOssieExport } from './ZoneCOssieExport';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
-const project: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw', name: '航线数仓', type: 'warehouse', status: 'active',
-  description: '', dtb_pull_configured: true, b_table_count: 3, members_version: 1,
-  git_repo_url: '',
-  created_at_utc: '', updated_at_utc: '', provision_state: { postgresql: 'done' },
-};
+const project = catalogWarehouse();
 
 function panel(overrides: Partial<ProjectItem> = {}) {
   return <MemoryRouter><ZoneCSemanticsPanel project={{ ...project, ...overrides }} /></MemoryRouter>;

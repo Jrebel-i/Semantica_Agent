@@ -1,5 +1,7 @@
 """S08.3 physical evidence through public SA calls and real S07 publications."""
 
+from itertools import product
+
 from test_build_sources import prepare_warehouse
 from test_join_proofs import JOIN, QUEUE, approved, release
 from test_project_mcp import account, call, initialize
@@ -77,11 +79,12 @@ def test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it(
         (SALES, "client_os", "android", "安卓端"),
         (OTHER_TABLE, "client_os", "android", "安卓端"),
     }
-    assert len(lookup(keyword="Android", top_k=1)["structuredContent"]["matches"]) == 1
-    assert lookup(keyword="安卓", table_fqn=SALES)["structuredContent"]["matches"] == [
-        next(m for m in matches if m["table_fqn"] == SALES)
-    ]
-    assert not lookup(keyword="安卓端", column_name="day_num")["structuredContent"]["matches"]
+    for k, word in product((1, 2, 1000), ("Android", "安卓")):
+        assert len(lookup(keyword=word, top_k=k)["structuredContent"]["matches"]) == min(k, 2)
+        for match in matches:
+            args = dict(keyword=word, top_k=k, table_fqn=match["table_fqn"])
+            assert lookup(**args)["structuredContent"]["matches"] == [match]
+            assert not lookup(**args, column_name="day_num")["structuredContent"]["matches"]
     assert not lookup(keyword="承运人")["structuredContent"]["matches"]
     assert "澄清" in str(lookup(keyword="承运人", top_k=1))
     for params in [
@@ -261,12 +264,24 @@ def test_inline_values_must_be_complete_authorized_pairs_and_role_scoped(warehou
     def lookup(**params):
         return ask("lookup_dim_values", **{"keyword": "甲公司", "top_k": 1, **params})
 
-    assert not lookup()["structuredContent"]["matches"] and "澄清" in str(lookup())
-    assert lookup(column_name="issuer")["structuredContent"]["matches"][0]["physical_value"] == "02"
-    assert not lookup(column_name="incomplete")["structuredContent"]["matches"]
-    assert not lookup(column_name="other")["structuredContent"]["matches"]
-    assert not lookup(keyword="新")["structuredContent"]["matches"]
-    assert not lookup(keyword="旧")["structuredContent"]["matches"]
+    for limit in (1, 2, 20, 1000):
+        response = lookup(top_k=limit)
+        assert not response["structuredContent"]["matches"] and "澄清" in str(response)
+        for name, expected in (("owner", "01"), ("issuer", "02")):
+            response = lookup(column_name=name, top_k=limit)
+            (match,) = response["structuredContent"]["matches"]
+            assert (match["column_name"], match["physical_value"], match["display_label"]) == (
+                name,
+                expected,
+                "甲公司",
+            )
+        for params in (
+            dict(column_name="incomplete"),
+            dict(column_name="other"),
+            dict(keyword="新"),
+            dict(keyword="旧"),
+        ):
+            assert not lookup(top_k=limit, **params)["structuredContent"]["matches"]
     assert len(ask("lookup_dim_values", keyword="区域")["structuredContent"]["matches"]) == 10
     assert len(lookup(keyword="区域", top_k=1000)["structuredContent"]["matches"]) == 20
 
@@ -339,11 +354,39 @@ def test_swapped_statement_cannot_move_between_tasks(warehouse):
     gateway.tasks_rows = [task(41, "first_src", "orders"), task(42, "second_src", "orders")]
     _next(warehouse)
     release(warehouse)
-    with factory.begin() as db:
-        a, b = db.scalars(select(ZoneBTaskSnapshot).order_by(ZoneBTaskSnapshot.task_id)).all()
-        statements = json.loads(a.b3_statements_json)
-        statements[0]["redacted_sql"] = json.loads(b.b3_statements_json)[0]["redacted_sql"]
-        a.b3_statements_json = json.dumps(statements)
-    result = cli(client)("trace_lineage", table_fqn="hive.air_dw.orders")["structuredContent"]
-    by_id = {t["task_id"]: t for t in result["tasks"]}
-    assert "etl_sql" not in by_id["41"] and "second_src" in by_id["42"]["etl_sql"]
+    ask = cli(client)
+    query = select(ZoneBTaskSnapshot).order_by(ZoneBTaskSnapshot.task_id)
+    with factory() as db:
+        originals = [json.loads(r.b3_statements_json)[0] for r in db.scalars(query)]
+
+    # #49. Each statement must match its own original task in every identity field.
+    for field, index in product(
+        (
+            "redacted_sql",
+            "task_identity_key",
+            "source_system",
+            "source_project_name",
+            "version_id",
+            "task_id",
+            "statement_index",
+            None,
+        ),
+        (0, 1),
+    ):
+        with factory.begin() as db:
+            for i, row in enumerate(db.scalars(query)):
+                statement = originals[i].copy()
+                if field and i == index:
+                    other = originals[1 - i][field]
+                    if other == statement[field]:
+                        other = 2 if field == "statement_index" else "other"
+                    statement[field] = other
+                row.b3_statements_json = json.dumps([statement])
+        result = ask("trace_lineage", table_fqn="hive.air_dw.orders")["structuredContent"]
+        by_id = {t["task_id"]: t for t in result["tasks"]}
+        for i, original in enumerate(originals):
+            task_data = by_id[original["task_id"]]
+            if field and i == index:
+                assert "etl_sql" not in task_data
+            else:
+                assert original["redacted_sql"] in task_data["etl_sql"]

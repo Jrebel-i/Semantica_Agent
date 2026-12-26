@@ -7,14 +7,14 @@ from sqlalchemy import Engine, select
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, database_session
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 
 from .indexes import verify_published
 from .models import Build
-from .policy import baseline, comparable, digest, restrict
+from .policy import baseline, comparable, digest, published_row, restrict
 from .usecases import check_scope, current_id
 from .visibility import effective_recall, hide_topics, withdrawals
 
@@ -37,10 +37,8 @@ def require_native_release(project: Project, manifest: dict) -> None:
     from ..semantics.native import REVISION
 
     if project.project_type == "warehouse" and manifest.get("ossie_revision") != REVISION:
-        raise AppError(
-            status_code=409,
-            code="OSSIE_REVISION_MISMATCH",
-            message="发布的 Ossie 修订缺失或不匹配，请重新构建",
+        raise AppError.conflict(
+            "OSSIE_REVISION_MISMATCH", "发布的 Ossie 修订缺失或不匹配，请重新构建"
         )
 
 
@@ -68,7 +66,7 @@ def current_for_export(
 
 def read_for_search(engine, settings, pid, user_id, release_id, *, permission):
     if permission not in {"retrieval:debug", "ask:chat"}:
-        raise AppError(status_code=403, code="RETRIEVAL_FORBIDDEN", message="没有检索权限")
+        raise AppError.forbidden("RETRIEVAL_FORBIDDEN", "没有检索权限")
     return _read(
         engine,
         settings,
@@ -93,8 +91,8 @@ def _read(
     catalog=False,
 ) -> ReleaseView:
     export = permission == "knowledge:assets"
-    with create_session_factory(engine)() as session:
-        actor = resolve_job_actor(session, user_id=user_id, job_id="release_read")
+    with database_session(engine) as session:
+        actor = resolve_job_actor(session, user_id=user_id, job_id="release_read", project_id=pid)
         require_permission(actor, permission, project_id=pid)
         project = session.get(Project, pid)
         version = (
@@ -104,32 +102,18 @@ def _read(
         )
         if export:
             if project and project.status != "active":
-                raise AppError(status_code=409, code="PROJECT_INACTIVE", message="归档项目暂停导出")
+                raise AppError.conflict("PROJECT_INACTIVE", "归档项目暂停导出")
             if project and project.project_type != "warehouse":
-                raise AppError(
-                    status_code=409,
-                    code="WAREHOUSE_REQUIRED",
-                    message="纯知识项目不支持物理模型导出",
-                )
+                raise AppError.conflict("WAREHOUSE_REQUIRED", "纯知识项目不支持物理模型导出")
             if release_id is not None and release_id != version:
-                raise AppError(
-                    status_code=409, code="RELEASE_CHANGED", message="生效版本已变更，请重新预览"
-                )
-        build = (
-            session.scalar(
-                select(Build).where(
-                    Build.project_id == pid, Build.release_id == version, Build.stage == "published"
-                )
-            )
-            if version
-            else None
-        )
+                raise AppError.conflict("RELEASE_CHANGED", "生效版本已变更，请重新预览")
+        build = published_row(session, pid, version, Build.storage_backend) if version else None
         if catalog and release_id and not build:
-            raise AppError(status_code=409, code="RELEASE_CHANGED", message="指定发布不可用")
+            raise AppError.conflict("RELEASE_CHANGED", "指定发布不可用")
         if not project or project.status != "active" or not build:
-            raise AppError(status_code=404, code="RELEASE_NOT_FOUND", message="没有可读的发布版本")
+            raise AppError.not_found("RELEASE_NOT_FOUND", "没有可读的发布版本")
         if digest(build.manifest) != build.published_digest:
-            raise AppError(status_code=503, code="RELEASE_INVALID", message="发布清单无法核验")
+            raise AppError.unavailable("RELEASE_INVALID", "发布清单无法核验")
         inputs = json.loads(build.manifest)
         require_native_release(project, inputs)
         a_recall_enabled = effective_recall(session, inputs, version)
@@ -137,11 +121,7 @@ def _read(
             check_scope(session, settings, pid, inputs)
         published = build.storage_backend
         if published != "postgresql":
-            raise AppError(
-                status_code=409,
-                code="RELEASE_BACKEND_UNAVAILABLE",
-                message="发布存储类型无效",
-            )
+            raise AppError.conflict("RELEASE_BACKEND_UNAVAILABLE", "发布存储类型无效")
         fingerprint = build.published_digest
         member_count = len(inputs["chunks"]) + len(inputs["graph"])
     try:
@@ -152,9 +132,7 @@ def _read(
                 engine, settings, project, user_id, version, inputs, permission, search=search
             )
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-        raise AppError(
-            status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
-        ) from exc
+        raise AppError.unavailable("RELEASE_UNAVAILABLE", "发布索引无法核验") from exc
     withdrawn = frozenset()
     if (
         inputs["b_version"]
@@ -254,7 +232,7 @@ def runtime_impacts(session, settings, project, inputs, *, online_recall=None):
             DtbPullBatch.status == "succeeded",
             DtbPullBatch.snapshot_status == "imported",
         )
-        .order_by(DtbPullBatch.created_at.desc())
+        .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
         .limit(1)
     )
 

@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { fileFolder } from './semanticBrowser';
+import { fileFolder, groupBy } from './semanticBrowser';
 import { checkPending, type Baselines } from './pendingMetrics';
 import { RevisionConflict } from './RevisionConflict';
 import { useUnsavedChanges } from './UnsavedChanges';
@@ -52,6 +52,9 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
   const [compare, setCompare] = useState('');
   const [other, setOther] = useState<PublishedCatalog | null>(null);
   const [result, setResult] = useState<PublishedCatalog | null>(null);
+  const byAsset = result?.evidence_base_sha256
+    ? groupBy(result.evidence_manifest, row => row.entity_ref)
+    : null;
   const [message, setMessage] = useState('');
   async function read() {
     const { generation, signal } = guard.next();
@@ -117,7 +120,7 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
               <summary className="cursor-pointer break-all text-sm">
                 {asset.display_name} · {asset.entity_ref}
               </summary>
-              {result.evidence_base_sha256 && result.evidence_manifest.filter(r => r.entity_ref === asset.entity_ref).map(row =>
+              {byAsset?.get(asset.entity_ref)?.map(row =>
                 <ReplaceEvidence key={row.entity_ref + row.section_anchor} projectId={projectId} release={result.release_id} row={row} base={result.evidence_base_sha256!} />)}
               {typeof asset.definition.markdown === 'string' ? <TopicPreview text={asset.definition.markdown} /> :
                 <pre className="overflow-auto p-2 text-xs">{JSON.stringify(asset.definition, null, 2)}</pre>}

@@ -16,16 +16,20 @@ _LAYER_KINDS = {
 }
 
 
-def downstream(items: dict[str, MappingAsset], roots: Iterable[str]) -> set[str]:
-    """Walk reverse references once, including roots and tolerating relation cycles."""
+def _reachable(items: dict[str, MappingAsset], roots: Iterable[str], links: str) -> set[str]:
     seen = set(roots) & items.keys()
     pending = list(seen)
     while pending:
-        for ref in items[pending.pop()].reverse_refs:
-            if ref not in seen:
+        for ref in getattr(items[pending.pop()], links):
+            if ref in items and ref not in seen:
                 seen.add(ref)
                 pending.append(ref)
     return seen
+
+
+def downstream(items: dict[str, MappingAsset], roots: Iterable[str]) -> set[str]:
+    """Walk reverse references once, including roots and tolerating relation cycles."""
+    return _reachable(items, roots, "reverse_refs")
 
 
 def impact_refs(items: dict[str, MappingAsset], entity_ref: str) -> list[str]:
@@ -148,15 +152,19 @@ def _propagate(item: MappingAsset, dependencies: list[MappingAsset]) -> None:
 def link_dependencies(items: dict[str, MappingAsset], *, include_impact: bool = True) -> None:
     """Apply physical results per dataset. Derived metrics only consume atomic metrics."""
     index_dependencies(items)
+    if include_impact:
+        for item in items.values():
+            item.affected_metrics = []
+        # A metric is downstream of precisely the assets reachable from its sources.
+        # Walking once per metric avoids recomputing each asset's entire descendant set.
+        for ref in sorted(k for k, a in items.items() if a.kind == "metric"):
+            for source in _reachable(items, [ref], "sources") - {ref}:
+                items[source].affected_metrics.append(ref)
     for item in items.values():
         if "deprecated" in item.payload:
             item.status = "deprecated"
             item.sql_eligible = False
             item.issues.append(item.payload["deprecated"]["reason"])
-        if include_impact:
-            item.affected_metrics = [
-                ref for ref in impact_refs(items, item.ref) if items[ref].kind == "metric"
-            ]
         if item.kind == "pending_metric":
             item.status = "pending_binding"
             item.sql_eligible = False

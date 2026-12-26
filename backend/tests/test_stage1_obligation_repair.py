@@ -12,8 +12,16 @@ from test_stage1_semantic_v2 import env as env
 
 from semantica_agent.modules.documents.batches import Piece
 from semantica_agent.modules.documents.checkpoints import EXECUTION_V3, Checkpoints, Superseded
-from semantica_agent.modules.documents.migrator import serialize_semantic_request
-from semantica_agent.modules.documents.models import ZoneAMigrationCall, ZoneAMigrationTask
+from semantica_agent.modules.documents.migrator import (
+    DualModelCallError,
+    serialize_semantic_request,
+)
+from semantica_agent.modules.documents.models import (
+    ZoneAConceptMention,
+    ZoneAMigrationBatch,
+    ZoneAMigrationCall,
+    ZoneAMigrationTask,
+)
 from semantica_agent.modules.documents.semantic_spans import group_spans
 from semantica_agent.modules.documents.semantic_wire import (
     Stage1ExtractWireV3,
@@ -23,6 +31,22 @@ from semantica_agent.semantic_audit.wire import EvidenceIndex, canonical_bytes
 
 A, B, C, D = (f"p1_s{n}" for n in range(1, 5))
 TEXT = "# Alpha\n# Beta\n# Gamma\n# Delta"
+
+
+def _replace_mention(source_id, target_ids, *, mention_id, value, **changes):
+    return dict(
+        source_id=source_id,
+        target_ids=target_ids,
+        replace_mentions=[dict(mention_id=mention_id, value=value)],
+        **changes,
+    )
+
+
+def _missing_condition(vote):
+    vote.update(
+        verdict="FAIL_REPAIRABLE",
+        defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
+    )
 
 
 def mixed(env, blocker="FAIL_BLOCKING", *, reject=False, respond=None, text=TEXT, transform=None):
@@ -49,20 +73,16 @@ def mixed(env, blocker="FAIL_BLOCKING", *, reject=False, respond=None, text=TEXT
         if stage.startswith("repair"):
             answer = dict(
                 patches=[
-                    dict(
-                        source_id=t["source_id"],
-                        target_ids=[t["id"]],
-                        replace_mentions=[
-                            dict(
-                                mention_id=t["writable_mentions"][0],
-                                value=dict(
-                                    lines=current["lines"],
-                                    term="item",
-                                    type="definition",
-                                    claim="fixed " + t["source_id"],
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        t["source_id"],
+                        [t["id"]],
+                        mention_id=t["writable_mentions"][0],
+                        value=dict(
+                            lines=current["lines"],
+                            term="item",
+                            type="definition",
+                            claim="fixed " + t["source_id"],
+                        ),
                     )
                     for t in payload["targets"]
                     for current in payload["current"].get("mentions", [])
@@ -78,10 +98,7 @@ def mixed(env, blocker="FAIL_BLOCKING", *, reject=False, respond=None, text=TEXT
                     if reject and model == MODELS[2] and key == B:
                         vote.update(verdict="FAIL_REPAIRABLE")
                 elif (key, model) in ((B, MODELS[1]), (D, MODELS[2])):
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
-                    )
+                    _missing_condition(vote)
                 elif key == C and model == MODELS[1]:
                     vote.update(verdict=blocker)
         if transform:
@@ -100,12 +117,14 @@ def called(env, prefix):
     return dict(result)
 
 
-def test_blocking_source_does_not_veto_unrelated_repairs(env):
-    task, audit = mixed(env)
+@pytest.mark.parametrize("blocker", ["FAIL_BLOCKING", "INCOMPLETE"])
+def test_blocking_source_does_not_veto_unrelated_repairs(env, blocker):
+    task, audit = mixed(env, blocker)
     assert called(env, "repair") == {MODELS[0]: {B, D}}
     assert called(env, "audit_repair") == {m: {B, D} for m in MODELS[1:]}
     receipt = audit["semantic_audit"]
     assert receipt["repair"]["blocking_sources"] == [C]
+    assert receipt["verifier_verdicts"]["verifier_1"][C]["verdict"] == blocker
     assert {m["start_line"] for m in audit["verified_mentions"]} == {1, 2, 4}
     assert [m["summary_claim"] for m in receipt["mentions_full"]] == [
         "# Alpha",
@@ -158,8 +177,22 @@ def test_accepted_source_remains_byte_identical(env):
     assert canonical_bytes(original.mentions[0].model_dump()) == canonical_bytes(final)
 
 
-def claim(text, line=2):
-    return dict(lines=[line, line], term="item", type="definition", claim=text)
+def _business_question(question, *, lines, impact="Scope check", category="condition"):
+    left, right = lines
+    return dict(
+        category=category, question=question, impact=impact, left_line=left, right_line=right
+    )
+
+
+def _reject_unsupported_claim(vote):
+    vote.update(
+        verdict="FAIL_REPAIRABLE",
+        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
+    )
+
+
+def claim(text, line=2, *, term="item"):
+    return dict(lines=[line, line], term=term, type="definition", claim=text)
 
 
 def test_missing_obligation_creates_additive_patch(env):
@@ -329,13 +362,7 @@ def test_untouched_source_votes_are_reused(env):
 def question(stage, model, payload, answer):
     if stage == "extract":
         answer["questions"] = [
-            dict(
-                category="condition",
-                question="Which applies?",
-                impact="Ambiguous",
-                left_line=2,
-                right_line=3,
-            )
+            _business_question("Which applies?", lines=(2, 3), impact="Ambiguous")
         ]
     if stage == "audit_w1" and model == MODELS[1]:
         answer["verdicts"][1]["defects"] = []
@@ -387,17 +414,21 @@ def test_split_repair_children_share_original_round(env):
     )
 
 
-def test_restart_after_first_patch_success(env, monkeypatch):
+def _stop_before_repair_child(patch, path):
     invoke = Checkpoints.invoke_call
 
     def interrupt(self, *args, **kw):
         node = kw["node_call"].node
-        if node.stage_family == "repair" and node.path == "R":
+        if node.stage_family == "repair" and node.path == path:
             raise Superseded
         return invoke(self, *args, **kw)
 
+    patch.setattr(Checkpoints, "invoke_call", interrupt)
+
+
+def test_restart_after_first_patch_success(env, monkeypatch):
     with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "invoke_call", interrupt)
+        _stop_before_repair_child(patch, "R")
         task, _ = mixed(env, "PASS", respond=split)
     task = env[0].post(ZONE + "/migration-tasks/" + task["task_id"] + "/run").json()["data"]
     assert task["stage"] == "staged_candidate"
@@ -441,13 +472,7 @@ def test_full_repair_preserves_business_question_redaction(env):
                     dict(term="item", summary="item", lines=[2, 2], proposed_column="private_value")
                 ],
                 add_questions=[
-                    dict(
-                        category="condition",
-                        question="Which applies?",
-                        impact="private_value",
-                        left_line=2,
-                        right_line=4,
-                    )
+                    _business_question("Which applies?", lines=(2, 4), impact="private_value")
                 ],
             )
 
@@ -703,13 +728,7 @@ def test_rejected_retry_question_is_blocked(env, monkeypatch, restart, scenario)
                 patch.update(target_ids=["t99"], add_candidates=[hidden_candidate(2)])
         elif not scenario.endswith("clean"):
             patch["add_questions"] = [
-                dict(
-                    category="condition",
-                    question="Which applies?",
-                    impact="hiddenmark",
-                    left_line=2,
-                    right_line=4,
-                )
+                _business_question("Which applies?", lines=(2, 4), impact="hiddenmark")
             ]
 
     retry = Checkpoints._retry_node
@@ -939,9 +958,7 @@ def test_late_mapping_scrubs_document_after_replay(env, monkeypatch, cross_piece
         if stage == "repair":
             answer["patches"][0]["add_candidates"] = [hidden_candidate(2)]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, prefix)
-        task, audit = mixed(env, "PASS", text=text, transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, prefix, text=text, transform=transform)
     assert audit is None
     for stage in ("extract", "audit_w1"):
         assert any("hiddenmark" in str(r) for r in receipts(env) if r["stage"] == stage)
@@ -964,15 +981,19 @@ def test_late_mapping_scrubs_document_after_replay(env, monkeypatch, cross_piece
 TWO_LINES = "# Alpha\n# Beta\nmore\n# Gamma"
 
 
+def _dispute_beta_claims(stage, model, answer, *claim_ids):
+    if stage == "audit_w1" and model == MODELS[1]:
+        answer["verdicts"][1]["defects"] = [
+            dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in claim_ids
+        ]
+
+
 @pytest.mark.parametrize("operation", ["resolution", "readd", "unrelated", "identical"])
 def test_independent_noop_cannot_use_sibling_change(env, operation):
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("wrong"), claim("still wrong", 3)]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in ("m1", "m2")
-            ]
+        _dispute_beta_claims(stage, model, answer, "m1", "m2")
         if stage == "repair":
             patch = next(
                 (
@@ -1020,10 +1041,7 @@ def test_same_line_disputes_require_independent_changes(env, operation):
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("wrong"), claim("still wrong")]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in ("m1", "m2")
-            ]
+        _dispute_beta_claims(stage, model, answer, "m1", "m2")
         if stage == "repair":
             by_claim = {m["id"]: m["claim"] for m in payload["current"]["mentions"]}
             rows = {by_claim[p["replace_mentions"][0]["mention_id"]]: p for p in answer["patches"]}
@@ -1055,10 +1073,7 @@ def test_sibling_cancellation_keeps_disputed_claims(env, operation):
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("wrong"), claim("still wrong", line)]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in ("m1", "m2")
-            ]
+        _dispute_beta_claims(stage, model, answer, "m1", "m2")
         if stage == "repair":
             for patch in answer["patches"]:
                 replacement = patch["replace_mentions"][0]
@@ -1111,13 +1126,7 @@ def test_unresolved_reference_preserves_unrelated_question(env, remove, source_i
             else:
                 row["claims"][0]["unresolved"] = ["x"]
             answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which applies?",
-                    impact="Ambiguous",
-                    left_line=3,
-                    right_line=4,
-                )
+                _business_question("Which applies?", lines=(3, 4), impact="Ambiguous")
             ]
         if stage == "audit_w1":
             answer["verdicts"][1].update(verdict="PASS", defects=[])
@@ -1189,13 +1198,7 @@ def test_deterministic_missing_literal_cannot_replace_bound_claim(env):
         if stage == "audit_w1":
             answer["verdicts"][1].update(verdict="PASS", defects=[])
         if stage == "repair":
-            answer["patches"] = [
-                dict(
-                    source_id=B,
-                    target_ids=["t1"],
-                    replace_mentions=[dict(mention_id="m1", value=claim("100"))],
-                )
-            ]
+            answer["patches"] = [_replace_mention(B, ["t1"], mention_id="m1", value=claim("100"))]
 
     task, audit = mixed(
         env, "PASS", text=TWO_LINES.replace("Beta", "Beta 100"), transform=transform
@@ -1220,12 +1223,70 @@ def stop_before(monkeypatch, prefix):
     monkeypatch.setattr(Checkpoints, "invoke_call", interrupt)
 
 
+def _interrupt_before(env, monkeypatch, stage, **kwargs):
+    with monkeypatch.context() as patch:
+        stop_before(patch, stage)
+        return mixed(env, "PASS", **kwargs)
+
+
 def resume(env, task):
     client = env[0]
     task = client.post(ZONE + "/migration-tasks/" + task["task_id"] + "/run").json()["data"]
     with Session(client.app.state.engine) as db:
         raw = db.get(ZoneAMigrationTask, task["task_id"]).verification_payload_json
     return task, json.loads(raw) if raw else None
+
+
+def _retry_reconciled_call(env, task, cid):
+    assert (
+        env[0]
+        .post(
+            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
+            params=dict(reconciled_call_id=cid),
+        )
+        .status_code
+        == 200
+    )
+
+
+def _migration_call(db, *, stage, state):
+    return db.scalars(select(ZoneAMigrationCall).filter_by(stage=stage, state=state)).one()
+
+
+def _reconcile_timeout(env, task, audit, stage="audit_w1"):
+    assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
+    with Session(env[0].app.state.engine) as db:
+        row = _migration_call(db, stage=stage, state="unknown")
+        cid = row.call_id
+        data = json.loads(row.response_json)
+        data["kind"] = "terminal"
+        data.pop("diagnostic", None)
+        row.response_json = json.dumps(data)
+        db.commit()
+    _retry_reconciled_call(env, task, cid)
+
+
+def _covered_sources(sources):
+    return dict(
+        verdicts=[
+            dict(
+                source_id=s["id"],
+                verdict="PASS",
+                dispositions=[
+                    dict(obligation_id=o["id"], disposition="COVERED", claim_ids=["m1"])
+                    for o in s.get("own_inventory", [])
+                ],
+                defects=[],
+            )
+            for s in sources
+        ]
+    )
+
+
+def _resume_audit(**kw):
+    if kw["stage"].startswith("cross_piece_audit"):
+        return dict(verdict="PASS", defects=[])
+    return _covered_sources(kw["payload"]["sources"])
 
 
 @pytest.mark.parametrize(
@@ -1257,14 +1318,10 @@ def resume(env, task):
     ],
 )
 def test_saved_repair_rejects_invalid_metadata(env, monkeypatch, tamper):
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS")
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair")
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="succeeded")
-        ).one()
+        row = _migration_call(db, stage="repair", state="succeeded")
         row.response_json = json.dumps(dict(json.loads(row.response_json), **tamper))
         db.commit()
     task, _ = resume(env, task)
@@ -1283,12 +1340,10 @@ def test_saved_mapping_metadata_must_match_candidates(env, monkeypatch, stage, b
             else:
                 answer["sources"][0]["candidates"] = [hidden_candidate(1)]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage=stage, state="succeeded")).one()
+        row = _migration_call(db, stage=stage, state="succeeded")
         data = json.loads(row.response_json)
         answer = data["answer"]
         assert answer["_redaction_tokens"] and answer.pop("_blocked_mappings")
@@ -1302,12 +1357,13 @@ def test_saved_mapping_metadata_must_match_candidates(env, monkeypatch, stage, b
     assert task["error_code"] == "CHECKPOINT_INCOMPLETE"
 
 
+def _misdirect_repair(stage, model, payload, answer):
+    if stage == "repair":
+        answer["patches"][0].update(target_ids=["t99"], add_candidates=[hidden_candidate(2)])
+
+
 @pytest.mark.parametrize("index,value", [(1, 0), (1, -1), (0, -2), (0, 1), (2, "g" * 32)])
 def test_retry_rejects_corrupt_restriction_before_call(env, monkeypatch, index, value):
-    def transform(stage, model, payload, answer):
-        if stage == "repair":
-            answer["patches"][0].update(target_ids=["t99"], add_candidates=[hidden_candidate(2)])
-
     retry = Checkpoints._retry_node
 
     def interrupt(*args, **kwargs):
@@ -1316,10 +1372,10 @@ def test_retry_rejects_corrupt_restriction_before_call(env, monkeypatch, index, 
 
     with monkeypatch.context() as patch:
         patch.setattr(Checkpoints, "_retry_node", interrupt)
-        task, audit = mixed(env, "PASS", transform=transform)
+        task, audit = mixed(env, "PASS", transform=_misdirect_repair)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         marker = json.loads(row.response_json)
         assert marker["kind"] == "validation_retry" and marker["_blocked_sources"] == [B]
         marker["_redaction_tokens"][0][1][0][index] = value
@@ -1359,6 +1415,22 @@ def stop_after_retry(monkeypatch):
         return False
 
     monkeypatch.setattr(Checkpoints, "_retry_node", interrupt)
+
+
+def _interrupted_repair(env, monkeypatch, *, reject=None):
+    first = True
+
+    def respond(stage, model, payload):
+        nonlocal first
+        if stage == "repair" and first:
+            first = False
+            return reject() if reject is not None else dict(patches=[])
+
+    with monkeypatch.context() as patch:
+        stop_after_retry(patch)
+        task, audit = mixed(env, "PASS", respond=respond)
+    assert audit is None
+    return task
 
 
 @pytest.mark.parametrize("restart", [None, "retry", "reaudit"])
@@ -1448,15 +1520,7 @@ def test_nested_mapping_is_harvested_before_retry(env, monkeypatch, warehouse, e
             else:
                 answer["patches"] = [[candidate]]
         elif echo:
-            row["add_questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact="hiddenmark",
-                    left_line=2,
-                    right_line=4,
-                )
-            ]
+            row["add_questions"] = [_business_question("Which?", lines=(2, 4), impact="hiddenmark")]
 
     with monkeypatch.context() as patch:
         stop_after_retry(patch)
@@ -1492,16 +1556,12 @@ def test_nested_mapping_is_harvested_before_retry(env, monkeypatch, warehouse, e
     ],
 )
 def test_retry_metadata_bound_to_attempt(env, monkeypatch, mutation):
-    def transform(stage, model, payload, answer):
-        if stage == "repair":
-            answer["patches"][0].update(target_ids=["t99"], add_candidates=[hidden_candidate(2)])
-
     with monkeypatch.context() as patch:
         stop_after_retry(patch)
-        task, audit = mixed(env, "PASS", transform=transform)
+        task, audit = mixed(env, "PASS", transform=_misdirect_repair)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         data = json.loads(row.response_json)
         assert data["_blocked_sources"] == [B]
         if mutation == "missing":
@@ -1540,14 +1600,10 @@ def test_success_mapping_bound_to_candidate(env, monkeypatch, mutation):
                 dict(term="other", summary="other", lines=[2, 2]),
             ]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="succeeded")
-        ).one()
+        row = _migration_call(db, stage="repair", state="succeeded")
         data = json.loads(row.response_json)
         answer = data["answer"]
         if mutation == "null":
@@ -1588,9 +1644,7 @@ def test_cross_piece_redaction_preserves_previous_candidate_restriction(env, mon
                 else hidden_candidate(2)
             ]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "inventory")
-        task, audit = mixed(env, "PASS", text=text, transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "inventory", text=text, transform=transform)
     saved = [r for r in receipts(env) if r["stage"] == "extract"]
     assert audit is None and len(saved) == 2
     assert saved[0]["_blocked_sources"] == [A] and "hiddenmark" not in str(saved)
@@ -1607,9 +1661,7 @@ def test_repair_salt_binds_redacted_candidate(env, monkeypatch):
                 dict(hidden_candidate(2), summary="hiddenmark")
             ]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     marker = next(r for r in receipts(env) if r["stage"] == "repair")
     assert audit is None and "hiddenmark" not in str(marker)
     task, audit = resume(env, task)
@@ -1625,14 +1677,10 @@ def test_extract_rejects_changed_restriction_state(env, monkeypatch, mutation):
                 dict(term="other", summary="other", lines=[1, 1]),
             ]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_w1")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_w1", transform=transform)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="extract", state="succeeded")
-        ).one()
+        row = _migration_call(db, stage="extract", state="succeeded")
         data = json.loads(row.response_json)
         if mutation == "reverse":
             assert data["_blocked_sources"] == [A]
@@ -1647,7 +1695,8 @@ def test_extract_rejects_changed_restriction_state(env, monkeypatch, mutation):
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_resume_660259f_extraction(env, monkeypatch, blocked):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_resume_660259f_extraction(env, monkeypatch, blocked, mixed):
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
         stop_before(patch, "audit_w1")
@@ -1684,13 +1733,34 @@ def test_resume_660259f_extraction(env, monkeypatch, blocked):
     )
     with Session(env[0].app.state.engine) as db:
         row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="extract")).one()
+        # 660259f produced this plan and request together. A modern request with
+        # the same source text cannot be paired with a receipt from that plan.
+        if not mixed:
+            db.get(
+                ZoneAMigrationTask, task["task_id"]
+            ).batch_plan_sha256 = "af3ab92d76d12efd1ce7c2d067c3dcdcee22f95b87b869ba1c2b669ef896ce51"
+            row.request_sha256 = receipt["request_sha256"]
+            inventory = db.scalars(select(ZoneAMigrationCall).filter_by(stage="inventory_w1")).one()
+            saved = json.loads(inventory.response_json)
+            saved["node_digest"] = (
+                "d00d1f9c988dd6ff3da8819bfe70ca04b86b1ca06f004521eedc55f65be4e6df"
+            )
+            inventory.request_sha256 = saved["request_sha256"] = (
+                "22a7d70e7dd8af15276336c32559f4656794b55d8348aba374c0d380d79e84fa"
+            )
+            saved["accounting"]["input_upper"] = 3206
+            inventory.response_json = json.dumps(saved)
         row.response_json = json.dumps(receipt)
         db.commit()
     env[2].calls.clear()
     task, audit = resume(env, task)
+    if mixed:
+        assert task["error_code"] == "CHECKPOINT_INCOMPLETE"
+        assert audit is None and not env[2].calls
+        return
     assert task["error_code"] != "CHECKPOINT_INCOMPLETE"
     assert task["stage"] == ("verify_warning" if blocked else "staged_candidate")
-    assert not any(s.startswith("extract") for s, _, _ in env[2].calls)
+    assert not any(s.startswith(("extract", "inventory")) for s, _, _ in env[2].calls)
     if blocked:
         assert audit["candidates"][0]["physical_mapping_blocked"]
 
@@ -1713,18 +1783,10 @@ def test_nested_physical_value_never_reaches_question_consumers(env, monkeypatch
                     dict(hidden_candidate(1), proposed_column=["hiddenmark"])
                 ]
             rows[B]["add_questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact="hiddenmark",
-                    left_line=2,
-                    right_line=4,
-                )
+                _business_question("Which?", lines=(2, 4), impact="hiddenmark")
             ]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None
     task, audit = resume(env, task)
     assert A in audit["semantic_audit"]["repair"]["blocking_sources"]
@@ -1807,23 +1869,14 @@ def test_late_rejection_revokes_question_owners(env, monkeypatch, warehouse, res
             if answer["sources"][0]["source_id"] == A:
                 answer["sources"][0]["claims"][0]["claim"] = "hiddenmark"
                 answer["questions"] = [
-                    dict(
-                        category="condition",
-                        question="Which one?",
-                        impact="Business risk",
-                        left_line=1,
-                        right_line=2,
-                    )
+                    _business_question("Which one?", lines=(1, 2), impact="Business risk")
                 ]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == B:
                     vote.update(verdict="PASS", defects=[])
                 if vote["source_id"] == "p2_s1":
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
 
@@ -1912,19 +1965,9 @@ def test_nested_key_numeric_and_punctuated_restrictions_redact_questions(
         if stage == "repair":
             rows = {p["source_id"]: p for p in answer["patches"]}
             rows[A]["add_candidates"] = [dict(hidden_candidate(1), proposed_column=proposal)]
-            rows[B]["add_questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact=impact,
-                    left_line=2,
-                    right_line=4,
-                )
-            ]
+            rows[B]["add_questions"] = [_business_question("Which?", lines=(2, 4), impact=impact)]
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None
     task, audit = resume(env, task)
     assert A in audit["semantic_audit"]["repair"]["blocking_sources"]
@@ -1967,12 +2010,10 @@ def test_deleting_validation_retry_receipt_fails_closed(env, monkeypatch):
                     target_ids=["t99"], add_candidates=[hidden_candidate(2)]
                 )
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None and attempts == 2
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         db.delete(row)
         db.commit()
     assert resume(env, task)[0]["error_code"] == "CHECKPOINT_INCOMPLETE"
@@ -2010,16 +2051,12 @@ def test_split_repair_later_redaction_completes_without_salt_crash(env):
 
 
 def test_deleting_latest_validation_retry_before_retry_fails_closed(env, monkeypatch):
-    def transform(stage, model, payload, answer):
-        if stage == "repair":
-            answer["patches"][0].update(target_ids=["t99"], add_candidates=[hidden_candidate(2)])
-
     with monkeypatch.context() as patch:
         stop_after_retry(patch)
-        task, audit = mixed(env, "PASS", transform=transform)
+        task, audit = mixed(env, "PASS", transform=_misdirect_repair)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         db.delete(row)
         db.commit()
     assert resume(env, task)[0]["error_code"] == "CHECKPOINT_INCOMPLETE"
@@ -2033,10 +2070,7 @@ def test_duplicate_disputed_claims_do_not_share_single_net_removal(env, monkeypa
                 claim("wrong", 2),
                 claim("still wrong", 2),
             ]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in ("m1", "m2", "m3")
-            ]
+        _dispute_beta_claims(stage, model, answer, "m1", "m2", "m3")
         if stage == "repair":
             by_claim = {m["id"]: m["claim"] for m in payload["current"]["mentions"]}
             seen_wrong = 0
@@ -2050,9 +2084,7 @@ def test_duplicate_disputed_claims_do_not_share_single_net_removal(env, monkeypa
                 else:
                     rep["value"] = claim("wrong", 2)
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None
     task, audit = resume(env, task)
     repair = audit["semantic_audit"]["repair"]
@@ -2067,10 +2099,7 @@ def test_explicit_noop_replacement_preserves_id_when_sibling_copies_content(env)
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("first", 2), claim("second", 2)]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in ("m1", "m2")
-            ]
+        _dispute_beta_claims(stage, model, answer, "m1", "m2")
         if stage == "repair":
             for patch in answer["patches"]:
                 if patch["source_id"] == B:
@@ -2087,10 +2116,7 @@ def test_same_line_replacement_cancellation_preserves_unresolved_defect(env, mon
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("wrong", 2), claim("still wrong", 2)]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", claim_id=m) for m in ("m1", "m2")
-            ]
+        _dispute_beta_claims(stage, model, answer, "m1", "m2")
         if stage == "repair":
             by_claim = {m["id"]: m["claim"] for m in payload["current"]["mentions"]}
             for patch in answer["patches"]:
@@ -2102,9 +2128,7 @@ def test_same_line_replacement_cancellation_preserves_unresolved_defect(env, mon
                 else:
                     rep["value"] = claim("fixed " + B, 2)
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair", transform=transform)
     assert audit is None
     task, audit = resume(env, task)
     repair = audit["semantic_audit"]["repair"]
@@ -2168,15 +2192,7 @@ def test_unsupported_claim_evidence_does_not_authorize_question_only_repair(env)
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("wrong", 2)]
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact="Ambiguous",
-                    left_line=2,
-                    right_line=3,
-                )
-            ]
+            answer["questions"] = [_business_question("Which?", lines=(2, 3), impact="Ambiguous")]
         if stage == "audit_w1" and model == MODELS[1]:
             answer["verdicts"][1]["defects"] = [
                 dict(code="UNSUPPORTED_CLAIM", evidence=dict(lines=[2, 2]))
@@ -2204,15 +2220,7 @@ def test_unsupported_claim_evidence_does_not_authorize_question_only_repair(env)
 def test_batched_repair_deduplicates_readonly_evidence_present_in_sources(env):
     def transform(stage, model, payload, answer):
         if stage == "extract":
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact="Ambiguous",
-                    left_line=2,
-                    right_line=4,
-                )
-            ]
+            answer["questions"] = [_business_question("Which?", lines=(2, 4), impact="Ambiguous")]
         if stage == "audit_w1" and model == MODELS[1]:
             answer["verdicts"][1]["defects"] = []
 
@@ -2225,30 +2233,40 @@ def test_batched_repair_deduplicates_readonly_evidence_present_in_sources(env):
     assert {B, D} <= source_ids and not (source_ids & readonly_ids)
 
 
-def test_unmatched_claim_evidence_falls_back_to_mentions_not_question(env):
+def _delete_unrelated_record(env, code, *, evidence_line, question_lines=None, text=TWO_LINES):
+    """Keep the disputed Beta claim and delete only its candidate or shared question."""
+
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["claims"] = [claim("wrong", 2)]
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact="Ambiguous",
-                    left_line=3,
-                    right_line=4,
-                )
-            ]
+            if question_lines:
+                answer["questions"] = [
+                    _business_question("Which?", lines=question_lines, impact="Ambiguous")
+                ]
+            else:
+                answer["sources"][1]["candidates"] = [
+                    dict(term="item", summary="note", lines=[3, 3])
+                ]
         if stage == "audit_w1" and model == MODELS[1]:
             answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", evidence=dict(lines=[3, 3]))
+                dict(code=code, evidence=dict(lines=[evidence_line, evidence_line]))
             ]
         if stage == "repair":
             for patch in answer["patches"]:
                 if patch["source_id"] == B:
                     patch.pop("replace_mentions", None)
-                    patch["remove_questions"] = ["q1"]
+                    if question_lines:
+                        patch["remove_questions"] = ["q1"]
+                    else:
+                        patch["remove_candidates"] = ["c1"]
 
-    task, audit = mixed(env, "PASS", text=TWO_LINES, transform=transform)
+    return mixed(env, "PASS", text=text, transform=transform)
+
+
+def test_unmatched_claim_evidence_falls_back_to_mentions_not_question(env):
+    task, audit = _delete_unrelated_record(
+        env, "UNSUPPORTED_CLAIM", evidence_line=3, question_lines=(3, 4)
+    )
     repairs = [p for s, _, p in env[2].requests if s == "repair"]
     target = next(t for t in repairs[0]["targets"] if t["source_id"] == B)
     assert target["writable_mentions"] == ["m1"] and not target["writable_questions"]
@@ -2369,21 +2387,7 @@ def test_warehouse_rejected_truncated_predicate_redacted_in_summary(
 
 
 def test_unrelated_candidate_does_not_suppress_unsupported_claim_fallback(env):
-    def transform(stage, model, payload, answer):
-        if stage == "extract":
-            answer["sources"][1]["claims"] = [claim("wrong", 2)]
-            answer["sources"][1]["candidates"] = [dict(term="item", summary="note", lines=[3, 3])]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNSUPPORTED_CLAIM", evidence=dict(lines=[3, 3]))
-            ]
-        if stage == "repair":
-            for patch in answer["patches"]:
-                if patch["source_id"] == B:
-                    patch.pop("replace_mentions", None)
-                    patch["remove_candidates"] = ["c1"]
-
-    task, audit = mixed(env, "PASS", text=TWO_LINES, transform=transform)
+    task, audit = _delete_unrelated_record(env, "UNSUPPORTED_CLAIM", evidence_line=3)
     repairs = [p for s, _, p in env[2].requests if s == "repair"]
     target = next(t for t in repairs[0]["targets"] if t["source_id"] == B)
     assert target["writable_mentions"] == ["m1"] and not target["writable_candidates"]
@@ -2395,47 +2399,15 @@ def test_unrelated_candidate_does_not_suppress_unsupported_claim_fallback(env):
 
 @pytest.mark.parametrize("code", ["CONDITION_OMISSION", "EXCEPTION_OMISSION"])
 def test_candidate_deletion_does_not_resolve_claim_omission(env, code):
-    def transform(stage, model, payload, answer):
-        if stage == "extract":
-            answer["sources"][1]["claims"] = [claim("wrong", 2)]
-            answer["sources"][1]["candidates"] = [dict(term="item", summary="note", lines=[3, 3])]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [dict(code=code, evidence=dict(lines=[3, 3]))]
-        if stage == "repair":
-            for patch in answer["patches"]:
-                if patch["source_id"] == B:
-                    patch.pop("replace_mentions", None)
-                    patch["remove_candidates"] = ["c1"]
-
-    task, audit = mixed(env, "PASS", text=TWO_LINES, transform=transform)
+    task, audit = _delete_unrelated_record(env, code, evidence_line=3)
     assert task["stage"] == "verify_warning" and task["candidate_manifest_sha256"] is None
     assert audit["semantic_audit"]["repair"]["unresolved_targets"]
 
 
 def test_question_deletion_alone_does_not_resolve_unresolved_mention(env):
-    def transform(stage, model, payload, answer):
-        if stage == "extract":
-            answer["sources"][1]["claims"] = [claim("wrong", 2)]
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which?",
-                    impact="Ambiguous",
-                    left_line=2,
-                    right_line=4,
-                )
-            ]
-        if stage == "audit_w1" and model == MODELS[1]:
-            answer["verdicts"][1]["defects"] = [
-                dict(code="UNRESOLVED_REFERENCE", evidence=dict(lines=[2, 2]))
-            ]
-        if stage == "repair":
-            for patch in answer["patches"]:
-                if patch["source_id"] == B:
-                    patch.pop("replace_mentions", None)
-                    patch["remove_questions"] = ["q1"]
-
-    task, audit = mixed(env, "PASS", transform=transform)
+    task, audit = _delete_unrelated_record(
+        env, "UNRESOLVED_REFERENCE", evidence_line=2, question_lines=(2, 4), text=TEXT
+    )
     assert task["stage"] == "verify_warning" and task["candidate_manifest_sha256"] is None
     assert audit["semantic_audit"]["repair"]["unresolved_targets"]
     assert [
@@ -2477,26 +2449,12 @@ def test_skip_reason_change_does_not_resolve_missing_obligation(env):
 def test_deleted_clean_repair_child_receipt_fails_closed(env, monkeypatch):
     env[1].stage1_max_repair_calls_per_piece = 3
 
-    def split(stage, model, payload):
-        if stage == "repair" and not payload["execution"]["path"]:
-            error("repair")
-
-    invoke = Checkpoints.invoke_call
-
-    def interrupt(self, *args, **kw):
-        node = kw["node_call"].node
-        if node.stage_family == "repair" and node.path == "R":
-            raise Superseded
-        return invoke(self, *args, **kw)
-
     with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "invoke_call", interrupt)
+        _stop_before_repair_child(patch, "R")
         task, audit = mixed(env, "PASS", respond=split)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="succeeded")
-        ).one()
+        row = _migration_call(db, stage="repair", state="succeeded")
         assert json.loads(row.response_json)["path"] == "L"
         db.delete(row)
         db.commit()
@@ -2509,15 +2467,7 @@ def test_deleted_clean_repair_child_receipt_fails_closed(env, monkeypatch):
 def test_untouched_safe_question_on_blocking_source_preserved_internally(env, blocker):
     def transform(stage, model, payload, answer):
         if stage == "extract":
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which applies?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=3,
-                )
-            ]
+            answer["questions"] = [_business_question("Which applies?", lines=(1, 3))]
 
     task, audit = mixed(env, blocker, transform=transform)
     assert task["stage"] == "verify_warning" and not audit["business_questions"]
@@ -2537,15 +2487,7 @@ def test_repair_exhausted_invalid_json_fails_task(env):
 def test_unsafe_repair_question_blocks_writer_and_does_not_promote_unchanged_source(env):
     def transform(stage, model, payload, answer):
         if stage == "extract":
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which applies?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
+            answer["questions"] = [_business_question("Which applies?", lines=(1, 2))]
         if stage.startswith("audit_w"):
             for vote in answer["verdicts"]:
                 if vote["source_id"] == D:
@@ -2558,12 +2500,11 @@ def test_unsafe_repair_question_blocks_writer_and_does_not_promote_unchanged_sou
                     source_id=B,
                     target_ids=[t["id"] for t in payload["targets"] if t["source_id"] == B],
                     add_questions=[
-                        dict(
-                            category="formula",
-                            question="Which primary key?",
+                        _business_question(
+                            "Which primary key?",
+                            lines=(1, 2),
                             impact="Schema mismatch",
-                            left_line=1,
-                            right_line=2,
+                            category="formula",
                         )
                     ],
                 )
@@ -2579,13 +2520,7 @@ def test_unsafe_repair_question_blocks_writer_and_does_not_promote_unchanged_sou
 
 @pytest.mark.parametrize("reverse_lines", [False, True])
 def test_shared_question_cancellation_across_sources_gets_no_repair_credit(env, reverse_lines):
-    shared = dict(
-        category="condition",
-        question="Which applies?",
-        impact="Scope check",
-        left_line=2,
-        right_line=4,
-    )
+    shared = _business_question("Which applies?", lines=(2, 4))
     readded = dict(shared, left_line=4, right_line=2) if reverse_lines else shared
 
     def transform(stage, model, payload, answer):
@@ -2619,13 +2554,7 @@ def test_shared_question_cancellation_across_sources_gets_no_repair_credit(env, 
 
 @pytest.mark.parametrize("mode", ["remove", "replace"])
 def test_shared_question_edit_attributes_touched_source_to_actual_writer(env, mode):
-    shared = dict(
-        category="condition",
-        question="Which applies?",
-        impact="Scope check",
-        left_line=2,
-        right_line=4,
-    )
+    shared = _business_question("Which applies?", lines=(2, 4))
 
     def transform(stage, model, payload, answer):
         if stage == "extract":
@@ -2646,20 +2575,16 @@ def test_shared_question_edit_attributes_touched_source_to_actual_writer(env, mo
                     dict(question_id="q1", value=dict(shared, question="Clarified?"))
                 ]
             d_claim = next(m for m in payload["current"]["mentions"] if m["source_id"] == D)
-            d_patch = dict(
-                source_id=D,
-                target_ids=[t["id"] for t in payload["targets"] if t["source_id"] == D],
-                replace_mentions=[
-                    dict(
-                        mention_id=d_claim["id"],
-                        value=dict(
-                            lines=d_claim["lines"],
-                            term=d_claim["term"],
-                            type=d_claim["type"],
-                            claim=d_claim["claim"],
-                        ),
-                    )
-                ],
+            d_patch = _replace_mention(
+                D,
+                [t["id"] for t in payload["targets"] if t["source_id"] == D],
+                mention_id=d_claim["id"],
+                value=dict(
+                    lines=d_claim["lines"],
+                    term=d_claim["term"],
+                    type=d_claim["type"],
+                    claim=d_claim["claim"],
+                ),
             )
             answer["patches"] = [b_patch, d_patch]
 
@@ -2670,14 +2595,10 @@ def test_shared_question_edit_attributes_touched_source_to_actual_writer(env, mo
 
 
 def test_success_receipt_with_spurious_capacity_reason_fails_closed(env, monkeypatch):
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS")
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair")
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="succeeded")
-        ).one()
+        row = _migration_call(db, stage="repair", state="succeeded")
         data = json.loads(row.response_json)
         data["capacity_reason"] = "finish_length"
         row.response_json = json.dumps(data)
@@ -2687,26 +2608,12 @@ def test_success_receipt_with_spurious_capacity_reason_fails_closed(env, monkeyp
 
 
 def test_split_output_limit_converted_to_terminal_fails_closed(env, monkeypatch):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
-    def split_root(stage, model, payload):
-        if stage == "repair" and not payload["execution"]["path"]:
-            error("repair")
-
-    invoke = Checkpoints.invoke_call
-
-    def interrupt(self, *args, **kw):
-        node = kw["node_call"].node
-        if node.stage_family == "repair" and node.path == "L":
-            raise Superseded
-        return invoke(self, *args, **kw)
-
     with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "invoke_call", interrupt)
-        task, audit = mixed(env, "PASS", respond=split_root)
+        _stop_before_repair_child(patch, "L")
+        task, audit = mixed(env, "PASS", respond=split)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         data = json.loads(row.response_json)
         data["kind"] = "terminal"
         data.pop("children", None)
@@ -2764,9 +2671,7 @@ def test_corrupt_sent_marker_with_forged_reason_and_diagnostic_fails_closed(env,
     task, audit = mixed(env, "PASS", respond=respond)
     assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="unknown")
-        ).one()
+        row = _migration_call(db, stage="repair", state="unknown")
         cid = row.call_id
         data = json.loads(row.response_json)
         data.update(
@@ -2776,43 +2681,15 @@ def test_corrupt_sent_marker_with_forged_reason_and_diagnostic_fails_closed(env,
         )
         row.response_json = json.dumps(data)
         db.commit()
-    assert (
-        env[0]
-        .post(
-            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
-            params=dict(reconciled_call_id=cid),
-        )
-        .status_code
-        == 200
-    )
+    _retry_reconciled_call(env, task, cid)
     resumed, _ = resume(env, task)
     assert resumed["stage"] == "failed" and resumed["error_code"] == "CHECKPOINT_INCOMPLETE"
 
 
 def test_validation_retry_missing_diagnostic_or_error_types_fails_closed(env, monkeypatch):
-    calls = 0
-
-    def respond(stage, model, payload):
-        nonlocal calls
-        if stage == "repair":
-            calls += 1
-            if calls == 1:
-                return dict(patches=[])
-
-    retry_node = Checkpoints._retry_node
-
-    def stop_after_retry(self, *args, **kw):
-        ok = retry_node(self, *args, **kw)
-        if ok:
-            raise Superseded
-        return ok
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "_retry_node", stop_after_retry)
-        task, audit = mixed(env, "PASS", respond=respond)
-    assert audit is None
+    task = _interrupted_repair(env, monkeypatch)
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         data = json.loads(row.response_json)
         data.pop("diagnostic", None)
         data.pop("error_types", None)
@@ -2823,33 +2700,11 @@ def test_validation_retry_missing_diagnostic_or_error_types_fails_closed(env, mo
 
 
 def test_duplicate_json_retry_markers_same_attempt_fail_closed(env, monkeypatch):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
-    calls = 0
-
-    def respond(stage, model, payload):
-        nonlocal calls
-        if stage == "repair":
-            calls += 1
-            if calls == 1:
-                error("repair", "MIGRATION_MODEL_INVALID_JSON")
-
-    retry_node = Checkpoints._retry_node
-
-    def stop_after_retry(self, *args, **kw):
-        ok = retry_node(self, *args, **kw)
-        if ok:
-            raise Superseded
-        return ok
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "_retry_node", stop_after_retry)
-        task, audit = mixed(env, "PASS", respond=respond)
-    assert audit is None
+    task = _interrupted_repair(
+        env, monkeypatch, reject=lambda: error("repair", "MIGRATION_MODEL_INVALID_JSON")
+    )
     with Session(env[0].app.state.engine) as db:
-        orig = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")
-        ).one()
+        orig = _migration_call(db, stage="repair", state="failed")
         dup = ZoneAMigrationCall(
             call_id=orig.call_id + "_dup",
             task_id=orig.task_id,
@@ -2877,13 +2732,7 @@ def test_duplicate_json_retry_markers_same_attempt_fail_closed(env, monkeypatch)
 
 
 def test_shared_question_remove_and_modified_add_preserves_both_writers(env):
-    shared = dict(
-        category="condition",
-        question="Which applies?",
-        impact="Scope check",
-        left_line=2,
-        right_line=4,
-    )
+    shared = _business_question("Which applies?", lines=(2, 4))
 
     def transform(stage, model, payload, answer):
         if stage == "extract":
@@ -2994,9 +2843,7 @@ def test_nested_proposed_column_with_other_source_id_does_not_strand_task(env):
 
 
 def test_tampered_saved_audit_vote_fails_closed(env, monkeypatch):
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS")
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair")
     assert audit is None
     with Session(env[0].app.state.engine) as db:
         rows = db.scalars(
@@ -3013,43 +2860,10 @@ def test_tampered_saved_audit_vote_fails_closed(env, monkeypatch):
     assert resumed["stage"] == "failed" and resumed["error_code"] == "CHECKPOINT_INCOMPLETE"
 
 
-def test_restart_after_validation_retry_with_tokens_does_not_rebuild_under_lock(env, monkeypatch):
-    from semantica_agent.modules.documents import semantic_migration as sm
-
-    calls = 0
-
-    def respond(stage, model, payload):
-        nonlocal calls
-        if stage == "repair":
-            calls += 1
-            if calls == 1:
-                return dict(
-                    patches=[
-                        dict(
-                            source_id=B,
-                            target_ids=["missing_target"],
-                            add_candidates=[hidden_candidate(2)],
-                        )
-                    ]
-                )
-
-    retry_node = Checkpoints._retry_node
-
-    def stop_after_retry(self, *args, **kw):
-        ok = retry_node(self, *args, **kw)
-        if ok:
-            raise Superseded
-        return ok
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "_retry_node", stop_after_retry)
-        task, audit = mixed(env, "PASS", respond=respond)
-    assert audit is None
-
-    locked = False
-    rebuilt_under_lock = []
+def _watch_under_lock(operation):
     real_lock = Checkpoints.lock
-    real_repair_payload = sm.Runner.repair_payload
+    locked = False
+    calls = []
 
     def tracked_lock(self, session):
         nonlocal locked
@@ -3064,10 +2878,32 @@ def test_restart_after_validation_retry_with_tokens_does_not_rebuild_under_lock(
         session.close = close_and_clear
         return real_lock(self, session)
 
-    def tracked_repair_payload(self, payload):
+    def tracked(*args, **kwargs):
         if locked:
-            rebuilt_under_lock.append(True)
-        return real_repair_payload(self, payload)
+            calls.append(True)
+        return operation(*args, **kwargs)
+
+    return tracked_lock, tracked, calls
+
+
+def test_restart_after_validation_retry_with_tokens_does_not_rebuild_under_lock(env, monkeypatch):
+    from semantica_agent.modules.documents import semantic_migration as sm
+
+    task = _interrupted_repair(
+        env,
+        monkeypatch,
+        reject=lambda: dict(
+            patches=[
+                dict(
+                    source_id=B, target_ids=["missing_target"], add_candidates=[hidden_candidate(2)]
+                )
+            ]
+        ),
+    )
+
+    tracked_lock, tracked_repair_payload, rebuilt_under_lock = _watch_under_lock(
+        sm.Runner.repair_payload
+    )
 
     with monkeypatch.context() as patch:
         patch.setattr(Checkpoints, "lock", tracked_lock)
@@ -3109,14 +2945,10 @@ def test_lone_surrogate_in_rejected_proposed_column_does_not_strand_task(env):
 
 
 def test_null_redaction_tokens_on_saved_extract_fails_closed(env, monkeypatch):
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_w1")
-        task, audit = mixed(env, "PASS")
+    task, audit = _interrupt_before(env, monkeypatch, "audit_w1")
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="extract", state="succeeded")
-        ).one()
+        row = _migration_call(db, stage="extract", state="succeeded")
         data = json.loads(row.response_json)
         data["_redaction_tokens"] = None
         row.response_json = json.dumps(data)
@@ -3128,45 +2960,13 @@ def test_null_redaction_tokens_on_saved_extract_fails_closed(env, monkeypatch):
 def test_split_repair_and_replay_do_not_build_child_requests_under_lock(env, monkeypatch):
     from semantica_agent.modules.documents import semantic_repair as sr
 
-    def split_root(stage, model, payload):
-        if stage == "repair" and not payload["execution"]["path"]:
-            error("repair")
-
-    locked = False
-    built_under_lock = []
-    real_lock = Checkpoints.lock
-    real_repair_request = sr.repair_request
-    invoke = Checkpoints.invoke_call
-
-    def tracked_lock(self, session):
-        nonlocal locked
-        locked = True
-        orig_close = session.close
-
-        def close_and_clear():
-            nonlocal locked
-            locked = False
-            return orig_close()
-
-        session.close = close_and_clear
-        return real_lock(self, session)
-
-    def tracked_repair_request(*args, **kw):
-        if locked:
-            built_under_lock.append(True)
-        return real_repair_request(*args, **kw)
-
-    def interrupt_r(self, *args, **kw):
-        node = kw["node_call"].node
-        if node.stage_family == "repair" and node.path == "R":
-            raise Superseded
-        return invoke(self, *args, **kw)
+    tracked_lock, tracked_repair_request, built_under_lock = _watch_under_lock(sr.repair_request)
 
     with monkeypatch.context() as patch:
         patch.setattr(Checkpoints, "lock", tracked_lock)
         patch.setattr(sr, "repair_request", tracked_repair_request)
-        patch.setattr(Checkpoints, "invoke_call", interrupt_r)
-        task, audit = mixed(env, "PASS", respond=split_root)
+        _stop_before_repair_child(patch, "R")
+        task, audit = mixed(env, "PASS", respond=split)
     assert audit is None and not built_under_lock
     with monkeypatch.context() as patch:
         patch.setattr(Checkpoints, "lock", tracked_lock)
@@ -3181,24 +2981,13 @@ def test_cross_piece_redacted_question_reaudit_recomputes_quorum_and_preserves_r
 
     def transform(stage, model, payload, answer):
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which hiddenmark applies?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
+            answer["questions"] = [_business_question("Which hiddenmark applies?", lines=(1, 2))]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == B:
                     vote.update(verdict="PASS", defects=[])
                 if vote["source_id"] == "p2_s1":
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
         if stage.startswith("audit_repair_redacted") and model == MODELS[1]:
@@ -3227,26 +3016,7 @@ def test_frozen_replacement_v1_timeout_receipt_resumes_after_reconciliation(env,
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
         task, audit = mixed(env, "PASS", respond=timeout_repair)
-    assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
-    with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="unknown")
-        ).one()
-        cid = row.call_id
-        data = json.loads(row.response_json)
-        data["kind"] = "terminal"
-        data.pop("diagnostic", None)
-        row.response_json = json.dumps(data)
-        db.commit()
-    assert (
-        env[0]
-        .post(
-            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
-            params=dict(reconciled_call_id=cid),
-        )
-        .status_code
-        == 200
-    )
+    _reconcile_timeout(env, task, audit, stage="repair")
     env[2].call_semantic_stage = lambda **kw: (
         dict(
             sources=[
@@ -3259,20 +3029,7 @@ def test_frozen_replacement_v1_timeout_receipt_resumes_after_reconciliation(env,
             ]
         )
         if kw["stage"] == "repair"
-        else dict(
-            verdicts=[
-                dict(
-                    source_id=s["id"],
-                    verdict="PASS",
-                    dispositions=[
-                        dict(obligation_id=o["id"], disposition="COVERED", claim_ids=["m1"])
-                        for o in s.get("own_inventory", [])
-                    ],
-                    defects=[],
-                )
-                for s in kw["payload"]["sources"]
-            ]
-        )
+        else _covered_sources(kw["payload"]["sources"])
     )
     resumed, _ = resume(env, task)
     assert resumed["stage"] == "staged_candidate"
@@ -3282,28 +3039,13 @@ def test_concurrent_split_between_prescan_and_lock_does_not_build_children_under
     env, monkeypatch
 ):
     from semantica_agent.modules.documents import semantic_repair as sr
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
-    def split_root(stage, model, payload):
-        if stage == "repair" and not payload["execution"]["path"]:
-            error("repair")
-
-    invoke = Checkpoints.invoke_call
-
-    def interrupt_l(self, *args, **kw):
-        node = kw["node_call"].node
-        if node.stage_family == "repair" and node.path == "L":
-            raise Superseded
-        return invoke(self, *args, **kw)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "invoke_call", interrupt_l)
-        task, audit = mixed(env, "PASS", respond=split_root)
+        _stop_before_repair_child(patch, "L")
+        task, audit = mixed(env, "PASS", respond=split)
     assert audit is None
     with Session(env[0].app.state.engine) as db:
-        split_row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")
-        ).one()
+        split_row = _migration_call(db, stage="repair", state="failed")
         saved_split = dict(
             call_id=split_row.call_id,
             task_id=split_row.task_id,
@@ -3325,13 +3067,10 @@ def test_concurrent_split_between_prescan_and_lock_does_not_build_children_under
         db.delete(split_row)
         db.commit()
 
-    locked = False
     injected = False
     in_repair = False
-    built_under_lock = []
-    real_lock = Checkpoints.lock
     real_invoke_node = Checkpoints.invoke_node
-    real_repair_request = sr.repair_request
+    tracked_lock, tracked_repair_request, built_under_lock = _watch_under_lock(sr.repair_request)
 
     def tracked_invoke_node(self, number, stage, *args, **kw):
         nonlocal in_repair
@@ -3343,7 +3082,7 @@ def test_concurrent_split_between_prescan_and_lock_does_not_build_children_under
             in_repair = prev
 
     def racing_lock(self, session):
-        nonlocal locked, injected
+        nonlocal injected
         if in_repair and not injected:
             with Session(env[0].app.state.engine) as other, other.begin():
                 other.add(ZoneAMigrationCall(**saved_split))
@@ -3352,21 +3091,7 @@ def test_concurrent_split_between_prescan_and_lock_does_not_build_children_under
                 lg["_restriction_ledger"][saved_split["call_id"]] = saved_entry
                 b.verified_json = json.dumps(lg)
             injected = True
-        locked = True
-        orig_close = session.close
-
-        def close_and_clear():
-            nonlocal locked
-            locked = False
-            return orig_close()
-
-        session.close = close_and_clear
-        return real_lock(self, session)
-
-    def tracked_repair_request(*args, **kw):
-        if locked:
-            built_under_lock.append(True)
-        return real_repair_request(*args, **kw)
+        return tracked_lock(self, session)
 
     with monkeypatch.context() as patch:
         patch.setattr(Checkpoints, "invoke_node", tracked_invoke_node)
@@ -3490,46 +3215,8 @@ def test_frozen_replacement_v1_timeout_with_inventory_echo_resumes(env, monkeypa
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
         task, audit = mixed(env, "PASS", respond=timeout_repair, transform=transform)
-    assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
-    with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="audit_w1", state="unknown")
-        ).one()
-        cid = row.call_id
-        data = json.loads(row.response_json)
-        data["kind"] = "terminal"
-        data.pop("diagnostic", None)
-        row.response_json = json.dumps(data)
-        db.commit()
-    assert (
-        env[0]
-        .post(
-            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
-            params=dict(reconciled_call_id=cid),
-        )
-        .status_code
-        == 200
-    )
-
-    def resume_call(**kw):
-        if kw["stage"].startswith("cross_piece_audit"):
-            return dict(verdict="PASS", defects=[])
-        return dict(
-            verdicts=[
-                dict(
-                    source_id=s["id"],
-                    verdict="PASS",
-                    dispositions=[
-                        dict(obligation_id=o["id"], disposition="COVERED", claim_ids=["m1"])
-                        for o in s.get("own_inventory", [])
-                    ],
-                    defects=[],
-                )
-                for s in kw["payload"]["sources"]
-            ]
-        )
-
-    env[2].call_semantic_stage = resume_call
+    _reconcile_timeout(env, task, audit)
+    env[2].call_semantic_stage = _resume_audit
     resumed, audit = resume(env, task)
     assert resumed["stage"] == "verify_warning" and audit is not None
 
@@ -3544,25 +3231,14 @@ def test_cross_piece_question_only_repair_revoked_when_later_piece_discovers_sec
                 if vote["source_id"] == B and model == MODELS[1]:
                     vote.update(verdict="FAIL_REPAIRABLE", defects=[])
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             if payload["sources"][0]["id"] == B:
                 answer["patches"] = [
                     dict(
                         source_id=B,
                         target_ids=[t["id"] for t in payload["targets"] if t["source_id"] == B],
-                        add_questions=[
-                            dict(
-                                category="condition",
-                                question="Which hiddenmark?",
-                                impact="Scope check",
-                                left_line=2,
-                                right_line=3,
-                            )
-                        ],
+                        add_questions=[_business_question("Which hiddenmark?", lines=(2, 3))],
                     )
                 ]
             else:
@@ -3588,22 +3264,11 @@ def test_cross_piece_late_reaudit_merges_defects_without_overwriting_existing(en
 
     def transform(stage, model, payload, answer):
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which hiddenmark applies?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
+            answer["questions"] = [_business_question("Which hiddenmark applies?", lines=(1, 2))]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             if payload["sources"][0]["id"] == B:
                 answer["patches"] = [
@@ -3639,10 +3304,7 @@ def test_final_redaction_batches_ledger_reads_without_per_batch_deferred_queries
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == "p4_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 else:
                     vote.update(verdict="PASS", defects=[])
         if stage == "repair":
@@ -3691,54 +3353,30 @@ def test_cross_piece_late_revocation_reverts_claims_votes_and_allows_sibling_rea
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
             answer["sources"][0]["claims"][0]["claim"] = "hiddenmark"
             answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Shared scope?",
-                    impact="Check scope",
-                    left_line=2,
-                    right_line=3,
-                )
+                _business_question("Shared scope?", lines=(2, 3), impact="Check scope")
             ]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] in (B, C) and model == MODELS[1]:
                     vote.update(verdict="FAIL_REPAIRABLE", defects=[])
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             if payload["sources"][0]["id"] in (B, C):
                 b_targets = [t for t in payload["targets"] if t["source_id"] == B]
                 c_targets = [t for t in payload["targets"] if t["source_id"] == C]
                 answer["patches"] = [
-                    dict(
-                        source_id=B,
-                        target_ids=[t["id"] for t in b_targets],
-                        replace_mentions=[
-                            dict(
-                                mention_id=b_targets[0]["writable_mentions"][0],
-                                value=dict(
-                                    lines=[2, 2],
-                                    term="sales",
-                                    type="definition",
-                                    claim="revoked replacement beta",
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t["id"] for t in b_targets],
+                        mention_id=b_targets[0]["writable_mentions"][0],
+                        value=claim("revoked replacement beta", line=2, term="sales"),
                     ),
                     dict(
                         source_id=C,
                         target_ids=[t["id"] for t in c_targets],
                         add_questions=[
-                            dict(
-                                category="condition",
-                                question="Which hiddenmark applies?",
-                                impact="Scope check",
-                                left_line=3,
-                                right_line=4,
-                            )
+                            _business_question("Which hiddenmark applies?", lines=(3, 4))
                         ],
                     ),
                 ]
@@ -3801,46 +3439,8 @@ def test_frozen_replacement_v1_warehouse_predicate_grounding_resumes(
         task, audit = mixed(
             env, "PASS", text=text, respond=timeout_second_verifier, transform=transform
         )
-    assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
-    with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="audit_w1", state="unknown")
-        ).one()
-        cid = row.call_id
-        data = json.loads(row.response_json)
-        data["kind"] = "terminal"
-        data.pop("diagnostic", None)
-        row.response_json = json.dumps(data)
-        db.commit()
-    assert (
-        env[0]
-        .post(
-            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
-            params=dict(reconciled_call_id=cid),
-        )
-        .status_code
-        == 200
-    )
-
-    def resume_call(**kw):
-        if kw["stage"].startswith("cross_piece_audit"):
-            return dict(verdict="PASS", defects=[])
-        return dict(
-            verdicts=[
-                dict(
-                    source_id=s["id"],
-                    verdict="PASS",
-                    dispositions=[
-                        dict(obligation_id=o["id"], disposition="COVERED", claim_ids=["m1"])
-                        for o in s.get("own_inventory", [])
-                    ],
-                    defects=[],
-                )
-                for s in kw["payload"]["sources"]
-            ]
-        )
-
-    env[2].call_semantic_stage = resume_call
+    _reconcile_timeout(env, task, audit)
+    env[2].call_semantic_stage = _resume_audit
     resumed, audit = resume(env, task)
     assert resumed["stage"] == expected_stage and audit is not None
     candidate = audit["candidates"][0]
@@ -3953,13 +3553,7 @@ def test_partial_late_revocation_on_multi_component_source_reaudits_without_keye
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
             answer["sources"][1]["claims"][0]["lines"] = [2, 2]
             answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Initial scope?",
-                    impact="Check scope",
-                    left_line=2,
-                    right_line=3,
-                )
+                _business_question("Initial scope?", lines=(2, 3), impact="Check scope")
             ]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
@@ -3975,30 +3569,18 @@ def test_partial_late_revocation_on_multi_component_source_reaudits_without_keye
                         ],
                     )
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             if payload["sources"][0]["id"] == B:
                 t_claim = next(t for t in payload["targets"] if t["writable_mentions"])
                 t_other = next(t for t in payload["targets"] if t["writable_questions"])
                 assert not t_other["writable_mentions"]
                 answer["patches"] = [
-                    dict(
-                        source_id=B,
-                        target_ids=[t_claim["id"]],
-                        replace_mentions=[
-                            dict(
-                                mention_id=t_claim["writable_mentions"][0],
-                                value=dict(
-                                    lines=[2, 2],
-                                    term="sales",
-                                    type="definition",
-                                    claim="surviving replacement beta",
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t_claim["id"]],
+                        mention_id=t_claim["writable_mentions"][0],
+                        value=claim("surviving replacement beta", line=2, term="sales"),
                     ),
                     dict(
                         source_id=B,
@@ -4006,13 +3588,7 @@ def test_partial_late_revocation_on_multi_component_source_reaudits_without_keye
                         replace_questions=[
                             dict(
                                 question_id=t_other["writable_questions"][0],
-                                value=dict(
-                                    category="condition",
-                                    question="Which hiddenmark applies?",
-                                    impact="Scope check",
-                                    left_line=2,
-                                    right_line=3,
-                                ),
+                                value=_business_question("Which hiddenmark applies?", lines=(2, 3)),
                             )
                         ],
                     ),
@@ -4036,31 +3612,17 @@ def test_late_reaudit_cannot_promote_rejected_round1_repair(env):
 
     def transform(stage, model, payload, answer):
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which hiddenmark applies?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
+            answer["questions"] = [_business_question("Which hiddenmark applies?", lines=(1, 2))]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair" and payload["sources"][0]["id"] == "p2_s1":
             answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
         if stage.startswith("audit_repair_w") and model == MODELS[1]:
             for vote in answer["verdicts"]:
                 if vote["source_id"] == B:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     sa = audit["semantic_audit"]
@@ -4079,17 +3641,11 @@ def test_partial_claim_component_revocation_with_stale_vote_reaudits_without_cra
     def transform(stage, model, payload, answer):
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
             answer["sources"][1]["claims"] = [
-                dict(lines=[2, 2], term="sales", type="definition", claim="claim one"),
-                dict(lines=[4, 4], term="cost", type="definition", claim="claim two"),
+                claim("claim one", line=2, term="sales"),
+                claim("claim two", line=4, term="cost"),
             ]
             answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Initial scope?",
-                    impact="Check scope",
-                    left_line=2,
-                    right_line=3,
-                )
+                _business_question("Initial scope?", lines=(2, 3), impact="Check scope")
             ]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
@@ -4107,10 +3663,7 @@ def test_partial_claim_component_revocation_with_stale_vote_reaudits_without_cra
                         ],
                     )
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             if payload["sources"][0]["id"] == B:
                 t1 = next(t for t in payload["targets"] if "m1" in t["writable_mentions"])
@@ -4121,47 +3674,23 @@ def test_partial_claim_component_revocation_with_stale_vote_reaudits_without_cra
                 )
                 t2 = next(t for t in payload["targets"] if "m2" in t["writable_mentions"])
                 answer["patches"] = [
-                    dict(
-                        source_id=B,
-                        target_ids=[t1["id"], tq["id"]],
-                        replace_mentions=[
-                            dict(
-                                mention_id="m1",
-                                value=dict(
-                                    lines=[2, 2],
-                                    term="sales",
-                                    type="definition",
-                                    claim="revoked claim one",
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t1["id"], tq["id"]],
+                        mention_id="m1",
+                        value=claim("revoked claim one", line=2, term="sales"),
                         replace_questions=[
                             dict(
                                 question_id=tq["writable_questions"][0],
-                                value=dict(
-                                    category="condition",
-                                    question="Which hiddenmark?",
-                                    impact="Scope check",
-                                    left_line=2,
-                                    right_line=3,
-                                ),
+                                value=_business_question("Which hiddenmark?", lines=(2, 3)),
                             )
                         ],
                     ),
-                    dict(
-                        source_id=B,
-                        target_ids=[t2["id"]],
-                        replace_mentions=[
-                            dict(
-                                mention_id="m2",
-                                value=dict(
-                                    lines=[4, 4],
-                                    term="cost",
-                                    type="definition",
-                                    claim="surviving claim two",
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t2["id"]],
+                        mention_id="m2",
+                        value=claim("surviving claim two", line=4, term="cost"),
                     ),
                 ]
             else:
@@ -4199,29 +3728,15 @@ def test_late_question_rollback_reaudits_coowner_with_repaired_claim(env):
 
     def transform(stage, model, payload, answer):
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Original shared question?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
+            answer["questions"] = [_business_question("Original shared question?", lines=(1, 2))]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == A and model == MODELS[1]:
                     vote.update(verdict="FAIL_REPAIRABLE", defects=[])
                 if vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
         if stage == "repair":
             if any(s["id"] == A for s in payload["sources"]):
                 t_a = next(t for t in payload["targets"] if t["source_id"] == A)
@@ -4233,30 +3748,15 @@ def test_late_question_rollback_reaudits_coowner_with_repaired_claim(env):
                         replace_questions=[
                             dict(
                                 question_id=t_a["writable_questions"][0],
-                                value=dict(
-                                    category="condition",
-                                    question="Which hiddenmark?",
-                                    impact="Scope check",
-                                    left_line=1,
-                                    right_line=2,
-                                ),
+                                value=_business_question("Which hiddenmark?", lines=(1, 2)),
                             )
                         ],
                     ),
-                    dict(
-                        source_id=B,
-                        target_ids=[t_b["id"]],
-                        replace_mentions=[
-                            dict(
-                                mention_id=t_b["writable_mentions"][0],
-                                value=dict(
-                                    lines=[2, 2],
-                                    term="sales",
-                                    type="definition",
-                                    claim="repaired beta claim",
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t_b["id"]],
+                        mention_id=t_b["writable_mentions"][0],
+                        value=claim("repaired beta claim", line=2, term="sales"),
                     ),
                 ]
             else:
@@ -4285,9 +3785,7 @@ def test_late_question_rollback_reaudits_coowner_with_repaired_claim(env):
 def test_cached_patch_replay_validates_outside_task_lock(env, monkeypatch):
     from semantica_agent.modules.documents import semantic_repair as sr
 
-    with monkeypatch.context() as patch:
-        stop_before(patch, "audit_repair")
-        task, audit = mixed(env, "PASS")
+    task, audit = _interrupt_before(env, monkeypatch, "audit_repair")
     assert audit is None
     locked_depth = 0
     under_lock = []
@@ -4309,27 +3807,18 @@ def test_cached_patch_replay_validates_outside_task_lock(env, monkeypatch):
                 released = True
                 locked_depth -= 1
 
-        def wrapped_commit():
-            try:
-                return orig_commit()
-            finally:
-                release()
+        def with_release(method):
+            def wrapped():
+                try:
+                    return method()
+                finally:
+                    release()
 
-        def wrapped_rollback():
-            try:
-                return orig_rollback()
-            finally:
-                release()
+            return wrapped
 
-        def wrapped_close():
-            try:
-                return orig_close()
-            finally:
-                release()
-
-        session.commit = wrapped_commit
-        session.rollback = wrapped_rollback
-        session.close = wrapped_close
+        session.commit = with_release(orig_commit)
+        session.rollback = with_release(orig_rollback)
+        session.close = with_release(orig_close)
         return res
 
     def tracked_apply(*args, **kw):
@@ -4393,6 +3882,24 @@ def test_numeric_boundary_predicates_strictly_grounded(env, source_text, predica
         assert audit["verified_mentions"]
 
 
+def _saved_mentions(db, task):
+    return db.scalars(select(ZoneAConceptMention).filter_by(version_id=task["version_id"])).all()
+
+
+def _redact_shared_question(stage, model, answer, target):
+    if stage == "extract" and answer["sources"][0]["source_id"] == A:
+        answer["sources"][0]["claims"][0]["claim"] = "hiddenmark"
+        answer["questions"] = [_business_question("Shared business question?", lines=(1, 2))]
+    if stage == "audit_w1":
+        for vote in answer["verdicts"]:
+            if vote["source_id"] == target and model == MODELS[1]:
+                _reject_unsupported_claim(vote)
+            else:
+                vote.update(verdict="PASS", defects=[])
+    if stage == "repair":
+        answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
+
+
 @pytest.mark.parametrize("same_piece", [True, False])
 def test_same_piece_and_cross_piece_redaction_invalidate_identically(env, same_piece):
     env[1].zone_a_max_batch_bytes = 2000 if same_piece else 256
@@ -4400,28 +3907,7 @@ def test_same_piece_and_cross_piece_redaction_invalidate_identically(env, same_p
     target = C if same_piece else "p2_s1"
 
     def transform(stage, model, payload, answer):
-        if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["sources"][0]["claims"][0]["claim"] = "hiddenmark"
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Shared business question?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
-        if stage == "audit_w1":
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == target and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
-        if stage == "repair":
-            answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
+        _redact_shared_question(stage, model, answer, target)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     assert task["stage"] == "verify_warning"
@@ -4437,8 +3923,6 @@ def test_same_piece_and_cross_piece_redaction_invalidate_identically(env, same_p
 
 @pytest.mark.parametrize("same_piece", [True, False])
 def test_redaction_question_removal_reaudits_coowner_and_blocks_on_rejection(env, same_piece):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     env[1].zone_a_max_batch_bytes = 2000 if same_piece else 256
     text = "# Alpha\n# " + "b" * 150 + "\n# " + "c" * 150
     target = C if same_piece else "p2_s1"
@@ -4446,38 +3930,14 @@ def test_redaction_question_removal_reaudits_coowner_and_blocks_on_rejection(env
     saw_questions = []
 
     def transform(stage, model, payload, answer):
-        if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["sources"][0]["claims"][0]["claim"] = "hiddenmark"
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Shared business question?",
-                    impact="Scope check",
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
-        if stage == "audit_w1":
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == target and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
-        if stage == "repair":
-            answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
+        _redact_shared_question(stage, model, answer, target)
         if stage.startswith(reaudit_prefix) and (same_piece or "redacted" in stage):
             if any(s["id"] == B for s in payload["sources"]):
                 saw_questions.append(payload.get("questions", []))
                 if model == MODELS[1]:
                     for vote in answer["verdicts"]:
                         if vote["source_id"] == B:
-                            vote.update(
-                                verdict="FAIL_REPAIRABLE",
-                                defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                            )
+                            _reject_unsupported_claim(vote)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     assert task["stage"] == "verify_warning"
@@ -4486,16 +3946,12 @@ def test_redaction_question_removal_reaudits_coowner_and_blocks_on_rejection(env
     assert all(m["start_line"] not in (1, 2) for m in audit["verified_mentions"])
     assert not audit["business_questions"]
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all(r.start_line not in (1, 2) for r in rows)
 
 
 @pytest.mark.parametrize("mode", ["extract", "repair", "repair_substring"])
 def test_literal_redacted_placeholder_blocked_without_other_restrictions(env, mode):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     placeholder = (
         "rule uses [redacted mapping] daily" if mode == "repair_substring" else "[redacted mapping]"
     )
@@ -4517,10 +3973,14 @@ def test_literal_redacted_placeholder_blocked_without_other_restrictions(env, mo
     assert all(m["start_line"] != blocked_line for m in audit["verified_mentions"])
     assert "[redacted mapping]" not in json.dumps(audit["verified_mentions"])
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all("[redacted mapping]" not in r.summary_claim for r in rows)
+
+
+def _pass_reaudit(stage, answer):
+    if stage.startswith("audit_repair"):
+        for vote in answer["verdicts"]:
+            vote.update(verdict="PASS", defects=[])
 
 
 def test_partial_repair_drops_resolved_evidence_only_defect(env):
@@ -4556,40 +4016,30 @@ def test_partial_repair_drops_resolved_evidence_only_defect(env):
             target_by_line = {t["evidence"][0]["lines"][0]: t["id"] for t in payload["targets"]}
             mention_by_line = {m["lines"][0]: m["id"] for m in payload["current"]["mentions"]}
             answer["patches"] = [
-                dict(
-                    source_id=B,
-                    target_ids=[target_by_line[2]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=mention_by_line[2],
-                            value=dict(
-                                term="beta1",
-                                type="definition",
-                                claim="fixed first rule",
-                                lines=[2, 2],
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    B,
+                    [target_by_line[2]],
+                    mention_id=mention_by_line[2],
+                    value=dict(
+                        term="beta1",
+                        type="definition",
+                        claim="fixed first rule",
+                        lines=[2, 2],
+                    ),
                 ),
-                dict(
-                    source_id=B,
-                    target_ids=[target_by_line[3]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=mention_by_line[3],
-                            value=dict(
-                                term="beta2",
-                                type="definition",
-                                claim="second rule",
-                                lines=[3, 4],
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    B,
+                    [target_by_line[3]],
+                    mention_id=mention_by_line[3],
+                    value=dict(
+                        term="beta2",
+                        type="definition",
+                        claim="second rule",
+                        lines=[3, 4],
+                    ),
                 ),
             ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     sa = audit["semantic_audit"]
@@ -4614,12 +4064,8 @@ def test_frozen_replacement_v1_warehouse_cross_piece_secret_resumes_and_scrubs(e
                 answer["sources"][0]["candidates"] = [hidden_candidate(1)]
             else:
                 answer["questions"] = [
-                    dict(
-                        category="condition",
-                        question="Does hiddenmark apply?",
-                        impact="Verify hiddenmark scope",
-                        left_line=2,
-                        right_line=3,
+                    _business_question(
+                        "Does hiddenmark apply?", lines=(2, 3), impact="Verify hiddenmark scope"
                     )
                 ]
         if stage == "audit_w1":
@@ -4633,46 +4079,8 @@ def test_frozen_replacement_v1_warehouse_cross_piece_secret_resumes_and_scrubs(e
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
         task, audit = mixed(env, "PASS", text=text, respond=timeout_piece2_v2, transform=transform)
-    assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
-    with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="audit_w1", state="unknown")
-        ).one()
-        cid = row.call_id
-        data = json.loads(row.response_json)
-        data["kind"] = "terminal"
-        data.pop("diagnostic", None)
-        row.response_json = json.dumps(data)
-        db.commit()
-    assert (
-        env[0]
-        .post(
-            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
-            params=dict(reconciled_call_id=cid),
-        )
-        .status_code
-        == 200
-    )
-
-    def resume_call(**kw):
-        if kw["stage"].startswith("cross_piece_audit"):
-            return dict(verdict="PASS", defects=[])
-        return dict(
-            verdicts=[
-                dict(
-                    source_id=s["id"],
-                    verdict="PASS",
-                    dispositions=[
-                        dict(obligation_id=o["id"], disposition="COVERED", claim_ids=["m1"])
-                        for o in s.get("own_inventory", [])
-                    ],
-                    defects=[],
-                )
-                for s in kw["payload"]["sources"]
-            ]
-        )
-
-    env[2].call_semantic_stage = resume_call
+    _reconcile_timeout(env, task, audit)
+    env[2].call_semantic_stage = _resume_audit
     resumed, audit = resume(env, task)
     assert resumed["stage"] == "verify_warning" and audit is not None
     assert not audit["business_questions"]
@@ -4694,8 +4102,6 @@ def test_frozen_replacement_v1_warehouse_cross_piece_secret_resumes_and_scrubs(e
     ],
 )
 def test_final_redaction_fails_closed_when_ledger_entry_missing(env, monkeypatch, tamper):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
     env[1].zone_a_max_batch_bytes = 200
     text = "\n".join(f"# {'x' * 140} {chr(65 + i)}" for i in range(2))
 
@@ -4705,10 +4111,7 @@ def test_final_redaction_fails_closed_when_ledger_entry_missing(env, monkeypatch
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 else:
                     vote.update(verdict="PASS", defects=[])
         if stage == "repair":
@@ -4719,19 +4122,19 @@ def test_final_redaction_fails_closed_when_ledger_entry_missing(env, monkeypatch
     def tamper_before_apply(self, session=None):
         target_session = session
         if target_session is not None:
-            if tamper == "delete_audit_receipt":
-                audit_call = target_session.scalars(
+
+            def first_batch_calls(stage):
+                return target_session.scalars(
                     select(ZoneAMigrationCall).filter_by(
-                        task_id=self.task_id, stage="audit_w1", batch_number=1
+                        task_id=self.task_id, stage=stage, batch_number=1
                     )
-                ).first()
+                )
+
+            if tamper == "delete_audit_receipt":
+                audit_call = first_batch_calls("audit_w1").first()
                 target_session.delete(audit_call)
             elif tamper in ("receipt_list", "strip_checkpoint"):
-                extract_call = target_session.scalars(
-                    select(ZoneAMigrationCall).filter_by(
-                        task_id=self.task_id, stage="extract", batch_number=1
-                    )
-                ).one()
+                extract_call = first_batch_calls("extract").one()
                 if tamper == "receipt_list":
                     extract_call.response_json = "[]"
                 else:
@@ -4745,18 +4148,10 @@ def test_final_redaction_fails_closed_when_ledger_entry_missing(env, monkeypatch
                 if tamper == "clear":
                     entries.clear()
                 elif tamper == "unchanged_audit_ledger":
-                    audit_call = target_session.scalars(
-                        select(ZoneAMigrationCall).filter_by(
-                            task_id=self.task_id, stage="audit_w1", batch_number=1
-                        )
-                    ).first()
+                    audit_call = first_batch_calls("audit_w1").first()
                     entries[audit_call.call_id] = []
                 else:
-                    extract_call = target_session.scalars(
-                        select(ZoneAMigrationCall).filter_by(
-                            task_id=self.task_id, stage="extract", batch_number=1
-                        )
-                    ).one()
+                    extract_call = first_batch_calls("extract").one()
                     if tamper == "empty_list":
                         entries[extract_call.call_id] = []
                     else:
@@ -4774,8 +4169,6 @@ def test_final_redaction_fails_closed_when_ledger_entry_missing(env, monkeypatch
     assert task["failure_stage"] == "redact"
     assert task["outstanding_call_id"] is None
     with Session(env[0].app.state.engine) as db:
-        from semantica_agent.modules.documents.models import ZoneAConceptMention
-
         persisted = db.get(ZoneAMigrationTask, task["task_id"])
         assert persisted.status == "failed" and persisted.stage == "failed"
         assert persisted.error_code == "CHECKPOINT_INCOMPLETE"
@@ -4790,8 +4183,6 @@ def test_final_redaction_fails_closed_when_ledger_entry_missing(env, monkeypatch
 
 
 def test_same_repair_response_redacted_claim_never_enters_verified_mentions(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     def transform(stage, model, payload, answer):
         if stage == "repair":
             for patch in answer["patches"]:
@@ -4806,15 +4197,11 @@ def test_same_repair_response_redacted_claim_never_enters_verified_mentions(env)
     assert all(m["start_line"] not in (2, 4) for m in audit["verified_mentions"])
     assert "[redacted mapping]" not in json.dumps(audit["verified_mentions"])
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all("[redacted mapping]" not in r.summary_claim for r in rows)
 
 
 def test_earlier_piece_restriction_blocks_later_piece_redacted_claim_and_question(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     env[1].zone_a_max_batch_bytes = 256
     text = "# " + "a" * 250 + "\n# Beta\n# Gamma"
 
@@ -4824,15 +4211,7 @@ def test_earlier_piece_restriction_blocks_later_piece_redacted_claim_and_questio
                 answer["sources"][0]["candidates"] = [hidden_candidate(1)]
             else:
                 answer["sources"][0]["claims"][0]["claim"] = "hiddenmark"
-                answer["questions"] = [
-                    dict(
-                        category="condition",
-                        question="Shared later question?",
-                        impact="Scope check",
-                        left_line=2,
-                        right_line=3,
-                    )
-                ]
+                answer["questions"] = [_business_question("Shared later question?", lines=(2, 3))]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 vote.update(verdict="PASS", defects=[])
@@ -4848,45 +4227,19 @@ def test_earlier_piece_restriction_blocks_later_piece_redacted_claim_and_questio
     assert not audit["business_questions"]
     assert not generated_payload(env, task)["business_questions"]
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all("[redacted mapping]" not in r.summary_claim for r in rows)
 
 
 @pytest.mark.parametrize("tamper", ["delete_entry", "empty_string"])
 def test_damaged_restriction_ledger_fails_closed(env, monkeypatch, tamper):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
-    calls = 0
-
-    def respond(stage, model, payload):
-        nonlocal calls
-        if stage == "repair":
-            calls += 1
-            if calls == 1:
-                return dict(patches=[])
-
-    retry_node = Checkpoints._retry_node
-
-    def stop_after_retry(self, *args, **kw):
-        ok = retry_node(self, *args, **kw)
-        if ok:
-            raise Superseded
-        return ok
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "_retry_node", stop_after_retry)
-        task, audit = mixed(env, "PASS", respond=respond)
-    assert audit is None
+    task = _interrupted_repair(env, monkeypatch)
     with Session(env[0].app.state.engine) as db:
         batch = db.get(ZoneAMigrationBatch, (task["task_id"], 1))
         if tamper == "empty_string":
             batch.verified_json = ""
         else:
-            row = db.scalars(
-                select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")
-            ).one()
+            row = _migration_call(db, stage="repair", state="failed")
             ledger = json.loads(batch.verified_json)
             ledger["_restriction_ledger"].pop(row.call_id)
             batch.verified_json = json.dumps(ledger)
@@ -4897,31 +4250,9 @@ def test_damaged_restriction_ledger_fails_closed(env, monkeypatch, tamper):
 
 @pytest.mark.parametrize("forged_clean", [False, True])
 def test_corrupted_validation_retry_marked_terminal_fails_closed(env, monkeypatch, forged_clean):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
-    calls = 0
-
-    def respond(stage, model, payload):
-        nonlocal calls
-        if stage == "repair":
-            calls += 1
-            if calls == 1:
-                return dict(patches=[])
-
-    retry_node = Checkpoints._retry_node
-
-    def stop_after_retry(self, *args, **kw):
-        ok = retry_node(self, *args, **kw)
-        if ok:
-            raise Superseded
-        return ok
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Checkpoints, "_retry_node", stop_after_retry)
-        task, audit = mixed(env, "PASS", respond=respond)
-    assert audit is None
+    task = _interrupted_repair(env, monkeypatch)
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(select(ZoneAMigrationCall).filter_by(stage="repair", state="failed")).one()
+        row = _migration_call(db, stage="repair", state="failed")
         data = json.loads(row.response_json)
         data["kind"] = "terminal"
         if forged_clean:
@@ -4956,15 +4287,7 @@ def test_embedded_redacted_placeholder_in_question_blocks_staging(env, where, im
 
     def transform(stage, model, payload, answer):
         if where == "extract" and stage == "extract":
-            answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Which rule?",
-                    impact=impact,
-                    left_line=1,
-                    right_line=2,
-                )
-            ]
+            answer["questions"] = [_business_question("Which rule?", lines=(1, 2), impact=impact)]
         if where == "extract" and stage == "audit_w1":
             for vote in answer["verdicts"]:
                 vote.update(verdict="PASS", defects=[])
@@ -4979,15 +4302,7 @@ def test_embedded_redacted_placeholder_in_question_blocks_staging(env, where, im
                 dict(
                     source_id=B,
                     target_ids=[t["id"] for t in payload["targets"] if t["source_id"] == B],
-                    add_questions=[
-                        dict(
-                            category="condition",
-                            question="Which rule?",
-                            impact=impact,
-                            left_line=2,
-                            right_line=3,
-                        )
-                    ],
+                    add_questions=[_business_question("Which rule?", lines=(2, 3), impact=impact)],
                 )
             ]
 
@@ -5005,8 +4320,6 @@ def test_embedded_redacted_placeholder_in_question_blocks_staging(env, where, im
 
 @pytest.mark.parametrize("cross_piece", [False, True])
 def test_removed_question_only_repair_gets_no_credit_and_stays_unverified(env, cross_piece):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     env[1].zone_a_max_batch_bytes = 256 if cross_piece else 2000
     text = "# Alpha\n# " + "b" * 150 + ("\n# " + "c" * 150 if cross_piece else "")
 
@@ -5016,15 +4329,9 @@ def test_removed_question_only_repair_gets_no_credit_and_stays_unverified(env, c
                 if vote["source_id"] == A and model == MODELS[1]:
                     vote.update(verdict="FAIL_REPAIRABLE", defects=[])
                 elif vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 elif cross_piece and vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 else:
                     vote.update(verdict="PASS", defects=[])
         if stage == "repair":
@@ -5037,36 +4344,21 @@ def test_removed_question_only_repair_gets_no_credit_and_stays_unverified(env, c
                         source_id=A,
                         target_ids=[t_a["id"]],
                         add_questions=[
-                            dict(
-                                category="condition",
-                                question="Which scope applies?",
-                                impact="Clarify rule scope",
-                                left_line=1,
-                                right_line=2,
+                            _business_question(
+                                "Which scope applies?", lines=(1, 2), impact="Clarify rule scope"
                             )
                         ],
                     ),
-                    dict(
-                        source_id=B,
-                        target_ids=[t_b["id"]],
-                        replace_mentions=[
-                            dict(
-                                mention_id=t_b["writable_mentions"][0],
-                                value=dict(
-                                    lines=[2, 2],
-                                    term="sales",
-                                    type="definition",
-                                    claim=b_claim,
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t_b["id"]],
+                        mention_id=t_b["writable_mentions"][0],
+                        value=claim(b_claim, line=2, term="sales"),
                     ),
                 ]
             else:
                 answer["patches"][0]["add_candidates"] = [hidden_candidate(3)]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     sa = audit["semantic_audit"]
@@ -5081,9 +4373,7 @@ def test_removed_question_only_repair_gets_no_credit_and_stays_unverified(env, c
     assert all(m["start_line"] not in (1, 2) for m in audit["verified_mentions"])
     assert not audit["business_questions"]
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all(r.start_line not in (1, 2) for r in rows)
 
 
@@ -5096,13 +4386,7 @@ def test_frozen_replacement_v1_knowledge_only_raw_token_substring_resumes(env, m
                 dict(term="sales", summary="rule", lines=[1, 1], proposed_predicate="x = 1")
             ]
             answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Does rule apply?",
-                    impact="Check scope",
-                    left_line=1,
-                    right_line=2,
-                )
+                _business_question("Does rule apply?", lines=(1, 2), impact="Check scope")
             ]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
@@ -5115,45 +4399,13 @@ def test_frozen_replacement_v1_knowledge_only_raw_token_substring_resumes(env, m
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
         task, audit = mixed(env, "PASS", text=text, respond=timeout_v2, transform=transform)
-    assert audit is None and task["error_code"] == "MODEL_RESULT_UNKNOWN"
-    with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(stage="audit_w1", state="unknown")
-        ).one()
-        cid = row.call_id
-        data = json.loads(row.response_json)
-        data["kind"] = "terminal"
-        data.pop("diagnostic", None)
-        row.response_json = json.dumps(data)
-        db.commit()
-    assert (
-        env[0]
-        .post(
-            ZONE + "/migration-tasks/" + task["task_id"] + "/retry",
-            params=dict(reconciled_call_id=cid),
-        )
-        .status_code
-        == 200
-    )
+    _reconcile_timeout(env, task, audit)
     calls = 0
 
     def resume_call(**kw):
         nonlocal calls
         calls += 1
-        return dict(
-            verdicts=[
-                dict(
-                    source_id=s["id"],
-                    verdict="PASS",
-                    dispositions=[
-                        dict(obligation_id=o["id"], disposition="COVERED", claim_ids=["m1"])
-                        for o in s.get("own_inventory", [])
-                    ],
-                    defects=[],
-                )
-                for s in kw["payload"]["sources"]
-            ]
-        )
+        return _covered_sources(kw["payload"]["sources"])
 
     env[2].call_semantic_stage = resume_call
     resumed, audit = resume(env, task)
@@ -5163,16 +4415,8 @@ def test_frozen_replacement_v1_knowledge_only_raw_token_substring_resumes(env, m
 
 
 def test_question_cancellation_stays_noop_when_coowner_redacted(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     text = "# Alpha\n# Beta"
-    shared = dict(
-        category="condition",
-        question="Which scope applies?",
-        impact="Scope check",
-        left_line=1,
-        right_line=2,
-    )
+    shared = _business_question("Which scope applies?", lines=(1, 2))
 
     def transform(stage, model, payload, answer):
         if stage == "extract":
@@ -5180,10 +4424,7 @@ def test_question_cancellation_stays_noop_when_coowner_redacted(env):
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 elif vote["source_id"] == B and model == MODELS[1]:
                     vote.update(verdict="FAIL_REPAIRABLE", defects=[])
                 else:
@@ -5192,20 +4433,11 @@ def test_question_cancellation_stays_noop_when_coowner_redacted(env):
             t_a = next(t for t in payload["targets"] if t["source_id"] == A)
             t_b = next(t for t in payload["targets"] if t["source_id"] == B)
             answer["patches"] = [
-                dict(
-                    source_id=A,
-                    target_ids=[t_a["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_a["writable_mentions"][0],
-                            value=dict(
-                                lines=[1, 1],
-                                term="sales",
-                                type="definition",
-                                claim="[redacted mapping]",
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    A,
+                    [t_a["id"]],
+                    mention_id=t_a["writable_mentions"][0],
+                    value=claim("[redacted mapping]", line=1, term="sales"),
                 ),
                 dict(
                     source_id=B,
@@ -5214,9 +4446,7 @@ def test_question_cancellation_stays_noop_when_coowner_redacted(env):
                     add_questions=[shared],
                 ),
             ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     sa = audit["semantic_audit"]
@@ -5225,16 +4455,12 @@ def test_question_cancellation_stays_noop_when_coowner_redacted(env):
     assert sa["repair"]["successful_components"] < sa["repair"]["component_count"]
     assert all(m["start_line"] not in (1, 2) for m in audit["verified_mentions"])
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all(r.start_line not in (1, 2) for r in rows)
 
 
 @pytest.mark.parametrize("cross_piece", [False, True])
 def test_cascading_redaction_revokes_downstream_question_repair(env, cross_piece):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     env[1].zone_a_max_batch_bytes = 320 if cross_piece else 2000
     text = "# Alpha\n# Beta\nscope note\n# Gamma" + (
         "\n" + "g" * 180 + "\n# " + "d" * 200 if cross_piece else ""
@@ -5242,25 +4468,14 @@ def test_cascading_redaction_revokes_downstream_question_repair(env, cross_piece
 
     def transform(stage, model, payload, answer):
         if stage == "extract" and answer["sources"][0]["source_id"] == A:
-            answer["sources"][1]["claims"] = [
-                dict(lines=[2, 2], term="sales", type="definition", claim="hiddenmark")
-            ]
+            answer["sources"][1]["claims"] = [claim("hiddenmark", line=2, term="sales")]
             answer["questions"] = [
-                dict(
-                    category="condition",
-                    question="Original AB?",
-                    impact="Scope AB",
-                    left_line=1,
-                    right_line=3,
-                )
+                _business_question("Original AB?", lines=(1, 3), impact="Scope AB")
             ]
         if stage == "audit_w1":
             for vote in answer["verdicts"]:
                 if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 elif vote["source_id"] == B and model == MODELS[1]:
                     vote.update(
                         verdict="FAIL_REPAIRABLE",
@@ -5276,10 +4491,7 @@ def test_cascading_redaction_revokes_downstream_question_repair(env, cross_piece
                 elif vote["source_id"] == C and model == MODELS[1]:
                     vote.update(verdict="FAIL_REPAIRABLE", defects=[])
                 elif cross_piece and vote["source_id"] == "p2_s1" and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", claim_id="m1")],
-                    )
+                    _reject_unsupported_claim(vote)
                 else:
                     vote.update(verdict="PASS", defects=[])
         if stage == "repair":
@@ -5289,48 +4501,30 @@ def test_cascading_redaction_revokes_downstream_question_repair(env, cross_piece
                 t_c = next(t for t in payload["targets"] if t["source_id"] == C)
                 b_q = next(q for t in t_b for q in t["writable_questions"])
                 b_m = next(m for t in t_b for m in t["writable_mentions"])
-                a_patch = dict(
-                    source_id=A,
-                    target_ids=[t_a["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_a["writable_mentions"][0],
-                            value=dict(
-                                lines=[1, 1],
-                                term="sales",
-                                type="definition",
-                                claim="hiddenmark" if cross_piece else "[redacted mapping]",
-                            ),
-                        )
-                    ],
+                a_patch = _replace_mention(
+                    A,
+                    [t_a["id"]],
+                    mention_id=t_a["writable_mentions"][0],
+                    value=claim(
+                        "hiddenmark" if cross_piece else "[redacted mapping]",
+                        line=1,
+                        term="sales",
+                    ),
                 )
                 if not cross_piece:
                     a_patch["add_candidates"] = [hidden_candidate(1)]
                 answer["patches"] = [
                     a_patch,
-                    dict(
-                        source_id=B,
-                        target_ids=[t["id"] for t in t_b],
-                        replace_mentions=[
-                            dict(
-                                mention_id=b_m,
-                                value=dict(
-                                    lines=[2, 2],
-                                    term="sales",
-                                    type="definition",
-                                    claim="clean beta",
-                                ),
-                            )
-                        ],
+                    _replace_mention(
+                        B,
+                        [t["id"] for t in t_b],
+                        mention_id=b_m,
+                        value=claim("clean beta", line=2, term="sales"),
                         replace_questions=[
                             dict(
                                 question_id=b_q,
-                                value=dict(
-                                    category="condition",
-                                    question="Updated AB?",
-                                    impact="Scope AB updated",
-                                    left_line=1,
-                                    right_line=3,
+                                value=_business_question(
+                                    "Updated AB?", lines=(1, 3), impact="Scope AB updated"
                                 ),
                             )
                         ],
@@ -5339,21 +4533,13 @@ def test_cascading_redaction_revokes_downstream_question_repair(env, cross_piece
                         source_id=C,
                         target_ids=[t_c["id"]],
                         add_questions=[
-                            dict(
-                                category="condition",
-                                question="Shared BC?",
-                                impact="Scope BC",
-                                left_line=2,
-                                right_line=4,
-                            )
+                            _business_question("Shared BC?", lines=(2, 4), impact="Scope BC")
                         ],
                     ),
                 ]
             else:
                 answer["patches"][0]["add_candidates"] = [hidden_candidate(6)]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", text=text, transform=transform)
     sa = audit["semantic_audit"]
@@ -5363,22 +4549,12 @@ def test_cascading_redaction_revokes_downstream_question_repair(env, cross_piece
     assert all(m["start_line"] not in (1, 2, 3, 4) for m in audit["verified_mentions"])
     assert not audit["business_questions"]
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all(r.start_line not in (1, 2, 3, 4) for r in rows)
 
 
 def test_redacted_question_cancellation_gets_no_repair_credit(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
-    shared = dict(
-        category="condition",
-        question="Which hiddenmark applies?",
-        impact="Scope check",
-        left_line=2,
-        right_line=4,
-    )
+    shared = _business_question("Which hiddenmark applies?", lines=(2, 4))
 
     def transform(stage, model, payload, answer):
         if stage == "extract":
@@ -5398,27 +4574,16 @@ def test_redacted_question_cancellation_gets_no_repair_credit(env):
                     target_ids=[t_b["id"]],
                     remove_questions=[t_b["writable_questions"][0]],
                 ),
-                dict(
-                    source_id=D,
-                    target_ids=[t_d["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_d["writable_mentions"][0],
-                            value=dict(
-                                lines=[4, 4],
-                                term="sales",
-                                type="definition",
-                                claim="fixed delta",
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    D,
+                    [t_d["id"]],
+                    mention_id=t_d["writable_mentions"][0],
+                    value=claim("fixed delta", line=4, term="sales"),
                     add_candidates=[hidden_candidate(4)],
                     add_questions=[shared],
                 ),
             ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", transform=transform)
     sa = audit["semantic_audit"]
@@ -5427,40 +4592,36 @@ def test_redacted_question_cancellation_gets_no_repair_credit(env):
     assert len(sa["repair"]["unresolved_targets"]) == 2
     assert {m["start_line"] for m in audit["verified_mentions"]} == {1, 3}
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert {r.start_line for r in rows} == {1, 3}
 
 
-def test_duplicate_claim_does_not_satisfy_missing_obligation(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
+def _mark_beta_missing(stage, model, answer):
+    if stage.startswith("audit_w"):
+        for vote in answer["verdicts"]:
+            if vote["source_id"] == B and model == MODELS[1]:
+                vote.update(
+                    verdict="FAIL_REPAIRABLE",
+                    dispositions=[dict(obligation_id="o1", disposition="MISSING")],
+                    defects=[],
+                )
+            else:
+                vote.update(verdict="PASS", defects=[])
 
+
+def test_duplicate_claim_does_not_satisfy_missing_obligation(env):
     def transform(stage, model, payload, answer):
-        if stage.startswith("audit_w"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        dispositions=[dict(obligation_id="o1", disposition="MISSING")],
-                        defects=[],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
+        _mark_beta_missing(stage, model, answer)
         if stage == "repair":
             t_b = next(t for t in payload["targets"] if t["source_id"] == B)
             answer["patches"] = [
                 dict(
                     source_id=B,
                     target_ids=[t_b["id"]],
-                    add_mentions=[
-                        dict(lines=[2, 2], term="sales", type="definition", claim="# Beta")
-                    ],
+                    add_mentions=[claim("# Beta", line=2, term="sales")],
                 )
             ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", transform=transform)
     sa = audit["semantic_audit"]
@@ -5470,16 +4631,30 @@ def test_duplicate_claim_does_not_satisfy_missing_obligation(env):
     assert all(m["start_line"] != 2 for m in audit["verified_mentions"])
     assert len([m for m in sa["mentions_full"] if m["start_line"] == 2]) == 1
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all(r.start_line != 2 for r in rows)
+
+
+def _failed_repair(db, task):
+    return db.scalars(
+        select(ZoneAMigrationCall).filter_by(
+            task_id=task["task_id"], stage="repair", state="failed"
+        )
+    ).one()
+
+
+def _corrupt_restriction_ledger(env, saved_verified, replacement):
+    with Session(env[0].app.state.engine) as db:
+        batch = db.scalars(select(ZoneAMigrationBatch).filter_by(number=1)).one()
+        saved_verified["json"] = batch.verified_json
+        ledger = json.loads(batch.verified_json)
+        ledger["_restriction_ledger"] = replacement
+        batch.verified_json = json.dumps(ledger)
+        db.commit()
 
 
 @pytest.mark.parametrize("corrupt", ["empty_list", "explicit_null"])
 def test_malformed_ledger_during_inflight_call_persists_failure_without_sent_call(env, corrupt):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
     saved_verified = {}
     tampered = False
 
@@ -5487,13 +4662,9 @@ def test_malformed_ledger_during_inflight_call_persists_failure_without_sent_cal
         nonlocal tampered
         if stage == "repair" and not tampered:
             tampered = True
-            with Session(env[0].app.state.engine) as db:
-                batch = db.scalars(select(ZoneAMigrationBatch).filter_by(number=1)).one()
-                saved_verified["json"] = batch.verified_json
-                ledger = json.loads(batch.verified_json)
-                ledger["_restriction_ledger"] = [] if corrupt == "empty_list" else None
-                batch.verified_json = json.dumps(ledger)
-                db.commit()
+            _corrupt_restriction_ledger(
+                env, saved_verified, [] if corrupt == "empty_list" else None
+            )
 
     task, audit = mixed(env, "PASS", transform=transform)
     assert audit is None
@@ -5508,11 +4679,7 @@ def test_malformed_ledger_during_inflight_call_persists_failure_without_sent_cal
             select(ZoneAMigrationCall).filter_by(task_id=task["task_id"], state="sent")
         ).all()
         assert not sent
-        failed_repair = db.scalars(
-            select(ZoneAMigrationCall).filter_by(
-                task_id=task["task_id"], stage="repair", state="failed"
-            )
-        ).one()
+        failed_repair = _failed_repair(db, task)
         marker = json.loads(failed_repair.response_json)
         assert marker["kind"] == "terminal" and marker["reason"] == "CHECKPOINT_INCOMPLETE"
         assert isinstance(marker["accounting"], dict)
@@ -5525,8 +4692,6 @@ def test_malformed_ledger_during_inflight_call_persists_failure_without_sent_cal
 
 
 def test_cleared_ledger_without_redaction_blocks_candidate_staging(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention, ZoneAMigrationBatch
-
     cleared = False
 
     def transform(stage, model, payload, answer):
@@ -5554,21 +4719,9 @@ def test_cleared_ledger_without_redaction_blocks_candidate_staging(env):
 
 
 def test_redacted_question_replacement_cancellation_gets_no_repair_credit(env):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
-    shared = dict(
-        category="condition",
-        question="Which hiddenmark applies?",
-        impact="Scope check",
-        left_line=2,
-        right_line=4,
-    )
-    other_q = dict(
-        category="formula",
-        question="Which formula?",
-        impact="Formula check",
-        left_line=3,
-        right_line=4,
+    shared = _business_question("Which hiddenmark applies?", lines=(2, 4))
+    other_q = _business_question(
+        "Which formula?", lines=(3, 4), impact="Formula check", category="formula"
     )
 
     def transform(stage, model, payload, answer):
@@ -5590,27 +4743,16 @@ def test_redacted_question_replacement_cancellation_gets_no_repair_credit(env):
                     target_ids=[t_b["id"]],
                     remove_questions=[by_cat["condition"]],
                 ),
-                dict(
-                    source_id=D,
-                    target_ids=[t_d["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_d["writable_mentions"][0],
-                            value=dict(
-                                lines=[4, 4],
-                                term="sales",
-                                type="definition",
-                                claim="fixed delta",
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    D,
+                    [t_d["id"]],
+                    mention_id=t_d["writable_mentions"][0],
+                    value=claim("fixed delta", line=4, term="sales"),
                     add_candidates=[hidden_candidate(4)],
                     replace_questions=[dict(question_id=by_cat["formula"], value=shared)],
                 ),
             ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", transform=transform)
     sa = audit["semantic_audit"]
@@ -5619,34 +4761,21 @@ def test_redacted_question_replacement_cancellation_gets_no_repair_credit(env):
     assert len(sa["repair"]["unresolved_targets"]) == 2
     assert {m["start_line"] for m in audit["verified_mentions"]} == {1, 3}
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert {r.start_line for r in rows} == {1, 3}
 
 
 @pytest.mark.parametrize("reverse_order", [False, True])
 def test_duplicate_claim_with_concurrent_remove_readd_is_order_independent(env, reverse_order):
-    from semantica_agent.modules.documents.models import ZoneAConceptMention
-
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["sources"][1]["unresolved_reason"] = "unclear ref"
-        if stage.startswith("audit_w"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        dispositions=[dict(obligation_id="o1", disposition="MISSING")],
-                        defects=[],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
+        _mark_beta_missing(stage, model, answer)
         if stage == "repair":
             targets = payload["targets"]
             t_miss = next(t for t in targets if "MISSING_OBLIGATION" in t["codes"])
             t_unres = next(t for t in targets if "UNRESOLVED_REFERENCE" in t["codes"])
-            orig_claim = dict(lines=[2, 2], term="sales", type="definition", claim="# Beta")
+            orig_claim = claim("# Beta", line=2, term="sales")
             p_miss = dict(
                 source_id=B,
                 target_ids=[t_miss["id"]],
@@ -5660,9 +4789,7 @@ def test_duplicate_claim_with_concurrent_remove_readd_is_order_independent(env, 
                 add_mentions=[orig_claim],
             )
             answer["patches"] = [p_unres, p_miss] if reverse_order else [p_miss, p_unres]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", transform=transform)
     sa = audit["semantic_audit"]
@@ -5672,15 +4799,11 @@ def test_duplicate_claim_with_concurrent_remove_readd_is_order_independent(env, 
     assert all(m["start_line"] != 2 for m in audit["verified_mentions"])
     assert len([m for m in sa["mentions_full"] if m["start_line"] == 2]) == 1
     with Session(env[0].app.state.engine) as db:
-        rows = db.scalars(
-            select(ZoneAConceptMention).filter_by(version_id=task["version_id"])
-        ).all()
+        rows = _saved_mentions(db, task)
         assert all(r.start_line != 2 for r in rows)
 
 
 def test_ledger_failure_preserves_physical_blockers_and_blocks_recovery(env):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
     saved_verified = {}
     tampered = False
 
@@ -5696,13 +4819,7 @@ def test_ledger_failure_preserves_physical_blockers_and_blocks_recovery(env):
                     add_candidates=[hidden_candidate(2)],
                 )
             ]
-            with Session(env[0].app.state.engine) as db:
-                batch = db.scalars(select(ZoneAMigrationBatch).filter_by(number=1)).one()
-                saved_verified["json"] = batch.verified_json
-                ledger = json.loads(batch.verified_json)
-                ledger["_restriction_ledger"] = []
-                batch.verified_json = json.dumps(ledger)
-                db.commit()
+            _corrupt_restriction_ledger(env, saved_verified, [])
 
     task, audit = mixed(env, "PASS", transform=transform)
     assert audit is None
@@ -5712,11 +4829,7 @@ def test_ledger_failure_preserves_physical_blockers_and_blocks_recovery(env):
             select(ZoneAMigrationCall).filter_by(task_id=task["task_id"], state="sent")
         ).all()
         assert not sent
-        failed_repair = db.scalars(
-            select(ZoneAMigrationCall).filter_by(
-                task_id=task["task_id"], stage="repair", state="failed"
-            )
-        ).one()
+        failed_repair = _failed_repair(db, task)
         marker = json.loads(failed_repair.response_json)
         assert marker["kind"] == "terminal"
         assert marker["_blocked_sources"] == [B]
@@ -5733,9 +4846,6 @@ def test_ledger_failure_preserves_physical_blockers_and_blocks_recovery(env):
 
 
 def test_ledger_failure_preserves_usage_overrun_and_blocks_retry(env):
-    from semantica_agent.modules.documents.migrator import DualModelCallError
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
     saved_verified = {}
     tripped = False
 
@@ -5743,13 +4853,7 @@ def test_ledger_failure_preserves_usage_overrun_and_blocks_retry(env):
         nonlocal tripped
         if stage == "repair" and not tripped:
             tripped = True
-            with Session(env[0].app.state.engine) as db:
-                batch = db.scalars(select(ZoneAMigrationBatch).filter_by(number=1)).one()
-                saved_verified["json"] = batch.verified_json
-                ledger = json.loads(batch.verified_json)
-                ledger["_restriction_ledger"] = []
-                batch.verified_json = json.dumps(ledger)
-                db.commit()
+            _corrupt_restriction_ledger(env, saved_verified, [])
             raise DualModelCallError(stage="repair", code="MODEL_USAGE_OVERRUN", message="overrun")
         return None
 
@@ -5761,11 +4865,7 @@ def test_ledger_failure_preserves_usage_overrun_and_blocks_retry(env):
             select(ZoneAMigrationCall).filter_by(task_id=task["task_id"], state="sent")
         ).all()
         assert not sent
-        failed_repair = db.scalars(
-            select(ZoneAMigrationCall).filter_by(
-                task_id=task["task_id"], stage="repair", state="failed"
-            )
-        ).one()
+        failed_repair = _failed_repair(db, task)
         assert failed_repair.error_code == "MODEL_USAGE_OVERRUN"
         marker = json.loads(failed_repair.response_json)
         assert marker["kind"] == "terminal" and marker["reason"] == "MODEL_USAGE_OVERRUN"
@@ -5901,8 +5001,6 @@ def test_clean_multi_batch_final_redaction_performs_zero_ledger_updates(env, mon
 
 
 def test_early_receipt_redaction_damaged_ledger_persists_failure(env):
-    from semantica_agent.modules.documents.models import ZoneAMigrationBatch
-
     env[1].zone_a_max_batch_bytes = 340
     text = "# Alpha\n# Beta\n# Gamma\n" + "g" * 160 + "\n# " + "d" * 200
     extract_seen = 0
@@ -5930,34 +5028,50 @@ def test_early_receipt_redaction_damaged_ledger_persists_failure(env):
         assert persisted.error_code == "CHECKPOINT_INCOMPLETE"
 
 
-def test_shared_question_reaudit_preserves_physical_leak_diagnostic(env):
-    shared = dict(
-        category="condition",
-        question="Which rule governs A and B?",
-        impact="Shared scope",
-        left_line=1,
-        right_line=2,
-    )
+def _replace_beta_and_remove_questions(payload):
+    t_b = next(t for t in payload["targets"] if t["source_id"] == B)
+    return [
+        _replace_mention(
+            B,
+            [t_b["id"]],
+            mention_id=t_b["writable_mentions"][0],
+            value=claim("fixed beta", line=2, term="sales"),
+            remove_questions=list(t_b["writable_questions"]),
+        )
+    ]
+
+
+def _reaudit_shared_question(env, *, initial_a, final_a, remove_question=True):
+    """Only the first verifier disputes A and B. B can repair their shared question."""
+    shared = _business_question("Which rule governs A and B?", lines=(1, 2), impact="Shared scope")
 
     def transform(stage, model, payload, answer):
         if stage == "extract":
             answer["questions"] = [shared]
-        if stage.startswith("audit_w"):
+        if stage == "repair" and remove_question:
+            answer["patches"] = _replace_beta_and_remove_questions(payload)
+        initial = stage.startswith("audit_w")
+        if initial or stage.startswith("audit_repair"):
             for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="PHYSICAL_LEAK", obligation_id="o1")],
-                    )
-                elif vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(verdict="FAIL_REPAIRABLE", defects=[])
-                else:
-                    vote.update(verdict="PASS", defects=[])
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+                verdict, code = "PASS", None
+                if model == MODELS[1]:
+                    if vote["source_id"] == A:
+                        verdict, code = initial_a if initial else final_a
+                    elif initial and vote["source_id"] == B:
+                        verdict = "FAIL_REPAIRABLE"
+                defects = [dict(code=code, obligation_id="o1")] if code else []
+                vote.update(verdict=verdict, defects=defects)
 
-    task, audit = mixed(env, "PASS", transform=transform)
+    return mixed(env, "PASS", transform=transform)
+
+
+def test_shared_question_reaudit_preserves_physical_leak_diagnostic(env):
+    task, audit = _reaudit_shared_question(
+        env,
+        initial_a=("FAIL_REPAIRABLE", "PHYSICAL_LEAK"),
+        final_a=("PASS", None),
+        remove_question=False,
+    )
     assert task["stage"] == "verify_warning"
     sa = audit["semantic_audit"]
     assert A in sa["repair"]["blocking_sources"]
@@ -5996,84 +5110,25 @@ def test_repair_prompt_instructs_combining_shared_record_targets(env):
             shared_mid = t_b[0]["writable_mentions"][0]
             assert shared_mid in t_b[1]["writable_mentions"]
             answer["patches"] = [
-                dict(
-                    source_id=B,
-                    target_ids=[t["id"] for t in t_b],
-                    replace_mentions=[
-                        dict(
-                            mention_id=shared_mid,
-                            value=dict(
-                                lines=[2, 2],
-                                term="sales",
-                                type="definition",
-                                claim="fixed shared mention",
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    B,
+                    [t["id"] for t in t_b],
+                    mention_id=shared_mid,
+                    value=claim("fixed shared mention", line=2, term="sales"),
                 )
             ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     task, audit = mixed(env, "PASS", transform=transform)
     assert task["stage"] == "staged_candidate" and audit is not None
 
 
 def test_shared_question_removal_reaudit_fail_blocking_merges_physical_leak(env):
-    shared = dict(
-        category="condition",
-        question="Which rule governs A and B?",
-        impact="Shared scope",
-        left_line=1,
-        right_line=2,
+    task, audit = _reaudit_shared_question(
+        env,
+        initial_a=("FAIL_REPAIRABLE", "PHYSICAL_LEAK"),
+        final_a=("FAIL_BLOCKING", "UNSUPPORTED_CLAIM"),
     )
-
-    def transform(stage, model, payload, answer):
-        if stage == "extract":
-            answer["questions"] = [shared]
-        if stage.startswith("audit_w"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="PHYSICAL_LEAK", obligation_id="o1")],
-                    )
-                elif vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(verdict="FAIL_REPAIRABLE", defects=[])
-                else:
-                    vote.update(verdict="PASS", defects=[])
-        if stage == "repair":
-            t_b = next(t for t in payload["targets"] if t["source_id"] == B)
-            answer["patches"] = [
-                dict(
-                    source_id=B,
-                    target_ids=[t_b["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_b["writable_mentions"][0],
-                            value=dict(
-                                lines=[2, 2],
-                                term="sales",
-                                type="definition",
-                                claim="fixed beta",
-                            ),
-                        )
-                    ],
-                    remove_questions=list(t_b["writable_questions"]),
-                )
-            ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_BLOCKING",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", obligation_id="o1")],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
-
-    task, audit = mixed(env, "PASS", transform=transform)
     assert task["stage"] == "verify_warning" and audit is not None
     sa = audit["semantic_audit"]
     assert A in sa["repair"]["blocking_sources"]
@@ -6088,62 +5143,11 @@ def test_shared_question_removal_reaudit_fail_blocking_merges_physical_leak(env)
 def test_shared_question_reaudit_newly_reporting_physical_leak_blocks_and_preserves_diagnostic(
     env, initial_a
 ):
-    shared = dict(
-        category="condition",
-        question="Which rule governs A and B?",
-        impact="Shared scope",
-        left_line=1,
-        right_line=2,
+    task, audit = _reaudit_shared_question(
+        env,
+        initial_a=(initial_a, "UNSUPPORTED_CLAIM" if initial_a == "FAIL_BLOCKING" else None),
+        final_a=("FAIL_REPAIRABLE", "PHYSICAL_LEAK"),
     )
-
-    def transform(stage, model, payload, answer):
-        if stage == "extract":
-            answer["questions"] = [shared]
-        if stage.startswith("audit_w"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    if initial_a == "FAIL_BLOCKING":
-                        vote.update(
-                            verdict="FAIL_BLOCKING",
-                            defects=[dict(code="UNSUPPORTED_CLAIM", obligation_id="o1")],
-                        )
-                    else:
-                        vote.update(verdict="PASS", defects=[])
-                elif vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(verdict="FAIL_REPAIRABLE", defects=[])
-                else:
-                    vote.update(verdict="PASS", defects=[])
-        if stage == "repair":
-            t_b = next(t for t in payload["targets"] if t["source_id"] == B)
-            answer["patches"] = [
-                dict(
-                    source_id=B,
-                    target_ids=[t_b["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_b["writable_mentions"][0],
-                            value=dict(
-                                lines=[2, 2],
-                                term="sales",
-                                type="definition",
-                                claim="fixed beta",
-                            ),
-                        )
-                    ],
-                    remove_questions=list(t_b["writable_questions"]),
-                )
-            ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="PHYSICAL_LEAK", obligation_id="o1")],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
-
-    task, audit = mixed(env, "PASS", transform=transform)
     assert task["stage"] == "verify_warning" and audit is not None
     sa = audit["semantic_audit"]
     assert A in sa["repair"]["blocking_sources"]
@@ -6159,15 +5163,9 @@ def test_shared_question_reaudit_newly_reporting_physical_leak_blocks_and_preser
 def test_legacy_retry_after_http_429_does_not_restore_removed_question_or_duplicate_claims(
     env, monkeypatch
 ):
-    from semantica_agent.modules.documents.migrator import DualModelCallError
-
     text = "# Alpha\n# Beta\npart two\n# Gamma"
-    shared = dict(
-        category="condition",
-        question="Which rule governs Beta and Gamma?",
-        impact="Shared scope",
-        left_line=2,
-        right_line=4,
+    shared = _business_question(
+        "Which rule governs Beta and Gamma?", lines=(2, 4), impact="Shared scope"
     )
     failed_once = False
 
@@ -6183,15 +5181,11 @@ def test_legacy_retry_after_http_429_does_not_restore_removed_question_or_duplic
                 sources=[
                     dict(
                         source_id=B,
-                        claims=[
-                            dict(lines=[2, 2], term="sales", type="definition", claim="clean beta")
-                        ],
+                        claims=[claim("clean beta", line=2, term="sales")],
                     ),
                     dict(
                         source_id=C,
-                        claims=[
-                            dict(lines=[4, 4], term="sales", type="definition", claim="clean gamma")
-                        ],
+                        claims=[claim("clean gamma", line=4, term="sales")],
                     ),
                 ],
                 questions=[],
@@ -6207,15 +5201,10 @@ def test_legacy_retry_after_http_429_does_not_restore_removed_question_or_duplic
         if stage.startswith("audit_w"):
             for vote in answer["verdicts"]:
                 if vote["source_id"] in (B, C) and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
-                    )
+                    _missing_condition(vote)
                 else:
                     vote.update(verdict="PASS", defects=[])
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
@@ -6231,59 +5220,11 @@ def test_legacy_retry_after_http_429_does_not_restore_removed_question_or_duplic
 
 
 def test_same_piece_reaudit_fail_blocking_upgraded_to_incomplete_merges_defects(env):
-    shared = dict(
-        category="condition",
-        question="Which rule governs A and B?",
-        impact="Shared scope",
-        left_line=1,
-        right_line=2,
+    task, audit = _reaudit_shared_question(
+        env,
+        initial_a=("FAIL_BLOCKING", "UNSUPPORTED_CLAIM"),
+        final_a=("INCOMPLETE", "CONDITION_OMISSION"),
     )
-
-    def transform(stage, model, payload, answer):
-        if stage == "extract":
-            answer["questions"] = [shared]
-        if stage.startswith("audit_w"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_BLOCKING",
-                        defects=[dict(code="UNSUPPORTED_CLAIM", obligation_id="o1")],
-                    )
-                elif vote["source_id"] == B and model == MODELS[1]:
-                    vote.update(verdict="FAIL_REPAIRABLE", defects=[])
-                else:
-                    vote.update(verdict="PASS", defects=[])
-        if stage == "repair":
-            t_b = next(t for t in payload["targets"] if t["source_id"] == B)
-            answer["patches"] = [
-                dict(
-                    source_id=B,
-                    target_ids=[t_b["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t_b["writable_mentions"][0],
-                            value=dict(
-                                lines=[2, 2],
-                                term="sales",
-                                type="definition",
-                                claim="fixed beta",
-                            ),
-                        )
-                    ],
-                    remove_questions=list(t_b["writable_questions"]),
-                )
-            ]
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                if vote["source_id"] == A and model == MODELS[1]:
-                    vote.update(
-                        verdict="INCOMPLETE",
-                        defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
-                    )
-                else:
-                    vote.update(verdict="PASS", defects=[])
-
-    task, audit = mixed(env, "PASS", transform=transform)
     assert task["stage"] == "verify_warning" and audit is not None
     sa = audit["semantic_audit"]
     assert A in sa["repair"]["blocking_sources"]
@@ -6295,8 +5236,6 @@ def test_same_piece_reaudit_fail_blocking_upgraded_to_incomplete_merges_defects(
 
 
 def test_corrupted_terminal_receipt_unhashable_capacity_reason_fails_closed(env):
-    from semantica_agent.modules.documents.migrator import DualModelCallError
-
     failed_once = False
 
     def respond(stage, model, payload):
@@ -6310,11 +5249,7 @@ def test_corrupted_terminal_receipt_unhashable_capacity_reason_fails_closed(env)
     assert audit is None
     assert task["status"] == "failed" and task["error_code"] == "MODEL_GATEWAY_ERROR"
     with Session(env[0].app.state.engine) as db:
-        row = db.scalars(
-            select(ZoneAMigrationCall).filter_by(
-                task_id=task["task_id"], stage="repair", state="failed"
-            )
-        ).one()
+        row = _failed_repair(db, task)
         data = json.loads(row.response_json)
         data["reason"] = "MIGRATION_MODEL_OUTPUT_LIMIT"
         data["capacity_reason"] = []
@@ -6328,8 +5263,6 @@ def test_corrupted_terminal_receipt_unhashable_capacity_reason_fails_closed(env)
 
 
 def test_nested_legacy_split_restores_crossing_records_in_deterministic_order(env, monkeypatch):
-    from semantica_agent.modules.documents.migrator import DualModelCallError
-
     text = "# Alpha\npart two\npart three\npart four"
     split_paths = set()
 
@@ -6373,15 +5306,10 @@ def test_nested_legacy_split_restores_crossing_records_in_deterministic_order(en
         if stage.startswith("audit_w"):
             for vote in answer["verdicts"]:
                 if model == MODELS[1]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="CONDITION_OMISSION", obligation_id="o1")],
-                    )
+                    _missing_condition(vote)
                 else:
                     vote.update(verdict="PASS", defects=[])
-        if stage.startswith("audit_repair"):
-            for vote in answer["verdicts"]:
-                vote.update(verdict="PASS", defects=[])
+        _pass_reaudit(stage, answer)
 
     with monkeypatch.context() as patch:
         patch.setitem(EXECUTION_V3, "repair", "replacement-v1")
@@ -6405,8 +5333,8 @@ def test_same_source_extracted_patches_allow_distinct_explanatory_reasons(env):
     def transform(stage, model, payload, answer):
         if stage.startswith("extract"):
             answer["sources"][0]["claims"] = [
-                dict(lines=[1, 1], term="a", type="definition", claim="old a"),
-                dict(lines=[2, 2], term="b", type="definition", claim="old b"),
+                claim("old a", line=1, term="a"),
+                claim("old b", line=2, term="b"),
             ]
         elif stage.startswith("inventory"):
             answer["inventories"][0]["obligations"] = [
@@ -6441,20 +5369,16 @@ def test_same_source_extracted_patches_allow_distinct_explanatory_reasons(env):
         by_id = {m["id"]: m for m in payload["current"].get("mentions", [])}
         return dict(
             patches=[
-                dict(
-                    source_id=t["source_id"],
-                    target_ids=[t["id"]],
-                    replace_mentions=[
-                        dict(
-                            mention_id=t["writable_mentions"][0],
-                            value=dict(
-                                lines=by_id[t["writable_mentions"][0]]["lines"],
-                                term=by_id[t["writable_mentions"][0]]["term"],
-                                type="definition",
-                                claim=f"fixed {by_id[t['writable_mentions'][0]]['term']}",
-                            ),
-                        )
-                    ],
+                _replace_mention(
+                    t["source_id"],
+                    [t["id"]],
+                    mention_id=t["writable_mentions"][0],
+                    value=dict(
+                        lines=by_id[t["writable_mentions"][0]]["lines"],
+                        term=by_id[t["writable_mentions"][0]]["term"],
+                        type="definition",
+                        claim=f"fixed {by_id[t['writable_mentions'][0]]['term']}",
+                    ),
                     resolution="EXTRACTED",
                     reason=f"Clarified target {i + 1}.",
                 )
@@ -6470,3 +5394,6 @@ def test_same_source_extracted_patches_allow_distinct_explanatory_reasons(env):
     )
     assert audit is not None
     assert {m["summary_claim"] for m in audit["verified_mentions"]} == {"fixed a", "fixed b"}
+    # Both targets fit. Rejecting a valid reply would retry and split, masking the error.
+    sizes = [len(p["targets"]) for stage, _, p in env[2].requests if stage.startswith("repair")]
+    assert sizes == [2]

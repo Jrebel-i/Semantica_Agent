@@ -1,6 +1,5 @@
 """S15 browse and reverse traversal of a project-local immutable scenario tree."""
 
-from math import ceil
 from pathlib import Path
 from typing import Literal
 
@@ -9,19 +8,18 @@ from sqlalchemy import Engine, select
 
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.impacts import commit_blocks
+from semantica_agent.modules.builds.impacts import commit_blocks, impact_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.documents.snapshots import resolve_snapshot_ref
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
 from semantica_agent.modules.jobs.models import BackgroundJob
 
+from .baselines import parse_file
 from .mapping_types import MappingAsset, build_assets
 from .models import ZoneCCommit
 from .native import KnowledgeRef
 from .usecases import _require_zone_c_project, _resolve_git_adapter
-from .validator import load_zone_c
 
 
 class ScenarioTarget(BaseModel):
@@ -65,7 +63,7 @@ class ScenarioCatalog(BaseModel):
 
 
 def _missing():
-    return AppError(status_code=404, code="SCENARIO_NOT_FOUND", message="指定版本或场景不可用")
+    return AppError.not_found("SCENARIO_NOT_FOUND", "指定版本或场景不可用")
 
 
 def _tables(metric: MappingAsset, assets: dict[str, MappingAsset]):
@@ -157,7 +155,7 @@ def browse(
     page_size: int,
 ) -> ScenarioCatalog:
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine).begin() as session:
+    with impact_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         head = project.git_head or "empty_tree"
         sha = commit_sha or head
@@ -172,7 +170,8 @@ def browse(
                 raise _missing()
             raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(known)
         assets = build_assets(
-            {path: load_zone_c(path, text) for path, text in raw.items()}, include_yaml=False
+            {path: parse_file(project_id, path, text) for path, text in raw.items()},
+            include_yaml=False,
         )
         entries = [
             v.payload
@@ -244,11 +243,5 @@ def browse(
             is_head=sha == head,
             build_state=state,
             published=published,
-            items=PaginatedData(
-                items=rows,
-                total=len(matches),
-                page=page,
-                page_size=page_size,
-                total_pages=ceil(len(matches) / page_size),
-            ),
+            items=PaginatedData.page_of(rows, len(matches), page, page_size),
         )

@@ -27,7 +27,7 @@ LEASE_LOST = "SYNTHESIS_LEASE_LOST"
 
 
 def _lost():
-    return AppError(status_code=409, code=LEASE_LOST, message="执行已变更或任务租约已失效")
+    return AppError.conflict(LEASE_LOST, "执行已变更或任务租约已失效")
 
 
 def _bound(row, payload, run):

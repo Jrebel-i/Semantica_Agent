@@ -1,5 +1,6 @@
 import { Archive, Plus, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { SelectField, TextField } from './ui/FormControls';
 import { useDraftDismissal } from './useDraftDismissal';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import { Link } from 'react-router-dom';
@@ -404,35 +405,17 @@ export function ProjectsPanel({
             </div>
           )}
 
-          <div>
-            <label htmlFor="create-project-id" className="block text-[13px] font-medium">
-              项目标识 (project_id)
-            </label>
-            <input
-              id="create-project-id"
-              type="text"
-              required
-              value={projectIdInput}
-              onChange={(e) => setProjectIdInput(e.target.value)}
-              placeholder="例如 air_dw（仅小写字母、数字和下划线）"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[13px]"
-            />
-          </div>
+          <TextField
+            id="create-project-id" label="项目标识 (project_id)" size="large" mono
+            required value={projectIdInput} onValue={setProjectIdInput}
+            placeholder="例如 air_dw（仅小写字母、数字和下划线）"
+          />
 
-          <div>
-            <label htmlFor="create-project-name" className="block text-[13px] font-medium">
-              项目名称
-            </label>
-            <input
-              id="create-project-name"
-              type="text"
-              required
-              value={nameInput}
-              onChange={(e) => setNameInput(e.target.value)}
-              placeholder="例如 航线数仓空间"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-            />
-          </div>
+          <TextField
+            id="create-project-name" label="项目名称" size="large"
+            required value={nameInput} onValue={setNameInput}
+            placeholder="例如 航线数仓空间"
+          />
 
           <div>
             <span className="block text-[13px] font-medium">项目类型</span>
@@ -466,64 +449,34 @@ export function ProjectsPanel({
 
           {typeInput === 'warehouse' && (
             <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3">
-              <div>
-                <label htmlFor="create-project-dialect" className="block text-[13px] font-medium">
-                  默认 SQL 方言
-                </label>
-                <select
-                  id="create-project-dialect"
-                  value={dialectInput}
-                  onChange={(e) => setDialectInput(e.target.value as SqlDialect)}
-                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-                >
-                  <option value="Doris">Doris</option>
-                  <option value="Presto">Presto</option>
-                </select>
-              </div>
+              <SelectField
+                id="create-project-dialect" label="默认 SQL 方言" size="large"
+                value={dialectInput}
+                onChange={(e) => setDialectInput(e.target.value as SqlDialect)}
+              >
+                <option value="Doris">Doris</option>
+                <option value="Presto">Presto</option>
+              </SelectField>
 
-              <div>
-                <label htmlFor="create-project-dtb-secret" className="block text-[13px] font-medium">
-                  DTB 拉取凭据（可选，仅加密登记不回显）
-                </label>
-                <input
-                  id="create-project-dtb-secret"
-                  type="password"
-                  value={dtbSecretInput}
-                  onChange={(e) => setDtbSecretInput(e.target.value)}
-                  placeholder="留空或填写项目拉取凭据"
-                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-                />
-              </div>
+              <TextField
+                id="create-project-dtb-secret" label="DTB 拉取凭据（可选，仅加密登记不回显）" size="large"
+                type="password" value={dtbSecretInput} onValue={setDtbSecretInput}
+                placeholder="留空或填写项目拉取凭据"
+              />
             </div>
           )}
 
-          <div>
-            <label htmlFor="create-project-git" className="block text-[13px] font-medium">
-              Git 仓库地址（可选）
-            </label>
-            <input
-              id="create-project-git"
-              type="text"
-              value={gitRepoInput}
-              onChange={(e) => setGitRepoInput(e.target.value)}
-              placeholder="https://git.example.invalid/org/semantica-project.git"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[13px]"
-            />
-          </div>
+          <TextField
+            id="create-project-git" label="Git 仓库地址（可选）" size="large" mono
+            value={gitRepoInput} onValue={setGitRepoInput}
+            placeholder="https://git.example.invalid/org/semantica-project.git"
+          />
 
-          <div>
-            <label htmlFor="create-project-desc" className="block text-[13px] font-medium">
-              描述（可选）
-            </label>
-            <input
-              id="create-project-desc"
-              type="text"
-              value={descriptionInput}
-              onChange={(e) => setDescriptionInput(e.target.value)}
-              placeholder="项目业务边界说明"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-            />
-          </div>
+          <TextField
+            id="create-project-desc" label="描述（可选）" size="large"
+            value={descriptionInput} onValue={setDescriptionInput}
+            placeholder="项目业务边界说明"
+          />
 
           <div className="flex justify-end gap-2 pt-2">
             <button

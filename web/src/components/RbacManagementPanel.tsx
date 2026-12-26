@@ -36,7 +36,8 @@ import {
   type CredentialRotationRunData,
 } from '../lib/credentialsApi';
 import type { ProjectItem } from '../lib/projectsApi';
-import { getEffectivePermissions, isPlatformAdmin } from '../lib/rbac';
+import { isPlatformAdmin, sameGrantProjects, visibleProjects } from '../lib/rbac';
+import { FormActions, FormError, TextField } from './ui/FormControls';
 import { AccessibleModal } from './AccessibleModal';
 import { operationFailure } from './operationLabels';
 import { GrantConfirmation, type GrantReview } from './GrantConfirmation';
@@ -50,6 +51,8 @@ interface RbacManagementPanelProps {
   initialProjectId: string | null;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
+
+const initialPermissions = ['ask:chat', 'personal:workspace'];
 
 interface MemberDraftRow {
   user_id: string;
@@ -73,7 +76,7 @@ async function listAllUsers(signal: AbortSignal) {
 export function RbacManagementPanel(props: RbacManagementPanelProps) {
   const {session, projects} = props;
   const admin = isPlatformAdmin(session);
-  const scope = projects.filter(p => p.status === 'active' && (admin || getEffectivePermissions(session, p.project_id).includes('iam:grant_users')));
+  const scope = visibleProjects(session, projects, 'iam:grant_users').filter(p => p.status === 'active');
   if (!admin && (!scope.length || !session?.user.permissions.includes('iam:grant_users'))) return <p>暂无可管理的项目。</p>;
   return <Directory key={JSON.stringify([session?.user.user_id,session?.session_id,admin,scope.map(p=>p.project_id).sort()])}
     {...props} projects={scope}/>;
@@ -87,12 +90,13 @@ function Directory({
 }: RbacManagementPanelProps) {
   const adminFlag = isPlatformAdmin(session);
 
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => {
-    if (initialProjectId && manageableProjects.some((p) => p.project_id === initialProjectId)) {
-      return initialProjectId;
-    }
-    return manageableProjects[0]?.project_id ?? '';
-  });
+  const manageableIds = useMemo(
+    () => new Set(manageableProjects.map(project => project.project_id)),
+    [manageableProjects],
+  );
+  const [selectedProjectId, setSelectedProjectId] = useState(() =>
+    initialProjectId && manageableIds.has(initialProjectId) ? initialProjectId : manageableProjects[0]?.project_id ?? '',
+  );
 
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [catalog, setCatalog] = useState<PermissionCatalogItem[]>([]);
@@ -102,6 +106,7 @@ function Directory({
   const [users, setUsers] = useState<IamUserItem[]>([]);
   const [membersVersion, setMembersVersion] = useState<number>(1);
   const [draftMembers, setDraftMembers] = useState<MemberDraftRow[]>([]);
+  const draftMemberIds = useMemo(() => new Set(draftMembers.map(member => member.user_id)), [draftMembers]);
   const [membersLoading, setMembersLoading] = useState(!!selectedProjectId);
   const [membersError, setMembersError] = useState<{
     code: string;
@@ -134,7 +139,7 @@ function Directory({
   const [roleIdInput, setRoleIdInput] = useState('');
   const [roleNameInput, setRoleNameInput] = useState('');
   const [roleDescInput, setRoleDescInput] = useState('');
-  const [rolePermsInput, setRolePermsInput] = useState<string[]>(['ask:chat', 'personal:workspace']);
+  const [rolePermsInput, setRolePermsInput] = useState(initialPermissions);
   const [roleModalError, setRoleModalError] = useState<string | null>(null);
 
   const rolesGuardRef = useRef(new RequestGenerationGuard());
@@ -171,10 +176,15 @@ function Directory({
     else setSelectedProjectId(target.current);
     setAddUserId('');
   });
-  const roleExit = useDraftDismissal(!denied && roleModalOpen && !!(roleIdInput || roleNameInput || roleDescInput || rolePermsInput.join() !== 'ask:chat,personal:workspace'), false, () => {
-    setRoleModalOpen(false); setRoleIdInput(''); setRoleNameInput(''); setRoleDescInput('');
-    setRolePermsInput(['ask:chat','personal:workspace']);
-  });
+  function resetRole() {
+    setRoleModalOpen(false);
+    setRoleIdInput('');
+    setRoleNameInput('');
+    setRoleDescInput('');
+    setRolePermsInput(initialPermissions);
+  }
+  const roleDirty = roleIdInput || roleNameInput || roleDescInput || rolePermsInput.join() !== initialPermissions.join();
+  const roleExit = useDraftDismissal(!denied && roleModalOpen && !!roleDirty, false, resetRole);
   useUnsavedChanges(!denied && (!!platformSkInput || !!Object.keys(approvalDrafts).length));
 
   const loadRolesAndUsers = useCallback(async () => {
@@ -273,21 +283,17 @@ function Directory({
     void loadProjectMembers(selectedProjectId);
   }, [loadProjectMembers, selectedProjectId]);
 
-  const assignableRoles = useMemo(() => {
+  const hasMembers = draftMembers.length > 0;
+  const { roleIds, roleOptions, memberOptions } = useMemo(() => {
     const actorPerms = new Set(session?.user?.permissions ?? []);
-    return roles.filter((role) => {
-      if (!role.enabled) {
-        return false;
-      }
-      if (adminFlag) {
-        return true;
-      }
-      return (
-        !role.permissions.includes('admin:platform') &&
-        role.permissions.every((p) => actorPerms.has(p))
-      );
-    });
-  }, [adminFlag, roles, session]);
+    const assignable = roles.filter(role => role.enabled && (adminFlag ||
+      (!role.permissions.includes('admin:platform') && role.permissions.every(p => actorPerms.has(p)))));
+    return {
+      roleIds: new Set(assignable.map(r => r.role_id)),
+      roleOptions: assignable.map(r => <option key={r.role_id} value={r.role_id}>{r.name} ({r.role_id})</option>),
+      memberOptions: hasMembers && assignable.map(r => <option key={r.role_id} value={r.role_id}>{r.name}</option>),
+    };
+  }, [adminFlag, hasMembers, roles, session]);
 
   const handleToggleRoleEnabled = async (role: RoleItem) => {
     const res = await updateRole(role.role_id, {
@@ -320,11 +326,7 @@ function Directory({
     });
     if (deny(res)) return;
     if (res.ok) {
-      setRoleModalOpen(false);
-      setRoleIdInput('');
-      setRoleNameInput('');
-      setRoleDescInput('');
-      setRolePermsInput(['ask:chat', 'personal:workspace']);
+      resetRole();
       await loadRolesAndUsers();
       return;
     }
@@ -332,16 +334,9 @@ function Directory({
   };
 
   const handleAddDraftMember = () => {
-    if (!addUserId) {
-      return;
-    }
-    const targetUser = users.find((u) => u.user_id === addUserId);
-    if (targetUser?.status !== 'active' || !assignableRoles.some(role=>role.role_id===addRoleId)) {
-      return;
-    }
-    if (draftMembers.some((m) => m.user_id === addUserId)) {
-      return;
-    }
+    if (!addUserId || draftMemberIds.has(addUserId) || !roleIds.has(addRoleId)) return;
+    const targetUser = users.find(u => u.user_id === addUserId);
+    if (targetUser?.status !== 'active') return;
     setDraftMembers((prev) => [
       ...prev,
       {
@@ -381,10 +376,18 @@ function Directory({
       status: u.status,
       updatedAt: u.updated_at_utc,
       roleId: defaultRole,
-      projectIds: u.status === 'active' ? u.authorized_projects.filter(id => manageableProjects.some(p => p.project_id === id)) :
+      projectIds: u.status === 'active' ? u.authorized_projects.filter(id => manageableIds.has(id)) :
         u.status === 'pending' && selectedProjectId ? [selectedProjectId] : [],
     };
   };
+
+  function clearApprovalDraft(userId: string) {
+    setApprovalDrafts(prev => {
+      const next = { ...prev };
+      delete next[userId];
+      return next;
+    });
+  }
 
   const saveGrant = async (expected:Record<string,string>) => {
     if (!review || (!adminFlag && review.user.status !== 'pending') || dirty || grantBusyUserId) return;
@@ -410,13 +413,9 @@ function Directory({
     }
     const result = res.data;
     if (res.ok && result?.user_id === u.user_id && result.role_id === roleId && result.status === (revoke ? 'disabled' : 'active') &&
-        result.authorized_projects.length === projectIds.length && projectIds.every(id=>result.authorized_projects.includes(id))) {
+        sameGrantProjects(projectIds, result.authorized_projects)) {
       setEditingUser('');
-      setApprovalDrafts((prev) => {
-        const next = { ...prev };
-        delete next[u.user_id];
-        return next;
-      });
+      clearApprovalDraft(u.user_id);
       setUsers(prev => prev.map(row => row.user_id === u.user_id ? result : row));
       await Promise.all([loadRolesAndUsers(), loadProjectMembers(selectedProjectId)]);
       setGrantBusyUserId(null);
@@ -662,10 +661,7 @@ function Directory({
                 >
                   <option value="">选择用户…</option>
                   {users
-                    .filter(
-                      (u) =>
-                        u.status === 'active' && !draftMembers.some((d) => d.user_id === u.user_id),
-                    )
+                    .filter(u => u.status === 'active' && !draftMemberIds.has(u.user_id))
                     .map((u) => (
                       <option key={u.user_id} value={u.user_id}>
                         {u.display_name} (@{u.username})
@@ -684,11 +680,7 @@ function Directory({
                   onChange={(e) => setAddRoleId(e.target.value)}
                   className="mt-1 h-[36px] w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
                 >
-                  {assignableRoles.map((r) => (
-                    <option key={r.role_id} value={r.role_id}>
-                      {r.name} ({r.role_id})
-                    </option>
-                  ))}
+                  {roleOptions}
                 </select>
               </div>
               <button
@@ -710,7 +702,7 @@ function Directory({
                 <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
                 {draftMembers.map((member) => {
                   const isProtectedHigherRole =
-                    !adminFlag && (member.user_id===session?.user.user_id || !assignableRoles.some((r) => r.role_id === member.role_id));
+                    !adminFlag && (member.user_id===session?.user.user_id || !roleIds.has(member.role_id));
                   return (
                     <div
                       key={member.user_id}
@@ -755,11 +747,7 @@ function Directory({
                               }}
                               className="h-[32px] rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
                             >
-                              {assignableRoles.map((r) => (
-                                <option key={r.role_id} value={r.role_id}>
-                                  {r.name}
-                                </option>
-                              ))}
+                              {memberOptions}
                             </select>
                             <button
                               type="button"
@@ -844,6 +832,12 @@ function Directory({
             {approvalUsers.map((u) => {
               const revoked = u.status === 'disabled';
               const draft = getApprovalDraft(u);
+              const selected = new Set(draft.projectIds);
+              const change = (patch: Partial<Pick<GrantReview, 'projectIds' | 'roleId'>>) =>
+                setApprovalDrafts(prev => ({ ...prev, [u.user_id]: { ...draft, ...patch } }));
+              const blocked = dirty || !!grantBusyUserId || savingMembers ||
+                (!adminFlag && u.authorized_projects.some(id => !manageableIds.has(id))) ||
+                (u.status !== 'active' && !draft.projectIds.length) || !roleIds.has(draft.roleId);
               const busy = grantBusyUserId === u.user_id;
               return (
                 <div
@@ -873,37 +867,28 @@ function Directory({
                     </span>
                   </div>
 
-                  {approvalDrafts[u.user_id] && <button type="button" className="text-xs font-medium text-[var(--accent)] hover:underline" onClick={()=>setApprovalDrafts(prev=>{
-                    const next={...prev};delete next[u.user_id];return next;
-                  })}>重置授权草稿</button>}
+                  {approvalDrafts[u.user_id] && (
+                    <button type="button" className="text-xs font-medium text-[var(--accent)] hover:underline"
+                      onClick={() => clearApprovalDraft(u.user_id)}>重置授权草稿</button>
+                  )}
                   <div className="flex flex-wrap items-center gap-3">
                     <label className="inline-flex items-center gap-1.5 text-[12px]">
                       <span className="text-[var(--muted)]">授予角色</span>
                       <select
                         data-testid={`select-approve-role-${u.user_id}`}
                         value={draft.roleId}
-                        onChange={(e) => {
-                          const nextRoleId = e.target.value;
-                          setApprovalDrafts((prev) => ({
-                            ...prev,
-                            [u.user_id]: { ...draft, roleId: nextRoleId },
-                          }));
-                        }}
+                        onChange={e => change({ roleId: e.target.value })}
                         className="h-[32px] rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[12px]"
                       >
                         {!draft.roleId && <option value="" disabled>请选择角色</option>}
-                        {assignableRoles.map((r) => (
-                          <option key={r.role_id} value={r.role_id}>
-                            {r.name} ({r.role_id})
-                          </option>
-                        ))}
+                        {roleOptions}
                       </select>
                     </label>
 
                     <div className="flex flex-wrap items-center gap-2 text-[12px]">
                       <span className="text-[var(--muted)]">授权项目</span>
                       {manageableProjects.map((proj) => {
-                        const checked = draft.projectIds.includes(proj.project_id);
+                        const checked = selected.has(proj.project_id);
                         return (
                           <label
                             key={proj.project_id}
@@ -913,15 +898,11 @@ function Directory({
                               type="checkbox"
                               data-testid={`checkbox-approve-project-${u.user_id}-${proj.project_id}`}
                               checked={checked}
-                              onChange={() => {
-                                const nextIds = checked
-                                  ? draft.projectIds.filter((id) => id !== proj.project_id)
-                                  : [...draft.projectIds, proj.project_id];
-                                setApprovalDrafts((prev) => ({
-                                  ...prev,
-                                  [u.user_id]: { ...draft, projectIds: nextIds },
-                                }));
-                              }}
+                              onChange={() => change({
+                                projectIds: checked
+                                  ? draft.projectIds.filter(id => id !== proj.project_id)
+                                  : [...draft.projectIds, proj.project_id],
+                              })}
                             />
                             <span className="font-mono text-[11.5px]">{proj.project_id}</span>
                           </label>
@@ -931,7 +912,7 @@ function Directory({
 
                     <button
                       type="button"
-                      disabled={dirty || !!grantBusyUserId || savingMembers || (!adminFlag && u.authorized_projects.some(id=>!manageableProjects.some(p=>p.project_id===id))) || (u.status !== 'active' && !draft.projectIds.length) || !assignableRoles.some(r => r.role_id === draft.roleId)}
+                      disabled={blocked}
                       data-testid={`btn-approve-user-${u.user_id}`}
                       onClick={() => setReview({user:u,...draft,revoke:false})}
                       className="ml-auto inline-flex h-[32px] items-center gap-1.5 rounded-[8px] bg-[var(--primary)] px-3 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
@@ -976,7 +957,7 @@ function Directory({
                       disabled={!!editingUser && editingUser!==u.user_id}
                       onClick={() => {
                         setEditingUser(editingUser === u.user_id ? '' : u.user_id);
-                        setApprovalDrafts(prev => { const next = {...prev}; delete next[u.user_id]; return next; });
+                        clearApprovalDraft(u.user_id);
                       }}
                       className="rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--tint)] disabled:opacity-50"
                     >
@@ -1170,42 +1151,17 @@ function Directory({
         onClose={roleExit.dismiss}
       >
         <form onSubmit={(e) => void handleCreateRole(e)} className="space-y-3">
-          {roleModalError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {roleModalError}
-            </div>
-          )}
-          <div>
-            <label htmlFor="create-role-id" className="block text-[13px] font-medium">
-              角色标识
-            </label>
-            <input
-              id="create-role-id"
-              type="text"
-              required
-              value={roleIdInput}
-              onChange={(e) => setRoleIdInput(e.target.value)}
-              placeholder="例如 domain_reviewer"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[13px]"
-            />
-          </div>
-          <div>
-            <label htmlFor="create-role-name" className="block text-[13px] font-medium">
-              角色名称
-            </label>
-            <input
-              id="create-role-name"
-              type="text"
-              required
-              value={roleNameInput}
-              onChange={(e) => setRoleNameInput(e.target.value)}
-              placeholder="例如 领域语义审校员"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
-            />
-          </div>
+          <FormError message={roleModalError} />
+          <TextField
+            id="create-role-id" label="角色标识" size="large" mono roomy={false}
+            required value={roleIdInput} onValue={setRoleIdInput}
+            placeholder="例如 domain_reviewer"
+          />
+          <TextField
+            id="create-role-name" label="角色名称" size="large" roomy={false}
+            required value={roleNameInput} onValue={setRoleNameInput}
+            placeholder="例如 领域语义审校员"
+          />
           <div>
             <span className="block text-[13px] font-medium">权限码集合（九项标准全集）</span>
             <div className="mt-1.5 grid max-h-52 gap-1.5 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] p-2.5">
@@ -1233,22 +1189,9 @@ function Directory({
               })}
             </div>
           </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={roleExit.dismiss}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-create-role"
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white"
-            >
-              创建角色
-            </button>
-          </div>
+          <FormActions submitId="btn-submit-create-role" onCancel={roleExit.dismiss} padding="pt-2">
+            创建角色
+          </FormActions>
         </form>
       </AccessibleModal>
     </div>

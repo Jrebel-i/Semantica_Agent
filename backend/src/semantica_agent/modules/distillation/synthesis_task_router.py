@@ -5,10 +5,11 @@ from datetime import datetime
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
+from sqlalchemy.orm import load_only
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_session_factory, scalar_page
 
 from .evidence_ledger import Run
 from .evidence_sources import reauthorize
@@ -62,14 +63,6 @@ def start_migration(
     return _reply(request, response, start(*_args(request, project_id), body))
 
 
-def _page(db, stmt, page, size, project):
-    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    items = [project(item) for item in db.scalars(stmt.offset((page - 1) * size).limit(size))]
-    return dict(
-        items=items, page=page, page_size=size, total=total, total_pages=(total + size - 1) // size
-    )
-
-
 @router.get(ROOT)
 def migration_tasks(
     request: Request,
@@ -81,23 +74,35 @@ def migration_tasks(
     engine, _, pid, user = _args(request, project_id)
     with create_session_factory(engine).begin() as db:
         authorize(db, pid, user)
-        stmt = select(Task).filter_by(project_id=pid).order_by(Task.created_at.desc(), Task.task_id)
-
-        def summary(task):
-            states = list(
-                db.scalars(select(Run.phase).filter_by(project_id=pid, task_id=task.task_id))
+        stmt = (
+            select(Task)
+            .filter_by(project_id=pid)
+            .options(load_only(Task.task_id, Task.mode, Task.frozen, Task.created_at))
+            .order_by(Task.created_at.desc(), Task.task_id)
+        )
+        total, tasks = scalar_page(db, stmt, (page - 1) * page_size, page_size)
+        phases = {task.task_id: {} for task in tasks}
+        if phases:
+            counts = (
+                select(Run.task_id, Run.phase, func.count())
+                .where(Run.project_id == pid, Run.task_id.in_(phases))
+                .group_by(Run.task_id, Run.phase)
             )
-            return MigrationTaskSummary(
+            for tid, phase, count in db.execute(counts):
+                phases[tid][phase] = count
+        items = [
+            MigrationTaskSummary(
                 task_id=task.task_id,
                 mode=task.mode,
                 release_id=task.frozen["release_id"],
-                total=len(states),
-                merged=states.count("merged"),
-                blocked=states.count("blocked"),
+                total=sum(phases[task.task_id].values()),
+                merged=phases[task.task_id].get("merged", 0),
+                blocked=phases[task.task_id].get("blocked", 0),
                 created_at=task.created_at,
             )
-
-        return _reply(request, response, _page(db, stmt, page, page_size, summary))
+            for task in tasks
+        ]
+        return _reply(request, response, PaginatedData.page_of(items, total, page, page_size))
 
 
 @router.get(ROOT + "/{task_id}")
@@ -124,9 +129,7 @@ def migration_runs(
         lock_scope(db, pid, ids, read=True)
         task = db.scalar(select(Task).filter_by(project_id=pid, task_id=task_id))
         if not task:
-            raise AppError(
-                status_code=404, code="SYNTHESIS_TASK_NOT_FOUND", message="未找到该迁移任务"
-            )
+            raise AppError.not_found("SYNTHESIS_TASK_NOT_FOUND", "未找到该迁移任务")
         reauthorize(db, user_id=user, settings=settings, frozen=task.frozen)
         stmt = (
             select(Run)
@@ -135,12 +138,12 @@ def migration_runs(
             .with_for_update(read=True)
         )
 
-        def detail(run):
+        total, runs = scalar_page(db, stmt, (page - 1) * page_size, page_size)
+        items = []
+        for run in runs:
             verify_run_origin(db, run, user)
-            return run_detail(db, run)
-
-        result = _page(db, stmt, page, page_size, detail)
-        return _reply(request, response, result)
+            items.append(run_detail(db, run))
+        return _reply(request, response, PaginatedData.page_of(items, total, page, page_size))
 
 
 class RunReference(BaseModel):
@@ -189,9 +192,7 @@ def migration_references(
             for run in rows
         ]
         if not refs:
-            raise AppError(
-                status_code=404, code="SYNTHESIS_TASK_NOT_FOUND", message="未找到该迁移任务"
-            )
+            raise AppError.not_found("SYNTHESIS_TASK_NOT_FOUND", "未找到该迁移任务")
         return _reply(request, response, TaskReferences(items=refs))
 
 

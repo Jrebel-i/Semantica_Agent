@@ -1,75 +1,15 @@
+import { ensureAskSettings, askButton, askText, goPersonalSettings, goModelSettings } from '../test/askSettings';
+import { managedWarehouse } from '../test/projectFixtures';
 import {draftPng, pngItem} from './chatFixtures';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse, systemResponses } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 import type { components } from '../api/schema.generated';
-import type { ProjectItem } from '../lib/projectsApi';
-async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
-  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
-    await user.click(await screen.findByRole('button', { name: '问数设置' }));
-  }
-}
-async function askButton(user: ReturnType<typeof userEvent.setup>, testId: string) {
-  await ensureAskSettings(user);
-  return screen.getByTestId(testId);
-}
-async function askText(user: ReturnType<typeof userEvent.setup>, matcher: RegExp) {
-  await ensureAskSettings(user);
-  return screen.getByText(matcher);
-}
-async function goPersonalSettings(user: ReturnType<typeof userEvent.setup>) {
-  await ensureAskSettings(user);
-  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '个人设置' }));
-}
-async function goModelSettings(user: ReturnType<typeof userEvent.setup>) {
-  await ensureAskSettings(user);
-  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '模型偏好' }));
-}
 
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-function versionAndReady(url: string) {
-  if (url.includes('/api/v1/system/version')) {
-    return jsonResponse({
-      code: 'OK',
-      message: 'success',
-      request_id: 'req_ver',
-      data: {
-        app_version: '0.1.0',
-        git_sha: 'abc1234',
-        build_id: '0.1.0+abc1234',
-        migration_head: '0008_credential_vault',
-        web_build: null,
-        build_aligned: true,
-        alignment_status: 'aligned',
-        alignment_reason: 'ok',
-        server_time_utc: '2026-12-14T00:00:00Z',
-      },
-    });
-  }
-  return jsonResponse({
-    code: 'OK',
-    message: 'ready',
-    request_id: 'req_ready',
-    data: {
-      status: 'ready',
-      ready: true,
-      checks: { database: 'ok', migrations: 'ok' },
-      migration_head: '0008_credential_vault',
-      expected_migration_head: '0008_credential_vault',
-      detail: 'ready',
-      checked_at_utc: '2026-12-14T00:00:00Z',
-    },
-  });
-}
+const versionAndReady = systemResponses('0008_credential_vault');
 
 describe('Personal Settings account, masked credentials, and Ask readiness', () => {
   beforeEach(() => {
@@ -97,25 +37,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const writes: unknown[] = [];
     const skills: unknown[] = [];
     const failures = { stale: false, read: false, save: false, sync: false, softSync:false };
-    const warehouseProj: ProjectItem = {
-      storage_backend: 'postgresql',
-      project_id: 'proj_dw',
-      name: '数仓甲',
-      description: '',
-      type: 'warehouse',
-      default_dialect: 'Doris',
-      git_repo_url: '',
-      dtb_pull_configured: false,
-      status: 'active',
-      provision_state: { postgresql: 'done' },
-      last_error: null,
-      git_head: null,
-      b_table_count: 0,
-      members_version: 1,
-      created_at_utc: '2026-12-14T00:00:00Z',
-      updated_at_utc: '2026-12-14T00:00:00Z',
-      archived_at_utc: null,
-    };
+    const warehouseProj = managedWarehouse('proj_dw');
 
     let llmBound = true;
     let llmMasked: string | null = 'sk-••••9999';
@@ -176,147 +98,89 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
         }
 
         if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_sess',
-              data: {
-                session_id: 'sess_u1',
-                expires_at_utc: '2026-12-14T20:00:00Z',
-                user: {
-                  user_id: 'usr_1',
-                  username: 'dt_alice',
-                  display_name: '艾丽斯',
-                  auth_method: 'dingtalk',
-                  status: 'active',
-                  role_id: 'user',
-                  role_name: '业务问数成员',
-                  permissions: ['ask:chat', 'personal:workspace'],
-                },
-                authorized_projects: [
-                  {
-                    project_id: 'proj_dw',
-                    name: '数仓甲',
-                    effective_permissions: ['ask:chat', 'personal:workspace'],
-                  },
-                ],
-                credential_status: {
-                  litellm_sk_bound: llmBound,
-                  litellm_sk_masked: llmMasked,
-                  litellm_base_url: llmBound ? 'https://gateway.example.org/v1' : null,
-                  dtb_dev_key_bound: dtbBound,
-                  dtb_dev_key_masked: dtbMasked,
-                },
-              },
-            }),
-          );
+          return Promise.resolve(activeSessionResponse('req_sess', {
+            session_id: 'sess_u1',
+            user: {
+              user_id: 'usr_1', username: 'dt_alice', display_name: '艾丽斯',
+              auth_method: 'dingtalk',
+              role_id: 'user', role_name: '业务问数成员',
+              permissions: ['ask:chat', 'personal:workspace'],
+            },
+            authorized_projects: [
+              { project_id: 'proj_dw', name: '数仓甲', effective_permissions: ['ask:chat', 'personal:workspace'] },
+            ],
+            credential_status: {
+              litellm_sk_bound: llmBound,
+              litellm_sk_masked: llmMasked,
+              litellm_base_url: llmBound ? 'https://gateway.example.org/v1' : null,
+              dtb_dev_key_bound: dtbBound,
+              dtb_dev_key_masked: dtbMasked,
+            },
+          }));
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_projs',
-              data: { items: [warehouseProj], total: 1 },
-            }),
-          );
+          return Promise.resolve(okResponse('req_projs', { items: [warehouseProj], total: 1 }));
         }
         if (url.includes('/api/v1/projects/proj_dw/warehouse-overview')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_wo',
-              data: {
-                project_id: 'proj_dw',
-                default_dialect: 'Doris',
-                storage_backend: 'postgresql',
-                dtb_pull_configured: false,
-                b_table_count: 0,
-                git_head: null,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_wo', {
+            project_id: 'proj_dw',
+            default_dialect: 'Doris',
+            storage_backend: 'postgresql',
+            dtb_pull_configured: false,
+            b_table_count: 0,
+            git_head: null,
+          }));
         }
         if (url.endsWith('/api/v1/me/credentials') && method === 'GET') {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_me_creds',
-              data: {
-                litellm_sk_bound: llmBound,
-                litellm_sk_masked: llmMasked,
-                litellm_base_url: llmBound ? 'https://gateway.example.org/v1' : null,
-                litellm_key_version: llmBound ? 'v1' : null,
-                litellm_updated_at_utc: '2026-12-14T00:00:00Z',
-                dtb_dev_key_bound: dtbBound,
-                dtb_dev_key_masked: dtbMasked,
-                dtb_key_version: dtbBound ? 'v1' : null,
-                dtb_updated_at_utc: '2026-12-14T00:00:00Z',
-                approved_litellm_base_urls: ['https://gateway.example.org/v1'],
-                online_chat_available: llmBound,
-                sql_generation_available: true,
-                sql_execution_available: dtbBound,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_me_creds', {
+            litellm_sk_bound: llmBound,
+            litellm_sk_masked: llmMasked,
+            litellm_base_url: llmBound ? 'https://gateway.example.org/v1' : null,
+            litellm_key_version: llmBound ? 'v1' : null,
+            litellm_updated_at_utc: '2026-12-14T00:00:00Z',
+            dtb_dev_key_bound: dtbBound,
+            dtb_dev_key_masked: dtbMasked,
+            dtb_key_version: dtbBound ? 'v1' : null,
+            dtb_updated_at_utc: '2026-12-14T00:00:00Z',
+            approved_litellm_base_urls: ['https://gateway.example.org/v1'],
+            online_chat_available: llmBound,
+            sql_generation_available: true,
+            sql_execution_available: dtbBound,
+          }));
         }
         if (url.includes('/api/v1/me/credentials/litellm-sk') && method === 'PUT') {
           llmBound = true;
           llmMasked = 'sk-••••7777';
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'bound',
-              request_id: 'req_put_llm',
-              data: {
-                purpose: 'user_litellm_sk',
-                owner_type: 'user',
-                owner_id: 'usr_1',
-                bound: true,
-                masked_key: llmMasked,
-                base_url: 'https://gateway.example.org/v1',
-                key_version: 'v1',
-                updated_at_utc: '2026-12-14T00:01:00Z',
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_put_llm', {
+            purpose: 'user_litellm_sk',
+            owner_type: 'user',
+            owner_id: 'usr_1',
+            bound: true,
+            masked_key: llmMasked,
+            base_url: 'https://gateway.example.org/v1',
+            key_version: 'v1',
+            updated_at_utc: '2026-12-14T00:01:00Z',
+          }, 'bound'));
         }
         if (url.includes('/api/v1/me/credentials/litellm-sk') && method === 'DELETE') {
           llmBound = false;
           llmMasked = null;
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'unbound',
-              request_id: 'req_del_llm',
-              data: {
-                purpose: 'user_litellm_sk',
-                owner_type: 'user',
-                owner_id: 'usr_1',
-                bound: false,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_del_llm', {
+            purpose: 'user_litellm_sk',
+            owner_type: 'user',
+            owner_id: 'usr_1',
+            bound: false,
+          }, 'unbound'));
         }
         if (url.includes('/api/v1/me/credentials/dtb-dev-key') && method === 'DELETE') {
           dtbBound = false;
           dtbMasked = null;
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'unbound',
-              request_id: 'req_del_dtb',
-              data: {
-                purpose: 'user_dtb_dev_key',
-                owner_type: 'user',
-                owner_id: 'usr_1',
-                bound: false,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_del_dtb', {
+            purpose: 'user_dtb_dev_key',
+            owner_type: 'user',
+            owner_id: 'usr_1',
+            bound: false,
+          }, 'unbound'));
         }
         return Promise.resolve(versionAndReady(url));
       }),
@@ -610,27 +474,28 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(screen.getByText('发送问题')).toBeEnabled();
   });
 
-  it('rechecks a rejected runner before enabling any model action', async () => {
+  it.each(['gpt-5.4', 'qwen-plus'])('rechecks a rejected runner after a 422 on %s before enabling any model action', async model => {
     const { failures } = setup();
     const user = userEvent.setup();
     render(<App />);
     await goModelSettings(user);
     failures.stale = true;
-    await user.click(await screen.findByLabelText('gpt-5.4'));
+    await user.click(await screen.findByLabelText(model));
     expect(await screen.findByText(/暂无可用运行器/)).toBeVisible();
     await user.click(screen.getByTestId('btn-settings-return-desktop'));
     expect(await askButton(user, 'btn-ask-send')).toBeDisabled();
     expect(await askButton(user, 'btn-ask-sql-validate')).toBeDisabled();
   });
 
-  it('retains unavailable custom choices while editing available ones', async () => {
+  it.each([1, 2, 5])('retains %i unavailable custom choices while editing available ones', async count => {
     const { pool, writes } = setup();
-    Object.assign(pool.runners[0], { mode: 'custom', model_ids: ['hidden', 'qwen-plus'], selected_model_ids: ['qwen-plus'] });
+    const hidden = Array.from({ length: count }, (_, i) => i ? 'hidden-' + i : 'hidden');
+    Object.assign(pool.runners[0], { mode: 'custom', model_ids: [...hidden, 'qwen-plus'], selected_model_ids: ['qwen-plus'] });
     const user = userEvent.setup();
     render(<App />);
     await goModelSettings(user);
     await user.click(await screen.findByLabelText('qwen-plus'));
-    expect(writes).toEqual([{ agent_id: 'pi', model_ids: ['hidden'] }]);
+    expect(writes).toEqual([{ agent_id: 'pi', model_ids: hidden }]);
   });
 
   it('fails closed on read error and preserves selections on save and sync errors', async () => {

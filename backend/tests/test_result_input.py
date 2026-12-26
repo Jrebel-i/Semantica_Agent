@@ -223,3 +223,34 @@ def test_declared_columns_are_verified_even_when_no_rows_exist():
     ):
         with pytest.raises(ValueError):
             verified_rows(replace(poll, rows=[{**typed, **patch}]), None)
+
+
+@pytest.mark.parametrize("count", [1, 2048, 2049])
+def test_repeated_csv_fields_are_converted_under_each_column_declaration(tmp_path, count):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    import pyarrow.parquet as pq
+
+    from semantica_agent.modules.query import result_store
+    from semantica_agent.modules.query.result_stream import publish_spool
+
+    settings = SimpleNamespace(query_result_root=tmp_path)
+    key = "f" * 32
+    columns = ["code", "count", "enabled", "amount"]
+    kinds = ["STRING", "INT", "BOOLEAN", "DECIMAL(4,2)"]
+    poll = PollQueryResult(True, 1, columns, total_count=count, column_types=kinds)
+    start = b"code,count,enabled,amount\n" + b"1,1,1,1\n" * (count - 1)
+    for invalid in (b"1,1,2,1", b"1,1,1,1.001", b"1,1,1", b"1,1,1,1,1"):
+        with pytest.raises(ValueError):
+            publish_spool(settings, key, poll, BytesIO(start + invalid))
+        assert not list(tmp_path.iterdir())
+    saved = publish_spool(settings, key, poll, BytesIO(start + b"0,0,0,0"))
+    with result_store.verified_file(settings, key, saved, "parquet") as stream:
+        rows = pq.read_table(stream).to_pylist()
+    assert rows == [
+        dict(code=str(i), count=i, enabled=bool(i), amount=Decimal(i))
+        for i in [1] * (count - 1) + [0]
+    ]
+    assert saved["types"] == ["string", "int64", "bool", "decimal128(4, 2)"]
+    assert saved["preview"] == [result_store.as_text(row) for row in rows[:20]]

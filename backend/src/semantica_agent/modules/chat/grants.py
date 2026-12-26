@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import bindparam, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -35,6 +36,7 @@ from semantica_agent.modules.workspace.model_pool import (
 
 from .attachments import invalid, require_vision
 from .models import ChatRun, ChatSession
+from .sandbox import SandboxRequest
 
 router = APIRouter(
     prefix="/internal/chat/projects/{project_id}/runs/{run_id}/model/v1", include_in_schema=False
@@ -42,7 +44,7 @@ router = APIRouter(
 
 
 def _denied():
-    return AppError(status_code=401, code="CHAT_GRANT_INVALID", message="轮次授权无效或已过期")
+    return AppError.unauthorized("CHAT_GRANT_INVALID", "轮次授权无效或已过期")
 
 
 def _digest(run: ChatRun, token: str, audience: str) -> str:
@@ -83,52 +85,78 @@ def issue(run: ChatRun, audience: str) -> str:
     return token
 
 
+def sandbox_request(run: ChatRun, files=(), skills=()) -> SandboxRequest:
+    """Bind both grants to the exact configuration persisted for this attempt."""
+    return SandboxRequest(
+        run.run_id,
+        run.session_id,
+        run.user_id,
+        run.project_id,
+        run.release_id,
+        run.backend,
+        run.model_id,
+        run.thinking_level,
+        run.content,
+        issue(run, "mcp"),
+        issue(run, "model"),
+        attachments=files,
+        skills=skills,
+        agent_runner=run.agent_runner,
+        runner_build=run.runner_build,
+    )
+
+
 def verify(db: Session, token: str, audience: str, project_id: str, run_id: str) -> ChatRun:
     run, _ = _authorize(db, token, audience, project_id, run_id)
     return run
 
 
+_LIVE_RUN = (
+    select(ChatRun, AuthSession.expires_at, ChatSession.lifecycle, ChatSession.thinking_level)
+    .join(AuthSession, AuthSession.session_id == ChatRun.login_session_id)
+    .join(ChatSession, ChatSession.session_id == ChatRun.session_id)
+    .join(Project, Project.project_id == ChatRun.project_id)
+    .where(
+        ChatRun.run_id == bindparam("rid"),
+        ChatRun.project_id == bindparam("pid"),
+        ChatRun.status == "running",
+        ChatRun.active_slot == ChatRun.session_id,
+        AuthSession.user_id == ChatRun.user_id,
+        AuthSession.revoked_at.is_(None),
+        ChatSession.owner_user_id == ChatRun.user_id,
+        ChatSession.project_id == ChatRun.project_id,
+        ChatSession.agent_runner == ChatRun.agent_runner,
+        ChatSession.model_id == ChatRun.model_id,
+        Project.status == "active",
+    )
+    .execution_options(populate_existing=True)
+)
+
+
 def _authorize(
     db: Session, token: str, audience: str, project_id: str, run_id: str
 ) -> tuple[ChatRun, SessionData]:
-    run = db.get(ChatRun, run_id, populate_existing=True)
-    if not run or run.project_id != project_id or audience not in ("model", "mcp"):
+    if not token or audience not in ("model", "mcp"):
         raise _denied()
+    # Producers take the run lock separately, before this fresh authorization snapshot.
+    row = db.execute(_LIVE_RUN, dict(rid=run_id, pid=project_id)).one_or_none()
+    if row is None:
+        raise _denied()
+    run, login_expires, lifecycle, thinking = row
     expected = run.model_hash if audience == "model" else run.mcp_hash
-    if not token or not secrets.compare_digest(expected, _digest(run, token, audience)):
+    if not secrets.compare_digest(expected, _digest(run, token, audience)):
         raise _denied()
     now = _utc_now()
     if (
-        run.status != "running"
-        or run.active_slot != run.session_id
+        _as_utc(login_expires) <= now
         or _as_utc(run.expires_at) <= now
+        or lifecycle != ("evaluation" if run.is_evaluation else "active")
+        or thinking != run.thinking_level
         or (not run.runner_build and run.agent_runner != "pi")
         or (audience == "model" and not run.search_done)
     ):
         raise _denied()
-    login = db.get(AuthSession, run.login_session_id, populate_existing=True)
-    if (
-        not login
-        or login.user_id != run.user_id
-        or login.revoked_at
-        or _as_utc(login.expires_at) <= now
-    ):
-        raise _denied()
-    chat = db.get(ChatSession, run.session_id, populate_existing=True)
-    if (
-        not chat
-        or chat.owner_user_id != run.user_id
-        or chat.project_id != project_id
-        or chat.lifecycle != ("evaluation" if run.is_evaluation else "active")
-        or chat.model_id != run.model_id
-        or chat.agent_runner != run.agent_runner
-        or chat.thinking_level != run.thinking_level
-    ):
-        raise _denied()
-    project = db.get(Project, project_id, populate_existing=True)
-    if not project or project.status != "active":
-        raise _denied()
-    actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id)
+    actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id, project_id=project_id)
     require_permission(actor, "ask:chat", project_id=project_id)
     if run.is_evaluation:
         require_permission(actor, "eval:manage", project_id=project_id)
@@ -337,7 +365,7 @@ def completions(request: Request, project_id: str, run_id: str, payload: Complet
     with factory() as db:
         run, actor = _authorize(db, token, "model", project_id, run_id)
         if payload.model != run.model_id:
-            raise AppError(status_code=403, code="CHAT_MODEL_FORBIDDEN", message="模型与轮次不匹配")
+            raise AppError.forbidden("CHAT_MODEL_FORBIDDEN", "模型与轮次不匹配")
         project = db.get(Project, project_id)
     auth = resolve_credential_secret(
         state.engine,
@@ -347,7 +375,7 @@ def completions(request: Request, project_id: str, run_id: str, payload: Complet
         purpose=PURPOSE_USER_LITELLM_SK,
     )
     url = _validate_approved_gateway(auth.metadata.get("base_url"), state.settings)
-    pool = personal_models(state.engine, state.settings, actor=actor)
+    pool = personal_models(state.engine, state.settings, actor=actor, selection=run)
     _configuration(pool, project, run)
     _check_images(payload, run, pool)
 

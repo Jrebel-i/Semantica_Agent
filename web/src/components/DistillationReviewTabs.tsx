@@ -18,29 +18,23 @@ import type {
 
 export type ReviewTabKey = 'overview' | 'files' | 'evidence' | 'impact';
 
+interface ConflictSide {
+  source_ref?: string;
+  doc_id?: string | null;
+  version_id?: string | null;
+  lines?: string | null;
+  claim?: string;
+  scope?: string;
+  effective_window?: string;
+}
+
 export interface ConflictRecord {
   conflict_id?: string;
   target_ref?: string;
   scope?: string;
   effective_window?: string;
-  side_a?: {
-    source_ref?: string;
-    doc_id?: string | null;
-    version_id?: string | null;
-    lines?: string | null;
-    claim?: string;
-    scope?: string;
-    effective_window?: string;
-  };
-  side_b?: {
-    source_ref?: string;
-    doc_id?: string | null;
-    version_id?: string | null;
-    lines?: string | null;
-    claim?: string;
-    scope?: string;
-    effective_window?: string;
-  };
+  side_a?: ConflictSide;
+  side_b?: ConflictSide;
   status?: string;
   resolution_rationale?: string;
 }

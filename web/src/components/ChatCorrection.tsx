@@ -9,6 +9,7 @@ import {useChatSessions} from './ChatSessions';
 
 const control = 'mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 text-[14px]';
 type Receipt = components['schemas']['FeedbackReceipt'];
+const flagIcon=<Flag size={14} aria-hidden="true"/>;
 
 export function ChatCorrection({turn}:{turn:Turn}) {
   const {current,pending,onUnauthorized,runs} = useChatSessions();
@@ -29,9 +30,9 @@ export function ChatCorrection({turn}:{turn:Turn}) {
   const ready = !pending && !sending && reason.trim() && expected.trim() && (!target || refs.includes(target));
   return <>
     <button type="button" className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] disabled:opacity-50" disabled={pending}
-      onClick={()=>setOpen(true)}><Flag size={14} aria-hidden="true"/>就地提纠错</button>
+      onClick={()=>setOpen(true)}>{flagIcon}就地提纠错</button>
     {receipt && <p role="status" className="w-full text-xs text-[var(--accent)]">已登记纠错 {receipt.item_id} · {receipt.auto_draft_triggered?'已触发初稿生成':'未触发新的初稿生成'}</p>}
-    <AccessibleModal open={open} title="对本轮回答提纠错" maxWidthClass="ml-auto max-w-lg" onClose={()=>{if (!sending) setOpen(false);}}>
+    {open && <AccessibleModal open title="对本轮回答提纠错" maxWidthClass="ml-auto max-w-lg" onClose={()=>{if (!sending) setOpen(false);}}>
       <form className="space-y-4" onSubmit={async event=>{
         event.preventDefault();
         if (!ready) return;
@@ -82,6 +83,6 @@ export function ChatCorrection({turn}:{turn:Turn}) {
           </button>
         </fieldset>
       </form>
-    </AccessibleModal>
+    </AccessibleModal>}
   </>;
 }

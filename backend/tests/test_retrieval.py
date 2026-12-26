@@ -1,5 +1,6 @@
 """Release-bound debug search through the real HTTP, publication and authorization paths."""
 
+import pytest
 from test_build_incremental import URL, execute, submit
 from test_document_snapshots import confirm, publish_version, stage
 from test_document_snapshots import kb as kb
@@ -226,8 +227,21 @@ def test_shared_chunk_never_connects_unmatched_expired_or_ambiguous_claims():
     mention("operations", "运营")
     mention("expired", end="2025-01-01")
     mention("future", start="2027-01-01")
-    result = supplements(view, units, {"start"}, date(2026, 1, 1), "财务退款")
-    assert set(result) == {"finance"}
+    for date_ in (date(2025, 1, 1), date(2026, 1, 1), date(2027, 1, 1)):
+        finance = {"finance"}
+        if date_.year == 2025:
+            finance.add("expired")
+        if date_.year == 2027:
+            finance.add("future")
+        for query, expected in (
+            ("财务退款", finance),
+            ("运营退款", {"operations"}),
+            ("退款", set()),
+            ("财务运营退款", set()),
+            ("财务订单", set()),
+        ):
+            result = supplements(view, units, {"start"}, date_, query)
+            assert set(result) == expected
 
 
 def test_debug_only_custom_role_and_single_vector_read(kb, monkeypatch):
@@ -330,14 +344,17 @@ def test_historical_card_preserves_case_duplicates_and_dictionary_order():
     ]
 
 
-def test_table_search_shows_late_matching_column_to_reranker_and_keeps_evidence(monkeypatch):
+@pytest.mark.parametrize("position", [0, 7, 11, 31, 60, 117])
+def test_table_search_shows_late_matching_column_to_reranker_and_keeps_evidence(
+    monkeypatch, position
+):
     from types import SimpleNamespace
 
     from semantica_agent.modules.retrieval import ranking
     from semantica_agent.modules.retrieval.schemas import DebugSearch
 
-    columns = [dict(name=f"dummy_{n}", comment="其他字段") for n in range(60)]
-    columns.append(dict(name="net_amount", comment="净销售额", data_type="decimal"))
+    columns = [dict(name=f"dummy_{n}", comment="其他字段") for n in range(max(60, position))]
+    columns.insert(position, dict(name="net_amount", comment="净销售额", data_type="decimal"))
     table = dict(
         id="table:hive.dw.sales",
         zone="B",

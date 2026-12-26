@@ -96,8 +96,12 @@ def test_three_sources_reconcile_one_commit_and_one_publication(kb):
     route = "/api/v1/knowledge/proj_kb/zone-c/commits"
     recovered = data(client.post(route + "/reconcile", json=target))
     assert recovered["recovered_from_git"]
-    replay = data(client.post(route, json=target))
-    assert replay["build_job_id"] == recovered["build_job_id"] and _git_count(repo) == 1
+    # Each pair of consecutive commit/reconcile operations must preserve the first write.
+    reconcile = route + "/reconcile"
+    for endpoint in (route, route, reconcile, reconcile, route):
+        replay = data(client.post(endpoint, json=target))
+        assert replay["build_job_id"] == recovered["build_job_id"]
+        assert replay["commit_sha"] == recovered["commit_sha"] and _git_count(repo) == 1
     drain(engine, settings)
     jobs = data(client.get(URL))
     assert jobs["active_job_id"] == recovered["build_job_id"]

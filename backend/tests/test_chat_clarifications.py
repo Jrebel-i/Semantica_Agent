@@ -1,4 +1,6 @@
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import select
 from test_chat_runs import BODY, events, setup
 from test_chat_sessions import chat as chat
@@ -32,7 +34,7 @@ def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
 
 
 @pytest.fixture
-def paused(chat, monkeypatch):
+def paused(chat, monkeypatch, request):
     client, pi, path = setup(chat)
     from semantica_agent.modules.chat import choices
 
@@ -66,14 +68,25 @@ def paused(chat, monkeypatch):
 
     pi.stream = stream
     monkeypatch.setattr(choices, "assess", decide)
-    response = client.post(path + "/messages", json=BODY)
+    body = BODY
+    if getattr(request, "param", False):
+        from test_chat_context import SKILLS, upload
+
+        draft = data(upload(client, path))
+        sid = data(client.post(SKILLS, json=dict(name="scope", content="本轮专用")))["skill_id"]
+        body = dict(BODY, attachments=[draft["attachment_id"]], active_personal_skill_ids=[sid])
+    response = client.post(path + "/messages", json=body)
     frames = events(response)
+    if body.get("attachments"):
+        assert frames[0]["attachments"] == [draft]
+        assert frames[0]["skills"] == [dict(skill_id=sid, name="scope", version=1)]
     assert "hitl.clarification" in response.text
     cid = frames[-1]["clarification_id"]
     url = path + "/clarifications/" + cid
     return client, pi, path, url, frames
 
 
+@pytest.mark.parametrize("paused", [False, True], indirect=True, ids=("plain", "with-files"))
 def test_plan_before_resume_and_idempotent_delivery(paused):
     client, pi, path, url, frames = paused
     assert data(client.get(path))["runs"][0]["status"] == "clarifying"
@@ -92,8 +105,24 @@ def test_plan_before_resume_and_idempotent_delivery(paused):
     assert resolve("main", 0).status_code == 409
     two = events(resolve("main", 1))
     assert two[-1]["revision"] == 2 and "主飞" in two[-1]["summary"]
-    assert client.post(url + "/continue", json=dict(expected_revision=1)).status_code == 409
-    assert len(pi.requests) == 1
+
+    @settings(max_examples=6, deadline=None)
+    @given(st.sampled_from([0, 1]) | st.integers(3, 2**31))
+    @example(1)
+    def stale(rev):
+        assert client.post(url + "/continue", json=dict(expected_revision=rev)).status_code == 409
+        assert events(resolve("main", 2)) == two
+        assert len(pi.requests) == 1
+
+    stale()
+    if pi.requests[0].skills:
+        from test_chat_context import SKILLS
+
+        skill = SKILLS + "/" + pi.requests[0].skills[0]["skill_id"]
+        data(client.patch(skill, json=dict(enabled=False)))
+        assert client.post(url + "/continue", json=dict(expected_revision=2)).status_code == 404
+        assert len(pi.requests) == 1
+        data(client.patch(skill, json=dict(enabled=True)))
     response = client.post(url + "/continue", json=dict(expected_revision=2))
     assert "run.completed" in response.text and "sql.validated" not in response.text
     assert events(response) == events(
@@ -104,6 +133,8 @@ def test_plan_before_resume_and_idempotent_delivery(paused):
     assert [e["data"] for e in row["events"]] == events(response)
     assert events(response)[: len(frames)] == frames
     assert len(pi.requests) == 2 and pi.requests[0].model_token != pi.requests[1].model_token
+    assert pi.requests[0].attachments == pi.requests[1].attachments
+    assert pi.requests[0].skills == pi.requests[1].skills
 
 
 def test_cannot_resume_cancelled_or_wrong_scope(paused):
@@ -225,9 +256,11 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
     )
 
 
-def test_expiry_frees_slot_and_abandoned_plan_cannot_restart(paused):
+@pytest.mark.parametrize("delay", [0, 1])
+def test_expiry_frees_slot_and_abandoned_plan_cannot_restart(paused, monkeypatch, delay):
     from datetime import timedelta
 
+    from semantica_agent.modules.chat import clarifications, journal
     from semantica_agent.modules.chat.models import ChatRun
     from semantica_agent.modules.iam.usecases import _utc_now
 
@@ -235,8 +268,11 @@ def test_expiry_frees_slot_and_abandoned_plan_cannot_restart(paused):
     events(
         client.post(url + "/resolve", json=dict(expected_revision=0, selected_option_key="main"))
     )
+    now = _utc_now()
+    for module in (clarifications, journal):
+        monkeypatch.setattr(module, "_utc_now", lambda: now)
     with create_session_factory(client.app.state.engine).begin() as db:
-        db.get(ChatRun, frames[0]["run_id"]).expires_at = _utc_now() - timedelta(seconds=1)
+        db.get(ChatRun, frames[0]["run_id"]).expires_at = now - timedelta(seconds=delay)
     assert client.post(url + "/continue", json=dict(expected_revision=1)).status_code == 409
     assert data(client.get(path))["runs"][0]["status"] == "failed"
     assert len(pi.requests) == 1

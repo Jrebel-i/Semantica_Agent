@@ -190,10 +190,8 @@ def validate_zone_c_path(raw_path: str) -> str:
             rf"[a-zA-Z][a-zA-Z0-9_]*\.{SUFFIXES[directory]}\.yaml", name
         ):
             return raw_path
-    raise AppError(
-        status_code=422,
-        code="SEMANTIC_INVALID_PATH",
-        message=f"只支持原生本体、语义模型、独立映射或专题路径: {raw_path}",
+    raise AppError.invalid(
+        "SEMANTIC_INVALID_PATH", f"只支持原生本体、语义模型、独立映射或专题路径: {raw_path}"
     )
 
 

@@ -90,17 +90,26 @@ def _document_impact(old, new, edges, nodes, affected, disabled):
     for term, mentions in terms.items():
         if not term:
             raise ValueError("Invalid document term")
-        changed = [m for m in mentions if m["doc_id"] in docs]
+        # An empty field on either side matches every value. Index wildcard
+        # lookups (None) separately from empty fields in changed mentions ("").
+        changed = {
+            (domain, scope)
+            for m in mentions
+            if m["doc_id"] in docs
+            for domain in (m["business_domain"] or "", None)
+            for scope in (m["applicable_scope"] or "", None)
+        }
         if not changed:
             continue
         roots.update(names.get(term, ()))
         for item in mentions:
-            if any(
-                all(
-                    not m[k] or not item[k] or m[k] == item[k]
-                    for k in ("business_domain", "applicable_scope")
-                )
-                for m in changed
+            domain = item["business_domain"] or None
+            scope = item["applicable_scope"] or None
+            if (
+                (domain, scope) in changed
+                or ("", scope) in changed
+                or (domain, "") in changed
+                or ("", "") in changed
             ):
                 roots.add(item["mention_id"])
     related = _walk(edges, roots)

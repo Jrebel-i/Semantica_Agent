@@ -1,5 +1,5 @@
 import pytest
-from test_chat_runs import BODY, setup
+from test_chat_runs import BODY, data, setup
 from test_chat_runs import chat as chat
 from test_project_mcp import account, call, initialize, rpc
 
@@ -74,10 +74,20 @@ def test_online_grant_bound_to_live_turn_release_and_session(chat):
     assert saved["gap"]["structuredContent"]["gap_id"] in reply.text
     assert "gap.reported" in reply.text and "run.completed" in reply.text
     assert "sql.validated" not in reply.text and "message.delta" not in reply.text
-    assert client.post(path + "/messages", json=BODY).text == reply.text
+    for _ in range(3):
+        assert client.post(path + "/messages", json=BODY).text == reply.text
+        (run,) = data(client.get(path))["runs"]
+        events = [frame["event"] for frame in run["events"]]
+        assert events.count("gap.reported") == events.count("run.completed") == 1
+        assert events[-2:] == ["gap.reported", "run.completed"]
     assert not saved["read"]["isError"]
     assert "PROJECT_NO_WAREHOUSE_ZONE" in str(saved["physical"])
-    assert rpc(client, saved["web"], "ping", url=URL).status_code == 401
+    for method, params in [
+        ("ping", None),
+        ("tools/list", None),
+        *(("tools/call", dict(name=t["name"])) for t in tools["tools"]),
+    ]:
+        assert rpc(client, saved["web"], method, params, url=URL).status_code == 401
 
 
 @pytest.mark.parametrize(
@@ -88,13 +98,12 @@ def test_stop_rejects_inflight_tool_response(chat, monkeypatch, outcome):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from test_chat_runs import data
     from test_feedback import GAP
 
     from semantica_agent.modules.mcp import evidence, router
 
     client, pi, path = setup(chat)
-    ready, release = Event(), Event()
+    ready, release, finished = Event(), Event(), Event()
     saved = {}
     search = evidence.search
     call_tool = router.call_tool
@@ -133,9 +142,12 @@ def test_stop_rejects_inflight_tool_response(chat, monkeypatch, outcome):
         if outcome in followups:
             assert not call(client, saved["live"], url=URL, query=BODY["content"])["isError"]
             params = dict(name=outcome, arguments=followups[outcome])
-        saved["late"] = rpc(client, saved["live"], "tools/call", params, url=URL)
-        yield {"type": "text", "text": "迟到回复"}
-        yield {"type": "completed"}
+        try:
+            saved["late"] = rpc(client, saved["live"], "tools/call", params, url=URL)
+            yield {"type": "text", "text": "迟到回复"}
+            yield {"type": "completed"}
+        finally:
+            finished.set()
 
     monkeypatch.setattr(router, "call_tool", pause_followup)
     monkeypatch.setattr(evidence, "search", delayed)
@@ -146,9 +158,13 @@ def test_stop_rejects_inflight_tool_response(chat, monkeypatch, outcome):
             assert ready.wait(12)
             stopped = data(client.post(path + "/stop", json={"run_id": saved["id"]}))
             assert stopped["status"] == "cancelled"
+            # Cancellation can close the event stream before the independent runner returns.
+            response = pending.result(timeout=15)
+            assert response.is_success and "迟到回复" not in response.text
         finally:
             release.set()
-        assert "迟到回复" not in pending.result(timeout=15).text
+    assert finished.wait(15)
     assert saved["late"].status_code == 401
+    assert data(client.get(path))["runs"] == [stopped]
     assert rpc(client, saved["live"], "ping", url=URL).status_code == 401
     assert saved["id"] in pi.cancelled

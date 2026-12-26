@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import and_, select
 
-from semantica_agent.db.engine import create_session_factory, get_sqlite_file_path
+from semantica_agent.db.engine import database_session, get_sqlite_file_path
 from semantica_agent.modules.credentials.crypto import decrypt_secret
 from semantica_agent.modules.credentials.models import Credential
 
@@ -117,7 +117,7 @@ def _deliver(state, spans):
     path = get_sqlite_file_path(state.settings.database_url)
     if path and not path.is_file():
         raise OSError
-    with create_session_factory(state.engine)() as db:
+    with database_session(state.engine) as db:
         pair = db.execute(stmt).one_or_none()
     if not pair:
         return None

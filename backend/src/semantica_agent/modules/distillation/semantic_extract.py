@@ -12,21 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlglot import exp
 
 from semantica_agent.modules.documents.review import (
-    is_clean_overview_boilerplate,
-    is_clean_variant_boilerplate,
     is_source_note,
 )
 from semantica_agent.modules.documents.statements import (
     NARRATIVE_TYPES,
     QUALIFIERS,
     STATEMENT_ROLES,
-    is_clean_field_source_row,
-    is_clean_navigation_preview_row,
-    is_clean_table_source_line,
     is_metric_title_scope,
-    is_observed_distribution_header,
-    is_observed_distribution_rows,
-    is_verified_provenance_text,
     mask_special_metric_subject,
     narrative_restricted,
     restricted,
@@ -42,6 +34,7 @@ from .evidence_identity import (
     equivalent_formula_surfaces,
     evidence_fingerprint,
     semantic_fingerprint,
+    verified_background_reason,
 )
 from .formula_syntax import (
     continues_aggregate_sql,
@@ -416,32 +409,54 @@ def matching_ids(mentions, rule):
     ]
 
 
+def _independent_rules(choices):
+    """Match each mention to a different rule, allowing earlier matches to move."""
+    owners = {}
+
+    def assign(start):
+        queue = [start]
+        via = {}
+        for mention in queue:
+            for key in choices[mention]:
+                if key not in owners:
+                    # Flip the alternating path ending at this unused rule.
+                    while mention != start:
+                        owners[key] = mention
+                        mention, key = via[mention]
+                    owners[key] = start
+                    return True
+                other = owners[key]
+                if other not in via:
+                    via[other] = mention, key
+                    queue.append(other)
+        return False
+
+    return all(assign(mid) for mid in choices)
+
+
 def _context(mentions, rules):
-    if not mentions or any(not m.get("mention_id") for m in mentions):
+    ids = [m.get("mention_id") for m in mentions]
+    if not ids or not all(ids) or len(set(ids)) != len(ids):
         return False
-    mention_ids = [m["mention_id"] for m in mentions]
-    if len(set(mention_ids)) != len(mention_ids):
-        return False
-    if any(not matching_ids(mentions, r) for r in rules):
-        return False
-    # One physical anchor may carry multiple mentions. Never collapse distinct
-    # mention_ids into a single rule before verifying independent coverage.
-    unique = {semantic_fingerprint(r): r for r in rules}
-    if len(unique) < len(mentions):
-        return False
-    required = {}
-    for m in mentions:
+    if len(ids) == 1:
+        # A legacy untyped mention may support extra clauses alongside its own kind.
+        m = mentions[0]
         kind = statement_type(m) or _ROLE.get(m.get("mention_role"))
-        compatible = frozenset(
-            key
-            for key, r in unique.items()
-            if _aligned(m, r) and (not kind or r.statement_type == kind)
+        return any(not kind or r.statement_type == kind for r in rules) and all(
+            matching_ids(mentions, r) for r in rules
         )
-        statements = required.setdefault(compatible, set())
-        statements.add(m["mention_id"])
-        if len(statements) > len(compatible):
+
+    unique = {semantic_fingerprint(r): r for r in rules}
+    if len(unique) < len(ids):
+        return False
+    choices = {mid: [] for mid in ids}
+    for key, rule in unique.items():
+        matches = matching_ids(mentions, rule)
+        if not matches:
             return False
-    return True
+        for mid in matches:
+            choices[mid].append(key)
+    return _independent_rules(choices)
 
 
 def _literal(value, text):
@@ -1756,56 +1771,28 @@ def canonical_rule_for_agreement(source: dict, rule: Statement) -> Statement | N
     if canonical.formula and looks_like_aggregate(canonical.formula):
         if not _formula(canonical, source, clauses):
             return None
-        surfaces = {
-            _assignment_surface(canonical, c) for c in clauses if _assignment_surface(canonical, c)
-        }
+        surfaces = {surface for c in clauses if (surface := _assignment_surface(canonical, c))}
         if len(surfaces) == 1:
             canonical = canonical.model_copy(update={"formula": surfaces.pop()})
     conditions, exceptions = _canonical_qualifier_values(canonical, cells, source=source)
     return canonical.model_copy(update={"conditions": conditions, "exceptions": exceptions})
 
 
-def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
+def stage2_agreement(source: dict, rule: Statement) -> tuple[str | None, Statement | None]:
+    """Keep the exact canonical rule whose full payload was compared with the verifier."""
     if rule.display_label is not None:
-        return None
+        return None, None
     canonical = canonical_rule_for_agreement(source, rule)
     if canonical is None:
-        return None
-    if isinstance(canonical, Narrative):
-        payload = {
-            field: getattr(canonical, field)
-            for field in (
-                "target",
-                "display_label",
-                "business_domain",
-                "applicable_scope",
-                "statement_type",
-                "assertion",
-                "metric_names",
-            )
-        }
-    else:
-        payload = {
-            field: getattr(canonical, field)
-            for field in (
-                "target",
-                "display_label",
-                "business_domain",
-                "object",
-                "applicable_scope",
-                "effective_from",
-                "effective_to",
-                "statement_type",
-                "assertion",
-                "formula",
-                "unit",
-                "precision",
-                "grain",
-                "conditions",
-                "exceptions",
-            )
-        }
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return None, None
+    key = json.dumps(
+        canonical.model_dump(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return key, canonical
+
+
+def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
+    return stage2_agreement(source, rule)[0]
 
 
 def _grounded(target, source, claim):
@@ -1834,45 +1821,13 @@ def _grounded(target, source, claim):
                 (
                     rule.statement_type == "skip"
                     and (
-                        (
-                            source.get("source_kind") == "NAVIGATION_PREVIEW"
-                            and is_clean_navigation_preview_row(text, source.get("table_header"))
-                        )
-                        or (
-                            source.get("source_kind") == "PROVENANCE"
-                            and is_verified_provenance_text(text)
-                        )
-                        or (
-                            source.get("source_kind") == "OBSERVED_DISTRIBUTION"
-                            and (
-                                is_observed_distribution_rows(text, source.get("table_header"))
-                                or (
-                                    is_observed_distribution_header(text)
-                                    and source.get("table_header") == text
-                                )
-                            )
-                        )
-                        or (
-                            source.get("source_kind") == "FIELD_SOURCE"
-                            and (
-                                is_clean_field_source_row(text, source.get("table_header"))
-                                or is_clean_table_source_line(text, source.get("section_title"))
-                            )
-                        )
-                        or (
-                            source.get("source_kind") == "OVERVIEW_BOILERPLATE"
-                            and is_clean_overview_boilerplate(
-                                [{"text": line} for line in text.splitlines()], text
-                            )
-                        )
-                        or (
-                            source.get("source_kind") == "VARIANT_BOILERPLATE"
-                            and is_clean_variant_boilerplate(
-                                [{"text": text}],
-                                text,
-                                next_line=source.get("next_line"),
-                                variant_title=source.get("variant_title"),
-                            )
+                        verified_background_reason(
+                            source.get("source_kind"),
+                            text,
+                            table_header=source.get("table_header"),
+                            section_title=source.get("section_title"),
+                            next_line=source.get("next_line"),
+                            variant_title=source.get("variant_title"),
                         )
                         or is_source_note([{"text": text}], text)
                     )

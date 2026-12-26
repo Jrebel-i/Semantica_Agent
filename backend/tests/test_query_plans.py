@@ -1,10 +1,14 @@
 """Run S09 at the authenticated MCP entry and the server-owned message boundary."""
 
+from itertools import product
+
 import pytest
-from native_query_helpers import choose_cli
+from native_query_helpers import choose_cli, pair_message
+from test_eval_queries import card as card
+from test_eval_queries import pair as pair
 from test_join_proofs import report
 from test_native_scoped_metrics import PAIR_SQL as SQL
-from test_native_scoped_metrics import approved_pair
+from test_native_scoped_metrics import TOTAL, approved_pair
 from test_project_mcp import account, call
 from test_zone_b_publication import warehouse as warehouse
 
@@ -13,12 +17,80 @@ from semantica_agent.core.errors import AppError
 CHECKS = {"syntax_readonly", "catalog_schema", "partition_filter"}
 
 
+def test_evaluation_slots_require_the_original_turn_and_stay_out_of_web_history(pair, monkeypatch):
+    """#68. Both plans belong to one isolated question at one release."""
+    from semantica_agent.modules.evaluation import run_queries
+    from semantica_agent.modules.query import execution, plans
+
+    client, factory, run, gold = pair
+    state = client.app.state
+    run_queries.prepare(state, run, gold)
+    slots = (plans.web_slot(run.session_id, run.message_id), plans.gold_slot(run.run_id))
+    with factory() as db:
+        for slot in slots:
+            plan = db.get(plans.QueryPlan, slot)
+            db.expunge(plan)
+            assert execution.require_evaluation(db, state.settings, plan).run_id == run.run_id
+            with pytest.raises(AppError) as denied:
+                execution._owned_plan(db, run.user_id, slot, run.project_id)
+            assert denied.value.status_code == 404
+            for field in (
+                "slot",
+                "user_id",
+                "project_id",
+                "message_id",
+                "chat_session",
+                "release_id",
+                "mcp_session",
+            ):
+                with monkeypatch.context() as patch:
+                    patch.setattr(plan, field, "other")
+                    with pytest.raises(AppError) as error:
+                        execution.require_evaluation(db, state.settings, plan)
+                    assert error.value.code == "QUERY_PLAN_STALE"
+
+
 def approved_cli(warehouse):
-    client = warehouse[0]
     approved_pair(warehouse)
+    return _choose(warehouse[0])
+
+
+def _choose(client):
     token, _ = account(client, project="proj_dw")
     h = choose_cli(client, token)
     return lambda name, **args: call(client, h, name, url="/mcp/proj_dw", **args)
+
+
+def test_join_proof_and_invalidation_agree_at_all_three_query_boundaries(warehouse):
+    """#50, #105, #121. Moving an equality is fine, dropping or duplicating it is not."""
+    from semantica_agent.modules.query.plans import QueryPlan
+    from semantica_agent.modules.query.validation import validate
+
+    client, _, factory, _ = warehouse
+    manifest = approved_pair(warehouse)[0]().manifest
+    ask = _choose(client)
+    url = pair_message(client) + "/revalidate-sql"
+    on = "a.order_no=b.order_no"
+    predicates = (on, "b.order_no=a.order_no", f"{on} AND {on}", "a.v=b.v", "1=1")
+    for dialect, predicate in product(("Doris", "Presto"), predicates):
+        args = dict(sql=SQL.replace(on, predicate), dialect=dialect)
+        expected = predicate in predicates[:2]
+        business, _ = validate(manifest, **args, selected_refs={TOTAL})
+        mcp = ask("validate_sql", **args)["structuredContent"]
+        web = client.post(url, json=args)
+        assert business["valid"] == mcp["valid"] == web.is_success == expected
+        if expected:
+            rest = web.json()["data"]
+            assert business["normalized_sql"] == mcp["normalized_sql"] == rest["normalized_sql"]
+            for response in (rest, mcp):
+                assert response["plan_summary"]["target_refs"] == [TOTAL]
+                assert (
+                    response["plan_summary"]["dependency_digest"] == business["dependency_digest"]
+                )
+        else:
+            assert web.status_code == 422 and "plan_summary" not in mcp
+            with factory() as db:
+                assert [p.validation for p in db.query(QueryPlan)] == [None, None]
 
 
 def test_cli_revalidates_same_release_and_revocation_without_personal_key(warehouse):
@@ -59,7 +131,6 @@ def test_cli_revalidates_same_release_and_revocation_without_personal_key(wareho
 
 
 def test_public_summary_filters_future_fields_across_web_cli_and_replay(warehouse, monkeypatch):
-    from native_query_helpers import pair_message
     from test_chat_sessions import data
     from test_cli_execution import PID, PLANS
 
@@ -97,27 +168,37 @@ def test_public_summary_filters_future_fields_across_web_cli_and_replay(warehous
         assert set(summary) == set(PlanSummary.model_fields)
         assert "internal-canary" not in str(summary) and "manifest" not in summary
         assert len(summary["origin_digest"]) == 64 and summary["physical_scope"] is None
-    nested = public_summary(
-        dict(sse, physical_scope=dict(table="t", columns=["c"], private="internal-canary"))
-    )
-    assert nested["physical_scope"] == dict(table="t", columns=["c"])
+    # #128, #129. Web sends one table, CLI sends a list, including singletons.
+    scopes = [dict(table=t, columns=["c"], private="internal-canary") for t in ("t", "u")]
+    for raw in (scopes[0], scopes[:1], scopes, scopes[::-1]):
+        public = public_summary(dict(sse, physical_scope=raw))["physical_scope"]
+        expected = raw if isinstance(raw, list) else [raw]
+        assert isinstance(public, list) == isinstance(raw, list)
+        assert (public if isinstance(public, list) else [public]) == [
+            dict(table=s["table"], columns=s["columns"]) for s in expected
+        ]
+        assert all("private" in scope for scope in scopes)
     assert data(client.get(PLANS + PID))["items"] == []  # read-only SA
 
 
 def test_missing_web_origin_never_issues_summary(warehouse):
-    from native_query_helpers import pair_message
-
     from semantica_agent.modules.chat.models import ChatRun
     from semantica_agent.modules.query.plans import QueryPlan, evaluate
+    from semantica_agent.modules.query.targets import purpose
 
     client, _, factory, _ = warehouse
     approved_pair(warehouse)
     base = pair_message(client)
     with factory.begin() as db:
-        db.delete(db.query(ChatRun).one())
-    with factory() as db:
         plan = db.query(QueryPlan).one()
         db.expunge(plan)
+        assert purpose(db, plan)["target_refs"] == [TOTAL]
+        for field in ("user_id", "project_id", "chat_session", "message_id", "release_id"):
+            old = getattr(plan, field)
+            setattr(plan, field, "different")
+            assert purpose(db, plan) is None
+            setattr(plan, field, old)
+        db.delete(db.query(ChatRun).one())
     checked = evaluate(client.app.state, plan, SQL, "Doris")
     assert not checked["valid"] and "plan_summary" not in checked
     denied = client.post(base + "/revalidate-sql", json=dict(sql=SQL, dialect="Doris"))
@@ -127,8 +208,6 @@ def test_missing_web_origin_never_issues_summary(warehouse):
 
 
 def test_loss_of_original_run_during_web_revalidation(warehouse, monkeypatch):
-    from native_query_helpers import pair_message
-
     from semantica_agent.modules.chat.models import ChatRun
     from semantica_agent.modules.query import web
 
@@ -152,8 +231,6 @@ def test_loss_of_original_run_during_web_revalidation(warehouse, monkeypatch):
 
 
 def test_web_revalidation_invalidates_plan_before_replacing_it(warehouse, monkeypatch):
-    from native_query_helpers import pair_message
-
     from semantica_agent.modules.iam.usecases import resolve_authenticated_session
     from semantica_agent.modules.query.plans import QueryPlan, recheck
 

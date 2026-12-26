@@ -4,6 +4,8 @@ import re
 import time
 from collections import deque
 from contextlib import closing, nullcontext, suppress
+from string import ascii_letters, digits
+from threading import Thread
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -14,11 +16,61 @@ from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.plans import evaluate, message_plan, require_active
 
 from . import choices, clarifications, grants
+from .attachments import turn_metadata
 from .journal import append, find
 from .models import ChatRun, ChatSession
 
 MAPPING_UNAVAILABLE = "EVAL_MAPPING_UNAVAILABLE"
 JOIN_FANOUT = "EVAL_JOIN_FANOUT"
+
+_SQL = "select with insert update delete drop alter create merge truncate".split()
+_LOOKBACK = max(map(len, _SQL)) + 1  # Includes the character before a split keyword.
+_UNVERIFIED = re.compile(rf"(?i)(?<![a-z0-9_])(?:{'|'.join(_SQL)})(?![a-z0-9_])|```")
+# Include the four non-ASCII letters that also match [a-z] with re.IGNORECASE.
+_WORD = ascii_letters + digits + "_`İıſK"
+
+
+class _AnswerText:
+    """Buffer unfinished words but scan only new input and its left boundary."""
+
+    def __init__(self):
+        self.length = 0
+        self.parts = []
+        self.tail = ""
+
+    def add(self, text):
+        if not isinstance(text, str) or self.length + len(text) > 65536:
+            raise ValueError
+        if not text:
+            return ""
+        self.length += len(text)
+        scan = self.tail + text
+        match = _UNVERIFIED.search(scan)
+        if match and (match.end() < len(scan) or scan.endswith("```")):
+            raise ValueError
+        # A cropped word cannot start a new match. Keep the preceding character for
+        # every keyword that could still be completed by the next delimiter.
+        after_newline = self.tail.endswith("\n")
+        self.tail = "_" + scan[-_LOOKBACK:] if len(scan) > _LOOKBACK else scan
+        # The journal historically held a trailing word even when followed by
+        # a single final newline (the $ anchor). Preserve that event boundary.
+        if text[-1] == "\n" and len(scan) > 1 and scan[-2] in _WORD:
+            complete = text[:-1].rstrip(_WORD)
+        else:
+            complete = text.rstrip(_WORD)
+        # A keyword at the current edge might continue into a safe identifier.
+        # Keep the entire pending event private until that ambiguity is resolved.
+        if match or (not complete and not after_newline):
+            self.parts.append(text)
+            return ""
+        delta = "".join(self.parts) + complete
+        self.parts = [text[len(complete) :]]
+        return delta
+
+    def finish(self):
+        if _UNVERIFIED.search(self.tail):
+            raise ValueError
+        return "".join(self.parts)
 
 
 def _related(node, links, nodes, ranked, question):
@@ -220,6 +272,24 @@ def cancel_runtime(state, rid):
             state.chat_sandbox.cancel(rid)
 
 
+def launch(request, req, kind):
+    """Run independently of the subscriber. A disconnected loop can miss the notification."""
+    app = request.app.state
+    observation = request.state.observation
+    completion = request.state.chat_completion = SimpleNamespace(finished=False, wake=None)
+
+    def run():
+        try:
+            produce(app, req, kind, observation)
+        finally:
+            completion.finished = True
+            if completion.wake:
+                with suppress(RuntimeError):
+                    completion.wake()
+
+    Thread(target=run, daemon=True).start()
+
+
 def produce(state, req, kind, trace=None):
     if trace:
         trace.bind("web", req.session_id)
@@ -256,16 +326,7 @@ def produce(state, req, kind, trace=None):
                     pod_status="ready",
                     release_id=req.release_id,
                     backend=req.backend,
-                    attachments=[
-                        {
-                            k: item[k]
-                            for k in ("attachment_id", "filename", "media_type", "size_bytes")
-                        }
-                        for item in req.attachments
-                    ],
-                    skills=[
-                        {k: item[k] for k in ("skill_id", "name", "version")} for item in req.skills
-                    ],
+                    **turn_metadata(req.attachments, req.skills),
                 )
             if next(stream)["type"] != "search":
                 raise ValueError
@@ -366,32 +427,20 @@ def produce(state, req, kind, trace=None):
             if shared_summary:
                 context["shared_summary"] = shared_summary
             frame = stream.send(context)
-            pending = ""
-            length = 0
+            answer = _AnswerText()
             has_plan = False
             while True:
+                if frame["type"] != "text":
+                    pending = answer.finish()
                 if frame["type"] == "text":
-                    text = frame["text"]
-                    length += len(text)
-                    if not isinstance(text, str) or length > 65536:
-                        raise ValueError
-                    pending += text
-                    # Hold trailing Latin tokens across chunks, including a split SELECT.
-                    if re.search(
-                        r"(?i)(?<![a-z0-9_])(?:select|with|insert|update|delete|drop|alter|create|merge|truncate)(?![a-z0-9_])|```",
-                        pending,
-                    ):
-                        raise ValueError
-                    suffix = re.search(r"[a-zA-Z0-9_`]+$", pending)
-                    end = suffix.start() if suffix else len(pending)
-                    if end:
-                        emit("message.delta", delta=pending[:end])
-                        pending = pending[end:]
+                    delta = answer.add(frame["text"])
+                    if delta:
+                        emit("message.delta", delta=delta)
                 elif frame["type"] == "sql" and decision.execution_notice:
                     # Discard unsolicited SQL. Preserve only the authorized definition.
                     if pending:
                         emit("message.delta", delta=pending)
-                    if not length:
+                    if not answer.length:
                         for hit in result["c_zone_hits"]:
                             emit("message.delta", delta=hit["description"])
                     emit("run.completed", execution_restricted=True)
@@ -418,7 +467,7 @@ def produce(state, req, kind, trace=None):
                             # failure, missing JOIN proof or an earlier partial answer.
                             if (
                                 is_evaluation
-                                and not length
+                                and not answer.length
                                 and checked["errors"]
                                 in (
                                     ["fanout_grain_check · 右侧度量可能重复，请按公共键预聚合"],
@@ -456,7 +505,7 @@ def produce(state, req, kind, trace=None):
                             plan_summary=checked["plan_summary"],
                         )
                     has_plan = True
-                elif frame["type"] == "completed" and (length or has_plan):
+                elif frame["type"] == "completed" and (answer.length or has_plan):
                     if pending:
                         emit("message.delta", delta=pending)
                     with factory.begin() as db:

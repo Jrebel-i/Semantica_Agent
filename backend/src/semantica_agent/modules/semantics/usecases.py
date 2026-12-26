@@ -5,31 +5,33 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
-from math import ceil
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, case, delete, select
+from sqlalchemy.orm import Session
 
-from semantica_agent.core.envelope import PaginatedData
+from semantica_agent.core.envelope import PaginatedData, page_count, project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import database_session, read_snapshot
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
-    _record_audit,
     _utc_now,
+    record_actor_audit,
 )
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.projects.usecases import (
+    require_knowledge_project as _require_zone_c_project,
+)
 from semantica_agent.modules.semantics.batch_validator import (
     MANIFEST_ALGORITHM_VERSION,
-    BaselineFileRecord,
     BatchFileChangeInput,
     validate_zone_c_batch_overlay,
 )
@@ -46,13 +48,21 @@ from semantica_agent.modules.semantics.models import (
     ZoneCFile,
 )
 from semantica_agent.modules.semantics.validator import (
+    ValidationOutcome,
     render_canonical_yaml,
     require_writable_zone_c_path,
     validate_zone_c_document,
     validate_zone_c_path,
 )
 
-from .mapping_types import build_assets
+from .baselines import (
+    base_c_commit,
+    current_files,
+    load_baseline_file_records,
+    load_documents,
+    parse_file,
+)
+from .mapping_types import MappingAsset, build_assets
 from .promotions import pending_history
 from .validator import load_zone_c
 
@@ -75,10 +85,7 @@ class ValidateZoneCInput(BaseModel):
     yaml_content: str | None = None
     structured_doc: dict[str, Any] | None = None
 
-    @field_validator("file_path", mode="before")
-    @classmethod
-    def _strip_path(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _strip_path = field_validator("file_path", mode="before")(strip_text)
 
 
 class ValidateZoneCData(BaseModel):
@@ -295,10 +302,7 @@ class CreateZoneCDraftInput(BaseModel):
     structured_doc: dict[str, Any] | None = None
     commit_message: str | None = Field(default=None, max_length=240)
 
-    @field_validator("file_path", mode="before")
-    @classmethod
-    def _strip_path(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _strip_path = field_validator("file_path", mode="before")(strip_text)
 
 
 class PutZoneCFileInput(BaseModel):
@@ -308,12 +312,9 @@ class PutZoneCFileInput(BaseModel):
     yaml_content: str = Field(min_length=1)
     commit_message: str = Field(min_length=1, max_length=240)
     proposal_id: str | None = Field(default=None, max_length=64)
-    revision: int | None = Field(default=None, ge=1)
+    revision: int | None = Field(default=None, ge=1, strict=True)
 
-    @field_validator("file_path", "commit_message", mode="before")
-    @classmethod
-    def _strip_strings(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _strip_strings = field_validator("file_path", "commit_message", mode="before")(strip_text)
 
 
 class ZoneCCommitData(BaseModel):
@@ -334,26 +335,22 @@ class CommitApprovedRevisionInput(BaseModel):
     """Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits."""
 
     proposal_id: str = Field(min_length=1, max_length=64)
-    revision: int = Field(ge=1)
+    revision: int = Field(ge=1, strict=True)
     expected_manifest_sha256: str | None = Field(default=None, max_length=64)
     commit_message: str | None = Field(default=None, max_length=240)
 
-    @field_validator("proposal_id", "commit_message", mode="before")
-    @classmethod
-    def _strip_optional_text(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _strip_optional_text = field_validator("proposal_id", "commit_message", mode="before")(
+        strip_text
+    )
 
 
 class ReconcileZoneCCommitInput(BaseModel):
     """Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits/reconcile."""
 
     proposal_id: str = Field(min_length=1, max_length=64)
-    revision: int = Field(ge=1)
+    revision: int = Field(ge=1, strict=True)
 
-    @field_validator("proposal_id", mode="before")
-    @classmethod
-    def _strip_proposal_id(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _strip_proposal_id = field_validator("proposal_id", mode="before")(strip_text)
 
 
 class ZoneCCommitRunDetail(BaseModel):
@@ -456,91 +453,101 @@ class ValidateZoneCBatchData(BaseModel):
     files_summary: list[BatchFileSummaryModel] = Field(default_factory=list)
 
 
-def _require_zone_c_project(session, project_id: str, *, require_writable: bool) -> Project:  # type: ignore[no-untyped-def]
-    project = session.get(Project, project_id)
-    if project is None:
-        raise AppError(
-            status_code=404,
-            code="NOT_FOUND",
-            message=f"Project '{project_id}' not found",
+def _validate_file(
+    session: Session,
+    project: Project,
+    path: str,
+    yaml_content: str | None,
+    structured_doc: dict | None = None,
+    *,
+    require_valid: bool = False,
+) -> ValidationOutcome:
+    rows = session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project.project_id))
+    result = validate_zone_c_document(
+        pending_history=lambda refs: pending_history(session, project.project_id, refs),
+        file_path=path,
+        yaml_content=yaml_content,
+        structured_doc=structured_doc,
+        project_type=project.project_type,
+        peer_docs=load_documents(rows),
+    )
+    if require_valid and (
+        not result.valid
+        or result.normalized_yaml is None
+        or result.layer is None
+        or result.template_version is None
+    ):
+        issue = result.issues[0] if result.issues else None
+        raise AppError.invalid(
+            issue.code if issue else "SEMANTIC_SCHEMA_VIOLATION",
+            issue.message if issue else "Validation failed",
+            data={"issues": [i.to_dict() for i in result.issues]},
         )
-    if require_writable:
-        if project.status == "archived":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_ARCHIVED_READ_ONLY",
-                message=f"Project '{project_id}' is archived and read-only",
-            )
-        if project.status != "active":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_NOT_ACTIVE",
-                message=f"Project '{project_id}' is not active",
-            )
-    return project
+    return result
 
 
-def _load_peer_docs(session, project_id: str) -> dict[str, dict[str, Any]]:  # type: ignore[no-untyped-def]
-    rows = session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
-    return {row.file_path: load_zone_c(row.file_path, row.yaml_content) for row in rows}
+def _validation_data(result: ValidationOutcome) -> ValidateZoneCData:
+    return project_row(ValidateZoneCData, result, issues=[i.to_dict() for i in result.issues])
 
 
-def _build_folder_tree(files: list[ZoneCFile]) -> list[ZoneCFolderNode]:
-    folder_counts: dict[str, int] = {}
+def _build_folder_tree(files) -> list[ZoneCFolderNode]:
+    counts: dict[str, int] = {}
     for row in files:
-        parts = row.file_path.split("/")
-        for depth in range(1, len(parts)):
-            f_path = "/".join(parts[:depth])
-            folder_counts[f_path] = folder_counts.get(f_path, 0) + 1
+        path = row.file_path
+        while "/" in path:
+            path = path.rsplit("/", 1)[0]
+            counts[path] = counts.get(path, 0) + 1
 
-    nodes: dict[str, ZoneCFolderNode] = {}
-    for path in sorted(folder_counts.keys()):
-        nodes[path] = ZoneCFolderNode(
-            path=path,
-            name=path.rsplit("/", 1)[-1],
-            file_count=folder_counts[path],
-            children=[],
-        )
-
-    roots: list[ZoneCFolderNode] = []
-    for path in sorted(nodes.keys()):
-        if "/" in path:
-            parent_path = path.rsplit("/", 1)[0]
-            if parent_path in nodes:
-                nodes[parent_path].children.append(nodes[path])
-                continue
-        roots.append(nodes[path])
+    roots = []
+    nodes = {}
+    # Each parent is a proper prefix, so it always precedes the child in lexical order.
+    for path, count in sorted(counts.items()):
+        parent, slash, name = path.rpartition("/")
+        node = ZoneCFolderNode(path=path, name=name, file_count=count)
+        nodes[path] = node
+        siblings = nodes[parent].children if slash else roots
+        siblings.append(node)
     return roots
 
 
+def _catalog_rows(session, project_id, table, model, order, *extra):
+    """Fetch exactly the summary fields plus requested detail, without tracking every row."""
+    fields = [getattr(table, name) for name in model.model_fields if name != "updated_at_utc"]
+    query = (
+        select(*fields, table.updated_at, *extra)
+        .where(table.project_id == project_id)
+        .order_by(order)
+    )
+    return session.connection().execute(query).all()
+
+
+def _summary_page(rows, page, page_size, model, *, status=None):
+    start = (page - 1) * page_size
+    items = []
+    for row in rows[start : start + page_size]:
+        fields = dict(updated_at_utc=_format_utc(row.updated_at))
+        if status:
+            fields["binding_status"] = status(row)
+        items.append(project_row(model, row, **fields))
+    return PaginatedData(
+        items=items,
+        total=len(rows),
+        page=page,
+        page_size=page_size,
+        total_pages=max(1, page_count(len(rows), page_size)),
+    )
+
+
 def _draft_to_summary(row: ZoneCDraft) -> ZoneCDraftSummary:
-    return ZoneCDraftSummary(
-        draft_id=row.draft_id,
-        proposal_id=row.proposal_id,
-        revision=int(row.revision),
-        project_id=row.project_id,
-        file_path=row.file_path,
-        operation=row.operation,
-        layer=row.layer,
-        template_version=int(row.template_version),
-        base_commit=row.base_commit,
-        yaml_content=row.yaml_content,
-        content_sha256=row.content_sha256,
-        diff_text=row.diff_text,
-        status=row.status,
-        source=row.source,
-        commit_message=row.commit_message,
+    return project_row(
+        ZoneCDraftSummary,
+        row,
         created_at_utc=_format_utc(row.created_at),
         updated_at_utc=_format_utc(row.updated_at),
     )
 
 
-def _extract_mapping_artifacts(
-    files: list[ZoneCFile],
-) -> tuple[list[ZoneCDatasetView], list[ZoneCBindingView], list[ZoneCJoinView], set[str]]:
-    assets = build_assets(
-        {f.file_path: load_zone_c(f.file_path, f.yaml_content) for f in files}, include_yaml=False
-    )
+def _mapping_summary(assets: dict[str, MappingAsset]) -> ZoneCMappingSummary:
     datasets = []
     bindings = []
     for item in assets.values():
@@ -567,7 +574,7 @@ def _extract_mapping_artifacts(
                     file_path=item.file_path,
                 )
             )
-    return datasets, bindings, [], {b.concept_ref for b in bindings}
+    return ZoneCMappingSummary(datasets=datasets, bindings=bindings, joins=[])
 
 
 def _entity_sub_type(kind: str, payload: dict[str, Any]) -> str | None:
@@ -581,32 +588,12 @@ def _entity_sub_type(kind: str, payload: dict[str, Any]) -> str | None:
 
 
 def _reindex_project_entities(
-    session,  # type: ignore[no-untyped-def]
-    *,
-    project_id: str,
-    project_type: str,
-    ts: datetime,
+    session: Session, project: Project, by_path: dict[str, ZoneCFile], ts: datetime
 ) -> None:
-    """Re-index all `zone_c_entities` for a project so cross-file binding status stays exact."""
-    files = session.scalars(
-        select(ZoneCFile)
-        .where(ZoneCFile.project_id == project_id)
-        .order_by(ZoneCFile.file_path.asc())
-    ).all()
-
-    by_path = {row.file_path: row for row in files}
-    assets = build_assets(
-        {f.file_path: load_zone_c(f.file_path, f.yaml_content) for f in files}, include_yaml=False
-    )
+    """Rebuild cross-file bindings from the exact committed tree."""
+    assets = build_assets(load_documents(by_path.values()), include_yaml=False)
     bound = {item.payload["concept_ref"] for item in assets.values() if item.kind == "binding"}
-    # Delete existing entities and insert cleanly
-    old_entities = session.scalars(
-        select(ZoneCEntity).where(ZoneCEntity.project_id == project_id)
-    ).all()
-    for ent in old_entities:
-        session.delete(ent)
-    session.flush()
-
+    session.execute(delete(ZoneCEntity).where(ZoneCEntity.project_id == project.project_id))
     for item in assets.values():
         if item.kind == "field":
             continue
@@ -618,7 +605,7 @@ def _reindex_project_entities(
         session.add(
             ZoneCEntity(
                 entity_id=f"ent_{uuid4().hex[:14]}",
-                project_id=project_id,
+                project_id=project.project_id,
                 entity_ref=item.ref,
                 entity_kind=item.kind,
                 sub_type=_entity_sub_type(item.kind, payload),
@@ -627,7 +614,7 @@ def _reindex_project_entities(
                 file_path=row.file_path,
                 layer=row.layer,
                 origin="manual",
-                binding_status=status if project_type == "warehouse" else "not_applicable",
+                binding_status=status if project.project_type == "warehouse" else "not_applicable",
                 payload_json=json.dumps(payload, ensure_ascii=False),
                 commit_sha=row.commit_sha,
                 updated_at=ts,
@@ -644,27 +631,13 @@ def validate_zone_c_payload(
 ) -> ValidateZoneCData:
     """Validate YAML or form payload strictly without side effects."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
-        peer_docs = _load_peer_docs(session, project_id)
-        res = validate_zone_c_document(
-            pending_history=lambda refs: pending_history(session, project_id, refs),
-            file_path=payload.file_path,
-            yaml_content=payload.yaml_content,
-            structured_doc=payload.structured_doc,
-            project_type=project.project_type,
-            peer_docs=peer_docs,
+        return _validation_data(
+            _validate_file(
+                session, project, payload.file_path, payload.yaml_content, payload.structured_doc
+            )
         )
-    return ValidateZoneCData(
-        valid=res.valid,
-        layer=res.layer,
-        template_version=res.template_version,
-        issues=[
-            ValidationIssueModel(path=i.path, code=i.code, message=i.message) for i in res.issues
-        ],
-        normalized_yaml=res.normalized_yaml,
-        structured_doc=res.structured_doc,
-    )
 
 
 def validate_zone_c_batch(
@@ -676,22 +649,11 @@ def validate_zone_c_batch(
 ) -> ValidateZoneCBatchData:
     """Validate a multi-file Zone C change batch against committed or fixed tree baselines."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         project_type = project.project_type
 
-        file_rows = session.scalars(
-            select(ZoneCFile).where(ZoneCFile.project_id == project_id)
-        ).all()
-        baseline_map = {
-            row.file_path: BaselineFileRecord(
-                file_path=row.file_path,
-                yaml_content=row.yaml_content,
-                commit_sha=row.commit_sha,
-                structured_doc=load_zone_c(row.file_path, row.yaml_content),
-            )
-            for row in file_rows
-        }
+        baseline_map = load_baseline_file_records(session, project_id)
         if payload.baseline_files is not None:
             actual = {p: (row.commit_sha, row.yaml_content) for p, row in baseline_map.items()}
             supplied = {f.file_path: (f.commit_sha, f.yaml_content) for f in payload.baseline_files}
@@ -707,60 +669,22 @@ def validate_zone_c_batch(
                         )
                     ],
                 )
-        latest_commit = session.scalar(
-            select(ZoneCCommit)
-            .where(ZoneCCommit.project_id == project_id)
-            .order_by(ZoneCCommit.created_at.desc(), ZoneCCommit.commit_id.desc())
-        )
-        if project.git_head:
-            base_c_commit = project.git_head
-        elif latest_commit is not None:
-            base_c_commit = latest_commit.commit_sha
-        elif baseline_map:
-            base_c_commit = hashlib.sha256(
-                json.dumps(
-                    sorted((k, v.commit_sha or "") for k, v in baseline_map.items()),
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()[:16]
-        else:
-            base_c_commit = "empty_tree"
+        head = base_c_commit(session, project, baseline_map)
 
         res = validate_zone_c_batch_overlay(
             pending_history=lambda refs: pending_history(session, project_id, refs),
             allow_pending_expansions=True,
             baseline_files=baseline_map,
             project_type=project_type,
-            changes=[
-                BatchFileChangeInput(
-                    file_path=item.file_path,
-                    operation=item.operation,
-                    yaml_content=item.yaml_content,
-                    structured_doc=item.structured_doc,
-                )
-                for item in payload.files
-            ],
+            changes=[BatchFileChangeInput(**item.model_dump()) for item in payload.files],
         )
-    return ValidateZoneCBatchData(
-        valid=res.valid,
-        manifest_version=res.manifest_version,
-        manifest_sha256=res.manifest_sha256,
-        base_c_commit=base_c_commit,
-        base_commits=res.base_commits,
-        issues=[BatchIssueModel(**i.to_dict()) for i in res.issues],
-        impact_summary=res.impact_summary,
+    return project_row(
+        ValidateZoneCBatchData,
+        res,
+        base_c_commit=head,
+        issues=[i.to_dict() for i in res.issues],
         files_summary=[
-            BatchFileSummaryModel(
-                file_path=f.file_path,
-                operation=f.operation,
-                layer=f.layer,
-                template_version=f.template_version,
-                base_commit=f.base_commit,
-                content_sha256=f.content_sha256,
-                diff_text=f.diff_text,
-                structured_doc=f.structured_doc,
-                normalized_yaml=f.yaml_content,
-            )
+            project_row(BatchFileSummaryModel, f, normalized_yaml=f.yaml_content)
             for f in res.prepared_files
         ],
     )
@@ -782,100 +706,57 @@ def get_zone_c_files(
     if path:
         validate_zone_c_path(path)
 
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
-        all_files = session.scalars(
-            select(ZoneCFile)
-            .where(ZoneCFile.project_id == project_id)
-            .order_by(ZoneCFile.file_path.asc())
-        ).all()
-        latest_commit = session.scalar(
-            select(ZoneCCommit)
+        bodies = [ZoneCFile.yaml_content] if path else []
+        all_files = _catalog_rows(
+            session, project_id, ZoneCFile, ZoneCFileSummary, ZoneCFile.file_path, *bodies
+        )
+        current_head = project.git_head or session.scalar(
+            select(ZoneCCommit.commit_sha)
             .where(ZoneCCommit.project_id == project_id)
             .order_by(ZoneCCommit.created_at.desc())
+            .limit(1)
         )
         draft_rows = session.scalars(
             select(ZoneCDraft)
             .where(ZoneCDraft.project_id == project_id)
             .order_by(ZoneCDraft.updated_at.desc())
         ).all()
-        peer_docs = _load_peer_docs(session, project_id)
-
-        filtered = list(all_files)
+        filtered = all_files
         if folder:
             prefix = folder.strip().strip("/") + "/"
             filtered = [f for f in filtered if f.file_path.startswith(prefix)]
         if commit_sha:
             filtered = [f for f in filtered if f.commit_sha == commit_sha]
 
-        total = len(filtered)
-        total_pages = max(1, ceil(total / page_size)) if total > 0 else 1
-        start = (page - 1) * page_size
-        page_rows = filtered[start : start + page_size]
-
         selected_detail: ZoneCFileDetail | None = None
         if path:
             target = next((f for f in all_files if f.file_path == path), None)
             if target is None:
-                raise AppError(
-                    status_code=404,
-                    code="SEMANTIC_FILE_NOT_FOUND",
-                    message=f"Zone C file '{path}' not found",
+                raise AppError.not_found(
+                    "SEMANTIC_FILE_NOT_FOUND", f"Zone C file '{path}' not found"
                 )
             val = validate_zone_c_document(
                 file_path=target.file_path,
                 yaml_content=target.yaml_content,
                 project_type=project.project_type,
-                peer_docs=peer_docs,
+                peer_docs=load_documents(all_files),
             )
-            selected_detail = ZoneCFileDetail(
-                file_id=target.file_id,
-                project_id=target.project_id,
-                file_path=target.file_path,
-                layer=target.layer,
-                template_version=int(target.template_version),
-                yaml_content=target.yaml_content,
+            selected_detail = project_row(
+                ZoneCFileDetail,
+                target,
                 structured_doc=val.structured_doc or {},
-                content_sha256=target.content_sha256,
-                commit_sha=target.commit_sha,
-                validation=ValidateZoneCData(
-                    valid=val.valid,
-                    layer=val.layer,
-                    template_version=val.template_version,
-                    issues=[
-                        ValidationIssueModel(path=i.path, code=i.code, message=i.message)
-                        for i in val.issues
-                    ],
-                    normalized_yaml=val.normalized_yaml,
-                    structured_doc=val.structured_doc,
-                ),
+                validation=_validation_data(val),
                 updated_at_utc=_format_utc(target.updated_at),
             )
 
         return ZoneCFilesData(
             project_id=project_id,
             project_type=project.project_type,
-            current_head=project.git_head or (latest_commit.commit_sha if latest_commit else None),
-            folders=_build_folder_tree(list(all_files)),
-            items=PaginatedData(
-                items=[
-                    ZoneCFileSummary(
-                        file_id=r.file_id,
-                        project_id=r.project_id,
-                        file_path=r.file_path,
-                        layer=r.layer,
-                        template_version=int(r.template_version),
-                        content_sha256=r.content_sha256,
-                        commit_sha=r.commit_sha,
-                        updated_at_utc=_format_utc(r.updated_at),
-                    )
-                    for r in page_rows
-                ],
-                total=total,
-                page=page,
-                page_size=page_size,
-                total_pages=total_pages,
-            ),
+            current_head=current_head,
+            folders=_build_folder_tree(all_files),
+            items=_summary_page(filtered, page, page_size, ZoneCFileSummary),
             selected_file=selected_detail,
             drafts=[_draft_to_summary(d) for d in draft_rows],
         )
@@ -901,29 +782,23 @@ def get_zone_c_entities(
     from .dependencies import impact_refs
     from .ledger import analyze
 
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
-        all_entities = session.scalars(
-            select(ZoneCEntity)
-            .where(ZoneCEntity.project_id == project_id)
-            .order_by(ZoneCEntity.entity_ref.asc())
-        ).all()
-        all_files = session.scalars(
-            select(ZoneCFile).where(ZoneCFile.project_id == project_id)
-        ).all()
-        file_by_path = {f.file_path: f for f in all_files}
-        ent_by_ref = {e.entity_ref: e for e in all_entities}
-
-        if project.project_type == "warehouse":
-            ds_views, binding_views, join_views, _ = _extract_mapping_artifacts(list(all_files))
-            mapping_summary: ZoneCMappingSummary | None = ZoneCMappingSummary(
-                datasets=ds_views,
-                bindings=binding_views,
-                joins=join_views,
+        entity = ZoneCEntity
+        detail = []
+        if entity_ref:
+            detail.append(
+                case((entity.entity_ref == entity_ref, entity.payload_json)).label("payload_json")
             )
-        else:
-            binding_views = []
-            mapping_summary = None
+        all_entities = _catalog_rows(
+            session, project_id, entity, ZoneCEntitySummary, entity.entity_ref, *detail
+        )
+        all_files = session.execute(
+            select(ZoneCFile.file_path, ZoneCFile.layer, ZoneCFile.yaml_content).filter_by(
+                project_id=project_id
+            )
+        )
+        file_by_path = {f.file_path: f for f in all_files}
 
         batch = (
             _resolve_target_succeeded_batch(session, project_id, None)
@@ -935,7 +810,7 @@ def get_zone_c_entities(
             session,
             project,
             {
-                p: load_zone_c(p, f.yaml_content)
+                p: parse_file(project_id, p, f.yaml_content)
                 for p, f in file_by_path.items()
                 if project.project_type == "warehouse" or f.layer in {"ontology", "knowledge"}
             },
@@ -943,7 +818,9 @@ def get_zone_c_entities(
             include_yaml=False,
         )
 
-        def status(row: ZoneCEntity) -> str:
+        mapping_summary = _mapping_summary(graph) if project.project_type == "warehouse" else None
+
+        def status(row) -> str:
             asset = graph.get(row.entity_ref)
             if asset and "deprecated" in asset.payload:
                 return "deprecated"
@@ -951,43 +828,33 @@ def get_zone_c_entities(
                 return asset.status
             return row.binding_status
 
-        filtered = list(all_entities)
         if project.project_type == "knowledge_only":
-            filtered = [e for e in filtered if e.layer in {"ontology", "knowledge"}]
-        if entity_kind:
-            kinds = {"metric", "pending_metric"} if entity_kind == "metric" else {entity_kind}
-            filtered = [e for e in filtered if e.entity_kind in kinds]
-        if origin:
-            filtered = [e for e in filtered if e.origin == origin]
-        if binding_status:
-            filtered = [e for e in filtered if status(e) == binding_status]
-        if search:
-            q = search.strip().lower()
-            filtered = [
-                e
-                for e in filtered
-                if q in e.entity_ref.lower()
+            all_entities = [e for e in all_entities if e.layer in {"ontology", "knowledge"}]
+        kinds = {"metric", "pending_metric"} if entity_kind == "metric" else {entity_kind}
+        q = (search or "").strip().lower()
+        filtered = [
+            e
+            for e in all_entities
+            if (not entity_kind or e.entity_kind in kinds)
+            and (not origin or e.origin == origin)
+            and (not binding_status or status(e) == binding_status)
+            and (
+                not q
+                or q in e.entity_ref.lower()
                 or q in e.display_name.lower()
                 or q in e.description.lower()
                 or q in e.file_path.lower()
-            ]
-
-        total = len(filtered)
-        total_pages = max(1, ceil(total / page_size)) if total > 0 else 1
-        start = (page - 1) * page_size
-        page_rows = filtered[start : start + page_size]
+            )
+        ]
 
         selected_detail: ZoneCEntityDetail | None = None
         if entity_ref:
+            ent_by_ref = {e.entity_ref: e for e in all_entities}
             ent = ent_by_ref.get(entity_ref)
-            if ent is None or (
-                project.project_type == "knowledge_only"
-                and ent.layer not in {"ontology", "knowledge"}
-            ):
-                raise AppError(
-                    status_code=404,
-                    code="SEMANTIC_ENTITY_NOT_FOUND",
-                    message=f"Entity '{entity_ref}' not found in project '{project_id}'",
+            if ent is None:
+                raise AppError.not_found(
+                    "SEMANTIC_ENTITY_NOT_FOUND",
+                    f"Entity '{entity_ref}' not found in project '{project_id}'",
                 )
             payload = json.loads(ent.payload_json)
             src_file = file_by_path.get(ent.file_path)
@@ -995,8 +862,10 @@ def get_zone_c_entities(
                 payload["markdown"] if ent.layer == "knowledge" else render_canonical_yaml(payload)
             )
             ent_bindings: list[ZoneCBindingView] = []
-            if project.project_type == "warehouse" and ent.entity_kind == "concept":
-                ent_bindings = [b for b in binding_views if b.concept_ref == ent.entity_ref]
+            if mapping_summary and ent.entity_kind == "concept":
+                ent_bindings = [
+                    b for b in mapping_summary.bindings if b.concept_ref == ent.entity_ref
+                ]
 
             def links(refs: list[str]) -> list[ZoneCDependencyLink]:
                 result = []
@@ -1005,13 +874,11 @@ def get_zone_c_entities(
                     if row and ref in graph:
                         body = graph[ref].payload
                         result.append(
-                            ZoneCDependencyLink(
-                                entity_ref=ref,
-                                entity_kind=row.entity_kind,
-                                display_name=row.display_name,
+                            project_row(
+                                ZoneCDependencyLink,
+                                row,
                                 scope=body.get("scope"),
                                 dataset=body.get("dataset"),
-                                file_path=row.file_path,
                                 binding_status=status(row),
                             )
                         )
@@ -1020,15 +887,9 @@ def get_zone_c_entities(
             asset = graph.get(ent.entity_ref)
             dep_links = links(payload.get("depends_on_metrics", []))
             reverse_refs = links(asset.reverse_refs) if asset else []
-            selected_detail = ZoneCEntityDetail(
-                entity_ref=ent.entity_ref,
-                entity_kind=ent.entity_kind,
-                sub_type=ent.sub_type,
-                display_name=ent.display_name,
-                description=ent.description,
-                file_path=ent.file_path,
-                layer=ent.layer,
-                origin=ent.origin,
+            selected_detail = project_row(
+                ZoneCEntityDetail,
+                ent,
                 binding_status=status(ent),
                 tree_commit_sha=project.git_head or "empty_tree",
                 batch_id=batch_id,
@@ -1047,36 +908,12 @@ def get_zone_c_entities(
                 bindings=ent_bindings,
                 dependency_links=dep_links,
                 reverse_references=reverse_refs,
-                commit_sha=ent.commit_sha,
             )
 
         return ZoneCEntitiesData(
             project_id=project_id,
             project_type=project.project_type,
-            items=PaginatedData(
-                items=[
-                    ZoneCEntitySummary(
-                        entity_id=e.entity_id,
-                        project_id=e.project_id,
-                        entity_ref=e.entity_ref,
-                        entity_kind=e.entity_kind,
-                        sub_type=e.sub_type,
-                        display_name=e.display_name,
-                        description=e.description,
-                        file_path=e.file_path,
-                        layer=e.layer,
-                        origin=e.origin,
-                        binding_status=status(e),
-                        commit_sha=e.commit_sha,
-                        updated_at_utc=_format_utc(e.updated_at),
-                    )
-                    for e in page_rows
-                ],
-                total=total,
-                page=page,
-                page_size=page_size,
-                total_pages=total_pages,
-            ),
+            items=_summary_page(filtered, page, page_size, ZoneCEntitySummary, status=status),
             selected_entity=selected_detail,
             mapping_summary=mapping_summary,
         )
@@ -1100,7 +937,7 @@ def create_zone_c_draft(
     norm_path = require_writable_zone_c_path(payload.file_path)
     ts = _utc_now(now)
 
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
         if payload.mapping_batch_id is not None or payload.mapping_commit_sha is not None:
             from .ledger import require_mapping_versions
@@ -1119,42 +956,24 @@ def create_zone_c_draft(
             and existing_file is not None
             and existing_file.commit_sha != payload.base_commit
         ):
-            raise AppError(
-                status_code=409,
-                code="SEMANTIC_BASE_COMMIT_CONFLICT",
-                message=(
-                    f"Base commit '{payload.base_commit}' is stale; "
-                    f"current commit is '{existing_file.commit_sha}'"
-                ),
+            raise AppError.conflict(
+                "SEMANTIC_BASE_COMMIT_CONFLICT",
+                f"Base commit '{payload.base_commit}' is stale; "
+                f"current commit is '{existing_file.commit_sha}'",
                 data={
                     "current_commit": existing_file.commit_sha,
                     "current_yaml": existing_file.yaml_content,
                 },
             )
 
-        peer_docs = _load_peer_docs(session, project_id)
-        val = validate_zone_c_document(
-            pending_history=lambda refs: pending_history(session, project_id, refs),
-            file_path=norm_path,
-            yaml_content=payload.yaml_content,
-            structured_doc=payload.structured_doc,
-            project_type=project.project_type,
-            peer_docs=peer_docs,
+        val = _validate_file(
+            session,
+            project,
+            norm_path,
+            payload.yaml_content,
+            payload.structured_doc,
+            require_valid=True,
         )
-        if (
-            not val.valid
-            or val.normalized_yaml is None
-            or val.layer is None
-            or val.template_version is None
-        ):
-            first_issue = val.issues[0] if val.issues else None
-            raise AppError(
-                status_code=422,
-                code=first_issue.code if first_issue else "SEMANTIC_SCHEMA_VIOLATION",
-                message=first_issue.message if first_issue else "Validation failed",
-                data={"issues": [i.to_dict() for i in val.issues]},
-            )
-
         canonical_yaml = val.normalized_yaml
         if payload.mapping_batch_id:
             from .ledger import validate_ledger_draft
@@ -1169,11 +988,7 @@ def create_zone_c_draft(
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         old_yaml = existing_file.yaml_content if existing_file else ""
         if val.layer == "knowledge" and existing_file is not None and old_yaml == canonical_yaml:
-            raise AppError(
-                status_code=409,
-                code="TOPIC_NO_CHANGE",
-                message="正文没有变化，无需提交",
-            )
+            raise AppError.conflict("TOPIC_NO_CHANGE", "正文没有变化，无需提交")
         diff_text = (
             "".join(
                 difflib.unified_diff(
@@ -1236,15 +1051,13 @@ def create_zone_c_draft(
             expected_mapping_batch=payload.mapping_batch_id,
             expected_mapping_head=payload.mapping_commit_sha,
         )
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="zone_c_draft_created",
             outcome="success",
             request_id=request_id,
             now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             reason_code=f"{project_id}:{proposal_id}:rev1",
         )
         session.commit()
@@ -1257,29 +1070,14 @@ def _commit_run_to_detail(
 ) -> ZoneCCommitRunDetail:
     raw_paths = json.loads(run.file_paths_json or "[]")
     conflict_raw = json.loads(run.conflict_details_json) if run.conflict_details_json else None
-    return ZoneCCommitRunDetail(
-        commit_run_id=run.commit_run_id,
-        project_id=run.project_id,
-        proposal_id=run.proposal_id,
-        revision=int(run.revision),
-        status=run.status,
-        commit_sha=run.commit_sha,
-        parent_commit_sha=run.parent_commit_sha,
-        base_c_commit=run.base_c_commit,
+    return project_row(
+        ZoneCCommitRunDetail,
+        run,
         manifest_version=run.manifest_version or MANIFEST_ALGORITHM_VERSION,
-        manifest_sha256=run.manifest_sha256,
         evidence_sha256=run.evidence_sha256 or "",
         file_paths=[str(p) for p in raw_paths] if isinstance(raw_paths, list) else [],
-        commit_message=run.commit_message,
-        commit_job_id=run.commit_job_id,
-        build_job_id=run.build_job_id,
-        recovered_from_git=bool(run.recovered_from_git),
         idempotent_replay=idempotent_replay,
-        error_code=run.error_code,
-        error_message=run.error_message,
         conflict_details=conflict_raw if isinstance(conflict_raw, dict) else None,
-        committed_by_user_id=run.committed_by_user_id,
-        committed_by_username=run.committed_by_username,
         created_at_utc=_format_utc(run.created_at) or "",
         updated_at_utc=_format_utc(run.updated_at) or "",
         committed_at_utc=_format_utc(run.committed_at) if run.committed_at else None,
@@ -1301,146 +1099,61 @@ def _resolve_git_adapter(
     return ZoneCGitAdapter(repo_dir)
 
 
-def _persist_committed_file(
-    session,  # type: ignore[no-untyped-def]
-    *,
-    project: Project | None = None,
-    project_id: str,
-    project_type: str,
-    file_path: str,
-    layer: str,
-    template_version: int,
-    canonical_yaml: str,
-    content_sha256: str,
-    proposal_id: str,
-    revision: int,
-    commit_message: str,
-    actor_user_id: str,
-    ts: datetime,
-    commit_sha: str | None = None,
-    parent_commit_sha: str | None = None,
-    manifest_sha256: str | None = None,
-    reindex: bool = True,
-    remove: bool = False,
-) -> ZoneCCommit:
-    resolved_sha = (
-        commit_sha
-        or hashlib.sha256(
-            f"{project_id}:{file_path}:{content_sha256}:{proposal_id}:{revision}:{ts.isoformat()}".encode()
-        ).hexdigest()[:16]
-    )
-
-    existing = session.scalar(
-        select(ZoneCFile).where(
-            ZoneCFile.project_id == project_id,
-            ZoneCFile.file_path == file_path,
-        )
-    )
-    if remove:
-        if existing is None:
-            raise AppError(status_code=409, code="BASE_COMMIT_STALE", message="待删除的文件已变化")
-        session.delete(existing)
-    elif existing is None:
-        session.add(
-            ZoneCFile(
-                file_id=f"zcf_{uuid4().hex[:14]}",
-                project_id=project_id,
-                file_path=file_path,
-                layer=layer,
-                template_version=template_version,
-                yaml_content=canonical_yaml,
-                content_sha256=content_sha256,
-                commit_sha=resolved_sha,
-                updated_by=actor_user_id,
-                created_at=ts,
-                updated_at=ts,
-            )
-        )
-    else:
-        existing.layer = layer
-        existing.template_version = template_version
-        existing.yaml_content = canonical_yaml
-        existing.content_sha256 = content_sha256
-        existing.commit_sha = resolved_sha
-        existing.updated_by = actor_user_id
-        existing.updated_at = ts
-    session.flush()
-
-    commit_row = ZoneCCommit(
-        commit_id=f"zcc_{uuid4().hex[:14]}",
-        project_id=project_id,
-        commit_sha=resolved_sha,
-        parent_commit_sha=parent_commit_sha,
-        manifest_sha256=manifest_sha256,
-        proposal_id=proposal_id,
-        revision=revision,
-        file_path=file_path,
-        content_sha256=content_sha256,
-        commit_message=commit_message,
-        committed_by=actor_user_id,
-        created_at=ts,
-    )
-    session.add(commit_row)
-    if project is not None:
-        project.git_head = resolved_sha
-        project.updated_at = ts
-    if reindex:
-        _reindex_project_entities(session, project_id=project_id, project_type=project_type, ts=ts)
-    return commit_row
-
-
-def _ensure_s07_build_job(
-    session,  # type: ignore[no-untyped-def]
-    *,
-    project_id: str,
+def _apply_files(
+    session: Session,
+    project: Project,
+    files: list[dict[str, Any]],
     commit_sha: str,
-    proposal_id: str,
-    revision: int,
-    manifest_sha256: str,
-    evidence_sha256: str,
-    actor_user_id: str,
+    user_id: str,
     ts: datetime,
-) -> BackgroundJob:
-    dedupe_key = f"s07_build:{project_id}:{commit_sha}"
-    existing = session.scalar(
-        select(BackgroundJob).where(
-            BackgroundJob.project_id == project_id,
-            BackgroundJob.kind == "s07_build",
-            BackgroundJob.dedupe_key == dedupe_key,
-        )
-    )
+) -> None:
+    """Apply the approved paths to a single project snapshot before rebuilding its index."""
+    by_path = current_files(session, project.project_id, ordered=False)
+    for item in files:
+        path = item["file_path"]
+        row = by_path.get(path)
+        if item.get("operation") == "delete":
+            if row is None:
+                raise AppError.conflict("BASE_COMMIT_STALE", "待删除的文件已变化")
+            session.delete(by_path.pop(path))
+            continue
+        if row is None:
+            row = ZoneCFile(
+                file_id=f"zcf_{uuid4().hex[:14]}",
+                project_id=project.project_id,
+                file_path=path,
+                created_at=ts,
+            )
+            by_path[path] = row
+            session.add(row)
+        row.layer = item["layer"]
+        row.template_version = int(item["template_version"])
+        row.yaml_content = item["yaml_content"]
+        row.content_sha256 = item["content_sha256"]
+        row.commit_sha = commit_sha
+        row.updated_by = user_id
+        row.updated_at = ts
+    project.git_head = commit_sha
+    project.updated_at = ts
+    session.flush()
+    _reindex_project_entities(session, project, by_path, ts)
+
+
+def _ensure_s07_build_job(session: Session, payload, user_id, ts) -> BackgroundJob:
+    project_id = payload["project_id"]
+    dedupe_key = f"s07_build:{project_id}:{payload['commit_sha']}"
+    key = dict(project_id=project_id, kind="s07_build", dedupe_key=dedupe_key)
+    existing = session.scalar(select(BackgroundJob).filter_by(**key))
     if existing is not None:
         return existing
 
     job = BackgroundJob(
+        **key,
         job_id=f"job_{uuid4().hex[:12]}",
-        project_id=project_id,
-        kind="s07_build",
-        dedupe_key=dedupe_key,
         state="pending_dispatch",
-        attempt=0,
-        max_attempts=3,
-        idempotent=True,
-        lease_token=None,
-        lease_until=None,
-        user_id=actor_user_id,
+        user_id=user_id,
         input_version=MANIFEST_ALGORITHM_VERSION,
-        payload_json=json.dumps(
-            {
-                "project_id": project_id,
-                "commit_sha": commit_sha,
-                "proposal_id": proposal_id,
-                "revision": revision,
-                "manifest_sha256": manifest_sha256,
-                "evidence_sha256": evidence_sha256,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        result_json=None,
-        error_code=None,
-        error_message=None,
-        dispatched_at=None,
+        payload_json=json.dumps(payload, sort_keys=True, separators=(",", ":")),
         created_at=ts,
         updated_at=ts,
     )
@@ -1448,72 +1161,22 @@ def _ensure_s07_build_job(
     return job
 
 
-def _complete_commit_jobs(
-    session,  # type: ignore[no-untyped-def]
-    *,
-    project_id: str,
-    proposal_id: str,
-    revision: int,
-    commit_sha: str,
-    build_job_id: str,
-    ts: datetime,
-) -> None:
-    dedupe_key = f"zone_c_commit:{proposal_id}:rev{revision}"
-    jobs = list(
-        session.scalars(
-            select(BackgroundJob).where(
-                BackgroundJob.project_id == project_id,
-                BackgroundJob.kind == "zone_c_commit",
-                BackgroundJob.dedupe_key == dedupe_key,
-                BackgroundJob.state.in_(
-                    ("pending_dispatch", "queued", "running", "needs_reconcile")
-                ),
-            )
-        ).all()
-    )
-    for job in jobs:
-        job.state = "succeeded"
-        job.lease_token = None
-        job.lease_until = None
-        job.result_json = json.dumps(
-            {"commit_sha": commit_sha, "build_job_id": build_job_id},
-            separators=(",", ":"),
+def _commit_jobs(
+    session: Session, project_id: str, proposal_id: str, revision: int, ts: datetime
+) -> Iterator[BackgroundJob]:
+    jobs = session.scalars(
+        select(BackgroundJob).where(
+            BackgroundJob.project_id == project_id,
+            BackgroundJob.kind == "zone_c_commit",
+            BackgroundJob.dedupe_key == f"zone_c_commit:{proposal_id}:rev{revision}",
+            BackgroundJob.state.in_(("pending_dispatch", "queued", "running", "needs_reconcile")),
         )
-        job.error_code = None
-        job.error_message = None
-        job.updated_at = ts
-
-
-def _fail_commit_jobs(
-    session,  # type: ignore[no-untyped-def]
-    *,
-    project_id: str,
-    proposal_id: str,
-    revision: int,
-    error_code: str,
-    error_message: str,
-    ts: datetime,
-) -> None:
-    dedupe_key = f"zone_c_commit:{proposal_id}:rev{revision}"
-    jobs = list(
-        session.scalars(
-            select(BackgroundJob).where(
-                BackgroundJob.project_id == project_id,
-                BackgroundJob.kind == "zone_c_commit",
-                BackgroundJob.dedupe_key == dedupe_key,
-                BackgroundJob.state.in_(
-                    ("pending_dispatch", "queued", "running", "needs_reconcile")
-                ),
-            )
-        ).all()
     )
     for job in jobs:
-        job.state = "failed"
         job.lease_token = None
         job.lease_until = None
-        job.error_code = error_code
-        job.error_message = error_message
         job.updated_at = ts
+        yield job
 
 
 def _build_git_trailers(
@@ -1533,12 +1196,30 @@ def _build_git_trailers(
     }
 
 
+def _new_commit_run(session, proposal, rev, ts):
+    """A run keeps its original proposal, manifest and evidence through reconciliation."""
+    run = ZoneCCommitRun(
+        commit_run_id=f"zcr_{uuid4().hex[:12]}",
+        project_id=proposal.project_id,
+        proposal_id=proposal.proposal_id,
+        revision=int(rev.revision),
+        base_c_commit=rev.base_c_commit,
+        manifest_version=rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+        manifest_sha256=rev.manifest_sha256,
+        evidence_sha256=rev.evidence_sha256 or "",
+        created_at=ts,
+    )
+    session.add(run)
+    return run
+
+
 def _apply_committed_revision_to_db(
     session,  # type: ignore[no-untyped-def]
     *,
     project: Project,
     proposal: Any,
     rev: Any,
+    commit_run: ZoneCCommitRun | None,
     files: list[dict[str, Any]],
     commit_sha: str,
     parent_commit_sha: str | None,
@@ -1548,104 +1229,58 @@ def _apply_committed_revision_to_db(
     ts: datetime,
     recovered_from_git: bool,
 ) -> ZoneCCommitRun:
-    for item in files:
-        _persist_committed_file(
-            session,
-            project=project,
-            project_id=project.project_id,
-            project_type=project.project_type,
-            file_path=str(item["file_path"]),
-            layer=str(item["layer"]),
-            template_version=int(item["template_version"]),
-            canonical_yaml=str(item["yaml_content"]),
-            content_sha256=str(item["content_sha256"]),
-            proposal_id=proposal.proposal_id,
-            revision=int(rev.revision),
-            commit_message=commit_message,
-            actor_user_id=actor.user.user_id,
-            ts=ts,
-            commit_sha=commit_sha,
-            parent_commit_sha=parent_commit_sha,
-            manifest_sha256=rev.manifest_sha256,
-            reindex=False,
-            remove=item.get("operation") == "delete",
-        )
-    _reindex_project_entities(
-        session, project_id=project.project_id, project_type=project.project_type, ts=ts
-    )
-
-    build_job = _ensure_s07_build_job(
-        session,
+    _apply_files(session, project, files, commit_sha, actor.user.user_id, ts)
+    event = dict(
         project_id=project.project_id,
         commit_sha=commit_sha,
         proposal_id=proposal.proposal_id,
         revision=int(rev.revision),
         manifest_sha256=rev.manifest_sha256,
-        evidence_sha256=rev.evidence_sha256 or "",
-        actor_user_id=actor.user.user_id,
-        ts=ts,
     )
-    _complete_commit_jobs(
-        session,
-        project_id=project.project_id,
-        proposal_id=proposal.proposal_id,
-        revision=int(rev.revision),
-        commit_sha=commit_sha,
-        build_job_id=build_job.job_id,
-        ts=ts,
-    )
-
-    commit_run = session.scalar(
-        select(ZoneCCommitRun).where(
-            ZoneCCommitRun.project_id == project.project_id,
-            ZoneCCommitRun.proposal_id == proposal.proposal_id,
-            ZoneCCommitRun.revision == int(rev.revision),
+    for item in files:
+        session.add(
+            ZoneCCommit(
+                **event,
+                commit_id=f"zcc_{uuid4().hex[:14]}",
+                parent_commit_sha=parent_commit_sha,
+                file_path=item["file_path"],
+                content_sha256=item["content_sha256"],
+                commit_message=commit_message,
+                committed_by=actor.user.user_id,
+                created_at=ts,
+            )
         )
+
+    build_job = _ensure_s07_build_job(
+        session, dict(**event, evidence_sha256=rev.evidence_sha256 or ""), actor.user.user_id, ts
     )
+    for job in _commit_jobs(
+        session, project.project_id, proposal.proposal_id, int(rev.revision), ts
+    ):
+        job.state = "succeeded"
+        job.result_json = json.dumps(
+            {"commit_sha": commit_sha, "build_job_id": build_job.job_id}, separators=(",", ":")
+        )
+        job.error_code = job.error_message = None
+
     file_paths_json = json.dumps([str(item["file_path"]) for item in files], ensure_ascii=False)
     if commit_run is None:
-        commit_run = ZoneCCommitRun(
-            commit_run_id=f"zcr_{uuid4().hex[:12]}",
-            project_id=project.project_id,
-            proposal_id=proposal.proposal_id,
-            revision=int(rev.revision),
-            status="committed",
-            commit_sha=commit_sha,
-            parent_commit_sha=parent_commit_sha,
-            base_c_commit=rev.base_c_commit,
-            manifest_version=rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
-            manifest_sha256=rev.manifest_sha256,
-            evidence_sha256=rev.evidence_sha256 or "",
-            file_paths_json=file_paths_json,
-            commit_message=commit_message,
-            commit_job_id=proposal.commit_job_id,
-            build_job_id=build_job.job_id,
-            recovered_from_git=recovered_from_git,
-            error_code=None,
-            error_message=None,
-            conflict_details_json=None,
-            committed_by_user_id=actor.user.user_id,
-            committed_by_username=actor.user.username,
-            created_at=ts,
-            updated_at=ts,
-            committed_at=ts,
-        )
-        session.add(commit_run)
-    else:
-        commit_run.status = "committed"
-        commit_run.commit_sha = commit_sha
-        commit_run.parent_commit_sha = parent_commit_sha
-        commit_run.file_paths_json = file_paths_json
-        commit_run.commit_message = commit_message
-        commit_run.build_job_id = build_job.job_id
-        commit_run.recovered_from_git = recovered_from_git
-        commit_run.error_code = None
-        commit_run.error_message = None
-        commit_run.conflict_details_json = None
-        commit_run.committed_by_user_id = actor.user.user_id
-        commit_run.committed_by_username = actor.user.username
-        commit_run.committed_at = ts
-        commit_run.updated_at = ts
+        commit_run = _new_commit_run(session, proposal, rev, ts)
+        commit_run.commit_job_id = proposal.commit_job_id
+    commit_run.status = "committed"
+    commit_run.commit_sha = commit_sha
+    commit_run.parent_commit_sha = parent_commit_sha
+    commit_run.file_paths_json = file_paths_json
+    commit_run.commit_message = commit_message
+    commit_run.build_job_id = build_job.job_id
+    commit_run.recovered_from_git = recovered_from_git
+    commit_run.error_code = None
+    commit_run.error_message = None
+    commit_run.conflict_details_json = None
+    commit_run.committed_by_user_id = actor.user.user_id
+    commit_run.committed_by_username = actor.user.username
+    commit_run.committed_at = ts
+    commit_run.updated_at = ts
 
     proposal.commit_status = "committed"
     proposal.committed_sha = commit_sha
@@ -1664,18 +1299,20 @@ def _apply_committed_revision_to_db(
             draft.commit_message = commit_message
             draft.updated_at = ts
 
-    _record_audit(
+    record_actor_audit(
         session,
+        actor,
         action="zone_c_revision_reconciled" if recovered_from_git else "zone_c_revision_committed",
         outcome="success",
         request_id=request_id,
         now=ts,
-        actor_user_id=actor.user.user_id,
-        actor_username=actor.user.username,
-        session_id=actor.session_id,
         reason_code=commit_run.commit_run_id,
     )
     return commit_run
+
+
+def _approval_required(message: str) -> AppError:
+    return AppError.conflict("SEMANTIC_APPROVAL_REQUIRED", message)
 
 
 def put_zone_c_file(
@@ -1693,42 +1330,16 @@ def put_zone_c_file(
     norm_path = require_writable_zone_c_path(payload.file_path)
     ts = _utc_now(now)
 
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
-        peer_docs = _load_peer_docs(session, project_id)
-        val = validate_zone_c_document(
-            pending_history=lambda refs: pending_history(session, project_id, refs),
-            file_path=norm_path,
-            yaml_content=payload.yaml_content,
-            project_type=project.project_type,
-            peer_docs=peer_docs,
-        )
-        if (
-            not val.valid
-            or val.normalized_yaml is None
-            or val.layer is None
-            or val.template_version is None
-        ):
-            first_issue = val.issues[0] if val.issues else None
-            raise AppError(
-                status_code=422,
-                code=first_issue.code if first_issue else "SEMANTIC_SCHEMA_VIOLATION",
-                message=first_issue.message if first_issue else "Validation failed",
-                data={"issues": [i.to_dict() for i in val.issues]},
-            )
-
+        val = _validate_file(session, project, norm_path, payload.yaml_content, require_valid=True)
         canonical_yaml = val.normalized_yaml
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
 
         # Server-side S11 approval gate (never trusts client-supplied approval claims)
         if not payload.proposal_id or payload.revision is None:
-            raise AppError(
-                status_code=409,
-                code="SEMANTIC_APPROVAL_REQUIRED",
-                message=(
-                    "Unapproved edits cannot be committed; "
-                    "save a draft and obtain human review first"
-                ),
+            raise _approval_required(
+                "Unapproved edits cannot be committed; save a draft and obtain human review first"
             )
 
     run = _execute_reconcile_or_commit(
@@ -1745,7 +1356,7 @@ def put_zone_c_file(
         single_file=(norm_path, content_sha),
         now=ts,
     )
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         commit_row = session.scalars(
             select(ZoneCCommit).where(
                 ZoneCCommit.project_id == project_id,
@@ -1756,15 +1367,9 @@ def put_zone_c_file(
                 ZoneCCommit.content_sha256 == content_sha,
             )
         ).one()
-        return ZoneCCommitData(
-            commit_id=commit_row.commit_id,
-            project_id=commit_row.project_id,
-            commit_sha=commit_row.commit_sha,
-            proposal_id=commit_row.proposal_id,
-            revision=int(commit_row.revision),
-            file_path=commit_row.file_path,
-            content_sha256=commit_row.content_sha256,
-            commit_message=commit_row.commit_message,
+        return project_row(
+            ZoneCCommitData,
+            commit_row,
             created_at_utc=_format_utc(commit_row.created_at),
         )
 
@@ -1775,7 +1380,9 @@ def lock_revision_actor(session, project_id, actor, permission):
     from semantica_agent.modules.warehouse.publication import lock_project
 
     lock_project(session, project_id)
-    fresh = resolve_job_actor(session, user_id=actor.user.user_id, job_id=actor.session_id)
+    fresh = resolve_job_actor(
+        session, user_id=actor.user.user_id, job_id=actor.session_id, project_id=project_id
+    )
     require_permission(fresh, permission, project_id=project_id)
     return fresh
 
@@ -1799,12 +1406,12 @@ def _execute_reconcile_or_commit(
     require_permission(actor, "knowledge:assets", project_id=project_id)
     ts = _utc_now(now)
 
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
         git_adapter = _resolve_git_adapter(engine, project, zone_c_git_root=zone_c_git_root)
 
     with git_adapter.project_lock():
-        with create_session_factory(engine)() as session:
+        with database_session(engine) as session:
             actor = lock_revision_actor(session, project_id, actor, "knowledge:assets")
             project = _require_zone_c_project(session, project_id, require_writable=True)
             from semantica_agent.modules.distillation.models import (
@@ -1814,7 +1421,6 @@ def _execute_reconcile_or_commit(
             )
             from semantica_agent.modules.distillation.usecases import (
                 _compute_blocking_counts,
-                _load_baseline_file_records,
                 _require_fresh_zone_a_evidence,
                 _revision_ambiguities,
                 _revision_clarifications,
@@ -1830,11 +1436,7 @@ def _execute_reconcile_or_commit(
                 )
             )
             if proposal is None:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message="Approved proposal revision not found for this project",
-                )
+                raise _approval_required("Approved proposal revision not found for this project")
             rev = session.scalar(
                 select(DistillationRevision).where(
                     DistillationRevision.proposal_id == proposal_id,
@@ -1842,33 +1444,24 @@ def _execute_reconcile_or_commit(
                 )
             )
             if rev is None:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message=f"Revision {revision} not found on proposal '{proposal_id}'",
+                raise _approval_required(
+                    f"Revision {revision} not found on proposal '{proposal_id}'"
                 )
 
             if proposal.commit_status == "evidence_only":
-                raise AppError(
-                    status_code=409, code="EVIDENCE_ONLY", message="仅证据修订无需 Git 提交"
-                )
+                raise AppError.conflict("EVIDENCE_ONLY", "仅证据修订无需 Git 提交")
             raw_files, recorded_base_commits = reviewed_files(rev)
             if single_file is not None:
                 if len(raw_files) > 1:
-                    raise AppError(
-                        status_code=409,
-                        code="MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT",
-                        message="Single-file PUT cannot commit a multi-file revision",
+                    raise AppError.conflict(
+                        "MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT",
+                        "Single-file PUT cannot commit a multi-file revision",
                     )
                 if (
                     len(raw_files) != 1
                     or (raw_files[0]["file_path"], raw_files[0]["content_sha256"]) != single_file
                 ):
-                    raise AppError(
-                        status_code=409,
-                        code="SEMANTIC_APPROVAL_REQUIRED",
-                        message="Path or content does not match the reviewed file",
-                    )
+                    raise _approval_required("Path or content does not match the reviewed file")
 
             existing_run = session.scalar(
                 select(ZoneCCommitRun).where(
@@ -1882,33 +1475,22 @@ def _execute_reconcile_or_commit(
                     expected_manifest_sha256
                     and existing_run.manifest_sha256 != expected_manifest_sha256
                 ):
-                    raise AppError(
-                        status_code=409,
-                        code="MANIFEST_HASH_MISMATCH",
-                        message=(
-                            f"Expected manifest '{expected_manifest_sha256}', "
-                            f"committed manifest is '{existing_run.manifest_sha256}'"
-                        ),
+                    raise AppError.conflict(
+                        "MANIFEST_HASH_MISMATCH",
+                        f"Expected manifest '{expected_manifest_sha256}', "
+                        f"committed manifest is '{existing_run.manifest_sha256}'",
                     )
                 return _commit_run_to_detail(existing_run, idempotent_replay=True)
 
             if proposal.current_revision != revision:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message=(
-                        f"Proposal '{proposal_id}' is at revision {proposal.current_revision}, "
-                        f"cannot commit superseded revision {revision}"
-                    ),
+                raise _approval_required(
+                    f"Proposal '{proposal_id}' is at revision {proposal.current_revision}, "
+                    f"cannot commit superseded revision {revision}"
                 )
             if proposal.status != "approved" or proposal.approved_revision != revision:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message=(
-                        f"Proposal '{proposal_id}' rev {revision} has status '{proposal.status}', "
-                        "not 'approved'"
-                    ),
+                raise _approval_required(
+                    f"Proposal '{proposal_id}' rev {revision} has status '{proposal.status}', "
+                    "not 'approved'"
                 )
 
             approve_decision = session.scalar(
@@ -1921,10 +1503,8 @@ def _execute_reconcile_or_commit(
                 .order_by(DistillationDecision.created_at.desc())
             )
             if approve_decision is None:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message="Missing server-side approval decision record for this revision",
+                raise _approval_required(
+                    "Missing server-side approval decision record for this revision"
                 )
 
             if (
@@ -1932,20 +1512,15 @@ def _execute_reconcile_or_commit(
                 or not rev.base_c_commit
                 or not rev.evidence_sha256
             ):
-                raise AppError(
-                    status_code=409,
-                    code="BASELINE_REAPPROVAL_REQUIRED",
-                    message=(
-                        "Approved revision lacks verifiable baseline or frozen evidence; "
-                        "create a new revision and re-review"
-                    ),
+                raise AppError.conflict(
+                    "BASELINE_REAPPROVAL_REQUIRED",
+                    "Approved revision lacks verifiable baseline or frozen evidence; "
+                    "create a new revision and re-review",
                 )
 
             if not raw_files:
-                raise AppError(
-                    status_code=422,
-                    code="DISTILL_EMPTY_FILES",
-                    message="Approved revision contains zero files",
+                raise AppError.invalid(
+                    "DISTILL_EMPTY_FILES", "Approved revision contains zero files"
                 )
             if (
                 approve_decision.manifest_sha256 != rev.manifest_sha256
@@ -1958,10 +1533,9 @@ def _execute_reconcile_or_commit(
                     and expected_manifest_sha256 != rev.manifest_sha256
                 )
             ):
-                raise AppError(
-                    status_code=409,
-                    code="MANIFEST_HASH_MISMATCH",
-                    message="Approved manifest digest mismatch; re-approval is required",
+                raise AppError.conflict(
+                    "MANIFEST_HASH_MISMATCH",
+                    "Approved manifest digest mismatch; re-approval is required",
                 )
 
             ev_refs = _revision_evidence_refs(rev, proposal)
@@ -1984,10 +1558,8 @@ def _execute_reconcile_or_commit(
                 clarifications=clarifications,
             )
             if open_conf > 0 or unresolved_pend > 0 or unresolved_ambs > 0 or missing_ev > 0:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message="Unresolved S11 blockers prohibit committing this revision",
+                raise _approval_required(
+                    "Unresolved S11 blockers prohibit committing this revision"
                 )
 
             expected_files_map = {str(f["file_path"]): str(f["content_sha256"]) for f in raw_files}
@@ -1997,10 +1569,41 @@ def _execute_reconcile_or_commit(
                 or f"Apply approved {proposal_id} rev {revision}"
             )[:240]
 
+            def failed_run(status, code, message):
+                run = existing_run
+                if run is None:
+                    run = _new_commit_run(session, proposal, rev, ts)
+                    run.file_paths_json = json.dumps(sorted(expected_files_map))
+                    run.commit_message = resolved_msg
+                run.status = proposal.commit_status = status
+                run.error_code = proposal.commit_error_code = code
+                run.error_message = proposal.commit_error_message = message
+                run.updated_at = proposal.updated_at = ts
+                return run
+
+            def persist(files, sha, parent, message, *, recovered):
+                run = _apply_committed_revision_to_db(
+                    session,
+                    project=project,
+                    proposal=proposal,
+                    rev=rev,
+                    commit_run=existing_run,
+                    files=files,
+                    commit_sha=sha,
+                    parent_commit_sha=parent,
+                    commit_message=message,
+                    actor=actor,
+                    request_id=request_id,
+                    ts=ts,
+                    recovered_from_git=recovered,
+                )
+                session.commit()
+                return _commit_run_to_detail(run)
+
             from .batch_validator import matches_review, needs_b_snapshot
 
             frozen = verify_review_evidence(rev)
-            baseline_map = _load_baseline_file_records(session, project_id)
+            baseline_map = load_baseline_file_records(session, project_id)
             head_info = git_adapter.inspect_head_commit()
             recovering = head_info is not None and (
                 head_info.trailers.get("Semantica-Proposal") == proposal_id
@@ -2055,20 +1658,18 @@ def _execute_reconcile_or_commit(
                         expected_tree[f["file_path"]] = f["yaml_content"]
 
                 def _head_matches_expected_blobs() -> bool:
-                    if not set(head_info.changed_files.keys()).issubset(expected_files_map.keys()):
+                    # The pinned tree has already been compared in full. For unchanged
+                    # approved paths, reuse it instead of reopening a moving HEAD per file.
+                    changed = head_info.changed_files
+                    if not changed.keys() <= expected_files_map.keys():
                         return False
-                    for fp, exp_sha in expected_files_map.items():
-                        if fp in head_info.changed_files:
-                            if head_info.changed_files[fp] != exp_sha:
-                                return False
-                        else:
-                            head_text = git_adapter.get_file_content_at_head(fp)
-                            if (
-                                head_text is None
-                                or hashlib.sha256(head_text.encode("utf-8")).hexdigest() != exp_sha
-                            ):
-                                return False
-                    return True
+                    for path, digest in expected_files_map.items():
+                        actual = changed.get(path)
+                        if actual is None and path in expected_tree:
+                            actual = hashlib.sha256(expected_tree[path].encode()).hexdigest()
+                        if actual != digest:
+                            return False
+                    return git_adapter.get_head_sha() == head_info.commit_sha
 
                 # An interrupted pre-upgrade write cannot be rebased. Match its exact parent.
                 legacy_recovery = (
@@ -2094,70 +1695,26 @@ def _execute_reconcile_or_commit(
                         "Git HEAD trailers reference this proposal revision, but parent, paths, "
                         "or file digests do not match the frozen manifest"
                     )
-                    if existing_run is None:
-                        existing_run = ZoneCCommitRun(
-                            commit_run_id=f"zcr_{uuid4().hex[:12]}",
-                            project_id=project_id,
-                            proposal_id=proposal_id,
-                            revision=revision,
-                            status="needs_reconcile",
-                            commit_sha=head_info.commit_sha,
-                            parent_commit_sha=head_info.parent_sha,
-                            base_c_commit=rev.base_c_commit,
-                            manifest_version=rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
-                            manifest_sha256=rev.manifest_sha256,
-                            evidence_sha256=rev.evidence_sha256 or "",
-                            file_paths_json=json.dumps(sorted(expected_files_map.keys())),
-                            commit_message=resolved_msg,
-                            error_code="COMMIT_RECONCILE_MISMATCH",
-                            error_message=mismatch_msg,
-                            created_at=ts,
-                            updated_at=ts,
-                        )
-                        session.add(existing_run)
-                    else:
-                        existing_run.status = "needs_reconcile"
-                        existing_run.commit_sha = head_info.commit_sha
-                        existing_run.parent_commit_sha = head_info.parent_sha
-                        existing_run.error_code = "COMMIT_RECONCILE_MISMATCH"
-                        existing_run.error_message = mismatch_msg
-                        existing_run.updated_at = ts
-                    proposal.commit_status = "needs_reconcile"
-                    proposal.commit_error_code = "COMMIT_RECONCILE_MISMATCH"
-                    proposal.commit_error_message = mismatch_msg
-                    proposal.updated_at = ts
-                    session.commit()
-                    raise AppError(
-                        status_code=409,
-                        code="COMMIT_RECONCILE_MISMATCH",
-                        message=mismatch_msg,
+                    mismatch = failed_run(
+                        "needs_reconcile", "COMMIT_RECONCILE_MISMATCH", mismatch_msg
                     )
+                    mismatch.commit_sha = head_info.commit_sha
+                    mismatch.parent_commit_sha = head_info.parent_sha
+                    session.commit()
+                    raise AppError.conflict("COMMIT_RECONCILE_MISMATCH", mismatch_msg)
 
-                reconciled_run = _apply_committed_revision_to_db(
-                    session,
-                    project=project,
-                    proposal=proposal,
-                    rev=rev,
-                    files=raw_files,
-                    commit_sha=head_info.commit_sha,
-                    parent_commit_sha=head_info.parent_sha,
-                    commit_message=head_info.subject or resolved_msg,
-                    actor=actor,
-                    request_id=request_id,
-                    ts=ts,
-                    recovered_from_git=True,
+                return persist(
+                    raw_files,
+                    head_info.commit_sha,
+                    head_info.parent_sha,
+                    head_info.subject or resolved_msg,
+                    recovered=True,
                 )
-                session.commit()
-                return _commit_run_to_detail(reconciled_run)
 
             if reconcile_only:
-                raise AppError(
-                    status_code=409,
-                    code="COMMIT_RECONCILE_NOT_FOUND",
-                    message=(
-                        f"No matching Git commit found at HEAD for "
-                        f"'{proposal_id}' revision {revision}"
-                    ),
+                raise AppError.conflict(
+                    "COMMIT_RECONCILE_NOT_FOUND",
+                    f"No matching Git commit found at HEAD for '{proposal_id}' revision {revision}",
                 )
 
             # A completed Git write must still reconcile even if A or B1 changed afterwards.
@@ -2168,23 +1725,21 @@ def _execute_reconcile_or_commit(
 
                 batch = _resolve_target_succeeded_batch(session, project_id, None)
                 if (batch.batch_id if batch else "b_snap_empty") != rev.b_snapshot_ref:
-                    raise AppError(
-                        status_code=409,
-                        code="MAPPING_VERSION_STALE",
-                        message="审批后 B1 快照已变化，请重新核对映射",
+                    raise AppError.conflict(
+                        "MAPPING_VERSION_STALE", "审批后 B1 快照已变化，请重新核对映射"
                     )
 
             # 2. Check separate whole-tree HEAD and per-path baselines
             live_git_head = (head_info.commit_sha if head_info else None) or "empty_tree"
             live_db_head = project.git_head or "empty_tree"
             live_file_shas = {
-                row.file_path: row.commit_sha
-                for row in session.scalars(
-                    select(ZoneCFile).where(
+                path: sha
+                for path, sha in session.execute(
+                    select(ZoneCFile.file_path, ZoneCFile.commit_sha).where(
                         ZoneCFile.project_id == project_id,
-                        ZoneCFile.file_path.in_(list(recorded_base_commits.keys())),
+                        ZoneCFile.file_path.in_(recorded_base_commits),
                     )
-                ).all()
+                )
             }
             drifted_paths: list[dict[str, str | None]] = []
             for path_key, expected_sha in recorded_base_commits.items():
@@ -2217,43 +1772,13 @@ def _execute_reconcile_or_commit(
                     f"(live Git HEAD '{live_git_head}', DB head '{live_db_head}'); "
                     "human content preserved, re-review on current HEAD required"
                 )
-                if existing_run is None:
-                    existing_run = ZoneCCommitRun(
-                        commit_run_id=f"zcr_{uuid4().hex[:12]}",
-                        project_id=project_id,
-                        proposal_id=proposal_id,
-                        revision=revision,
-                        status="conflict",
-                        base_c_commit=rev.base_c_commit,
-                        manifest_version=rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
-                        manifest_sha256=rev.manifest_sha256,
-                        evidence_sha256=rev.evidence_sha256 or "",
-                        file_paths_json=json.dumps(sorted(expected_files_map.keys())),
-                        commit_message=resolved_msg,
-                        error_code="BASE_COMMIT_STALE",
-                        error_message=conflict_msg,
-                        conflict_details_json=conflict_json,
-                        created_at=ts,
-                        updated_at=ts,
-                    )
-                    session.add(existing_run)
-                else:
-                    existing_run.status = "conflict"
-                    existing_run.error_code = "BASE_COMMIT_STALE"
-                    existing_run.error_message = conflict_msg
-                    existing_run.conflict_details_json = conflict_json
-                    existing_run.updated_at = ts
-
+                conflict = failed_run("conflict", "BASE_COMMIT_STALE", conflict_msg)
+                conflict.conflict_details_json = proposal.commit_conflict_json = conflict_json
                 proposal.status = "pending_review"
                 proposal.approved_revision = None
                 proposal.approved_by_user_id = None
                 proposal.approved_by_username = None
                 proposal.approved_at = None
-                proposal.commit_status = "conflict"
-                proposal.commit_error_code = "BASE_COMMIT_STALE"
-                proposal.commit_error_message = conflict_msg
-                proposal.commit_conflict_json = conflict_json
-                proposal.updated_at = ts
 
                 session.add(
                     DistillationDecision(
@@ -2282,33 +1807,25 @@ def _execute_reconcile_or_commit(
                         linked_draft.status = "pending_review"
                         linked_draft.updated_at = ts
 
-                _fail_commit_jobs(
+                for job in _commit_jobs(session, project_id, proposal_id, revision, ts):
+                    job.state = "failed"
+                    job.error_code = "BASE_COMMIT_STALE"
+                    job.error_message = conflict_msg
+                record_actor_audit(
                     session,
-                    project_id=project_id,
-                    proposal_id=proposal_id,
-                    revision=revision,
-                    error_code="BASE_COMMIT_STALE",
-                    error_message=conflict_msg,
-                    ts=ts,
-                )
-                _record_audit(
-                    session,
+                    actor,
                     action="zone_c_commit_conflict",
                     outcome="conflict",
                     request_id=request_id,
                     now=ts,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
                     reason_code=f"{project_id}:{proposal_id}:rev{revision}",
                 )
                 session.commit()
-                raise AppError(
-                    status_code=409,
-                    code="BASE_COMMIT_STALE",
-                    message=conflict_msg,
+                raise AppError.conflict(
+                    "BASE_COMMIT_STALE",
+                    conflict_msg,
                     data={
-                        "commit_run_id": existing_run.commit_run_id,
+                        "commit_run_id": conflict.commit_run_id,
                         "conflict": conflict_details,
                     },
                 )
@@ -2352,22 +1869,7 @@ def _execute_reconcile_or_commit(
                 }
                 for f in overlay_res.prepared_files
             ]
-            commit_run = _apply_committed_revision_to_db(
-                session,
-                project=project,
-                proposal=proposal,
-                rev=rev,
-                files=prepared_dicts,
-                commit_sha=new_sha,
-                parent_commit_sha=parent_sha,
-                commit_message=resolved_msg,
-                actor=actor,
-                request_id=request_id,
-                ts=ts,
-                recovered_from_git=False,
-            )
-            session.commit()
-            return _commit_run_to_detail(commit_run)
+            return persist(prepared_dicts, new_sha, parent_sha, resolved_msg, recovered=False)
 
 
 def commit_approved_revision(
@@ -2433,7 +1935,7 @@ def list_zone_c_commits(
 ) -> ZoneCCommitRunsData:
     """List Zone C commit runs and current Git HEAD for a project."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         stmt = (
             select(ZoneCCommitRun)

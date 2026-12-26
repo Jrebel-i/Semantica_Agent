@@ -11,18 +11,17 @@ source "${SCRIPT_DIR}/lib.sh"
 require_release_targets
 require_safe_namespace "${APP_NAMESPACE}"
 
-TARGET_COMMIT="${TARGET_COMMIT:-HEAD}"
-GIT_SHA_FULL="$(git -C "${REPO_ROOT}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
-GIT_SHA_SHORT="$(git -C "${REPO_ROOT}" rev-parse --short=7 "${GIT_SHA_FULL}")"
-APP_VERSION_RESOLVED="$(read_app_version "${REPO_ROOT}")"
-BUILD_ID="${BUILD_ID:-${APP_VERSION_RESOLVED}+${GIT_SHA_SHORT}}"
-RUN_ID="${RUN_ID:-$(date -u +%Y%m%d%H%M%S)-${GIT_SHA_SHORT}}"
-REMOTE_DOCKER_CMD="${REMOTE_DOCKER_CMD:-sudo -n docker}"
+resolve_release_commit
 REMOTE_BUILD_ROOT="${REMOTE_BUILD_ROOT:-/tmp/semantica-remote-build}"
 REMOTE_BUILD_DIR="${REMOTE_BUILD_ROOT}/${RUN_ID}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
+if [[ -z "${APP_VERSION:-}" ]]; then
+  archive_release_inputs "${TMP_DIR}"
+fi
+APP_VERSION_RESOLVED="$(read_app_version "${TMP_DIR}")"
+BUILD_ID="${BUILD_ID:-${APP_VERSION_RESOLVED}+${GIT_SHA_SHORT}}"
 ARCHIVE_PATH="${TMP_DIR}/semantica-${GIT_SHA_SHORT}.tar.gz"
 
 log_info "Archiving commit ${GIT_SHA_SHORT} from ${REPO_ROOT}..."
@@ -82,33 +81,15 @@ validate_image_digest "${RUNNER_IMAGE_DIGEST}" "RUNNER_IMAGE_DIGEST"
 REPORT_DIR="${REPORT_DIR:-${TMP_DIR}}"
 mkdir -p "${REPORT_DIR}"
 
-"${PYTHON_BIN}" - \
-  "${REPORT_DIR}/build-result.json" \
-  "${RUN_ID}" \
-  "${GIT_SHA_FULL}" \
-  "${GIT_SHA_SHORT}" \
-  "${APP_VERSION_RESOLVED}" \
-  "${BUILD_ID}" \
-  "${APP_IMAGE_DIGEST}" \
-  "${RUNNER_IMAGE_DIGEST}" \
-  "${REMOTE_BUILD_DIR}" <<'PYEOF'
-import json
-from pathlib import Path
-import sys
-
-out_path = Path(sys.argv[1])
-payload = {
-    "status": "built",
-    "run_id": sys.argv[2],
-    "git_sha_full": sys.argv[3],
-    "git_sha": sys.argv[4],
-    "app_version": sys.argv[5],
-    "build_id": sys.argv[6],
-    "app_image_digest": sys.argv[7],
-    "runner_image_digest": sys.argv[8],
-    "remote_build_dir": sys.argv[9],
-}
-out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-PYEOF
+write_release_report "${REPORT_DIR}/build-result.json" \
+  status "built" \
+  run_id "${RUN_ID}" \
+  git_sha_full "${GIT_SHA_FULL}" \
+  git_sha "${GIT_SHA_SHORT}" \
+  app_version "${APP_VERSION_RESOLVED}" \
+  build_id "${BUILD_ID}" \
+  app_image_digest "${APP_IMAGE_DIGEST}" \
+  runner_image_digest "${RUNNER_IMAGE_DIGEST}" \
+  remote_build_dir "${REMOTE_BUILD_DIR}"
 
 log_info "Remote build succeeded: app=${APP_IMAGE_DIGEST}, runner=${RUNNER_IMAGE_DIGEST}"

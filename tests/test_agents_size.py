@@ -2,6 +2,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_agents_size.py"
@@ -17,11 +18,15 @@ def run_check(directory: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_agents_size_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("char", ["a", "é", "汉", "🚀"])
+def test_agents_size_limit(tmp_path: Path, char: str) -> None:
     agents = tmp_path / "AGENTS.md"
-    agents.write_bytes(b"a" * 16000)
+    unit = char.encode()
+    count, padding = divmod(16000, len(unit))
+    exact = unit * count + b"a" * padding
+    agents.write_bytes(exact)
     assert run_check(tmp_path).returncode == 0
-    agents.write_bytes(b"a" * 16001)
+    agents.write_bytes(exact + b"a")
     result = run_check(tmp_path)
     assert result.returncode != 0
     assert "16001" in result.stderr

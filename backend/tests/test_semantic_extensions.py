@@ -1,8 +1,11 @@
 """S06.5 regression cases at validation, compilation and export boundaries."""
 
+from copy import deepcopy
+
 import pytest
 import yaml
 from native_air import air_tree, reviewed
+from sqlalchemy import event
 from test_document_snapshots import kb as kb
 from test_mapping_ledger import ledger as ledger
 from test_native_scoped_metrics import extension
@@ -22,6 +25,29 @@ SEM = "semantic_models/air.semantic_model.yaml"
 AIRPORT = "concept:air__airport"
 RULE = "rule:air__refund"
 SEG = "segment:air__android"
+
+
+@pytest.mark.parametrize("length", [4095, 4096, 4097])
+def test_committed_yaml_reuse_preserves_content_and_independent_edits(monkeypatch, length):
+    from unittest.mock import Mock
+
+    from semantica_agent.modules.semantics import baselines as files
+    from semantica_agent.modules.semantics.validator import StrictYamlError
+
+    source = "fields: [{name: 航司}]\n#".ljust(length, "a")
+    expected = {"fields": [{"name": "航司"}]}
+    parse = Mock(wraps=files.load_zone_c)
+    monkeypatch.setattr(files, "load_zone_c", parse)
+    for pid in ("cache_a", "cache_b"):
+        first = files.parse_file(pid, ONT, source)
+        first["fields"][0]["name"] = "机场"
+        assert files.parse_file(pid, ONT, source) == expected
+        assert files.parse_file(pid, ONT, source.replace("航司", "机场")) == first
+    assert parse.call_count == (4 if length <= 4096 else 6)
+    for _ in range(2):
+        with pytest.raises(StrictYamlError) as invalid:
+            files.parse_file("cache_b", ONT, "name: a\nname: a")
+        assert invalid.value.code == "SEMANTIC_DUPLICATE_KEY"
 
 
 def tree():
@@ -79,15 +105,21 @@ def validate(docs):
     )
 
 
-def test_role_selects_only_requested_binding_and_never_injects_segment():
+@pytest.mark.parametrize("role", ["arrival", "departure"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_role_selects_only_requested_binding_and_never_injects_segment(role, reverse):
     docs = tree()
+    extension(docs[SEM]["datasets"][0]["metrics"][0])["dimension_roles"][AIRPORT] = role
+    if reverse:
+        extension(docs[MAP])["bindings"].reverse()
     result = validate(docs)
     assert result.valid, result.issues
     assets = build_assets(docs)
     link_dependencies(assets)
     metric = assets["metric:air__net_sales_amt"]
-    assert "binding:air__arrival" in metric.sources
-    assert "binding:air__departure" not in metric.sources and SEG not in metric.sources
+    for name in ("arrival", "departure"):
+        assert (f"binding:air__{name}" in metric.sources) == (name == role)
+    assert SEG not in metric.sources
     assert "field:air.sales.os_type" in assets[SEG].sources
     assert assets[RULE].sources == [AIRPORT] and not assets[RULE].sql_eligible
     del extension(docs[SEM]["datasets"][0]["metrics"][0])["dimension_roles"]
@@ -152,6 +184,116 @@ def test_compiled_knowledge_rule_and_reviewed_replacement(kb):
             "/api/v1/knowledge/proj_kb/zone-c/entities", params=dict(entity_ref=RULE)
         )
         assert result.json()["data"]["selected_entity"]["structured_payload"] == rule
+
+
+def test_reviewed_rules_keep_long_scope_out_of_the_short_subtype(kb):
+    assert_rule_lengths(kb[0], "proj_kb")
+
+
+def assert_rule_lengths(client, project_id):
+    doc = tree()[ONT]
+    rules = doc["annotations"]["semantica"]["rules"]
+    original = rules.pop()
+    for n in (1, 31, 32, 33, 192, 256, 257, 513):
+        rules.append(
+            dict(
+                deepcopy(original),
+                ref=f"{RULE}_{n}",
+                scope="境" * n,
+                display_name="票" * min(n, 256),
+            )
+        )
+    reviewed(client, project_id, {ONT: yaml.safe_dump(doc, allow_unicode=True)})
+    for rule in rules:
+        result = client.get(
+            f"/api/v1/knowledge/{project_id}/zone-c/entities", params=dict(entity_ref=rule["ref"])
+        )
+        entity = result.raise_for_status().json()["data"]["selected_entity"]
+        assert entity["structured_payload"] == rule
+        assert entity["sub_type"] is None
+        assert entity["display_name"] == rule["display_name"]
+
+
+def test_zone_c_metadata_pages_do_not_read_file_bodies_or_cache_a_previous_revision(kb):
+    from unittest.mock import patch
+
+    from test_build_sources import compile_project
+
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.builds import sources
+    from semantica_agent.modules.projects.models import Project
+    from semantica_agent.modules.semantics.baselines import base_c_commit
+
+    client, _ = kb
+    engine = client.app.state.engine
+    url = "/api/v1/knowledge/proj_kb/zone-c/files"
+    docs = {}
+    for i in range(5):
+        title = f"air{i}"
+        concept = dict(
+            concept=f"Code{i}",
+            type="ValueType",
+            extends=["String"],
+            description="航司编码",
+            annotations=dict(
+                semantica=dict(
+                    schema_version=1, ref=f"concept:{title}__id", display_name=f"航司{i}"
+                )
+            ),
+        )
+        docs[f"ontology/{title}.ontology.yaml"] = yaml.safe_dump(
+            dict(version="0.3.0.dev0", name=title, ontology=[concept]), allow_unicode=True
+        )
+    reviewed(client, "proj_kb", docs)
+    target = next(iter(docs))
+    body_reads = []
+
+    def observe(conn, cursor, sql, *args):
+        if "zone_c_files.yaml_content" in sql:
+            body_reads.append(sql)
+
+    for phase in ("create", "update"):
+        if phase == "update":
+            docs[target] = docs[target].replace("航司编码", "航司业务编码")
+            reviewed(client, "proj_kb", {target: docs[target]}, phase)
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            with create_session_factory(engine)() as session:
+                project = session.get(Project, "proj_kb")
+                current = project.git_head
+                project.git_head = "forced_head"
+                assert base_c_commit(session, project) == "forced_head"
+                project.git_head = None
+                assert base_c_commit(session, project) == current
+            pages = [
+                client.get(url, params=dict(folder="ontology", page=i, page_size=2))
+                .raise_for_status()
+                .json()["data"]
+                for i in range(1, 4)
+            ]
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+        rows = [r for page in pages for r in page["items"]["items"]]
+        assert [r["file_path"] for r in rows] == list(docs)
+        assert all(page["selected_file"] is None for page in pages)
+        detail = client.get(url, params=dict(path=target)).raise_for_status().json()["data"]
+        assert yaml.safe_load(detail["selected_file"]["yaml_content"]) == yaml.safe_load(
+            docs[target]
+        )
+        assert rows[0].items() <= detail["selected_file"].items()
+        assert not body_reads
+        with (
+            patch.object(sources, "reviewed_files", wraps=sources.reviewed_files) as manifests,
+            patch.object(
+                sources, "verify_review_evidence", wraps=sources.verify_review_evidence
+            ) as evidence,
+        ):
+            view = compile_project(client)
+        assert view["reviews"].keys() == docs.keys()
+        assert view["c_commit"] == current
+        for verify in (manifests, evidence):
+            ids = [call.args[0].revision_id for call in verify.call_args_list]
+            assert len(ids) == len(set(ids)) == (1 if phase == "create" else 2)
 
 
 def test_ossie_reports_unrepresentable_assets(warehouse):

@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 
+from .quarantine import valid_coordinates
 from .wire import canonical_bytes
 
 PLANNER_VERSION = "adaptive-v1"
@@ -61,14 +62,7 @@ class Calibration:
     version: str = "cold-v1"
 
     def signature(self) -> dict[str, int | str]:
-        return dict(
-            visible_multiplier_milli=self.visible_multiplier_milli,
-            content_multiplier_milli=self.content_multiplier_milli,
-            wire_multiplier_milli=self.wire_multiplier_milli,
-            reasoning_reserve_tokens=self.reasoning_reserve_tokens,
-            sample_count=self.sample_count,
-            version=self.version,
-        )
+        return vars(self).copy()
 
 
 @dataclass(frozen=True)
@@ -125,14 +119,9 @@ def default_reasoning_reserve(output_tokens: int, *, disable_thinking: bool) -> 
 
 def cold_calibration(*, output_tokens: int, disable_thinking: bool) -> Calibration:
     return Calibration(
-        visible_multiplier_milli=SAFETY_MULTIPLIER_MILLI,
-        content_multiplier_milli=SAFETY_MULTIPLIER_MILLI,
-        wire_multiplier_milli=1000,
         reasoning_reserve_tokens=default_reasoning_reserve(
             output_tokens, disable_thinking=disable_thinking
         ),
-        sample_count=0,
-        version="cold-v1",
     )
 
 
@@ -169,25 +158,20 @@ def calibrate_profile(
     ]
     if len(complete) < MIN_CALIBRATION_SAMPLES:
         return cold_calibration(output_tokens=output_tokens, disable_thinking=disable_thinking)
-    vis_ratios = [
-        max(1000, ceil_div(r["actual_visible_tokens"] * 1000, r["predicted_visible_tokens"]))
-        for r in complete
-    ]
-    content_ratios = [
-        max(1000, ceil_div(r["actual_content_bytes"] * 1000, r["predicted_content_bytes"]))
-        for r in complete
-    ]
-    wire_ratios = [
-        max(1000, ceil_div(r["actual_wire_bytes"] * 1000, r["predicted_wire_bytes"]))
-        for r in complete
-    ]
+
+    def multiplier(metric):
+        actual, predicted = f"actual_{metric}", f"predicted_{metric}"
+        return _nearest_rank_p90(
+            [max(1000, ceil_div(r[actual] * 1000, r[predicted])) for r in complete]
+        )
+
     reasoning = (
         0 if disable_thinking else _nearest_rank_p90([r["reasoning_tokens"] for r in complete])
     )
     return Calibration(
-        visible_multiplier_milli=_nearest_rank_p90(vis_ratios),
-        content_multiplier_milli=_nearest_rank_p90(content_ratios),
-        wire_multiplier_milli=_nearest_rank_p90(wire_ratios),
+        visible_multiplier_milli=multiplier("visible_tokens"),
+        content_multiplier_milli=multiplier("content_bytes"),
+        wire_multiplier_milli=multiplier("wire_bytes"),
         reasoning_reserve_tokens=reasoning,
         sample_count=len(complete),
         version="p90-v1",
@@ -231,12 +215,10 @@ def estimate_stage(
     elif stage_family == "cross_piece_audit":
         vis = 96 + 32 * s + 18 * c + 24 * dependencies + 32 * findings
         content = 256 + 100 * s + 60 * c + 120 * dependencies + 160 * findings
-    elif stage_family == "stage2_extract":
-        vis = 96 + 120 * s + 150 * m + ceil_div(b, 5)
-        content = 256 + 350 * s + 450 * m + b
-    elif stage_family == "stage2_repair":
-        vis = 96 + 120 * s + 150 * m + ceil_div(b, 5) + 36 * d
-        content = 256 + 350 * s + 450 * m + b + 100 * d
+    elif stage_family in ("stage2_extract", "stage2_repair"):
+        repairs = d if stage_family == "stage2_repair" else 0
+        vis = 96 + 120 * s + 150 * m + ceil_div(b, 5) + 36 * repairs
+        content = 256 + 350 * s + 450 * m + b + 100 * repairs
     else:
         raise ValueError("UNKNOWN_STAGE_FAMILY")
     vis_milli = calibration.visible_multiplier_milli if calibration else SAFETY_MULTIPLIER_MILLI
@@ -287,33 +269,28 @@ def pack_units[T, R](
         raise ValueError("INVALID_MAX_UNITS")
     packed: list[R] = []
     current: list[T] = []
-    last: R | None = None
+    last: R  # Only the most recent successful expansion belongs in the result.
     for unit in units:
-        candidate = [*current, unit]
-        if len(candidate) <= max_units:
-            try:
-                built = build_group(candidate)
-            except CapacityExceeded:
-                built = None
-            if built is not None:
-                current = candidate
-                last = built
-                continue
         if current:
-            assert last is not None
+            if len(current) < max_units:
+                candidate = current + [unit]
+                try:
+                    built = build_group(candidate)
+                except CapacityExceeded:
+                    built = None
+                if built is not None:
+                    current, last = candidate, built
+                    continue
             packed.append(last)
-            current = []
-            last = None
+        current = [unit]
         try:
-            built = build_group([unit])
+            last = build_group(current)
         except CapacityExceeded:
             if build_singleton is None:
                 raise
-            built = build_singleton(unit)
-        current = [unit]
-        last = built
-    if current:
+            last = build_singleton(unit)
         assert last is not None
+    if current:
         packed.append(last)
     return packed
 
@@ -357,26 +334,7 @@ def bisect_codepoint_range(
     if end_offset - start_offset < 2 * min_codepoints:
         return None
     mid = (start_offset + end_offset) // 2
-    if mid - start_offset < min_codepoints or end_offset - mid < min_codepoints:
-        return None
     return (start_offset, mid), (mid, end_offset)
-
-
-def _interval_span(interval: SourceInterval) -> tuple[int, int, int, int]:
-    if interval.start_offset is not None and interval.end_offset is not None:
-        return (
-            interval.start_line,
-            interval.end_line,
-            interval.start_offset,
-            interval.end_offset,
-        )
-    return (interval.start_line, interval.end_line, -1, -1)
-
-
-def _interval_size(interval: SourceInterval) -> int:
-    if interval.start_offset is not None and interval.end_offset is not None:
-        return max(0, interval.end_offset - interval.start_offset)
-    return max(0, interval.end_line - interval.start_line + 1)
 
 
 def verify_subdivision_disjoint(
@@ -384,14 +342,20 @@ def verify_subdivision_disjoint(
     left_owned: Sequence[SourceInterval],
     right_owned: Sequence[SourceInterval],
 ) -> None:
+    """Partition sources by ID, or split a single known line/offset range exactly."""
     if not parent_owned or not left_owned or not right_owned:
         raise ValueError("INVALID_SUBDIVISION")
+    if any(
+        not valid_coordinates(s.start_line, s.end_line, s.start_offset, s.end_offset)
+        for group in (parent_owned, left_owned, right_owned)
+        for s in group
+    ):
+        raise ValueError("INVALID_SUBDIVISION")
     if len(parent_owned) > 1:
-        if tuple(left_owned) + tuple(right_owned) != tuple(parent_owned):
-            raise ValueError("INVALID_SUBDIVISION")
-        left_ids = {item.source_id for item in left_owned}
-        right_ids = {item.source_id for item in right_owned}
-        if left_ids & right_ids:
+        ids = {item.source_id for item in parent_owned}
+        if len(ids) != len(parent_owned) or tuple(left_owned) + tuple(right_owned) != tuple(
+            parent_owned
+        ):
             raise ValueError("INVALID_SUBDIVISION")
         return
     (parent,) = parent_owned
@@ -399,43 +363,22 @@ def verify_subdivision_disjoint(
         raise ValueError("INVALID_SUBDIVISION")
     (left,) = left_owned
     (right,) = right_owned
+    intervals = (parent, left, right)
     if left.source_id == right.source_id:
         raise ValueError("INVALID_SUBDIVISION")
-    if _interval_span(left) == _interval_span(right):
-        raise ValueError("INVALID_SUBDIVISION")
     if parent.start_line < parent.end_line:
-        if (
-            left.start_offset is not None
-            or left.end_offset is not None
-            or right.start_offset is not None
-            or right.end_offset is not None
-            or left.start_line != parent.start_line
-            or right.end_line != parent.end_line
-            or left.end_line + 1 != right.start_line
-            or left.start_line > left.end_line
-            or right.start_line > right.end_line
-        ):
-            raise ValueError("INVALID_SUBDIVISION")
-        return
-    if (
-        left.start_line != parent.start_line
-        or left.end_line != parent.end_line
-        or right.start_line != parent.start_line
-        or right.end_line != parent.end_line
-        or left.start_offset is None
-        or left.end_offset is None
-        or right.start_offset is None
-        or right.end_offset is None
-    ):
-        raise ValueError("INVALID_SUBDIVISION")
-    p_start = parent.start_offset or 0
-    if (
-        left.start_offset != p_start
-        or left.end_offset != right.start_offset
-        or left.start_offset >= left.end_offset
-        or right.start_offset >= right.end_offset
-        or (parent.end_offset is not None and right.end_offset != parent.end_offset)
-        or _interval_size(left) >= _interval_size(left) + _interval_size(right)
-        or _interval_size(right) >= _interval_size(left) + _interval_size(right)
-    ):
+        valid = (
+            all(s.start_offset is None for s in intervals)
+            and parent.start_line == left.start_line
+            and left.end_line + 1 == right.start_line
+            and right.end_line == parent.end_line
+        )
+    else:
+        valid = (
+            all(s.start_line == parent.start_line and s.start_offset is not None for s in intervals)
+            and parent.start_offset == left.start_offset
+            and left.end_offset == right.start_offset
+            and right.end_offset == parent.end_offset
+        )
+    if not valid:
         raise ValueError("INVALID_SUBDIVISION")

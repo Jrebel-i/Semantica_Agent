@@ -45,13 +45,25 @@ class QueryPlan(Base):
 
 
 def stale():
-    return AppError(
-        status_code=409, code="QUERY_PLAN_STALE", message="计划已过期或依据已变化，请重新校验"
-    )
+    return AppError.conflict("QUERY_PLAN_STALE", "计划已过期或依据已变化，请重新校验")
 
 
 def web_slot(sid, mid):
     return digest(json.dumps(["chat", sid, mid]))
+
+
+def web_plan(db, uid, slot, pid, *, lock=False, origin=None):
+    plan = db.get(QueryPlan, slot, with_for_update=lock)
+    if (
+        not plan
+        or plan.user_id != uid
+        or not plan.chat_session
+        or plan.chat_session.startswith("eval_")
+        or (pid and pid != plan.project_id)
+        or (origin and origin != (plan.chat_session, plan.message_id))
+    ):
+        raise AppError.not_found("QUERY_MESSAGE_NOT_FOUND", "查询消息不存在")
+    return plan
 
 
 def message_plan(chat, message_id, release_id, selected_refs):
@@ -74,14 +86,7 @@ def gold_slot(run_id):
 def evaluation_run(db, plan):
     """Only these two server-owned slots belong to an isolated evaluation question."""
     run = db.scalar(
-        select(ChatRun).where(
-            ChatRun.message_id == plan.message_id,
-            ChatRun.session_id == plan.chat_session,
-            ChatRun.user_id == plan.user_id,
-            ChatRun.project_id == plan.project_id,
-            ChatRun.release_id == plan.release_id,
-            ChatRun.is_evaluation.is_(True),
-        )
+        select(ChatRun).where(*targets.turn_scope(plan), ChatRun.is_evaluation.is_(True))
     )
     if (
         not run
@@ -94,18 +99,16 @@ def evaluation_run(db, plan):
 
 
 def require_active(db, plan):
-    actor = resolve_job_actor(db, user_id=plan.user_id, job_id=plan.slot)
+    actor = resolve_job_actor(
+        db, user_id=plan.user_id, job_id=plan.slot, project_id=plan.project_id
+    )
     require_permission(actor, "ask:chat", project_id=plan.project_id)
     project = db.get(Project, plan.project_id)
     if not project or project.status != "active" or project.project_type != "warehouse":
         raise stale()
     if current_id(db, plan.project_id) != plan.release_id:
         if plan.chat_session:
-            raise AppError(
-                status_code=409,
-                code="QUERY_RELEASE_CHANGED",
-                message="发布已切换，请按当前发布重新提问",
-            )
+            raise AppError.conflict("QUERY_RELEASE_CHANGED", "发布已切换，请按当前发布重新提问")
         raise stale()
     if plan.mcp_session:
         ctx = db.get(McpSession, plan.mcp_session)
@@ -267,6 +270,7 @@ def invalidate_cli(db, ctx):
         plan.validation = None
         plan.cli_request = None
         plan.revision += 1
+    return plan
 
 
 def _cli_refs(db, ctx):
@@ -278,9 +282,7 @@ def _cli_refs(db, ctx):
         if not card or card.session_hash != ctx.session_hash:
             raise stale()
         if not card.selected_option_key:
-            raise AppError(
-                status_code=409, code="CLARIFICATION_PENDING", message="请本人处理挂起的澄清"
-            )
+            raise AppError.conflict("CLARIFICATION_PENDING", "请本人处理挂起的澄清")
         selected = next(
             (item for item in card.options if item["key"] == card.selected_option_key), None
         )
@@ -290,20 +292,19 @@ def _cli_refs(db, ctx):
             raise stale()
         return selected["selected_refs"]
     if decision.get("options"):
-        raise AppError(status_code=409, code="CLARIFICATION_REQUIRED", message="请先发起口径澄清")
+        raise AppError.conflict("CLARIFICATION_REQUIRED", "请先发起口径澄清")
     if decision.get("can_generate_sql") is False:
         raise stale()
     return decision.get("selected_refs", [])
 
 
 def cli_validation(state, context, args):
-    slot = digest("mcp:" + context.session_hash)
     with Session(state.engine, expire_on_commit=False) as db, db.begin():
         refs = _cli_refs(db, context)
         version = context.release_id or current_id(db, context.project_id)
         if not version:
             raise stale()
-        plan = db.get(QueryPlan, slot, with_for_update=True)
+        plan = invalidate_cli(db, context)
         if plan:
             if (plan.user_id, plan.project_id, plan.mcp_session) != (
                 context.user_id,
@@ -311,23 +312,16 @@ def cli_validation(state, context, args):
                 context.session_hash,
             ):
                 raise stale()
-            plan.validation = None
-            plan.cli_request = None
-            plan.revision += 1
         else:
             plan = QueryPlan(
-                slot=slot,
+                slot=digest("mcp:" + context.session_hash),
                 user_id=context.user_id,
                 project_id=context.project_id,
                 release_id=version,
                 mcp_session=context.session_hash,
                 selected_refs=[],
             )
-    if (plan.user_id, plan.project_id, plan.release_id) != (
-        context.user_id,
-        context.project_id,
-        version,
-    ):
+    if plan.release_id != version:
         raise stale()
     plan.selected_refs = refs
     result = evaluate(state, plan, args["sql"], args["dialect"], context)
@@ -374,9 +368,7 @@ def recheck(state, plan):
     old = live.validation
     result = evaluate(state, live, old["sql"], old["dialect"])
     if not live.validation and result["errors"]:
-        raise AppError(
-            status_code=409, code="QUERY_TARGET_INVALID", message=" · ".join(result["errors"])
-        )
+        raise AppError.conflict("QUERY_TARGET_INVALID", " · ".join(result["errors"]))
     if not live.validation or {
         k: v for k, v in old.items() if k not in {"version", "expires_at"}
     } != {k: v for k, v in live.validation.items() if k not in {"version", "expires_at"}}:

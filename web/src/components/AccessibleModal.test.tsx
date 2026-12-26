@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { describe, expect, it } from 'vitest';
 import { AccessibleModal } from './AccessibleModal';
+import { getFocusableElements, trapTabFocus } from '../lib/focus';
 
 function ModalHarness() {
   const [open, setOpen] = useState(false);
@@ -22,6 +23,38 @@ function ModalHarness() {
 }
 
 describe('AccessibleModal', () => {
+  it('wraps both ends of every visible control subset and captures attempts from outside', () => {
+    for (let mask = 0; mask < 8; mask++) {
+      const { getByTestId, unmount } = render(
+        <>
+          <button data-testid="outside">打开</button>
+          <div data-testid="drawer">
+            <button disabled={!(mask & 1)}>返回</button>
+            <div hidden={!(mask & 2)}><a href="/">首页</a></div>
+            <fieldset disabled={!(mask & 4)}><input /></fieldset>
+          </div>
+        </>,
+      );
+      const drawer = getByTestId('drawer');
+      const outside = getByTestId('outside');
+      const visible = Array.from(drawer.querySelectorAll<HTMLElement>('button, a, input'))
+        .filter((_, i) => mask & (1 << i));
+      expect(getFocusableElements(drawer)).toEqual(visible);
+      for (const shiftKey of [false, true]) {
+        const edge = shiftKey ? visible[0] : visible.at(-1);
+        const target = shiftKey ? visible.at(-1) : visible[0];
+        for (const source of [outside, ...visible]) {
+          source.focus();
+          let captured = false;
+          trapTabFocus(drawer, { shiftKey, preventDefault: () => { captured = true; } });
+          expect(captured).toBe(source === outside || source === edge);
+          expect(document.activeElement).toBe(captured && target ? target : source);
+        }
+      }
+      unmount();
+    }
+  });
+
   it('closes only the top dialog and skips hidden and disabled controls', async () => {
     function Nested() {
       const [inner, setInner] = useState(false);

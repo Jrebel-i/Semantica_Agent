@@ -19,7 +19,7 @@ def _bounds(node, applies, predicates):
         if isinstance(node, exp.Or):
             del predicates[start:]
             if "equal" in a and "equal" in b:
-                predicates.append(f"({node.sql()})")
+                predicates.append(node)
                 return {"equal"}
             return set()
         return a | b
@@ -29,7 +29,7 @@ def _bounds(node, applies, predicates):
         and _literal(node.args["low"])
         and _literal(node.args["high"])
     ):
-        predicates.append(node.sql())
+        predicates.append(node)
         return {"low", "high"}
     if (
         isinstance(node, exp.In)
@@ -37,13 +37,13 @@ def _bounds(node, applies, predicates):
         and node.expressions
         and all(map(_literal, node.expressions))
     ):
-        predicates.append(node.sql())
+        predicates.append(node)
         return {"equal"}
     if isinstance(node, (exp.EQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
         normal = applies(node.this) and _literal(node.expression)
         if not normal and not (applies(node.expression) and _literal(node.this)):
             return set()
-        predicates.append(node.sql())
+        predicates.append(node)
         if isinstance(node, exp.EQ):
             return {"equal"}
         return {"low" if normal == isinstance(node, (exp.GT, exp.GTE)) else "high"}
@@ -61,7 +61,12 @@ def check_partitions(query, scans, bindings, partitions, result):
             predicates = []
             bounds = _bounds(where.this, applies, predicates) if where else set()
             if "equal" in bounds or {"low", "high"} <= bounds:
-                result.pruned.append(" AND ".join(predicates))
+                # An OR supersedes all its child proofs. Render only surviving roots.
+                result.pruned.append(
+                    " AND ".join(
+                        f"({p.sql()})" if isinstance(p, exp.Or) else p.sql() for p in predicates
+                    )
+                )
             else:
                 result.partition_errors.append(
                     f"{table} ({alias}) 缺少 {key} 的有效 WHERE 分区过滤"

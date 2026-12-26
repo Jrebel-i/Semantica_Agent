@@ -14,7 +14,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import extract_bearer_token
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import database_session
 from semantica_agent.modules.workspace.service_accounts import verify_mcp_service_account_token
 
 from . import turn
@@ -40,7 +40,7 @@ def result(rid, data, headers=None):
 
 def authenticate(request, project_id, scope="knowledge_read"):
     if project_id != project_id.strip() or len(request.headers.getlist("authorization")) != 1:
-        raise AppError(status_code=401, code="MCP_SA_INVALID", message="需要项目凭据")
+        raise AppError.unauthorized("MCP_SA_INVALID", "需要项目凭据")
     if turn.HEADER in request.headers:
         return turn.authorize(request, project_id, scope)
     return verify_mcp_service_account_token(
@@ -192,7 +192,7 @@ def dispatch(request, raw, actor):
         if (rid is None) != method.startswith("notifications/"):
             return error(-32600, "Invalid request")
     sid = request.headers.get("mcp-session-id")
-    with create_session_factory(request.app.state.engine)() as session:
+    with database_session(request.app.state.engine) as session:
         if method == "initialize" and sid is None:
             return initialize(session, actor, params, rid, request)
         if not sid or len(request.headers.getlist("mcp-session-id")) != 1:

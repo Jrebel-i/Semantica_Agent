@@ -4,21 +4,27 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter, defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from math import ceil
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, and_, delete, func, or_, select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import Engine, and_, case, delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer, object_session, selectinload
 
 from semantica_agent.config import Settings, zone_a_active_horizon_seconds
-from semantica_agent.core.envelope import PaginatedData
+from semantica_agent.core.envelope import PageModel, PaginatedData, project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import (
+    create_session_factory,
+    database_session,
+    read_snapshot,
+    scalar_page,
+)
+from semantica_agent.db.search import literal_filter, scan_literal
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PLATFORM_LLM_SK,
     resolve_credential_secret,
@@ -47,14 +53,15 @@ from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
-    _record_audit,
     _utc_now,
+    record_actor_audit,
 )
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 from semantica_agent.modules.operations.model_policy import resolve_model_policy
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.projects.usecases import require_knowledge_project
 
 from . import (
     batches,
@@ -84,10 +91,7 @@ class CreateFolderInput(BaseModel):
 
     folder_path: str = Field(min_length=1, max_length=240)
 
-    @field_validator("folder_path", mode="before")
-    @classmethod
-    def _strip_path(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
+    _strip_path = field_validator("folder_path", mode="before")(strip_text)
 
 
 class ZoneAFolderNode(BaseModel):
@@ -134,7 +138,7 @@ class ZoneADocumentListItem(BaseModel):
     updated_at_utc: str
 
 
-class ZoneATreeData(BaseModel):
+class ZoneATreeData(PageModel[ZoneADocumentListItem]):
     """Response payload for GET /api/v1/knowledge/{project_id}/zone-a/tree."""
 
     project_id: str
@@ -339,31 +343,15 @@ class ZoneADocumentDetailData(BaseModel):
     editable: bool = False
 
 
-def _require_zone_a_project(session, project_id: str, *, require_writable: bool) -> Project:  # type: ignore[no-untyped-def]
-    project = session.get(Project, project_id)
-    if project is None:
-        raise AppError(
-            status_code=404,
-            code="NOT_FOUND",
-            message=f"Project '{project_id}' not found",
-        )
+def _require_zone_a_project(
+    session: Session, project_id: str, *, require_writable: bool
+) -> Project:
     if require_writable:
         from semantica_agent.modules.builds.document_policy import guard_write
 
+        # Read the status only after guard_write acquires the project lock.
         guard_write(session, project_id)
-        if project.status == "archived":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_ARCHIVED_READ_ONLY",
-                message=f"Project '{project_id}' is archived and read-only",
-            )
-        if project.status != "active":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_NOT_ACTIVE",
-                message=f"Project '{project_id}' is not active",
-            )
-    return project
+    return require_knowledge_project(session, project_id, require_writable=require_writable)
 
 
 def _ensure_folder_chain(
@@ -377,25 +365,25 @@ def _ensure_folder_chain(
     if not folder_path:
         return
     parts = folder_path.split("/")
+    paths = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
     existing = set(
         session.scalars(
-            select(ZoneAFolder.folder_path).where(ZoneAFolder.project_id == project_id)
-        ).all()
-    )
-    acc = ""
-    for seg in parts:
-        acc = f"{acc}/{seg}" if acc else seg
-        if acc not in existing:
-            session.add(
-                ZoneAFolder(
-                    folder_id=f"fld_{uuid4().hex[:14]}",
-                    project_id=project_id,
-                    folder_path=acc,
-                    created_by=actor_user_id,
-                    created_at=ts,
-                )
+            select(ZoneAFolder.folder_path).where(
+                ZoneAFolder.project_id == project_id, ZoneAFolder.folder_path.in_(paths)
             )
-            existing.add(acc)
+        )
+    )
+    session.add_all(
+        ZoneAFolder(
+            folder_id=f"fld_{uuid4().hex[:14]}",
+            project_id=project_id,
+            folder_path=path,
+            created_by=actor_user_id,
+            created_at=ts,
+        )
+        for path in paths
+        if path not in existing
+    )
 
 
 def create_zone_a_folder(
@@ -411,14 +399,9 @@ def create_zone_a_folder(
     require_permission(actor, "knowledge:assets", project_id=project_id)
     normalized = normalize_folder_path(payload.folder_path)
     if not normalized:
-        raise AppError(
-            status_code=422,
-            code="DOC_INVALID_PATH",
-            message="Folder path must not be empty",
-        )
+        raise AppError.invalid("DOC_INVALID_PATH", "Folder path must not be empty")
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
         _require_zone_a_project(session, project_id, require_writable=True)
         _ensure_folder_chain(
             session,
@@ -427,15 +410,13 @@ def create_zone_a_folder(
             actor_user_id=actor.user.user_id,
             ts=ts,
         )
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="zone_a_folder_created",
             outcome="success",
             request_id=request_id,
             now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             reason_code=f"{project_id}:{normalized}",
         )
         session.commit()
@@ -448,45 +429,83 @@ def create_zone_a_folder(
     )
 
 
-def _build_folder_tree(
-    all_paths: set[str],
-    doc_paths_all: list[str],
-    doc_paths_matching: list[str],
-) -> list[ZoneAFolderNode]:
-    expanded_paths: set[str] = set()
-    for p in set(all_paths) | set(doc_paths_all):
-        if not p:
-            continue
-        acc = ""
-        for seg in p.split("/"):
-            acc = f"{acc}/{seg}" if acc else seg
-            expanded_paths.add(acc)
+def _build_folder_tree(paths, totals: Counter[str], matches: Counter[str]) -> list[ZoneAFolderNode]:
+    children = defaultdict(set)
+    for path in set(paths) | totals.keys():
+        while path:
+            parent = path.rpartition("/")[0]
+            if path in children[parent]:
+                break
+            children[parent].add(path)
+            path = parent
 
-    def count_prefix(paths: list[str], prefix: str) -> int:
-        sub_prefix = f"{prefix}/"
-        return sum(1 for item in paths if item == prefix or item.startswith(sub_prefix))
+    def nodes(parent):
+        for path in sorted(children.get(parent, ())):
+            subfolders = list(nodes(path))
+            yield ZoneAFolderNode(
+                path=path,
+                name=path.rsplit("/", 1)[-1],
+                doc_count=totals[path] + sum(n.doc_count for n in subfolders),
+                matching_count=matches[path] + sum(n.matching_count for n in subfolders),
+                children=subfolders,
+            )
 
-    children_by_parent: dict[str, list[str]] = {}
-    for p in sorted(expanded_paths):
-        parent = p.rsplit("/", 1)[0] if "/" in p else ""
-        children_by_parent.setdefault(parent, []).append(p)
-
-    def build_node(path: str) -> ZoneAFolderNode:
-        return ZoneAFolderNode(
-            path=path,
-            name=path.rsplit("/", 1)[-1],
-            doc_count=count_prefix(doc_paths_all, path),
-            matching_count=count_prefix(doc_paths_matching, path),
-            children=[build_node(child) for child in children_by_parent.get(path, [])],
-        )
-
-    return [build_node(root_path) for root_path in children_by_parent.get("", [])]
+    return list(nodes(""))
 
 
 def _effective_versions(session: Session, project_id: str) -> dict[str, str]:
     from semantica_agent.modules.builds.views import effective_document_versions
 
     return effective_document_versions(session, project_id)
+
+
+def _document(session: Session, project_id: str, doc_id: str, *, lock=False) -> ZoneADocument:
+    query = select(ZoneADocument).filter_by(project_id=project_id, doc_id=doc_id)
+    doc = session.scalar(query.with_for_update() if lock else query)
+    if doc is None:
+        raise AppError.not_found(
+            "NOT_FOUND", f"Document '{doc_id}' not found in project '{project_id}'"
+        )
+    return doc
+
+
+def _document_list_item(doc, effective, review) -> ZoneADocumentListItem:
+    return project_row(
+        ZoneADocumentListItem,
+        doc,
+        latest_version_id=doc.latest_version_id or "",
+        latest_version_number=int(doc.latest_version_number),
+        effective_version_id=effective.get(doc.doc_id),
+        is_deprecated=bool(doc.is_deprecated),
+        is_frozen=bool(doc.is_frozen),
+        **_quarantine_fields(_safe_json_obj(review, {})),
+        updated_at_utc=_format_utc(doc.updated_at),
+    )
+
+
+def _tree_hits(session: Session, project_id: str, status: str | None, q: str):
+    doc, version = ZoneADocument, ZoneADocumentVersion
+    # A just-imported project can still have a row estimate of one.
+    # Correlate both keys to avoid rescanning every version for each document.
+    body = (
+        select(version.normalized_text)
+        .where(version.version_id == doc.latest_version_id, version.project_id == doc.project_id)
+        .scalar_subquery()
+    )
+    stmt = (
+        select(doc.doc_id, doc.folder_path)
+        .where(doc.project_id == project_id)
+        .order_by(doc.updated_at.desc(), doc.doc_id)
+    )
+    if status:
+        stmt = stmt.where(doc.migration_status == status)
+    document = (
+        doc.filename + "\n" + doc.title + "\n" + doc.folder_path + "\n" + func.coalesce(body, "")
+    )
+    predicate = literal_filter(session, q, document)
+    if predicate is None:
+        return scan_literal(session, stmt, q, document, batch=128)
+    return session.connection().execute(stmt.where(predicate).execution_options(yield_per=1024))
 
 
 def get_zone_a_tree(
@@ -503,134 +522,99 @@ def get_zone_a_tree(
     """Return nested folder tree, 5-state counts, and paginated documents for Zone A."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
     normalized_folder = normalize_folder_path(folder_path) if folder_path else None
-    session_factory = create_session_factory(engine)
-    try:
-        with session_factory() as session:
-            project = _require_zone_a_project(session, project_id, require_writable=False)
-            folder_rows = list(
-                session.scalars(
-                    select(ZoneAFolder.folder_path).where(ZoneAFolder.project_id == project_id)
-                ).all()
-            )
-            docs = list(
-                session.scalars(
-                    select(ZoneADocument)
-                    .where(ZoneADocument.project_id == project_id)
-                    .order_by(ZoneADocument.updated_at.desc(), ZoneADocument.doc_id.asc())
-                ).all()
-            )
-            effective = _effective_versions(session, project_id) if docs else {}
-            latest_ver_ids = [d.latest_version_id for d in docs if d.latest_version_id]
-            ver_text_map: dict[str, str] = {}
-            if latest_ver_ids:
-                for vid, norm_text in session.execute(
-                    select(
-                        ZoneADocumentVersion.version_id,
-                        ZoneADocumentVersion.normalized_text,
-                    ).where(ZoneADocumentVersion.version_id.in_(latest_ver_ids))
-                ).all():
-                    ver_text_map[str(vid)] = str(norm_text)
-    except SQLAlchemyError as exc:
-        raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while loading Zone A documents",
-        ) from exc
-
-    counts = ZoneAStatusCounts(all=len(docs))
-    for doc in docs:
-        if doc.migration_status == "synced":
-            counts.synced += 1
-        elif doc.migration_status == "migrating":
-            counts.migrating += 1
-        elif doc.migration_status == "verify_warning":
-            counts.verify_warning += 1
-        elif doc.migration_status == "failed":
-            counts.failed += 1
-        else:
-            counts.pending += 1
-
-    q = search.strip().lower() if search and search.strip() else None
-
-    def matches_search_and_status(d: ZoneADocument) -> bool:
-        if status and d.migration_status != status:
-            return False
-        if q:
-            body_text = ver_text_map.get(d.latest_version_id or "", "")
-            haystack = f"{d.filename}\n{d.title}\n{d.folder_path}\n{body_text}".lower()
-            if q not in haystack:
-                return False
-        return True
-
-    search_matched = [d for d in docs if matches_search_and_status(d)]
-    folder_nodes = _build_folder_tree(
-        set(folder_rows),
-        [d.folder_path for d in docs],
-        [d.folder_path for d in search_matched],
-    )
-
-    if normalized_folder is not None and normalized_folder != "":
-        sub_prefix = f"{normalized_folder}/"
-        filtered_docs = [
-            d
-            for d in search_matched
-            if d.folder_path == normalized_folder or d.folder_path.startswith(sub_prefix)
-        ]
-    else:
-        filtered_docs = search_matched
-
-    total = len(filtered_docs)
-    total_pages = ceil(total / page_size) if total > 0 else 0
+    q = (search or "").strip().lower()
     start = (page - 1) * page_size
-    page_items = filtered_docs[start : start + page_size]
-    task_ids = [d.latest_task_id for d in page_items if d.latest_task_id]
-    with session_factory() as session:
-        quarantine_by_task = (
-            {
-                key: _quarantine_fields(_safe_json_obj(raw, {}))
-                for key, raw in session.execute(
-                    select(
-                        ZoneAMigrationTask.task_id, ZoneAMigrationTask.verification_payload_json
-                    ).where(
-                        ZoneAMigrationTask.project_id == project_id,
-                        ZoneAMigrationTask.task_id.in_(task_ids),
-                    )
-                )
-            }
-            if task_ids
-            else {}
+    doc, task = ZoneADocument, ZoneAMigrationTask
+    scope = doc.project_id == project_id
+    totals, matches, states = Counter(), Counter(), Counter()
+    page_ids, total = [], 0
+    prefix = (normalized_folder or "") + "/"
+    with read_snapshot(
+        engine, "Database dependency unavailable while loading Zone A documents"
+    ) as session:
+        project = _require_zone_a_project(session, project_id, require_writable=False)
+        folders = session.scalars(
+            select(ZoneAFolder.folder_path).filter_by(project_id=project_id)
+        ).all()
+        groups = (
+            select(doc.folder_path, doc.migration_status, func.count())
+            .where(scope)
+            .group_by(doc.folder_path, doc.migration_status)
         )
+        for path, state, n in session.execute(groups):
+            totals[path] += n
+            states[state] += n
+            if not q and (not status or state == status):
+                matches[path] += n
 
-    return ZoneATreeData(
+        def included(path):
+            return not normalized_folder or path == normalized_folder or path.startswith(prefix)
+
+        # Only bind a status actually present in this snapshot. Unknown input,
+        # including a NUL that PostgreSQL cannot store, matches no document.
+        if q and (not status or states[status]):
+            for uid, path in _tree_hits(session, project_id, status, q):
+                matches[path] += 1
+                if included(path):
+                    if start <= total < start + page_size:
+                        page_ids.append(uid)
+                    total += 1
+        else:
+            total = sum(n for path, n in matches.items() if included(path))
+
+        items = []
+        if start < total:
+            effective = _effective_versions(session, project_id)
+            page_rows = select(doc).where(scope)
+            if q:
+                page_rows = page_rows.where(doc.doc_id.in_(page_ids))
+            else:
+                if status:
+                    page_rows = page_rows.where(doc.migration_status == status)
+                if normalized_folder:
+                    # LIKE would change the meaning of %, _ and case on SQLite.
+                    page_rows = page_rows.where(
+                        or_(
+                            doc.folder_path == normalized_folder,
+                            func.substr(doc.folder_path, 1, len(prefix)) == prefix,
+                        )
+                    )
+                page_rows = page_rows.order_by(doc.updated_at.desc(), doc.doc_id)
+                page_rows = page_rows.offset(start).limit(page_size)
+            # Paginate before looking up the review so deep pages skip those reads.
+            window = page_rows.subquery()
+            cols = window.c
+            review = (
+                select(task.verification_payload_json)
+                .where(task.task_id == cols.latest_task_id, task.project_id == cols.project_id)
+                .scalar_subquery()
+            )
+            rows = select(window, review.label("review")).order_by(
+                cols.updated_at.desc(), cols.doc_id
+            )
+            items = [
+                _document_list_item(row, effective, row.review) for row in session.execute(rows)
+            ]
+    # Preserve the legacy pending bucket for unknown historical states.
+    counts = ZoneAStatusCounts(
+        all=states.total(),
+        synced=states["synced"],
+        migrating=states["migrating"],
+        verify_warning=states["verify_warning"],
+        failed=states["failed"],
+    )
+    counts.pending = (
+        counts.all - counts.synced - counts.migrating - counts.verify_warning - counts.failed
+    )
+    return ZoneATreeData.page_of(
+        items,
+        total,
+        page,
+        page_size,
         project_id=project.project_id,
         project_type=project.project_type,
-        folders=folder_nodes,
+        folders=_build_folder_tree(folders, totals, matches),
         status_counts=counts,
-        items=[
-            ZoneADocumentListItem(
-                doc_id=d.doc_id,
-                project_id=d.project_id,
-                folder_path=d.folder_path,
-                filename=d.filename,
-                title=d.title,
-                file_format=d.file_format,
-                latest_version_id=d.latest_version_id or "",
-                latest_version_number=int(d.latest_version_number),
-                published_version_id=d.published_version_id,
-                effective_version_id=effective.get(d.doc_id),
-                migration_status=d.migration_status,  # type: ignore[arg-type]
-                is_deprecated=bool(d.is_deprecated),
-                is_frozen=bool(d.is_frozen),
-                latest_task_id=d.latest_task_id,
-                **quarantine_by_task.get(d.latest_task_id, {}),
-                updated_at_utc=_format_utc(d.updated_at),
-            )
-            for d in page_items
-        ],
-        page=page,
-        page_size=page_size,
-        total=total,
-        total_pages=total_pages,
     )
 
 
@@ -670,10 +654,8 @@ def _ensure_migration_job(
             if existing.job_id == task.job_id:
                 return False
             if _safe_json_obj(existing.payload_json, None) != payload:
-                raise AppError(
-                    status_code=409,
-                    code="JOB_ALREADY_ACTIVE",
-                    message="Migration job belongs to a different task",
+                raise AppError.conflict(
+                    "JOB_ALREADY_ACTIVE", "Migration job belongs to a different task"
                 )
             task.job_id = existing.job_id
             return True
@@ -749,11 +731,7 @@ def upload_zone_a_documents(
     """Validate, parse, deduplicate, and enqueue Zone A document versions atomically per item."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
     if not files:
-        raise AppError(
-            status_code=422,
-            code="VALIDATION_ERROR",
-            message="At least one document file must be uploaded",
-        )
+        raise AppError.invalid("VALIDATION_ERROR", "At least one document file must be uploaded")
     normalized_folder = normalize_folder_path(folder_path)
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
@@ -900,15 +878,13 @@ def upload_zone_a_documents(
             doc.updated_at = ts
 
             try:
-                _record_audit(
+                record_actor_audit(
                     session,
+                    actor,
                     action="zone_a_document_imported",
                     outcome="success",
                     request_id=request_id,
                     now=ts,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
                     reason_code=f"{project_id}:{doc.doc_id}:v{next_ver_no}",
                 )
                 session.flush()
@@ -967,18 +943,8 @@ def upload_zone_a_documents(
     )
 
 
-def _serialize_version(row: ZoneADocumentVersion) -> DocumentVersionSummary:
-    return DocumentVersionSummary(
-        version_id=row.version_id,
-        version_number=int(row.version_number),
-        content_sha256=row.content_sha256,
-        snapshot_sha256=row.snapshot_sha256,
-        file_format=row.file_format,
-        file_size_bytes=int(row.file_size_bytes),
-        parser_version=row.parser_version,
-        migration_status=row.migration_status,  # type: ignore[arg-type]
-        created_at_utc=_format_utc(row.created_at),
-    )
+def _serialize_version(row) -> DocumentVersionSummary:
+    return project_row(DocumentVersionSummary, row, created_at_utc=_format_utc(row.created_at))
 
 
 def get_zone_a_document_detail(
@@ -995,41 +961,49 @@ def get_zone_a_document_detail(
 ) -> ZoneADocumentDetailData:
     """Read an immutable versioned original with deterministic line & section anchors."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with read_snapshot(engine) as session:
         _require_zone_a_project(session, project_id, require_writable=False)
-        doc = session.get(ZoneADocument, doc_id)
-        if doc is None or doc.project_id != project_id:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Document '{doc_id}' not found in project '{project_id}'",
-            )
-        versions = list(
-            session.scalars(
-                select(ZoneADocumentVersion)
-                .where(
-                    ZoneADocumentVersion.doc_id == doc_id,
-                    ZoneADocumentVersion.project_id == project_id,
-                )
-                .order_by(ZoneADocumentVersion.version_number.desc())
-            ).all()
+        doc = _document(session, project_id, doc_id)
+        v = ZoneADocumentVersion
+        # Historical metadata is always visible. Project source fields only for the
+        # requested version, or the greatest version number when no ID was given.
+        # Version IDs are non-null. A NUL in a requested ID can never match,
+        # and cannot be passed to PostgreSQL as a text parameter.
+        selected = (
+            v.version_id == (None if "\0" in version_id else version_id)
+            if version_id
+            else v.version_number == func.max(v.version_number).over()
         )
+        from_source = selected & (v.snapshot_sha256.is_(None) | (v.snapshot_sha256 == ""))
+        source_fields = v.sections_json, v.lines_json, v.outbound_hints_json, v.parser_warnings_json
+        versions = session.execute(
+            select(
+                v.version_id,
+                v.version_number,
+                v.content_sha256,
+                v.snapshot_sha256,
+                v.file_format,
+                v.file_size_bytes,
+                v.parser_version,
+                v.migration_status,
+                v.created_at,
+                *(case((from_source, column)).label(column.key) for column in source_fields),
+            )
+            .where(v.doc_id == doc_id, v.project_id == project_id)
+            .order_by(v.version_number.desc())
+        ).all()
         if not versions:
-            raise AppError(
-                status_code=404,
-                code="DOC_VERSION_NOT_FOUND",
-                message=f"No imported versions found for document '{doc_id}'",
+            raise AppError.not_found(
+                "DOC_VERSION_NOT_FOUND", f"No imported versions found for document '{doc_id}'"
             )
 
         if version_id:
             active = next((v for v in versions if v.version_id == version_id), None)
             if active is None:
                 # Refuse falling back to latest version when historical version is missing.
-                raise AppError(
-                    status_code=404,
-                    code="DOC_VERSION_NOT_FOUND",
-                    message=f"Document version '{version_id}' is missing or unavailable",
+                raise AppError.not_found(
+                    "DOC_VERSION_NOT_FOUND",
+                    f"Document version '{version_id}' is missing or unavailable",
                 )
         else:
             active = versions[0]
@@ -1044,9 +1018,7 @@ def get_zone_a_document_detail(
                 frozen["content_sha256"] != active.content_sha256
                 or frozen["parser_version"] != active.parser_version
             ):
-                raise AppError(
-                    status_code=404, code="DOC_VERSION_NOT_FOUND", message="原始版本证据不可用"
-                )
+                raise AppError.not_found("DOC_VERSION_NOT_FOUND", "原始版本证据不可用")
         version_task = session.scalar(
             select(ZoneAMigrationTask)
             .options(selectinload(ZoneAMigrationTask.batches))
@@ -1064,17 +1036,21 @@ def get_zone_a_document_detail(
             if version_task is not None
             else None
         )
-        mention_rows = list(
-            session.scalars(
-                select(ZoneAConceptMention)
-                .where(
-                    ZoneAConceptMention.project_id == project_id,
-                    ZoneAConceptMention.version_id == active.version_id,
-                )
-                .order_by(
-                    ZoneAConceptMention.start_line.asc(), ZoneAConceptMention.mention_id.asc()
-                )
-            ).all()
+        mention_rows = (
+            []
+            if frozen
+            else list(
+                session.scalars(
+                    select(ZoneAConceptMention)
+                    .where(
+                        ZoneAConceptMention.project_id == project_id,
+                        ZoneAConceptMention.version_id == active.version_id,
+                    )
+                    .order_by(
+                        ZoneAConceptMention.start_line.asc(), ZoneAConceptMention.mention_id.asc()
+                    )
+                ).all()
+            )
         )
 
     raw_sections = frozen["sections"] if frozen else json.loads(active.sections_json)
@@ -1086,9 +1062,7 @@ def get_zone_a_document_detail(
     if section_id:
         sec_match = next((s for s in sections if s.section_id == section_id), None)
         if sec_match is None or (not version_id and len(versions) > 1):
-            raise AppError(
-                status_code=422, code="DOC_INVALID_RANGE", message="请明确原文版本并核对章节"
-            )
+            raise AppError.invalid("DOC_INVALID_RANGE", "请明确原文版本并核对章节")
         highlighted = HighlightedLineRange(
             start_line=sec_match.start_line,
             end_line=sec_match.end_line,
@@ -1114,9 +1088,7 @@ def get_zone_a_document_detail(
                 )
             )
         ):
-            raise AppError(
-                status_code=422, code="DOC_INVALID_RANGE", message="原文行号与指定版本或章节不符"
-            )
+            raise AppError.invalid("DOC_INVALID_RANGE", "原文行号与指定版本或章节不符")
         highlighted = HighlightedLineRange(
             start_line=start_line, end_line=end_line, section_id=anchor.section_id
         )
@@ -1139,13 +1111,13 @@ def get_zone_a_document_detail(
         if isinstance(ver_payload.get("pending_verification_items"), list)
         else gen_payload.get("pending_verification_items", [])
     )
-    outbound_hints = _safe_json_obj(active.outbound_hints_json, [])
-    parser_warnings = _safe_json_obj(active.parser_warnings_json, [])
-
     if frozen:
         candidates_list = frozen["candidates"]
         outbound_hints = frozen["outbound_hints"]
         parser_warnings = frozen["parser_warnings"]
+    else:
+        outbound_hints = _safe_json_obj(active.outbound_hints_json, [])
+        parser_warnings = _safe_json_obj(active.parser_warnings_json, [])
     preflight_notices = [
         notice.as_dict() for notice in lint_zone_a_document(lines, sections, outbound_hints)
     ]
@@ -1154,16 +1126,11 @@ def get_zone_a_document_detail(
         list(existing_review_notices) if isinstance(existing_review_notices, list) else []
     )
     review_notice_items.extend(preflight_notices)
-    return ZoneADocumentDetailData(
-        doc_id=doc.doc_id,
-        project_id=doc.project_id,
-        folder_path=doc.folder_path,
-        filename=doc.filename,
-        title=doc.title,
-        file_format=doc.file_format,
+    return project_row(
+        ZoneADocumentDetailData,
+        doc,
         is_deprecated=bool(doc.is_deprecated),
         is_frozen=bool(doc.is_frozen),
-        published_version_id=doc.published_version_id,
         effective_version_id=effective.get(doc.doc_id),
         active_version=_serialize_version(active),
         versions=[_serialize_version(v) for v in versions],
@@ -1183,26 +1150,10 @@ def get_zone_a_document_detail(
         mentions=[ZoneAConceptMentionItem.model_validate(m) for m in frozen["mentions"]]
         if frozen
         else [
-            ZoneAConceptMentionItem(
-                mention_id=m.mention_id,
-                parser_version=m.parser_version,
-                section_id=m.section_id,
-                start_line=int(m.start_line),
-                end_line=int(m.end_line),
-                normalized_term=m.normalized_term,
-                start_offset=m.start_offset,
-                end_offset=m.end_offset,
-                triage_category=m.triage_category,
-                mention_role=m.mention_role,
-                summary_claim=m.summary_claim,
+            project_row(
+                ZoneAConceptMentionItem,
+                m,
                 unresolved_terms=[str(x) for x in _safe_json_obj(m.unresolved_terms_json, [])],
-                business_domain=m.business_domain,
-                applicable_scope=m.applicable_scope,
-                effective_from=m.effective_from,
-                effective_to=m.effective_to,
-                statement_type=m.statement_type,
-                source_authority=m.source_authority,
-                matched_entity_ref=m.matched_entity_ref,
             )
             for m in mention_rows
         ],
@@ -1228,7 +1179,7 @@ def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
 
 def _quarantine_fields(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict) or not payload.get("partial_quarantine"):
-        return {}
+        return dict(partial_quarantine=False, quarantined_count=0, quarantined_sources=[])
     from semantica_agent.semantic_audit.quarantine import stage1_entry_quarantinable, valid_span
 
     sources = payload.get("quarantined_sources")
@@ -1278,16 +1229,10 @@ def _serialize_task(
             unreconciled = _unreconciled_overrun_call_ids(sess, row.project_id, row.task_id)
             if unreconciled:
                 outstanding = unreconciled[0]
-    return ZoneAMigrationTaskItem(
-        task_id=row.task_id,
-        project_id=row.project_id,
-        doc_id=row.doc_id,
-        version_id=row.version_id,
-        job_id=row.job_id,
-        status=row.status,  # type: ignore[arg-type]
-        stage=row.stage,
+    return project_row(
+        ZoneAMigrationTaskItem,
+        row,
         attempt_count=int(row.attempt_count),
-        failure_stage=row.failure_stage,
         outstanding_call_id=outstanding,
         batches=[
             BatchProgress(
@@ -1298,15 +1243,10 @@ def _serialize_task(
             for b in row.batches
         ],
         completed_stages=[str(x) for x in completed] if isinstance(completed, list) else [],
-        generate_model=row.generate_model,
-        verify_model=row.verify_model,
-        candidate_manifest_sha256=row.candidate_manifest_sha256,
         legacy_baseline=bool(row.legacy_baseline),
         stale_ignored=bool(row.stale_ignored),
         requires_human_review=bool(row.requires_human_review),
         **_quarantine_fields(verification),
-        error_code=row.error_code,
-        error_detail=row.error_detail,
         created_at_utc=_format_utc(row.created_at),
         updated_at_utc=_format_utc(row.updated_at),
     )
@@ -1325,15 +1265,13 @@ def list_zone_a_migration_tasks(
 ) -> PaginatedData[ZoneAMigrationTaskItem]:
     """Return paginated Zone A migration tasks scoped to `project_id`."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with read_snapshot(engine) as session:
         _require_zone_a_project(session, project_id, require_writable=False)
         filters = [ZoneAMigrationTask.project_id == project_id]
         if status:
             filters.append(ZoneAMigrationTask.status == status)
         if doc_id:
             filters.append(ZoneAMigrationTask.doc_id == doc_id)
-        total = session.scalar(select(func.count(ZoneAMigrationTask.task_id)).where(*filters))
         stmt = (
             select(ZoneAMigrationTask)
             .options(
@@ -1342,20 +1280,11 @@ def list_zone_a_migration_tasks(
             )
             .where(*filters)
             .order_by(ZoneAMigrationTask.updated_at.desc(), ZoneAMigrationTask.task_id.asc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
         )
-        rows = session.scalars(stmt).all()
+        total, rows = scalar_page(session, stmt, (page - 1) * page_size, page_size)
         timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
         items = [_serialize_task(r, timeout_seconds=timeout_seconds) for r in rows]
-    total_pages = ceil(total / page_size) if total > 0 else 0
-    return PaginatedData(
-        items=items,
-        page=page,
-        page_size=page_size,
-        total=total,
-        total_pages=total_pages,
-    )
+    return PaginatedData.page_of(items, total, page, page_size)
 
 
 def _migration_source(session, settings, doc, version, project_type, lines):
@@ -1559,15 +1488,13 @@ def _reconcile_call(
     request_id: str,
     now: datetime,
 ) -> None:
-    _record_audit(
+    record_actor_audit(
         session,
+        actor,
         action="zone_a_call_reconciled",
         outcome="retry",
         request_id=request_id,
         now=now,
-        actor_user_id=actor.user.user_id,
-        actor_username=actor.user.username,
-        session_id=actor.session_id,
         project_id=project_id,
         target_id=task.task_id,
         reason_code=call_id,
@@ -1596,25 +1523,20 @@ def retry_zone_a_migration_task(
     require_permission(actor, "knowledge:assets", project_id=project_id)
     timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    with database_session(engine) as session:
         project = _require_zone_a_project(session, project_id, require_writable=True)
         task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if task is None or task.project_id != project_id:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Migration task '{task_id}' not found in project '{project_id}'",
+            raise AppError.not_found(
+                "NOT_FOUND", f"Migration task '{task_id}' not found in project '{project_id}'"
             )
         version = session.get(ZoneADocumentVersion, task.version_id)
         if version is None:
-            raise AppError(
-                status_code=404,
-                code="DOC_VERSION_NOT_FOUND",
-                message="Document version for migration task is missing",
+            raise AppError.not_found(
+                "DOC_VERSION_NOT_FOUND", "Document version for migration task is missing"
             )
         if _call_is_active(task, ts, timeout_seconds=timeout_seconds):
-            raise AppError(status_code=409, code="MODEL_CALL_ACTIVE", message="模型调用尚在进行")
+            raise AppError.conflict("MODEL_CALL_ACTIVE", "模型调用尚在进行")
         overrun_ids = (
             _overrun_call_ids(session, task_id) if task.error_code == "MODEL_USAGE_OVERRUN" else []
         )
@@ -1635,9 +1557,7 @@ def retry_zone_a_migration_task(
             and reconciled_call_id != task.outstanding_call_id
             and not reconciling_overrun
         ):
-            raise AppError(
-                status_code=409, code="STALE_RECONCILIATION", message="任务已更新，请重新核对"
-            )
+            raise AppError.conflict("STALE_RECONCILIATION", "任务已更新，请重新核对")
         if task.status == "pending" and _ensure_migration_job(
             session, task, version, user_id=actor.user.user_id, now=ts, repair=True
         ):
@@ -1645,19 +1565,15 @@ def retry_zone_a_migration_task(
             return _serialize_task(task, timeout_seconds=timeout_seconds)
         uncertain = task.outstanding_call_id is not None
         if uncertain and reconciled_call_id != task.outstanding_call_id:
-            raise AppError(
-                status_code=409,
-                code="MODEL_RESULT_UNKNOWN",
-                message="请先核对本次网关调用结果，再确认是否重试",
+            raise AppError.conflict(
+                "MODEL_RESULT_UNKNOWN", "请先核对本次网关调用结果，再确认是否重试"
             )
         if task.status not in {"failed", "verify_warning"} and not uncertain:
-            raise AppError(
-                status_code=409,
-                code="TASK_NOT_RETRYABLE",
-                message=f"Migration task status '{task.status}' cannot be retried",
+            raise AppError.conflict(
+                "TASK_NOT_RETRYABLE", f"Migration task status '{task.status}' cannot be retried"
             )
         if task.stale_ignored:
-            raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
+            raise AppError.conflict("TASK_NOT_RETRYABLE", "请使用最新任务")
         budget_error = task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
         window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
         semantic_replan_error = task.status == "failed" and task.error_code in {
@@ -1692,9 +1608,7 @@ def retry_zone_a_migration_task(
             and not uncertain
             and _has_unreconciled_unknown_calls(session, project_id, task_id)
         ):
-            raise AppError(
-                status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"
-            )
+            raise AppError.conflict("MODEL_RESULT_UNKNOWN", "未确认的调用禁止重新规划")
         if budget_error:
             budget_replan = False
             if (
@@ -1723,11 +1637,7 @@ def retry_zone_a_migration_task(
                 except (AppError, DualModelCallError, TypeError, ValueError):
                     budget_replan = False
             if not budget_replan:
-                raise AppError(
-                    status_code=409,
-                    code="TASK_NOT_RETRYABLE",
-                    message="迁移用量超限，当前计划已终止",
-                )
+                raise AppError.conflict("TASK_NOT_RETRYABLE", "迁移用量超限，当前计划已终止")
             semantic_replan_error = task.status == "failed"
         frozen_protocol = _frozen_protocol(session, task, settings)
         if (
@@ -1735,11 +1645,7 @@ def retry_zone_a_migration_task(
             and frozen_protocol == STAGE1_PROTOCOL_V2
             and (not settings or settings.stage1_verification_protocol != "semantic_v2")
         ):
-            raise AppError(
-                status_code=409,
-                code="TASK_NOT_RETRYABLE",
-                message="历史语义任务须启用独立核验后重新规划",
-            )
+            raise AppError.conflict("TASK_NOT_RETRYABLE", "历史语义任务须启用独立核验后重新规划")
         semantic_window = semantic_replan_error and (
             frozen_protocol in (STAGE1_PROTOCOL_V2, STAGE1_PROTOCOL_V3, "invalid")
             or (
@@ -1761,9 +1667,7 @@ def retry_zone_a_migration_task(
                 or version.project_id != project_id
                 or doc.published_version_id == version.version_id
             ):
-                raise AppError(
-                    status_code=409, code="TASK_NOT_RETRYABLE", message="版本已变更或已发布"
-                )
+                raise AppError.conflict("TASK_NOT_RETRYABLE", "版本已变更或已发布")
             if doc and doc.latest_version_id == version.version_id:
                 if (
                     doc.latest_task_id != task_id
@@ -1772,10 +1676,8 @@ def retry_zone_a_migration_task(
                     or version.snapshot_sha256
                     or task.candidate_manifest_sha256
                 ):
-                    raise AppError(
-                        status_code=409,
-                        code="TASK_NOT_RETRYABLE",
-                        message="仅可重新提取当前可写的未发布警告版本",
+                    raise AppError.conflict(
+                        "TASK_NOT_RETRYABLE", "仅可重新提取当前可写的未发布警告版本"
                     )
                 # A warning has two complete receipts. Keep them for audit, and
                 # start a new pair under today's policy only on explicit retry.
@@ -1807,19 +1709,15 @@ def retry_zone_a_migration_task(
                         and settings.stage1_verification_protocol == "legacy"
                         and "stage1_verification_protocol" in settings.model_fields_set
                     ):
-                        raise AppError(
-                            status_code=412,
-                            code="MODEL_POLICY_INVALID",
-                            message="新任务须启用独立语义核验",
+                        raise AppError.precondition_failed(
+                            "MODEL_POLICY_INVALID", "新任务须启用独立语义核验"
                         )
                     replacement = _window_replacement(
                         session, settings, task, doc, version, project.project_type
                     )
                     if not replacement:
-                        raise AppError(
-                            status_code=409,
-                            code="TASK_NOT_RETRYABLE",
-                            message="缺少完整生成记录或无法安全缩小分片",
+                        raise AppError.conflict(
+                            "TASK_NOT_RETRYABLE", "缺少完整生成记录或无法安全缩小分片"
                         )
                     names, pieces, fresh.batch_plan_sha256 = replacement
                     fresh.generate_model, fresh.verify_model = names
@@ -1847,15 +1745,13 @@ def retry_zone_a_migration_task(
                 session.add(fresh)
                 session.flush()
                 _ensure_migration_job(session, fresh, version, user_id=actor.user.user_id, now=ts)
-                _record_audit(
+                record_actor_audit(
                     session,
+                    actor,
                     action="zone_a_replan",
                     outcome="retry",
                     request_id=request_id,
                     now=ts,
-                    actor_user_id=actor.user.user_id,
-                    actor_username=actor.user.username,
-                    session_id=actor.session_id,
                     project_id=project_id,
                     target_id=new_id,
                     reason_code=task_id,
@@ -1878,21 +1774,15 @@ def retry_zone_a_migration_task(
             and task.batches[0].verified_json is None
         ):
             if _has_unreconciled_unknown_calls(session, project_id, task_id):
-                raise AppError(
-                    status_code=409,
-                    code="MODEL_RESULT_UNKNOWN",
-                    message="未确认的调用禁止重新规划",
-                )
+                raise AppError.conflict("MODEL_RESULT_UNKNOWN", "未确认的调用禁止重新规划")
             # Only an explicit retry with no reusable work may adopt the new plan.
-            _record_audit(
+            record_actor_audit(
                 session,
+                actor,
                 action="zone_a_replan",
                 outcome="retry",
                 request_id=request_id,
                 now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
                 project_id=project_id,
                 target_id=task_id,
                 reason_code=task.batch_plan_sha256,
@@ -1950,16 +1840,9 @@ def update_zone_a_document_flags(
     """Toggle `is_deprecated` / `is_frozen` independently without altering migration_status."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
     ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
+    with database_session(engine) as session:
         _require_zone_a_project(session, project_id, require_writable=True)
-        session.get(Project, project_id, with_for_update=True)
-        doc = session.get(ZoneADocument, doc_id, with_for_update=True)
-        if doc is None or doc.project_id != project_id:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Document '{doc_id}' not found in project '{project_id}'",
-            )
+        doc = _document(session, project_id, doc_id, lock=True)
         if payload.is_deprecated is not None and doc.is_deprecated != payload.is_deprecated:
             if doc.published_version_id:
                 version = session.get(ZoneADocumentVersion, doc.published_version_id)
@@ -1979,40 +1862,27 @@ def update_zone_a_document_flags(
         if payload.is_frozen is not None:
             doc.is_frozen = bool(payload.is_frozen)
         doc.updated_at = ts
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="zone_a_document_flags_updated",
             outcome="success",
             request_id=request_id,
             now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             reason_code=f"{project_id}:{doc_id}:dep={doc.is_deprecated}:frz={doc.is_frozen}",
         )
-        session.commit()
-        session.refresh(doc)
+        session.flush()
         effective = _effective_versions(session, project_id)
-        task = session.get(ZoneAMigrationTask, doc.latest_task_id) if doc.latest_task_id else None
-        verification = _safe_json_obj(task.verification_payload_json if task else None, {})
-        return ZoneADocumentListItem(
-            doc_id=doc.doc_id,
-            project_id=doc.project_id,
-            folder_path=doc.folder_path,
-            filename=doc.filename,
-            title=doc.title,
-            file_format=doc.file_format,
-            latest_version_id=doc.latest_version_id or "",
-            latest_version_number=int(doc.latest_version_number),
-            published_version_id=doc.published_version_id,
-            effective_version_id=effective.get(doc.doc_id),
-            migration_status=doc.migration_status,  # type: ignore[arg-type]
-            is_deprecated=bool(doc.is_deprecated),
-            is_frozen=bool(doc.is_frozen),
-            latest_task_id=doc.latest_task_id,
-            **_quarantine_fields(verification),
-            updated_at_utc=_format_utc(doc.updated_at),
-        )
+        raw = None
+        if doc.latest_task_id:
+            raw = session.scalar(
+                select(ZoneAMigrationTask.verification_payload_json).filter_by(
+                    project_id=project_id, task_id=doc.latest_task_id
+                )
+            )
+        saved = _document_list_item(doc, effective, raw)
+        session.commit()
+        return saved
 
 
 def _completed(task: ZoneAMigrationTask | None) -> bool:
@@ -2041,10 +1911,8 @@ def execute_zone_a_migration_task(
         proj = _require_zone_a_project(session, project_id, require_writable=True)
         task = session.get(ZoneAMigrationTask, task_id)
         if task is None or task.project_id != project_id:
-            raise AppError(
-                status_code=404,
-                code="NOT_FOUND",
-                message=f"Migration task '{task_id}' not found in project '{project_id}'",
+            raise AppError.not_found(
+                "NOT_FOUND", f"Migration task '{task_id}' not found in project '{project_id}'"
             )
         if (
             _completed(task)
@@ -2062,10 +1930,8 @@ def execute_zone_a_migration_task(
             or version.doc_id != doc.doc_id
             or (version.project_id != project_id or doc.project_id != project_id)
         ):
-            raise AppError(
-                status_code=404,
-                code="DOC_VERSION_NOT_FOUND",
-                message="Document or version for migration task is missing",
+            raise AppError.not_found(
+                "DOC_VERSION_NOT_FOUND", "Document or version for migration task is missing"
             )
 
         project_type = proj.project_type
@@ -2113,9 +1979,7 @@ def execute_zone_a_migration_task(
     # Resolve Platform SK exclusively (zero fallback to caller personal LiteLLM SK).
     try:
         if explicit_legacy:
-            raise AppError(
-                status_code=412, code="MODEL_POLICY_INVALID", message="新任务须启用独立语义核验"
-            )
+            raise AppError.precondition_failed("MODEL_POLICY_INVALID", "新任务须启用独立语义核验")
         if protocol == STAGE1_PROTOCOL_V3:
             policy = resolve_model_policy(
                 engine, settings, stage2=False, protocol_version="semantic_v2"
@@ -2188,10 +2052,9 @@ def execute_zone_a_migration_task(
                 t_fail.error_detail = "Platform model gateway base_url is not configured"
                 t_fail.updated_at = ts
             session.commit()
-        raise AppError(
-            status_code=412,
-            code="PLATFORM_MODEL_NOT_CONFIGURED",
-            message="Platform model gateway base_url must be configured by admin before migration",
+        raise AppError.precondition_failed(
+            "PLATFORM_MODEL_NOT_CONFIGURED",
+            "Platform model gateway base_url must be configured by admin before migration",
         )
 
     checkpoints = None
@@ -2450,7 +2313,7 @@ def execute_zone_a_migration_task(
         if semantic:
             if protocol == STAGE1_PROTOCOL_V3:
                 legacy_replacement = is_frozen_replacement(session_factory, task_id)
-                pieces, digest = semantic_migration.prepare_plan(
+                pieces, digest, replacement_wire = semantic_migration.prepare_task_plan(
                     settings,
                     policy,
                     raw_lines,
@@ -2458,7 +2321,7 @@ def execute_zone_a_migration_task(
                     parser_version,
                     content_sha256,
                     project_type,
-                    legacy_replacement=legacy_replacement,
+                    frozen_replacement_digest=frozen_digest if legacy_replacement else None,
                 )
                 checkpoints = Checkpoints(
                     session_factory,
@@ -2478,6 +2341,7 @@ def execute_zone_a_migration_task(
                     parser_warnings,
                     version_id=version_id,
                     defer_final_scrub=True,
+                    replacement_wire=replacement_wire,
                 )
             else:
                 raise DualModelCallError(
@@ -2646,15 +2510,13 @@ def execute_zone_a_migration_task(
                 session.rollback()
                 redact_failure = exc
         if redact_failure is None:
-            _record_audit(
+            record_actor_audit(
                 session,
+                actor,
                 action="zone_a_migration_completed",
                 outcome=final_status,
                 request_id=request_id,
                 now=end_ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
                 reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
             )
             session.commit()
@@ -2684,19 +2546,16 @@ def confirm_zone_a_snapshot(
         if engine.dialect.name == "sqlite":
             # SQLite ignores FOR UPDATE. Serialize confirmation before reading the pointer.
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        session.get(Project, project_id, with_for_update=True)
         _require_zone_a_project(session, project_id, require_writable=True)
         now = _utc_now(None)
         task = snapshots.confirm_import(session, project_id, task_id, digest, now)
-        _record_audit(
+        record_actor_audit(
             session,
+            actor,
             action="zone_a_import_confirmed",
             outcome="success",
             request_id=request_id,
             now=now,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
             reason_code=f"{project_id}:{task_id}:{task.version_id}",
         )
         return _serialize_task(task)
@@ -2706,6 +2565,6 @@ def zone_a_snapshots(
     engine: Engine, project_id: str, *, actor: SessionData
 ) -> snapshots.SnapshotHistory:
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine)() as session:
+    with read_snapshot(engine) as session:
         _require_zone_a_project(session, project_id, require_writable=False)
         return snapshots.history(session, project_id)

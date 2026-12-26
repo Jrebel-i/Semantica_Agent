@@ -52,7 +52,7 @@ def pin_release(
     """),
         dict(pid=project_id, rid=version),
     ):
-        raise AppError(status_code=409, code="RELEASE_UNAVAILABLE", message="该版本未保留检索内容")
+        raise AppError.conflict("RELEASE_UNAVAILABLE", "该版本未保留检索内容")
 
 
 def _holder(engine, user_id, project_id, version, kind, holder_id, statement):

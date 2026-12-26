@@ -51,6 +51,50 @@ class DtbGatewayError(RuntimeError):
         self.status_code = status_code
 
 
+def _scope_error(message: str) -> DtbGatewayError:
+    return DtbGatewayError(
+        category="scope_invalid", code="VALIDATION_ERROR", message=message, status_code=422
+    )
+
+
+def _auth_failure(message: str, *, status_code: int = 502) -> DtbGatewayError:
+    return DtbGatewayError(
+        category="auth_error",
+        code="DTB_GATEWAY_AUTH_FAILED",
+        message=message,
+        status_code=status_code,
+    )
+
+
+def _template_violation(message: str) -> DtbGatewayError:
+    return DtbGatewayError(
+        category="template_violation",
+        code="DTB_TEMPLATE_NOT_APPROVED",
+        message=message,
+        status_code=403,
+    )
+
+
+def _unknown_submit(message: str) -> DtbGatewayError:
+    return DtbGatewayError(
+        category="submit_unknown", code="DTB_SUBMIT_OUTCOME_UNKNOWN", message=message
+    )
+
+
+def _rejected_submit(message: str) -> DtbGatewayError:
+    return DtbGatewayError(category="business_error", code="DTB_SUBMIT_REJECTED", message=message)
+
+
+def _poll_failure(message: str) -> DtbGatewayError:
+    return DtbGatewayError(category="business_error", code="DTB_POLL_FAILED", message=message)
+
+
+def _download_failure(message: str) -> DtbGatewayError:
+    return DtbGatewayError(
+        category="incomplete_download", code="DTB_INCOMPLETE_DOWNLOAD", message=message
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SubmitQueryResult:
     """Result returned by POST /async-execute."""
@@ -135,28 +179,21 @@ def normalize_scope_entries(entries: Sequence[str]) -> list[str]:
         if not item:
             continue
         if not SCOPE_ENTRY_PATTERN.fullmatch(item):
-            raise DtbGatewayError(
-                category="scope_invalid",
-                code="VALIDATION_ERROR",
-                message=f"Invalid catalog whitelist entry '{item}'",
-                status_code=422,
-            )
-        if item not in cleaned:
-            cleaned.append(item)
-    return cleaned
+            raise _scope_error(f"Invalid catalog whitelist entry '{item}'")
+        cleaned.append(item)
+    return list(dict.fromkeys(cleaned)) if len(cleaned) > 1 else cleaned
+
+
+def _required_scope(whitelist: Sequence[str]) -> list[str]:
+    entries = normalize_scope_entries(whitelist)
+    if not entries:
+        raise _scope_error("At least one authorized catalog or catalog.database scope is required")
+    return entries
 
 
 def _build_scope_predicate(catalog_whitelist: Sequence[str], *, table_alias: str) -> str:
-    entries = normalize_scope_entries(catalog_whitelist)
-    if not entries:
-        raise DtbGatewayError(
-            category="scope_invalid",
-            code="VALIDATION_ERROR",
-            message="At least one authorized catalog or catalog.database scope is required",
-            status_code=422,
-        )
     clauses: list[str] = []
-    for entry in entries:
+    for entry in _required_scope(catalog_whitelist):
         if "." in entry:
             catalog_name, db_name = entry.split(".", 1)
             clauses.append(
@@ -178,12 +215,7 @@ def _doris_scope(entries: Sequence[str]) -> str:
             clause += f" AND t.database_name = '{database}'"
         clauses.append(f"({clause})")
     if not clauses:
-        raise DtbGatewayError(
-            category="scope_invalid",
-            code="VALIDATION_ERROR",
-            message="Missing metadata scope",
-            status_code=422,
-        )
+        raise _scope_error("Missing metadata scope")
     return "t.status = '在用' AND (" + " OR ".join(clauses) + ")"
 
 
@@ -220,14 +252,7 @@ def build_metadata_tasks_sql(
     catalog_whitelist: Sequence[str], *, data_source: str = DTB_DATA_SOURCES["presto"]
 ) -> str:
     """Build the approved task-version metadata SQL (rank before status=2 filter)."""
-    entries = normalize_scope_entries(catalog_whitelist)
-    if not entries:
-        raise DtbGatewayError(
-            category="scope_invalid",
-            code="VALIDATION_ERROR",
-            message="At least one authorized catalog or catalog.database scope is required",
-            status_code=422,
-        )
+    entries = _required_scope(catalog_whitelist)
     if data_source == "doris_ai":
         return (
             "SELECT COUNT(*) OVER () AS dtb_row_count, "
@@ -276,41 +301,24 @@ def build_metadata_tasks_sql(
 def assert_approved_metadata_template(template_id: str, sql: str) -> None:
     """Enforce that ONLY approved metadata-only SQL templates execute with Project Pull Key."""
     if template_id not in APPROVED_TEMPLATE_IDS:
-        raise DtbGatewayError(
-            category="template_violation",
-            code="DTB_TEMPLATE_NOT_APPROVED",
-            message=f"Template '{template_id}' is not an approved metadata pull template",
-            status_code=403,
+        raise _template_violation(
+            f"Template '{template_id}' is not an approved metadata pull template"
         )
     cleaned = sql.strip()
     if not cleaned.upper().startswith("SELECT "):
-        raise DtbGatewayError(
-            category="template_violation",
-            code="DTB_TEMPLATE_NOT_APPROVED",
-            message="Metadata pull query must be a single SELECT statement",
-            status_code=403,
-        )
+        raise _template_violation("Metadata pull query must be a single SELECT statement")
     if ";" in cleaned or "--" in cleaned or "/*" in cleaned:
-        raise DtbGatewayError(
-            category="template_violation",
-            code="DTB_TEMPLATE_NOT_APPROVED",
-            message="Metadata pull SQL contains forbidden statement separators or comments",
-            status_code=403,
+        raise _template_violation(
+            "Metadata pull SQL contains forbidden statement separators or comments"
         )
     sql_without_literals = _SINGLE_QUOTED_LITERAL.sub("''", cleaned)
     if _FORBIDDEN_SQL_KEYWORDS.search(sql_without_literals):
-        raise DtbGatewayError(
-            category="template_violation",
-            code="DTB_TEMPLATE_NOT_APPROVED",
-            message="Metadata pull SQL contains forbidden write or administrative keywords",
-            status_code=403,
+        raise _template_violation(
+            "Metadata pull SQL contains forbidden write or administrative keywords"
         )
     if "dimensions" in sql_without_literals.lower():
-        raise DtbGatewayError(
-            category="template_violation",
-            code="DTB_TEMPLATE_NOT_APPROVED",
-            message="Project Pull Key is forbidden from querying dimension business tables",
-            status_code=403,
+        raise _template_violation(
+            "Project Pull Key is forbidden from querying dimension business tables"
         )
     targets = _FROM_OR_JOIN_TARGET.findall(sql_without_literals) + _THREE_PART_IDENT.findall(
         sql_without_literals
@@ -320,22 +328,14 @@ def assert_approved_metadata_template(template_id: str, sql: str) -> None:
         if "." not in lower and lower in {"ranked", "t", "c", "tv", "p"}:
             continue
         if not lower.startswith("mysql.data_tool_box_emr."):
-            raise DtbGatewayError(
-                category="template_violation",
-                code="DTB_TEMPLATE_NOT_APPROVED",
-                message=f"Unapproved metadata table reference '{target}'",
-                status_code=403,
-            )
+            raise _template_violation(f"Unapproved metadata table reference '{target}'")
 
 
 def _validate_agent_key(agent_key: str) -> str:
     cleaned = agent_key.strip()
     if not AGENT_KEY_PATTERN.fullmatch(cleaned):
-        raise DtbGatewayError(
-            category="auth_error",
-            code="DTB_GATEWAY_AUTH_FAILED",
-            message="Invalid Project Service Pull Key format for X-Agent-Key",
-            status_code=412,
+        raise _auth_failure(
+            "Invalid Project Service Pull Key format for X-Agent-Key", status_code=412
         )
     return cleaned
 
@@ -359,61 +359,65 @@ def _unique_keys(pairs):
     return result
 
 
-def _normalize_columns(raw_columns: object) -> list[str]:
-    if not isinstance(raw_columns, list):
-        return []
-    cols: list[str] = []
-    for item in raw_columns:
+def _read_table(raw_columns, raw_rows, error):
+    """Never drop a malformed row or shift positional values past a broken header."""
+    if (
+        not isinstance(raw_rows, list)
+        or raw_columns is not None
+        and not isinstance(raw_columns, list)
+    ):
+        raise error("Malformed DTB result")
+    columns = []
+    for item in raw_columns or ():
         if isinstance(item, dict) and item.get("name") is not None:
-            cols.append(str(item["name"]))
+            columns.append(str(item["name"]))
         elif isinstance(item, str):
-            cols.append(item)
-    return cols
-
-
-def _normalize_rows(raw_rows: object, columns: list[str]) -> list[dict[str, Any]]:
-    if not isinstance(raw_rows, list):
-        return []
-    result: list[dict[str, Any]] = []
-    for entry in raw_rows:
-        if isinstance(entry, dict):
-            result.append(dict(entry))
-        elif isinstance(entry, list):
-            mapped = {
-                (columns[idx] if idx < len(columns) else f"col_{idx}"): val
-                for idx, val in enumerate(entry)
+            columns.append(item)
+        else:
+            raise error("Malformed DTB result")
+    if len(set(columns)) != len(columns):
+        raise error("Duplicate DTB result columns")
+    rows = []
+    for row in raw_rows:
+        if isinstance(row, dict):
+            rows.append(row)
+        elif isinstance(row, list):
+            cells = {
+                (columns[idx] if idx < len(columns) else f"col_{idx}"): value
+                for idx, value in enumerate(row)
             }
-            result.append(mapped)
-    return result
+            if len(cells) != len(row):
+                raise error("Duplicate DTB result columns")
+            rows.append(cells)
+        else:
+            raise error("Malformed DTB result")
+    return columns, rows
 
 
-def _valid_pages_received(raw: object) -> bool:
-    if isinstance(raw, list):
-        return all(str(value).isascii() and str(value).isdecimal() for value in raw)
-    return isinstance(raw, int) and not isinstance(raw, bool)
+def _pagination(inner: dict, error) -> dict[str, Any]:
+    """Parse both sources of completeness evidence without rounding or dropping bad counts."""
 
+    def count(raw):
+        if type(raw) not in (int, str) or not re.fullmatch(r"[0-9]+", str(raw)):
+            raise ValueError
+        return int(raw)
 
-def _parse_pages_received(raw: object) -> list[int] | int | None:
-    if isinstance(raw, list):
-        parsed: list[int] = []
-        for item in raw:
-            try:
-                parsed.append(int(item))
-            except (TypeError, ValueError):
-                return []
-        return parsed
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw
-    return None
-
-
-def _parse_optional_int(raw: object) -> int | None:
-    if raw is None or isinstance(raw, bool):
-        return None
     try:
-        return int(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+        received = inner.get("pagesReceived")
+        if isinstance(received, list):
+            received = [count(x) for x in received]
+        elif received is not None and type(received) is not int:
+            raise ValueError
+        return dict(
+            pages_received=received,
+            total_count=count(inner["totalCount"]) if inner.get("totalCount") is not None else None,
+            pages_expected=count(inner["pagesExpected"])
+            if inner.get("pagesExpected") is not None
+            else None,
+            truncated=bool(inner.get("truncated", False)),
+        )
+    except ValueError as exc:
+        raise error("Malformed DTB result") from exc
 
 
 def _is_auth_status(status_str: str, message: str = "") -> bool:
@@ -446,6 +450,9 @@ class HttpDtbGatewayClient:
         client._timeout = min(seconds, self._timeout)
         return client
 
+    def _open(self, request: urllib.request.Request):
+        return urllib.request.build_opener(_RejectRedirects).open(request, timeout=self._timeout)
+
     def submit_async_query(
         self,
         *,
@@ -472,12 +479,7 @@ class HttpDtbGatewayClient:
     ) -> SubmitQueryResult:
         """Enter under the worker's authorization lock, release before any network I/O."""
         if not AGENT_KEY_PATTERN.fullmatch(agent_key):
-            raise DtbGatewayError(
-                category="auth_error",
-                code="DTB_GATEWAY_AUTH_FAILED",
-                message="Invalid personal credential",
-                status_code=412,
-            )
+            raise _auth_failure("Invalid personal credential", status_code=412)
         if on_dispatch is not None:
             on_dispatch()
         try:
@@ -510,66 +512,37 @@ class HttpDtbGatewayClient:
             method="POST",
         )
         try:
-            with urllib.request.build_opener(_RejectRedirects).open(
-                req, timeout=self._timeout
-            ) as resp:
-                raw_text = resp.read().decode("utf-8-sig")
+            with self._open(req) as resp:
+                raw_body = resp.read()
                 http_status = int(resp.status)
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8-sig", errors="replace")
             if exc.code in {401, 403, 503}:
-                raise DtbGatewayError(
-                    category="auth_error",
-                    code="DTB_GATEWAY_AUTH_FAILED",
-                    message=f"DTB gateway rejected submit authorization (HTTP {exc.code})",
-                    status_code=502,
+                raise _auth_failure(
+                    f"DTB gateway rejected submit authorization (HTTP {exc.code})"
                 ) from exc
             if exc.code >= 500:
-                raise DtbGatewayError(
-                    category="submit_unknown",
-                    code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                    message=f"DTB gateway returned ambiguous server error (HTTP {exc.code})",
-                    status_code=502,
+                raise _unknown_submit(
+                    f"DTB gateway returned ambiguous server error (HTTP {exc.code})"
                 ) from exc
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_SUBMIT_REJECTED",
-                message=f"DTB gateway submit error (HTTP {exc.code}): {err_body[:160]}",
-                status_code=502,
+            raise _rejected_submit(
+                f"DTB gateway submit error (HTTP {exc.code}): {err_body[:160]}"
             ) from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            raise DtbGatewayError(
-                category="submit_unknown",
-                code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                message="DTB gateway connection failed during submit; outcome is unknown",
-                status_code=502,
+            raise _unknown_submit(
+                "DTB gateway connection failed during submit; outcome is unknown"
             ) from exc
-
-        if not raw_text.strip() or http_status >= 500:
-            raise DtbGatewayError(
-                category="submit_unknown",
-                code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                message="DTB gateway returned an empty response on submit",
-                status_code=502,
-            )
 
         try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            raise DtbGatewayError(
-                category="submit_unknown",
-                code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                message="DTB gateway returned malformed JSON on submit",
-                status_code=502,
-            ) from exc
+            raw_text = raw_body.decode("utf-8-sig")
+            if not raw_text.strip() or http_status >= 500:
+                raise _unknown_submit("DTB gateway returned an empty response on submit")
+            payload = json.loads(raw_text, object_pairs_hook=_unique_keys)
+        except ValueError as exc:
+            raise _unknown_submit("DTB gateway returned malformed JSON on submit") from exc
 
         if not isinstance(payload, dict):
-            raise DtbGatewayError(
-                category="submit_unknown",
-                code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                message="Unexpected JSON payload structure on submit",
-                status_code=502,
-            )
+            raise _unknown_submit("Unexpected JSON payload structure on submit")
 
         outer = payload.get("data")
         target = outer if isinstance(outer, dict) else payload
@@ -577,31 +550,15 @@ class HttpDtbGatewayClient:
         if status_val is not None and str(status_val) != "200":
             err_msg = str(target.get("message") or target.get("errorMessage") or "Submit failed")
             if _is_auth_status(str(status_val), err_msg):
-                raise DtbGatewayError(
-                    category="auth_error",
-                    code="DTB_GATEWAY_AUTH_FAILED",
-                    message=f"DTB gateway auth failed ({status_val}): {err_msg}",
-                )
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_SUBMIT_REJECTED",
-                message=f"DTB submit returned business status {status_val}: {err_msg}",
-            )
+                raise _auth_failure(f"DTB gateway auth failed ({status_val}): {err_msg}")
+            raise _rejected_submit(f"DTB submit returned business status {status_val}: {err_msg}")
 
         inner = target.get("data") if isinstance(target.get("data"), dict) else target
         if inner.get("errorMessage") or target.get("errorMessage"):
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_SUBMIT_REJECTED",
-                message="DTB submit returned an error",
-            )
+            raise _rejected_submit("DTB submit returned an error")
         raw_qk = inner.get("queryKey") or inner.get("queryId")
         if not isinstance(raw_qk, str) or not QUERY_KEY_PATTERN.fullmatch(raw_qk):
-            raise DtbGatewayError(
-                category="submit_unknown",
-                code="DTB_SUBMIT_OUTCOME_UNKNOWN",
-                message="DTB submit succeeded without a valid queryKey",
-            )
+            raise _unknown_submit("DTB submit succeeded without a valid queryKey")
         return SubmitQueryResult(query_key=raw_qk.strip(), raw_status=str(status_val or "200"))
 
     def poll_query_result(
@@ -618,22 +575,14 @@ class HttpDtbGatewayClient:
             method="GET",
         )
         try:
-            with urllib.request.build_opener(_RejectRedirects).open(
-                req, timeout=self._timeout
-            ) as resp:
-                raw_text = resp.read().decode("utf-8-sig")
+            with self._open(req) as resp:
+                raw_body = resp.read()
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403, 503}:
-                raise DtbGatewayError(
-                    category="auth_error",
-                    code="DTB_GATEWAY_AUTH_FAILED",
-                    message=f"DTB gateway rejected poll authorization (HTTP {exc.code})",
+                raise _auth_failure(
+                    f"DTB gateway rejected poll authorization (HTTP {exc.code})"
                 ) from exc
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message=f"DTB gateway poll failed with HTTP {exc.code}",
-            ) from exc
+            raise _poll_failure(f"DTB gateway poll failed with HTTP {exc.code}") from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise DtbGatewayError(
                 category="poll_transient",
@@ -642,54 +591,36 @@ class HttpDtbGatewayClient:
             ) from exc
 
         try:
-            payload = (
-                json.loads(raw_text, parse_float=Decimal, object_pairs_hook=_unique_keys)
-                if self.personal_results
-                else json.loads(raw_text)
+            raw_text = raw_body.decode("utf-8-sig")
+            payload = json.loads(
+                raw_text,
+                parse_float=Decimal if self.personal_results else float,
+                object_pairs_hook=_unique_keys,
             )
         except (ValueError, InvalidOperation) as exc:
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message="DTB gateway poll returned invalid JSON",
-            ) from exc
+            raise _poll_failure("DTB gateway poll returned invalid JSON") from exc
 
         outer = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(outer, dict):
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message="DTB gateway poll response missing 'data' object",
-            )
+            raise _poll_failure("DTB gateway poll response missing 'data' object")
 
         status_str = str(outer.get("status", ""))
         if status_str != "200":
             err_msg = str(outer.get("message") or outer.get("errorMessage") or "Poll failed")
             if _is_auth_status(status_str, err_msg):
-                raise DtbGatewayError(
-                    category="auth_error",
-                    code="DTB_GATEWAY_AUTH_FAILED",
-                    message=f"DTB poll returned business auth error ({status_str}): {err_msg}",
+                raise _auth_failure(
+                    f"DTB poll returned business auth error ({status_str}): {err_msg}"
                 )
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message=f"DTB poll returned business status {status_str}: {err_msg}",
-            )
+            raise _poll_failure(f"DTB poll returned business status {status_str}: {err_msg}")
 
         inner = outer.get("data")
         if not isinstance(inner, dict):
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message="DTB poll response missing inner 'data.data' object",
-            )
+            raise _poll_failure("DTB poll response missing inner 'data.data' object")
 
         err_msg = inner.get("errorMessage")
         if isinstance(err_msg, str) and err_msg.strip():
-            cat = "auth_error" if _is_auth_status("", err_msg) else "business_error"
-            code = "DTB_GATEWAY_AUTH_FAILED" if cat == "auth_error" else "DTB_POLL_FAILED"
-            raise DtbGatewayError(category=cat, code=code, message=err_msg.strip())
+            error = _auth_failure if _is_auth_status("", err_msg) else _poll_failure
+            raise error(err_msg.strip())
 
         raw_progress = inner.get("progress", 0.0)
         try:
@@ -698,7 +629,6 @@ class HttpDtbGatewayClient:
             progress = 0.0
 
         raw_columns = inner.get("columns")
-        columns = _normalize_columns(raw_columns)
         column_types = []
         if self.personal_results and isinstance(raw_columns, list):
             for item in raw_columns:
@@ -706,58 +636,31 @@ class HttpDtbGatewayClient:
                     if not isinstance(item.get("name"), str) or not isinstance(
                         item.get("type", ""), str
                     ):
-                        raise DtbGatewayError(
-                            category="business_error",
-                            code="DTB_POLL_FAILED",
-                            message="Invalid column metadata",
-                        )
+                        raise _poll_failure("Invalid column metadata")
                     column_types.append(item.get("type", ""))
                 else:
                     column_types.append("")
-        rows = _normalize_rows(inner.get("data"), columns)
-        # Normalization must not silently turn a malformed multi-row response
-        # into apparent evidence of one complete partition.
+        raw_rows = inner.get("data")
+        # Incomplete polls can omit inline data. A downloaded attachment must contain a list.
+        columns, rows = _read_table(
+            raw_columns, [] if raw_rows is None else raw_rows, _poll_failure
+        )
         if (
             not math.isfinite(progress)
             or isinstance(raw_progress, bool)
             or (self.personal_results and err_msg is not None and not isinstance(err_msg, str))
-            or any(
-                inner.get(key) is not None and not re.fullmatch(r"[0-9]+", str(inner[key]))
-                for key in ("totalCount", "pagesExpected")
-            )
-            or (
-                inner.get("pagesReceived") is not None
-                and not _valid_pages_received(inner["pagesReceived"])
-            )
-            or (
-                inner.get("data") is not None
-                and (not isinstance(inner["data"], list) or len(inner["data"]) != len(rows))
-            )
-            or (
-                inner.get("columns") is not None
-                and (
-                    not isinstance(inner["columns"], list) or len(inner["columns"]) != len(columns)
-                )
-            )
         ):
-            raise DtbGatewayError(
-                category="business_error",
-                code="DTB_POLL_FAILED",
-                message="Malformed DTB result",
-            )
+            raise _poll_failure("Malformed DTB result")
         return PollQueryResult(
             completed=progress >= 1.0,
             column_types=column_types,
-            inline_rows_valid=isinstance(inner.get("data"), list)
+            inline_rows_valid=isinstance(raw_rows, list)
             and (err_msg is None or isinstance(err_msg, str) and not err_msg.strip())
-            and all(not isinstance(row, list) or len(row) == len(columns) for row in inner["data"]),
+            and all(not isinstance(row, list) or len(row) == len(columns) for row in raw_rows),
             progress=progress,
             columns=columns,
             rows=rows,
-            total_count=_parse_optional_int(inner.get("totalCount")),
-            pages_received=_parse_pages_received(inner.get("pagesReceived")),
-            pages_expected=_parse_optional_int(inner.get("pagesExpected")),
-            truncated=bool(inner.get("truncated", False)),
+            **_pagination(inner, _poll_failure),
         )
 
     def stream_personal_csv(self, *, agent_key, query_key, sink, check_time):
@@ -767,9 +670,7 @@ class HttpDtbGatewayClient:
             headers={"Accept": "text/csv", "X-Agent-Key": _validate_agent_key(agent_key)},
         )
         try:
-            with urllib.request.build_opener(_RejectRedirects).open(
-                request, timeout=self._timeout
-            ) as response:
+            with self._open(request) as response:
                 headers = response.headers
                 if (
                     response.status != 200
@@ -790,23 +691,15 @@ class HttpDtbGatewayClient:
                 sink.seek(0)
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403}:
-                raise DtbGatewayError(
-                    category="auth_error",
-                    code="DTB_GATEWAY_AUTH_FAILED",
-                    message="个人下载授权失败",
-                ) from exc
-            raise DtbGatewayError(
-                category="incomplete_download", code="DTB_INCOMPLETE_DOWNLOAD", message="下载未完成"
-            ) from exc
+                raise _auth_failure("个人下载授权失败") from exc
+            raise _download_failure("下载未完成") from exc
         except (
             urllib.error.URLError,
             http.client.HTTPException,
             ConnectionError,
             TimeoutError,
         ) as exc:
-            raise DtbGatewayError(
-                category="incomplete_download", code="DTB_INCOMPLETE_DOWNLOAD", message="下载中断"
-            ) from exc
+            raise _download_failure("下载中断") from exc
 
     def download_query_artifact(
         self,
@@ -832,76 +725,51 @@ class HttpDtbGatewayClient:
             method="GET",
         )
         try:
-            with urllib.request.build_opener(_RejectRedirects).open(
-                req, timeout=self._timeout
-            ) as resp:
+            with self._open(req) as resp:
                 body = resp.read()
                 content_disp = str(resp.headers.get("Content-Disposition") or "").strip()
                 content_type = str(resp.headers.get("Content-Type") or "").strip()
                 content_len_hdr = resp.headers.get("Content-Length")
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403, 503}:
-                raise DtbGatewayError(
-                    category="auth_error",
-                    code="DTB_GATEWAY_AUTH_FAILED",
-                    message=f"DTB download rejected authorization (HTTP {exc.code})",
+                raise _auth_failure(
+                    f"DTB download rejected authorization (HTTP {exc.code})"
                 ) from exc
-            raise DtbGatewayError(
-                category="incomplete_download",
-                code="DTB_INCOMPLETE_DOWNLOAD",
-                message=f"DTB download failed with HTTP {exc.code}",
-            ) from exc
+            raise _download_failure(f"DTB download failed with HTTP {exc.code}") from exc
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            raise DtbGatewayError(
-                category="incomplete_download",
-                code="DTB_INCOMPLETE_DOWNLOAD",
-                message="DTB download stream interrupted",
-            ) from exc
+            raise _download_failure("DTB download stream interrupted") from exc
 
         if not content_disp:
-            raise DtbGatewayError(
-                category="incomplete_download",
-                code="DTB_INCOMPLETE_DOWNLOAD",
-                message="DTB download response missing Content-Disposition header",
-            )
+            raise _download_failure("DTB download response missing Content-Disposition header")
         if not body:
-            raise DtbGatewayError(
-                category="incomplete_download",
-                code="DTB_INCOMPLETE_DOWNLOAD",
-                message="DTB download returned empty attachment body",
-            )
+            raise _download_failure("DTB download returned empty attachment body")
         if content_len_hdr is not None:
             try:
                 expected_len = int(content_len_hdr)
             except ValueError as exc:
-                raise DtbGatewayError(
-                    category="incomplete_download",
-                    code="DTB_INCOMPLETE_DOWNLOAD",
-                    message="DTB download returned invalid Content-Length header",
+                raise _download_failure(
+                    "DTB download returned invalid Content-Length header"
                 ) from exc
             if expected_len != len(body):
-                raise DtbGatewayError(
-                    category="incomplete_download",
-                    code="DTB_INCOMPLETE_DOWNLOAD",
-                    message=(
-                        f"DTB download truncated: Content-Length={expected_len}, "
-                        f"received={len(body)}"
-                    ),
+                raise _download_failure(
+                    f"DTB download truncated: Content-Length={expected_len}, received={len(body)}"
                 )
 
-        sha256 = hashlib.sha256(body).hexdigest()
-        text = body.decode("utf-8-sig")
-
-        stripped = text.lstrip()
-        if stripped.startswith("{") or stripped.startswith("["):
+        attachment = dict(
+            content_bytes=body,
+            sha256=hashlib.sha256(body).hexdigest(),
+            content_disposition=content_disp,
+            content_type=content_type,
+        )
+        try:
+            text = body.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise _download_failure("DTB attachment contains invalid UTF-8") from exc
+        if text.lstrip().startswith(("{", "[")):
             try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise DtbGatewayError(
-                    category="incomplete_download",
-                    code="DTB_INCOMPLETE_DOWNLOAD",
-                    message="DTB JSON attachment is truncated or malformed",
-                ) from exc
+                parsed = json.loads(text, object_pairs_hook=_unique_keys)
+            except ValueError as exc:
+                raise _download_failure("DTB JSON attachment is truncated or malformed") from exc
 
             if isinstance(parsed, dict):
                 outer_data = parsed.get("data")
@@ -917,68 +785,40 @@ class HttpDtbGatewayClient:
                 if status_candidate is not None and str(status_candidate) != "200":
                     msg_text = str(err_msg or "Gateway error inside attachment")
                     if _is_auth_status(str(status_candidate), msg_text):
-                        raise DtbGatewayError(
-                            category="auth_error",
-                            code="DTB_GATEWAY_AUTH_FAILED",
-                            message=f"DTB download wrapped auth failure ({status_candidate})",
+                        raise _auth_failure(
+                            f"DTB download wrapped auth failure ({status_candidate})"
                         )
-                    raise DtbGatewayError(
-                        category="incomplete_download",
-                        code="DTB_INCOMPLETE_DOWNLOAD",
-                        message=f"DTB download wrapped error status {status_candidate}: {msg_text}",
+                    raise _download_failure(
+                        f"DTB download wrapped error status {status_candidate}: {msg_text}"
                     )
                 if isinstance(err_code, str) and err_code not in {"OK", "200"}:
-                    raise DtbGatewayError(
-                        category="incomplete_download",
-                        code="DTB_INCOMPLETE_DOWNLOAD",
-                        message=f"DTB download returned error envelope '{err_code}'",
-                    )
+                    raise _download_failure(f"DTB download returned error envelope '{err_code}'")
 
                 inner = (
                     outer_data.get("data")
                     if isinstance(outer_data, dict) and isinstance(outer_data.get("data"), dict)
                     else (outer_data if isinstance(outer_data, dict) else parsed)
                 )
-                columns = _normalize_columns(inner.get("columns"))
-                rows = _normalize_rows(inner.get("data", inner.get("rows")), columns)
+                columns, rows = _read_table(
+                    inner.get("columns"), inner.get("data", inner.get("rows")), _download_failure
+                )
                 return DownloadedArtifact(
-                    content_bytes=body,
-                    sha256=sha256,
-                    content_disposition=content_disp,
-                    content_type=content_type,
-                    rows=rows,
+                    **attachment,
                     columns=columns,
-                    total_count=_parse_optional_int(inner.get("totalCount")),
-                    pages_received=_parse_pages_received(inner.get("pagesReceived")),
-                    pages_expected=_parse_optional_int(inner.get("pagesExpected")),
-                    truncated=bool(inner.get("truncated", False)),
+                    rows=rows,
+                    **_pagination(inner, _download_failure),
                 )
             if isinstance(parsed, list):
-                rows = _normalize_rows(parsed, [])
-                cols = list(rows[0].keys()) if rows else []
+                _, rows = _read_table(None, parsed, _download_failure)
                 return DownloadedArtifact(
-                    content_bytes=body,
-                    sha256=sha256,
-                    content_disposition=content_disp,
-                    content_type=content_type,
-                    rows=rows,
-                    columns=cols,
+                    **attachment, columns=list(rows[0]) if rows else [], rows=rows
                 )
 
         if cleaned_fmt == "csv":
             reader = csv.DictReader(io.StringIO(text))
-            rows = [dict(r) for r in reader]
+            rows = list(reader)
             return DownloadedArtifact(
-                content_bytes=body,
-                sha256=sha256,
-                content_disposition=content_disp,
-                content_type=content_type,
-                rows=rows,
-                columns=list(reader.fieldnames or []),
+                **attachment, rows=rows, columns=list(reader.fieldnames or [])
             )
 
-        raise DtbGatewayError(
-            category="incomplete_download",
-            code="DTB_INCOMPLETE_DOWNLOAD",
-            message="DTB attachment content was neither valid JSON nor CSV",
-        )
+        raise _download_failure("DTB attachment content was neither valid JSON nor CSV")

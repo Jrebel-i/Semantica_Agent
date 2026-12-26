@@ -82,11 +82,16 @@ def run_due_pulls(
                 continue
             with sessions() as session:
                 actor = resolve_job_actor(
-                    session, user_id=cfg.updated_by_user_id or "", job_id=request_id
+                    session,
+                    user_id=cfg.updated_by_user_id or "",
+                    job_id=request_id,
+                    project_id=project_id,
                 )
                 require_permission(actor, "builds:manage", project_id=project_id)
                 if initiator and initiator != cfg.updated_by_user_id:
-                    resume_actor = resolve_job_actor(session, user_id=initiator, job_id=request_id)
+                    resume_actor = resolve_job_actor(
+                        session, user_id=initiator, job_id=request_id, project_id=project_id
+                    )
                 else:
                     resume_actor = actor
 

@@ -19,7 +19,7 @@ from test_chat_runs import BODY, Pi, events
 from test_chat_sessions import API, KB, data
 from test_distillation_scans import window
 from test_document_migration import _FakeDualModelClient
-from test_document_snapshots import confirm, stage
+from test_document_snapshots import confirm, put_migration_models, stage
 from test_feedback import GAP
 from test_frozen_sources import publish
 from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
@@ -65,19 +65,7 @@ def baseline(warehouse, source, *, extra_sources=0):
     client = warehouse[0]
     state = client.app.state
     state.zone_a_migration_client = DocumentModel()
-    ok(
-        client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                base_url="https://litellm-gateway.internal.corp/v1",
-                api_key=PLAT_LITELLM_SECRET,
-                secret_action="replace",
-                default_distill_model="qwen-plus",
-                default_verify_model="qwen-max",
-                expected_version=1,
-            ),
-        )
-    )
+    ok(put_migration_models(client, api_key=PLAT_LITELLM_SECRET))
     for filename in ("sales.md", "orders.md", *(f"other{i}.md" for i in range(extra_sources))):
         confirm(
             client,
@@ -184,10 +172,28 @@ def synthesize(warehouse, prior, *, adopt=True, original=False):
         job=claim_job(state.engine, job),
     )
     assert result.phase == "merged", result.blocker
+    expected = {job}
+    if prior:
+        assert result.proposal_id == prior["proposal_id"]
+    else:
+        # The last warehouse run queues one barrier before the POST is replayed.
+        assert not result.proposal_id
+        with factory() as db:
+            barrier = db.scalars(
+                select(BackgroundJob).filter_by(kind="synthesis", state="pending_dispatch")
+            ).one()
+            assert json.loads(barrier.payload_json) == dict(
+                run_id=run["synthesis_run_id"], barrier_task_id=task["task_id"]
+            )
+            expected.add(barrier.job_id)
+        execute(client, barrier.job_id)
     assert ok(client.post(TASKS, json=request)) == task
     with factory() as db:
-        assert db.scalars(select(BackgroundJob.job_id).filter_by(kind="synthesis")).all() == [job]
-    path = ROOT + "/items/" + result.proposal_id
+        assert set(db.scalars(select(BackgroundJob.job_id).filter_by(kind="synthesis"))) == expected
+    (merged,) = ok(client.get(TASKS + "/" + task["task_id"]))["items"]
+    assert merged["synthesis_run_id"] == run["synthesis_run_id"]
+    assert merged["proposal_id"] and (not prior or merged["proposal_id"] == result.proposal_id)
+    path = ROOT + "/items/" + merged["proposal_id"]
     item = ok(client.get(path))
     if prior:
         assert item["files"] == prior["files"]
@@ -199,6 +205,14 @@ def synthesize(warehouse, prior, *, adopt=True, original=False):
         if not adopt:
             return proposal, run, task
         payload = dict(preview_id=proposal["preview_id"])
+        # #131. Every linked channel must reject adoption against another revision.
+        revision = item["current_revision"]
+        for other in (revision - 1, revision + 1) if revision > 1 else (revision + 1,):
+            body = dict(payload, expected_revision=other)
+            assert client.patch(path + "/draft", json=body).status_code == 409
+            after = ok(client.get(path))
+            for key in ("files", "source", "current_revision", "conflicts"):
+                assert after[key] == item[key]
     else:
         (first,) = item["files"]
         assert first["file_path"].endswith(".ontology.yaml")

@@ -1,5 +1,7 @@
 """S09 uses a real S11 approval and its S07 publication, never a client-supplied flag."""
 
+from itertools import product
+
 import pytest
 from test_build_sources import prepare_warehouse
 from test_join_proofs import JOIN, approved, release
@@ -39,7 +41,16 @@ def check(sql, view, dialect="Presto"):
 
 
 def test_join_requires_same_release_approved_direction_and_complete_keys(published):
-    assert check(SQL, published) == {JOIN}
+    keys = ("terminal_id", "day_num")
+    for dialect, first, second, reverse in product(("Doris", "Presto"), keys, keys, (True, False)):
+        left, right = ("d", "t") if reverse else ("t", "d")
+        on = " AND ".join(f"{left}.{key} = {right}.{key}" for key in (first, second))
+        statement = SQL.replace(ON, on)
+        if first != second:
+            assert check(statement, published, dialect) == {JOIN}
+        else:
+            with pytest.raises(ValueError, match="fanout_grain_check"):
+                check(statement, published, dialect)
     for sql in [
         SQL.replace(" AND t.day_num = d.day_num", ""),
         SQL.replace(ON, "1=1"),
@@ -47,6 +58,31 @@ def test_join_requires_same_release_approved_direction_and_complete_keys(publish
     ]:
         with pytest.raises(ValueError, match="fanout_grain_check"):
             check(sql, published)
+
+
+def test_filtered_optional_join_input_does_not_filter_preserved_rows(published):
+    """A filtered right input proves the selected slice only for an inner join."""
+    from test_join_proofs import METRIC
+
+    from semantica_agent.modules.query.validation import validate
+
+    binding = "binding:air__terminal_android"
+    selected = (
+        f"SELECT day_num, terminal_id FROM {RIGHT} WHERE os_platform_code='android' AND day_num=1"
+    )
+    for dialect, join, cte in product(
+        ("Doris", "Presto"), ("JOIN", "INNER JOIN", "LEFT JOIN", "LEFT OUTER JOIN"), (True, False)
+    ):
+        prefix, source = (f"WITH d AS ({selected}) ", "d") if cte else ("", f"({selected}) d")
+        sql = (
+            f"{prefix}SELECT COUNT(t.ticket_no) FROM {LEFT} t {join} {source} "
+            f"ON {ON} WHERE t.day_num=1"
+        )
+        result, refs = validate(published, sql, dialect, {METRIC, binding})
+        if join.startswith("LEFT"):
+            assert not result["valid"] and "左关联右侧" in str(result["errors"]), result
+        else:
+            assert result["valid"] and {JOIN, METRIC, binding} <= set(refs), result
 
 
 def test_two_facts_only_combine_after_grouping_on_the_same_complete_keys(warehouse, monkeypatch):

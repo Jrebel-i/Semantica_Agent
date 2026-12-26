@@ -13,6 +13,7 @@ import {buildWorkbenchPath} from '../lib/routes';
 type Share = components['schemas']['ShareItem'];
 const action = 'rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
 const control = 'max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
+const shareIcon=<Share2 size={14} aria-hidden="true"/>;
 
 export function ShareMessage({messageId}:{messageId?:string}) {
   const chat = useChatSessions();
@@ -28,7 +29,7 @@ export function ShareMessage({messageId}:{messageId?:string}) {
         : 'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm text-[var(--sub)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)] disabled:opacity-50'}
       disabled={chat.pending || chat.rowPending}
       onClick={()=>setOpen(true)}>
-      <Share2 size={messageId ? 14 : 15} aria-hidden="true"/>{messageId?'分享本轮摘要':manage || target.lifecycle==='archived'?'管理链接':'分享'}
+      {messageId ? shareIcon : <Share2 size={15} aria-hidden="true"/>}{messageId?'分享本轮摘要':manage || target.lifecycle==='archived'?'管理链接':'分享'}
     </button>
     {open && <ShareDialog target={target} turns={chat.runs.turns} messageId={messageId} close={()=>setOpen(false)}/>}
   </>;

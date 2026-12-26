@@ -7,6 +7,24 @@ import {operationText} from './operationLabels';
 
 type Question = components['schemas']['SendMessage'];
 
+export type TextFeed = {latest:Turn; render?:(answer:string)=>void};
+type Row = Turn | TextFeed;
+const snapshot = (row:Row)=>'latest' in row?row.latest:row;
+
+// The stream always validates every frame before publishing. Only a pure text
+// change on a running turn can skip re-rendering the rest of the workbench.
+function streamUpdates(commit:(row:Row)=>void, feed?:TextFeed) {
+  return (turn:Turn, frames?:{event:string}[])=>{
+    if (feed?.render && turn.status==='running' && frames?.every(f=>f.event==='message.delta')) {
+      feed.latest=turn;
+      feed.render(turn.answer);
+      return;
+    }
+    feed=turn.status==='running'?{latest:turn}:undefined;
+    commit(feed??turn);
+  };
+}
+
 const contextErrors = new Map([
   ['CHAT_SKILL_CHANGED','个人技能版本已变更，请重新选择。'],
   ['CHAT_SKILL_NOT_FOUND','个人技能已不可用，请重新选择。'],
@@ -21,7 +39,9 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
   // Keep the same key if the server accepted the POST but its response never arrived.
   const unacknowledged = useRef(new Map<string,{key:string;question:Question}>());
   const [skillRevision,setSkillRevision] = useState(0);
-  const [turns,setTurns] = useState<Turn[]>([]);
+  const [rows,setTurns] = useState<Row[]>([]);
+  const turns = rows.map(snapshot);
+  const live = rows.find(row=>'latest' in row);
   const [problem,setProblem] = useState('');
   const [blocked,setBlocked] = useState(false);
   const [stopping,setStopping] = useState(false);
@@ -53,9 +73,9 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
       const pending = unacknowledged.current.get(id)?.question;
       const acknowledged = pending && runs.some(run=>run.client_request_id===pending.client_request_id);
       if (acknowledged) unacknowledged.current.delete(id);
-      setTurns(restored);
       const active = restored.find(turn=>turn.status==='running');
       if (active) void follow(id,restored,active);
+      else setTurns(restored);
       return acknowledged ? pending : undefined;
     } catch {
       setBlocked(true);
@@ -101,11 +121,14 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
 
     setProblem('');
     setBusy(true);
-    function display() {
+    // Resume at the stored cursor without making the first delta redraw history.
+    const initial = history.at(-1)===turn ? {latest:turn} : undefined;
+    if (!question) setTurns(initial?[...history.slice(0,-1),initial]:history);
+    const display = streamUpdates(next=>{
       accepted?.();
       accepted = undefined;
-      setTurns([...history.filter(t=>t.run_id!==turn.run_id),turn]);
-    }
+      setTurns([...history.filter(t=>t.run_id!==turn.run_id),next]);
+    },initial);
     for (let attempt=0; attempt<3; attempt++) {
       const cursor = turn.run_id ? sessionPath(id,'/runs/'+encodeURIComponent(turn.run_id)+'/events')+'&after='+turn.seq : null;
       const response = await requestEventStream(cursor ?? sessionPath(id,'/messages'), {
@@ -138,7 +161,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
       const message_id = response.data.headers.get('X-Chat-Message-Id');
       if (!turn.run_id && run_id && message_id) {
         turn = {...turn,run_id,message_id};
-        display();
+        display(turn);
       }
       try {
         for await (const frames of readSse(response.data.body,signal)) {
@@ -147,7 +170,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
             turn = append(turn,id,frame);
             if (turn.code==='ACCESS_REVOKED') return revoke();
           }
-          display();
+          display(turn,frames);
           if (turn.status!=='running' && !isPaused(turn)) {
             setBusy(false);
             return;
@@ -175,7 +198,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
           if (!match || match.seq<turn.seq) break;
           history = restored;
           turn = match;
-          display();
+          display(turn);
           if (turn.status!=='running') {
             setBusy(false);
             return;
@@ -207,6 +230,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
     if([401,403,404].includes(response.httpStatus)) return revoke();
     if(response.ok && response.data?.body){
       // Both endpoints replay from seq 1. Only newly committed events move the paused turn.
+      const display=streamUpdates(value=>setTurns(turns.map(turn=>turn===active?value:turn)));
       let next=active;
       try{
         for await(const frames of readSse(response.data.body,signal)){
@@ -216,7 +240,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
             if(next.code==='ACCESS_REVOKED') return revoke();
           }
           if(next.seq===active.seq) continue;
-          setTurns(turns.map(turn=>turn===active?next:turn));
+          display(next,frames);
           if(next.status!=='running' && !isPaused(next)){
             setBusy(false);
             return;
@@ -274,9 +298,9 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
     guard.current.abort();
     setBusy(false);
     setStopping(false);
-    setTurns(prev => prev.map(t => (t.status==='running' || isPaused(t))
+    setTurns(prev => prev.map(snapshot).map(t => (t.status==='running' || isPaused(t))
       ? {...t, status:'cancelled', awaitingClarification:false} : t));
   }
   const active = turns.find(t=>t.status==='running' || isPaused(t));
-  return {pause: () => guard.current.abort(), settle, turns,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
+  return {pause: () => guard.current.abort(), settle, turns,live,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
 }

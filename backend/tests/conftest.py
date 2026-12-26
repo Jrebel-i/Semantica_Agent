@@ -1,6 +1,7 @@
 """Shared test fixtures for Semantica DataAgent backend tests."""
 
 import json
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,8 +14,18 @@ from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.system.usecases import ensure_bootstrap_state
 
 
+@pytest.fixture(scope="session")
+def sqlite_templates(tmp_path_factory):
+    """Migrate once, then preserve a clean copy per bootstrap version, never a test's writes."""
+    path = tmp_path_factory.mktemp("schema") / "empty.sqlite3"
+    run_migrations(f"sqlite:///{path}")
+    return path, {}
+
+
 @pytest.fixture
-def migrated_settings_factory(tmp_path: Path, monkeypatch) -> Callable[..., tuple[Settings, Path]]:
+def migrated_settings_factory(
+    tmp_path: Path, monkeypatch, sqlite_templates
+) -> Callable[..., tuple[Settings, Path]]:
     """Return a factory creating a migrated SQLite database and Settings."""
 
     # Tests that configure a runner catalog must never reach kubectl.
@@ -51,13 +62,25 @@ def migrated_settings_factory(tmp_path: Path, monkeypatch) -> Callable[..., tupl
             static_dir=static_dir,
             distillation_require_manual_approval=distillation_require_manual_approval,
         )
-        run_migrations(settings.database_url, migrations_dir=settings.migrations_dir)
+        schema, ready = sqlite_templates
+        key = settings.app_version, settings.git_sha, settings.resolved_build_id
+        fresh = settings.migrations_dir is None and not db_path.exists()
+        if fresh:
+            shutil.copyfile(ready.get(key, schema), db_path)
+            if key in ready:
+                return settings, db_path
+        else:
+            run_migrations(settings.database_url, migrations_dir=settings.migrations_dir)
         engine = create_db_engine(settings.database_url)
         try:
             ensure_bootstrap_state(engine, settings)
             ensure_builtin_roles(engine)
         finally:
             engine.dispose()
+        if fresh:
+            template = schema.with_name(f"seed-{len(ready)}.sqlite3")
+            shutil.copyfile(db_path, template)
+            ready[key] = template
         return settings, db_path
 
     return _factory

@@ -1,48 +1,28 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { activeSessionResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
 function sessionOk() {
-  return jsonResponse({
-    code: 'OK',
-    message: 'success',
-    request_id: 'req_sess',
-    data: {
-      session_id: 'sess_1',
-      expires_at_utc: '2026-12-14T20:00:00Z',
-      user: {
-        user_id: 'usr_alice',
-        username: 'alice',
-        display_name: 'Alice',
-        auth_method: 'password',
-        status: 'active',
-        role_id: 'user',
-        role_name: '问数用户',
-        permissions: ['ask:chat', 'knowledge:assets', 'personal:workspace'],
+  return activeSessionResponse('req_sess', {
+    session_id: 'sess_1',
+    user: {
+      user_id: 'usr_alice', username: 'alice', display_name: 'Alice',
+      role_id: 'user', role_name: '问数用户',
+      permissions: ['ask:chat', 'knowledge:assets', 'personal:workspace'],
+    },
+    authorized_projects: [
+      {
+        project_id: 'proj_dw', name: '数仓甲',
+        effective_permissions: ['ask:chat', 'knowledge:assets', 'personal:workspace'],
       },
-      authorized_projects: [
-        {
-          project_id: 'proj_dw',
-          name: '数仓甲',
-          effective_permissions: ['ask:chat', 'knowledge:assets', 'personal:workspace'],
-        },
-      ],
-      credential_status: {
-        litellm_sk_bound: true,
-        litellm_sk_masked: 'sk-••••1234',
-        litellm_base_url: 'https://gateway.example.org/v1',
-        dtb_dev_key_bound: false,
-        dtb_dev_key_masked: null,
-      },
+    ],
+    credential_status: {
+      litellm_sk_bound: true,
+      litellm_sk_masked: 'sk-••••1234',
+      litellm_base_url: 'https://gateway.example.org/v1',
     },
   });
 }
@@ -119,54 +99,40 @@ describe('PersonalWorkspaceFlow integration', () => {
           return Promise.resolve(sessionOk());
         }
         if (url.endsWith('/api/v1/projects')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_projs',
-              data: {
-                items: [
-                  {
-                    project_id: 'proj_dw',
-                    name: '数仓甲',
-                    description: '',
-                    type: 'warehouse',
-                    default_dialect: 'Doris',
-                    git_repo_url: '',
-                    dtb_pull_configured: false,
-                    storage_backend: 'postgresql',
-                    status: 'active',
-                    provision_state: { postgresql: 'done' },
-                    last_error: null,
-                    git_head: null,
-                    b_table_count: 0,
-                    members_version: 1,
-                    created_at_utc: '2026-12-14T00:00:00Z',
-                    updated_at_utc: '2026-12-14T00:00:00Z',
-                    archived_at_utc: null,
-                  },
-                ],
-                total: 1,
+          return Promise.resolve(okResponse('req_projs', {
+            items: [
+              {
+                project_id: 'proj_dw',
+                name: '数仓甲',
+                description: '',
+                type: 'warehouse',
+                default_dialect: 'Doris',
+                git_repo_url: '',
+                dtb_pull_configured: false,
+                storage_backend: 'postgresql',
+                status: 'active',
+                provision_state: { postgresql: 'done' },
+                last_error: null,
+                git_head: null,
+                b_table_count: 0,
+                members_version: 1,
+                created_at_utc: '2026-12-14T00:00:00Z',
+                updated_at_utc: '2026-12-14T00:00:00Z',
+                archived_at_utc: null,
               },
-            }),
-          );
+            ],
+            total: 1,
+          }));
         }
         if (url.includes('/api/v1/me/credentials')) {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_creds',
-              data: {
-                litellm_sk_bound: true,
-                litellm_sk_masked: 'sk-••••1234',
-                litellm_base_url: 'https://gateway.example.org/v1',
-                approved_litellm_base_urls: ['https://gateway.example.org/v1'],
-                dtb_dev_key_bound: false,
-                dtb_dev_key_masked: null,
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_creds', {
+            litellm_sk_bound: true,
+            litellm_sk_masked: 'sk-••••1234',
+            litellm_base_url: 'https://gateway.example.org/v1',
+            approved_litellm_base_urls: ['https://gateway.example.org/v1'],
+            dtb_dev_key_bound: false,
+            dtb_dev_key_masked: null,
+          }));
         }
         if (url.endsWith('/api/v1/me/skills') && method === 'POST') {
           const request = JSON.parse(String(init?.body));
@@ -188,22 +154,13 @@ describe('PersonalWorkspaceFlow integration', () => {
             readFailed = true;
             return jsonResponse({code:'UNAVAILABLE'},503);
           }
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_skl_list',
-              data: { items: skills, total: skills.length },
-            }),
-          );
+          return Promise.resolve(okResponse('req_skl_list', { items: skills, total: skills.length }));
         }
         if (url.includes('/api/v1/me/skills/skl_1') && method === 'PATCH') {
           const body = JSON.parse(String(init?.body ?? '{}'));
           skills[0] = { ...skills[0], enabled: body.enabled ?? skills[0].enabled,
             ...(body.content && { skill_md_content: body.content, version: Number(skills[0].version) + 1 }) };
-          return Promise.resolve(
-            jsonResponse({ code: 'OK', message: 'updated', request_id: 'req_skl_p', data: skills[0] }),
-          );
+          return Promise.resolve(okResponse('req_skl_p', skills[0], 'updated'));
         }
         if (url.includes('/api/v1/me/skills/upload') && method === 'POST') {
           const form = init?.body as FormData;
@@ -211,32 +168,25 @@ describe('PersonalWorkspaceFlow integration', () => {
           const previewOnly = form.get('preview_only') === 'true';
           const strategy = form.get('conflict_strategy');
           if (previewOnly) {
-            return Promise.resolve(
-              jsonResponse({
-                code: 'OK',
-                message: 'preview',
-                request_id: 'req_prev',
-                data: {
-                  mode: 'preview',
-                  preview: {
-                    name: 'refund-helper',
-                    description: 'Zip v2',
-                    skill_md_content: '# Zip v2',
-                    files: [
-                      { path: 'SKILL.md', size_bytes: 8, sha256: 's', is_text: true, preview_text: '# Zip v2' },
-                    ],
-                    total_size_bytes: 8,
-                    source_type: 'zip',
-                    content_sha256: 'shazip',
-                    conflict: true,
-                    existing_skill_id: 'skl_1',
-                    existing_version: 1,
-                    suggested_rename: 'refund-helper-v2',
-                  },
-                  skill: null,
-                },
-              }),
-            );
+            return Promise.resolve(okResponse('req_prev', {
+              mode: 'preview',
+              preview: {
+                name: 'refund-helper',
+                description: 'Zip v2',
+                skill_md_content: '# Zip v2',
+                files: [
+                  { path: 'SKILL.md', size_bytes: 8, sha256: 's', is_text: true, preview_text: '# Zip v2' },
+                ],
+                total_size_bytes: 8,
+                source_type: 'zip',
+                content_sha256: 'shazip',
+                conflict: true,
+                existing_skill_id: 'skl_1',
+                existing_version: 1,
+                suggested_rename: 'refund-helper-v2',
+              },
+              skill: null,
+            }, 'preview'));
           }
           if (strategy === 'overwrite') {
             if (!options.overwrite) return jsonResponse({code:'SKILL_INVALID', message:'invalid', data:null}, 422);
@@ -254,44 +204,30 @@ describe('PersonalWorkspaceFlow integration', () => {
               version: 1,
             };
             skills.push(newSkl);
-            return Promise.resolve(
-              jsonResponse({
-                code: 'OK',
-                message: 'uploaded',
-                request_id: 'req_ren',
-                data: {
-                  mode: 'saved',
-                  preview: {
-                    name: 'refund-helper',
-                    description: 'Zip v2',
-                    skill_md_content: '# Zip v2',
-                    files: [],
-                    total_size_bytes: 8,
-                    source_type: 'zip',
-                    content_sha256: 'shazip',
-                    conflict: false,
-                    suggested_rename: 'refund-helper-v2',
-                  },
-                  skill: newSkl,
-                },
-              }),
-            );
+            return Promise.resolve(okResponse('req_ren', {
+              mode: 'saved',
+              preview: {
+                name: 'refund-helper',
+                description: 'Zip v2',
+                skill_md_content: '# Zip v2',
+                files: [],
+                total_size_bytes: 8,
+                source_type: 'zip',
+                content_sha256: 'shazip',
+                conflict: false,
+                suggested_rename: 'refund-helper-v2',
+              },
+              skill: newSkl,
+            }, 'uploaded'));
           }
         }
         if (url.endsWith('/api/v1/me/env-vars') && method === 'GET') {
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'success',
-              request_id: 'req_env',
-              data: {
-                items: envVars,
-                total: envVars.length,
-                reserved_names: ['PATH', 'AUTH_SECRET_KEY'],
-                reserved_prefixes: ['SEMANTICA_', 'AUTH_'],
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_env', {
+            items: envVars,
+            total: envVars.length,
+            reserved_names: ['PATH', 'AUTH_SECRET_KEY'],
+            reserved_prefixes: ['SEMANTICA_', 'AUTH_'],
+          }));
         }
         if (url.endsWith('/api/v1/me/env-vars') && method === 'PUT') {
           const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -320,28 +256,14 @@ describe('PersonalWorkspaceFlow integration', () => {
             has_value: true,
             updated_at_utc: '2026-12-14T00:05:00Z',
           }));
-          return Promise.resolve(
-            jsonResponse({
-              code: 'OK',
-              message: 'updated',
-              request_id: 'req_env_put',
-              data: {
-                items: envVars,
-                total: envVars.length,
-                reserved_names: ['PATH', 'AUTH_SECRET_KEY'],
-                reserved_prefixes: ['SEMANTICA_', 'AUTH_'],
-              },
-            }),
-          );
+          return Promise.resolve(okResponse('req_env_put', {
+            items: envVars,
+            total: envVars.length,
+            reserved_names: ['PATH', 'AUTH_SECRET_KEY'],
+            reserved_prefixes: ['SEMANTICA_', 'AUTH_'],
+          }, 'updated'));
         }
-        return Promise.resolve(
-          jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'req_other',
-            data: { items: [], total: 0, status: 'ready', app_version: '0.1.0', git_sha: 'abc', build_id: '0.1.0+abc', migration_head: '0011_personal_skills_and_env_vars' },
-          }),
-        );
+        return Promise.resolve(okResponse('req_other', { items: [], total: 0, status: 'ready', app_version: '0.1.0', git_sha: 'abc', build_id: '0.1.0+abc', migration_head: '0011_personal_skills_and_env_vars' }));
       }),
     );
 

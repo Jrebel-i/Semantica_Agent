@@ -89,11 +89,13 @@ def test_only_manager_receives_credentials_and_rbac_is_confined_to_sessions():
         render("app", NS, IMAGE, "pi:latest")
 
 
-def test_disconnect_stops_exec_and_busy_exec_allows_delete(tmp_path, monkeypatch):
+@pytest.mark.parametrize("capacity", [1, 2, 4, 12])
+def test_disconnect_stops_exec_and_busy_exec_allows_delete(tmp_path, monkeypatch, capacity):
     import os
     import select
     import socket
     import threading
+    from contextlib import ExitStack
 
     module = runpy.run_path(str(MANAGER))
     manager = module["Manager"]
@@ -104,8 +106,10 @@ def test_disconnect_stops_exec_and_busy_exec_allows_delete(tmp_path, monkeypatch
     monkeypatch.setitem(handler.handle.__globals__, "KUBECTL", str(stub))
     monkeypatch.setenv("SESSION_NS", NS)
     monkeypatch.setenv("RUNNER_IMAGE", IMAGE)
-    monkeypatch.setattr(manager, "slots", threading.BoundedSemaphore(1))
-    path = str(tmp_path / "socket")
+    monkeypatch.setattr(manager, "slots", threading.BoundedSemaphore(capacity))
+    # AF_UNIX names have a small byte limit, independent of the user's TMPDIR.
+    monkeypatch.chdir(tmp_path)
+    path = "manager.sock"
 
     def send(args, output):
         client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -121,9 +125,13 @@ def test_disconnect_stops_exec_and_busy_exec_allows_delete(tmp_path, monkeypatch
         r, w = os.pipe()
         try:
             rpc = ["exec", "-i", NAME, "-c", "pi", "--", "python", "-I", "/opt/pi_runner.py"]
-            with send(rpc, w):
-                assert select.select([r], [], [], 2)[0]
-                assert os.read(r, 64) == b"started\n"
+            with ExitStack() as clients:
+                for _ in range(capacity):
+                    clients.enter_context(send(rpc, w))
+                    assert select.select([r], [], [], 2)[0]
+                    assert os.read(r, 64) == b"started\n"
+                with send(rpc, w) as overflow:
+                    assert overflow.recv(1) == b""
                 with send(
                     ["delete", "pod", NAME, "--ignore-not-found", "--wait=false"], w
                 ) as cancel:

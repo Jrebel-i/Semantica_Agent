@@ -2,11 +2,12 @@
 
 import json
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import begin_sqlite_write, create_session_factory, database_session
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.chat.models import ChatRun
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
@@ -73,8 +74,7 @@ def prepare(state, run, gold: Gold):
     if not candidate.validation:
         raise plans.stale()
     with factory.begin() as db:
-        if state.engine.dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        begin_sqlite_write(db)
         live = db.get(plans.QueryPlan, slot, with_for_update=True)
         _check(db, state, run, live)
         if live.validation != actual.validation:
@@ -89,12 +89,45 @@ def prepare(state, run, gold: Gold):
         return _card(run, expected, live)
 
 
+def _slots(run):
+    return [plans.gold_slot(run.run_id), plans.web_slot(run.session_id, run.message_id)]
+
+
+def _saved_pair(db, uid, keys, *, replay=False):
+    """Replay by plan slot. Comparison reads both frozen plans by execution ID."""
+    if len(keys) != 2 or keys[0] == keys[1]:
+        raise plans.stale()
+    job = execution.Execution
+    lookup = job.slot if replay else job.query_exec_id
+    saved = {}
+    for key, row, plan in db.execute(
+        select(lookup, job, plans.QueryPlan).join(plans.QueryPlan).where(lookup.in_(keys))
+    ):
+        if (
+            key in saved
+            or row.user_id != uid
+            or row.user_id != plan.user_id
+            or row.project_id != plan.project_id
+            or row.release_id != plan.release_id
+            or not plan.validation
+            or row.version != plan.validation.get("version")
+            or row.validation != plan.validation
+        ):
+            raise plans.stale()
+        saved[key] = row, plan
+    if replay and not saved:
+        return []
+    if len(saved) != 2:
+        raise plans.stale()
+    return [saved[key] for key in keys]
+
+
 def confirm(state, db, uid, run_id, token):
     """Caller holds the evaluation item and project locks through the commit."""
     run = db.get(ChatRun, run_id)
     if not run or run.user_id != uid:
         raise plans.stale()
-    slots = [plans.gold_slot(run_id), plans.web_slot(run.session_id, run.message_id)]
+    slots = _slots(run)
     pair = [db.get(plans.QueryPlan, s, with_for_update=True) for s in slots]
     for plan in pair:
         _check(db, state, run, plan)
@@ -103,14 +136,8 @@ def confirm(state, db, uid, run_id, token):
     manifest = plans.submission_scope(db, state.settings, pair[0])
     for plan in pair:
         plans.verify_scope(plan, manifest)
-    existing = {
-        r.slot: r
-        for r in db.scalars(select(execution.Execution).where(execution.Execution.slot.in_(slots)))
-    }
-    if existing:
-        if len(existing) != 2 or any(existing[p.slot].validation != p.validation for p in pair):
-            raise plans.stale()
-        return [existing[s].query_exec_id for s in slots]
+    if saved := _saved_pair(db, uid, slots, replay=True):
+        return [row.query_exec_id for row, _ in saved]
     _, marker = execution.personal(state.engine, state.settings, uid)
     return [
         execution.enqueue(db, p, marker, evaluation_settings=state.settings).query_exec_id
@@ -118,32 +145,19 @@ def confirm(state, db, uid, run_id, token):
     ]
 
 
-def _snapshots(state, uid, ids):
-    if len(ids) != 2 or ids[0] == ids[1]:
-        raise plans.stale()
-    with create_session_factory(state.engine)() as db:
-        rows = [db.get(execution.Execution, key) for key in ids]
-        if any(not row or row.user_id != uid for row in rows):
-            raise plans.stale()
-        run = None
-        for row in rows:
-            plan = db.get(plans.QueryPlan, row.slot)
-            if (
-                not plan
-                or row.validation != plan.validation
-                or row.project_id != plan.project_id
-                or row.user_id != plan.user_id
-            ):
-                raise plans.stale()
+def _snapshots(state, uid, ids, turn_id=None):
+    with database_session(state.engine) as db:
+        saved = _saved_pair(db, uid, ids)
+        for _, plan in saved:
             plans.require_active(db, plan)
             run = execution.require_evaluation(db, state.settings, plan)
-        if [r.slot for r in rows] != [
-            plans.gold_slot(run.run_id),
-            plans.web_slot(run.session_id, run.message_id),
-        ]:
+            if turn_id is not None and run.run_id != turn_id:
+                raise plans.stale()
+        rows = [row for row, _ in saved]
+        if [r.slot for r in rows] != _slots(run):
             raise plans.stale()
-        if any(r.status not in ("queued", "polling", "submitting", "completed") for r in rows):
-            raise AppError(status_code=409, code="EVAL_QUERY_FAILED", message="评测取数未成功")
+        if any(r.status not in (*execution.IN_PROGRESS, "completed") for r in rows):
+            raise AppError.conflict("EVAL_QUERY_FAILED", "评测取数未成功")
         if any(r.status != "completed" for r in rows):
             return None
         if any(
@@ -157,18 +171,25 @@ def _snapshots(state, uid, ids):
         return [r.result_manifest for r in rows]
 
 
-def compare_results(state, uid, ids, gold: Gold):
+def compare_results(state, uid, ids, gold: Gold, *, turn_id=None):
     from contextlib import ExitStack
 
     import pyarrow.parquet as pq
 
     from semantica_agent.modules.query.result_export import _rows
 
-    snapshots = _snapshots(state, uid, ids)
+    def restore_numbers(rows, names):
+        for row in rows:
+            for name in names:
+                if row[name] is not None:
+                    row[name] = Decimal(row[name])
+            yield row
+
+    snapshots = _snapshots(state, uid, ids, turn_id)
     if snapshots is None:
         return None
     with ExitStack() as stack:
-        files = []
+        results = []
         try:
             for key, m in zip(ids, snapshots, strict=True):
                 stream = stack.enter_context(
@@ -177,16 +198,27 @@ def compare_results(state, uid, ids, gold: Gold):
                 file = stack.enter_context(pq.ParquetFile(stream))
                 if file.metadata.num_rows != m["rows"] or file.schema_arrow.names != m["columns"]:
                     raise result_store.invalid()
-                files.append(file)
+                rows = _rows(file)
+                if "numeric_text" in m:
+                    names = m["numeric_text"]
+                    fields = {f.name for f in file.schema_arrow if str(f.type) == "string"}
+                    if (
+                        not isinstance(names, list)
+                        or not names
+                        or len(set(names) & fields) != len(names)
+                    ):
+                        raise result_store.invalid()
+                    rows = restore_numbers(rows, names)
+                results.append(rows)
             result = compare(
                 gold,
                 snapshots[0]["columns"],
-                _rows(files[0]),
+                results[0],
                 snapshots[1]["columns"],
-                _rows(files[1]),
+                results[1],
             )
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
             raise result_store.invalid() from exc
-    if _snapshots(state, uid, ids) != snapshots:
+    if _snapshots(state, uid, ids, turn_id) != snapshots:
         raise plans.stale()
     return result

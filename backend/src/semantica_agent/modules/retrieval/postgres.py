@@ -65,9 +65,7 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
         with Session(engine, expire_on_commit=False) as session:
             project = session.get(Project, release.project_id)
         embed = indexes.open_embedder(settings, engine, project, cfg)
-        (vector,) = embed([query])
-        if len(vector) != cfg["dim"] or not math.isfinite(norm := math.hypot(*vector)) or not norm:
-            raise ValueError("Malformed query embedding")
+        vector = indexes.query_embedding(embed, query, cfg["dim"], pgvector=True)
     output = {name: {} for name in channels}
     params = dict(
         member_count=release.member_count
@@ -103,6 +101,17 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
              WHERE project_id=:pid AND release_id=:rid AND sealed AND manifest_sha256=:digest
                AND :member_count=(SELECT count(*) FROM semantica_search.knowledge_release_items
                        WHERE project_id=:pid AND release_id=:rid)
+               AND (NOT :lexical OR EXISTS (
+                    SELECT FROM pg_catalog.pg_index i
+                      JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
+                      JOIN pg_catalog.pg_am am ON am.oid=c.relam
+                      JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid
+                       AND a.attnum=i.indkey[0]
+                     WHERE i.indexrelid=to_regclass('semantica_search.ix_pg_lexical')
+                       AND i.indrelid='semantica_search.knowledge_search_cards'::regclass
+                       AND i.indisvalid AND i.indisready AND i.indislive AND i.indpred IS NULL
+                       AND i.indnkeyatts=1 AND a.attname='lexical' AND am.amname='gin'
+               ))
         """),
             {**params, "digest": release.manifest_digest},
         ):
@@ -114,14 +123,8 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
                 manifest,
                 visible_only=True,
             )
-        if "lexical" in channels and not session.scalar(
-            text("""
-            SELECT indisvalid AND indisready FROM pg_catalog.pg_index
-             WHERE indexrelid=to_regclass('semantica_search.ix_pg_lexical')
-               AND indrelid='semantica_search.knowledge_search_cards'::regclass
-        """)
-        ):
-            raise ValueError("Missing lexical index")
         for ref, channel, score in session.execute(_SEARCH, params):
-            output[channel][ref] = float(score)
+            if not math.isfinite(value := float(score)):
+                raise ValueError("Invalid retrieval score")
+            output[channel][ref] = value
     return output

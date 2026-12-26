@@ -1,5 +1,6 @@
 """S15.4 manual reviews use the same S06 commit path as other semantics."""
 
+import pytest
 import yaml
 from native_air import air_docs, reviewed
 from test_document_snapshots import kb as kb
@@ -176,3 +177,47 @@ def test_joint_patch_rechecks_the_preview_and_supersedes_single_approval(kb):
     post(client, item + "/decide", **decision(read(client, item)))
     post(client, target + "/commits", proposal_id=proposal, revision=2)
     assert "新描述" in str(read(client, DW))
+
+
+@pytest.mark.parametrize(
+    "change", ["title", "summary_note", "decision_rationale", "evidence", "files"]
+)
+def test_review_preserves_raw_scenario_source_until_file_edit(kb, change):
+    client, _ = kb
+    target = zone(KB)
+    raw = "# 原文的注释和格式必须保留\n" + BASE
+    saved = post(client, target + "/drafts", **payload(client, KB, source=raw))
+    proposal = saved["proposal_id"]
+    url = "/api/v1/distillation/proj_kb/items/" + proposal
+    before = read(client, url + "/revisions/1")
+    update = {change: "修改说明"}
+    if change == "evidence":
+        update = dict(
+            summary_note="复核",
+            decision_rationale="核对口径",
+            conflicts=[],
+            pending_items=[],
+            clarifications={},
+        )
+    if change == "files":
+        replacement = BASE.replace("机票业务", "修订后的场景")
+        update = dict(files=[dict(file_path=PATH, operation="update", yaml_content=replacement)])
+    edited = client.patch(url + "/draft", json={"expected_revision": 1, **update})
+    assert edited.is_success, edited.text
+    after = edited.json()["data"]
+    restored = read(client, target + "/scenario-editor", proposal_id=proposal)
+    (latest,) = read(client, target + "/files")["drafts"]
+    assert after["current_revision"] == restored["revision"] == latest["revision"] == 2
+    assert read(client, url + "/revisions/1") == before
+    (file,) = after["files"]
+    if change == "files":
+        assert "修订后的场景" in file["yaml_content"]
+        assert before["manifest_sha256"] != after["manifest_sha256"]
+        expected = file
+    else:
+        assert "# 原文" not in file["yaml_content"]
+        assert before["manifest_sha256"] == after["manifest_sha256"]
+        expected = saved
+    assert restored["yaml_content"] == expected["yaml_content"]
+    for key in ("yaml_content", "content_sha256", "diff_text"):
+        assert latest[key] == expected[key]

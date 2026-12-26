@@ -5,14 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import yaml
 
 
-def _row_matches_scope(catalog_name: str, database_name: str, whitelist: Sequence[str]) -> bool:
+def row_matches_scope(catalog_name: str, database_name: str, whitelist: Collection[str]) -> bool:
     cat = catalog_name.strip()
     db = database_name.strip()
     if not cat or not db:
@@ -24,45 +24,26 @@ PARTITION_SEQ_THRESHOLD = 10001
 _TEMP_TABLE_RE = re.compile(r"^(?:tmp|temp|stg|bak)_|_(?:tmp|temp|bak)$", re.IGNORECASE)
 
 _HEADER_ALIASES: dict[str, str] = {
-    "table_id": "table_id",
     "catalog": "catalog_name",
-    "catalog_name": "catalog_name",
     "database": "database_name",
     "db_name": "database_name",
-    "database_name": "database_name",
     "schema_name": "database_name",
     "table": "table_name",
     "tbl_name": "table_name",
-    "table_name": "table_name",
-    "table_fqn": "table_fqn",
     "fqn": "table_fqn",
-    "table_comment": "table_comment",
     "tbl_comment": "table_comment",
-    "table_layer": "table_layer",
     "layer": "table_layer",
-    "partition_column_list": "partition_column_list",
     "partition_columns": "partition_column_list",
-    "output_task_id": "output_task_id",
     "column": "column_name",
     "col_name": "column_name",
-    "column_name": "column_name",
-    "data_type": "data_type",
     "column_type": "data_type",
     "type": "data_type",
-    "column_comment": "column_comment",
     "col_comment": "column_comment",
-    "column_business_comment": "column_business_comment",
     "business_comment": "column_business_comment",
-    "seq_no": "seq_no",
     "column_seq": "seq_no",
     "ordinal_position": "seq_no",
-    "is_nullable": "is_nullable",
     "nullable": "is_nullable",
-    "query_policy": "query_policy",
-    "is_queryable": "is_queryable",
-    "grain": "grain",
     "grain_columns": "grain",
-    "candidate_relationships": "candidate_relationships",
 }
 
 
@@ -103,30 +84,31 @@ def map_tabular_rows_by_headers(
     rows: Sequence[Sequence[Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Map positional table rows using column header names, diagnosing short rows safely."""
-    norm_headers = [_canonical_header_key(c) for c in columns]
-    mapped_rows: list[dict[str, Any]] = []
-    diagnostics: list[dict[str, Any]] = []
+    return map_positional_rows([_canonical_header_key(c) for c in columns], rows)
 
-    for row_idx, row in enumerate(rows):
-        row_seq = list(row)
-        if len(row_seq) < len(norm_headers):
+
+def map_positional_rows(headers, rows, *, task=False):
+    """Map named fields only. A short row omits missing keys and keeps its source index."""
+    mapped = []
+    diagnostics = []
+    for idx, row in enumerate(rows):
+        values = list(row)
+        if len(values) < len(headers):
+            prefix = "Task row" if task else "Row"
+            suffix = "missing trailing columns kept unset" if task else "trailing fields left unset"
             diagnostics.append(
-                {
-                    "code": "SHORT_ROW_DETECTED",
-                    "severity": "warning",
-                    "message": (
-                        f"Row {row_idx} has {len(row_seq)} values for {len(norm_headers)} headers; "
-                        "trailing fields left unset"
+                dict(
+                    code="SHORT_ROW_DETECTED",
+                    severity="warning",
+                    row_index=idx,
+                    message=(
+                        f"{prefix} {idx} has {len(values)} values for {len(headers)} headers; "
+                        f"{suffix}"
                     ),
-                    "row_index": row_idx,
-                }
+                )
             )
-        obj: dict[str, Any] = {}
-        for idx, hdr in enumerate(norm_headers):
-            if idx < len(row_seq):
-                obj[hdr] = row_seq[idx]
-        mapped_rows.append(obj)
-    return mapped_rows, diagnostics
+        mapped.append(dict(zip(headers, values, strict=False)))
+    return mapped, diagnostics
 
 
 def normalize_table_coordinates(
@@ -138,28 +120,25 @@ def normalize_table_coordinates(
     cat = str(catalog_name or "").strip()
     db = str(database_name or "").strip()
     tbl = str(table_name or "").strip()
-    already_qualified = False
-
-    parts = [p.strip() for p in tbl.split(".") if p.strip()]
-    if len(parts) >= 3:
-        already_qualified = True
-        if not cat:
-            cat = parts[0]
-        if not db:
-            db = parts[1]
-        tbl_short = parts[-1]
-        fqn = f"{cat}.{db}.{tbl_short}" if (cat and db) else ".".join(parts[:3])
-        return cat, db, tbl_short, fqn, already_qualified
-    if len(parts) == 2:
-        already_qualified = True
-        if not db:
-            db = parts[0]
-        tbl_short = parts[1]
-        fqn = f"{cat}.{db}.{tbl_short}" if cat else f"{db}.{tbl_short}"
-        return cat, db, tbl_short, fqn, already_qualified
-
+    parts = [part for p in tbl.split(".") if (part := p.strip())] if "." in tbl else []
+    if len(parts) >= 2:
+        if len(parts) >= 3:
+            cat, db = cat or parts[0], db or parts[1]
+        else:
+            db = db or parts[0]
+        tbl = parts[-1]
+        fqn = f"{cat}.{db}.{tbl}" if cat else f"{db}.{tbl}"
+        return cat, db, tbl, fqn, True
     fqn = f"{cat}.{db}.{tbl}" if (cat and db and tbl) else tbl
-    return cat, db, tbl, fqn, already_qualified
+    return cat, db, tbl, fqn, False
+
+
+def row_coordinates(row: dict[str, Any]) -> tuple[str, str, str, str, bool]:
+    return normalize_table_coordinates(
+        row.get("catalog_name", ""),
+        row.get("database_name", ""),
+        row.get("table_fqn") or row.get("table_name", ""),
+    )
 
 
 def evaluate_table_query_policy(
@@ -168,7 +147,7 @@ def evaluate_table_query_policy(
     database_name: str,
     table_name: str,
     table_layer: str,
-    whitelist: Sequence[str],
+    whitelist: Collection[str],
     explicit_policy: str | None = None,
     is_queryable_flag: bool | None = None,
 ) -> tuple[str, str, list[str], list[dict[str, Any]]]:
@@ -188,12 +167,11 @@ def evaluate_table_query_policy(
             diagnostics,
         )
 
-    in_scope = bool(
-        catalog_name
-        and database_name
-        and _row_matches_scope(catalog_name, database_name, whitelist)
-    )
-    if not in_scope:
+    if (
+        not catalog_name
+        or not database_name
+        or not row_matches_scope(catalog_name, database_name, whitelist)
+    ):
         evidence.append("scope:outside_authorized_whitelist")
         diagnostics.append(
             {
@@ -249,23 +227,25 @@ def _normalize_row_dict(raw: dict[str, Any]) -> dict[str, Any]:
     return {_canonical_header_key(k): v for k, v in raw.items()}
 
 
-def _parse_str_list(raw: object) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, list):
-        return [str(item).strip() for item in raw if str(item).strip()]
+def parse_export_list(raw: object, *, task_ids: bool = False) -> list[str]:
+    """Read arrays, JSON arrays or comma lists. Only task exports allow a numeric ID."""
     if isinstance(raw, str):
-        cleaned = raw.strip()
-        if not cleaned:
-            return []
-        if cleaned.startswith("["):
+        text = raw.strip()
+        if text.startswith("["):
             try:
-                loaded = json.loads(cleaned)
-                if isinstance(loaded, list):
-                    return [str(x).strip() for x in loaded if str(x).strip()]
-            except Exception:
+                return parse_export_list(json.loads(text), task_ids=task_ids)
+            except json.JSONDecodeError:
                 pass
-        return [part.strip() for part in cleaned.split(",") if part.strip()]
+            except Exception:
+                # Table metadata historically falls back even at the decoder's
+                # integer or nesting limits. Task exports surface these errors.
+                if task_ids:
+                    raise
+        raw = text.split(",")
+    if isinstance(raw, list):
+        return [part for item in raw if (part := str(item).strip())]
+    if task_ids and isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return [str(int(raw))]
     return []
 
 
@@ -301,11 +281,7 @@ def _parse_seq_no(raw: object) -> tuple[int | None, str]:
     return None, "unsupported_type"
 
 
-def _compute_field_diffs(
-    *,
-    columns: list[dict[str, Any]],
-    prev_table: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
+def _compute_field_diffs(cur_by_name: dict[str, dict], prev_table: dict | None) -> list[dict]:
     if not prev_table:
         return []
     prev_cols_raw = prev_table.get("columns") or []
@@ -314,69 +290,45 @@ def _compute_field_diffs(
         for c in prev_cols_raw
         if isinstance(c, dict) and isinstance(c.get("column_name"), str)
     }
-    cur_by_name = {str(c["column_name"]): c for c in columns}
     diffs: list[dict[str, Any]] = []
 
-    for col_name in sorted(cur_by_name):
-        cur = cur_by_name[col_name]
-        prev = prev_by_name.get(col_name)
-        if prev is None:
+    fields = {
+        "data_type": "type_changed",
+        "partition_status": "partition_changed",
+        "comment": "comment_changed",
+    }
+    for name, column in sorted(cur_by_name.items()):
+        previous = prev_by_name.get(name)
+        if previous is None:
             diffs.append(
-                {
-                    "column_name": col_name,
-                    "diff_kind": "added",
-                    "before": None,
-                    "after": {
-                        "data_type": cur["data_type"],
-                        "partition_status": cur["partition_status"],
-                        "comment": cur["comment"],
-                    },
-                }
+                dict(
+                    column_name=name,
+                    diff_kind="added",
+                    before=None,
+                    after={key: column[key] for key in fields},
+                )
             )
             continue
-        if prev.get("data_type") != cur["data_type"]:
-            diffs.append(
-                {
-                    "column_name": col_name,
-                    "diff_kind": "type_changed",
-                    "before": {"data_type": prev.get("data_type")},
-                    "after": {"data_type": cur["data_type"]},
-                }
-            )
-        if prev.get("partition_status") != cur["partition_status"]:
-            diffs.append(
-                {
-                    "column_name": col_name,
-                    "diff_kind": "partition_changed",
-                    "before": {"partition_status": prev.get("partition_status")},
-                    "after": {"partition_status": cur["partition_status"]},
-                }
-            )
-        if (prev.get("comment") or "") != (cur.get("comment") or ""):
-            diffs.append(
-                {
-                    "column_name": col_name,
-                    "diff_kind": "comment_changed",
-                    "before": {"comment": prev.get("comment") or ""},
-                    "after": {"comment": cur.get("comment") or ""},
-                }
-            )
+        for key, kind in fields.items():
+            if key == "comment":
+                before, after = previous.get(key) or "", column.get(key) or ""
+            else:
+                before, after = previous.get(key), column[key]
+            if before != after:
+                diffs.append(
+                    dict(
+                        column_name=name,
+                        diff_kind=kind,
+                        before={key: before},
+                        after={key: after},
+                    )
+                )
 
-    for col_name in sorted(prev_by_name):
-        if col_name not in cur_by_name:
-            prev = prev_by_name[col_name]
-            diffs.append(
-                {
-                    "column_name": col_name,
-                    "diff_kind": "removed",
-                    "before": {
-                        "data_type": prev.get("data_type"),
-                        "partition_status": prev.get("partition_status"),
-                        "comment": prev.get("comment") or "",
-                    },
-                    "after": None,
-                }
-            )
+    for name in sorted(prev_by_name.keys() - cur_by_name.keys()):
+        previous = prev_by_name[name]
+        before = {key: previous.get(key) for key in fields}
+        before["comment"] = before["comment"] or ""
+        diffs.append(dict(column_name=name, diff_kind="removed", before=before, after=None))
     return diffs
 
 
@@ -428,29 +380,25 @@ def parse_zone_b_tables(
     header_diagnostics: Sequence[dict[str, Any]] = (),
 ) -> list[ParsedZoneBTable]:
     """Parse table/column export rows deterministically into single-table B1 snapshots."""
-    grouped: dict[str, list[dict[str, Any]]] = {}
+    grouped = {}
+    scope = whitelist
+    if isinstance(whitelist, (list, tuple)) and all(type(name) is str for name in whitelist):
+        scope = frozenset(whitelist)
     for raw in raw_rows:
         norm = _normalize_row_dict(raw)
-        cat, db, tbl, fqn, _qualified = normalize_table_coordinates(
-            str(norm.get("catalog_name") or ""),
-            str(norm.get("database_name") or ""),
-            str(norm.get("table_fqn") or norm.get("table_name") or ""),
-        )
+        cat, db, tbl, fqn, qualified = row_coordinates(norm)
         if not fqn:
             continue
-        grouped.setdefault(fqn, []).append(norm)
+        if fqn not in grouped:
+            grouped[fqn] = (cat, db, tbl, qualified, [])
+        grouped[fqn][-1].append(norm)
 
     parsed_tables: list[ParsedZoneBTable] = []
     prev_map = previous_tables_by_fqn or {}
 
-    for fqn in sorted(grouped):
-        rows = grouped[fqn]
+    for norm_fqn in sorted(grouped):
+        cat, db, tbl_short, already_qualified, rows = grouped[norm_fqn]
         first = rows[0]
-        cat, db, tbl_short, norm_fqn, already_qualified = normalize_table_coordinates(
-            str(first.get("catalog_name") or ""),
-            str(first.get("database_name") or ""),
-            str(first.get("table_fqn") or first.get("table_name") or ""),
-        )
         table_layer = str(first.get("table_layer") or "").strip()
         table_comment = str(first.get("table_comment") or "").strip()
         output_task_id = (
@@ -459,7 +407,7 @@ def parse_zone_b_tables(
             else None
         )
         explicit_partitions: set[str] = set()
-        grain_candidates: list[str] = []
+        grains: dict[str, None] = {}
         cross_candidates: list[dict[str, Any]] = []
         diagnostics: list[dict[str, Any]] = list(header_diagnostics)
 
@@ -477,11 +425,13 @@ def parse_zone_b_tables(
 
         explicit_policy: str | None = None
         is_queryable_flag: bool | None = None
+        primary_key = None
         for r in rows:
-            explicit_partitions.update(_parse_str_list(r.get("partition_column_list")))
-            for g in _parse_str_list(r.get("grain")):
-                if g not in grain_candidates:
-                    grain_candidates.append(g)
+            if primary_key is None and r.get("primary_key"):
+                primary_key = parse_export_list(r["primary_key"])
+            explicit_partitions.update(parse_export_list(r.get("partition_column_list")))
+            for grain in parse_export_list(r.get("grain")):
+                grains[grain] = None
             if explicit_policy is None and isinstance(r.get("query_policy"), str):
                 explicit_policy = r["query_policy"]
             if is_queryable_flag is None and r.get("is_queryable") is not None:
@@ -506,16 +456,14 @@ def parse_zone_b_tables(
             database_name=db,
             table_name=tbl_short,
             table_layer=table_layer,
-            whitelist=whitelist,
+            whitelist=scope,
             explicit_policy=explicit_policy,
             is_queryable_flag=is_queryable_flag,
         )
         diagnostics.extend(policy_diags)
 
+        grain_candidates = list(grains)
         columns_by_name: dict[str, dict[str, Any]] = {}
-        partition_columns: list[str] = []
-        unknown_seq_columns: list[str] = []
-
         for r in rows:
             col_name = str(r.get("column_name") or "").strip()
             if not col_name:
@@ -532,46 +480,28 @@ def parse_zone_b_tables(
             is_nullable = _parse_bool(r.get("is_nullable"), default=True)
             seq_val, seq_state = _parse_seq_no(r.get("seq_no"))
 
+            is_part = col_name in explicit_partitions or (
+                seq_val is not None and seq_val >= PARTITION_SEQ_THRESHOLD
+            )
+            part_status = "partition" if is_part else "non_partition"
             if seq_val is None:
-                if col_name in explicit_partitions:
-                    part_status = "partition"
-                    is_part = True
-                    diagnostics.append(
-                        {
-                            "code": "SEQ_NO_MISSING_OR_INVALID",
-                            "severity": "warning",
-                            "column_name": col_name,
-                            "message": (
-                                f"Column '{col_name}' has {seq_state} seq_no but is listed in "
-                                "partition_column_list"
-                            ),
-                        }
-                    )
+                if is_part:
+                    code = "SEQ_NO_MISSING_OR_INVALID"
+                    reason = " but is listed in partition_column_list"
                 else:
                     part_status = "unknown"
-                    is_part = False
-                    if col_name not in unknown_seq_columns:
-                        unknown_seq_columns.append(col_name)
-                    diagnostics.append(
-                        {
-                            "code": "PARTITION_UNKNOWN_FROM_SEQ",
-                            "severity": "warning",
-                            "column_name": col_name,
-                            "message": (
-                                f"Column '{col_name}' has {seq_state} seq_no; marked partition "
-                                "status as 'unknown' rather than assuming non-partition"
-                            ),
-                        }
+                    code = "PARTITION_UNKNOWN_FROM_SEQ"
+                    reason = (
+                        "; marked partition status as 'unknown' rather than assuming non-partition"
                     )
-            elif col_name in explicit_partitions or seq_val >= PARTITION_SEQ_THRESHOLD:
-                part_status = "partition"
-                is_part = True
-            else:
-                part_status = "non_partition"
-                is_part = False
-
-            if is_part and col_name not in partition_columns:
-                partition_columns.append(col_name)
+                diagnostics.append(
+                    dict(
+                        code=code,
+                        severity="warning",
+                        column_name=col_name,
+                        message=f"Column '{col_name}' has {seq_state} seq_no{reason}",
+                    )
+                )
 
             columns_by_name[col_name] = {
                 "column_name": col_name,
@@ -622,9 +552,6 @@ def parse_zone_b_tables(
             "columns": [b1_column(c) for c in sorted_columns],
         }
         # Keep declared key order. Grain hints alone never prove uniqueness.
-        primary_key = next(
-            (_parse_str_list(r["primary_key"]) for r in rows if r.get("primary_key")), []
-        )
         if primary_key:
             b1_doc["primary_key"] = primary_key
         b1_yaml = yaml.safe_dump(
@@ -641,13 +568,10 @@ def parse_zone_b_tables(
             "grain_candidates": grain_candidates,
             "columns": [
                 {
-                    "name": c["column_name"],
-                    "data_type": c["data_type"],
-                    "seq_no": c["seq_no"],
-                    "is_nullable": c["is_nullable"],
-                    "partition_status": c["partition_status"],
+                    k: c[k]
+                    for k in ("name", "data_type", "seq_no", "is_nullable", "partition_status")
                 }
-                for c in sorted_columns
+                for c in b1_doc["columns"]
             ],
         }
         if primary_key:
@@ -661,22 +585,15 @@ def parse_zone_b_tables(
             "table_comment": table_comment,
             "query_policy": policy,
             "columns": [
-                {
-                    k: v
-                    for k, v in b1_column(c).items()
-                    if k in {"name", "comment", "inline_enum_values"}
-                }
-                for c in sorted_columns
+                {k: v for k, v in c.items() if k in {"name", "comment", "inline_enum_values"}}
+                for c in b1_doc["columns"]
             ],
         }
         schema_meta_hash = hashlib.sha256(
             json.dumps(meta_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
 
-        field_diffs = _compute_field_diffs(
-            columns=sorted_columns,
-            prev_table=prev_map.get(norm_fqn),
-        )
+        field_diffs = _compute_field_diffs(columns_by_name, prev_map.get(norm_fqn))
 
         parsed_tables.append(
             ParsedZoneBTable(

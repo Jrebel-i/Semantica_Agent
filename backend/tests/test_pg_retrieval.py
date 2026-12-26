@@ -1,5 +1,7 @@
 """S08 native channel limits, ambiguity and version isolation against a private server."""
 
+import json
+
 import pytest
 import test_pg_store as store
 from sqlalchemy import text
@@ -94,6 +96,23 @@ def test_pg_candidates_filter_before_limit_and_use_the_pinned_vocabulary(stores,
     assert len(get("refunded", "B")["lexical"]) == 25
     assert list(get("air.dw.refund_orders30", "B")["exact"]) == ["table:air.dw.refund_orders30"]
     assert all(not hits for hits in get("国内", "A").values())
+    for release in (old, newer, other, old):
+        for zones in (["B"], ["C"], ["B", "C"], ["A"], ["C", "B"]):
+            request = DebugSearch(
+                query="退票张数国内",
+                zones=zones,
+                channels=["exact"],
+                top_k=20,
+                rerank_enabled=False,
+            )
+            result = ranking.rank(reader, None, release, request, user_id=owner)
+            expected = sorted(
+                n["id"]
+                for n in release.manifest["graph"]
+                if n["zone"] in zones and n["name"] == request.query
+            )
+            assert result.release_id == release.release_id
+            assert [h.ref for h in result.hits] == expected[: request.top_k]
     with pytest.raises(AppError):
         candidates(reader, None, old, "revoked", "ask:chat", "国内", ["C"], ["lexical"])
 
@@ -112,55 +131,150 @@ def test_pg_candidates_filter_before_limit_and_use_the_pinned_vocabulary(stores,
     assert all(not hit.sql_eligible for hit in result.hits)
 
 
+def _assert_unavailable(client, stores, release, channels):
+    pid, owner, reader, _ = stores
+    request = DebugSearch(
+        query="退票量", release_id=release.release_id, channels=channels, rerank_enabled=False
+    )
+    with pytest.raises(AppError) as error:
+        ranking.search(reader, None, pid, owner, request)
+    assert (error.value.status_code, error.value.code) == (503, "RETRIEVAL_UNAVAILABLE")
+    response = client.post(f"/api/v1/retrieval/{pid}/debug-search", json=request.model_dump())
+    assert response.status_code == 503 and response.json()["code"] == error.value.code
+    assert not response.json().get("data")
+
+
+def test_invalid_pg_query_vectors_never_publish_partial_results(sandbox_pg, stores, monkeypatch):
+    from semantica_agent.modules.builds import indexes
+
+    client, *_ = sandbox_pg
+    pid, owner, reader, _ = stores
+    release = _view(stores, "向量")
+    batch = []
+    monkeypatch.setattr(indexes, "open_embedder", lambda *args: lambda texts: batch)
+    for vector in ([10**400, 1], [True, 1], [1, 1e50], [0, 1e-50], [0, 0], [1], [1, 0, 0]):
+        batch[:] = [vector]
+        with pytest.raises(ValueError):
+            candidates(reader, None, release, owner, "ask:chat", "退票量", ["C"], ["vector"])
+        for channels in (["vector"], ["exact", "vector"]):
+            _assert_unavailable(client, stores, release, channels)
+    request = DebugSearch(
+        query="退票量",
+        release_id=release.release_id,
+        channels=["vector"],
+        zones=["C"],
+        rerank_enabled=False,
+    )
+    for scale in (1, 1e-40, 1e-30, 1e20, 3.4028234663852886e38):
+        for x, y, expected in ((1, 0, 1), (0, 1, 0), (-1, 0, -1), (1, 1, 2**-0.5)):
+            batch[:] = [[x * scale, y * scale]]
+            hits = ranking.search(reader, None, pid, owner, request).hits
+            assert len(hits) == 3
+            assert all(hit.scores["vector"] == pytest.approx(expected) for hit in hits)
+
+
+def test_nonfinite_stored_cosine_cannot_escape_as_a_search_hit(sandbox_pg, stores, monkeypatch):
+    from semantica_agent.modules.builds import indexes
+
+    client, *_ = sandbox_pg
+    pid, owner, reader, builder = stores
+    job, version, inputs = store._build(stores)
+    # This stored vector is nonzero, but squaring its first component underflows.
+    write_candidate(builder, job, version, inputs, lambda texts: [[1e-30, 0] for _ in texts])
+    store._publish(stores, job, version, inputs)
+    release = ReleaseView(pid, version, inputs, None, "postgresql", job.input_version)
+    for sign in (-1, 1):
+        monkeypatch.setattr(indexes, "open_embedder", lambda *a, s=sign: lambda texts: [[0, s]])
+        with pytest.raises(ValueError, match="Invalid retrieval score"):
+            candidates(reader, None, release, owner, "ask:chat", "退票量", ["C"], ["vector"])
+        _assert_unavailable(client, stores, release, ["vector", "exact"])
+
+
 def test_missing_pg_lexical_index_fails_closed(sandbox_pg, stores):
-    _, admin, *_ = sandbox_pg
+    client, admin, *_ = sandbox_pg
     pid, owner, reader, _ = stores
     old = _view(stores, "故障")
-    with admin.begin() as s:
-        s.execute(text("DROP INDEX semantica_search.ix_pg_lexical"))
+    create = "CREATE INDEX ix_pg_lexical ON semantica_search.knowledge_search_cards "
+    drop = "DROP INDEX IF EXISTS semantica_search.ix_pg_lexical"
+    # A matching name on an unrelated column, partial index or different access
+    # method cannot provide the required full-release GIN projection.
     try:
-        with pytest.raises(AppError) as error:
-            ranking.search(
-                reader,
-                None,
-                pid,
-                owner,
-                DebugSearch(query="故障", release_id=old.release_id, channels=["lexical"]),
-            )
-        assert error.value.status_code == 503
+        for definition in (
+            "",
+            "USING gin (aliases)",
+            "USING gin (lexical) WHERE false",
+            "(lexical)",
+        ):
+            with admin.begin() as s:
+                s.exec_driver_sql(drop)
+                if definition:
+                    s.exec_driver_sql(create + definition)
+            for channels in (["lexical"], ["exact", "lexical", "dim_values"]):
+                _assert_unavailable(client, stores, old, channels)
+            exact = DebugSearch(query="退票张数故障", release_id=old.release_id, channels=["exact"])
+            assert ranking.search(reader, None, pid, owner, exact).hits
     finally:
         with admin.begin() as s:
-            s.execute(
-                text(
-                    "CREATE INDEX ix_pg_lexical ON "
-                    "semantica_search.knowledge_search_cards USING gin (lexical)"
-                )
-            )
+            s.exec_driver_sql(drop)
+            s.exec_driver_sql(create + "USING gin (lexical)")
+    assert ranking.search(
+        reader,
+        None,
+        pid,
+        owner,
+        DebugSearch(query="故障", release_id=old.release_id, channels=["lexical"]),
+    ).hits
 
 
 def test_missing_member_is_not_a_knowledge_gap(sandbox_pg, stores):
-    _, admin, *_ = sandbox_pg
+    client, admin, *_ = sandbox_pg
     pid, owner, reader, _ = stores
-    old = _view(stores, "损坏")
-    with admin.begin() as s:
-        table = "ALTER TABLE semantica_search.knowledge_release_items "
-        s.execute(text(table + "NO FORCE ROW LEVEL SECURITY"))
-        removed = s.execute(
-            text("""
-            DELETE FROM semantica_search.knowledge_release_items
-             WHERE project_id=:pid AND release_id=:rid AND partition='chunk'
-               AND item_id='concept:air__refund_32:0'
-        """),
-            dict(pid=pid, rid=old.release_id),
+    good = _view(stores, "保留")
+    for partition, suffix in (("chunk", ":0"), ("graph", "")):
+        old = _view(stores, "损坏" + partition)
+        with admin.begin() as s:
+            table = "ALTER TABLE semantica_search.knowledge_release_items "
+            s.exec_driver_sql(table + "NO FORCE ROW LEVEL SECURITY")
+            removed = s.execute(
+                text("""
+                DELETE FROM semantica_search.knowledge_release_items
+                 WHERE project_id=:pid AND release_id=:rid AND partition=:part AND item_id=:item
+                """),
+                dict(
+                    pid=pid,
+                    rid=old.release_id,
+                    part=partition,
+                    item="concept:air__refund_32" + suffix,
+                ),
+            )
+            assert removed.rowcount == 1
+            s.exec_driver_sql(table + "FORCE ROW LEVEL SECURITY")
+        for channels in (["lexical"], ["exact"], ["c_graph"], ["dim_values", "exact"]):
+            _assert_unavailable(client, stores, old, channels)
+        request = DebugSearch(
+            query="退票张数保留", zones=["C"], release_id=good.release_id, channels=["exact"]
         )
-        assert removed.rowcount == 1
-        s.execute(text(table + "FORCE ROW LEVEL SECURITY"))
-    with pytest.raises(AppError) as error:
-        ranking.search(
-            reader,
-            None,
-            pid,
-            owner,
-            DebugSearch(query="损坏", release_id=old.release_id, channels=["lexical"]),
-        )
-    assert error.value.status_code == 503
+        assert len(ranking.search(reader, None, pid, owner, request).hits) == 3
+
+
+def test_manifest_and_candidate_digests_cannot_be_mixed_between_releases(sandbox_pg, stores):
+    client, admin, *_ = sandbox_pg
+    from semantica_agent.modules.builds.policy import digest
+
+    pid = stores[0]
+    releases = [_view(stores, word) for word in ("国内", "国际")]
+    for original, other in (releases, releases[::-1]):
+        # Keep the build row internally valid and unique, but mix vocabulary
+        # from another release into the manifest sealed for this candidate.
+        mixed = dict(original.manifest, dictionary=other.manifest["dictionary"])
+        raw = json.dumps(mixed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with admin.begin() as db:
+            changed = db.execute(
+                text(
+                    "UPDATE knowledge_builds SET manifest=:manifest, published_digest=:digest "
+                    "WHERE project_id=:pid AND release_id=:rid"
+                ),
+                dict(pid=pid, rid=original.release_id, digest=digest(raw), manifest=raw),
+            )
+            assert changed.rowcount == 1
+        _assert_unavailable(client, stores, original, ["exact", "lexical"])

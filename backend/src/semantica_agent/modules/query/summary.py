@@ -37,8 +37,16 @@ class PlanSummary(BaseModel):
     result_target: str
 
 
+def _public_scope(scope):
+    if isinstance(scope, dict):
+        return {k: scope[k] for k in PhysicalScope.model_fields if k in scope}
+    return scope
+
+
 def public_summary(snapshot: dict) -> dict:
     fields = {k: snapshot[k] for k in PlanSummary.model_fields if k in snapshot}
-    if isinstance(scope := fields.get("physical_scope"), dict):
-        fields["physical_scope"] = {k: scope[k] for k in PhysicalScope.model_fields if k in scope}
+    if isinstance(scope := fields.get("physical_scope"), list):
+        fields["physical_scope"] = [_public_scope(item) for item in scope]
+    elif isinstance(scope, dict):
+        fields["physical_scope"] = _public_scope(scope)
     return PlanSummary.model_validate(fields).model_dump(mode="json")

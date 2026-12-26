@@ -3,11 +3,15 @@
 import hashlib
 import io
 import json
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from semantica_agent.modules.chat.analyze_result import analyze
 
@@ -226,3 +230,78 @@ def test_repeating_mean_never_rounds_the_total(tmp_path):
     stats = analyze(message(data, 3), tmp_path)["columns"][0]
     assert stats["sum"] == "1"
     assert stats["mean"] == "0." + "3" * 80
+
+
+@settings(max_examples=35, deadline=None)
+@given(st.lists(st.none() | st.integers(-(2**63), 2**63 - 1), min_size=1, max_size=60))
+@example([2**63 - 1] * 4 + [None])
+@example([-(2**63)] * 4 + [None])
+@example([None] * 4)
+@example([1, 0, 0, None])
+@example([0, -(2**63), 2**63 - 1, None])
+def test_full_aggregates_match_exact_arithmetic_across_widths(values):
+    from semantica_agent.modules.chat.analysis import _validate
+
+    with localcontext(prec=224), TemporaryDirectory() as root:
+
+        def money(power):
+            return [Decimal(x).scaleb(power) if x is not None else None for x in values]
+
+        arrays = {
+            "integer": pa.array(values, type=pa.int64()),
+            "small": pa.array(money(-4), type=pa.decimal128(24, 4)),
+            "large": pa.array(money(15), type=pa.decimal128(38, 4)),
+            "wide": pa.array(money(51), type=pa.decimal256(76, 6)),
+            "text": pa.array([str(v) if v is not None else None for v in values], pa.string()),
+            "fixed": pa.array(
+                [format(x, "f") if x is not None else None for x in money(-16)], pa.string()
+            ),
+        }
+        body = parquet(pa.table(arrays))
+        result = analyze(message(body, len(values)), Path(root))
+        _validate(
+            result, json.loads(message(body, len(values)).readline()), dict(columns=list(arrays))
+        )
+        for stats in result["columns"]:
+            numbers = [Decimal(n) for n in arrays[stats["name"]].to_pylist() if n is not None]
+            assert stats["count"] == len(numbers) and stats["nulls"] == values.count(None)
+            if numbers:
+                actual = tuple(Decimal(stats[k]) for k in ("min", "max", "sum"))
+                assert actual == (min(numbers), max(numbers), sum(numbers))
+                # A finite decimal quotient has only factors 2 and 5 in its reduced divisor.
+                divisor = len(numbers)
+                for factor in (2, 5):
+                    while divisor % factor == 0:
+                        divisor //= factor
+                coefficient = int(format(sum(numbers), "f").replace(".", ""))
+                with localcontext(prec=80 if coefficient % divisor else 224):
+                    assert Decimal(stats["mean"]) == actual[2] / len(numbers)
+            else:
+                assert all(stats[k] is None for k in ("min", "max", "sum", "mean"))
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    st.lists(
+        st.sampled_from(["-0.010", "0", "23.400", None, "9" * 76, "0." + "0" * 75 + "1"]),
+        min_size=1,
+        max_size=16,
+    ),
+    st.sampled_from(["001", "1e3", "+1", "1.", " ", "NaN", "1\n", "9" * 77]),
+)
+@example(["23.400"], "001")
+def test_numeric_text_counts_all_repetitions_or_rejects_the_entire_column(values, invalid):
+    with localcontext(prec=224), TemporaryDirectory() as root:
+        values = values * 256
+        codes = [str(i) for i in range(len(values) - 1)] + [invalid]
+        body = parquet(pa.table({"v": values, "mixed": [*values[:-1], invalid], "codes": codes}))
+        good, mixed, unique = analyze(message(body, len(values)), Path(root))["columns"]
+        expected = [Decimal(n) for n in values if n is not None]
+        assert good["count"] == len(expected)
+        if expected:
+            assert Decimal(good["sum"]) == sum(expected)
+            assert Decimal(good["min"]) == min(expected)
+            assert Decimal(good["max"]) == max(expected)
+        assert mixed["count"] == len(expected) + (values[-1] is None)
+        for column in (mixed, unique):
+            assert all(column[k] is None for k in ("min", "max", "sum", "mean"))

@@ -54,11 +54,7 @@ class TopicBinding(BaseModel):
 
 
 def invalid():
-    return AppError(
-        status_code=409,
-        code="TOPIC_REBIND_REQUIRED",
-        message="专题段落或来源不匹配，请重绑证据并复核",
-    )
+    return AppError.conflict("TOPIC_REBIND_REQUIRED", "专题段落或来源不匹配，请重绑证据并复核")
 
 
 class Originals:
@@ -194,6 +190,11 @@ def verify_topics(db, rev, files, impact, *, fresh=False, comparison=False, acti
     docs = set()
     result = []
     for row, section in zip(rows, expected, strict=True):
+        # Python's dict equality treats True, 1 and 1.0 as interchangeable.
+        if type(row.get("needs_rebind")) is not bool or any(
+            type(row.get(k)) is not int for k in ("review_revision", "start_line", "end_line")
+        ):
+            raise invalid()
         sources = row["source_evidence_refs"]
         if row != dict(
             **section,

@@ -12,7 +12,7 @@ from test_zone_c_git_commit import _air_docs, _bootstrap_admin_headers, _create_
 
 from semantica_agent.app import create_app
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.distillation.models import DistillationRevision
+from semantica_agent.modules.distillation.models import DistillationDecision, DistillationRevision
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.parser import parse_zone_b_tables
 
@@ -165,17 +165,47 @@ def test_fixed_versions_and_template_impact(ledger):
     assert "android" not in denied.text and "air.yaml" not in denied.text
 
 
-def test_single_remap_preview_and_draft_frozen_against_both_versions(ledger):
-    client, settings, uid = ledger
-    data = client.get(URL).json()["data"]
-    change = dict(
-        batch_id="b2",
-        commit_sha=data["commit_sha"],
+def _approve_latest_mapping(client):
+    with create_session_factory(client.app.state.engine)() as session:
+        rev = session.scalars(
+            select(DistillationRevision).order_by(DistillationRevision.created_at.desc())
+        ).first()
+    approved = client.post(
+        f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide",
+        json=dict(
+            action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
+        ),
+    )
+    return rev, approved
+
+
+def _remap(batch_id, commit_sha, column):
+    return dict(
+        batch_id=batch_id,
+        commit_sha=commit_sha,
         action="remap",
         dataset="air.sales",
         field="refunded",
-        column="refund_ticket_num",
+        column=column,
     )
+
+
+def _refund_draft(client, batch_id, head, column):
+    return client.post(
+        ZONE + "/drafts",
+        json=dict(
+            file_path=PATH,
+            mapping_batch_id=batch_id,
+            mapping_commit_sha=head,
+            yaml_content=_air_docs()[PATH].replace("sql: refund_ticket_cnt", f"sql: {column}"),
+        ),
+    )
+
+
+def test_single_remap_preview_and_draft_frozen_against_both_versions(ledger):
+    client, settings, uid = ledger
+    data = client.get(URL).json()["data"]
+    change = _remap("b2", data["commit_sha"], "refund_ticket_num")
     preview = client.post(URL + "/preview", json=change)
     assert preview.status_code == 200, preview.text
     result = preview.json()["data"]
@@ -210,19 +240,26 @@ def test_single_remap_preview_and_draft_frozen_against_both_versions(ledger):
         assert rev.b_snapshot_ref == "b2" and rev.base_c_commit == data["commit_sha"]
         assert set(json.loads(rev.impact_summary_json)["affected_metrics"]) == METRICS
     assert client.get(URL).json()["data"] == data
-    seed_b1(engine, uid, 3)
-    assert client.post(ZONE + "/drafts", json=draft).status_code == 409
-    assert client.post(URL + "/preview", json=change).status_code == 409
     decide = f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide"
-    assert (
-        client.post(
-            decide,
-            json=dict(
-                action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
-            ),
-        ).status_code
-        == 409
+    approval = dict(
+        action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
     )
+    for number, issued_type in ((3, "BIGINT"), (4, "DECIMAL"), (5, "STRING")):
+        seed_b1(engine, uid, number, issued_type=issued_type)
+        for path, body in (
+            (ZONE + "/drafts", draft),
+            (URL + "/preview", change),
+            (decide, approval),
+        ):
+            denied = client.post(path, json=body)
+            assert denied.status_code == 409, denied.text
+            assert denied.json()["code"] == "MAPPING_VERSION_STALE"
+        assert client.get(URL).json()["data"]["commit_sha"] == data["commit_sha"]
+    with create_session_factory(engine)() as session:
+        assert len(session.scalars(select(DistillationRevision)).all()) == 2
+        assert not session.scalar(
+            select(DistillationDecision).filter_by(proposal_id=rev.proposal_id)
+        )
 
 
 def test_binding_preview_validation_and_role_scope(ledger):
@@ -306,58 +343,25 @@ def test_remap_rejects_non_numeric_aggregate_in_preview_and_draft(ledger):
     client, _, uid = ledger
     seed_b1(client.app.state.engine, uid, 3)
     head = client.get(URL).json()["data"]["commit_sha"]
-    change = dict(
-        batch_id="b3",
-        commit_sha=head,
-        action="remap",
-        dataset="air.sales",
-        field="refunded",
-        column="refund_label",
-    )
+    change = _remap("b3", head, "refund_label")
     preview = client.post(URL + "/preview", json=change)
     assert preview.status_code == 422, preview.text
     assert "数值聚合" in preview.json()["message"]
-    draft = client.post(
-        ZONE + "/drafts",
-        json=dict(
-            file_path=PATH,
-            mapping_batch_id="b3",
-            mapping_commit_sha=head,
-            yaml_content=_air_docs()[PATH].replace("sql: refund_ticket_cnt", "sql: refund_label"),
-        ),
-    )
+    draft = _refund_draft(client, "b3", head, "refund_label")
     assert draft.status_code == 422, draft.text
     with create_session_factory(client.app.state.engine)() as session:
         assert len(session.scalars(select(DistillationRevision)).all()) == 1
 
 
-def test_new_batch_after_approval_prevents_git_write(ledger):
+@pytest.mark.parametrize("number, issued_type", [(3, "BIGINT"), (4, "DECIMAL"), (7, "STRING")])
+def test_new_batch_after_approval_prevents_git_write(ledger, number, issued_type):
     client, _, uid = ledger
     head = client.get(URL).json()["data"]["commit_sha"]
-    resp = client.post(
-        ZONE + "/drafts",
-        json=dict(
-            file_path=PATH,
-            mapping_batch_id="b2",
-            mapping_commit_sha=head,
-            yaml_content=_air_docs()[PATH].replace(
-                "sql: refund_ticket_cnt", "sql: refund_ticket_num"
-            ),
-        ),
-    )
+    resp = _refund_draft(client, "b2", head, "refund_ticket_num")
     assert resp.status_code == 201, resp.text
-    with create_session_factory(client.app.state.engine)() as session:
-        rev = session.scalars(
-            select(DistillationRevision).order_by(DistillationRevision.created_at.desc())
-        ).first()
-    approved = client.post(
-        f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide",
-        json=dict(
-            action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
-        ),
-    )
+    rev, approved = _approve_latest_mapping(client)
     assert approved.status_code == 200, approved.text
-    seed_b1(client.app.state.engine, uid, 3)
+    seed_b1(client.app.state.engine, uid, number, issued_type=issued_type)
     result = client.post(ZONE + "/commits", json=dict(proposal_id=rev.proposal_id, revision=1))
     assert result.status_code == 409, result.text
     assert result.json()["code"] == "MAPPING_VERSION_STALE"
@@ -403,16 +407,7 @@ def test_derived_metric_requires_current_physical_evidence(ledger):
         ),
     )
     assert draft.status_code == 201, draft.text
-    with create_session_factory(client.app.state.engine)() as db:
-        rev = db.scalars(
-            select(DistillationRevision).order_by(DistillationRevision.created_at.desc())
-        ).first()
-    approved = client.post(
-        f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide",
-        json=dict(
-            action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
-        ),
-    )
+    rev, approved = _approve_latest_mapping(client)
     assert approved.status_code == 200, approved.text
     seed_b1(client.app.state.engine, uid, 3)
     result = client.post(ZONE + "/commits", json=dict(proposal_id=rev.proposal_id, revision=1))

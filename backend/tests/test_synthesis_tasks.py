@@ -1,5 +1,6 @@
 """Task creation is explicit and only target discovery is narrowed by the selection."""
 
+import pytest
 from test_document_snapshots import kb as kb
 from test_synthesis_control import command
 from test_synthesis_router import ROOT
@@ -240,15 +241,17 @@ def test_reanalysis_is_visible_after_leaving_the_dialog(published):
 
     client, _, _, run = published
     result = ok(post(client, run, "reanalyze"))
-    tasks = ok(client.get(TASKS))
-    assert tasks["total"] == 1
-    task = tasks["items"][0]
-    assert task["mode"] == "selected"
-    detail = ok(client.get(TASKS + "/" + task["task_id"]))
-    assert detail["items"][0]["synthesis_run_id"] == result["synthesis_run_id"]
+    for size in (1, 20, 100):
+        tasks = ok(client.get(TASKS, params={"page_size": size}))
+        assert tasks["total"] == 1
+        (task,) = tasks["items"]
+        assert task["mode"] == "selected"
+        detail = ok(client.get(TASKS + "/" + task["task_id"], params={"page_size": size}))
+        assert detail["items"][0]["synthesis_run_id"] == result["synthesis_run_id"]
 
 
-def test_excluded_conflict_stays_audited_when_survivor_is_rechecked(kb):
+@pytest.mark.parametrize("excluded_index", (0, 1))
+def test_excluded_conflict_stays_audited_when_survivor_is_rechecked(kb, excluded_index):
     from sqlalchemy.orm import Session
     from test_semantic_pipeline import Local, prepare
 
@@ -262,7 +265,7 @@ def test_excluded_conflict_stays_audited_when_survivor_is_rechecked(kb):
     path = ROOT + run.run_id
     items = ok(client.get(path + "/evidence"))["items"]
     assert all(i["status"] == "CONFLICTED" for i in items)
-    key = items[0]["fingerprint"]
+    key = items[excluded_index]["fingerprint"]
     reason = "该出处属于旧口径"
     receipt = ok(
         client.post(
@@ -281,7 +284,8 @@ def test_excluded_conflict_stays_audited_when_survivor_is_rechecked(kb):
         assert ledger.coverage(db, run.run_id)["merged"] == 1
 
 
-def test_incremental_preview_never_discloses_a_withdrawn_name(published):
+@pytest.mark.parametrize("name", ("撤回专有词", "withdrawn_identifier"))
+def test_incremental_preview_never_discloses_a_withdrawn_name(published, name):
     from sqlalchemy.orm import Session
 
     from semantica_agent.modules.distillation.synthesis_tasks import Task
@@ -297,13 +301,17 @@ def test_incremental_preview_never_discloses_a_withdrawn_name(published):
                 request_digest="a" * 64,
                 mode="full",
                 frozen=run.frozen,
-                dependencies={"withdrawn": {"terms": ["撤回专有词"]}},
+                dependencies={"withdrawn": {"terms": [name]}},
             )
         )
-    response = client.post(
-        TASKS + "/preview", json=dict(mode="incremental", baseline_task_id="old")
-    )
-    assert "撤回专有词" not in response.text and response.status_code == 409
+    scope = dict(mode="incremental", baseline_task_id="old")
+    response = client.post(TASKS + "/preview", json=scope)
+    assert response.status_code == 409 and name not in str(response.json())
+    assert response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
+
+    with Session(args["engine"]) as db, db.begin():
+        db.get(Task, "old").dependencies = {"withdrawn": {"terms": ["有效订单"]}}
+    assert ok(client.post(TASKS + "/preview", json=scope))["targets"] == ["有效订单"]
 
 
 def test_start_rejects_mid_flight_platform_policy_change_during_gather(published, monkeypatch):

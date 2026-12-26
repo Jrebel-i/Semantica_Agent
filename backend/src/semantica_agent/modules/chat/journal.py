@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+from contextlib import suppress
 
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -13,6 +15,10 @@ from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 
 from .models import ChatEvent, ChatRun, RunEvent, RunItem
 
+# A paused run can carry encrypted attachments. Expiry still reads and removes
+# them under the same row lock, but cursors and idempotency checks need no body.
+WITHOUT_CLARIFICATION = (defer(ChatRun.clarification),)
+
 
 def append(db, run, event, **payload):
     transitions = {
@@ -20,7 +26,7 @@ def append(db, run, event, **payload):
         "planned": {"plan.proposed", "clarification.resumed", "run.cancelled", "run.failed"},
     }
     if run.status != "running" and event not in transitions.get(run.status, ()):
-        raise AppError(status_code=409, code="CHAT_FINISHED", message="本轮已结束")
+        raise AppError.conflict("CHAT_FINISHED", "本轮已结束")
     if event.startswith("run."):
         run.status = event.split(".")[1]
         run.active_slot = None
@@ -57,10 +63,10 @@ def expire(db, run):
         append(db, run, "run.failed", code="RUN_INTERRUPTED")
 
 
-def find(db, sid, rid, *, lock=False, internal=False):
-    run = db.get(ChatRun, rid, with_for_update=lock)
+def find(db, sid, rid, *, lock=False, internal=False, options=()):
+    run = db.get(ChatRun, rid, with_for_update=lock, options=options)
     if not run or run.session_id != sid or (run.is_evaluation and not internal):
-        raise AppError(status_code=404, code="CHAT_RUN_NOT_FOUND", message="轮次不存在")
+        raise AppError.not_found("CHAT_RUN_NOT_FOUND", "轮次不存在")
     return run
 
 
@@ -77,6 +83,9 @@ def cancel(db, sid, rid=None):
 
 
 def visible_events(db, run, events, cache=None, *, settings, for_share=False):
+    if not events:
+        return events
+
     from ..builds.policy import baseline
     from ..builds.views import _runtime_blocks, check_scope
     from ..builds.visibility import effective_recall, withdrawals
@@ -155,25 +164,26 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             visible.append(row)
         event.data = dict(event.data, citations=visible)
         if len(visible) != len(citations):
-            event.data = dict(
-                event.data,
-                citations=visible,
-                citations_hidden=True,
-                summary=f"当前可见 {len(visible)} 条证据",
-            )
+            event.data.update(citations_hidden=True, summary=f"当前可见 {len(visible)} 条证据")
             event.data.pop("ranked_refs", None)
     return events
 
 
-def frames(db, run, after, *, settings):
-    rows = db.scalars(
-        select(ChatEvent)
-        .where(ChatEvent.run_id == run.run_id, ChatEvent.seq > after, ChatEvent.seq <= run.seq)
+def stored_events(db, run, after=None):
+    if after is not None and after >= run.seq:
+        return []
+    query = (
+        select(ChatEvent.event, ChatEvent.payload)
+        .where(ChatEvent.run_id == run.run_id, ChatEvent.seq <= run.seq)
         .order_by(ChatEvent.seq)
     )
-    return visible_events(
-        db, run, [RunEvent(event=e.event, data=e.payload) for e in rows], settings=settings
-    )
+    if after is not None:
+        query = query.where(ChatEvent.seq > after)
+    return [RunEvent(event=event, data=data) for event, data in db.execute(query)]
+
+
+def frames(db, run, after, *, settings):
+    return visible_events(db, run, stored_events(db, run, after), settings=settings)
 
 
 def item(db, run, events=None, *, settings):
@@ -197,48 +207,52 @@ def history(db, sid, *, settings):
     )
     if active:
         expire(db, active)
-    runs = db.scalars(
-        select(ChatRun)
+    # A receipt is unique by project and message. Keep the voter condition in the
+    # join so missing or foreign tickets cannot remove a run from its history.
+    rows = db.execute(
+        select(
+            ChatRun.run_id,
+            ChatRun.message_id,
+            ChatRun.project_id,
+            ChatRun.release_id,
+            ChatRun.seq,
+            ChatRun.content,
+            ChatRun.client_request_id,
+            ChatRun.status,
+            ChatRun.resolved_clarification,
+            ChatRun.is_evaluation,
+            Ticket.ticket_id,
+            Ticket.status.label("ticket_status"),
+        )
+        .outerjoin(
+            Ticket,
+            (Ticket.message_id == ChatRun.message_id)
+            & (Ticket.project_id == ChatRun.project_id)
+            & (Ticket.voter_id == ChatRun.user_id),
+        )
         .where(ChatRun.session_id == sid, ChatRun.is_evaluation.is_(False))
         .order_by(ChatRun.created_at, ChatRun.run_id)
-    ).all()
+    )
+    runs = {row.run_id: row for row in rows}
     if not runs:
         return []
-    cursors = {run.run_id: run.seq for run in runs}
-    grouped = {rid: [] for rid in cursors}
-    for e in db.scalars(
-        select(ChatEvent)
+    grouped = {rid: [] for rid in runs}
+    for rid, seq, event, data in db.execute(
+        select(ChatEvent.run_id, ChatEvent.seq, ChatEvent.event, ChatEvent.payload)
         .join(ChatRun)
         .where(ChatRun.session_id == sid, ChatRun.is_evaluation.is_(False))
         .order_by(ChatEvent.run_id, ChatEvent.seq)
     ):
-        if e.seq <= cursors.get(e.run_id, 0):
-            grouped[e.run_id].append(RunEvent(event=e.event, data=e.payload))
-    receipts = {
-        t.message_id: TicketReceipt.model_validate(t)
-        for t in db.scalars(
-            select(Ticket)
-            .join(ChatRun, ChatRun.message_id == Ticket.message_id)
-            .where(
-                ChatRun.session_id == sid,
-                ChatRun.is_evaluation.is_(False),
-                Ticket.project_id == ChatRun.project_id,
-                Ticket.voter_id == ChatRun.user_id,
-            )
-        )
-    }
+        if rid in runs and seq <= runs[rid].seq:
+            grouped[rid].append(RunEvent(event=event, data=data))
     cache = {}
-    result = [
-        item(
-            db,
-            r,
-            visible_events(db, r, grouped[r.run_id], cache, settings=settings),
-            settings=settings,
-        )
-        for r in runs
-    ]
-    for row in result:
-        row.ticket = receipts.get(row.message_id)
+    result = []
+    for run in runs.values():
+        events = visible_events(db, run, grouped[run.run_id], cache, settings=settings)
+        row = item(db, run, events, settings=settings)
+        if run.ticket_id is not None:
+            row.ticket = TicketReceipt(ticket_id=run.ticket_id, status=run.ticket_status)
+        result.append(row)
     return result
 
 
@@ -248,10 +262,10 @@ def subscribe(request, sid, rid, pid, after, authorize):
     def read(cursor):
         with factory.begin() as db:
             authorize(db, request, sid, pid)
-            run = find(db, sid, rid, lock=True)
+            run = find(db, sid, rid, lock=True, options=WITHOUT_CLARIFICATION)
             expire(db, run)
             if cursor > run.seq:
-                raise AppError(status_code=409, code="CHAT_CURSOR_INVALID", message="请刷新会话")
+                raise AppError.conflict("CHAT_CURSOR_INVALID", "请刷新会话")
             return (
                 frames(db, run, cursor, settings=request.app.state.settings),
                 run.status,
@@ -263,6 +277,15 @@ def subscribe(request, sid, rid, pid, after, authorize):
     async def stream():
         cursor = after
         batch, status, _ = initial
+        completion = getattr(request.state, "chat_completion", None)
+        if completion:
+            # Register first, then check for a worker that finished before subscription.
+            # This only shortens the wait. Every read still reauthorizes against the journal.
+            loop = asyncio.get_running_loop()
+            done = asyncio.Event()
+            completion.wake = lambda: loop.call_soon_threadsafe(done.set)
+            if completion.finished:
+                done.set()
         while True:
             for frame in batch:
                 cursor = frame.data["seq"]
@@ -272,7 +295,12 @@ def subscribe(request, sid, rid, pid, after, authorize):
                 if status in ("failed", "cancelled"):
                     request.state.observation.failed = True
                 return
-            await asyncio.sleep(0.15)
+            if completion:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(done.wait(), 0.15)
+                    completion = None
+            else:
+                await asyncio.sleep(0.15)
             if await request.is_disconnected():
                 request.state.observation.failed = True
                 return

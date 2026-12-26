@@ -1,4 +1,6 @@
-import { AlertTriangle, Inbox, Loader2, Lock, ShieldAlert } from 'lucide-react';
+import { useState } from 'react';
+import { AlertTriangle, CheckCircle2, Inbox, Loader2, Lock, ShieldAlert } from 'lucide-react';
+import type { ApiResult } from '../lib/apiClient';
 
 type Feedback = {
   code?: string;
@@ -18,6 +20,51 @@ export type RequestViewState = Feedback & (
   | { kind: 'archived-readonly' }
   | { kind: 'error' }
 );
+
+export type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
+
+export function toErrorState({ kind, httpStatus, code, message, requestId }: ApiResult<unknown>): ErrorBannerState {
+  return { kind: kind === 'forbidden' || httpStatus === 403 ? 'forbidden' : 'error', code, message, requestId };
+}
+
+type Banner = { kind: 'ok' | 'error'; text: string };
+
+export function usePanelFeedback() {
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<ErrorBannerState | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(null);
+  return { loading, setLoading, loadError, setLoadError, banner, setBanner };
+}
+
+export function ActionBanner({ banner, testId, icon }: { banner: Banner | null; testId: string; icon?: boolean }) {
+  if (!banner) return null;
+  const error = banner.kind === 'error';
+  const colors = error ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
+    : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]';
+  return <div data-testid={testId} role={error ? 'alert' : 'status'}
+    className={(icon ? 'flex items-center gap-2 ' : '') + 'rounded-xl border px-3.5 py-2.5 text-[13px] ' + colors}>
+    {icon ? <><CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--accent)]" /><span>{banner.text}</span></> : banner.text}
+  </div>;
+}
+
+export type SubmissionError = Pick<ApiResult<unknown>, 'code' | 'message' | 'requestId' | 'fieldErrors'>;
+
+export function SubmissionErrorView({ error, testId }: { error: SubmissionError; testId: string }) {
+  return (
+    <div role="alert" data-testid={testId} className="rounded-xl border border-red-600/35 bg-red-500/10 p-3 text-[13px]">
+      <div className="font-semibold">提交未通过（{error.code}）</div>
+      <p className="mt-0.5 text-[var(--muted)]">{error.message}</p>
+      {error.fieldErrors.length > 0 && (
+        <ul className="mt-1.5 list-disc pl-4 text-[12px] text-[var(--muted)]">
+          {error.fieldErrors.map((field, i) => <li key={i}>{field.loc.join('.')}: {field.msg}</li>)}
+        </ul>
+      )}
+      {error.requestId && (
+        <div className="mt-1.5 font-mono text-[12px] text-[var(--muted)]">request_id: {error.requestId}</div>
+      )}
+    </div>
+  );
+}
 
 const feedback = {
   loading: [Loader2, '正在加载数据…', ''],

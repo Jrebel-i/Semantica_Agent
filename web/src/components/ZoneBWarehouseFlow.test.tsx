@@ -1,34 +1,16 @@
+import { projectFixture } from '../test/projectFixtures';
+import type { ProjectItem } from '../lib/projectsApi';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { jsonResponse, okResponse } from '../test/httpFixtures';
 import type { components } from '../api/schema.generated';
 import { ZoneBWarehousePanel } from './ZoneBWarehousePanel';
 
-type ProjectItem = components['schemas']['ProjectItem'];
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  });
-}
-
-const WAREHOUSE_PROJECT: ProjectItem = {
-  storage_backend: 'postgresql',
-  project_id: 'proj_dw',
-  name: '数仓甲',
-  description: '',
-  type: 'warehouse',
-  status: 'active',
-  b_table_count: 3,
-  default_dialect: 'Doris',
-  dtb_pull_configured: true,
-  git_repo_url: '',
-  members_version: 1,
-  provision_state: { postgresql: 'done' },
-  created_at_utc: '2026-12-14T10:00:00Z',
-  updated_at_utc: '2026-12-14T10:00:00Z',
-};
+const WAREHOUSE_PROJECT = projectFixture({
+  project_id: 'proj_dw', name: '数仓甲', type: 'warehouse',
+  b_table_count: 3, default_dialect: 'Doris', dtb_pull_configured: true,
+}, '2026-12-14T10:00:00Z');
 
 const KNOWLEDGE_PROJECT: ProjectItem = {
   ...WAREHOUSE_PROJECT,
@@ -226,18 +208,13 @@ function warehouseFetch(sample: (init?: RequestInit) => Promise<Response> = asyn
     const url = typeof input === 'string' ? input : input.toString();
     if (url.endsWith('/sample')) return sample(init);
     if (url.includes('/zone-b/catalog-tree')) {
-      return jsonResponse({
-        code: 'OK',
-        message: 'success',
-        request_id: 'r1',
-        data: treePayload,
-      });
+      return okResponse('r1', treePayload);
     }
     if (url.includes('/zone-b/tables/')) {
       const rawFqn = decodeURIComponent(url.split('/zone-b/tables/')[1].split('?')[0]);
       const detail = detailsByFqn[rawFqn];
       return detail
-        ? jsonResponse({ code: 'OK', message: 'success', request_id: 'r2', data: detail })
+        ? okResponse('r2', detail)
         : jsonResponse({ code: 'ZONE_B_TABLE_NOT_FOUND', message: 'missing', request_id: 'r3' }, 404);
     }
     return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
@@ -250,7 +227,7 @@ const sampleData = {
   partitions: { dt: '20261214' }, sampled_at: '2026-12-14T10:16:00Z',
 };
 function success(data: components['schemas']['SampleResult'] = sampleData) {
-  return jsonResponse({ code: 'OK', message: 'success', request_id: 'sample1', data });
+  return okResponse('sample1', data);
 }
 
 describe('ZoneBWarehouseFlow', () => {
@@ -298,6 +275,28 @@ describe('ZoneBWarehouseFlow', () => {
     },
     15000,
   );
+
+  it('keeps every branch independent when different catalog and database pairs join to the same string', async () => {
+    const parts = ['hive', 'prod', 'air', 'orders'];
+    const catalogs = [1, 2, 3].map(split => ({
+      catalog_name: parts.slice(0, split).join('.'), table_count: 0, database_count: 1,
+      databases: [{ database_name: parts.slice(split).join('.'), tables: [], table_count: 0 }],
+    }));
+    vi.stubGlobal('fetch', async () => okResponse('tree', {
+      ...treePayload, total_tables: 0, queryable_count: 0, lineage_only_count: 0, catalogs,
+    }));
+    const user = userEvent.setup();
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    await screen.findByText('prod.air.orders');
+    const buttons = catalogs.map(cat => screen.getByText(cat.databases[0].database_name).closest('button')!);
+    const open = buttons.map(() => true);
+    // Toggle one branch at a time to traverse all eight subsets and return to the starting state.
+    for (const i of [0, 1, 0, 2, 0, 1, 0, 2]) {
+      await user.click(buttons[i]);
+      open[i] = !open[i];
+      buttons.forEach((button, index) => expect(button).toHaveAttribute('aria-expanded', String(open[index])));
+    }
+  });
 
   it('keeps same-name database siblings distinct, rejects stale batches and restores focus', async () => {
     const tree = structuredClone(treePayload);

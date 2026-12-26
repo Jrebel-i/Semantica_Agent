@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_document_snapshots import kb as kb
+from test_evidence_ledger import rule
 from test_stage2_semantic_v2 import Gateway, setup
 from test_synthesis_checkpoints import dispatch
 
@@ -75,16 +76,19 @@ def analyze(case, gateway, **kwargs):
     return semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, **kwargs)
 
 
-def test_validation_retry_then_local_split(kb):
-    case = scenario(kb, 2)
+@pytest.mark.parametrize("count", [2, 4, 8])
+def test_validation_retry_then_local_split(kb, count):
+    case = scenario(kb, count)
 
     class Invalid(Adaptive):
         def result(self, stage, keys, answer):
-            return {} if stage == "extract" and len(keys) == 2 else answer
+            return {} if stage == "extract" and len(keys) == self.size else answer
 
-    gateway = Invalid()
+    gateway = Invalid(size=count)
     done = analyze(case, gateway)
-    assert gateway.sizes("extract") == [2, 2, 1, 1]
+    assert gateway.sizes("extract") == [count, count, count // 2, count // 2]
+    first, retry, left, right = [keys for stage, keys in gateway.requests if stage == "extract"]
+    assert first == retry == left + right
     assert done.phase == "merged" and done.usage["batches"] == 3
     with Session(case[0]) as db:
         parent = next(
@@ -125,16 +129,20 @@ def test_inventory_split_is_role_local(kb):
     assert gateway.sizes("audit_2") == [4]
 
 
+def request_exception_repair(votes):
+    for vote in votes:
+        vote.update(
+            verdict="FAIL_REPAIRABLE",
+            defects=[dict(code="EXCEPTION_OMISSION", obligation_id="o1")],
+            repair_hints=[vote["source_id"]],
+        )
+
+
 def test_repair_split_keeps_one_round(kb):
     class Repair(Adaptive):
         def result(self, stage, keys, answer):
             if stage == "audit_1" and len(self.sizes(stage)) == 1:
-                for vote in answer["verdicts"]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="EXCEPTION_OMISSION", obligation_id="o1")],
-                        repair_hints=[vote["source_id"]],
-                    )
+                request_exception_repair(answer["verdicts"])
             return super().result(stage, keys, answer)
 
     case = scenario(kb, 2)
@@ -340,10 +348,14 @@ def test_pending_pause_prevents_child_dispatch(kb):
 
 
 class Restricted(Adaptive):
+    def __init__(self, columns=("PrivateColumn",)):
+        super().__init__()
+        self.columns = columns
+
     def result(self, stage, keys, answer):
         if stage == "extract" and len(keys) == 2:
             return synthesis.Answer(
-                dict(physical_evidence=[dict(dimensions=["PrivateColumn"])], padding="x" * 70000),
+                dict(physical_evidence=[dict(dimensions=list(self.columns))], padding="x" * 70000),
                 dict(prompt_tokens=21, completion_tokens=30),
             )
         return answer
@@ -353,23 +365,45 @@ def private_case(kb):
     return scenario(kb, 2, tails=["非测试单 PrivateColumn"] * 2)
 
 
-def test_rejected_child_identifier_demotes_earlier_success(kb):
+def distinct_columns(kb, count=2, *, aggregate=False):
+    # Wave E permits a name in its own source. Read the frozen order, since doc ids vary.
+    names = [f"PrivateColumn{i}" for i in range(count)]
+    tails = [f"SUM({name})" if aggregate else name for name in names]
+    case = scenario(kb, count, tails=tails)
+    engine, settings, run = case
+    ordered = [
+        next(name for name in names if name in source["text"])
+        for source in semantic_pipeline._inputs(engine, settings, run, run.user_id)
+    ]
+    assert sorted(ordered) == names
+    return case, ordered
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_rejected_child_identifier_demotes_earlier_success(kb, supported):
+    if supported:
+        case, column = private_case(kb), "PrivateColumn"
+    else:
+        case, (_, column) = distinct_columns(kb)
+
     class Late(Adaptive):
         def result(self, stage, keys, answer):
             if stage == "extract" and len(keys) == 1:
                 if keys[0] == self.requests[0][1][0]:
-                    answer["claims"][0]["rule"]["assertion"] += " PrivateColumn"
+                    answer["claims"][0]["rule"]["assertion"] += " " + column
                     return answer
-                return dict(physical_evidence=[dict(dimensions=["PrivateColumn"])])
+                return dict(physical_evidence=[dict(dimensions=[column])])
             return super().result(stage, keys, answer)
 
-    case = private_case(kb)
     gateway = Late()
     assert analyze(case, gateway).phase == "blocked"
     with Session(case[0]) as db:
         earlier = db.get(Evidence, (case[2].run_id, gateway.requests[0][1][0]))
-        assert earlier.status == "PENDING" and "PHYSICAL_LEAK" in earlier.reason
-        assert not gateway.sizes("inv_1")
+        if supported:
+            assert earlier.status == "MERGED" and gateway.sizes("inv_1") == [1]
+        else:
+            assert earlier.status == "PENDING" and "PHYSICAL_LEAK" in earlier.reason
+            assert not gateway.sizes("inv_1")
 
 
 def test_rejected_parent_identifier_survives_split(kb):
@@ -391,27 +425,16 @@ def test_rejected_parent_identifier_survives_split(kb):
         assert receipt.actual["output_tokens"] == 30 and receipt.actual["input_tokens"] == 21
 
 
-def test_reanalysis_reextracts_only_disclosure_failed_split_child(kb):
+def reanalyze_split(client, case, parent, action):
     from test_synthesis_control import command, post
 
     from semantica_agent.modules.jobs.usecases import claim_job
 
-    class Leaking(Restricted):
-        def result(self, stage, keys, answer):
-            if stage == "extract" and keys == self.requests[0][1][:1]:
-                answer["claims"][0]["rule"]["assertion"] += " PrivateColumn"
-            return super().result(stage, keys, answer)
-
-    case = private_case(kb)
     engine, settings, run = case
-    parent = Leaking()
-    blocked = analyze(case, parent, job=dispatch(kb[0], run, "start"))
-    assert blocked.phase == "blocked"
-    leaking, clean = parent.requests[0][1]
-    with Session(engine) as db:
-        assert "PHYSICAL_LEAK" in db.get(Evidence, (run.run_id, leaking)).reason
-        assert db.get(Evidence, (run.run_id, clean)).status == "MERGED"
-    child = post(kb[0], blocked, "reanalyze", command(blocked.version, "retry")).json()["data"]
+    assert parent.run_id == run.run_id
+    response = post(client, parent, "reanalyze", command(parent.version, action))
+    assert response.status_code == 200, response.text
+    child = response.json()["data"]
     gateway = Adaptive()
     done = semantic_pipeline.analyze(
         engine,
@@ -420,27 +443,37 @@ def test_reanalysis_reextracts_only_disclosure_failed_split_child(kb):
         client=gateway,
         job=claim_job(engine, child["job_id"]),
     )
+    return done, gateway
+
+
+@pytest.mark.parametrize("leak_at", (0, 1))
+def test_reanalysis_reextracts_only_disclosure_failed_split_child(kb, leak_at):
+    class Leaking(Restricted):
+        def result(self, stage, keys, answer):
+            if stage == "extract" and keys == [self.requests[0][1][leak_at]]:
+                answer["claims"][0]["rule"]["assertion"] += " " + self.columns[0]
+            return super().result(stage, keys, answer)
+
+    case, columns = distinct_columns(kb)
+    engine, _, run = case
+    parent = Leaking([columns[1 - leak_at]])
+    blocked = analyze(case, parent, job=dispatch(kb[0], run, "start"))
+    assert blocked.phase == "blocked"
+    ids = parent.requests[0][1]
+    leaking, clean = ids[leak_at], ids[1 - leak_at]
+    with Session(engine) as db:
+        assert "PHYSICAL_LEAK" in db.get(Evidence, (run.run_id, leaking)).reason
+        assert db.get(Evidence, (run.run_id, clean)).status == "MERGED"
+    done, gateway = reanalyze_split(kb[0], case, blocked, "retry")
     assert [keys for stage, keys in gateway.requests if stage == "extract"] == [[leaking]]
     assert done.phase == "merged"
 
 
 def test_reanalysis_inherits_split_attempt_restrictions(kb):
-    from test_synthesis_control import command, post
-
-    from semantica_agent.modules.jobs.usecases import claim_job
-
     case = private_case(kb)
-    engine, settings, run = case
+    engine, _, run = case
     done = analyze(case, Restricted(), job=dispatch(kb[0], run, "start"))
-    response = post(kb[0], run, "reanalyze", command(done.version, "reanalyze")).json()["data"]
-    gateway = Adaptive()
-    child = semantic_pipeline.analyze(
-        engine,
-        settings,
-        response["synthesis_run_id"],
-        client=gateway,
-        job=claim_job(engine, response["job_id"]),
-    )
+    child, gateway = reanalyze_split(kb[0], case, done, "reanalyze")
     assert child.phase == "merged" and not gateway.sizes("extract")
     with Session(engine) as db:
         row = db.scalars(
@@ -546,15 +579,17 @@ def test_unknown_capacity_retains_full_reservation(kb):
             assert done.usage[field] == receipt.reserved[field] > 0
 
 
-class Echo(Adaptive):
+class Echo(Restricted):
     def result(self, stage, keys, answer):
         if stage == "extract":
-            answer["claims"][0]["rule"]["assertion"] += " PrivateColumn"
+            answer["claims"][0]["rule"]["assertion"] += " " + " ".join(self.columns)
         return answer
 
 
 def prior_public_echo(kb):
-    case = scenario(kb, 4, tails=["非测试单 PrivateColumn"] * 4)
+    case, names = distinct_columns(kb, 4)
+    # Each child of the second batch must echo a name owned by its sibling.
+    columns = sorted(names[2:])
     engine, settings, run = case
     settings.synthesis_map_batches_per_job = 1
     calls = semantic_batches.Calls(engine, settings, run, None)
@@ -562,12 +597,12 @@ def prior_public_echo(kb):
         db.get(Run, run.run_id).config = records.configuration(
             calls.models, policy=calls.policy, partition_caps=dict(extract=2, inventory=3, audit=2)
         )
-    gateway = Echo()
+    gateway = Echo(columns)
     first = analyze(case, gateway, job=dispatch(kb[0], run, "start"))
     key = (run.run_id, gateway.requests[0][1][0])
     with Session(engine) as db:
         assert db.get(Evidence, key).status == "VERIFIED"
-    return case, key, dispatch(kb[0], first, "resume")
+    return case, key, columns, dispatch(kb[0], first, "resume")
 
 
 @pytest.mark.parametrize(
@@ -579,13 +614,13 @@ def test_http_finish_length_and_usage_overrun_harvest_complete_json_identifiers(
     from contextlib import nullcontext
     from unittest.mock import MagicMock
 
-    case, key, job = prior_public_echo(kb)
+    case, key, columns, job = prior_public_echo(kb)
     conn = MagicMock()
     response = MagicMock(status=200)
     conn.getresponse.return_value = nullcontext(response)
     for scheme in ("HTTP", "HTTPS"):
         monkeypatch.setattr(f"http.client.{scheme}Connection", lambda *args, **kw: conn)
-    content = json.dumps(dict(physical_evidence=[dict(dimensions=["PrivateColumn"])]))
+    content = json.dumps(dict(physical_evidence=[dict(dimensions=columns)]))
     if failure == "truncated":
         content = content[:-1]
     finish = (
@@ -629,33 +664,37 @@ def test_http_finish_length_and_usage_overrun_harvest_complete_json_identifiers(
         if failure == "truncated":
             assert "restricted_identifiers" not in marker and item.status == "VERIFIED"
         else:
-            assert marker.get("restricted_identifiers") == ["PrivateColumn"]
+            assert marker.get("restricted_identifiers") == columns
             assert item.status == "PENDING" and "PHYSICAL_LEAK" in item.reason
 
     if failure == "length":
         case[1].synthesis_map_batches_per_job = 2
-        child = Echo()
+        child = Echo(columns)
         resumed = analyze(case, child, job=dispatch(kb[0], blocked, "child"))
         assert resumed.phase == "blocked" and not child.sizes("inv_1")
         with Session(case[0]) as db:
             assert db.get(Evidence, (key[0], child.requests[0][1][0])).status == "PENDING"
 
 
-def test_credential_app_error_exit_scrubs_prior_verified_leak_durably(kb):
+@pytest.mark.parametrize("count", (0, 1, 2))
+def test_credential_app_error_exit_scrubs_prior_verified_leak_durably(kb, count):
     class MissingKey(Restricted):
         def result(self, stage, keys, answer):
             if len(keys) == 1:
                 raise AppError(status_code=412, code="CREDENTIAL_NOT_BOUND", message="missing")
             return super().result(stage, keys, answer)
 
-    case, key, job = prior_public_echo(kb)
+    case, key, columns, job = prior_public_echo(kb)
     case[1].synthesis_map_batches_per_job = 2
     with pytest.raises(AppError) as err:
-        analyze(case, MissingKey(), job=job)
+        analyze(case, MissingKey(columns[:count]), job=job)
     assert err.value.code == "CREDENTIAL_NOT_BOUND"
     with Session(case[0]) as db:
         item = db.get(Evidence, key)
-        assert item.status == "PENDING" and not item.rules and "PHYSICAL_LEAK" in item.reason
+        if count:
+            assert item.status == "PENDING" and not item.rules and "PHYSICAL_LEAK" in item.reason
+        else:
+            assert item.status == "VERIFIED"
 
 
 class LeftFails(Adaptive):
@@ -824,12 +863,7 @@ def test_invalid_merged_repair_keeps_turn_zero_success(kb, monkeypatch):
     class RepairTwo(Adaptive):
         def result(self, stage, keys, answer):
             if stage == "audit_1" and len(keys) == 3:
-                for vote in answer["verdicts"][1:]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="EXCEPTION_OMISSION", obligation_id="o1")],
-                        repair_hints=[vote["source_id"]],
-                    )
+                request_exception_repair(answer["verdicts"][1:])
             return super().result(stage, keys, answer)
 
     validate = semantic_verify.validate_primary_v2
@@ -975,7 +1009,7 @@ def test_invalid_then_budget_overrun_allows_same_config_reanalysis(kb):
     assert done.phase == "merged"
 
 
-def _synthetic_primary_tree(kb, *, first_assertion="仅统计已出票订单", physical_evidence=None):
+def _synthetic_primary_tree(kb, *, leaking=(), physical_evidence=None):
     engine, settings, run = scenario(kb, 2)
     with Session(engine) as db:
         rows = [
@@ -990,21 +1024,14 @@ def _synthetic_primary_tree(kb, *, first_assertion="仅统计已出票订单", p
             source_id=source["id"],
             quote=source["text"],
             mention_ids=[m["mention_id"] for m in source["mentions"]],
-            rule=dict(
+            rule=rule(
                 target=run.target,
                 business_domain="交易",
-                object="订单",
-                applicable_scope="全量",
                 effective_from=None,
-                effective_to=None,
-                statement_type="definition",
-                assertion=first_assertion if i == 1 else "仅统计已出票订单",
-                formula=None,
+                assertion="仅统计 biz_secret 订单" if i in leaking else "仅统计已出票订单",
                 unit="不适用",
                 precision="不适用",
                 grain="不适用",
-                conditions=[],
-                exceptions=[],
             ),
         )
         for i, source in enumerate(sources, 1)
@@ -1039,13 +1066,16 @@ def _synthetic_primary_tree(kb, *, first_assertion="仅统计已出票订单", p
     return sources, kept, merged, issues
 
 
-def test_per_source_physical_leak_isolates_leaking_sibling_without_poisoning_clean_sibling(kb):
-    (left, right), kept, merged, issues = _synthetic_primary_tree(
-        kb, first_assertion="仅统计 biz_secret 订单"
-    )
-    assert [s["id"] for s in kept] == [right["id"]]
-    assert merged is not None and list(merged.grouped()) == [right["id"]]
-    assert issues == {left["id"]: "核验未通过 · PHYSICAL_LEAK"}
+@pytest.mark.parametrize("leaking", [(), (1,), (2,), (1, 2)])
+def test_per_source_physical_leak_isolates_leaking_sibling_without_poisoning_clean_sibling(
+    kb, leaking
+):
+    sources, kept, merged, issues = _synthetic_primary_tree(kb, leaking=leaking)
+    assert kept == [s for i, s in enumerate(sources, 1) if i not in leaking]
+    assert (merged is None) == (not kept)
+    if kept:
+        assert list(merged.grouped()) == [s["id"] for s in kept]
+    assert issues == {sources[i - 1]["id"]: "核验未通过 · PHYSICAL_LEAK" for i in leaking}
 
 
 def test_structural_ownership_error_still_rejects_entire_part(kb):
@@ -1121,7 +1151,8 @@ def test_stagnant_batch_limit_wave_does_not_auto_continue(kb):
 )
 def test_live_disclosure_attribution(kb, mode, failure):
     count = {"same": 3, "late": 4}.get(mode, 2)
-    case = scenario(kb, count, tails=["非测试单 SUM(PrivateColumn)"] * count)
+    case, names = distinct_columns(kb, count, aggregate=True)
+    column = names[0 if mode == "same" else -1]
     engine, settings, run = case
     leak_index = 1 if mode == "same" else 0
     limited = mode in ("limit", "child_limit")
@@ -1143,7 +1174,7 @@ def test_live_disclosure_attribution(kb, mode, failure):
                     ordinal=0,
                     inputs=[],
                     state="rejected",
-                    attempts=[dict(job=None, restricted_identifiers=["PrivateColumn"])],
+                    attempts=[dict(job=None, restricted_identifiers=[column])],
                 )
             )
 
@@ -1153,23 +1184,18 @@ def test_live_disclosure_attribution(kb, mode, failure):
             if failure and stage == "audit_1" and len(self.sizes(stage)) == 2:
                 raise failure("sibling verification failed")
             if mode == "repair" and stage == "audit_1" and len(self.sizes(stage)) == 1:
-                for vote in answer["verdicts"]:
-                    vote.update(
-                        verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="EXCEPTION_OMISSION", obligation_id="o1")],
-                        repair_hints=[vote["source_id"]],
-                    )
+                request_exception_repair(answer["verdicts"])
             if stage == ("repair" if mode == "repair" else "extract"):
                 if mode in ("late", "child_limit") and keys == root:
                     raise synthesis.OutputCapacityError("finish_length")
                 for claim in answer["claims"]:
                     key = claim["source_id"]
                     if key == root[leak_index]:
-                        claim["rule"]["assertion"] += " PrivateColumn"
+                        claim["rule"]["assertion"] += " " + column
                     elif (mode == "same" and key == root[0]) or (
                         mode == "late" and key == root[-1]
                     ):
-                        claim["rule"].update(statement_type="formula", formula="SUM(PrivateColumn)")
+                        claim["rule"].update(statement_type="formula", formula=f"SUM({column})")
             return answer
 
     gateway = Disclosure()

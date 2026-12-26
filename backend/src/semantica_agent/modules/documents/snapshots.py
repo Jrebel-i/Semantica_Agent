@@ -50,9 +50,7 @@ class SnapshotHistory(BaseModel):
 
 
 def _invalid():
-    return AppError(
-        status_code=409, code="A_SNAPSHOT_MISMATCH", message="导入清单尚未交付或与当前版本不符"
-    )
+    return AppError.conflict("A_SNAPSHOT_MISMATCH", "导入清单尚未交付或与当前版本不符")
 
 
 def _encode(data: dict) -> bytes:
@@ -281,9 +279,7 @@ def verified_payload(
             raise ValueError
         return data
     except (OSError, ValueError) as exc:
-        raise AppError(
-            status_code=404, code="DOC_VERSION_NOT_FOUND", message="原始版本证据不可用"
-        ) from exc
+        raise AppError.not_found("DOC_VERSION_NOT_FOUND", "原始版本证据不可用") from exc
 
 
 def record_change(
@@ -311,7 +307,7 @@ def verify_delivery(session: Session, project_id: str, task_id: str, digest: str
     """Verify immutable storage before acquiring the project write lock."""
     task = session.get(ZoneAMigrationTask, task_id)
     if not task or task.project_id != project_id:
-        raise AppError(status_code=404, code="NOT_FOUND", message="迁移任务不存在")
+        raise AppError.not_found("NOT_FOUND", "迁移任务不存在")
     if task.candidate_manifest_sha256 != digest:
         raise _invalid()
     try:
@@ -325,7 +321,7 @@ def confirm_import(
 ) -> ZoneAMigrationTask:
     task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
     if not task or task.project_id != project_id:
-        raise AppError(status_code=404, code="NOT_FOUND", message="迁移任务不存在")
+        raise AppError.not_found("NOT_FOUND", "迁移任务不存在")
     doc = session.get(ZoneADocument, task.doc_id, with_for_update=True)
     version = session.get(ZoneADocumentVersion, task.version_id)
     if (
@@ -405,9 +401,7 @@ def current_snapshot_ref(session: Session, project_id: str) -> str:
 
 
 def _stale():
-    return AppError(
-        status_code=409, code="A_EVIDENCE_STALE", message="文档证据已变更或不可用，请重新取证"
-    )
+    return AppError.conflict("A_EVIDENCE_STALE", "文档证据已变更或不可用，请重新取证")
 
 
 def preload_evidence(session, project_id, doc_ids):
@@ -557,5 +551,5 @@ def resolve_snapshot_ref(session: Session, project_id: str, snapshot_ref: str | 
             active[event.doc_id] = (event.version_id, event.snapshot_sha256)
     actual = _snapshot_ref(project_id, last, [(key, *active[key]) for key in sorted(active)])
     if snapshot_ref and actual != snapshot_ref:
-        raise AppError(status_code=404, code="DOC_VERSION_NOT_FOUND", message="指定文档快照不可用")
+        raise AppError.not_found("DOC_VERSION_NOT_FOUND", "指定文档快照不可用")
     return actual

@@ -8,6 +8,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 from semantica_agent.db.base import Base
 
 
+def _required_reference(target: str) -> Mapped[str]:
+    return mapped_column(String(64), ForeignKey(target, ondelete="CASCADE"), nullable=False)
+
+
 class DtbPullConfig(Base):
     """Per-project schedule, catalog scope whitelist, and feature flags for DTB pulls."""
 
@@ -45,11 +49,7 @@ class DtbPullBatch(Base):
     )
 
     batch_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    project_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("projects.project_id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    project_id: Mapped[str] = _required_reference("projects.project_id")
     trigger_mode: Mapped[str] = mapped_column(String(16), nullable=False)
     triggered_by_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -106,16 +106,8 @@ class ZoneBTableSnapshot(Base):
     )
 
     snapshot_table_id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    project_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("projects.project_id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    batch_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("dtb_pull_batches.batch_id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    project_id: Mapped[str] = _required_reference("projects.project_id")
+    batch_id: Mapped[str] = _required_reference("dtb_pull_batches.batch_id")
     previous_batch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     catalog_name: Mapped[str] = mapped_column(String(128), nullable=False)
     database_name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -162,16 +154,8 @@ class ZoneBTaskSnapshot(Base):
     )
 
     snapshot_task_id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    project_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("projects.project_id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    batch_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("dtb_pull_batches.batch_id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    project_id: Mapped[str] = _required_reference("projects.project_id")
+    batch_id: Mapped[str] = _required_reference("dtb_pull_batches.batch_id")
     source_system: Mapped[str] = mapped_column(String(64), nullable=False, default="dtb")
     source_project_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     task_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -218,16 +202,8 @@ class ZoneBLineageEdge(Base):
     )
 
     edge_id: Mapped[str] = mapped_column(String(40), primary_key=True)
-    project_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("projects.project_id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    batch_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("dtb_pull_batches.batch_id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    project_id: Mapped[str] = _required_reference("projects.project_id")
+    batch_id: Mapped[str] = _required_reference("dtb_pull_batches.batch_id")
     snapshot_task_id: Mapped[str | None] = mapped_column(
         String(40),
         ForeignKey("zone_b_task_snapshots.snapshot_task_id", ondelete="CASCADE"),

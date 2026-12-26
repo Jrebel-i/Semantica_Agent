@@ -13,9 +13,10 @@ def score(gold: Gold, *, refs: list[str], choices: list[str], answer: str, k: in
     if type(k) is not int or k < 1:
         raise ValueError("K must be a positive integer")
     expected = dict.fromkeys(gold.references)
-    hits = set(refs[:k])
+    top = refs[:k]
+    hits = set(top)
     # A paragraph satisfies its parent topic, never a sibling or an extra rank.
-    hits.update(ref.partition("#")[0] for ref in refs[:k] if ref.startswith("knowledge:"))
+    hits.update(ref.partition("#")[0] for ref in top if ref.startswith("knowledge:"))
     missing = [ref for ref in expected if ref not in hits]
     offered = set(choices)
     absent = [key for key in dict.fromkeys(gold.clarifications) if key not in offered]
@@ -58,9 +59,19 @@ def _group(row, groups):
 
 
 def _bijection(expected, actual, tolerance):
-    edges = [
-        [i for i, right in enumerate(actual) if _near(left, right, tolerance)] for left in expected
-    ]
+    # Both sides are sorted. Only the first-coordinate window can contain partners.
+    start = end = 0
+    edges = []
+    for row in expected:
+        lo, hi = row[0] - tolerance, row[0] + tolerance
+        while start < len(actual) and actual[start][0] < lo:
+            start += 1
+        while end < len(actual) and actual[end][0] <= hi:
+            end += 1
+        neighbors = [i for i in range(start, end) if _near(row, actual[i], tolerance)]
+        if not neighbors:
+            return False
+        edges.append(neighbors)
     owner = {}
 
     def augment(index, seen):
