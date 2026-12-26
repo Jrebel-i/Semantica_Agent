@@ -1,5 +1,6 @@
 """Resolve competing meanings against one authorized search."""
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -8,8 +9,72 @@ from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.query.targets import UNKNOWN, physical_scope, refusal
 from semantica_agent.modules.retrieval.catalog import _active
+from semantica_agent.modules.retrieval.postgres import contains_term
 
-_DATA_REQUESTS = "sql 取数 查询 统计 计算 汇总 多少 几张 几笔 排名 明细".split()
+_EXPLAIN_NOUN = (
+    r"(?:统计|计算|业务)?(?:口径|定义|方法|规则|公式|方式|逻辑|过程|原理|步骤|含义)"
+)
+_EXPLAIN_VERB = re.compile(
+    r"(?:如何|怎么|怎样)(?:计算|算|统计|理解)|解释|说明|什么意思|是什么|介绍|区别|差异"
+)
+_EXPLAIN_HEAD = re.compile(rf"{_EXPLAIN_NOUN}(?:[呢吗呀啊吧])?$")
+_EXPLAIN = re.compile(rf"{_EXPLAIN_VERB.pattern}|{_EXPLAIN_NOUN}")
+_PREP_BACKREF = re.compile(
+    rf"(?:按|按照|基于|根据)[^，,。？！?!]{{0,8}}?{_EXPLAIN_NOUN}下?"
+    rf"|{_EXPLAIN_NOUN}下"
+)
+_LEADING_POLITE = re.compile(r"^(?:请问|你好|您好|麻烦问一下|麻烦问下|麻烦|请教一下|请教)[，,、]*")
+_QUERY_DEFINITION = re.compile(
+    r"^请?(?:帮我)?查询((?:(?!(?:并且|(?<![合兼吞归一相])并(?![行购列举网入发])|同时|顺便|以及"
+    r"|然后|另外|还有|[。？！?!，,;；]|\.(?![a-z0-9])|(?<![a-z0-9])\.)).)+?"
+    r"(?:(?:定义|口径|公式|规则|含义|逻辑|方法|方式|过程|原理|步骤|区别|差异)"
+    r"(?:是什么|什么意思)?|是什么|什么意思))$"
+)
+_DATA_REQUESTS = re.compile(
+    r"sql|取数|查询|统计|计算|汇总|多少|几[个张笔单次条家]|排名|明细|导出|列出|给出|展示|报出"
+    r"|汇报|输出|返回|数值|数据|实际(?:金额|数值|值|结果|销量|收入|数量|数据)"
+    r"|真实(?:金额|数值|数据)|具体(?:数值|金额|数据)|查一下|查下|看下|看一下|算一下|算下"
+    r"|拉一下|拉取|(?:上|本|这|前|去|今|明|下)个?(?:周|星期|礼拜|月|季度?|年|天|日)"
+    r"|昨日|昨天|前天|今日|今天|最近|[0-9]{4}年|[0-9]{1,2}月份?|[0-9]{4}[-/][0-9]{1,2}"
+    r"|q[1-4]|第[1-4一二三四]季度"
+    r"|(?:近|过去)[0-9一二三四五六七八九十两半]+个?(?:天|日|周|星期|礼拜|月|季度?|年)"
+    r"|趋势|同比|环比|占比|分布"
+)
+_CLAUSE_SPLIT = re.compile(
+    r"并且|(?<![合兼吞归一相])并(?![行购列举网入发])|同时|顺便|以及|然后|另外|还有"
+    r"|[。？！?!，,;；]|\.(?![a-z0-9])|(?<![a-z0-9])\."
+)
+_POLITE_FILLER = re.compile(r"^(?:请问|你好|您好|麻烦问一下|麻烦问下|麻烦|请教一下|请教)$")
+
+
+def _explain_clause(clause):
+    """A verbless clause asks for a definition only when the definition noun is its head."""
+    cleaned = _PREP_BACKREF.sub(" ", clause)
+    ok = bool(_EXPLAIN_VERB.search(cleaned) or _EXPLAIN_HEAD.search(cleaned))
+    return ok, cleaned
+
+
+def explanation_only(question):
+    text = re.sub(r"\s+", "", question.casefold()).rstrip("？?。！!，,；;.")
+    text = _LEADING_POLITE.sub("", text)
+    # Only a single-clause definition lookup consumes a leading 查询.
+    if match := _QUERY_DEFINITION.match(text):
+        text = match.group(1)
+    clauses = [c for c in _CLAUSE_SPLIT.split(text) if c]
+    if not clauses:
+        return False
+    cleaned_parts = []
+    for clause in clauses:
+        if _POLITE_FILLER.match(clause):
+            continue
+        ok, cleaned = _explain_clause(clause)
+        if not ok:
+            return False
+        cleaned_parts.append(cleaned)
+    if not cleaned_parts:
+        return False
+    remainder, count = _EXPLAIN.subn(" ", " ".join(cleaned_parts))
+    return bool(count) and not _DATA_REQUESTS.search(remainder)
 
 
 @dataclass
@@ -46,7 +111,7 @@ def _definitions(view, folded):
         term = mention["normalized_term"].casefold()
         if (
             term
-            and term in folded
+            and contains_term(folded, term)
             and mention["mention_role"] == "primary_def"
             and _active(mention, today)
         ):
@@ -120,7 +185,7 @@ def _document_choices(ctx, result, view, query):
 def _unbound(ctx, result, release, query):
     # Only the gap message depends on intent. An unrecognized request cannot enable SQL.
     folded = query.casefold()
-    if any(word in folded for word in _DATA_REQUESTS):
+    if _DATA_REQUESTS.search(folded):
         return Decision(reason=UNKNOWN, can_generate_sql=False)
     if release.a_recall_enabled and result["a_zone_chunks"]:
         return _document_choices(ctx, result, release.manifest, query)
@@ -132,7 +197,7 @@ def _option(row, node, sql_refs=()):
     return dict(
         key=(row.get("column") or ref) if sql_refs else ref,
         title=row["display_name"],
-        description=node["payload"]["description"],
+        description=node["payload"].get("description") or row["display_name"],
         evidence_ref=ref,
         selected_refs=sorted(sql_refs),
         can_generate_sql=bool(sql_refs),
@@ -142,6 +207,85 @@ def _option(row, node, sql_refs=()):
 def _has_hits(result):
     return any(
         result[k] for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
+    )
+
+
+def _same_roles(refs, nodes):
+    if not refs or any(nodes[r]["kind"] != "concept" for r in refs):
+        return False
+    if len(refs) == 1:
+        return True
+    identifiers = [
+        {
+            link["target"]
+            for link in nodes[r]["payload"].get("relations", [])
+            if link["type"] == "identified-by" and link["target"] in nodes
+        }
+        for r in refs
+    ]
+    return bool(set.intersection(*identifiers))
+
+
+def _explanation(ctx, result, view, query):
+    """Only merge roles with a common approved identity. Other choices stay read-only."""
+    if not explanation_only(query):
+        return None
+    text = query.casefold()
+    nodes = {
+        n["id"]: n for n in view["graph"] if n["zone"] == "C" and n["id"] not in view["quarantine"]
+    }
+    matches = evidence.entity_matches(query, nodes)
+    refs = {r for r, match in matches.items() if match.strong}
+    groups = result["ambiguity_candidates"]
+    if groups:
+        if len(groups) != 1 or not 2 <= len(groups[0]["candidates"]) <= 5:
+            return Decision(reason="请先限定要解释的业务范围。", can_generate_sql=False)
+        group = groups[0]
+        disputed = {c["entity_ref"] for c in group["candidates"]}
+        if not disputed <= matches.keys():
+            return Decision(reason="缺少可核验的定义。", can_generate_sql=False)
+        if not _same_roles(disputed, nodes):
+            options = []
+            for row in group["candidates"]:
+                ref = row["entity_ref"]
+                _cite(ctx, result, ref, nodes[ref])
+                options.append(_option(row, nodes[ref]))
+            return Decision(
+                question=f"请选择要解释的{group['term']}口径",
+                options=options,
+                can_generate_sql=False,
+            )
+        refs.update(disputed)
+        result["ambiguity_candidates"] = []
+    for hit in result["c_zone_hits"]:
+        ref = hit["entity_ref"]
+        if (
+            ref in nodes
+            and hit.get("source_path")
+            and nodes[ref]["kind"] in {"knowledge", "rule", "scenario"}
+        ):
+            node = nodes[ref]
+            if any(
+                evidence.strong_term(text, ref, label, node["payload"])
+                for label in [node["name"], *hit["display_name"].split(" / ")]
+            ):
+                refs.add(ref)
+    if not refs:
+        if (
+            result["a_zone_chunks"]
+            and "A" in ctx._choice_search[1]
+            and ctx._choice_search[0].a_recall_enabled
+        ):
+            return _document_choices(ctx, result, view, query)
+        return Decision(reason="当前发布缺少可核验的业务定义。", can_generate_sql=False)
+    if len(refs) > 8:
+        return Decision(reason="请限定要解释的业务范围。", can_generate_sql=False)
+    for ref in sorted(refs):
+        _cite(ctx, result, ref, nodes[ref])
+    return Decision(
+        selected_refs=sorted(refs),
+        can_generate_sql=False,
+        execution_notice="本轮仅解释已发布的业务定义，不生成 SQL。",
     )
 
 
@@ -168,7 +312,9 @@ def assess(state, ctx, result, kind, question):
             node
             for node in view["graph"]
             if node["kind"] == "pending_metric"
-            and (node["id"] in query or node["payload"]["display_name"].casefold() in folded)
+            and evidence.strong_term(
+                folded, node["id"], node["payload"]["display_name"], node["payload"]
+            )
         ]
         if pending:
             node = max(pending, key=lambda n: (n["id"] in query, len(n["payload"]["display_name"])))
@@ -178,6 +324,8 @@ def assess(state, ctx, result, kind, question):
                 execution_notice=f"“{node['payload']['display_name']}”待绑定，不能取数。",
                 can_generate_sql=False,
             )
+        if kind == "warehouse" and (meaning := _explanation(ctx, result, view, query)):
+            return meaning
     if not _has_hits(result):
         return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
     groups = result["ambiguity_candidates"]
@@ -202,12 +350,25 @@ def assess(state, ctx, result, kind, question):
         return Decision(can_generate_sql=False)
     mapping = Mapping(view)
     nodes = mapping.nodes
-    matched = evidence.matched_entities(query, nodes)
+    matches = evidence.entity_matches(query, nodes)
+    matched = {ref: match.term for ref, match in matches.items()}
     if not matched:
         # A table search can request static diagnostics only.
         if any(query == t["table_fqn"] for t in result["b_zone_tables"]):
             return Decision()
         return _unbound(ctx, result, release, query)
+    # An explicit grouping must be accounted for before offering a metric alone.
+    group_by = re.search(r"按([^，。]{1,64}?)(?:统计|汇总)", query)
+    if (
+        group_by
+        and not groups
+        and any(r.startswith("metric:") for r in matched)
+        and not any(
+            nodes[r]["kind"] in {"concept", "segment"} and term in group_by[1].casefold()
+            for r, term in matched.items()
+        )
+    ):
+        return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
     # A valid dimension does not establish the requested business definition.
     if "A" in zones and release.a_recall_enabled:
         for term, mention in _definitions(view, folded):
@@ -222,6 +383,8 @@ def assess(state, ctx, result, kind, question):
         )
     bindings = _bindings(mapping, view, query, matched)
     disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
+    if any(not m.strong and ref not in disputed for ref, m in matches.items()):
+        return Decision(reason="请先澄清业务范围。", can_generate_sql=False)
     # Incomplete ambiguity evidence must never turn same-name metrics into a
     # multi-metric selection, even if one candidate was omitted upstream.
     meanings = defaultdict(set)
@@ -244,6 +407,17 @@ def assess(state, ctx, result, kind, question):
             selected.add(bindings[ref][0])
         else:
             selected.add(ref)
+    if not disputed and any(ref not in mapping.items for ref in selected):
+        return Decision(
+            selected_refs=sorted(selected),
+            execution_notice="当前发布缺少有效的执行映射，仅解释业务定义。",
+            can_generate_sql=False,
+        )
+    if disputed and any(
+        ref not in mapping.items
+        for ref in selected | {r for r in disputed if r.startswith("metric:")}
+    ):
+        return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
     _include_physical(ctx, result, mapping, selected, zones)
     if not groups:
         return Decision(selected_refs=sorted(selected) or None)
@@ -271,7 +445,9 @@ def assess(state, ctx, result, kind, question):
 
 def _bindings(mapping, view, query, matched):
     nodes = mapping.nodes
-    candidates = evidence.matching_bindings(query, nodes, view["evidence"], matched)
+    candidates = evidence.matching_bindings(
+        query, nodes, view["evidence"], matched, eligible=mapping.items
+    )
     bindings = {}
     for ref, rows in candidates.items():
         bindings[ref] = []
@@ -331,7 +507,7 @@ def _quarantine(result, view, query):
         else:
             continue
         name = payload.get("display_name") or ref
-        if ref.casefold() not in folded and not evidence.matching_term(query, name, payload):
+        if not evidence.strong_term(folded, ref, name, payload):
             continue
         if not any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
             result["c_zone_hits"].append(
