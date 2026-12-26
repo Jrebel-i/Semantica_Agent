@@ -91,7 +91,7 @@ def _binding(db, ctx, plan, meta):
     )
 
 
-def issue(db, ctx, plan, result, scope, meta):
+def issue(db, ctx, plan, result, *, scope, refs, meta):
     sa = db.get(McpServiceAccount, ctx.sa_id)
     if not _unknown(ctx, plan) or not sa or sa.scope != "knowledge_and_query":
         return
@@ -104,6 +104,7 @@ def issue(db, ctx, plan, result, scope, meta):
         scope=scope,
         expires_at=int(_utc_now().timestamp()) + 900,
         dependency_digest=result["dependency_digest"],
+        refs=refs,
     )
     meta["request_id"] = _binding(db, ctx, plan, meta)
     plan.cli_request = meta
@@ -113,8 +114,10 @@ def issue(db, ctx, plan, result, scope, meta):
     )
 
 
-def _check(db, ctx, plan):
+def _check(db, ctx, plan, *, now=None):
     meta = plan.cli_request
+    if meta.get("kind") == plans.targets.KIND or not meta.get("physical"):
+        raise plans.stale()
     card = meta["physical"]
     sa = db.get(McpServiceAccount, ctx.sa_id)
     if (
@@ -123,7 +126,7 @@ def _check(db, ctx, plan):
         or not sa
         or sa.scope != "knowledge_and_query"
         or meta["sa_id"] != ctx.sa_id
-        or card["expires_at"] <= _utc_now().timestamp()
+        or card["expires_at"] <= (now or _utc_now()).timestamp()
         or digest(card["sql"]) != card["sql_sha256"]
         or meta["request_id"] != _binding(db, ctx, plan, meta)
     ):
@@ -131,12 +134,12 @@ def _check(db, ctx, plan):
     return sa
 
 
-def declared(db, ctx, plan):
+def declared(db, ctx, plan, *, now=None):
     meta = plan.cli_request or {}
     if not meta.get("physical") or not meta.get("login_id"):
         return None
-    _check(db, ctx, plan)
-    cli_plans.require_login(db, meta["login_id"], plan.user_id)
+    _check(db, ctx, plan, now=now)
+    cli_plans.require_login(db, meta["login_id"], plan.user_id, now=now)
     card = meta["physical"]
     v = plan.validation
     if v and (
@@ -157,12 +160,12 @@ def _pending(uid, pid):
     )
 
 
-def _card(db, plan):
-    plans.require_active(db, plan)
+def _card(db, plan, *, now=None):
+    plans.require_active(db, plan, now=now)
     meta = plan.cli_request
     if plan.validation or meta.get("login_id"):
         raise plans.stale()
-    sa = _check(db, db.get(McpSession, plan.mcp_session), plan)
+    sa = _check(db, db.get(McpSession, plan.mcp_session), plan, now=now)
     return PhysicalRequest(
         request_id=meta["request_id"],
         project_id=plan.project_id,

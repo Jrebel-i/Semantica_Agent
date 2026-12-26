@@ -98,7 +98,7 @@ def evaluation_run(db, plan):
     return run
 
 
-def require_active(db, plan):
+def require_active(db, plan, *, now=None):
     actor = resolve_job_actor(
         db, user_id=plan.user_id, job_id=plan.slot, project_id=plan.project_id
     )
@@ -117,7 +117,7 @@ def require_active(db, plan):
             not sa
             or _cli_refs(db, ctx) != plan.selected_refs
             or sa.revoked_at
-            or _as_utc(sa.expires_at) <= _utc_now()
+            or _as_utc(sa.expires_at) <= (now or _utc_now())
             or (sa.owner_user_id, sa.project_id) != (plan.user_id, plan.project_id)
             or (ctx.user_id, ctx.project_id, ctx.release_id)
             != (plan.user_id, plan.project_id, plan.release_id)
@@ -201,6 +201,8 @@ def evaluate(state, plan, sql, dialect, context=None):
         physical_scope=intent and intent["physical_scope"],
         collect_scope=bool(plan.mcp_session and not plan.selected_refs and not intent),
     )
+    if result.get("verified_scope"):
+        result["verified_scope"] = dict(scope=result["verified_scope"], refs=refs)
     plan.validation = None
     result.update(
         request_type=intent["request_type"] if intent else "unknown",
@@ -212,6 +214,13 @@ def evaluate(state, plan, sql, dialect, context=None):
             result.update(
                 valid=False, normalized_sql=None, errors=result["errors"] + [targets.UNKNOWN]
             )
+        if result["valid"] and isinstance(context, McpSession) and result["target_refs"]:
+            from .cli_business import business_purpose_candidate
+
+            with Session(state.engine) as db:
+                plan.cli_request = business_purpose_candidate(
+                    db, context, plan, release, result, sql, refs
+                )
         return result
     if result["valid"] and _mixes_alternatives(state, plan, release.manifest, refs):
         reason = "本次查询混用了未选择的互斥口径"
@@ -340,7 +349,7 @@ def cli_validation(state, context, args):
             if plan.validation:
                 plan.cli_request = dict(meta, version=plan.validation["version"])
             else:
-                issue(db, context, plan, result, scope, meta)
+                issue(db, context, plan, result, meta=meta, **scope)
     return result, plan
 
 
@@ -400,6 +409,10 @@ def submission_scope(db, settings, plan):
 
 def verify_scope(plan, manifest):
     v = plan.validation
+    if (plan.cli_request or {}).get("kind") == targets.KIND:
+        from .cli_business import verify_proofs
+
+        verify_proofs(plan.cli_request, manifest)
     result, refs = validate(
         manifest,
         v["sql"],
