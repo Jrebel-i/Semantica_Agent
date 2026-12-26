@@ -10,7 +10,14 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import JobExecutionOutcome, complete_in_session
 
 from . import investigation
-from .feedback import Feedback, check_scan_sources, invalid, project_lock
+from .feedback import (
+    Feedback,
+    check_scan_sources,
+    feedback_reasons,
+    invalid,
+    project_lock,
+    redact_contacts,
+)
 from .usecases import (
     _maybe_auto_approve_in_session,
     _register_draft,
@@ -20,7 +27,10 @@ from .usecases import (
 
 
 def _investigate(engine, settings, job, row):
-    d = row.details
+    d = redact_contacts(row.details)
+    if "reasons" not in d:
+        with Session(engine) as db:
+            d["reasons"] = feedback_reasons(db, row)
     frozen = d["frozen"]
     return investigation.investigate(
         engine,
@@ -44,7 +54,7 @@ def _investigate(engine, settings, job, row):
         missing=d["missing_concepts"],
         searched=d["searched_scope"],
         expert_hint=d["expert_hint"],
-        reason=d["reason"],
+        reason="\n".join(d.get("reasons") or [d["reason"]]),
         expected_definition=d["expected_definition"],
         tables=d["candidate_b_tables"],
         alternatives=d.get("alternatives", []),

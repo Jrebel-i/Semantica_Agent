@@ -9,8 +9,9 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, DateTime, ForeignKey, String, select
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, select
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import Mapped, mapped_column, object_session
 
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
@@ -27,6 +28,7 @@ from .usecases import EvidenceAnchorInput
 Channel = Literal["correction", "gaps", "conversation", "coldstart"]
 PREFIXES = {"correction": "COR-", "gaps": "GAP-", "conversation": "CHAT-", "coldstart": "SQL-"}
 KIND = "feedback.draft"
+ERROR_STATUSES = {"SOURCE_UNAVAILABLE", "BUDGET_EXHAUSTED"}
 
 
 class Feedback(Base):
@@ -37,14 +39,47 @@ class Feedback(Base):
     scope_key: Mapped[str] = mapped_column(String(64), unique=True)
     release_id: Mapped[str] = mapped_column(String(32))
     job_id: Mapped[str] = mapped_column(ForeignKey("background_jobs.job_id"))
-    status: Mapped[str] = mapped_column(String(32))
+    _status: Mapped[str] = mapped_column("status", String(32))
     trigger_count: Mapped[int]
+    content_version: Mapped[int] = mapped_column(server_default="1")
+    budget_epoch: Mapped[int] = mapped_column(server_default="0")
+    error_code: Mapped[str | None] = mapped_column(String(64))
     details: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    @hybrid_property
+    def status(self):
+        return self._status
+
+    @status.inplace.setter
+    def _set_status(self, status):
+        self._status = status
+        self.error_code = status if status in ERROR_STATUSES else None
+
+    @status.inplace.expression
+    @classmethod
+    def _status_column(cls):
+        # Return the column so SQLAlchemy dispatches bulk writes to the hybrid.
+        return cls.__table__.c.status
+
+    @status.inplace.update_expression
+    @classmethod
+    def _update_status(cls, status):
+        # Job recovery uses ORM bulk UPDATE, which skips the attribute setter.
+        return [
+            (cls._status, status),
+            (cls.error_code, status if status in ERROR_STATUSES else None),
+        ]
 
 
 class Mention(Base):
     __tablename__ = "feedback_mentions"
+    __table_args__ = (Index("uq_feedback_mentions_receipt_id", "receipt_id", unique=True),)
+    receipt_id: Mapped[str | None] = mapped_column(String(64))
+    registration_kind: Mapped[str | None] = mapped_column(String(24))
+    auto_draft_triggered: Mapped[bool | None]
+    personal_disposition: Mapped[str | None] = mapped_column(String(32))
+    adopted_release_id: Mapped[str | None] = mapped_column(String(64))
     fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
     item_id: Mapped[str] = mapped_column(ForeignKey("feedback_items.item_id"), index=True)
     user_id: Mapped[str] = mapped_column(String(64))
@@ -54,7 +89,7 @@ class Mention(Base):
 
 
 class Correction(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid")
     message_id: str = Field(min_length=1, max_length=32)
     target_entity_ref: str | None = Field(default=None, max_length=160)
     reason: str = Field(min_length=1, max_length=400)
@@ -65,6 +100,8 @@ class FeedbackReceipt(BaseModel):
     item_id: str
     channel: Channel
     auto_draft_triggered: bool
+    registration_kind: Literal["created", "merged", "replayed"] = "created"
+    receipt_id: str | None = None
 
 
 class FeedbackBudget(BaseModel):
@@ -82,6 +119,10 @@ class FeedbackBudget(BaseModel):
 
 
 class FeedbackItem(BaseModel):
+    content_version: int = 1
+    budget_epoch: int = 0
+    error_code: str | None = None
+    reasons: list[str] = Field(default_factory=list)
     budget: FeedbackBudget | None = None
     source_kind: str = ""
     source_refs: list[str] = Field(default_factory=list)
@@ -122,13 +163,48 @@ def invalid():
     return AppError.invalid("INVALID_FEEDBACK", "请提供脱敏的问题、缺失项和已检索范围")
 
 
-def checked(value, limit=512):
-    text = unicodedata.normalize("NFKC", value).strip()
-    if (
-        not text
-        or len(text) > limit
-        or not text.isprintable()
-        or re.search(r"(姓名|工号|身份证|手机号|客户编号|账号)\s*:", text)
+_FQN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2}")
+_NAME = r"[A-Za-z][A-Za-z0-9_]*"
+_REF = re.compile(
+    rf"field:{_NAME}\.{_NAME}\.{_NAME}|(?:dataset|mapping):{_NAME}\.{_NAME}|"
+    r"(?:metric|concept|rule|binding|segment|knowledge|scenario|join|pending_metric):"
+    r"[a-z][a-z0-9_]*__[a-z][a-z0-9_]*"
+)
+_FEEDBACK_ID = re.compile(r"(?:COR|GAP|CHAT|SQL)-[0-9a-f]{32}")
+_DATE_OR_CONTACT = re.compile(
+    r"(?P<email>[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})"
+    rf"|(?P<ref>(?<![A-Za-z0-9_@])(?:{_REF.pattern})(?![A-Za-z0-9_@.-]))"
+    r"|(?P<date>(?<![A-Za-z0-9_+-])(?:19|20)\d{2}"
+    r"(?:(?P<sep>[-/.])(?:0[1-9]|1[0-2])(?P=sep)(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?![A-Za-z0-9_@-]))"
+    r"|(?P<phone>(?<!\d)\+?\d(?:[ \t\r\n-]*\d){6,}[xX]?(?!\d))"
+)
+_SKIP_REDACT_KEYS = {
+    "frozen",
+    "budget",
+    "proposal_id",
+    "job",
+    "evidence_id",
+    "doc_id",
+    "version_id",
+}
+
+
+def _mask_feedback_contacts(text: str) -> str:
+    if scan_sensitive_content([ParsedLine(1, text, "feedback")]):
+        return "[已脱敏]"
+    if _REF.fullmatch(text) or _FEEDBACK_ID.fullmatch(text) or _FQN.fullmatch(text):
+        return text
+    return _DATE_OR_CONTACT.sub(
+        lambda match: match.group(0) if (match.group("ref") or match.group("date")) else "[已脱敏]",
+        text,
+    )
+
+
+def _unsafe(text):
+    return (
+        re.search(r"(姓名|工号|身份证|手机号|客户编号|账号)\s*:", text)
+        or re.search(r"结果行|明细行", text)
         or re.search(
             r"(?i)(?<![a-z])(?:select|insert|update|delete|drop|alter|truncate)(?![a-z])", text
         )
@@ -136,12 +212,76 @@ def checked(value, limit=512):
         or scan_sensitive_content([ParsedLine(1, text, "feedback")])
         or re.search(
             r"(?i)https?://|bearer\s|sk-|token\s*[:=]|密码|密钥|凭据|[|\t]|"
-            r"\d{11,}|[a-z0-9_-]{32,}|[^,]+,[^,]+,\s*\d",
+            r"[^,\n]+,[^,\n]+,\s*\d",
             text,
         )
+        or re.search(
+            r"(?i)authorization|cookie\s*[:=]|(?:password|passwd|secret|api[_ -]?key|"
+            r"access[_ -]?key|pwd)\s*[:=]|\b(?:ghp|sda_sa)_",
+            text,
+        )
+    )
+
+
+def checked(value, limit=512, *, multiline=False, identifier: Literal["ref", "fqn"] | None = None):
+    text = unicodedata.normalize("NFKC", value)
+    if multiline:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    printable = text.replace("\n", "") if multiline else text
+    if len(text) > limit or not text.strip() or not printable.isprintable():
+        raise invalid()
+    if identifier is not None:
+        pattern = {"ref": _REF, "fqn": _FQN}.get(identifier)
+        if (
+            not pattern
+            or not pattern.fullmatch(text)
+            or text != value
+            or scan_sensitive_content([ParsedLine(1, text, "feedback")])
+            or re.search(r"(?i)(?:^|[:._])(?:sda_sa|ghp)_", text)
+        ):
+            raise invalid()
+        return text
+    if re.search(r"[a-zA-Z0-9_+/=-]{32,}", text.replace("\n", "")):
+        raise invalid()
+    if _unsafe(text) or (
+        "\n" in text
+        and (any(_unsafe(line) for line in text.split("\n")) or _unsafe(text.replace("\n", "")))
     ):
         raise invalid()
-    return text
+    text = redact_contacts(text)
+    if "@" in text or len(text) > limit:
+        raise invalid()
+    return text.strip()
+
+
+def redact_contacts(value):
+    """Mask historical contacts without mutating frozen evidence, refs, or replay fingerprints."""
+    if isinstance(value, str):
+        return _mask_feedback_contacts(value)
+    if isinstance(value, dict):
+        return {
+            key: (item if key in _SKIP_REDACT_KEYS else redact_contacts(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_contacts(item) for item in value]
+    return value
+
+
+def feedback_reasons(db, row):
+    """Recover pre-0065 supplements in registration order without rewriting mentions."""
+    reasons = row.details.get("reasons")
+    if reasons is None:
+        reasons = [row.details.get("reason", "")]
+        if db is not None:
+            reasons.extend(
+                db.scalars(
+                    select(Mention.fields["reason"].as_string())
+                    .where(Mention.item_id == row.item_id)
+                    .order_by(Mention.created_at, Mention.fingerprint)
+                )
+            )
+    return list(dict.fromkeys(redact_contacts(value) for value in reasons if value))
 
 
 def digest(*parts):
@@ -177,7 +317,12 @@ def enqueue(db, row, uid, *, retry=False):
     row.status = "open"
 
 
-def record(
+def record(db, **kwargs):
+    row, _ = register(db, **kwargs)
+    return row
+
+
+def register(
     db,
     *,
     project,
@@ -194,6 +339,7 @@ def record(
     searched=(),
     tables=(),
     scope_version=None,
+    original_question=None,
 ):
     pid = project.project_id
     build = db.scalar(
@@ -206,30 +352,90 @@ def record(
     if len(missing) > 12 or len(tables) > 12:
         raise invalid()
     fields = dict(
-        question=checked(question),
-        target_entity_ref=target or "",
-        reason=checked(reason) if reason else "",
-        expected_definition=checked(expected) if expected else "",
+        question=checked(question, multiline=True),
+        target_entity_ref=checked(target, 160, identifier="ref") if target else "",
+        reason=checked(reason, 400, multiline=True) if reason else "",
+        expected_definition=checked(expected, multiline=True) if expected else "",
         missing_concepts=sorted({checked(term, 120) for term in missing}),
         searched_scope=[checked(value) for value in searched],
-        candidate_b_tables=sorted({checked(table, 160) for table in tables}),
+        candidate_b_tables=sorted({checked(table, 160, identifier="fqn") for table in tables}),
     )
+    if tables:
+        from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
+
+        long_names = {
+            name for name in fields["candidate_b_tables"] if re.search(r"[a-zA-Z0-9_]{32,}", name)
+        }
+        if long_names and long_names != set(
+            db.scalars(
+                select(ZoneBTableSnapshot.table_fqn).where(
+                    ZoneBTableSnapshot.project_id == pid,
+                    ZoneBTableSnapshot.batch_id == build.b_version,
+                    ZoneBTableSnapshot.table_fqn.in_(long_names),
+                )
+            )
+        ):
+            raise invalid()
+
     # Never infer equivalence across differently scoped questions from a term alone.
-    scope = digest(
-        pid,
-        channel,
-        release,
-        fields["question"],
-        fields["target_entity_ref"],
-        fields["missing_concepts"],
+    def group_key(values):
+        return digest(
+            pid,
+            channel,
+            release,
+            values["question"],
+            values["target_entity_ref"],
+            values["missing_concepts"],
+        )
+
+    scope = group_key(fields)
+    raw_question = (
+        unicodedata.normalize("NFKC", original_question or question)
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
     )
+    if not scope_version and raw_question != fields["question"]:
+        scope_version = digest("redacted_question", raw_question)
     if scope_version:
         scope = digest(scope, scope_version)
     fingerprint = digest(scope, uid, ref, fields)
-    row = db.scalar(select(Feedback).where(Feedback.scope_key == scope))
-    if db.get(Mention, fingerprint):
-        return row
+    mention = db.get(Mention, fingerprint)
+    if not mention and channel in {"correction", "gaps"}:
+        # Reconstruct only the old digest. Never save the raw contacts on new mentions.
+        def original(value):
+            return unicodedata.normalize("NFKC", value).strip()
+
+        legacy = dict(
+            fields,
+            question=original(original_question or question),
+            reason=original(reason),
+            expected_definition=original(expected),
+            missing_concepts=sorted({original(v) for v in missing}),
+            searched_scope=[original(v) for v in searched],
+        )
+        legacy_matches = redact_contacts(legacy) == fields or (
+            original_question is not None
+            and fields["question"] == "原问题已脱敏，请根据纠错说明核对。"
+            and redact_contacts(dict(legacy, question=fields["question"])) == fields
+        )
+        if legacy != fields and legacy_matches:
+            mention = db.get(Mention, digest(group_key(legacy), uid, ref, legacy))
+    if mention:
+        row = db.get(Feedback, mention.item_id)
+        if not mention.receipt_id:
+            mention.receipt_id = uuid4().hex
+        return row, FeedbackReceipt(
+            item_id=row.item_id,
+            channel=channel,
+            registration_kind="replayed",
+            receipt_id=mention.receipt_id,
+            auto_draft_triggered=False,
+        )
+    row = db.scalar(select(Feedback).where(Feedback.scope_key == scope).with_for_update())
     now = _utc_now()
+    created = row is None
+    triggered = False
     if not row:
         row = Feedback(
             item_id=PREFIXES[channel] + uuid4().hex,
@@ -241,6 +447,7 @@ def record(
             created_at=now,
             details=dict(
                 **fields,
+                reasons=[fields["reason"]] if reason else [],
                 frozen=dict(
                     project_id=pid,
                     release_id=release,
@@ -261,6 +468,7 @@ def record(
             ),
         )
         enqueue(db, row, uid)
+        triggered = True
         db.add(row)
         db.flush()
     else:
@@ -268,24 +476,41 @@ def record(
         updated = dict(row.details)
         for key in ("searched_scope", "candidate_b_tables"):
             updated[key] = sorted(set(updated[key] + fields[key]))
+        reasons = feedback_reasons(db, row)
+        if reason and fields["reason"] not in reasons:
+            updated["reasons"] = [*reasons, fields["reason"]]
         if expected and updated["expected_definition"] != fields["expected_definition"]:
             updated["alternatives"] = sorted(
                 set(updated.get("alternatives", []) + [fields["expected_definition"]])
             )
         if any(
             len(updated.get(k, [])) > 48
-            for k in ("alternatives", "candidate_b_tables", "searched_scope")
+            for k in ("alternatives", "candidate_b_tables", "searched_scope", "reasons")
         ):
             raise invalid()
-        if updated != row.details and row.status != "open":
+        changed = updated != row.details
+        if changed:
+            row.content_version += 1
+        if changed and row.status != "open":
             # Keep old revisions readable but fence them from approval after evidence changes.
             updated.update(
                 proposal_id=None, expert_hint="", remaining=["收到新增反馈，正在重新核对。"]
             )
             enqueue(db, row, uid)
+            triggered = True
         row.details = updated
+    receipt = FeedbackReceipt(
+        item_id=row.item_id,
+        channel=channel,
+        receipt_id=uuid4().hex,
+        registration_kind="created" if created else "merged",
+        auto_draft_triggered=triggered,
+    )
     db.add(
         Mention(
+            receipt_id=receipt.receipt_id,
+            registration_kind=receipt.registration_kind,
+            auto_draft_triggered=triggered,
             fingerprint=fingerprint,
             item_id=row.item_id,
             user_id=uid,
@@ -294,13 +519,17 @@ def record(
             created_at=now,
         )
     )
-    return row
+    db.flush()
+    return row, receipt
 
 
 def item(row, *, detail=True):
+    details = redact_contacts(row.details)
+    if "reasons" not in details:
+        details["reasons"] = feedback_reasons(object_session(row), row)
     evidence = {}
     if detail:
-        for attempt in reversed(row.details.get("attempts", [])):
+        for attempt in reversed(details.get("attempts", [])):
             for anchor in attempt["evidence"]:
                 evidence.setdefault(anchor["evidence_id"], anchor)
             if len(evidence) >= 96:
@@ -309,11 +538,14 @@ def item(row, *, detail=True):
         item_id=row.item_id,
         channel=row.channel,
         status=row.status,
+        content_version=row.content_version,
+        budget_epoch=row.budget_epoch,
+        error_code=row.status if row.status in ERROR_STATUSES else row.error_code,
         release_id=row.release_id,
         trigger_count=row.trigger_count,
         created_at=_as_utc(row.created_at),
         evidence_items=list(evidence.values())[:96],
-        **row.details,
+        **details,
     )
 
 
@@ -321,7 +553,7 @@ def gap(db, context, args):
     if not context.release_id or context.searched_release != context.release_id:
         raise invalid()
     project = project_lock(db, context.project_id, context.user_id, "ask:chat")
-    row = record(
+    row, receipt = register(
         db,
         project=project,
         uid=context.user_id,
@@ -338,7 +570,7 @@ def gap(db, context, args):
         gap_id=row.item_id,
         channel="gaps",
         status="open",
-        auto_draft_triggered=True,
+        auto_draft_triggered=receipt.auto_draft_triggered,
         user_facing_notice=f"已登记至知识缺口队列 {row.item_id}，待知识维护者审校。",
     )
 

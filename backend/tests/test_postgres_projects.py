@@ -136,6 +136,521 @@ def _sandbox(tmp_path_factory):
         run("pg_ctl", "-D", "data", "-m", "immediate", "stop")
 
 
+@pytest.fixture
+def evolution_pg(pg):
+    from contextlib import ExitStack
+
+    client, admin, url, _, _ = pg
+    with ExitStack() as stack:
+        engines = []
+        for role in ("semantica_runtime", "semantica_builder"):
+            engine = create_engine(url(role), pool_size=2, max_overflow=0)
+            stack.callback(engine.dispose)
+            engines.append(engine)
+        yield client, admin, *engines
+
+
+def test_evolution_roles_scope_and_savepoint(evolution_pg):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation.evolution_models import (
+        ProjectEvolutionPolicy,
+        ZoneBGrainDeclaration,
+    )
+    from semantica_agent.modules.distillation.evolution_policy import (
+        resolve_effective_approval_mode,
+    )
+    from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope, authorize_scope
+
+    client, admin, runtime, builder = evolution_pg
+    left, right = "evo_left", "evo_right"
+    for pid in (left, right):
+        assert client.post(BASE, json={**PAYLOAD, "id": pid}).is_success
+    with admin.begin() as db:
+        owner = db.scalar(text("SELECT created_by FROM projects WHERE project_id='evo_left'"))
+        assert (
+            db.scalar(
+                text(
+                    "SELECT count(*) FROM pg_class WHERE "
+                    "relnamespace='semantica_evolution'::regnamespace AND relkind='r' "
+                    "AND relrowsecurity AND relforcerowsecurity"
+                )
+            )
+            == 3
+        )
+        assert set(
+            db.scalars(
+                text("""SELECT column_name FROM information_schema.column_privileges
+            WHERE table_schema='semantica_evolution' AND grantee='semantica_builder'
+            AND privilege_type='SELECT' AND table_name='zone_b_grain_declarations'""")
+            )
+        ) == {
+            "project_id",
+            "declaration_id",
+            "batch_id",
+            "table_fqn",
+            "scope_hash",
+            "schema_core_hash",
+            "grain_digest",
+            "state",
+            "version",
+        }
+
+    def bind(db, pid, action="read", uid=owner):
+        authorize_evolution_scope(db, project_id=pid, actor_user_id=uid, action=action)
+
+    def search(db, pid):
+        authorize_scope(
+            db,
+            user_id=owner,
+            project_id=pid,
+            release_id="pinned",
+            permission="ask:chat",
+            building=False,
+        )
+
+    for pid in (left, right):
+        with Session(runtime) as db, db.begin():
+            assert not db.scalars(select(ProjectEvolutionPolicy)).all()
+            for uid, action in (
+                (None, "read"),
+                ("usr_member_only_1", "read"),
+                (owner, "unknown"),
+                (owner, "build"),
+            ):
+                with pytest.raises(AppError):
+                    bind(db, pid, action, uid)
+            bind(db, pid, "write")
+            db.add(ProjectEvolutionPolicy(project_id=pid))
+            db.add(
+                ZoneBGrainDeclaration(
+                    declaration_id=pid,
+                    project_id=pid,
+                    batch_id="batch",
+                    table_fqn="db.s.a",
+                    scope_hash="scope",
+                    schema_core_hash="schema",
+                    grain_columns_json="[]",
+                    grain_digest="grain",
+                    state="CONFIRMED",
+                    confirmed_by_user_id=owner,
+                    confirmed_at=datetime.now(UTC),
+                )
+            )
+            db.flush()
+            assert db.scalars(select(ProjectEvolutionPolicy.project_id)).all() == [pid]
+            with pytest.raises(AppError):
+                search(db, right if pid == left else left)
+        with Session(builder) as db, db.begin():
+            assert not db.scalars(select(ZoneBGrainDeclaration.project_id)).all()
+            with pytest.raises(AppError):
+                bind(db, pid)
+            bind(db, pid, "build")
+            assert db.scalars(select(ZoneBGrainDeclaration.project_id)).all() == [pid]
+            for stmt in (
+                select(ZoneBGrainDeclaration.business_meaning),
+                select(ProjectEvolutionPolicy),
+                text("SELECT * FROM semantica_evolution.project_daily_budgets"),
+            ):
+                with pytest.raises(DBAPIError), db.begin_nested():
+                    db.execute(stmt)
+    with Session(runtime) as db, db.begin():
+        search(db, left)
+        db.execute(text("SELECT set_config('semantica.retiring','pinned',true)"))
+        bind(db, left)
+        with pytest.raises(AppError):
+            bind(db, right)
+        assert db.execute(
+            text(
+                "SELECT current_setting('semantica.release_id'),"
+                "current_setting('semantica.retiring')"
+            )
+        ).one() == ("pinned", "pinned")
+        with pytest.raises(DBAPIError), db.begin_nested():
+            db.execute(
+                text(
+                    "UPDATE semantica_evolution.project_evolution_policies SET project_id='outside'"
+                )
+            )
+    with Session(runtime) as db, db.begin():
+        with pytest.raises(AppError):
+            bind(db, "evo_missing")
+    with admin.begin() as db:
+        db.execute(text("UPDATE projects SET status='archived' WHERE project_id='evo_right'"))
+    with Session(runtime) as db, db.begin():
+        with pytest.raises(AppError):
+            bind(db, right)
+    with admin.begin() as db:
+        db.execute(text("UPDATE projects SET status='active' WHERE project_id='evo_right'"))
+        db.execute(
+            text(
+                "REVOKE SELECT ON semantica_evolution.project_evolution_policies "
+                "FROM semantica_runtime"
+            )
+        )
+    try:
+        with Session(runtime) as db, db.begin():
+            assert resolve_effective_approval_mode(
+                db,
+                Settings(distillation_require_manual_approval=False),
+                left,
+                actor_user_id=owner,
+                revision_id="rev",
+                proposal_source="gaps",
+                risk_level="L0",
+                has_topic_disclosure=False,
+                is_user_correction_claim=False,
+                is_evidence_only=False,
+            ) == (False, "manual_all")
+            assert db.scalar(text("SELECT 1")) == 1
+    finally:
+        with admin.begin() as db:
+            db.execute(
+                text(
+                    "GRANT SELECT ON semantica_evolution.project_evolution_policies "
+                    "TO semantica_runtime"
+                )
+            )
+
+
+def test_evolution_ask_only_and_recall_cannot_cross_projects(evolution_pg):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation.evolution_models import ProjectEvolutionPolicy
+    from semantica_agent.modules.evaluation.models import bind_recall
+    from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope, authorize_scope
+
+    client, admin, runtime, _ = evolution_pg
+    pid, other = "evo_ask", "evo_recall"
+    uid = "usr_member_only_1"
+    for key in (pid, other):
+        assert client.post(
+            BASE,
+            json={**PAYLOAD, "id": key, "initial_members": [dict(user_id=uid, role_id="user")]},
+        ).is_success
+    with admin.connect() as db:
+        owner = db.scalar(text("SELECT created_by FROM projects WHERE project_id='evo_ask'"))
+    with Session(runtime) as db, db.begin():
+        authorize_evolution_scope(db, project_id=pid, actor_user_id=owner, action="write")
+        db.add(ProjectEvolutionPolicy(project_id=pid, daily_llm_call_budget=0))
+        db.flush()
+        with pytest.raises(AppError):
+            bind_recall(db, other, "other", "postgresql")
+        assert db.scalar(select(ProjectEvolutionPolicy.daily_llm_call_budget)) == 0
+    with Session(runtime) as db, db.begin():
+        authorize_scope(
+            db, user_id=uid, project_id=pid, release_id="pin", permission="ask:chat", building=False
+        )
+        with pytest.raises(AppError):
+            authorize_evolution_scope(db, project_id=pid, actor_user_id=uid)
+        assert not db.scalars(select(ProjectEvolutionPolicy)).all()
+        assert (
+            db.execute(
+                text(
+                    "UPDATE semantica_evolution.project_evolution_policies "
+                    "SET daily_llm_call_budget=200"
+                )
+            ).rowcount
+            == 0
+        )
+        with pytest.raises(DBAPIError), db.begin_nested():
+            db.execute(
+                text(
+                    "INSERT INTO semantica_evolution.project_daily_budgets"
+                    "(project_id,budget_date,updated_at) VALUES ('evo_ask','today',now())"
+                )
+            )
+        with pytest.raises(AppError):
+            bind_recall(db, other, "wrong", "postgresql")
+        assert db.scalar(text("SELECT current_setting('semantica.release_id')")) == "pin"
+    with Session(runtime) as db, db.begin():
+        bind_recall(db, pid, "recall", "postgresql")
+        with pytest.raises(AppError):
+            authorize_evolution_scope(db, project_id=other, actor_user_id=owner)
+        assert not db.scalars(select(ProjectEvolutionPolicy)).all()
+        assert db.scalar(text("SELECT current_setting('semantica.release_id')")) == "recall"
+
+
+def test_evolution_drift_blocks_authorization_and_reservation(evolution_pg):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation.evolution_models import (
+        ProjectDailyBudget,
+        ProjectEvolutionPolicy,
+    )
+    from semantica_agent.modules.distillation.evolution_policy import reserve_project_budget
+    from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
+
+    client, admin, runtime, _ = evolution_pg
+    pid = "evo_drift"
+    assert client.post(BASE, json={**PAYLOAD, "id": pid}).is_success
+    table = "semantica_evolution.project_evolution_policies"
+    with admin.begin() as db:
+        owner = db.scalar(text("SELECT created_by FROM projects WHERE project_id='evo_drift'"))
+        using, check = db.execute(
+            text("""
+          SELECT qual,with_check FROM pg_policies WHERE schemaname='semantica_evolution'
+          AND tablename='project_evolution_policies' AND policyname='evolution_project_scope'
+        """)
+        ).one()
+    with Session(runtime) as db, db.begin():
+        authorize_evolution_scope(db, project_id=pid, actor_user_id=owner, action="write")
+        db.add(ProjectEvolutionPolicy(project_id=pid, daily_llm_call_budget=0))
+    policy = f"POLICY evolution_project_scope ON {table}"
+    for change, restore in (
+        (f"DROP {policy}", f"CREATE {policy} USING ({using}) WITH CHECK ({check})"),
+        (f"CREATE POLICY rogue ON {table} USING (true)", f"DROP POLICY rogue ON {table}"),
+        (f"ALTER {policy} USING (true)", f"ALTER {policy} USING ({using})"),
+        (f"ALTER {policy} WITH CHECK (true)", f"ALTER {policy} WITH CHECK ({check})"),
+        (
+            f"GRANT DELETE ON {table} TO semantica_runtime",
+            f"REVOKE DELETE ON {table} FROM semantica_runtime",
+        ),
+        (
+            f"GRANT SELECT (project_id) ON {table} TO semantica_builder",
+            f"REVOKE SELECT (project_id) ON {table} FROM semantica_builder",
+        ),
+    ):
+        with admin.begin() as db:
+            db.exec_driver_sql(change)
+        try:
+            with Session(runtime) as db, db.begin():
+                with pytest.raises(AppError):
+                    authorize_evolution_scope(db, project_id=pid, actor_user_id=owner)
+                with pytest.raises(AppError):
+                    reserve_project_budget(db, pid, actor_user_id=owner)
+                assert db.scalar(text("SELECT 1")) == 1
+        finally:
+            with admin.begin() as db:
+                db.exec_driver_sql(restore)
+        with Session(runtime) as db, db.begin():
+            assert reserve_project_budget(db, pid, actor_user_id=owner) is None
+            assert not db.scalars(select(ProjectDailyBudget)).all()
+
+
+def test_evolution_concurrent_budget_and_first_policy(evolution_pg):
+    from threading import Barrier, Event
+
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation.evolution_models import (
+        ProjectDailyBudget,
+        ProjectEvolutionPolicy,
+    )
+    from semantica_agent.modules.distillation.evolution_policy import (
+        mark_budget_unknown,
+        reserve_project_budget,
+        settle_project_budget,
+    )
+    from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
+
+    client, admin, runtime, _ = evolution_pg
+    pid = "evo_budget"
+    assert client.post(BASE, json={**PAYLOAD, "id": pid}).is_success
+    with admin.begin() as db:
+        owner = db.scalar(text("SELECT created_by FROM projects WHERE project_id='evo_budget'"))
+    ready = Barrier(2)
+
+    def compete(calls=1):
+        with Session(runtime) as db, db.begin():
+            ready.wait(timeout=15)
+            return reserve_project_budget(db, pid, actor_user_id=owner, calls=calls)
+
+    started = Event()
+    release_policy = Event()
+    pids: dict[str, int] = {}
+
+    def first_policy():
+        with Session(runtime) as db, db.begin():
+            pids["policy"] = db.scalar(text("SELECT pg_backend_pid()"))
+            authorize_evolution_scope(db, actor_user_id=owner, project_id=pid, action="write")
+            db.add(ProjectEvolutionPolicy(project_id=pid, daily_llm_call_budget=11))
+            db.flush()
+            started.set()
+            assert release_policy.wait(timeout=15)
+
+    def compete_unbarriered(calls=1):
+        with Session(runtime) as db, db.begin():
+            pids["contender"] = db.scalar(text("SELECT pg_backend_pid()"))
+            return reserve_project_budget(db, pid, actor_user_id=owner, calls=calls)
+
+    with ThreadPoolExecutor(2) as pool:
+        policy = pool.submit(first_policy)
+        assert started.wait(timeout=15)
+        contender = pool.submit(compete_unbarriered, 2)
+        import time
+
+        deadline = time.monotonic() + 10
+        blocked = False
+        while time.monotonic() < deadline:
+            if "contender" in pids:
+                with admin.connect() as conn:
+                    blocked = bool(
+                        conn.scalar(
+                            text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"),
+                            {"blocker": pids["policy"], "waiter": pids["contender"]},
+                        )
+                    )
+                if blocked:
+                    break
+            time.sleep(0.02)
+        assert blocked, "contender must be specifically blocked by first_policy's PID"
+        assert not contender.done()
+        release_policy.set()
+        # Two calls would fit the unconfigured default, but not the new policy.
+        assert contender.result(timeout=30) is None
+        policy.result()
+        with Session(runtime) as db, db.begin():
+            ticket = reserve_project_budget(db, pid, actor_user_id=owner)
+            assert ticket
+            assert mark_budget_unknown(db, pid, actor_user_id=owner, reservation=ticket)
+            assert not mark_budget_unknown(db, pid, actor_user_id=owner, reservation=ticket)
+            assert settle_project_budget(db, pid, actor_user_id=owner, reservation=ticket)
+            assert not settle_project_budget(db, pid, actor_user_id=owner, reservation=ticket)
+            db.get(ProjectEvolutionPolicy, pid).daily_llm_call_budget = 12
+        results = [pool.submit(compete) for _ in range(2)]
+        assert sum(bool(f.result(timeout=30)) for f in results) == 1
+    with Session(runtime) as db, db.begin():
+        assert reserve_project_budget(db, pid, actor_user_id=owner, is_p0=True, calls=10)
+        assert not reserve_project_budget(db, pid, actor_user_id=owner, is_p0=True)
+        row = db.scalars(select(ProjectDailyBudget)).one()
+        assert (row.settled_calls, row.reserved_calls, row.unknown_calls) == (1, 11, 0)
+
+
+def test_evolution_guarded_downgrade(tmp_path_factory, monkeypatch):
+    from contextlib import closing
+
+    from alembic import command
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.db.migrate import build_alembic_config
+    from semantica_agent.modules.distillation.evolution_models import ProjectEvolutionPolicy
+    from semantica_agent.modules.distillation.feedback import Feedback, Mention
+    from semantica_agent.modules.evaluation.models import Ticket, Transfer
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
+
+    for key in list(os.environ):
+        if key.startswith("PG"):
+            monkeypatch.delenv(key, raising=False)
+    with closing(_sandbox(tmp_path_factory)) as sandbox:
+        client, admin, url, _, _ = next(sandbox)
+        pid = "evo_guard"
+        assert client.post(BASE, json={**PAYLOAD, "id": pid}).is_success
+        cfg = build_alembic_config(url("migration"))
+        old = "0064_user_directory"
+        now = datetime.now(UTC)
+        with Session(client.app.state.engine) as db, db.begin():
+            owner = db.scalar(text("SELECT created_by FROM projects WHERE project_id='evo_guard'"))
+            db.add(
+                BackgroundJob(
+                    job_id="j",
+                    project_id=pid,
+                    kind="feedback.draft",
+                    dedupe_key="i",
+                    state="succeeded",
+                    user_id=owner,
+                    input_version="1",
+                    payload_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            db.add(
+                Ticket(
+                    ticket_id="t",
+                    project_id=pid,
+                    release_id="r",
+                    backend="postgresql",
+                    question="question",
+                    clarification="",
+                    references=[],
+                    created_at=now,
+                    message_id="m",
+                    voter_id=owner,
+                    voter="owner",
+                    tables=[],
+                    status="approved",
+                )
+            )
+            db.flush()
+            db.add(
+                Feedback(
+                    item_id="i",
+                    project_id=pid,
+                    channel="correction",
+                    scope_key="s",
+                    release_id="r",
+                    job_id="j",
+                    status="open",
+                    trigger_count=1,
+                    details={},
+                    created_at=now,
+                )
+            )
+            db.flush()
+            db.add(
+                Mention(
+                    fingerprint="f",
+                    item_id="i",
+                    user_id=owner,
+                    source_ref="m",
+                    fields={},
+                    created_at=now,
+                )
+            )
+            db.add(
+                Transfer(
+                    transfer_id="x",
+                    ticket_id="t",
+                    project_id=pid,
+                    kind="evolution",
+                    status="pending",
+                    created_by=owner,
+                    created_at=now,
+                )
+            )
+        for model, key, field, value in (
+            (Mention, "f", "receipt_id", "receipt"),
+            (Mention, "f", "personal_disposition", "adopted"),
+            (Mention, "f", "adopted_release_id", "r"),
+            (Feedback, "i", "budget_epoch", -1),
+            (Feedback, "i", "content_version", 0),
+            (Feedback, "i", "budget_epoch", 1),
+            (Feedback, "i", "content_version", 2),
+            (Transfer, "x", "feedback_id", "i"),
+        ):
+            with Session(client.app.state.engine) as db, db.begin():
+                row = db.get(model, key)
+                previous = getattr(row, field)
+                setattr(row, field, value)
+            with pytest.raises(RuntimeError, match=model.__tablename__):
+                command.downgrade(cfg, old)
+            with Session(client.app.state.engine) as db, db.begin():
+                row = db.get(model, key)
+                assert getattr(row, field) == value
+                setattr(row, field, previous)
+        command.downgrade(cfg, old)
+        command.upgrade(cfg, "head")
+        command.stamp(cfg, old)
+        command.upgrade(cfg, "head")
+        with Session(client.app.state.engine) as db, db.begin():
+            authorize_evolution_scope(db, actor_user_id=owner, project_id=pid, action="write")
+            db.add(ProjectEvolutionPolicy(project_id=pid))
+        with pytest.raises(RuntimeError, match="project_evolution_policies"):
+            command.downgrade(cfg, old)
+        with admin.connect() as db:
+            assert db.scalar(
+                text(
+                    "SELECT relforcerowsecurity FROM pg_class "
+                    "WHERE oid='semantica_evolution.project_evolution_policies'::regclass"
+                )
+            )
+
+
 def test_migrated_schema_preserves_mapped_guarantees(pg):
     from sqlalchemy import inspect
     from test_migrations import assert_mapped_schema

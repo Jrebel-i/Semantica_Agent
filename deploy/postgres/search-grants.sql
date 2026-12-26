@@ -55,3 +55,15 @@ GRANT SELECT (decision_id, project_id, action, evidence_sha256, proposal_id, rev
     ON public.distillation_decisions TO semantica_builder;
 GRANT SELECT (project_id, proposal_id, revision, evidence_sha256, manifest_sha256, base_c_commit)
     ON public.distillation_revisions TO semantica_builder;
+
+-- 0065. Evolution history is retained. Builders only inspect grain fingerprints.
+GRANT USAGE ON SCHEMA semantica_evolution TO semantica_runtime, semantica_builder;
+GRANT SELECT, INSERT, UPDATE ON semantica_evolution.zone_b_grain_declarations,
+    semantica_evolution.project_evolution_policies,
+    semantica_evolution.project_daily_budgets TO semantica_runtime;
+REVOKE ALL ON semantica_evolution.zone_b_grain_declarations,
+    semantica_evolution.project_evolution_policies,
+    semantica_evolution.project_daily_budgets FROM semantica_builder;
+GRANT SELECT (project_id, declaration_id, batch_id, table_fqn, scope_hash,
+              schema_core_hash, grain_digest, state, version)
+    ON semantica_evolution.zone_b_grain_declarations TO semantica_builder;
