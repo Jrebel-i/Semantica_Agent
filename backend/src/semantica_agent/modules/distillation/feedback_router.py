@@ -24,11 +24,12 @@ from .feedback import (
     FeedbackReceipt,
     Retry,
     checked,
+    digest,
     enqueue,
     invalid,
     item,
     project_lock,
-    record,
+    register,
 )
 
 router = APIRouter(tags=["distillation"])
@@ -75,7 +76,16 @@ def correct(
                 if c["zone"] == "C"
             ):
                 raise invalid()
-        row = record(
+        scope_version = None
+        try:
+            question = checked(run.content, multiline=True)
+            if "[已脱敏]" in question:
+                scope_version = digest(run.message_id, run.run_id)
+        except AppError:
+            # The reporter cannot edit the original turn. Never copy unsafe excerpts.
+            question = "原问题已脱敏，请根据纠错说明核对。"
+            scope_version = digest(run.message_id, run.run_id)
+        _, receipt = register(
             db,
             project=project,
             uid=uid,
@@ -83,15 +93,14 @@ def correct(
             ref=run.message_id,
             release=run.release_id,
             backend=run.backend,
-            question=run.content,
+            question=question,
+            original_question=run.content,
+            scope_version=scope_version,
             target=payload.target_entity_ref,
             reason=payload.reason,
             expected=payload.expected_definition,
         )
-        return reply(
-            request,
-            FeedbackReceipt(item_id=row.item_id, channel=row.channel, auto_draft_triggered=True),
-        )
+        return reply(request, receipt)
 
 
 def authorized(request, project_id):

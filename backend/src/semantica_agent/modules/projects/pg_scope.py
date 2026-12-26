@@ -1,5 +1,6 @@
 """Project registration and authorized transactions for the PostgreSQL search backend."""
 
+import re
 from contextlib import contextmanager
 from typing import Literal, get_args
 
@@ -70,6 +71,118 @@ GROUP BY n.nspname, c.relname
 SELECT a.relname,p.policyname,p.qual,p.with_check,p.cmd,p.roles,p.permissive,a.safe
 FROM acl a JOIN pg_policies p ON p.schemaname=a.nspname AND p.tablename=a.relname
 """)
+
+
+_EVOLUTION_TABLES = (
+    "zone_b_grain_declarations",
+    "project_evolution_policies",
+    "project_daily_budgets",
+)
+_GRAIN_COLUMNS = (
+    "project_id",
+    "declaration_id",
+    "batch_id",
+    "table_fqn",
+    "scope_hash",
+    "schema_core_hash",
+    "grain_digest",
+    "state",
+    "version",
+)
+_EVOLUTION_ACL = text("""
+SELECT c.relname, bool_and((
+    c.relowner = (SELECT relowner FROM pg_class WHERE oid='semantica_search.projects'::regclass)
+    AND c.relowner <> r.oid AND c.relkind='r' AND c.relrowsecurity AND c.relforcerowsecurity
+    AND row_security_active(c.oid)
+    AND has_schema_privilege(r.oid,n.oid,'USAGE') AND NOT has_schema_privilege(r.oid,n.oid,'CREATE')
+    AND NOT has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')
+    AND NOT has_any_column_privilege(r.oid,c.oid,'REFERENCES')
+    AND has_table_privilege(r.oid,c.oid,'SELECT') = (r.rolname='semantica_runtime')
+    AND has_table_privilege(r.oid,c.oid,'INSERT') = (r.rolname='semantica_runtime')
+    AND has_table_privilege(r.oid,c.oid,'UPDATE') = (r.rolname='semantica_runtime')
+    AND (r.rolname='semantica_runtime' OR (
+        NOT has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE') AND NOT EXISTS (
+            SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+            AND has_column_privilege(r.oid,c.oid,a.attnum,'SELECT') <>
+              (c.relname='zone_b_grain_declarations' AND a.attname = ANY(:columns))
+        )
+    ))
+) IS TRUE) AND count(*)=2 AS safe
+FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN pg_roles r
+WHERE n.nspname='semantica_evolution' AND c.relname = ANY(:tables)
+AND r.rolname IN ('semantica_runtime','semantica_builder') GROUP BY c.relname
+""")
+
+
+def _preflight_evolution(db):
+    tables = list(_EVOLUTION_TABLES)
+    rows = db.execute(_EVOLUTION_ACL, {"tables": tables, "columns": list(_GRAIN_COLUMNS)}).all()
+    if len(rows) != len(tables) or not all(row.safe for row in rows):
+        raise _failure("演进表角色或项目隔离未通过核验")
+
+    def predicate(role):
+        return (
+            "(((project_id)::text = NULLIF("
+            "current_setting('semantica.project_id'::text, true), ''::text)) "
+            "AND (current_setting('semantica.evolution_scope'::text, true) = 'authorized'::text) "
+            f"AND (CURRENT_USER = '{role}'::name))"
+        )
+
+    runtime = predicate(_RUNTIME)
+    expected = {(table, "evolution_project_scope"): ("ALL", runtime, runtime) for table in tables}
+    expected["zone_b_grain_declarations", "evolution_builder_read"] = (
+        "SELECT",
+        predicate(_BUILDER),
+        None,
+    )
+    policies = db.execute(
+        text("""
+        SELECT tablename,policyname,roles,permissive,cmd,qual,with_check FROM pg_policies
+        WHERE schemaname='semantica_evolution' AND tablename = ANY(:tables)
+    """),
+        {"tables": tables},
+    )
+    for row in policies:
+        if (
+            row.roles != ["public"]
+            or row.permissive != "PERMISSIVE"
+            or (row.cmd, row.qual, row.with_check)
+            != expected.pop((row.tablename, row.policyname), None)
+        ):
+            raise _failure("演进表策略未通过核验")
+    if expected:
+        raise _failure("演进表策略缺失")
+
+
+def authorize_evolution_scope(
+    db: Session, *, project_id: str, actor_user_id: str | None = None, action: str = "read"
+) -> None:
+    """Recheck project access without changing the transaction's search release."""
+    if not isinstance(project_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", project_id
+    ):
+        raise ValueError("Invalid evolution project_id")
+    if (
+        not isinstance(actor_user_id, str)
+        or not actor_user_id.strip()
+        or action not in ("read", "write", "budget", "build")
+    ):
+        raise _failure("演进操作或用户身份无效")
+    actor = resolve_job_actor(db, user_id=actor_user_id, job_id="evolution", project_id=project_id)
+    building = action == "build"
+    require_permission(
+        actor, "builds:manage" if building else "distill:manage", project_id=project_id
+    )
+    project = db.get(Project, project_id, populate_existing=True)
+    if not project or project.status != "active":
+        raise AppError.conflict("PROJECT_NOT_READY", "项目不可用")
+    if db.get_bind().dialect.name == "postgresql":
+        with db.begin_nested():
+            preflight(db, _BUILDER if building else _RUNTIME)
+            _preflight_evolution(db)
+            _bind_project(db, project_id)
+            _verify(db, project)
+            db.execute(text("SELECT set_config('semantica.evolution_scope','authorized',true)"))
 
 
 def _failure(reason: str = "PostgreSQL 角色、RLS 或写入策略未通过核验"):
@@ -190,13 +303,24 @@ def preflight(session: Session, role: str, *, dimensions: tuple[int, ...] = ()) 
     return {"server_version": server, "pg_trgm": trgm, "vector": vector}
 
 
+def _bind_project(session: Session, pid: str):
+    if not pid:
+        raise _failure("项目不能为空")
+    bound = session.scalar(
+        text("""
+        SELECT set_config('semantica.project_id', :pid, true)
+        WHERE COALESCE(NULLIF(current_setting('semantica.project_id', true), ''), :pid) = :pid
+    """),
+        {"pid": pid},
+    )
+    if bound != pid:
+        raise _failure("事务内不可切换项目")
+
+
 def _bind(session: Session, pid: str, release: str = ""):
+    _bind_project(session, pid)
     session.execute(
-        text(
-            "SELECT set_config('semantica.project_id',:pid,true),"
-            "set_config('semantica.release_id',:release,true)"
-        ),
-        {"pid": pid, "release": release},
+        text("SELECT set_config('semantica.release_id',:release,true)"), {"release": release}
     )
 
 

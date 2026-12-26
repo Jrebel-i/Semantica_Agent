@@ -26,7 +26,10 @@ def test_correction_is_bound_to_owner_and_release(chat):
     assert client.post(url, json=payload, headers=peer).status_code == 404
     receipt = data(client.post(url, json=payload))
     for order in permutations(payload.items()):
-        assert data(client.post(url, json=dict(order))) == receipt
+        assert data(client.post(url, json=dict(order))) == dict(
+            receipt, registration_kind="replayed", auto_draft_triggered=False
+        )
+    assert receipt["receipt_id"] and receipt["registration_kind"] == "created"
     assert receipt["channel"] == "correction" and receipt["auto_draft_triggered"]
     items = data(client.get(ROOT + "/correction/items"))["items"]
     assert len(items) == 1 and items[0]["trigger_count"] == 1
@@ -47,10 +50,9 @@ def test_gap_requires_search_and_replay_is_stable(chat):
     receipt = report()["structuredContent"]
     assert receipt["status"] == "open" and receipt["auto_draft_triggered"]
     for order in permutations(GAP.items()):
-        assert (
-            call(client, h, "report_knowledge_gap", MCP, **dict(order))["structuredContent"]
-            == receipt
-        )
+        assert call(client, h, "report_knowledge_gap", MCP, **dict(order))[
+            "structuredContent"
+        ] == dict(receipt, auto_draft_triggered=False)
     items = data(client.get(ROOT + "/gaps/items"))["items"]
     assert len(items) == 1 and items[0]["trigger_count"] == 1
     assert items[0]["item_id"] == receipt["gap_id"]
@@ -124,15 +126,21 @@ def test_budget_retry_preserves_evidence_and_only_creates_review(chat, monkeypat
 
     stopped = execute()
     assert stopped["status"] == "BUDGET_EXHAUSTED" and stopped["evidence_refs"]
+    assert stopped["error_code"] == "BUDGET_EXHAUSTED"
+    with Session(engine) as db:
+        assert db.get(Feedback, key).error_code == "BUDGET_EXHAUSTED"
     assert stopped["evidence_items"][0]["excerpt"] == "有效订单"
     hint = {"expert_hint": "以出票为准"}
     assert data(client.post(url + "/retry", json=hint))["evidence_refs"] == stopped["evidence_refs"]
     assert client.post(url + "/retry", json=hint).status_code == 409
     item = execute()
+    assert item["error_code"] is None
     assert item["proposal_id"] and item["status"] == "RESOLVED"
     assert data(client.get(ROOT + "/items/" + item["proposal_id"]))["status"] == "pending_review"
     amended = dict(payload, expected_definition="计入退票")
-    assert data(client.post(path + "/corrections", json=amended))["item_id"] == key
+    merged = data(client.post(path + "/corrections", json=amended))
+    assert merged["item_id"] == key
+    assert merged["registration_kind"] == "merged" and merged["auto_draft_triggered"]
     changed = data(client.get(url))
     assert changed["status"] == "open" and not changed["proposal_id"]
     decision = client.post(
@@ -178,6 +186,43 @@ def test_cli_gap_to_review_with_real_release_and_fake_platform(chat, monkeypatch
     assert proposal["source"] == "gaps" and proposal["status"] == "pending_review"
 
 
+def test_new_feedback_during_budget_failure_clears_error(chat, monkeypatch):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation import investigation
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+    client, _, path = setup(chat)
+    message = events(client.post(path + "/messages", json=BODY))[0]
+    payload = dict(
+        message_id=message["message_id"], reason="原说明", expected_definition="排除退票"
+    )
+    key = data(client.post(path + "/corrections", json=payload))["item_id"]
+    engine = client.app.state.engine
+    with Session(engine) as db, db.begin():
+        row = db.get(Feedback, key)
+        job = row.job_id
+        row.details = {k: v for k, v in row.details.items() if k != "reasons"}
+
+    def investigate(*args, **kwargs):
+        assert kwargs["reason"] == "原说明"
+        data(client.post(path + "/corrections", json=dict(payload, reason="补充说明")))
+        return investigation.InvestigationResult("BUDGET_EXHAUSTED")
+
+    monkeypatch.setattr(investigation, "investigate", investigate)
+    assert run_claimed_job(engine, job, settings=chat[1]) == "succeeded"
+    with Session(engine) as db:
+        row = db.get(Feedback, key)
+        assert row.status == "UNRESOLVED" and row.error_code is None
+    detail = data(client.get(ROOT + "/correction/items/" + key))
+    assert (
+        detail["error_code"] is None
+        and detail["content_version"] == 2
+        and detail["budget_epoch"] == 0
+    )
+
+
 def test_lost_worker_and_conflicting_feedback(chat):
     from datetime import timedelta
 
@@ -213,5 +258,8 @@ def test_lost_worker_and_conflicting_feedback(chat):
     scan_and_recover_jobs(
         engine, lambda _: False, settings=chat[1], now=claim.lease_until + timedelta(seconds=1)
     )
-    assert data(client.get(item_url))["status"] == "SOURCE_UNAVAILABLE"
+    stopped = data(client.get(item_url))
+    assert stopped["status"] == stopped["error_code"] == "SOURCE_UNAVAILABLE"
+    with Session(engine) as db:
+        assert db.get(Feedback, key).error_code == "SOURCE_UNAVAILABLE"
     assert data(client.post(item_url + "/retry", json={"expert_hint": ""}))["status"] == "open"

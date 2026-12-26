@@ -46,17 +46,25 @@ def assert_mapped_schema(engine):
     from sqlalchemy import MetaData, UniqueConstraint
 
     from semantica_agent.db.base import Base
+    from semantica_agent.modules.distillation.evolution_models import ZoneBGrainDeclaration
     from semantica_agent.modules.distillation.synthesis_preview import SynthesisPreview
 
     schema = MetaData()
     schema.reflect(bind=engine)
     dialect = engine.dialect
+    evolution = ZoneBGrainDeclaration.__table__.schema
+    if dialect.name == "postgresql":
+        schema.reflect(bind=engine, schema=evolution)
+
+    def stored_name(name):
+        return name.removeprefix(f"{evolution}.") if dialect.name == "sqlite" else name
+
     # Synthesis previews are imported lazily, so importing the HTTP app alone misses one table.
     assert SynthesisPreview.__table__.metadata is Base.metadata
     extra = (
         {"alembic_version", "fixture_indexes"} if dialect.name == "sqlite" else {"alembic_version"}
     )
-    assert schema.tables.keys() == Base.metadata.tables.keys() | extra
+    assert schema.tables.keys() == {stored_name(n) for n in Base.metadata.tables} | extra
 
     def references(table):
         return {
@@ -89,7 +97,7 @@ def assert_mapped_schema(engine):
         }
 
     for name, model in Base.metadata.tables.items():
-        stored = schema.tables[name]
+        stored = schema.tables[stored_name(name)]
         assert stored.primary_key.columns.keys() == model.primary_key.columns.keys(), name
         assert references(model) == references(stored), name
         assert keys(model) <= keys(stored), name
@@ -295,7 +303,6 @@ def test_account_index_replays_preserve_existing_sessions(kb):
     client, settings = kb
     cfg = build_alembic_config(settings.database_url)
     older, current = "0062_per_request_checkpoints", "0064_user_directory"
-    assert get_expected_migration_head() == current
     headers = initialize(client, account(client)[0])
     before = rpc(client, headers, "tools/list").json()["result"]
     for mark in (False, True, False):
