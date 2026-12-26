@@ -33,6 +33,12 @@ ENDPOINT = "/internal/chat/projects/kb_gamma/runs/r1/model/v1/chat/completions"
 BODY = {"model": KB["model_id"], "stream": True, "messages": [{"role": "user", "content": "你好"}]}
 
 
+@pytest.fixture(autouse=True)
+def _isolate_chat_timeout_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("SEMANTICA_CHAT_MODEL_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
 def test_model_proxy_requires_a_single_bearer_grant(chat):
     client, _ = chat
     jwt = client.headers.pop("Authorization")
@@ -347,6 +353,103 @@ def image_run(chat):
         }
         model = issue(run, "model")
     return {"Authorization": "Bearer " + model}
+
+
+def test_membership_revoked_after_gateway_request_blocks_frames(chat, gateway):
+    from semantica_agent.modules.projects.models import ProjectMember
+
+    client, _ = chat
+    factory, _, token = start(chat)
+    now = datetime.now(UTC)
+    with factory.begin() as db:
+        uid = db.get(ChatRun, "r1").user_id
+        db.get(IamRole, "admin").permissions_json = json.dumps(["ask:chat", "personal:workspace"])
+        db.merge(
+            ProjectMember(
+                project_id="kb_gamma", user_id=uid, role_id="admin", created_at=now, updated_at=now
+            )
+        )
+
+    def revoke():
+        with factory.begin() as db:
+            db.delete(db.get(ProjectMember, ("kb_gamma", uid)))
+
+    gateway[1].before_chunk = staticmethod(revoke)
+    result = client.post(ENDPOINT, headers={"Authorization": "Bearer " + token}, json=BODY)
+    assert len(gateway[0]) == 1
+    assert "Model stream interrupted" in result.text
+    assert "你好" not in result.text and "[DONE]" not in result.text
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "301", "1.5", "invalid"])
+def test_model_timeout_must_be_valid_at_startup(monkeypatch, value):
+    from pydantic import ValidationError
+
+    from semantica_agent.config import Settings
+
+    monkeypatch.setenv("SEMANTICA_CHAT_MODEL_TIMEOUT_SECONDS", value)
+    with pytest.raises(ValidationError, match="chat_model_timeout_seconds"):
+        Settings(_env_file=None)
+
+
+def test_gateway_passes_only_enabled_thinking_levels(chat, gateway, monkeypatch, tmp_path):
+    from semantica_agent.config import Settings
+    from semantica_agent.modules.chat import grants
+
+    connection = grants.HTTPConnection
+    timeouts = []
+
+    def connect(*args, timeout):
+        timeouts.append(timeout)
+        return connection(*args, timeout=timeout)
+
+    monkeypatch.setattr(grants, "HTTPConnection", connect)
+    monkeypatch.delenv("SEMANTICA_CHAT_MODEL_TIMEOUT_SECONDS", raising=False)
+    client, _ = chat
+    env = tmp_path / ".env"
+    env.write_text("SEMANTICA_CHAT_MODEL_TIMEOUT_SECONDS=45\n")
+    configured = Settings(_env_file=env).chat_model_timeout_seconds
+    assert configured == 45
+    image_run(chat)  # Probe the model so all four levels are selectable.
+    factory = create_session_factory(client.app.state.engine)
+    for level in ("off", "low", "medium", "high", None, ""):
+        with factory.begin() as db:
+            run = db.get(ChatRun, "r1")
+            run.thinking_level = db.get(ChatSession, run.session_id).thinking_level = level
+            run.context_manifest = {}
+            token = issue(run, "model")
+        result = client.post(ENDPOINT, headers={"Authorization": "Bearer " + token}, json=BODY)
+        assert "[DONE]" in result.text, result.text
+        assert timeouts[-1] == (120 if level == "off" else 45)
+        monkeypatch.setattr(client.app.state.settings, "chat_model_timeout_seconds", configured)
+        body = gateway[0][-1][2]
+        if level in ("low", "medium", "high"):
+            assert body["reasoning_effort"] == level
+        else:
+            assert "reasoning_effort" not in body
+
+
+def test_gateway_rechecks_each_frame_in_one_statement(chat, gateway):
+    from sqlalchemy import event
+
+    client, _ = chat
+    _, _, token = start(chat)
+    reads = []
+    engine = client.app.state.engine
+
+    def count(conn, cursor, statement, parameters, context, many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            reads.append(statement)
+
+    gateway[1].before_chunk = staticmethod(
+        lambda: event.listen(engine, "before_cursor_execute", count)
+    )
+    try:
+        result = client.post(ENDPOINT, headers={"Authorization": "Bearer " + token}, json=BODY)
+        assert "[DONE]" in result.text
+        assert len(reads) == 2  # One content delta and one DONE marker.
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
 
 
 def image_request(*urls, role="user"):

@@ -184,6 +184,7 @@ class Settings(BaseSettings):
     evaluation_data_version: str | None = Field(
         default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$"
     )
+    chat_model_timeout_seconds: int = Field(default=120, ge=1, le=300)
     chat_sandbox: ChatSandboxSettings | None = None
     runner_verifier_url: str | None = Field(default=None, max_length=512)
     zone_a_snapshot_root: Path | None = None

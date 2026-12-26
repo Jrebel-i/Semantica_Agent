@@ -46,7 +46,7 @@ def read_text(response, emit=None):
                 raise ValueError
             delta = choice["delta"]
             reason = choice.get("finish_reason")
-            if stopped or reason not in (None, "stop") or set(delta) - {"role", "content"}:
+            if stopped or reason not in (None, "", "stop") or set(delta) - {"role", "content"}:
                 raise ValueError
             text = delta.get("content") or ""
             length += len(text)
@@ -57,6 +57,11 @@ def read_text(response, emit=None):
             parts.append(text)
             stopped = reason == "stop"
     raise ValueError
+
+
+# Sandbox-to-proxy idle limit, independent of the server's upstream model timeout.
+# Keep it below the CLI subprocess's 180-second wall-clock limit.
+_PROXY_IDLE_TIMEOUT_SECONDS = 120
 
 
 def completion(payload, prompt, emit=None):
@@ -71,7 +76,7 @@ def completion(payload, prompt, emit=None):
     body = dict(model=payload["model"], stream=True, messages=[dict(role="user", content=content)])
     conn = HTTPSConnection(
         url.hostname,
-        timeout=120,
+        timeout=_PROXY_IDLE_TIMEOUT_SECONDS,
         context=ssl.create_default_context(cafile="/etc/semantica/ca.crt"),
     )
     try:

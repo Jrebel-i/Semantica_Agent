@@ -13,9 +13,11 @@ from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_
 from . import journal
 from .models import SharePreview
 
-_POLICY = "chat-share-v1"
-_C_REF = re.compile(r"(?:metric|concept|entity|topic):[\w.-]+")
-# Field order is part of the v1 preview digest.
+_POLICY = "chat-share-v2"
+# Pending metrics also use metric:. Only structured business refs without free-form
+# prose or rule scope/exception clauses are summarized into share snapshots (S10).
+_C_REF = re.compile(r"(?:metric|concept|entity|topic|scenario):[\w.-]+")
+# Field order is part of the preview digest.
 _VISIBILITY = ("ref", "id", "doc_id", "version_id", "share_detail_refs", "quarantine_reasons")
 
 
@@ -111,6 +113,7 @@ def _choice(options, key):
 
 def _summarize(events, run):
     names = {}
+    labels_by_ref: dict[str, list[str]] = {}
     visibility = []
     visible = set()
     restrictions = []
@@ -147,6 +150,9 @@ def _summarize(events, run):
                     ):
                         raise unsafe()
                     names[ref] = name
+                    ref_labels = labels_by_ref.setdefault(ref, [])
+                    if name not in ref_labels:
+                        ref_labels.append(name)
                     by_ref.setdefault(ref, []).extend(_limitations(c))
         elif event.event == "hitl.clarification":
             options = data.get("options", [])
@@ -194,7 +200,7 @@ def _summarize(events, run):
         restrictions.append("暂不可取数")
     for ref in dict.fromkeys(refs):
         restrictions.extend(by_ref.get(ref, []))
-    labels = scope or list(names.values())
+    labels = scope or [label for ref in names for label in labels_by_ref[ref]]
     if not labels or (run.clarification and not selected):
         raise unsafe()
     originals = {

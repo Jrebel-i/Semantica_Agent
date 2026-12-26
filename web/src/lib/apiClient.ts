@@ -1,3 +1,5 @@
+import { sha256Hex } from './sha256';
+
 export type ApiOutcomeKind = 'ok' | 'unauthorized' | 'forbidden' | 'validation_error' | 'error';
 
 export const RECHECK_ACCESS_EVENT = 'semantica:recheck-access';
@@ -159,8 +161,7 @@ function mediaType(response: Response) {
 async function verifiedBlob(response: Response, type: string, expected: string, signal?: AbortSignal, length?: number) {
   const bytes = await response.arrayBuffer();
   if (signal?.aborted || (length !== undefined && bytes.byteLength !== length)) return null;
-  const hash = await crypto.subtle.digest('SHA-256', bytes);
-  const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+  const actual = await sha256Hex(bytes, signal);
   return signal?.aborted || actual !== expected ? null : new Blob([bytes], { type });
 }
 
@@ -168,7 +169,7 @@ export function requestZip(path: string, signal: AbortSignal, expectedSha256: st
   const options = { headers: { Accept: 'application/zip, application/json' }, signal, cache: 'no-store' as const };
   return request(path, options, async response => {
     if (mediaType(response) !== 'application/zip' || response.headers.get('X-Archive-SHA256') !== expectedSha256) return null;
-    return verifiedBlob(response, 'application/zip', expectedSha256);
+    return verifiedBlob(response, 'application/zip', expectedSha256, signal);
   });
 }
 

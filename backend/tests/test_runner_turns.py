@@ -22,6 +22,14 @@ RUNNERS_BY_FAMILY = [
 ]
 
 
+def test_empty_finish_reason_is_an_intermediate_delta_only():
+    prefix = answer("已", "") + answer("出票", "")
+    done = b"data: [DONE]\n"
+    assert read_text(io.BytesIO(prefix + answer("") + done)) == "已出票"
+    with pytest.raises(ValueError):
+        read_text(io.BytesIO(prefix + done))
+
+
 @given(st.lists(st.text(min_size=1, max_size=12), min_size=1, max_size=10), st.integers(0, 9))
 def test_only_single_candidate_deltas_can_finish(parts, position):
     frames = [answer(part, None) for part in parts]
