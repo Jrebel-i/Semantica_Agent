@@ -608,8 +608,95 @@ def test_previous_images_preserve_every_available_component(
     assert row.get("previous_image_status") == status
 
 
+def test_manager_additional_images_render_and_survive_preflight(previous_preflight):
+    from deploy.runner.manager.render import render
+
+    args = ("app", "sessions", APP_DIGEST_VALID, PREVIOUS_RUNNER)
+    original = render(*args)
+    default = original["patch"]["spec"]["template"]["spec"]["containers"]
+    default_env = {e["name"]: e["value"] for e in default[1]["env"]}
+    assert json.loads(default_env["ADDITIONAL_RUNNER_IMAGES"]) == []
+    assert render(*args, ["", PREVIOUS_RUNNER]) == original
+    extra = [PREVIOUS_RUNNER, RUNNER_DIGEST_VALID, RUNNER_DIGEST_VALID, ""]
+    plan = render(*args, additional_runner_images=extra)
+    override, manager = plan["patch"]["spec"]["template"]["spec"]["containers"]
+    assert override == default[0]
+    env = {e["name"]: e["value"] for e in manager["env"]}
+    assert json.loads(env["ADDITIONAL_RUNNER_IMAGES"]) == [RUNNER_DIGEST_VALID]
+    for bad in (
+        "runner:latest",
+        f"registry.example.com/app:v1@sha256:{'a' * 64}",
+        f"registry.example.com/app:latest@sha256:{'a' * 64}",
+        f"registry.example.com/@sha256:{'a' * 64}",
+    ):
+        with pytest.raises(ValueError):
+            render(*args, [bad])
+    port_ref = f"registry.example.com:5000/app@sha256:{'d' * 64}"
+    port_plan = render(*args, additional_runner_images=f"{port_ref},{RUNNER_DIGEST_VALID}")
+    port_env = {
+        e["name"]: e["value"]
+        for e in port_plan["patch"]["spec"]["template"]["spec"]["containers"][1]["env"]
+    }
+    assert json.loads(port_env["ADDITIONAL_RUNNER_IMAGES"]) == [port_ref, RUNNER_DIGEST_VALID]
+
+    api, worker, config = _previous_items()
+    main = api["spec"]["template"]["spec"]["containers"][0]
+    main.update(override)
+    api["spec"]["template"]["spec"]["containers"].append(manager)
+    row = previous_preflight([api, worker, config])
+    assert row["previous_runner_image"] == PREVIOUS_RUNNER
+    assert row["previous_additional_runner_images"] == [RUNNER_DIGEST_VALID]
+    assert row["previous_image_status"] == "manual"
+
+    # Distinct API-only, shared, and Manager-only images must union cleanly without duplicates.
+    box = main["env"][0]
+    api_only = RUNNER_DIGEST_VALID.replace("b" * 64, "c" * 64)
+    manager_only = RUNNER_DIGEST_VALID.replace("b" * 64, "e" * 64)
+    manager["env"] = [
+        e
+        if e["name"] != "ADDITIONAL_RUNNER_IMAGES"
+        else {
+            "name": "ADDITIONAL_RUNNER_IMAGES",
+            "value": json.dumps([RUNNER_DIGEST_VALID, manager_only]),
+        }
+        for e in manager["env"]
+    ]
+    registered = [
+        dict(image=api_only, runner="claude", package="pkg", version="1.0", protocol="stdio"),
+        dict(
+            image=RUNNER_DIGEST_VALID,
+            runner="codex",
+            package="pkg",
+            version="1.0",
+            protocol="stdio",
+        ),
+    ]
+    box["value"] = json.dumps(dict(json.loads(box["value"]), runner_images=registered))
+    row = previous_preflight([api, worker, config])
+    assert row["previous_additional_runner_images"] == [api_only, RUNNER_DIGEST_VALID, manager_only]
+    assert row["previous_image_status"] == "manual"
+
+    # Simulating K8s strategic merge of a 4-arg single-image patch back onto a multi-image manager
+    # overwrites ADDITIONAL_RUNNER_IMAGES to "[]" and restores declared single-image status.
+    merged_env = {e["name"]: e for e in manager["env"]}
+    for patch_item in default[1]["env"]:
+        merged_env[patch_item["name"]] = patch_item
+    manager["env"] = list(merged_env.values())
+    box["value"] = json.dumps(
+        {k: v for k, v in json.loads(box["value"]).items() if k != "runner_images"}
+    )
+    row = previous_preflight([api, worker, config])
+    assert row["previous_additional_runner_images"] == []
+    assert row["previous_image_status"] == "declared"
+
+    # Indirect envFrom on session-manager cannot be proven single-image; must report manual.
+    manager["envFrom"] = [{"configMapRef": {"name": "extra-runners"}}]
+    row = previous_preflight([api, worker, config])
+    assert row["previous_image_status"] == "manual"
+
+
 @pytest.mark.parametrize(
-    "mode", ["legacy", "manager", "mixed", "invalid", "indirect", "split", "extra", "stale"]
+    "mode", ["legacy", "manager", "mixed", "invalid", "indirect", "split", "extra", "stale", "csv"]
 )
 def test_previous_images_distinguish_old_and_overridden_deployments(previous_preflight, mode):
     from deploy.runner.manager.render import render
@@ -629,6 +716,10 @@ def test_previous_images_distinguish_old_and_overridden_deployments(previous_pre
     api["spec"]["template"]["spec"]["containers"].insert(0, manager)
     config["data"]["UNRELATED"] = "omitted-detail"
     box = main["env"][0]
+    if mode == "csv":
+        manager["env"].append(
+            dict(name="ADDITIONAL_RUNNER_IMAGES", value=f", {RUNNER_DIGEST_VALID},")
+        )
     if mode == "stale":
         config["metadata"]["annotations"] = {"semantica.io/run-id": "other-release"}
     if mode == "mixed":
@@ -657,7 +748,7 @@ def test_previous_images_distinguish_old_and_overridden_deployments(previous_pre
     assert row["previous_runner_image"] == (
         None if mode in {"mixed", "invalid", "indirect"} else PREVIOUS_RUNNER
     )
-    if mode == "extra":
+    if mode in {"extra", "csv"}:
         assert row["previous_additional_runner_images"] == [RUNNER_DIGEST_VALID]
 
 
