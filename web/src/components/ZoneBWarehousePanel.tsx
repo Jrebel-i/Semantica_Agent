@@ -27,6 +27,7 @@ import {
 import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
+import { ZoneBGrainPanel } from './ZoneBGrainPanel';
 import { ZoneBSamplePanel } from './ZoneBSamplePanel';
 import { ZoneBDiagnostics, ZoneBLineagePanel, type LineageControls } from './ZoneBLineagePanel';
 
@@ -67,6 +68,13 @@ export function ZoneBWarehousePanel(props: ZoneBWarehousePanelProps) {
 }
 
 function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelProps) {
+  const [grainView, setGrainView] = useState<'all' | 'table' | null>(null);
+  const [grainWriting, setGrainWriting] = useState(false);
+  const grainReturnTarget = useRef<'all' | 'table' | null>(null);
+  const grainAllBtnRef = useRef<HTMLButtonElement>(null);
+  const grainTableBtnRef = useRef<HTMLButtonElement>(null);
+  const catalogScrollRef = useRef<HTMLDivElement>(null);
+  const catalogScrollTop = useRef(0);
   const treeGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
 
@@ -123,6 +131,8 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     setDetailLoading(false);
     setTreeLoading(false);
     setCopyStatus(null);
+    setGrainWriting(false);
+    setGrainView(null);
     setTreeError(toErrorState(res));
     if (res.httpStatus === 401) unauthorized.current?.(res);
   }, [invalidateJump]);
@@ -321,6 +331,59 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     );
   }
 
+  useEffect(() => {
+    if (
+      grainView !== null ||
+      treeLoading ||
+      (grainReturnTarget.current === 'table' && detailLoading) ||
+      !grainReturnTarget.current
+    ) {
+      return;
+    }
+    const target = grainReturnTarget.current;
+    grainReturnTarget.current = null;
+    if (catalogScrollRef.current) {
+      catalogScrollRef.current.scrollTop = catalogScrollTop.current;
+    }
+    const btn = target === 'table' ? grainTableBtnRef.current : grainAllBtnRef.current;
+    btn?.focus({ preventScroll: true });
+  }, [grainView, treeLoading, detailLoading]);
+
+  if (grainView) {
+    return (
+      <section className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
+        <PageHeader title="粒度管理" subtitle={`${project.name} · 数仓与血缘`} actions={
+          <button
+            type="button"
+            className="wb-btn wb-btn-border"
+            disabled={grainWriting}
+            onClick={() => {
+              if (grainWriting) return;
+              grainReturnTarget.current = grainView;
+              setGrainView(null);
+              if (!treeData || !detailData) void loadTree(project.project_id, searchText, policyFilter);
+            }}
+          >
+            {grainWriting ? '提交中，请稍候…' : '返回数仓目录'}
+          </button>
+        } />
+        <ZoneBGrainPanel
+          project={project}
+          target={grainView === 'table' ? detailData : null}
+          onUnauthorized={onUnauthorized}
+          onDenied={denyWarehouse}
+          onWritingChange={setGrainWriting}
+        />
+      </section>
+    );
+  }
+
+  function openGrain(view: 'all' | 'table') {
+    catalogScrollTop.current = catalogScrollRef.current?.scrollTop ?? 0;
+    invalidateJump();
+    setGrainView(view);
+  }
+
   if (treeError?.kind === 'forbidden') return <RequestStateView state={treeError} />;
 
   const catalogs = treeData?.catalogs ?? [];
@@ -372,15 +435,20 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
         title="数仓与血缘"
         subtitle={`${project.name} · Catalog → Database → Table`}
         actions={
-          <button
-            type="button"
-            data-testid="btn-refresh-zone-b"
-            onClick={() => void loadTree(project.project_id, searchText, policyFilter)}
-            className="wb-btn wb-btn-border"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>刷新目录</span>
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button ref={grainAllBtnRef} type="button" className="wb-btn wb-btn-border" disabled={treeLoading} onClick={() => openGrain('all')}>
+              粒度管理
+            </button>
+            <button
+              type="button"
+              data-testid="btn-refresh-zone-b"
+              onClick={() => void loadTree(project.project_id, searchText, policyFilter)}
+              className="wb-btn wb-btn-border"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>刷新目录</span>
+            </button>
+          </div>
         }
       />
 
@@ -460,7 +528,10 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
               )}
             </div>
 
-            <div className="max-h-[calc(100dvh-280px)] min-h-[220px] space-y-0.5 overflow-y-auto pr-1">
+            <div
+              ref={catalogScrollRef}
+              className="max-h-[calc(100dvh-280px)] min-h-[220px] space-y-0.5 overflow-y-auto pr-1"
+            >
               {treeLoading ? (
                 <div className="px-2 py-6 text-center text-[13px] text-[var(--muted)]">
                   正在加载数仓表目录…
@@ -683,6 +754,14 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                     {detailData.table_fqn}
                   </h3>
 
+                  <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--sub)]">
+                    {detailData.grain_candidates?.length ? (
+                      <span>B1 原生粒度（只读不可覆盖） · <code>{detailData.grain_candidates.join(', ')}</code></span>
+                    ) : <span>人工粒度状态待核对</span>}
+                    <button ref={grainTableBtnRef} type="button" className="font-medium text-[var(--accent)] hover:underline" onClick={() => openGrain('table')}>
+                      查看本表粒度
+                    </button>
+                  </div>
                   <p className="text-[13px] text-[var(--sub)]">
                     <span>{detailData.table_comment || '暂无表注释'}</span>
                     <span className="text-[var(--muted)]">
