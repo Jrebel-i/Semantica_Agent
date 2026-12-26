@@ -108,14 +108,22 @@ def publish(response, length, expected, directory, name):
         os.unlink(temp, dir_fd=directory)
 
 
+class TokenConflict(ValueError):
+    pass
+
+
 def fetch(args):
-    execution, digest = receipt(args.format)
-    query = urlencode({"project_id": args.project_id, "format": args.format})
-    url = f"/api/v1/chat/queries/{execution}/workspace?{query}"
-    token = os.environ["SEMANTICA_SA_TOKEN"]
+    token = os.environ.get("SEMANTICA_MCP_TOKEN", "")
+    legacy = os.environ.get("SEMANTICA_SA_TOKEN", "")
+    if token and legacy and token != legacy:
+        raise TokenConflict
+    token = token or legacy
     session = os.environ["SEMANTICA_MCP_SESSION_ID"]
     require(re.fullmatch(r"[A-Za-z0-9._-]+", token))
     require(re.fullmatch(r"[A-Za-z0-9_-]+", session))
+    execution, digest = receipt(args.format)
+    query = urlencode({"project_id": args.project_id, "format": args.format})
+    url = f"/api/v1/chat/queries/{execution}/workspace?{query}"
     headers = {"Authorization": "Bearer " + token, "Mcp-Session-Id": session}
     name = f"{execution}.{args.format}"
     with private_directory(args.workspace) as directory, closing(connect(args.origin)) as client:
@@ -129,7 +137,10 @@ def fetch(args):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Inject SEMANTICA_SA_TOKEN and SEMANTICA_MCP_SESSION_ID via the environment.",
+        epilog=(
+            "Inject SEMANTICA_MCP_SESSION_ID and SEMANTICA_MCP_TOKEN via the environment. "
+            "SEMANTICA_SA_TOKEN is also accepted. Nonempty tokens must match."
+        ),
     )
     parser.add_argument("--origin", required=True)
     parser.add_argument("--project-id", required=True)
@@ -138,6 +149,9 @@ def main():
     args = parser.parse_args()
     try:
         print(fetch(args))
+    except TokenConflict:
+        print("SEMANTICA_MCP_TOKEN 与 SEMANTICA_SA_TOKEN 冲突，请保留原会话令牌。", file=sys.stderr)
+        return 1
     except (OSError, ValueError, TypeError, KeyError, RecursionError, http.client.HTTPException):
         print("下载失败，请核对原会话、授权、摘要和工作目录。", file=sys.stderr)
         return 1

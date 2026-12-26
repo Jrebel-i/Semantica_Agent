@@ -42,7 +42,7 @@
   },
   {
     "name": "read_knowledge_doc",
-    "description": "读取获准的 A 区章节或 C 区命中及 references。将 source_path 原样传入 path。YAML 按稳定资产 anchor 读单项，唯一目标可省略，禁止行号。专题引用只列首章及 section_count，获准整篇引用可按需指定 p1 至 pN，单章命中仅登记本章。专题按 anchor 及章节内含首尾行号读取，省略两者仅允许整篇可见且预算足够的全文。C 区共用 32768 字符，Web 按轮、CLI 按会话累计，重新搜索不重置。",
+    "description": "将 A 区命中的 file_path 或 C 区命中及 references 的 source_path 原样传入 path。遇到 ANCHOR_REQUIRED 回原命中选择 anchor。YAML 按稳定资产 anchor 读单项，唯一目标可省略，禁止行号。专题引用只列首章及 section_count，获准整篇引用可按需指定 p1 至 pN，单章命中仅登记本章。专题按 anchor 及章节内含首尾行号读取，省略两者仅允许整篇可见且预算足够的全文。C 区共用 32768 字符，Web 按轮、CLI 按会话累计，重新搜索不重置。遇到 READ_BUDGET_EXCEEDED 停止重复全文精读，按剩余额度缩小范围。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -78,7 +78,7 @@
   },
   {
     "name": "describe_tables",
-    "description": "读取 B1 物理表精确定义与 C 区语义绑定",
+    "description": "按需先读 1–3 张核心表，核对 B1 表列、粒度、分区和同版 C 区绑定。仅按已审关联方向和完整键构造 JOIN。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -99,7 +99,7 @@
   },
   {
     "name": "lookup_dim_values",
-    "description": "维度枚举值归一化映射",
+    "description": "按授权证据核对维值。多角色歧义先澄清，再限定表列复查。无命中时换词核查，不猜编码。纯知识项目只查概念同义词，不传表列。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -127,7 +127,7 @@
   },
   {
     "name": "trace_lineage",
-    "description": "B2/B3 表级与字段级加工血缘追踪",
+    "description": "追溯 B2/B3 表或字段加工血缘，首查建议显式传 include_etl_sql=false，按需再看脱敏加工逻辑。血缘不能证明 JOIN。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -166,7 +166,7 @@
   },
   {
     "name": "sample_table_data",
-    "description": "以本人授权查看最新可核验分区，最多 15 列和 20 行",
+    "description": "以本人授权按需取样，分区表取最新可核验分区，最多 15 列和 20 行。样本不作口径、关联或知识演化证据。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -247,7 +247,7 @@
   },
   {
     "name": "validate_sql",
-    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤。valid 仅表示静态检查通过。无可信目的时返回 unknown，可澄清时另有 physical_request_id，请本人在工作台声明独立物理核查目的，再单独确认实际计划。已知业务请求不能改选",
+    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤。valid=true 仅表示静态有效。当前版本中，CLI 唯一业务指标命中尚不能独立建立本人业务目的确认，返回 unknown 且无可确认业务计划时须停止取数，禁止虚构澄清选项或改走物理核查；歧义先澄清。仅独立物理核查可按 unknown 返回的 physical_request_id 由本人声明目的，再另行确认实际 SQL 计划。重跑 validate_sql 会替换旧计划并开启新确认周期。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -270,7 +270,7 @@
   },
   {
     "name": "execute_query",
-    "description": "本人在工作台确认实际计划后，仅原会话可执行相同只读 SQL 和方言。返回 request_type、target_refs，独立物理核查另有未核验业务口径的 notice。仅声明目的不能执行",
+    "description": "静态校验和目的确认均不授权执行。本人在工作台另行确认 SQL 计划后，仅原 MCP 会话可用相同 SQL 和方言执行。返回 request_type、target_refs，独立物理核查另有未核验业务口径的 notice。同版重试复用执行号，勿重跑 validate_sql 开启新确认周期。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -298,7 +298,7 @@
   },
   {
     "name": "report_knowledge_gap",
-    "description": "证据缺失自动上报与防幻觉兜底（当前不可用）",
+    "description": "核实项目证据后仍缺少业务定义、计算规则或物理映射，或用户明确指出现有口径可能有误时，Agent 主动调用前须经用户确认并仅提交脱敏线索；工作台默认编排已自动发出 gap.reported 时不得重复提交。上报成功后本轮停止 SQL 编写；CLI 后续独立问题须新建 MCP 会话，Web 开启新轮次。检索故障、权限不足、单次空命中或可解释但不可取数时，不应直接登记缺口。",
     "inputSchema": {
       "type": "object",
       "required": [
