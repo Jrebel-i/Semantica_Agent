@@ -5,7 +5,7 @@ import pytest
 from semantica_agent.modules.builds.lexicon import terms
 
 
-@pytest.mark.parametrize("version", ["identifiers-v1", "v2"])
+@pytest.mark.parametrize("version", ["identifiers-v1", "v2", "mixed-v3"])
 def test_batch_matches_single_card_order_case_duplicates_and_overlaps(version):
     from semantica_agent.modules.builds.lexicon import compile_terms
 
@@ -58,3 +58,22 @@ def test_many_cards_share_one_dictionary_pass(count):
         tokens = by_body[chunk["text"]]
         assert f"项目{i}名称" in tokens.split()
         assert tokens == " ".join(terms("目录 doc 汇总 " + chunk["text"], words, "v2"))
+
+
+def test_mixed_v3_preserves_identifier_and_sign_boundaries():
+    from semantica_agent.modules.builds.lexicon import compile_terms
+
+    dictionary = ["GMV", "-1", "+1", "1", "ORD-2026-01", "安卓端"]
+    batch = compile_terms(dictionary, "mixed-v3")
+    for text, must_have, must_not in (
+        ("统计安卓端GMV2", {"gmv2", "安卓端"}, {"gmv"}),
+        ("统计GMV", {"gmv"}, {"gmv2"}),
+        ("状态为-1", {"-1"}, {"1", "+1"}),
+        ("状态为+1", {"+1"}, {"1", "-1"}),
+        ("状态为1", {"1"}, {"-1", "+1"}),
+        ("查询ORD-2026-01", {"ord-2026-01"}, {"2026", "01"}),
+    ):
+        tokens = set(terms(text, dictionary, "mixed-v3"))
+        assert batch(text) == terms(text, dictionary, "mixed-v3")
+        assert must_have <= tokens
+        assert not (must_not & tokens)
