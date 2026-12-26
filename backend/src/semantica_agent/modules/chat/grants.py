@@ -11,21 +11,32 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import bindparam, select
+from sqlalchemy import and_, bindparam, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import extract_bearer_token
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_USER_LITELLM_SK,
+    ResolvedCredential,
     _validate_approved_gateway,
     resolve_credential_secret,
 )
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.models import AuthSession
-from semantica_agent.modules.iam.usecases import SessionData, _as_utc, _utc_now, resolve_job_actor
+from semantica_agent.modules.iam.usecases import (
+    _SCOPED_JOB,
+    SessionData,
+    _as_utc,
+    _authorized_projects,
+    _current_user,
+    _utc_now,
+    resolve_job_actor,
+)
+from semantica_agent.modules.operations.probing import THINKING_LEVELS
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.workspace.model_pool import (
     PersonalModelPool,
@@ -133,16 +144,44 @@ _LIVE_RUN = (
 )
 
 
+# Reuse IAM's scoped role and membership projection, pinned to the initial grant owner.
+_ACTOR = _SCOPED_JOB.subquery()
+_FRAME = (
+    _LIVE_RUN.add_columns(_ACTOR, Credential)
+    .join(_ACTOR, _ACTOR.c.user_id == ChatRun.user_id)
+    .join(
+        Credential,
+        and_(
+            Credential.owner_type == "user",
+            Credential.owner_id == ChatRun.user_id,
+            Credential.purpose == PURPOSE_USER_LITELLM_SK,
+        ),
+    )
+    .options(load_only(Credential.metadata_json))
+)
+
+
 def _authorize(
-    db: Session, token: str, audience: str, project_id: str, run_id: str
+    db: Session,
+    token: str,
+    audience: str,
+    project_id: str,
+    run_id: str,
+    *,
+    frame_auth: ResolvedCredential | None = None,
 ) -> tuple[ChatRun, SessionData]:
     if not token or audience not in ("model", "mcp"):
         raise _denied()
     # Producers take the run lock separately, before this fresh authorization snapshot.
-    row = db.execute(_LIVE_RUN, dict(rid=run_id, pid=project_id)).one_or_none()
+    params = dict(rid=run_id, pid=project_id)
+    query = _LIVE_RUN
+    if frame_auth is not None:
+        params["uid"] = frame_auth.owner_id
+        query = _FRAME
+    row = db.execute(query, params).one_or_none()
     if row is None:
         raise _denied()
-    run, login_expires, lifecycle, thinking = row
+    run, login_expires, lifecycle, thinking = row[:4]
     expected = run.model_hash if audience == "model" else run.mcp_hash
     if not secrets.compare_digest(expected, _digest(run, token, audience)):
         raise _denied()
@@ -156,18 +195,33 @@ def _authorize(
         or (audience == "model" and not run.search_done)
     ):
         raise _denied()
-    actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id, project_id=project_id)
+    if frame_auth is None:
+        actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id, project_id=project_id)
+    else:
+        user = _current_user(row)
+        actor = SessionData(
+            session_id=run_id,
+            expires_at_utc="",
+            user=user,
+            authorized_projects=_authorized_projects(user, (row,)),
+        )
     require_permission(actor, "ask:chat", project_id=project_id)
     if run.is_evaluation:
         require_permission(actor, "eval:manage", project_id=project_id)
         require_permission(actor, "personal:workspace")
-        credential = _credential(db, run.user_id)
+        credential = row.Credential if frame_auth is not None else _credential(db, run.user_id)
         if not credential or _binding_ref(credential) != (run.context_manifest or {}).get(
             "binding"
         ):
             raise _denied()
     if (run.context_manifest or {}).get("skills"):
         require_permission(actor, "personal:workspace")
+    if frame_auth is not None:
+        require_permission(actor, "personal:workspace")
+        if row.Credential.credential_id != frame_auth.credential_id or _binding_ref(
+            row.Credential
+        ) != frame_auth.metadata.get("binding_ref", frame_auth.credential_id):
+            raise _denied()
     return run, actor
 
 
@@ -314,7 +368,7 @@ def _chunks(connection, response, key, expires_at, recheck):
     yield 'data: {"error":{"message":"Model stream interrupted"}}\n\n'
 
 
-def _stream(base_url, key, body, expires_at, recheck):
+def _stream(base_url, key, body, expires_at, recheck, *, timeout):
     url = urlsplit(base_url)
     if (
         url.scheme not in ("http", "https")
@@ -325,7 +379,7 @@ def _stream(base_url, key, body, expires_at, recheck):
     ):
         raise _denied()
     transport = HTTPSConnection if url.scheme == "https" else HTTPConnection
-    connection = transport(url.hostname, url.port, timeout=30)
+    connection = transport(url.hostname, url.port, timeout=timeout)
     encoded = json.dumps(body).encode()
     recheck()
     try:
@@ -381,18 +435,17 @@ def completions(request: Request, project_id: str, run_id: str, payload: Complet
 
     def recheck():
         with factory() as db:
-            _, current = _authorize(db, token, "model", project_id, run_id)
-            require_permission(current, "personal:workspace")
-            row = _credential(db, run.user_id)
-            if (
-                not row
-                or row.credential_id != auth.credential_id
-                or _binding_ref(row) != auth.metadata.get("binding_ref", auth.credential_id)
-            ):
-                raise _denied()
+            _authorize(db, token, "model", project_id, run_id, frame_auth=auth)
 
     body = payload.model_dump(exclude_none=True)
     body["stream_options"] = {"include_usage": True}
-    if run.thinking_level:
+    if run.thinking_level in THINKING_LEVELS and run.thinking_level != "off":
         body["reasoning_effort"] = run.thinking_level
-    return _stream(url, auth.secret, body, _as_utc(run.expires_at), recheck)
+    return _stream(
+        url,
+        auth.secret,
+        body,
+        _as_utc(run.expires_at),
+        recheck,
+        timeout=state.settings.chat_model_timeout_seconds,
+    )

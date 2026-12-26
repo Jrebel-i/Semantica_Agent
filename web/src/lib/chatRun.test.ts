@@ -40,6 +40,33 @@ it('removes previously validated SQL on a reported gap and ignores any later SQL
 
 const option=(key:string)=>({key,title:key,description:'用途',evidence_ref:'metric:'+key});
 const options=['a','b','c','d','e'].map(option);
+it('retains different topic paragraphs and their line ranges within one result',()=>{
+  const p1={...source,zone:'C',ref:'knowledge:sales__orders',anchor:'p1',start_line:3,end_line:4};
+  const p2={...p1,id:'p2',anchor:'p2',excerpt:'第二段',start_line:7,end_line:9};
+  const turn=append(ready,'s1',{event:'tool.result',data:{...data,seq:2,call_id:'search',
+    citations:[p1,p2,{...p1,id:'duplicate'},source,{...source,anchor:null}]}});
+  expect(turn.citations).toEqual([p1,p2,source]);
+  expect(turn.hiddenCitations).toBeFalsy();
+});
+
+it('keeps the first exact zone, reference and paragraph across resumed search results',()=>{
+  const otherZone={...source,zone:'C',id:'c'};
+  const otherRef={...source,ref:'policy.md#L16',id:'next'};
+  const hit=(seq:number,citations:unknown[])=>({event:'tool.result',data:{...data,seq,call_id:String(seq),citations}});
+  const p1={...otherZone,ref:'knowledge:sales__orders',anchor:'p1',start_line:2,end_line:3};
+  const p2={...p1,id:'p2',anchor:'p2',excerpt:'异常处理',start_line:6,end_line:8};
+  const first=append(ready,'s1',hit(2,[source,otherZone,p1]));
+  const paused=append(first,'s1',{event:'hitl.clarification',data:{...data,seq:3,question:'口径',clarification_id:'c',revision:0,options}});
+  const plan=append(paused,'s1',{event:'plan.proposed',data:{...data,seq:4,clarification_id:'c',revision:1,
+    selected_option_key:'a',summary:'方案',can_generate_sql:true}});
+  const resumed=append(plan,'s1',{event:'clarification.resumed',data:{...data,seq:5,clarification_id:'c',revision:1}});
+  const frame=hit(6,[{...source,id:'repeat'},p2,{...p1,id:'replay'},otherRef,otherRef]);
+  const result=append(resumed,'s1',frame);
+  expect(result.citations).toEqual([source,otherZone,p1,p2,otherRef]);
+  expect(result.hiddenCitations).toBeFalsy();
+  expect(append(result,'s1',frame)).toBe(result);
+});
+
 const clarify=(items:unknown[])=>append(ready,'s1',{event:'hitl.clarification',data:{
   ...data,seq:2,question:'选择口径',clarification_id:'c',revision:0,options:items,
 }});

@@ -12,6 +12,12 @@ import pyarrow.parquet as pq
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from sqlalchemy import select
+from test_chat_sandbox import pod as pod
+from test_chat_sessions import data as response_data
+from test_query_execution import card as card
+from test_query_execution import warehouse as warehouse
+from test_query_worker import confirmed as confirmed
 
 from semantica_agent.modules.chat.analyze_result import analyze
 
@@ -166,6 +172,88 @@ def test_numeric_text_requires_the_whole_column_and_preserves_codes(tmp_path):
     ]
     for item in others:
         assert all(item[key] is None for key in ("sum", "min", "max", "mean"))
+
+
+def test_streamed_double_reaches_analysis_without_retyping_order_codes(confirmed, pod, tmp_path):
+    from semantica_agent.modules.query.execution import Execution
+    from semantica_agent.modules.warehouse.gateway import PollQueryResult, SubmitQueryResult
+
+    client, gateway, factory, run = confirmed
+    gateway.submit_personal_query = lambda **_: SubmitQueryResult(query_key="saved")
+    gateway.poll_query_result = lambda **_: PollQueryResult(
+        True, 1, ["name", "amount"], [], 2, column_types=["STRING", "DOUBLE"]
+    )
+
+    def download(*, sink, **kwargs):
+        sink.write(b"name,amount\n1E3,1e-8\n2E4,3e-8\n")
+        sink.seek(0)
+
+    gateway.stream_personal_csv = download
+    assert run() == "succeeded"
+    with factory() as db:
+        row = db.scalars(select(Execution)).one()
+        assert row.result_manifest["numeric_text"] == ["amount"]
+        key = row.query_exec_id
+
+    def analyse(name, header, stream):
+        return analyze(
+            io.BytesIO(json.dumps(header).encode() + b"\n" + stream.read()), tmp_path / "results"
+        )
+
+    runtime, _ = pod
+    client.app.state.chat_sandbox = runtime
+    runtime.analysis_pipe = analyse
+    result = response_data(client.post(f"/api/v1/chat/queries/{key}/analyze?project_id=proj_dw"))
+    assert result["status"] == "completed"
+    code, amount = result["columns"]
+    assert code["sum"] is None
+    assert amount["sum"] == "0.00000004"
+    assert amount["mean"] == "0.00000002"
+
+
+@pytest.mark.parametrize(
+    "names", [[], ["value", "value"], ["missing"], ["id"], [True], "value", None]
+)
+def test_invalid_numeric_text_declaration_is_rejected(tmp_path, names):
+    body = parquet(pa.table({"value": ["1E3"], "id": [1]}))
+    with pytest.raises(ValueError):
+        analyze(message(body, 1, numeric_text=names), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_scientific_notation_requires_numeric_type_and_bounded_expansion(tmp_path):
+    def numeric(name):
+        return pa.field(name, pa.string(), metadata={b"column_type": b"DOUBLE"})
+
+    schema = pa.schema(
+        [
+            numeric("amount"),
+            pa.field("float", pa.float64()),
+            pa.field("code", pa.string()),
+            numeric("bad"),
+            numeric("huge"),
+            numeric("wide"),
+            numeric("tiny"),
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [
+            ["1.25e+4", "-3.5E-2"],
+            [1.25e4, -0.035],
+            ["12E34", "1.25e+4"],
+            ["1", "2e-"],
+            ["1e999999999", "2"],
+            ["12e76", "0"],
+            ["1e-77", "1"],
+        ],
+        schema=schema,
+    )
+    amount, floating, *rejected = analyze(message(parquet(table), 2), tmp_path)["columns"]
+    for column in (amount, floating):
+        assert column["sum"] == "12499.965"
+        assert column["min"] == "-0.035" and column["max"] == "12500"
+        assert column["mean"] == "6249.9825"
+    assert all(column["sum"] is None for column in rejected)
 
 
 def test_zero_rows_retain_order_and_null_stats(tmp_path):

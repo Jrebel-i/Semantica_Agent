@@ -99,7 +99,15 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
       if (Array.isArray(data.citations)) {
         const visible = data.citations.filter(c=>isCitation(c,turn.release));
         next.hiddenCitations ||= visible.length!==data.citations.length || data.citations_hidden===true;
-        next.citations = turn.citations.concat(visible);
+        const key = (c:Citation) => JSON.stringify([c.zone, c.ref, c.anchor || '']);
+        const seen = new Set(turn.citations.map(key));
+        next.citations = [...turn.citations];
+        for (const citation of visible) {
+          const id = key(citation);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          next.citations.push(citation);
+        }
       }
     }
     next.tools = new Map(turn.tools).set(call_id,tool);

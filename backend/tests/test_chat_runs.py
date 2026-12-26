@@ -63,6 +63,145 @@ def events(response):
     ]
 
 
+def test_idle_ping_is_not_journaled_and_terminal_frame_stops_heartbeats(chat):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_chat_grants import start
+
+    from semantica_agent.modules.chat import journal
+    from semantica_agent.modules.chat.models import ChatRun
+
+    factory, _, _ = start(chat)
+    with factory() as db:
+        sid = db.get(ChatRun, "r1").session_id
+    request = SimpleNamespace(
+        app=chat[0].app,
+        state=SimpleNamespace(observation=SimpleNamespace(failed=False)),
+        is_disconnected=AsyncMock(side_effect=[False, False, True]),
+    )
+    response = journal.subscribe(
+        request,
+        sid,
+        "r1",
+        "kb_gamma",
+        0,
+        lambda *_: None,
+        heartbeat_seconds=0,
+    )
+
+    async def consume():
+        stream = response.body_iterator
+        assert await anext(stream) == ": ping\n\n"
+        with factory.begin() as db:
+            run = journal.find(db, sid, "r1", lock=True)
+            assert run.seq == 0 and run.active_slot == sid
+            assert journal.stored_events(db, run) == []
+            journal.append(db, run, "run.completed")
+        terminal = await anext(stream)
+        assert terminal.startswith("event: run.completed\n")
+        assert json.loads(terminal.split("data: ")[1])["seq"] == 1
+        assert await anext(stream, None) is None
+
+    asyncio.run(consume())
+    with factory() as db:
+        run = db.get(ChatRun, "r1")
+        assert run.active_slot is None and run.seq == 1
+        assert [frame.event for frame in journal.stored_events(db, run)] == ["run.completed"]
+
+
+def test_idle_ping_honors_15s_threshold_and_resets_after_event(chat, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_chat_grants import start
+
+    from semantica_agent.modules.chat import journal
+    from semantica_agent.modules.chat.models import ChatRun
+
+    factory, _, _ = start(chat)
+    with factory() as db:
+        sid = db.get(ChatRun, "r1").session_id
+    now = [0.0]
+    monkeypatch.setattr(journal, "monotonic", lambda: now[0])
+
+    polls = [0]
+
+    async def fast_sleep(_):
+        polls[0] += 1
+        if polls[0] == 1:
+            now[0] = 10.0  # < 15s: must NOT ping
+        elif polls[0] == 2:
+            now[0] = 15.0  # == 15s: MUST ping
+        elif polls[0] == 3:
+            now[0] = 20.0  # Emit real event -> resets last_sent to 20.0
+            with factory.begin() as db:
+                run = journal.find(db, sid, "r1", lock=True)
+                journal.append(db, run, "message.delta", delta="hi")
+        elif polls[0] == 4:
+            now[0] = 30.0  # 10s since event (< 15s): must NOT ping
+        elif polls[0] == 5:
+            now[0] = 35.0  # 15s since event: MUST ping again
+        else:
+            with factory.begin() as db:
+                run = journal.find(db, sid, "r1", lock=True)
+                journal.append(db, run, "run.completed")
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    request = SimpleNamespace(
+        app=chat[0].app,
+        state=SimpleNamespace(observation=SimpleNamespace(failed=False)),
+        is_disconnected=AsyncMock(return_value=False),
+    )
+    response = journal.subscribe(request, sid, "r1", "kb_gamma", 0, lambda *_: None)
+
+    async def collect():
+        return [(now[0], chunk) async for chunk in response.body_iterator]
+
+    seen = asyncio.run(collect())
+    chunks = [chunk for _, chunk in seen]
+    assert chunks[0] == ": ping\n\n"
+    assert chunks[1].startswith("event: message.delta\n")
+    assert chunks[2] == ": ping\n\n"
+    assert chunks[3].startswith("event: run.completed\n")
+    assert len(chunks) == 4
+    assert [t for t, chunk in seen if chunk == ": ping\n\n"] == [15.0, 35.0]
+
+
+def test_expiry_rechecks_terminal_commit_between_poll_and_lock(chat, monkeypatch):
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from test_chat_grants import start
+
+    from semantica_agent.modules.chat import journal
+    from semantica_agent.modules.chat.models import ChatRun
+
+    factory, _, _ = start(chat)
+    with factory() as db:
+        sid = db.get(ChatRun, "r1").session_id
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+
+    def finish_before_expiry_check():
+        monkeypatch.setattr(journal, "_utc_now", lambda: deadline)
+        with factory.begin() as writer:
+            journal.append(writer, journal.find(writer, sid, "r1", lock=True), "run.completed")
+        return deadline
+
+    monkeypatch.setattr(journal, "_utc_now", finish_before_expiry_check)
+    request = SimpleNamespace(app=chat[0].app, state=SimpleNamespace())
+    response = journal.subscribe(request, sid, "r1", "kb_gamma", 0, lambda *_: None)
+
+    async def consume():
+        return [frame async for frame in response.body_iterator]
+
+    frames = asyncio.run(consume())
+    assert len(frames) == 1 and frames[0].startswith("event: run.completed\n")
+
+
 def test_persist_before_push_and_replay_only_new_frames(chat):
     client, pi, path = setup(chat)
     response = client.post(path + "/messages", json=BODY)
