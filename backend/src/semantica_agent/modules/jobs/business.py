@@ -1,7 +1,7 @@
 """Adapters for outbox records created by business use cases."""
 
 from pydantic import ValidationError
-from sqlalchemy import Engine
+from sqlalchemy import Engine, update
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -24,9 +24,14 @@ from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, _safe_json_loads
 from semantica_agent.modules.operations.models import PlatformModelConfig
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.models import ZoneCCommitRun
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
+    CommitFence,
+    _resolve_git_adapter,
     commit_approved_revision,
+    verified_empty_repository,
 )
 
 
@@ -72,7 +77,8 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
             return bool(build and build.project_id == row.project_id and not build.release_id)
         if row.kind == "zone_c_commit":
             proposal_id = payload.get("proposal_id")
-            if not isinstance(proposal_id, str) or type(payload.get("revision")) is not int:
+            revision = payload.get("revision")
+            if not isinstance(proposal_id, str) or type(revision) is not int or revision <= 0:
                 return False
             proposal = session.get(DistillationProposal, proposal_id)
             return (
@@ -82,6 +88,8 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
                 and proposal.approved_by_user_id == row.user_id
                 and proposal.approved_revision == payload.get("revision")
                 and proposal.status == "approved"
+                and getattr(proposal, "commit_status", None) != "needs_reconcile"
+                and getattr(row, "state", None) != "needs_reconcile"
             )
         task_id = payload.get("task_id")
         if not isinstance(task_id, str):
@@ -122,6 +130,41 @@ def _migration_outcome(task: ZoneAMigrationTask | ZoneAMigrationTaskItem) -> Job
         status="succeeded",
         result={"task_id": task.task_id, "status": task.status},
     )
+
+
+def sync_commit_failure(session, job, state, code, message, now):
+    """Called only after winning the job CAS, in the same transaction."""
+    for model, values in (
+        (ZoneCCommitRun, dict(status=state, error_code=code, error_message=message)),
+        (
+            DistillationProposal,
+            dict(commit_status=state, commit_error_code=code, commit_error_message=message),
+        ),
+    ):
+        session.execute(
+            update(model)
+            .where(model.project_id == job.project_id, model.commit_job_id == job.job_id)
+            .values(updated_at=now, **values)
+        )
+
+
+def _clean_head(engine, settings, job):
+    """A previous attempt may have switched the ref before this worker even started."""
+    factory = create_session_factory(engine)
+    try:
+        with factory() as db:
+            project = db.get(Project, job.project_id)
+            repo = _resolve_git_adapter(
+                engine, project, zone_c_git_root=settings.resolved_zone_c_git_root
+            )
+        with repo.project_lock(), factory() as db:
+            expected = db.get(Project, job.project_id).git_head
+            head = repo.get_head_sha()
+            if head:
+                return head == expected
+            return not expected and verified_empty_repository(repo)
+    except Exception:
+        return False
 
 
 def execute(
@@ -198,6 +241,14 @@ def execute(
             actor=actor,
             request_id=job.job_id,
             zone_c_git_root=settings.resolved_zone_c_git_root,
+            fence=CommitFence(
+                job.job_id,
+                job.attempt,
+                job.lease_token,
+                job.project_id,
+                job.input_version,
+                heartbeat_failed=job.heartbeat_failed,
+            ),
         )
         return JobExecutionOutcome(
             status="succeeded",
@@ -207,9 +258,22 @@ def execute(
             },
         )
     except AppError as exc:
+        if (
+            job.kind == "zone_c_commit"
+            and exc.code != "COMMIT_LEASE_LOST"
+            and (
+                exc.code in ("COMMIT_HEAD_UNKNOWN", "COMMIT_OUTCOME_UNKNOWN")
+                or not _clean_head(engine, settings, job)
+            )
+        ):
+            return JobExecutionOutcome(status="unknown_external", error_code=exc.code)
         return JobExecutionOutcome(
             status="failed",
             error_code=exc.code,
             error_message="Business job execution failed",
             retryable=exc.status_code == 503,
         )
+    except Exception:
+        if job.kind != "zone_c_commit":
+            raise
+        return JobExecutionOutcome(status="unknown_external", error_code="COMMIT_OUTCOME_UNKNOWN")

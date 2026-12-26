@@ -216,6 +216,111 @@ def test_bulk_recovery_rechecks_each_expired_generation_after_dispatch(
 
 
 @pytest.mark.skipif(not os.getenv("SEMANTICA_TEST_PG_BIN"), reason="requires isolated PostgreSQL")
+def test_interleaved_session_outboxes_are_independent(pg, monkeypatch):
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.jobs import business
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.jobs.usecases import submit_job_in_session
+
+    monkeypatch.setattr(business, "ready", lambda *_: True)
+    factory = create_session_factory(pg[0].app.state.engine)
+    first, second = [], []
+    with (
+        factory(info={"outbox_dispatcher": first.append}) as a,
+        factory(info={"outbox_dispatcher": second.append}) as b,
+    ):
+        with a.begin_nested():
+            lost = submit_job_in_session(
+                a, SubmitJobInput(kind="feedback.draft", dedupe_key="lost")
+            )
+            kept = submit_job_in_session(
+                b, SubmitJobInput(kind="feedback.draft", dedupe_key="kept")
+            )
+            b.commit()
+            assert not first and second == [kept.job_id]
+        a.rollback()
+        assert a.get(BackgroundJob, lost.job_id) is None
+        assert b.get(BackgroundJob, kept.job_id).state == "queued"
+        assert not first and second == [kept.job_id]
+
+
+@pytest.mark.skipif(not os.getenv("SEMANTICA_TEST_PG_BIN"), reason="requires isolated PostgreSQL")
+def test_slow_git_tree_allows_heartbeat_and_commits_past_first_deadline(pg, monkeypatch):
+    from threading import Event
+
+    from native_air import ONTOLOGY, air_docs, reviewed
+    from test_project_pg import BASE, PAYLOAD
+
+    from semantica_agent.modules.jobs import usecases as jobs
+    from semantica_agent.modules.semantics.git_repo import ZoneCGitAdapter
+
+    client = pg[0]
+    state = client.app.state
+    project = "slow_commit"
+    client.post(BASE, json=dict(PAYLOAD, id=project)).raise_for_status()
+    text = air_docs()[ONTOLOGY]
+    reviewed(client, project, {ONTOLOGY: text})
+    review = f"/api/v1/distillation/{project}"
+    draft = client.post(
+        review + "/proposals",
+        json={
+            "title": "slow commit",
+            "files": [
+                dict(
+                    file_path=ONTOLOGY,
+                    operation="update",
+                    yaml_content=text.replace("出票承运人", "出票方航司"),
+                )
+            ],
+        },
+    )
+    draft.raise_for_status()
+    proposal = draft.json()["data"]
+    approved = client.post(
+        f"{review}/items/{proposal['proposal_id']}/decide",
+        json=dict(
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=proposal["manifest_sha256"],
+        ),
+    )
+    approved.raise_for_status()
+    jid = approved.json()["data"]["commit_job_id"]
+    building, renewed = Event(), Event()
+    original_git = ZoneCGitAdapter._run_git
+    original_renew = jobs.renew_job_lease
+    clock = datetime.now(UTC)
+    start = clock
+
+    def renew(*args, **kwargs):
+        if not building.is_set():
+            return original_renew(*args, **kwargs)
+        ok = original_renew(*args, **kwargs)
+        if ok:
+            renewed.set()
+        return ok
+
+    def slow_tree(self, args, **kwargs):
+        nonlocal clock
+        if args[0] == "write-tree":
+            clock = start + timedelta(seconds=2)
+            building.set()
+            if not renewed.wait(6):
+                raise TimeoutError("heartbeat blocked by Git worker")
+            clock = start + timedelta(seconds=4)
+        return original_git(self, args, **kwargs)
+
+    monkeypatch.setattr(jobs, "renew_job_lease", renew)
+    monkeypatch.setattr(jobs, "_utc_now", lambda now=None: now or clock)
+    monkeypatch.setattr(ZoneCGitAdapter, "_run_git", slow_tree)
+    result = run_claimed_job(
+        state.engine, jid, settings=state.settings, lease_seconds=3, now_fn=lambda: clock
+    )
+    assert building.is_set() and renewed.is_set()
+    assert result == "succeeded" and clock > start + timedelta(seconds=3)
+
+
+@pytest.mark.skipif(not os.getenv("SEMANTICA_TEST_PG_BIN"), reason="requires isolated PostgreSQL")
 def test_two_scanners_only_report_expired_generations_they_won(pg):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier

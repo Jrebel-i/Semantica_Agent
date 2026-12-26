@@ -16,7 +16,7 @@ def dispatch(engine: Engine, settings: Settings):
     from semantica_agent.modules.query.result_export import expire
 
     expire(engine, settings)
-    drain(engine, settings)
+    drain(engine.execution_options(outbox_draining=True), settings)
     return scan_and_recover_jobs(
         engine,
         lambda jid: dispatch_job_via_celery(settings, jid),
@@ -31,6 +31,7 @@ def dispatch(engine: Engine, settings: Settings):
                 "query.execute",
                 "feedback.draft",
                 "distillation.regenerate",
+                "zone_a.migrate",
                 "zone_c_commit",
             )
         ),

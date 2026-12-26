@@ -316,6 +316,36 @@ def test_active_dedupe_key_conflict_and_reuse_after_completion(
         engine.dispose()
 
 
+def test_system_dispatch_modes_own_delivery(migrated_settings_factory, monkeypatch):
+    from semantica_agent.modules.jobs import dispatch, router
+
+    settings, _ = migrated_settings_factory()
+    admin, _, _ = _setup_admin_and_member(settings)
+    settings = settings.model_copy(update={"app_env": "development"})
+    sent = []
+    monkeypatch.setattr(dispatch, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        dispatch, "_schedule", lambda engine, cfg, items: sent.extend(jid for jid, _ in items)
+    )
+    monkeypatch.setattr(router, "dispatch_job_via_celery", lambda cfg, jid: sent.append(jid))
+    with TestClient(create_app(settings), headers=admin) as client:
+        for mode, expected in [
+            ("deferred_outbox", "pending_dispatch"),
+            ("inline_smoke", "succeeded"),
+            ("broker", "queued"),
+        ]:
+            result = client.post(
+                "/api/v1/system/jobs",
+                json=dict(
+                    project_id="air-dw", kind="system.noop", dedupe_key=mode, dispatch_mode=mode
+                ),
+            )
+            assert result.status_code == 201, result.text
+            job = result.json()["data"]
+            assert job["state"] == expected
+            assert sent == ([job["job_id"]] if mode == "broker" else [])
+
+
 def test_jobs_rest_api_pagination_lookup_and_project_isolation(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
@@ -597,6 +627,10 @@ def test_celery_commits_approved_revision_and_defers_build(
         detail = client.get(f"{jobs}/{job_id}", headers=headers).json()["data"]
         assert detail["result"]["commit_sha"]
         build = detail["result"]["build_job_id"]
+        delivery = client.get(url + f"/items/{prop['proposal_id']}", headers=headers).json()[
+            "data"
+        ]["delivery"]
+        assert delivery["waiting_reason"] == "initial_full_build_required"
         assert worker.run(build) == "not_claimed"
         assert (
             client.get(f"{jobs}/{build}", headers=headers).json()["data"]["state"]

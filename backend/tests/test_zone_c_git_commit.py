@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from itertools import permutations
 from pathlib import Path
@@ -19,6 +20,7 @@ from identity_helpers import create_project as _create_project
 from identity_helpers import seed_user_headers as _seed_user_headers
 from native_air import MAPPING, MODEL, ONTOLOGY, reviewed
 from native_air import air_docs as _air_docs
+from sqlalchemy import event, select
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
@@ -30,13 +32,17 @@ from semantica_agent.modules.distillation.models import (
     DistillationProposal,
     DistillationRevision,
 )
+from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import (
     resolve_authenticated_session,
 )
+from semantica_agent.modules.jobs import business
+from semantica_agent.modules.jobs import usecases as jobs
 from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import claim_job, run_claimed_job, scan_and_recover_jobs
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.git_repo import ZoneCGitAdapter, resolve_project_git_repo
-from semantica_agent.modules.semantics.models import ZoneCCommitRun, ZoneCFile
+from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCCommitRun, ZoneCFile
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
     commit_approved_revision,
@@ -477,6 +483,393 @@ def _approve_manual(client: TestClient, draft: dict) -> dict:
     }
 
 
+def _worker_target(manual_revision):
+    client, settings, draft = manual_revision
+    _approve_manual(client, draft)
+    detail = client.get(f"{ITEMS}/{draft['proposal_id']}").json()["data"]
+    return client.app.state.engine, settings, detail["commit_job_id"]
+
+
+def test_delivery_tracks_own_commit_and_superseded_head(manual_revision):
+    from test_native_adp import member
+
+    client, settings, draft = manual_revision
+    engine, _, jid = _worker_target(manual_revision)
+    factory = create_session_factory(engine)
+    other = _independent_draft(client)
+    viewer = member((client, settings, factory, None), "review_only", "distill:manage", "proj_air")
+    assert _delivery(client, draft)["waiting_reason"] == "dispatch_pending"
+    for state, reason in [
+        ("queued", "commit_queued"),
+        ("running", "commit_queued"),
+        ("needs_reconcile", "commit_reconcile_required"),
+    ]:
+        with factory.begin() as db:
+            db.get(BackgroundJob, jid).state = state
+            if state == "needs_reconcile":
+                db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one().status = state
+        assert _delivery(client, draft)["waiting_reason"] == reason
+    assert "reconcile_commit" in _delivery(client, draft)["available_actions"]
+    assert "reconcile_commit" not in _delivery(client, draft, headers=viewer)["available_actions"]
+    blocked = _delivery(client, other)
+    assert blocked["waiting_reason"] == "commit_reconcile_required"
+    assert "reconcile_commit" not in blocked["available_actions"]
+    with factory.begin() as db:
+        db.get(BackgroundJob, jid).state = "queued"
+        db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one().status = "queued"
+    assert run_claimed_job(engine, jid, settings=settings) == "succeeded"
+    assert "start_full_build" in _delivery(client, draft)["available_actions"]
+    assert "start_full_build" not in _delivery(client, draft, headers=viewer)["available_actions"]
+    payload = _approve_manual(client, other)
+    assert client.put(f"{ZONE}/files", json=payload).status_code == 200
+    assert _delivery(client, other)["waiting_reason"] == "initial_full_build_required"
+    old = _delivery(client, draft)
+    assert old["waiting_reason"] == "event_superseded" and "refresh" not in old["available_actions"]
+
+
+def test_stale_commit_cannot_write_or_clear_successor(manual_revision):
+    engine, settings, jid = _worker_target(manual_revision)
+    repo = _manual_repo(settings)
+    parent = repo.get_head_sha()
+    first = claim_job(engine, jid, lease_seconds=0)
+    second = claim_job(engine, jid)
+    outcome = business.execute(engine, settings, first, None)
+    assert repo.get_head_sha() == parent
+    assert outcome.error_code == "COMMIT_LEASE_LOST"
+    with create_session_factory(engine)() as db:
+        assert db.get(BackgroundJob, jid).lease_token == second.lease_token
+
+
+@pytest.mark.parametrize("status", [403, 409, 503])
+def test_commit_terminal_failure(manual_revision, monkeypatch, status):
+    engine, settings, jid = _worker_target(manual_revision)
+
+    def reject(*args, **kwargs):
+        raise AppError(status_code=status, code="COMMIT_REJECTED", message="blocked")
+
+    monkeypatch.setattr(business, "commit_approved_revision", reject)
+    for attempt in range(1, 4 if status == 503 else 2):
+        assert run_claimed_job(engine, jid, settings=settings) == "failed"
+        with create_session_factory(engine)() as db:
+            run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+            job = db.get(BackgroundJob, jid)
+            proposal = db.get(DistillationProposal, run.proposal_id)
+            assert proposal.commit_status == run.status
+            assert proposal.commit_error_code == run.error_code
+            if status == 503 and attempt < 3:
+                assert (run.status, job.state) == ("queued", "pending_dispatch")
+            else:
+                assert run.status == job.state == "failed"
+                assert run.error_code == job.error_code == "COMMIT_REJECTED"
+    client, _, draft = manual_revision
+    assert _delivery(client, draft)["waiting_reason"] == "commit_failed"
+
+
+def _delivery(client, draft, **kwargs):
+    response = client.get(f"{ITEMS}/{draft['proposal_id']}", **kwargs)
+    assert response.status_code == 200, response.text
+    return response.json()["data"]["delivery"]
+
+
+def _ledger(engine):
+    with engine.connect() as db:
+        return {
+            model.__tablename__: db.execute(
+                select(model.__table__).order_by(*model.__table__.primary_key)
+            ).all()
+            for model in (
+                DistillationProposal,
+                DistillationDecision,
+                ZoneCCommitRun,
+                BackgroundJob,
+                Project,
+                ZoneCCommit,
+                ZoneCFile,
+                AuthAuditLog,
+            )
+        }
+
+
+def _advance_head(settings):
+    return _manual_repo(settings).commit_files_atomically(
+        files=[("ontology/air.ontology.yaml", "# drift\n" + _air_docs()[ONTOLOGY])],
+        commit_message="Independent change",
+        trailers={},
+    )[0]
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+@pytest.mark.parametrize("path", ["success", "conflict", "failure", "unknown"])
+def test_commit_final_deadline_rolls_back_entire_ledger(manual_revision, monkeypatch, path, offset):
+    engine, settings, jid = _worker_target(manual_revision)
+    client, _, draft = manual_revision
+    if path == "conflict":
+        _advance_head(settings)
+    if path in ("failure", "unknown"):
+
+        def reject(*args, **kwargs):
+            if path == "unknown":
+                raise RuntimeError("interrupted")
+            raise AppError.forbidden("DENIED", "blocked")
+
+        monkeypatch.setattr(business, "commit_approved_revision", reject)
+
+    # Move the clock after the terminal UPDATE, while the transaction still owns the row.
+    start = datetime.now(UTC)
+    deadline = start + timedelta(seconds=30)
+    clock = start
+    snapshots = []
+    original_claim = jobs.claim_job
+
+    def capture(*args, **kwargs):
+        claim = original_claim(*args, **kwargs)
+        snapshots.append(_ledger(engine))
+        return claim
+
+    def advance(conn, cursor, statement, params, context, many):
+        nonlocal clock
+        if snapshots and statement.startswith("UPDATE background_jobs SET"):
+            clock = deadline + timedelta(microseconds=offset)
+
+    monkeypatch.setattr(jobs, "claim_job", capture)
+    monkeypatch.setattr(
+        jobs, "_utc_now", lambda now=None: now.replace(tzinfo=UTC) if now else clock
+    )
+    event.listen(engine, "after_cursor_execute", advance)
+    try:
+        result = run_claimed_job(engine, jid, settings=settings, now_fn=lambda: clock)
+    finally:
+        event.remove(engine, "after_cursor_execute", advance)
+    assert clock == deadline + timedelta(microseconds=offset)
+    if offset >= 0:
+        assert result == "stale_lease_rejected"
+        assert _ledger(engine) == snapshots[0]
+        return
+    expected = {
+        "success": ("succeeded", "committed"),
+        "conflict": ("failed", "conflict"),
+        "failure": ("failed", "failed"),
+        "unknown": ("needs_reconcile", "needs_reconcile"),
+    }
+    state, status = expected[path]
+    assert result == state
+    with create_session_factory(engine)() as db:
+        job = db.get(BackgroundJob, jid)
+        proposal = db.get(DistillationProposal, draft["proposal_id"])
+        run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+        assert job.state == state and proposal.commit_status == run.status == status
+        assert job.error_code == proposal.commit_error_code == run.error_code
+        if path == "conflict":
+            assert job.error_code == "BASE_COMMIT_STALE" and proposal.status == "pending_review"
+            assert not proposal.approved_revision and not run.build_job_id
+        if path == "success":
+            assert db.get(BackgroundJob, run.build_job_id).kind == "s07_build"
+            assert _manual_repo(settings).get_head_sha() == run.commit_sha
+
+
+@pytest.mark.parametrize("failed_at", ["commit-tree", "update-ref"])
+@pytest.mark.parametrize("error", [True, False])
+def test_heartbeat_failure_stops_live_commit(manual_revision, monkeypatch, failed_at, error):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    engine, settings, jid = _worker_target(manual_revision)
+    repo = _manual_repo(settings)
+    parent = repo.get_head_sha()
+    clock = datetime.now(UTC)
+    reached = threading.Event()
+    finished = threading.Event()
+    heartbeat = []
+    observed = []
+    original = ZoneCGitAdapter._run_git
+    execute = business.execute
+
+    def fail_renew(*args, **kwargs):
+        if not reached.is_set():
+            return True
+        heartbeat.append(threading.current_thread())
+        finished.set()
+        if error:
+            raise SQLAlchemyError("renewal unavailable")
+        return False
+
+    def intercept(self, args, **kwargs):
+        result = original(self, args, **kwargs)
+        if args[0] == failed_at:
+            reached.set()
+            assert finished.wait(5)
+            heartbeat[0].join(timeout=5)
+        return result
+
+    def record(*args, **kwargs):
+        outcome = execute(*args, **kwargs)
+        observed.append(outcome.error_code)
+        return outcome
+
+    monkeypatch.setattr(jobs, "renew_job_lease", fail_renew)
+    monkeypatch.setattr(jobs, "_utc_now", lambda now=None: now or clock)
+    monkeypatch.setattr(business, "execute", record)
+    monkeypatch.setattr(ZoneCGitAdapter, "_run_git", intercept)
+    result = run_claimed_job(engine, jid, settings=settings, lease_seconds=3, now_fn=lambda: clock)
+    assert heartbeat and not heartbeat[0].is_alive()
+    assert observed == ["COMMIT_LEASE_LOST"] and result == "stale_lease_rejected"
+    assert (repo.get_head_sha() == parent) == (failed_at == "commit-tree")
+    with create_session_factory(engine)() as db:
+        job = db.get(BackgroundJob, jid)
+        assert job.state == "running" and job.lease_until.replace(tzinfo=UTC) > clock
+        assert db.get(Project, "proj_air").git_head == parent
+        run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+        assert run.status == "queued" and not run.build_job_id
+
+
+@pytest.mark.parametrize("broken", [None, "broken_ref", "read_error"])
+def test_first_commit_retries_only_verified_unborn_head(
+    migrated_settings_factory, monkeypatch, broken
+):
+    settings, _ = migrated_settings_factory()
+    with TestClient(create_app(settings)) as client:
+        uid, headers = _bootstrap_admin_headers(client, settings)
+        client.headers.update(headers)
+        _create_project(client, headers, project_id="proj_air", admin_user_id=uid)
+        draft = _independent_draft(client)
+        engine, _, jid = _worker_target((client, settings, draft))
+        repo = _manual_repo(settings)
+        clock = datetime.now(UTC)
+        original = ZoneCGitAdapter._run_git
+
+        def expire(self, args, **kwargs):
+            nonlocal clock
+            result = original(self, args, **kwargs)
+            if args[0] == "commit-tree":
+                clock += timedelta(seconds=30)
+            return result
+
+        monkeypatch.setattr(jobs, "_utc_now", lambda now=None: now or clock)
+        with monkeypatch.context() as patch:
+            patch.setattr(ZoneCGitAdapter, "_run_git", expire)
+            assert (
+                run_claimed_job(engine, jid, settings=settings, now_fn=lambda: clock)
+                == "stale_lease_rejected"
+            )
+        assert (repo.repo_dir / ".git").is_dir() and repo.get_head_sha() is None
+        if broken == "read_error":
+
+            def unreadable(self, args, **kwargs):
+                if args[0] == "show-ref":
+                    raise OSError("cannot read refs")
+                return original(self, args, **kwargs)
+
+            monkeypatch.setattr(ZoneCGitAdapter, "_run_git", unreadable)
+        elif broken == "broken_ref":
+            branch = repo._run_git(["symbolic-ref", "HEAD"]).stdout.strip()
+            (repo.repo_dir / ".git" / branch).write_text("broken ref\n")
+        result = run_claimed_job(engine, jid, settings=settings, now_fn=lambda: clock)
+        with create_session_factory(engine)() as db:
+            job = db.get(BackgroundJob, jid)
+            assert job.attempt == 2
+            if broken:
+                assert job.state == result == "needs_reconcile"
+                assert job.error_code == "COMMIT_HEAD_UNKNOWN" and not repo.get_head_sha()
+            else:
+                assert job.state == result == "succeeded"
+                assert db.get(Project, "proj_air").git_head == repo.get_head_sha()
+                assert _git_count(repo.repo_dir) == 1
+
+
+def test_lease_lost_during_commit_tree_prevents_update_ref(manual_revision, monkeypatch):
+    engine, settings, jid = _worker_target(manual_revision)
+    repo = _manual_repo(settings)
+    parent = repo.get_head_sha()
+    original = ZoneCGitAdapter._run_git
+    clock = datetime.now(UTC)
+    commands = []
+
+    def advance(self, args, **kwargs):
+        nonlocal clock
+        commands.append(args[0])
+        result = original(self, args, **kwargs)
+        if args[0] == "commit-tree":
+            clock += timedelta(seconds=30)
+        return result
+
+    monkeypatch.setattr(ZoneCGitAdapter, "_run_git", advance)
+    monkeypatch.setattr(
+        jobs, "_utc_now", lambda now=None: now.replace(tzinfo=UTC) if now else clock
+    )
+    assert (
+        run_claimed_job(engine, jid, settings=settings, now_fn=lambda: clock)
+        == "stale_lease_rejected"
+    )
+    assert "commit-tree" in commands and "update-ref" not in commands
+    assert repo.get_head_sha() == parent
+
+
+def test_last_lease_lost_after_git_requires_reconciliation(manual_revision, monkeypatch):
+
+    engine, settings, jid = _worker_target(manual_revision)
+    factory = create_session_factory(engine)
+    with factory.begin() as db:
+        db.get(BackgroundJob, jid).max_attempts = 1
+    clock = datetime.now(UTC)
+    original = ZoneCGitAdapter.commit_files_atomically
+
+    def interrupt(self, **kwargs):
+        nonlocal clock
+        result = original(self, **kwargs)
+        clock += timedelta(minutes=2)
+        return result
+
+    monkeypatch.setattr(ZoneCGitAdapter, "commit_files_atomically", interrupt)
+    monkeypatch.setattr(jobs, "_utc_now", lambda now=None: now or clock)
+    assert (
+        run_claimed_job(engine, jid, settings=settings, now_fn=lambda: clock)
+        == "stale_lease_rejected"
+    )
+    summary = scan_and_recover_jobs(engine, lambda _: False, settings=settings, now=clock)
+    assert summary.reconcile_job_ids == [jid]
+    with factory() as db:
+        assert db.get(Project, "proj_air").git_head != _manual_repo(settings).get_head_sha()
+        assert db.get(BackgroundJob, jid).state == "needs_reconcile"
+        run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+        assert run.status == "needs_reconcile" and not run.build_job_id
+    client, _, draft = manual_revision
+    detail = client.get(f"{ITEMS}/{draft['proposal_id']}").json()["data"]
+    assert detail["delivery"]["waiting_reason"] == "commit_reconcile_required"
+
+
+@pytest.mark.parametrize("interruption", ["head_unavailable", "after_ref_update"])
+def test_uncertain_git_result_needs_reconciliation(manual_revision, monkeypatch, interruption):
+    engine, settings, jid = _worker_target(manual_revision)
+    repo = _manual_repo(settings)
+    parent = repo.get_head_sha()
+    original = ZoneCGitAdapter.commit_files_atomically
+
+    def interrupted(self, **kwargs):
+        original(self, **kwargs)
+        raise AppError.unavailable("GIT_IO_ERROR", "interrupted")
+
+    with monkeypatch.context() as patch:
+        if interruption == "head_unavailable":
+            patch.setattr(ZoneCGitAdapter, "get_head_sha", lambda self: None)
+        else:
+            patch.setattr(ZoneCGitAdapter, "commit_files_atomically", interrupted)
+        assert run_claimed_job(engine, jid, settings=settings) == "needs_reconcile"
+    with create_session_factory(engine)() as db:
+        run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+        assert run.status == db.get(BackgroundJob, jid).state == "needs_reconcile"
+        assert db.get(Project, "proj_air").git_head == parent
+        assert (repo.get_head_sha() == parent) == (interruption == "head_unavailable")
+    if interruption == "after_ref_update":
+        client, _, draft = manual_revision
+        sha = repo.get_head_sha()
+        result = client.post(
+            f"{ZONE}/commits/reconcile", json=dict(proposal_id=draft["proposal_id"], revision=1)
+        )
+        assert result.status_code == 200 and repo.get_head_sha() == sha
+        with create_session_factory(engine)() as db:
+            assert db.get(BackgroundJob, jid).state == "succeeded"
+            assert db.get(Project, "proj_air").git_head == sha
+
+
 def _manual_repo(settings: Settings) -> ZoneCGitAdapter:
     return ZoneCGitAdapter(
         resolve_project_git_repo(
@@ -723,6 +1116,11 @@ def test_recovery_rechecks_head_after_reading_frozen_trees(manual_revision, monk
     target = dict(proposal_id=draft["proposal_id"], revision=1)
     _interrupt_commit(client, settings, target)
     candidate = repo.get_head_sha()
+    engine = client.app.state.engine
+    with create_session_factory(engine)() as db:
+        jid = db.get(DistillationProposal, draft["proposal_id"]).commit_job_id
+    if when == "candidate":
+        assert claim_job(engine, jid)
     read_tree = ZoneCGitAdapter.read_tree
     advanced = []
 
@@ -742,6 +1140,26 @@ def test_recovery_rechecks_head_after_reading_frozen_trees(manual_revision, monk
         assert db.get(Project, "proj_air").git_head == parent
         run = db.query(ZoneCCommitRun).filter_by(**target).one()
         assert run.status == "needs_reconcile" and run.build_job_id is None
+        proposal = db.get(DistillationProposal, draft["proposal_id"])
+        job = db.get(BackgroundJob, jid)
+        assert job.state == proposal.commit_status == run.status
+        assert (
+            job.error_code
+            == proposal.commit_error_code
+            == run.error_code
+            == "COMMIT_RECONCILE_MISMATCH"
+        )
+        assert job.lease_token is None and job.lease_until is None
+        assert not business.ready(engine, job, settings)
+    delivery = _delivery(client, draft)
+    assert delivery["waiting_reason"] == "commit_reconcile_required"
+    assert "reconcile_commit" in delivery["available_actions"]
+    sent = []
+    scan_and_recover_jobs(
+        engine, sent.append, settings=settings, now=datetime.now(UTC) + timedelta(hours=1)
+    )
+    assert jid not in sent
+    assert run_claimed_job(engine, jid, settings=settings) == "not_claimed"
 
 
 def test_manual_put_recovers_git_commit_once(manual_revision):
@@ -919,6 +1337,146 @@ def test_frozen_evidence_must_match_the_approved_digest(manual_revision):
     assert rejected.status_code == 409, rejected.text
     assert rejected.json()["code"] == "EVIDENCE_HASH_MISMATCH"
     assert _git_count(_manual_repo(settings).repo_dir) == 1
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "parent",
+        "update-ref",
+        "after-ref",
+        "signal-after-ref",
+        "positive-exit-after-advance",
+        "lock-contention",
+        "head-read-oserror",
+    ],
+)
+def test_worker_git_drift_before_and_after_ref(manual_revision, monkeypatch, stage):
+    engine, settings, jid = _worker_target(manual_revision)
+    repo = _manual_repo(settings)
+    parent = repo.get_head_sha()
+    original = ZoneCGitAdapter._run_git
+    original_get_head = ZoneCGitAdapter.get_head_sha
+    raced = []
+    fail_next_head_read = False
+
+    def advance(self, args, **kwargs):
+        nonlocal fail_next_head_read
+        if args[0] == "update-ref" and stage in ("update-ref", "head-read-oserror"):
+            original(self, ["commit", "--allow-empty", "-m", "Concurrent edit"])
+            raced.append(repo.get_head_sha())
+            if stage == "head-read-oserror":
+                fail_next_head_read = True
+        if args[0] == "update-ref" and stage == "lock-contention":
+            return subprocess.CompletedProcess(args, 128, "", "cannot lock ref")
+        result = original(self, args, **kwargs)
+        if args[0] == "update-ref" and stage == "after-ref":
+            raise AppError.conflict("BASE_COMMIT_STALE", "outcome uncertain")
+        if args[0] == "update-ref" and stage == "signal-after-ref":
+            return subprocess.CompletedProcess(args, -9, "", "")
+        if args[0] == "update-ref" and stage == "positive-exit-after-advance":
+            # Simulates ref switching A->B, another commit advancing HEAD to C,
+            # and update-ref exiting with a generic positive code (non-CAS).
+            original(self, ["commit", "--allow-empty", "-m", "Follow-up commit C"])
+            return subprocess.CompletedProcess(args, 128, "", "")
+        return result
+
+    def get_head(self):
+        nonlocal fail_next_head_read
+        if fail_next_head_read:
+            fail_next_head_read = False
+            raise OSError("disk read failure")
+        return original_get_head(self)
+
+    original_commit = ZoneCGitAdapter.commit_files_atomically
+
+    def commit(self, **kwargs):
+        if stage == "parent":
+            original(self, ["commit", "--allow-empty", "-m", "Concurrent edit"])
+            raced.append(repo.get_head_sha())
+        return original_commit(self, **kwargs)
+
+    monkeypatch.setattr(ZoneCGitAdapter, "_run_git", advance)
+    monkeypatch.setattr(ZoneCGitAdapter, "get_head_sha", get_head)
+    monkeypatch.setattr(ZoneCGitAdapter, "commit_files_atomically", commit)
+    result = run_claimed_job(engine, jid, settings=settings)
+    with create_session_factory(engine)() as db:
+        job = db.get(BackgroundJob, jid)
+        run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+        proposal = db.get(DistillationProposal, run.proposal_id)
+        assert db.get(Project, "proj_air").git_head == parent and not run.build_job_id
+        assert job.lease_token is None and job.lease_until is None
+        if stage in (
+            "after-ref",
+            "signal-after-ref",
+            "positive-exit-after-advance",
+            "lock-contention",
+            "head-read-oserror",
+        ):
+            if stage != "lock-contention":
+                assert repo.get_head_sha() != parent
+            else:
+                assert repo.get_head_sha() == parent
+            expected_code = (
+                "COMMIT_HEAD_UNKNOWN"
+                if stage == "head-read-oserror"
+                else "COMMIT_OUTCOME_UNKNOWN"
+            )
+            assert result == job.state == run.status == proposal.commit_status == "needs_reconcile"
+            assert (
+                job.error_code
+                == run.error_code
+                == proposal.commit_error_code
+                == expected_code
+            )
+            assert proposal.status == "approved"
+        else:
+            assert raced == [repo.get_head_sha()]
+            assert result == job.state == "failed"
+            assert run.status == proposal.commit_status == "conflict"
+            assert proposal.status == "pending_review" and proposal.approved_revision is None
+            assert (
+                job.error_code
+                == run.error_code
+                == proposal.commit_error_code
+                == "BASE_COMMIT_STALE"
+            )
+            assert json.loads(run.conflict_details_json)["live_git_head"] == raced[0]
+
+
+def test_branch_reflog_and_head_read_error_require_reconcile(
+    manual_revision, monkeypatch, tmp_path
+):
+    from semantica_agent.modules.semantics.usecases import verified_empty_repository
+
+    # Branch-specific reflog without logs/HEAD must reject empty-repo assumption.
+    repo = ZoneCGitAdapter(tmp_path / "empty_reflog")
+    repo.ensure_repo()
+    branch_log = repo.repo_dir / ".git" / "logs" / "refs" / "heads" / "main"
+    branch_log.parent.mkdir(parents=True, exist_ok=True)
+    branch_log.write_text("0" * 40 + "\n")
+    assert not verified_empty_repository(repo)
+
+    # Unreadable HEAD object during pre-commit inspect must map to COMMIT_HEAD_UNKNOWN.
+    engine, settings, jid = _worker_target(manual_revision)
+
+    def broken_inspect(self):
+        raise AppError(status_code=500, code="GIT_COMMIT_FAILED", message="git show failed")
+
+    monkeypatch.setattr(ZoneCGitAdapter, "inspect_head_commit", broken_inspect)
+    result = run_claimed_job(engine, jid, settings=settings)
+    with create_session_factory(engine)() as db:
+        job = db.get(BackgroundJob, jid)
+        run = db.query(ZoneCCommitRun).filter_by(commit_job_id=jid).one()
+        proposal = db.get(DistillationProposal, run.proposal_id)
+        assert result == job.state == run.status == proposal.commit_status == "needs_reconcile"
+        assert (
+            job.error_code
+            == run.error_code
+            == proposal.commit_error_code
+            == "COMMIT_HEAD_UNKNOWN"
+        )
+        assert proposal.status == "approved"
 
 
 def test_compare_and_swap_rejects_a_late_head_change(manual_revision, monkeypatch):
