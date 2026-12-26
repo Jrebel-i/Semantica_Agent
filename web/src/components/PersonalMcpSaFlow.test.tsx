@@ -50,7 +50,7 @@ describe('PersonalMcpSaFlow integration', () => {
     const expires = invalid === 'expired' ? 1 : Math.floor(Date.now()/1000) + 300;
     const card = {
       project_id: 'proj_dw', request_id:'e'.repeat(64), sa_id:'sa_a', sa_name:'分析助手',
-      dialect:'Presto', release_id:'rel1', expires_at:expires, sql_sha256:'a'.repeat(64),
+      dialect:'Presto', release_id:'rel1', expires_at:expires, sql_sha256:'40db5947dbb1a8751954d3bb56f92cc3fa077ff961caa9fab6c22c25e289f8ef',
       sql:'SELECT id FROM dw.sales.orders', scope:[{table:'dw.sales.orders',columns:['id']}],
     };
     const plan = {plan_id:'v1', sa_id:card.sa_id, sa_name:card.sa_name, project_id:card.project_id,
@@ -106,8 +106,8 @@ describe('PersonalMcpSaFlow integration', () => {
     expect(await screen.findByText(/已授权.*原 MCP 会话/)).toBeVisible();
     expect(writes).toEqual([
       ['/api/v1/chat/clarifications/c1/resolve?project_id=proj_dw',{selected_option_key:'出票',expected_revision:1}],
-      [`/api/v1/chat/physical-requests/${'e'.repeat(64)}/declare?project_id=proj_dw`,{sha256:'a'.repeat(64)}],
-      ['/api/v1/chat/plans/v1/confirm?project_id=proj_dw',{version:'v1',sha256:'a'.repeat(64)}],
+      [`/api/v1/chat/physical-requests/${'e'.repeat(64)}/declare?project_id=proj_dw`,{sha256:'40db5947dbb1a8751954d3bb56f92cc3fa077ff961caa9fab6c22c25e289f8ef'}],
+      ['/api/v1/chat/plans/v1/confirm?project_id=proj_dw',{version:'v1',sha256:'40db5947dbb1a8751954d3bb56f92cc3fa077ff961caa9fab6c22c25e289f8ef'}],
     ]);
   });
 

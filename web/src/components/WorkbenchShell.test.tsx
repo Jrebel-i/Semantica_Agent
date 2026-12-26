@@ -18,6 +18,9 @@ function defaultSessionResponse(authMethod = 'password') {
   });
 }
 
+const emptySummary = (project_id: string) => ({ project_id, total: 0,
+  counts: { clarification: 0, metric_purpose: 0, physical_request: 0, query_plan: 0 } });
+
 function testWebBuild() {
   return {
     app_version: '0.1.0', git_sha: 'abc1234', build_id: '0.1.0+abc1234', bundle_hash: 'hash12345678',
@@ -100,6 +103,7 @@ describe('WorkbenchShell & App integration', () => {
       const ok = (data: unknown) => jsonResponse({ code: 'OK', data });
       if (url.endsWith('/auth/session')) return ok(data);
       if (url.endsWith('/projects')) return ok({ items: projects });
+      if (url.includes('/cli-tasks/summary')) return ok(emptySummary('kb'));
       if (url.includes('/distillation/') || url.includes('/iam/')) {
         requests.push(url);
         return ok({ total: 37 });
@@ -143,6 +147,103 @@ describe('WorkbenchShell & App integration', () => {
     expect(requests).toEqual([]);
   });
 
+  it.each(['warehouse', 'knowledge_only', 'archived', 'no-ask'])('scopes bell counts and restores both dialogs from settings (%s)', async mode => {
+    window.history.pushState({}, '', '/p/dw/settings');
+    const user = userEvent.setup();
+    const { data } = await defaultSessionResponse().json();
+    const project = { project_id: 'dw', name: '订单项目', type: mode === 'knowledge_only' ? mode : 'warehouse',
+      status: mode === 'archived' ? mode : 'active' };
+    data.user.permissions = ['personal:workspace', ...(mode === 'no-ask' ? [] : ['ask:chat'])];
+    data.authorized_projects = [{ ...project, effective_permissions: data.user.permissions }];
+    const calls: RequestCache[] = [];
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/auth/session')) return okResponse('user', data);
+      if (url.endsWith('/projects')) return okResponse('projects', { items: [project] });
+      if (url.endsWith('/chat/cli-tasks/summary?project_id=dw')) {
+        calls.push(options.cache!);
+        if (calls.length === 1) return jsonResponse({ code: 'UNAVAILABLE', request_id: 'req-summary', message: '暂不可用' }, 503);
+        return okResponse('counts', { project_id: 'dw', as_of: '2026-01-01T00:00:00Z',
+          next_expiry_at: '2026-01-01T00:15:00Z', total: 10,
+          counts: { clarification: 1, metric_purpose: 2, physical_request: 3, query_plan: 4 } });
+      }
+      if (url.includes('/chat/clarifications?')) return okResponse('list', []);
+      return okResponse('other', { ready: true, items: [], total: 0 });
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('header-project-context')).toHaveTextContent('订单项目'));
+    await screen.findByRole('heading', { name: '个人设置' });
+    const bell = screen.getByLabelText('我的待办');
+    await user.click(bell);
+    const tasks = within(screen.getByRole('dialog', { name: '我的待办' }));
+    if (mode === 'archived' || mode === 'no-ask') {
+      expect(await tasks.findByText('暂无待办')).toBeVisible();
+      expect(calls).toEqual([]);
+      return;
+    }
+    expect(await tasks.findByText(/req-summary/)).toBeVisible();
+    expect(tasks.queryByText('暂无待办')).toBeNull();
+    await user.click(tasks.getByText('重试'));
+    const row = await tasks.findByRole('button', { name: /CLI 口径澄清/ });
+    expect(row).toHaveTextContent('1');
+    expect(calls).toEqual(['no-store', 'no-store']);
+    if (mode === 'warehouse') {
+      expect(tasks.getByRole('button', { name: /CLI 业务目的确认/ })).toHaveTextContent('2');
+      expect(tasks.getByRole('button', { name: /CLI 物理核查声明/ })).toHaveTextContent('3');
+      expect(tasks.getByRole('button', { name: /CLI 取数计划确认/ })).toHaveTextContent('4');
+    } else expect(tasks.getAllByRole('button', { name: /CLI/ })).toHaveLength(1);
+    expect(location.pathname).toBe('/p/dw/settings');
+    await user.click(row);
+    expect(screen.getAllByRole('dialog')).toHaveLength(2);
+    await user.keyboard('{Escape}');
+    expect(row).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(bell).toHaveFocus();
+  });
+
+  it('keeps CLI rows mounted and suppresses empty state while retrying a failed refresh', async () => {
+    window.history.pushState({}, '', '/p/dw/settings');
+    const user = userEvent.setup();
+    const { data } = await defaultSessionResponse().json();
+    const project = { project_id: 'dw', name: '订单项目', type: 'warehouse', status: 'active' };
+    data.user.permissions = ['personal:workspace', 'ask:chat'];
+    data.authorized_projects = [{ ...project, effective_permissions: data.user.permissions }];
+    let summaryCalls = 0;
+    let finishRetry!: (r: Response) => void;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/auth/session')) return okResponse('user', data);
+      if (url.endsWith('/projects')) return okResponse('projects', { items: [project] });
+      if (url.endsWith('/chat/cli-tasks/summary?project_id=dw')) {
+        summaryCalls++;
+        if (summaryCalls === 1) {
+          return okResponse('zero', { project_id: 'dw', as_of: '2026-01-01T00:00:00Z', next_expiry_at: null,
+            total: 0, counts: { clarification: 0, metric_purpose: 0, physical_request: 0, query_plan: 0 } });
+        }
+        if (summaryCalls === 2) {
+          return jsonResponse({ code: 'UNAVAILABLE', request_id: 'req-refresh-fail', message: '暂不可用' }, 503);
+        }
+        return new Promise<Response>(resolve => { finishRetry = resolve; });
+      }
+      if (url.includes('/chat/clarifications?')) return okResponse('list', []);
+      return okResponse('other', { ready: true, items: [], total: 0 });
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('header-project-context')).toHaveTextContent('订单项目'));
+    await user.click(screen.getByLabelText('我的待办'));
+    const tasks = within(screen.getByRole('dialog', { name: '我的待办' }));
+    const row = await tasks.findByRole('button', { name: /CLI 口径澄清/ });
+    await user.click(row);
+    await user.keyboard('{Escape}');
+    expect(await tasks.findByText(/req-refresh-fail/)).toBeVisible();
+    await user.click(tasks.getByText('重试'));
+    expect(tasks.queryByText('暂无待办')).toBeNull();
+    expect(row).toHaveTextContent('同步中');
+    await act(async () => finishRetry(okResponse('ok', {
+      project_id: 'dw', as_of: '2026-01-01T00:01:00Z', next_expiry_at: '2026-01-01T00:15:00Z',
+      total: 1, counts: { clarification: 1, metric_purpose: 0, physical_request: 0, query_plan: 0 },
+    })));
+    expect(await tasks.findByRole('button', { name: /CLI 口径澄清/ })).toHaveTextContent('1');
+  });
+
   it('loads authorized pending admissions on demand and retries failed counts', async () => {
     window.history.pushState({}, '', '/');
     const user = userEvent.setup();
@@ -182,6 +283,7 @@ describe('WorkbenchShell & App integration', () => {
         return new Promise<Response>(resolve => checks.push({ resolve, signal: options.signal! }));
       }
       if (url.includes('/chat/sessions?')) history.push(new URL(url, location.origin).searchParams.get('project_id')!);
+      if (url.includes('/cli-tasks/summary')) return ok(emptySummary(url.split('=').at(-1)!));
       if (url.includes('/distillation/a/')) {
         tasksSignal = options.signal!;
         return new Promise<Response>(resolve => { resolveTasks = resolve; });

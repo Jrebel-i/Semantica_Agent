@@ -1,7 +1,8 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest,RequestGenerationGuard} from '../lib/apiClient';
 import {isPlanSummary,type PlanSummary} from '../lib/queryPlan';
+import {sha256Hex} from '../lib/sha256';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
 import {QueryScope} from './QueryCard';
@@ -9,10 +10,10 @@ import {CliPhysicalRequest,PhysicalColumns,isPurpose,isScope,type Purpose,type D
 
 const purposesPath='/api/v1/chat/physical-requests';
 
-type Plan=components['schemas']['CliPlan'] & {plan_summary:PlanSummary};
+export type Plan=components['schemas']['CliPlan'] & {plan_summary:PlanSummary};
 const control='rounded-lg border border-[var(--line)] px-3 py-2 enabled:hover:bg-[var(--hover)] disabled:opacity-50';
 
-function isPlan(value:unknown,projectId:string):value is Plan {
+export function isPlan(value:unknown,projectId:string):value is Plan {
   if(!value || typeof value!=='object') return false;
   const row=value as Partial<Plan>;
   return row.project_id===projectId && typeof row.confirmed==='boolean' &&
@@ -25,22 +26,42 @@ function isPlan(value:unknown,projectId:string):value is Plan {
       row.physical_request_id==null);
 }
 
-export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:string;bound:boolean;openSignal?:number;hideTrigger?:boolean}){
+type Props = {
+  projectId: string;
+  bound: boolean;
+  openSignal?: number;
+  hideTrigger?: boolean;
+  embedded?: 'physical_request' | 'query_plan';
+  initialPlan?: Plan;
+  onPlan?: (plan: Plan) => void;
+};
+
+async function sqlMatchesSha256(plan:Plan,signal?:AbortSignal){
+  const encoded=new TextEncoder().encode(plan.sql);
+  const buffer=encoded.buffer.slice(encoded.byteOffset,encoded.byteOffset+encoded.byteLength);
+  return (await sha256Hex(buffer,signal))===plan.plan_summary.sha256;
+}
+
+export function CliPlans({projectId,bound,openSignal,hideTrigger,embedded,initialPlan,onPlan}:Props){
   const {onUnauthorized}=useChatSessions();
   const requests=useRef(new RequestGenerationGuard());
   const [now,tick]=useState(Date.now);
   const previous=useRef<string|null>(null);
+  const rowRefs=useRef(new Map<string,HTMLButtonElement>());
+  const containerRef=useRef<HTMLDivElement>(null);
   const [problem,setProblem]=useState('');
   const [open,setOpen]=useState(false);
-  const [busy,setBusy]=useState(false);
-  const [items,setItems]=useState<Plan[]>([]);
+  const inFlight=useRef(false);
+  const [busy,setBusy]=useState(!!embedded && !initialPlan);
+  const [items,setItems]=useState<Plan[]>(initialPlan?[initialPlan]:[]);
   const [cards,setCards]=useState<Purpose[]>([]);
   const [feedback,setFeedback]=useState('');
-  const [selected,select]=useState<Plan|null>(null);
-  useEffect(()=>{
+  const [selected,select]=useState<Plan|null>(initialPlan ?? null);
+  useLayoutEffect(()=>{
     const guard=requests.current;
-    return ()=>guard.abort();
-  },[]);
+    if(embedded && !initialPlan) void load();
+    return ()=>{ guard.abort(); inFlight.current=false; };
+  },[projectId,embedded,initialPlan]);
 
   useEffect(()=>{
     const deadlines=[...items.map(p=>p.plan_summary.expires_at),...cards.map(c=>c.expires_at)].map(t=>t*1000).filter(t=>t>now);
@@ -49,17 +70,52 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:str
     return ()=>window.clearTimeout(timer);
   },[items,cards,now]);
 
+  useEffect(()=>{
+    if(busy || selected || !previous.current) return;
+    const id=previous.current;
+    previous.current=null;
+    const exact=rowRefs.current.get(id);
+    const first=items.map(item=>rowRefs.current.get(item.plan_id)).find(Boolean);
+    const fallback=containerRef.current?.closest('[role="dialog"]')?.querySelector<HTMLElement>('button:not([disabled])');
+    (exact ?? first ?? fallback)?.focus();
+  },[busy,selected,items]);
+
   async function load(plan?:Plan,decision?:{card:Purpose;action:Decision}){
+    if(inFlight.current) return;
     const card=decision?.card;
     if ((plan && (!bound || plan.confirmed || !isPlan(plan,projectId))) || (card && !isPurpose(card,projectId))) return;
     const expiry=card?.expires_at ?? plan?.plan_summary.expires_at;
     if(expiry && Date.now()>=expiry*1000) return tick(Date.now());
+    inFlight.current=true;
     setFeedback('');
-    tick(Date.now());
-    const {signal}=requests.current.next();
     setProblem('');
     setOpen(true);
     setBusy(true);
+    tick(Date.now());
+    const {signal,generation}=requests.current.next();
+    if(plan){
+      try{
+        const ok=await sqlMatchesSha256(plan,signal);
+        if(!requests.current.isCurrent(generation)) return;
+        if(!ok){
+          inFlight.current=false;
+          setBusy(false);
+          select(null);
+          setItems([]);
+          return setProblem('计划信息异常，SQL 内容与校验摘要不一致，请重新加载核对。');
+        }
+        if(Date.now()>=plan.plan_summary.expires_at*1000){
+          inFlight.current=false;
+          setBusy(false);
+          return tick(Date.now());
+        }
+      }catch{
+        if(!requests.current.isCurrent(generation)) return;
+        inFlight.current=false;
+        setBusy(false);
+        return setProblem('计划校验失败，请重新加载核对。');
+      }
+    }
     const query='?'+new URLSearchParams({project_id:projectId});
     const opts={signal,onUnauthorized,cache:'no-store' as const};
     const plansPath='/api/v1/chat/plans';
@@ -72,16 +128,18 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:str
       path+=`/${encodeURIComponent(plan.plan_id)}/confirm`;
       body={version:plan.plan_id,sha256:plan.plan_summary.sha256};
     }
+    const physicalOnly=!body && embedded==='physical_request';
     const [primary,pending]=await Promise.all([
-      apiRequest<unknown>(path+query,{...opts,...(body && {method:'POST',body})}),
-      body?null:apiRequest<{items:unknown[]}>(purposesPath+query,opts),
+      apiRequest<unknown>((physicalOnly?purposesPath:path)+query,{...opts,...(body && {method:'POST',body})}),
+      body || embedded?null:apiRequest<{items:unknown[]}>(purposesPath+query,opts),
     ]);
-    if(signal.aborted) return;
-    tick(Date.now());
-    setBusy(false);
+    if(!requests.current.isCurrent(generation)) return;
     const result=pending && !pending.ok?pending:primary;
     const data=result.data;
     if(result.ok && card && decision?.action==='cancel' && data===null){
+      inFlight.current=false;
+      tick(Date.now());
+      setBusy(false);
       setCards(cards.filter(c=>c!==card));
       return setFeedback('已取消请求，未提交查询。');
     }
@@ -93,27 +151,63 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:str
         data.plan_summary.release_id===card.release_id && data.plan_summary.dialect===card.dialect &&
         data.plan_summary.expires_at<=card.expires_at &&
         JSON.stringify(data.plan_summary.physical_scope)===JSON.stringify(card.scope)){
-        setCards(cards.filter(c=>c!==card));
-        setItems([data,...items]);
-        return select(data);
+        let digestOk=true;
+        try{ digestOk=await sqlMatchesSha256(data,signal); }catch{ digestOk=false; }
+        if(!requests.current.isCurrent(generation)) return;
+        if(digestOk && data.plan_summary.expires_at*1000>Date.now()){
+          inFlight.current=false;
+          tick(Date.now());
+          setBusy(false);
+          if(onPlan) return onPlan(data);
+          setCards(cards.filter(c=>c!==card));
+          setItems([data,...items]);
+          return select(data);
+        }
       }
-      const requests=pending?.data?.items;
-      if(Array.isArray(requests) && requests.every((c):c is Purpose=>isPurpose(c,projectId)) &&
-        new Set(requests.map(c=>c.request_id)).size===requests.length && 'items' in data && Array.isArray(data.items) &&
-        data.items.every((item:unknown)=>isPlan(item,projectId)) &&
-        new Set(data.items.map((item:Plan)=>item.plan_id)).size===data.items.length){
-        setCards(requests);
-        return setItems(data.items);
+      const list='items' in data?data.items:null;
+      const purposes=physicalOnly?list:pending?pending.data?.items:[];
+      const plans=physicalOnly?[]:list;
+      if(!body && Array.isArray(purposes) && purposes.every((c):c is Purpose=>isPurpose(c,projectId)) &&
+        new Set(purposes.map(c=>c.request_id)).size===purposes.length && Array.isArray(plans) &&
+        plans.every((item):item is Plan=>isPlan(item,projectId)) &&
+        new Set(plans.map(item=>item.plan_id)).size===plans.length){
+        let digestsOk=true;
+        if(plans.length){
+          try{
+            const checks=await Promise.all(plans.map(item=>sqlMatchesSha256(item,signal)));
+            digestsOk=checks.every(Boolean);
+          }catch{ digestsOk=false; }
+          if(!requests.current.isCurrent(generation)) return;
+        }
+        if(digestsOk){
+          inFlight.current=false;
+          tick(Date.now());
+          setBusy(false);
+          setCards(purposes);
+          return setItems(embedded?plans.filter(item=>!item.confirmed):plans);
+        }
       }
       if(plan && isPlan(data,projectId) && data.confirmed && data.plan_id===plan.plan_id &&
         data.physical_request_id===plan.physical_request_id && data.sa_name===plan.sa_name &&
         data.sa_id===plan.sa_id && data.sql===plan.sql && data.created_at===plan.created_at &&
         (Object.keys(plan.plan_summary) as (keyof PlanSummary)[]).every(key=>
           JSON.stringify(data.plan_summary[key])===JSON.stringify(plan.plan_summary[key]))){
-        select(data);
-        return setItems(items.map(item=>item===plan?data:item));
+        let digestOk=true;
+        try{ digestOk=await sqlMatchesSha256(data,signal); }catch{ digestOk=false; }
+        if(!requests.current.isCurrent(generation)) return;
+        if(digestOk){
+          inFlight.current=false;
+          tick(Date.now());
+          setBusy(false);
+          select(data);
+          return setItems(items.map(item=>item===plan?data:item));
+        }
       }
     }
+    inFlight.current=false;
+    tick(Date.now());
+    setBusy(false);
+    if(embedded && result.requestId) setFeedback(`request_id=${result.requestId}`);
     select(null);
     setItems([]);
     setCards([]);
@@ -128,6 +222,7 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:str
 
   function close(){
     requests.current.abort();
+    inFlight.current=false;
     setCards([]);
     setItems([]);
     select(null);
@@ -149,22 +244,19 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:str
     }
   },[openSignal]);
 
-  return <>
-    {!hideTrigger && <button className={control} onClick={()=>void load()}>确认 CLI 取数</button>}
-    <AccessibleModal open={open} title="CLI 物理核查声明与执行计划确认" maxWidthClass="max-w-2xl" onClose={close}
-      description="声明目的后需另行确认执行计划。仅授权原 MCP 会话使用相同 SQL 和方言执行一次，请返回原客户端执行。">
-      <div className="space-y-3 [overflow-wrap:anywhere]">
+  const content = <div ref={containerRef} className="space-y-3 [overflow-wrap:anywhere]">
         <p>当前项目 · {projectId}</p>
         {busy && <p role="status">正在同步取数计划…</p>}
         {problem && <><p role="alert">{problem}</p><button autoFocus className={control} onClick={()=>void load()}>重新加载</button></>}
         {feedback && <p role="status">{feedback}</p>}
         {!selected && cards.map(card=><CliPhysicalRequest key={card.request_id} card={card} now={now} busy={busy}
           decide={action=>void load(undefined,{card,action})}/>)}
-        {!busy && !problem && !cards.length && !items.length && <p>暂无 CLI 取数计划。</p>}
+        {!busy && !problem && !feedback && !cards.length && !items.length && <p>{embedded==='physical_request'?'暂无 CLI 物理核查请求。':'暂无 CLI 取数计划。'}</p>}
         {selected?<div className="space-y-3">
           <button autoFocus className={control} disabled={busy} onClick={()=>{
             previous.current=selected.plan_id;
             select(null);
+            if(initialPlan) void load();
           }}>返回计划列表</button>
           <h3 className="font-semibold">{selected.sa_name} · {selected.sa_id} · {selected.created_at}</h3>
           {selected.plan_summary.request_type==='physical_check' && Array.isArray(selected.plan_summary.physical_scope) && <>
@@ -177,17 +269,21 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:str
           {notice?<p tabIndex={-1} ref={node=>{if(node && selected.confirmed) node.focus();}} role="status">{notice}</p>:
             <button className={control} disabled={busy} onClick={()=>void load(selected)}>{selected.plan_summary.request_type==='physical_check'?'确认执行此计划一次':'仅授权此计划一次'}</button>}
         </div>:items.map(item=><button key={item.plan_id} ref={node=>{
-          if(node && previous.current===item.plan_id){
-            previous.current=null;
-            node.focus();
-          }
+          if(node) rowRefs.current.set(item.plan_id,node);
+          else rowRefs.current.delete(item.plan_id);
         }} disabled={busy} className={control+' block w-full text-left'} onClick={()=>select(item)}>
           {item.physical_request_id && <span className="block font-semibold">仅核对物理数据，未核验业务口径 · 请求 {item.physical_request_id}</span>}
           <strong>{item.sa_name} · {item.sa_id}</strong>
           <span className="block">{item.created_at} · {item.plan_summary.dialect} · {item.plan_id} · {item.plan_summary.expires_at*1000<=now?'已过期':item.confirmed?'已授权':'待确认'}</span>
           <code className="block truncate">{item.sql}</code>
         </button>)}
-      </div>
+      </div>;
+  if(embedded) return content;
+  return <>
+    {!hideTrigger && <button className={control} onClick={()=>void load()}>确认 CLI 取数</button>}
+    <AccessibleModal open={open} title="CLI 物理核查声明与执行计划确认" maxWidthClass="max-w-2xl" onClose={close}
+      description="声明目的后需另行确认执行计划。仅授权原 MCP 会话使用相同 SQL 和方言执行一次，请返回原客户端执行。">
+      {content}
     </AccessibleModal>
   </>;
 }

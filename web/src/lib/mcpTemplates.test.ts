@@ -34,9 +34,13 @@ describe('project MCP onboarding', () => {
     const md = buildProjectAgentsMd(source, origin);
     expect(md).not.toContain(secret);
     expect(md).not.toMatch(/订单`|\n## <隐藏>|\$\{HOME\}/);
+    expect(md).not.toContain('尚不能独立建立');
+    expect(new TextEncoder().encode(md).length).toBeLessThanOrEqual(16000);
+    expect(md).toMatch(/reason 提示顶栏铃铛.*request_type 仍为 unknown/);
     expect(md.match(/^\| \d\./gm)).toHaveLength(8);
     for (const text of ['Doris','ontology/','semantic_models/','mappings/','knowledge/', 'structuredContent',
-      'result.content','CLI 唯一业务指标命中尚不能独立建立本人业务目的确认','unknown','禁止虚构第二个澄清选项',
+      'result.content','顶栏铃铛「确认 CLI 业务目的」','unknown','禁止虚构第二个澄清选项',
+      '第一步不授权执行','必选条件','「确认 CLI 取数计划」','规范 SQL、表列、分区','取消请求均使旧确认失效',
       'physical_request_id','新建 MCP 会话','scripts/fetch_query_workspace.py',`--origin ${origin} --project-id dw_1`,
       'SEMANTICA_MCP_SESSION_ID','SEMANTICA_MCP_TOKEN']) expect(md).toContain(text);
   });
@@ -82,7 +86,7 @@ describe('project MCP onboarding', () => {
     const md = buildProjectAgentsMd({...project, project_type:'knowledge_only'}, origin);
     expect(md).toContain('禁止调用');
     for (const tool of ['describe_tables','trace_lineage','sample_table_data','validate_sql','execute_query']) expect(md).toContain(tool);
-    expect(md).not.toMatch(/Doris|fetch_query_workspace|physical_request_id|semantic_models\//);
+    expect(md).not.toMatch(/Doris|fetch_query_workspace|physical_request_id|semantic_models\/|确认 CLI 业务目的|确认 CLI 取数计划/);
     expect(md).toContain('不传表列');
   });
 
