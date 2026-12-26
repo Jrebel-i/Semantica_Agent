@@ -4871,6 +4871,11 @@ export interface components {
             /** Alternatives */
             alternatives?: string[];
             budget?: components["schemas"]["FeedbackBudget"] | null;
+            /**
+             * Budget Epoch
+             * @default 0
+             */
+            budget_epoch: number;
             /** Calls */
             calls: number;
             /** Candidate B Tables */
@@ -4881,12 +4886,19 @@ export interface components {
              */
             channel: "correction" | "gaps" | "conversation" | "coldstart";
             /**
+             * Content Version
+             * @default 1
+             */
+            content_version: number;
+            /**
              * Created At
              * Format: date-time
              */
             created_at: string;
             /** Elapsed Ms */
             elapsed_ms: number;
+            /** Error Code */
+            error_code?: string | null;
             /** Evidence Items */
             evidence_items?: components["schemas"]["EvidenceAnchorInput"][];
             /** Evidence Refs */
@@ -4905,6 +4917,8 @@ export interface components {
             question: string;
             /** Reason */
             reason: string;
+            /** Reasons */
+            reasons?: string[];
             /** Release Id */
             release_id: string;
             /** Remaining */
@@ -4940,6 +4954,14 @@ export interface components {
             channel: "correction" | "gaps" | "conversation" | "coldstart";
             /** Item Id */
             item_id: string;
+            /** Receipt Id */
+            receipt_id?: string | null;
+            /**
+             * Registration Kind
+             * @default created
+             * @enum {string}
+             */
+            registration_kind: "created" | "merged" | "replayed";
         };
         /**
          * FieldPairInput
@@ -6887,6 +6909,8 @@ export interface components {
         };
         /** RevisionDelivery */
         RevisionDelivery: {
+            /** Available Actions */
+            available_actions?: string[];
             /** Build Commit */
             build_commit?: string | null;
             /** Current Commit */
@@ -6908,6 +6932,8 @@ export interface components {
             stage?: string | null;
             /** State */
             state?: string | null;
+            /** Waiting Reason */
+            waiting_reason?: string | null;
         };
         /** RevokeJoinRequest */
         RevokeJoinRequest: {

@@ -12161,6 +12161,11 @@
               }
             ]
           },
+          "budget_epoch": {
+            "default": 0,
+            "title": "Budget Epoch",
+            "type": "integer"
+          },
           "calls": {
             "title": "Calls",
             "type": "integer"
@@ -12182,6 +12187,11 @@
             "title": "Channel",
             "type": "string"
           },
+          "content_version": {
+            "default": 1,
+            "title": "Content Version",
+            "type": "integer"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -12190,6 +12200,17 @@
           "elapsed_ms": {
             "title": "Elapsed Ms",
             "type": "integer"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
           },
           "evidence_items": {
             "items": {
@@ -12242,6 +12263,13 @@
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
           },
           "release_id": {
             "title": "Release Id",
@@ -12369,6 +12397,27 @@
           },
           "item_id": {
             "title": "Item Id",
+            "type": "string"
+          },
+          "receipt_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receipt Id"
+          },
+          "registration_kind": {
+            "default": "created",
+            "enum": [
+              "created",
+              "merged",
+              "replayed"
+            ],
+            "title": "Registration Kind",
             "type": "string"
           }
         },
@@ -18044,6 +18093,13 @@
       },
       "RevisionDelivery": {
         "properties": {
+          "available_actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Available Actions",
+            "type": "array"
+          },
           "build_commit": {
             "anyOf": [
               {
@@ -18136,6 +18192,17 @@
               }
             ],
             "title": "State"
+          },
+          "waiting_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiting Reason"
           }
         },
         "title": "RevisionDelivery",
