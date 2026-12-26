@@ -907,6 +907,8 @@ def _build_proposal_detail(
     session: Session,
     proposal: DistillationProposal,
     latest: DistillationRevision | None = None,
+    *,
+    viewer: SessionData | None = None,
 ) -> DistillationProposalDetail:
     # Writers read their flushed revision and history before releasing the proposal lock.
     # Otherwise the next writer can append a newer revision or decision to this response.
@@ -975,10 +977,11 @@ def _build_proposal_detail(
         delivery=revision_delivery(
             session,
             proposal.project_id,
-            proposal.build_job_id,
+            proposal.build_job_id or proposal.commit_job_id,
             latest.base_c_commit
             if proposal.commit_status == "evidence_only"
             else proposal.committed_sha,
+            viewer=viewer,
             b_version=latest.b_snapshot_ref
             if generated
             or needs_b_snapshot(impact)
@@ -1253,7 +1256,7 @@ def get_distillation_item(
     require_permission(actor, "distill:manage", project_id=project_id)
     with impact_snapshot(engine) as session:
         proposal, latest = _proposal_revision(session, project_id, proposal_id)
-        return _build_proposal_detail(session, proposal, latest)
+        return _build_proposal_detail(session, proposal, latest, viewer=actor)
 
 
 def get_distillation_revision(
@@ -1393,7 +1396,7 @@ def _create_frozen_proposal_record(
         reason_code=f"{proposal_id}:{source}",
     )
     session.flush()
-    return _build_proposal_detail(session, proposal, revision)
+    return _build_proposal_detail(session, proposal, revision, viewer=actor)
 
 
 def create_distillation_proposal(
@@ -1502,13 +1505,13 @@ def _unassigned(session, project, actor, payload, request_id, ts):
             raise AppError.conflict("METRIC_REF_CONFLICT", "拟用标识已有不同口径，请人工复核")
         if json.loads(rev.files_json) or proposal.status == "approved":
             # A file-backed or approved revision is frozen. Never replace it with a fileless draft.
-            return _build_proposal_detail(session, proposal, rev)
+            return _build_proposal_detail(session, proposal, rev, viewer=actor)
         old_refs = json.loads(rev.evidence_refs_json)
         old_items = json.loads(rev.evidence_items_json)
     refs = list(dict.fromkeys(old_refs + payload.evidence_refs))
     items = _merge_unassigned_items(ref, old_items, payload.evidence_items)
     if proposal is not None and refs == old_refs and items == old_items:
-        return _build_proposal_detail(session, proposal, rev)
+        return _build_proposal_detail(session, proposal, rev, viewer=actor)
     return _create_frozen_proposal_record(
         session,
         project=project,
@@ -1679,7 +1682,7 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         payload.topic_bindings,
     )
     if duplicate:
-        return _build_proposal_detail(session, duplicate)
+        return _build_proposal_detail(session, duplicate, viewer=actor)
     if payload.evidence_release_id and not impact_summary.get("evidence_only"):
         raise approved_evidence.stale()
     _check_active_metric_conflicts(session, project.project_id, impact_summary)
@@ -2244,7 +2247,7 @@ def patch_distillation_draft(
             reason_code=f"{project_id}:{proposal_id}:rev{next_revision}",
         )
         session.flush()
-        return _build_proposal_detail(session, proposal, new_rev)
+        return _build_proposal_detail(session, proposal, new_rev, viewer=actor)
 
 
 def check_origin(session, project, proposal, actor):
@@ -2529,6 +2532,9 @@ def _decide_in_session(
                     updated_at=ts,
                 )
             )
+            from semantica_agent.modules.jobs.dispatch import register
+
+            register(session, job_id, project_id, "zone_c_commit")
         else:
             job_id = existing_job.job_id
 
@@ -2805,7 +2811,7 @@ def decide_distillation_item(
             auto_policy=False,
         )
         session.flush()
-        return _build_proposal_detail(session, proposal, current_rev)
+        return _build_proposal_detail(session, proposal, current_rev, viewer=actor)
 
 
 def reopen_distillation_item(
@@ -2911,7 +2917,7 @@ def reopen_distillation_item(
             reason_code=f"{project_id}:{proposal_id}:rev{next_revision}",
         )
         session.flush()
-        return _build_proposal_detail(session, proposal, new_rev)
+        return _build_proposal_detail(session, proposal, new_rev, viewer=actor)
 
 
 class RevokeJoinRequest(BaseModel):

@@ -402,6 +402,9 @@ def test_race_crash_and_replay(warehouse, sources, monkeypatch):
         assert execute(job) == "failed"
     assert data(client.get(JOBS))["current"]["release_id"] == old
     second = data(client.get(REVIEW + "/items/" + next_draft["proposal_id"]))
+    assert second["delivery"]["waiting_reason"] == "dispatch_pending"
+    failed = data(client.get(REVIEW + "/items/" + first["proposal_id"]))["delivery"]
+    assert failed["waiting_reason"] == "build_failed"
     with factory() as db:
         for p in [first, second]:
             assert db.get(BackgroundJob, p["build_job_id"]).state == "pending_dispatch"
@@ -473,6 +476,10 @@ def test_revoke_at_switch(warehouse, sources, monkeypatch, revoked):
             ),
         )
     )
+    allow(permissions - {revoked})
+    detail = data(client.get(REVIEW + "/items/" + draft["proposal_id"]))
+    assert detail["delivery"]["waiting_reason"] == "build_permission_missing"
+    allow(permissions)
     publish = worker._publish
 
     def revoke(*args):
@@ -572,6 +579,74 @@ def test_atomic_approval_and_owned_event(warehouse, sources, monkeypatch):
     ]
 
 
+def test_evidence_wakeup_dispatches_only_the_bound_build(warehouse, sources):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    client, _, factory, _ = warehouse
+    state = client.app.state
+    a, b = sources("初版"), sources("修订")
+    commit(client, propose(client, [topic()], bind([a])))
+    build_release(client)
+    draft = propose(client, [topic(operation="update")], bind([b]))
+    sent = []
+
+    def inject(db, tx):
+        if not tx.parent and db.bind is state.engine:
+            db.info.update(outbox_settings=state.settings, outbox_dispatcher=sent.append)
+
+    event.listen(Session, "after_transaction_create", inject)
+    try:
+        source = approve(client, draft)["build_job_id"]
+    finally:
+        event.remove(Session, "after_transaction_create", inject)
+    assert len(sent) == 1 and sent[0] != source
+    with factory() as db:
+        assert db.get(BackgroundJob, source).state == "pending_dispatch"
+        assert db.get(Build, sent[0]).project_id == "proj_dw"
+        assert db.get(BackgroundJob, sent[0]).state == "queued"
+    path = REVIEW + "/items/" + draft["proposal_id"]
+    delivery = data(client.get(path))["delivery"]
+    assert (
+        delivery["waiting_reason"] == "build_queued"
+        and "view_build" in delivery["available_actions"]
+    )
+    headers = member(warehouse, "limited_viewer", "distill:manage")
+    limited = data(client.get(path, headers=headers))["delivery"]
+    assert (
+        limited["waiting_reason"] == "build_queued"
+        and "view_build" not in limited["available_actions"]
+    )
+
+
+def test_delivery_distinguishes_superseded_release_from_rollback(warehouse, sources):
+    client = warehouse[0]
+    first = propose(client, [topic()], bind([sources("原规范")]))
+    commit(client, first)
+    old = build_release(client)
+    intro = "先核对日期。"
+    second = propose(
+        client,
+        [topic(BODY.replace(PARA, intro + "\n\n" + PARA), "update")],
+        bind([sources("新规范")], intro),
+    )
+    commit(client, second)
+    new = build_release(client)
+
+    def delivery(item):
+        return data(client.get(REVIEW + "/items/" + item["proposal_id"]))["delivery"]
+
+    historical = delivery(first)
+    assert historical["state"] == "succeeded" and historical["stage"] == "published"
+    assert historical["waiting_reason"] == "release_superseded"
+    assert "refresh" not in historical["available_actions"] and not historical["effective"]
+    assert delivery(second)["effective"]
+    path = JOBS.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    data(client.post(path, json=dict(expected_release_id=new)))
+    assert delivery(second)["waiting_reason"] == "release_rolled_back"
+    assert delivery(first)["effective"]
+
+
 def test_paragraph(warehouse, sources):
     client, _, factory, _ = warehouse
     a, b = sources("原规范"), sources("新规范")
@@ -655,6 +730,7 @@ def test_metric(warehouse, sources):
         )
     delivery = data(client.get(REVIEW + "/items/" + approved["proposal_id"]))["delivery"]
     assert delivery["effective"] and delivery["published_release"] == new
+    assert delivery["waiting_reason"] is None and not delivery["available_actions"]
 
 
 def test_stale_evidence_only_patch_rejects_after_new_commit(warehouse, sources):
