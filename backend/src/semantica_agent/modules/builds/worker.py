@@ -20,6 +20,11 @@ from semantica_agent.modules.jobs.usecases import (
     live_attempt,
     lock_job,
 )
+from semantica_agent.modules.projects.pg_scope import (
+    authorize_evolution_scope,
+    authorize_grain_scope,
+)
+from semantica_agent.modules.warehouse.grain import active_grain_blocks
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
 from .events import check_approvals, complete_covered
@@ -72,6 +77,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             or build.stage != "verify"
             or current_id(session, pid) != build.base_release
             or (project.git_head or "empty_tree") != build.c_commit
+            or inputs["c_commit"] != build.c_commit
             or current_snapshot_ref(session, pid) != inputs["a_version"]
             or project.default_dialect != inputs["policy"]["dialect"]
         ):
@@ -86,9 +92,18 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 or cfg.max_deletions != inputs["policy"]["max_deletions"]
             ):
                 raise AppError.conflict("BUILD_SCOPE_CHANGED", "数仓范围已变更")
+            if inputs.get("grain_proofs"):
+                authorize_evolution_scope(
+                    session, project_id=pid, actor_user_id=actor.user.user_id, action="build"
+                )
+                if active_grain_blocks(session, pid, inputs):
+                    raise AppError.conflict("GRAIN_PROOF_INVALID", "粒度证明已失效，请重新构建")
             from .join_guard import join_blocks
 
-            if join_blocks(session, project, inputs):
+            if join_blocks(
+                session, project, inputs,
+                actor_user_id=actor.user.user_id, permission="builds:manage",
+            ):
                 raise AppError.conflict("JOIN_REPORT_INVALID", "关联证明失效，请重新构建")
         check_approvals(session, pid, inputs)
         transition = _transition(session, project, build, job, actor)
@@ -161,6 +176,17 @@ def _check_inputs(session, settings, engine, project, job):
     if current_id(session, job.project_id) != build.base_release:
         raise AppError.conflict("BUILD_BASE_CHANGED", "生效基准已变化")
     actor = _build_actor(session, job)
+    frozen = json.loads(build.manifest)
+    if frozen.get("grain_proofs"):
+        authorize_grain_scope(
+            session,
+            project_id=job.project_id,
+            actor_user_id=actor.user.user_id,
+            permission="builds:manage",
+            write=False,
+        )
+        if active_grain_blocks(session, job.project_id, frozen):
+            raise AppError.conflict("GRAIN_PROOF_INVALID", "构建期间粒度证明已失效")
     transition = _transition(session, project, build, job, actor)
     manifest, delta = compile_manifest(
         session,

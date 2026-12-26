@@ -144,7 +144,13 @@ def _read(
                 check_scope(session, settings, pid, inputs)
             a_recall_enabled = a_recall_enabled and effective_recall(session, inputs, version)
             blocked = _runtime_blocks(
-                session, settings, project, inputs, online_recall=a_recall_enabled
+                session,
+                settings,
+                project,
+                inputs,
+                online_recall=a_recall_enabled,
+                actor_user_id=user_id,
+                permission=permission,
             )
             restrict(inputs, blocked)
             hidden = blocked.keys() & inputs.get("topics", {}).keys()
@@ -202,15 +208,41 @@ def _exclude_withdrawn(session, pid, inputs):
     return sections
 
 
-def _runtime_blocks(session, settings, project, inputs, *, online_recall=None):
+def _runtime_blocks(
+    session,
+    settings,
+    project,
+    inputs,
+    *,
+    online_recall=None,
+    actor_user_id=None,
+    permission="ask:chat",
+):
     from .impacts import blocking_reasons
 
     return blocking_reasons(
-        runtime_impacts(session, settings, project, inputs, online_recall=online_recall)
+        runtime_impacts(
+            session,
+            settings,
+            project,
+            inputs,
+            online_recall=online_recall,
+            actor_user_id=actor_user_id,
+            permission=permission,
+        )
     )
 
 
-def runtime_impacts(session, settings, project, inputs, *, online_recall=None):
+def runtime_impacts(
+    session,
+    settings,
+    project,
+    inputs,
+    *,
+    online_recall=None,
+    actor_user_id=None,
+    permission="ask:chat",
+):
     """Apply negative evidence only. Never add an unpublished asset to a pinned read."""
     from semantica_agent.modules.warehouse.models import DtbPullBatch
 
@@ -240,8 +272,32 @@ def runtime_impacts(session, settings, project, inputs, *, online_recall=None):
         if not any(row["id"] == item["id"] and not row["recovery_basis"] for row in blocked[ref]):
             blocked[ref].append(dict(item, recovery_basis=None))
 
+    # Declaration state changes without a new B delivery. Check even the same batch.
+    if inputs.get("grain_proofs"):
+        from ..projects.pg_scope import authorize_grain_scope
+        from ..warehouse.grain import active_grain_blocks
+
+        if actor_user_id:
+            try:
+                authorize_grain_scope(
+                    session, project_id=pid, actor_user_id=actor_user_id, permission=permission
+                )
+                grain_blocks = active_grain_blocks(session, pid, inputs)
+            except AppError as exc:
+                if exc.status_code not in (401, 403):
+                    raise
+                # Keep unrelated assets readable, including on SQLite without RLS.
+                grain_blocks = active_grain_blocks(session, pid, inputs, authorized=False)
+        else:
+            grain_blocks = active_grain_blocks(session, pid, inputs)
+        for ref, reasons in grain_blocks.items():
+            for reason in reasons:
+                merge(ref, cause(inputs, ref, "grain_proof", reason, reason))
+
     try:
-        for ref, diagnostics in join_blocks(session, project, inputs).items():
+        for ref, diagnostics in join_blocks(
+            session, project, inputs, actor_user_id=actor_user_id, permission=permission
+        ).items():
             for join, report, reason in diagnostics:
                 merge(ref, cause(inputs, join, "join_proof", report, f"{join} · {reason}"))
         if latest == inputs["b_version"] and comparable(session, inputs, inputs):
@@ -250,7 +306,12 @@ def runtime_impacts(session, settings, project, inputs, *, online_recall=None):
         if online_recall:
             try:
                 candidate = compile_sources(
-                    session, settings, session.get(Project, pid), allow_stale=True
+                    session,
+                    settings,
+                    session.get(Project, pid),
+                    allow_stale=True,
+                    actor_user_id=actor_user_id,
+                    grain_permission=permission,
                 )
             except (AppError, ValueError, OSError, KeyError, TypeError):
                 # A draft or stale topic must not prevent checking the live B snapshot.

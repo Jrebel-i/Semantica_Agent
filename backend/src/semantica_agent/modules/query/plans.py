@@ -403,7 +403,12 @@ def submission_scope(db, settings, plan):
     project = db.get(Project, pid)
     manifest = baseline(db, pid, plan.release_id)
     check_scope(db, settings, pid, manifest)
-    restrict(manifest, _runtime_blocks(db, settings, project, manifest))
+    restrict(
+        manifest,
+        _runtime_blocks(
+            db, settings, project, manifest, actor_user_id=plan.user_id, permission="ask:chat"
+        ),
+    )
     return manifest
 
 

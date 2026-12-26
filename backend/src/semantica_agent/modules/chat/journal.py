@@ -137,7 +137,15 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                 if view["b_version"]:
                     check_scope(db, settings, run.project_id, view)
                 online = effective_recall(db, view, run.release_id)
-                blocked = _runtime_blocks(db, settings, project, view, online_recall=online)
+                blocked = _runtime_blocks(
+                    db,
+                    settings,
+                    project,
+                    view,
+                    online_recall=online,
+                    actor_user_id=run.user_id,
+                    permission="ask:chat",
+                )
                 cache[key] = (
                     set(blocked) | set(view["quarantine"]),
                     withdrawals(db, run.project_id, view["documents"])

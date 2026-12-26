@@ -245,7 +245,8 @@ def _record(db, actor, request_id, project, view, inputs, work, report, settings
                 payload.summary = item.reason
                 file = payload.files[0]
                 validate_ledger_draft(
-                    db, project, view["b_version"], file.file_path, file.structured_doc
+                    db, project, view["b_version"], file.file_path, file.structured_doc,
+                    actor_user_id=actor.user.user_id, grain_permission="distill:manage",
                 )
                 detail = _register_draft(db, project, actor, payload, request_id, _utc_now())
                 item.proposal_id = detail.proposal_id
@@ -302,7 +303,14 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
     with factory() as db:
         project, _ = _warehouse(db, project_id, actor, False)
         try:
-            view = compile_sources(db, state.settings, project, allow_stale=True)
+            view = compile_sources(
+                db,
+                state.settings,
+                project,
+                allow_stale=True,
+                actor_user_id=actor.user.user_id,
+                grain_permission="distill:manage",
+            )
             inputs = {
                 key: view[key]
                 for key in ("a_version", "b_version", "c_commit", "scope_hash", "manifest_sha256")

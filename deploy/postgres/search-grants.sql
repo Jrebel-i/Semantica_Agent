@@ -56,7 +56,8 @@ GRANT SELECT (decision_id, project_id, action, evidence_sha256, proposal_id, rev
 GRANT SELECT (project_id, proposal_id, revision, evidence_sha256, manifest_sha256, base_c_commit)
     ON public.distillation_revisions TO semantica_builder;
 
--- 0065. Evolution history is retained. Builders only inspect grain fingerprints.
+-- 0065/0066. Grain-only runtime access is fenced by grain_scope RLS.
+-- Builders retain only the nine fingerprint columns under evolution_builder_read.
 GRANT USAGE ON SCHEMA semantica_evolution TO semantica_runtime, semantica_builder;
 GRANT SELECT, INSERT, UPDATE ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.project_evolution_policies,

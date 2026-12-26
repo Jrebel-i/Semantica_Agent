@@ -132,7 +132,7 @@ def _shorthand_identity(row, link):
     )
 
 
-def check_routes(db, proposal, runs):
+def check_routes(db, proposal, runs, *, actor_user_id=None):
     """An edited draft must still implement its verified statements at approval time."""
     revision = db.scalar(
         select(DistillationRevision).filter_by(
@@ -256,7 +256,8 @@ def check_routes(db, proposal, runs):
         project = db.get(Project, proposal.project_id)
         if project.project_type == "warehouse":
             analyzed = analyze(
-                db, project, docs, revision.b_snapshot_ref, current_tree=False, include_yaml=False
+                db, project, docs, revision.b_snapshot_ref, current_tree=False, include_yaml=False,
+                actor_user_id=actor_user_id, grain_permission="distill:manage",
             )
             if any(ref not in analyzed or not analyzed[ref].sql_eligible for ref in physical_refs):
                 raise invalid()
@@ -849,7 +850,8 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     if warehouse and live.frozen.get("b_snapshot_ref"):
         try:
             catalog = PinnedZoneBCatalog.from_session(
-                db, live.project_id, live.frozen["b_snapshot_ref"]
+                db, live.project_id, live.frozen["b_snapshot_ref"],
+                actor_user_id=user_id, grain_permission="distill:manage",
             )
         except ValueError:
             raise invalid() from None
@@ -1121,6 +1123,8 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             live.frozen["b_snapshot_ref"],
             current_tree=False,
             include_yaml=False,
+            actor_user_id=user_id,
+            grain_permission="distill:manage",
         )
         if any(ref not in assets or not assets[ref].sql_eligible for ref in plan.physical):
             raise invalid()
@@ -1285,4 +1289,6 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     if approved and proposal_row is not None:
         proposal_row.summary = "跨篇迁移，已自动通过"
         db.flush()
-    return _build_proposal_detail(db, proposal_row) if proposal_row is not None else item
+    if proposal_row is None:
+        return item
+    return _build_proposal_detail(db, proposal_row, viewer=actor)

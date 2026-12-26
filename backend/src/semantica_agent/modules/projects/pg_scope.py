@@ -4,7 +4,7 @@ import re
 from contextlib import contextmanager
 from typing import Literal, get_args
 
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -120,16 +120,28 @@ def _preflight_evolution(db):
     if len(rows) != len(tables) or not all(row.safe for row in rows):
         raise _failure("演进表角色或项目隔离未通过核验")
 
-    def predicate(role):
+    general = "(current_setting('semantica.evolution_scope'::text, true) = 'authorized'::text)"
+
+    def predicate(role, scope=general):
         return (
             "(((project_id)::text = NULLIF("
             "current_setting('semantica.project_id'::text, true), ''::text)) "
-            "AND (current_setting('semantica.evolution_scope'::text, true) = 'authorized'::text) "
-            f"AND (CURRENT_USER = '{role}'::name))"
+            f"AND {scope} AND (CURRENT_USER = '{role}'::name))"
         )
 
     runtime = predicate(_RUNTIME)
-    expected = {(table, "evolution_project_scope"): ("ALL", runtime, runtime) for table in tables}
+    grain, *governance = tables
+    expected = {
+        (table, "evolution_project_scope"): ("ALL", runtime, runtime) for table in governance
+    }
+    setting = "current_setting('semantica.grain_scope'::text, true)"
+    read = predicate(
+        _RUNTIME, f"(({setting} = ANY (ARRAY['read'::text, 'write'::text])) OR {general})"
+    )
+    write = predicate(_RUNTIME, f"(({setting} = 'write'::text) OR {general})")
+    expected[grain, "grain_runtime_read"] = ("SELECT", read, None)
+    expected[grain, "grain_runtime_insert"] = ("INSERT", None, write)
+    expected[grain, "grain_runtime_update"] = ("UPDATE", write, write)
     expected["zone_b_grain_declarations", "evolution_builder_read"] = (
         "SELECT",
         predicate(_BUILDER),
@@ -183,6 +195,64 @@ def authorize_evolution_scope(
             _bind_project(db, project_id)
             _verify(db, project)
             db.execute(text("SELECT set_config('semantica.evolution_scope','authorized',true)"))
+
+
+def authorize_grain_scope(
+    db: Session,
+    *,
+    project_id: str,
+    actor_user_id: str | None,
+    permission: str = "knowledge:assets",
+    write: bool = False,
+) -> None:
+    """Grant only grain access in this transaction, preserving any existing write scope."""
+    if not isinstance(project_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", project_id
+    ):
+        raise ValueError("Invalid evolution project_id")
+    if (
+        not isinstance(actor_user_id, str)
+        or not actor_user_id.strip()
+        or type(write) is not bool
+        or not isinstance(permission, str)
+        or (write and permission != "knowledge:assets")
+        or permission not in (
+            "ask:chat",
+            "knowledge:assets",
+            "retrieval:debug",
+            "builds:manage",
+            "distill:manage",
+        )
+    ):
+        raise _failure("演进操作或用户身份无效")
+    with db.no_autoflush:
+        actor = resolve_job_actor(
+            db, user_id=actor_user_id, job_id="evolution_grain", project_id=project_id
+        )
+        require_permission(actor, permission, project_id=project_id)
+        # Fetch scalar columns so read-only callers never mutate or overwrite ORM identity state.
+        project = db.execute(
+            select(Project.project_id, Project.status, Project.owner_token).where(
+                Project.project_id == project_id
+            )
+        ).one_or_none()
+        if not project or project.status != "active":
+            raise AppError.conflict("PROJECT_NOT_READY", "项目不可用")
+        if db.get_bind().dialect.name != "postgresql":
+            return
+        # Connection-level savepoint avoids Session.flush() inside read-only no_autoflush callers.
+        with db.connection().begin_nested():
+            preflight(db, _RUNTIME)
+            _preflight_evolution(db)
+            _bind_project(db, project_id)
+            _verify(db, project)
+            db.execute(
+                text("""
+                    SELECT set_config('semantica.grain_scope', :scope, true)
+                    WHERE current_setting('semantica.grain_scope', true) IS DISTINCT FROM 'write'
+                """),
+                {"scope": "write" if write else "read"},
+            )
 
 
 def _failure(reason: str = "PostgreSQL 角色、RLS 或写入策略未通过核验"):
