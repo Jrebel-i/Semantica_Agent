@@ -216,7 +216,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
           {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
         </button>
-        <button aria-label="我的待办" onClick={() => setDialog('tasks')}><Bell size={18} /></button>
+        <button aria-label="我的待办" aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} /></button>
       </header>
       {(outage || comparison.status === 'mismatch') && <div role="status" data-testid="system-alert-banner"
         className="flex items-center justify-between gap-2 bg-[var(--tint2)] px-4 py-2 text-sm text-[var(--warning)]">
@@ -243,10 +243,11 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
         onClick={() => openConversation(row.session_id)}>{row.title}</button>)}
       {!results.length && !conversations.length && <RequestStateView state={{ kind: 'filtered-empty', onClear: () => setQuery('') }} />}
     </AccessibleModal>
-    <AccessibleModal open={dialog === 'tasks'} title="我的待办" onClose={close}>
-      {unresolved ? <RequestStateView state={{ kind: 'empty', title: '请先选择所属项目', description: '项目确认后可查看待办。' }} />
-        : <WorkbenchTasks session={session} project={activeProject} close={close} />}
-    </AccessibleModal>
+    {dialog === 'tasks' && (unresolved ? <AccessibleModal open title="我的待办" onClose={close}>
+      <RequestStateView state={{ kind: 'empty', title: '请先选择所属项目', description: '项目确认后可查看待办。' }} />
+    </AccessibleModal> : <WorkbenchTasks key={JSON.stringify([session.session_id, user.user_id, activeProject?.project_id,
+      activeProject?.status, activeProject?.type, !!nav.ask, session.credential_status?.dtb_dev_key_bound])}
+      session={session} project={activeProject} close={close} />)}
     <AccessibleModal open={dialog === 'status'} title="工作台版本与就绪核验" onClose={close} testId="version-status-dialog">
       <dl className="grid grid-cols-2 gap-3 text-sm">
         <dt>后端构建标识</dt><dd>{api?.build_id ?? '未知'}</dd>
