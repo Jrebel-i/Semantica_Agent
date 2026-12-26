@@ -1031,6 +1031,50 @@
         "title": "ApiEnvelope[BuildPage]",
         "type": "object"
       },
+      "ApiEnvelope_BusinessRequests_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BusinessRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[BusinessRequests]",
+        "type": "object"
+      },
       "ApiEnvelope_CaseItem_": {
         "properties": {
           "code": {
@@ -2657,6 +2701,44 @@
           "request_id"
         ],
         "title": "ApiEnvelope[ModelCapabilityProbeResultData]",
+        "type": "object"
+      },
+      "ApiEnvelope_NoneType_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "title": "Data",
+            "type": "null"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[NoneType]",
         "type": "object"
       },
       "ApiEnvelope_OssieReport_": {
@@ -6048,6 +6130,52 @@
         "title": "ApiEnvelope[bool]",
         "type": "object"
       },
+      "ApiEnvelope_dict_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[dict]",
+        "type": "object"
+      },
       "ApiEnvelope_list_CliCard__": {
         "properties": {
           "code": {
@@ -7397,6 +7525,136 @@
           "second"
         ],
         "title": "BusinessQuestion",
+        "type": "object"
+      },
+      "BusinessRequest": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "definition": {
+            "title": "Definition",
+            "type": "string"
+          },
+          "dialect": {
+            "title": "Dialect",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "formula": {
+            "title": "Formula",
+            "type": "string"
+          },
+          "metric_name": {
+            "title": "Metric Name",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "required_filters": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Filters",
+            "type": "array"
+          },
+          "sa_id": {
+            "title": "Sa Id",
+            "type": "string"
+          },
+          "sa_name": {
+            "title": "Sa Name",
+            "type": "string"
+          },
+          "selected_dimensions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Selected Dimensions",
+            "type": "array"
+          },
+          "selected_segments": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Selected Segments",
+            "type": "array"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "sql_sha256": {
+            "title": "Sql Sha256",
+            "type": "string"
+          },
+          "target_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Refs",
+            "type": "array"
+          },
+          "upstream_formulas": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Upstream Formulas",
+            "type": "object"
+          }
+        },
+        "required": [
+          "request_id",
+          "project_id",
+          "release_id",
+          "sa_id",
+          "sa_name",
+          "target_refs",
+          "metric_name",
+          "definition",
+          "formula",
+          "required_filters",
+          "selected_dimensions",
+          "selected_segments",
+          "upstream_formulas",
+          "dialect",
+          "sql_sha256",
+          "sha256",
+          "created_at",
+          "expires_at"
+        ],
+        "title": "BusinessRequest",
+        "type": "object"
+      },
+      "BusinessRequests": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BusinessRequest"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BusinessRequests",
         "type": "object"
       },
       "CaseItem": {
@@ -12591,6 +12849,130 @@
           "question"
         ],
         "title": "Gold",
+        "type": "object"
+      },
+      "GrainAction": {
+        "properties": {
+          "action": {
+            "enum": [
+              "confirm",
+              "revoke"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "expected_batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Batch Id"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/GrainItem"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Items",
+            "type": "array"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "action",
+          "items"
+        ],
+        "title": "GrainAction",
+        "type": "object"
+      },
+      "GrainItem": {
+        "properties": {
+          "batch_id": {
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "business_meaning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Meaning"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "declaration_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Declaration Id"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "schema_core_hash": {
+            "title": "Schema Core Hash",
+            "type": "string"
+          },
+          "scope_hash": {
+            "title": "Scope Hash",
+            "type": "string"
+          },
+          "table_fqn": {
+            "title": "Table Fqn",
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_fqn",
+          "batch_id",
+          "scope_hash",
+          "schema_core_hash"
+        ],
+        "title": "GrainItem",
         "type": "object"
       },
       "GrantUserAccessInput": {
@@ -28291,6 +28673,170 @@
         ]
       }
     },
+    "/api/v1/chat/business-requests": {
+      "get": {
+        "operationId": "business_requests_api_v1_chat_business_requests_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_BusinessRequests_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Business Requests",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/business-requests/{request_id}/cancel": {
+      "post": {
+        "operationId": "cancel_business_api_v1_chat_business_requests__request_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurposeDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_NoneType_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Business",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/business-requests/{request_id}/confirm": {
+      "post": {
+        "operationId": "confirm_business_api_v1_chat_business_requests__request_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurposeDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CliPlan_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Business",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/api/v1/chat/clarifications": {
       "get": {
         "operationId": "cards_api_v1_chat_clarifications_get",
@@ -28389,6 +28935,48 @@
           }
         },
         "summary": "Resolve",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/cli-tasks/summary": {
+      "get": {
+        "operationId": "cli_tasks_summary_api_v1_chat_cli_tasks_summary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_dict_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cli Tasks Summary",
         "tags": [
           "chat"
         ]
@@ -34325,6 +34913,169 @@
           }
         },
         "summary": "Get Project Zone B Catalog Tree",
+        "tags": [
+          "zone-b-dtb-pull"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-b/grain-declarations": {
+      "get": {
+        "operationId": "grain_list_api_v1_knowledge__project_id__zone_b_grain_declarations_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "database",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Database"
+            }
+          },
+          {
+            "in": "query",
+            "name": "table_name",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Table Name"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_dict_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Grain List",
+        "tags": [
+          "zone-b-dtb-pull"
+        ]
+      },
+      "post": {
+        "operationId": "grain_write_api_v1_knowledge__project_id__zone_b_grain_declarations_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrainAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_dict_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Grain Write",
         "tags": [
           "zone-b-dtb-pull"
         ]

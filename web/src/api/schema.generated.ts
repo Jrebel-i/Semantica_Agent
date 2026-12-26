@@ -443,6 +443,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/business-requests": {
+        parameters: EmptyParameters;
+        /** Business Requests */
+        get: operations["business_requests_api_v1_chat_business_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/business-requests/{request_id}/cancel": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Cancel Business */
+        post: operations["cancel_business_api_v1_chat_business_requests__request_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/business-requests/{request_id}/confirm": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Confirm Business */
+        post: operations["confirm_business_api_v1_chat_business_requests__request_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/clarifications": {
         parameters: EmptyParameters;
         /** Cards */
@@ -461,6 +497,18 @@ export interface paths {
         put?: never;
         /** Resolve */
         post: operations["resolve_api_v1_chat_clarifications__clarification_id__resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/cli-tasks/summary": {
+        parameters: EmptyParameters;
+        /** Cli Tasks Summary */
+        get: operations["cli_tasks_summary_api_v1_chat_cli_tasks_summary_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1506,6 +1554,19 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-b/grain-declarations": {
+        parameters: EmptyParameters;
+        /** Grain List */
+        get: operations["grain_list_api_v1_knowledge__project_id__zone_b_grain_declarations_get"];
+        put?: never;
+        /** Grain Write */
+        post: operations["grain_write_api_v1_knowledge__project_id__zone_b_grain_declarations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}": {
         parameters: EmptyParameters;
         /**
@@ -2488,6 +2549,8 @@ export interface components {
         ApiEnvelope_BuildItem_: ApiEnvelope<components["schemas"]["BuildItem"]>;
         /** ApiEnvelope[BuildPage] */
         ApiEnvelope_BuildPage_: ApiEnvelope<components["schemas"]["BuildPage"]>;
+        /** ApiEnvelope[BusinessRequests] */
+        ApiEnvelope_BusinessRequests_: ApiEnvelope<components["schemas"]["BusinessRequests"]>;
         /** ApiEnvelope[CaseItem] */
         ApiEnvelope_CaseItem_: ApiEnvelope<components["schemas"]["CaseItem"]>;
         /** ApiEnvelope[ChangeAdminPasswordData] */
@@ -2562,6 +2625,19 @@ export interface components {
         ApiEnvelope_ModelCapabilitiesListData_: ApiEnvelope<components["schemas"]["ModelCapabilitiesListData"]>;
         /** ApiEnvelope[ModelCapabilityProbeResultData] */
         ApiEnvelope_ModelCapabilityProbeResultData_: ApiEnvelope<components["schemas"]["ModelCapabilityProbeResultData"]>;
+        /** ApiEnvelope[NoneType] */
+        ApiEnvelope_NoneType_: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[OssieReport] */
         ApiEnvelope_OssieReport_: ApiEnvelope<components["schemas"]["OssieReport"]>;
         /** ApiEnvelope[PaginatedData[ChatSessionItem]] */
@@ -2720,6 +2796,21 @@ export interface components {
             code: string;
             /** Data */
             data?: boolean | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[dict] */
+        ApiEnvelope_dict_: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: {
+                [key: string]: unknown;
+            } | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3175,6 +3266,55 @@ export interface components {
             second: string;
             /** Start Line */
             start_line: number;
+        };
+        /** BusinessRequest */
+        BusinessRequest: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Definition */
+            definition: string;
+            /** Dialect */
+            dialect: string;
+            /** Expires At */
+            expires_at: number;
+            /** Formula */
+            formula: string;
+            /** Metric Name */
+            metric_name: string;
+            /** Project Id */
+            project_id: string;
+            /** Release Id */
+            release_id: string;
+            /** Request Id */
+            request_id: string;
+            /** Required Filters */
+            required_filters: string[];
+            /** Sa Id */
+            sa_id: string;
+            /** Sa Name */
+            sa_name: string;
+            /** Selected Dimensions */
+            selected_dimensions: string[];
+            /** Selected Segments */
+            selected_segments: string[];
+            /** Sha256 */
+            sha256: string;
+            /** Sql Sha256 */
+            sql_sha256: string;
+            /** Target Refs */
+            target_refs: string[];
+            /** Upstream Formulas */
+            upstream_formulas: {
+                [key: string]: string;
+            };
+        };
+        /** BusinessRequests */
+        BusinessRequests: {
+            /** Items */
+            items: components["schemas"]["BusinessRequest"][];
         };
         /** CaseItem */
         CaseItem: {
@@ -5021,6 +5161,41 @@ export interface components {
             question: string;
             /** References */
             references?: string[];
+        };
+        /** GrainAction */
+        GrainAction: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "confirm" | "revoke";
+            /** Expected Batch Id */
+            expected_batch_id?: string | null;
+            /** Items */
+            items: components["schemas"]["GrainItem"][];
+            /** Reason */
+            reason?: string | null;
+        };
+        /** GrainItem */
+        GrainItem: {
+            /** Batch Id */
+            batch_id: string;
+            /** Business Meaning */
+            business_meaning?: string | null;
+            /** Columns */
+            columns?: string[];
+            /** Declaration Id */
+            declaration_id?: string | null;
+            /** Evidence Refs */
+            evidence_refs?: string[];
+            /** Reason */
+            reason?: string | null;
+            /** Schema Core Hash */
+            schema_core_hash: string;
+            /** Scope Hash */
+            scope_hash: string;
+            /** Table Fqn */
+            table_fqn: string;
         };
         /**
          * GrantUserAccessInput
@@ -10422,6 +10597,46 @@ export interface operations {
         requestBody: JsonRequest<components["schemas"]["PolicyChange"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_BuildItem_"]>;
     };
+    business_requests_api_v1_chat_business_requests_get: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_BusinessRequests_"]>;
+    };
+    cancel_business_api_v1_chat_business_requests__request_id__cancel_post: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: JsonRequest<components["schemas"]["PurposeDecision"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_NoneType_"]>;
+    };
+    confirm_business_api_v1_chat_business_requests__request_id__confirm_post: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: JsonRequest<components["schemas"]["PurposeDecision"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_CliPlan_"]>;
+    };
     cards_api_v1_chat_clarifications_get: {
         parameters: {
             query: {
@@ -10447,6 +10662,18 @@ export interface operations {
         };
         requestBody: JsonRequest<components["schemas"]["CliResolution"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_CliCard_"]>;
+    };
+    cli_tasks_summary_api_v1_chat_cli_tasks_summary_get: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_dict_"]>;
     };
     pending_api_v1_chat_physical_requests_get: {
         parameters: {
@@ -11728,6 +11955,29 @@ export interface operations {
         };
         requestBody?: never;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_ZoneBCatalogTreeData_"]>;
+    };
+    grain_list_api_v1_knowledge__project_id__zone_b_grain_declarations_get: {
+        parameters: {
+            query?: {
+                database?: string | null;
+                table_name?: string | null;
+                state?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_dict_"]>;
+    };
+    grain_write_api_v1_knowledge__project_id__zone_b_grain_declarations_post: {
+        parameters: ProjectParameters;
+        requestBody: JsonRequest<components["schemas"]["GrainAction"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_dict_"]>;
     };
     get_project_zone_b_table_detail_api_v1_knowledge__project_id__zone_b_tables__table_fqn__get: {
         parameters: {

@@ -128,7 +128,7 @@ def cancel_business(
     )
 
 
-def _snapshot_view(db, settings, project, release_id):
+def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
     """Build the runtime-filtered release view directly on the outer impact_snapshot session."""
     from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.builds.policy import baseline, digest, published_row, restrict
@@ -153,7 +153,15 @@ def _snapshot_view(db, settings, project, release_id):
     a_recall = effective_recall(db, inputs, release_id)
     if inputs["b_version"]:
         check_scope(db, settings, pid, inputs)
-    blocked = _runtime_blocks(db, settings, project, inputs, online_recall=a_recall)
+    blocked = _runtime_blocks(
+        db,
+        settings,
+        project,
+        inputs,
+        online_recall=a_recall,
+        actor_user_id=actor_user_id,
+        permission="ask:chat",
+    )
     restrict(inputs, blocked)
     hidden = blocked.keys() & inputs.get("topics", {}).keys()
     hide_topics(inputs, hidden)
@@ -247,7 +255,7 @@ def _clarification_deadlines(db, settings, project, uid, now):
 
     for release_id, rows in by_release.items():
         try:
-            release = _snapshot_view(db, settings, project, release_id)
+            release = _snapshot_view(db, settings, project, release_id, actor_user_id=uid)
         except AppError as exc:
             if exc.code in {"INVALID_CLARIFICATION", "RELEASE_UNAVAILABLE"}:
                 continue

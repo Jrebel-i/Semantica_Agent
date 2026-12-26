@@ -494,9 +494,9 @@ def test_summary_drops_disabled_clarification(warehouse, queries, monkeypatch):
     reads = []
     snapshot = chat_router._snapshot_view
 
-    def count_reads(db, settings, project, release_id):
+    def count_reads(db, settings, project, release_id, **kwargs):
         reads.append(release_id)
-        return snapshot(db, settings, project, release_id)
+        return snapshot(db, settings, project, release_id, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(chat_router, "_snapshot_view", count_reads)
