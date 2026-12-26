@@ -52,7 +52,16 @@ def _match(db, identity, *, lock=False, allow_pending=False):
     if (
         not plan.cli_request
         or plan.cli_request["sa_id"] != actor.sa_id
-        or (not plan.validation and not (allow_pending and plan.cli_request.get("physical")))
+        or (
+            not plan.validation
+            and not (
+                allow_pending
+                and (
+                    plan.cli_request.get("physical")
+                    or plan.cli_request.get("kind") == plans.targets.KIND
+                )
+            )
+        )
     ):
         raise missing()
     return plan
@@ -94,7 +103,10 @@ def execute(request, pid, args):
     identity = _session(request, pid)
     with factory.begin() as db:
         plan = _match(db, identity, lock=True, allow_pending=True)
-        v = plan.validation or plan.cli_request["physical"]
+        meta = plan.cli_request
+        v = plan.validation or (
+            meta if meta.get("kind") == plans.targets.KIND else meta["physical"]
+        )
         changed = args["dialect"] != v["dialect"] or digest(args["sql"]) not in {
             plan.cli_request["input_digest"],
             digest(v["sql"]),

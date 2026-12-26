@@ -4,7 +4,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
@@ -14,7 +14,7 @@ from semantica_agent.modules.builds.models import Rollback
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.dependencies import require_actor
-from semantica_agent.modules.iam.models import AuthSession
+from semantica_agent.modules.iam.models import AuthSession, IamUser
 from semantica_agent.modules.iam.usecases import _as_utc, _record_audit, _utc_now
 from semantica_agent.modules.mcp.models import McpSession
 from semantica_agent.modules.projects.models import Project
@@ -51,8 +51,8 @@ def rollback_marker(db, pid):
     )
 
 
-def eligible(db, plan):
-    plans.require_active(db, plan)
+def eligible(db, plan, *, now=None):
+    plans.require_active(db, plan, now=now)
     ctx = db.get(McpSession, plan.mcp_session)
     sa = db.get(McpServiceAccount, ctx.sa_id)
     meta = plan.cli_request
@@ -67,12 +67,12 @@ def eligible(db, plan):
         or meta["version"] != v["version"]
         or plan.slot != digest("mcp:" + ctx.session_hash)
         or meta["rollback"] != rollback_marker(db, plan.project_id)
-        or v["expires_at"] <= _utc_now().timestamp()
+        or v["expires_at"] <= (now or _utc_now()).timestamp()
         or v["sha256"] != digest(v["sql"])
     ):
         raise plans.stale()
-    if v.get("request_type") == "physical_check":
-        intent = plans.targets.purpose(db, plan)
+    if v.get("request_type") == "physical_check" or meta.get("kind") == plans.targets.KIND:
+        intent = plans.targets.purpose(db, plan, now=now)
         if not intent or any(v.get(k) != value for k, value in intent.items()):
             raise plans.stale()
     elif (
@@ -142,13 +142,13 @@ def _owner(request, pid):
     return actor
 
 
-def require_login(db, session_id, uid, *, lock=False):
+def require_login(db, session_id, uid, *, lock=False, now=None):
     login = db.get(AuthSession, session_id, with_for_update=lock)
     if (
         not login
         or login.user_id != uid
         or login.revoked_at
-        or _as_utc(login.expires_at) <= _utc_now()
+        or _as_utc(login.expires_at) <= (now or _utc_now())
     ):
         raise plans.stale()
 
@@ -157,11 +157,14 @@ def lock_owner(db, actor, plan):
     if db.get_bind().dialect.name == "sqlite":
         db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     db.get(Project, plan.project_id, with_for_update=True)
+    user = db.get(IamUser, actor.user.user_id, with_for_update=True, populate_existing=True)
+    if not user or user.status != "active":
+        raise plans.stale()
     require_login(db, actor.session_id, actor.user.user_id, lock=True)
     ctx = db.get(McpSession, plan.mcp_session, with_for_update=True)
     if not ctx or not db.get(McpServiceAccount, ctx.sa_id, with_for_update=True):
         raise plans.stale()
-    live = db.get(plans.QueryPlan, plan.slot, with_for_update=True)
+    live = db.get(plans.QueryPlan, plan.slot, with_for_update=True, populate_existing=True)
     if (
         not live
         or live.revision != plan.revision
@@ -181,6 +184,71 @@ def owner_slots(uid, pid):
         p.cli_request.is_not(None),
         p.mcp_session.is_not(None),
     )
+
+
+def task_deadlines(db, settings, actor, pid, now):
+    """Filter in SQL first, then check frozen dependencies against one live release."""
+    from . import cli_business, cli_physical
+
+    p = plans.QueryPlan
+    m, v = p.cli_request, p.validation
+    ts = int(now.timestamp())
+    current = plans.current_id(db, pid)
+    if not current:
+        return
+    candidates = owner_slots(actor.user.user_id, pid).where(
+        p.release_id == current,
+        m["approval"].as_string().is_(None),
+        or_(m["login_id"].as_string().is_(None), m["login_id"].as_string() == actor.session_id),
+        or_(
+            and_(v.is_not(None), v["expires_at"].as_integer() > ts),
+            and_(
+                v.is_(None),
+                m["kind"].as_string() == cli_business.KIND,
+                m["status"].as_string() == "pending",
+                m["expires_at"].as_integer() > ts,
+            ),
+            and_(
+                v.is_(None),
+                m["request_id"].as_string().is_not(None),
+                m["physical"]["expires_at"].as_integer() > ts,
+            ),
+        ),
+    )
+    manifest = None
+    dependencies = {}
+    for plan in db.scalars(candidates):
+        meta = plan.cli_request
+        try:
+            if plan.validation:
+                eligible(db, plan, now=now)
+                kind, proof = "query_plan", plan.validation
+            elif meta.get("kind") == cli_business.KIND:
+                cli_business.check_pending(db, plan, now=now)
+                kind, proof = "metric_purpose", meta
+            else:
+                cli_physical._card(db, plan, now=now)
+                kind, proof = "physical_request", meta["physical"]
+            if manifest is None:
+                manifest = plans.submission_scope(db, settings, plan)
+            if meta.get("kind") == cli_business.KIND:
+                cli_business.verify_proofs(meta, manifest)
+            if "refs" in proof:
+                refs = frozenset(proof["refs"]) | frozenset(plan.selected_refs)
+                if refs not in dependencies:
+                    dependencies[refs] = plans.targets.dependencies(manifest, refs)
+                if dependencies[refs] != proof["dependency_digest"]:
+                    continue
+            else:
+                # Older physical cards predate the stored set of verified origins.
+                result, _ = plans.validate(
+                    manifest, proof["sql"], proof["dialect"], set(), physical_scope=proof["scope"]
+                )
+                if not result["valid"] or result["dependency_digest"] != proof["dependency_digest"]:
+                    continue
+        except (AppError, KeyError, ValueError):
+            continue
+        yield kind, proof["expires_at"]
 
 
 def _validated(uid, pid):

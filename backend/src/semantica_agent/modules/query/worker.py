@@ -30,12 +30,60 @@ class _LeaseLost(Exception):
     pass
 
 
+def _lock_plan(db, key, job, lock):
+    from semantica_agent.modules.iam.models import AuthSession, IamUser
+    from semantica_agent.modules.mcp.models import McpSession
+    from semantica_agent.modules.projects.models import Project
+    from semantica_agent.modules.workspace.models import McpServiceAccount
+
+    p = plans.QueryPlan
+    ids = db.execute(
+        select(
+            Execution.project_id,
+            Execution.slot,
+            p.mcp_session,
+            p.cli_request["login_id"].as_string(),
+        )
+        .join(p, p.slot == Execution.slot)
+        .where(Execution.query_exec_id == key, Execution.job_id == job.job_id)
+    ).one_or_none()
+    if not ids or ids.project_id != job.project_id:
+        raise _LeaseLost
+    pid, slot, sid, login_id = ids
+    lock(Project, pid)
+    # Match IAM disable-user lock order (IamUser -> AuthSession) globally.
+    lock(IamUser, job.user_id)
+    if login_id:
+        lock(AuthSession, login_id)
+    if sid and (ctx := lock(McpSession, sid)):
+        lock(McpServiceAccount, ctx.sa_id)
+    plan = lock(p, slot)
+    if not plan or (
+        plan.project_id,
+        plan.mcp_session,
+        (plan.cli_request or {}).get("login_id"),
+    ) != (pid, sid, login_id):
+        raise _LeaseLost
+    return slot
+
+
 @contextmanager
 def _locked(engine, job):
     with create_session_factory(engine).begin() as db:
+
+        def lock(model, identity):
+            return db.get(model, identity, with_for_update=True, populate_existing=True)
+
+        key = job.payload["query_exec_id"]
         if engine.dialect.name == "sqlite":
+            # BEGIN IMMEDIATE serializes all writers, including recovery of an orphaned intent.
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        lease = db.get(BackgroundJob, job.job_id, with_for_update=True)
+            slot = db.scalar(select(Execution.slot).where(Execution.query_exec_id == key))
+        else:
+            slot = _lock_plan(db, key, job, lock)
+        # Recovery updates the job before locking its execution. A stale worker must
+        # stop here without ever contending for the execution row.
+        lease = lock(BackgroundJob, job.job_id)
         if (
             not lease
             or lease.state != "running"
@@ -44,12 +92,17 @@ def _locked(engine, job):
             or _as_utc(lease.lease_until) <= _utc_now()
         ):
             raise _LeaseLost
-        row = db.get(Execution, job.payload["query_exec_id"], with_for_update=True)
-        if not row or (row.job_id, row.project_id, row.user_id, row.version) != (
-            job.job_id,
-            job.project_id,
-            job.user_id,
-            job.dedupe_key,
+        row = lock(Execution, key)
+        if (
+            not row
+            or row.slot != slot
+            or (row.job_id, row.project_id, row.user_id, row.version)
+            != (
+                job.job_id,
+                job.project_id,
+                job.user_id,
+                job.dedupe_key,
+            )
         ):
             raise _LeaseLost
         yield db, row
@@ -108,27 +161,15 @@ def _bounded(client, seconds):
 
 
 def _lock_grants(db, row):
-    """Serialize IAM, login, SA and credential writers in the same order as lock_owner."""
+    """Project, IamUser, sessions, SA and plan are already locked by _locked."""
     from semantica_agent.modules.builds.models import CurrentRelease
     from semantica_agent.modules.credentials.models import Credential
     from semantica_agent.modules.credentials.usecases import PURPOSE_USER_DTB_DEV_KEY
-    from semantica_agent.modules.iam.models import AuthSession, IamRole, IamUser
-    from semantica_agent.modules.mcp.models import McpSession
-    from semantica_agent.modules.projects.models import Project, ProjectMember
-    from semantica_agent.modules.workspace.models import McpServiceAccount
+    from semantica_agent.modules.iam.models import IamRole, IamUser
+    from semantica_agent.modules.projects.models import ProjectMember
 
-    db.get(Project, row.project_id, with_for_update=True)
-    plan = db.get(plans.QueryPlan, row.slot)
-    if plan and plan.mcp_session:
-        login_id = (plan.cli_request or {}).get("login_id")
-        if login_id:
-            db.get(AuthSession, login_id, with_for_update=True)
-        ctx = db.get(McpSession, plan.mcp_session, with_for_update=True)
-        if ctx:
-            db.get(McpServiceAccount, ctx.sa_id, with_for_update=True)
-        db.get(plans.QueryPlan, row.slot, with_for_update=True)
     db.get(CurrentRelease, row.project_id, with_for_update=True)
-    user = db.get(IamUser, row.user_id, with_for_update=True)
+    user = db.get(IamUser, row.user_id, populate_existing=True)
     if not user:
         raise plans.stale()
     member = db.get(ProjectMember, (row.project_id, row.user_id), with_for_update=True)
