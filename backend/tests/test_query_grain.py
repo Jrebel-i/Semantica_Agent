@@ -60,6 +60,37 @@ def test_join_requires_same_release_approved_direction_and_complete_keys(publish
             check(sql, published)
 
 
+def test_metric_windows_cannot_borrow_bounds_from_another_scan(published):
+    from test_join_proofs import METRIC
+    from test_query_mapping import NET, SALES
+    from test_query_mapping import check as check_metrics
+
+    # Exercise mapping independently of join approval with two dated metrics.
+    window = published["evidence"][NET]["payload"]["required_filters"]
+    published["evidence"][METRIC]["payload"]["required_filters"] = window
+    node = next(n for n in published["graph"] if n["id"] == METRIC)
+    node["payload"]["required_filters"] = window
+    sql = (
+        f"SELECT ROUND(SUM(s.net_sales_amt),2), COUNT(t.ticket_no) FROM {SALES} s "
+        f"JOIN {LEFT} t ON s.day_num=t.day_num WHERE "
+    )
+    first = "s.day_num=20260601 AND "
+    second = "t.day_num>=20260601 AND t.day_num<=20260601"
+    assert {NET, METRIC} <= check_metrics(published, sql + first + second, NET, METRIC)
+    with pytest.raises(ValueError, match="时间窗口不一致"):
+        different = "t.day_num>=20260601 AND t.day_num<=20260602"
+        check_metrics(published, sql + first + different, NET, METRIC)
+    with pytest.raises(ValueError, match="时间窗口不一致"):
+        check_metrics(
+            published,
+            sql + "s.day_num='20260601' AND t.day_num='2026-06-01'",
+            NET,
+            METRIC,
+        )
+    with pytest.raises(ValueError, match="必选筛选"):
+        check_metrics(published, sql + "s.day_num>=20260601 AND t.day_num<=20260630", NET, METRIC)
+
+
 def test_filtered_optional_join_input_does_not_filter_preserved_rows(published):
     """A filtered right input proves the selected slice only for an inner join."""
     from test_join_proofs import METRIC

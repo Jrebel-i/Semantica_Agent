@@ -2,9 +2,11 @@
 
 import re
 
-import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.doris import Doris
+from sqlglot.dialects.presto import Presto
 from sqlglot.errors import SqlglotError
+from sqlglot.tokens import TokenType
 
 from .scopes import Analysis, analyze
 
@@ -43,6 +45,8 @@ _ARGUMENTS = {
     "group": {"expressions"},
     "limit": {"expression"},
     "star": set(),
+    "cast": {"this", "to"},
+    "datatype": {"this", "expressions"},
 }
 _TYPES = {
     "DATE",
@@ -57,6 +61,75 @@ _TYPES = {
     "VARCHAR",
     "CHAR",
 }
+
+
+class _StrictCastMixin:
+    def _parse_cast(self, strict, safe=None):
+        # sqlglot folds STRING/TEXT and silently drops trailing COLLATE/DEFAULT or empty
+        # DATE() params. Inspect this CAST's exact tokens before normalization.
+        start = self._index
+        function = self._tokens[start - 2] if start >= 2 else None
+        cast = super()._parse_cast(strict, safe)
+        end = self._index
+        alias = self._tokens[end - 2] if end >= 2 else None
+        if isinstance(cast, exp.Cast) and isinstance(cast.to, exp.DataType):
+            # Scope modifier checks strictly to the target type tokens after top-level AS,
+            # so source column names like CAST(t.default AS INT) remain accepted.
+            depth = 0
+            target_start = end
+            for idx in range(start, end):
+                tt = self._tokens[idx].token_type
+                if tt == TokenType.L_PAREN:
+                    depth += 1
+                elif tt == TokenType.R_PAREN:
+                    depth -= 1
+                elif depth == 0 and tt == TokenType.ALIAS:
+                    target_start = idx + 1
+            if any(
+                t.token_type in (TokenType.COLLATE, TokenType.DEFAULT)
+                for t in self._tokens[target_start:end]
+            ):
+                raise ValueError("不支持的转换类型")
+            if cast.to.this == exp.DataType.Type.DATE and not (
+                alias is not None
+                and alias.token_type == TokenType.ALIAS
+                and alias.text.isascii()
+                and alias.text.upper() == "AS"
+                and self._prev is not None
+                and self._prev.token_type == TokenType.DATE
+                and self._prev.text.isascii()
+                and self._prev.text.upper() == "DATE"
+                and self._curr is not None
+                and self._curr.token_type == TokenType.R_PAREN
+            ):
+                raise ValueError("不支持的转换类型")
+            if (
+                isinstance(self, _DorisParser)
+                and function is not None
+                and function.token_type == TokenType.VAR
+                and function.text.isascii()
+                and function.text.upper() == "CAST"
+                and alias is not None
+                and alias.token_type == TokenType.ALIAS
+                and alias.text.isascii()
+                and alias.text.upper() == "AS"
+                and self._prev is not None
+                and self._prev.token_type == TokenType.TEXT
+                and self._prev.text.isascii()
+                and self._prev.text.upper() == "STRING"
+                and self._curr is not None
+                and self._curr.token_type == TokenType.R_PAREN
+            ):
+                cast.to.meta["doris_string"] = True
+        return cast
+
+
+class _DorisParser(_StrictCastMixin, Doris.Parser):
+    pass
+
+
+class _PrestoParser(_StrictCastMixin, Presto.Parser):
+    pass
 
 
 def _check(node, sql, dialect):
@@ -96,8 +169,17 @@ def _check(node, sql, dialect):
         isinstance(node.expression, exp.Literal) and node.expression.is_int
     ):
         raise ValueError("LIMIT 必须为非负整数")
-    if isinstance(node, exp.DataType) and node.this.name not in _TYPES:
-        raise ValueError("不支持的转换类型")
+    if isinstance(node, exp.DataType):
+        if node.this == exp.DataType.Type.DATE and node.args.get("expressions") is not None:
+            raise ValueError("不支持的转换类型")
+        if node.this.name not in _TYPES:
+            if not (
+                dialect == "doris"
+                and node.this == exp.DataType.Type.TEXT
+                and not node.expressions
+                and node.meta.get("doris_string")
+            ):
+                raise ValueError("不支持的转换类型")
     if isinstance(node, exp.Count) and (node.this is None or node.expressions):
         raise ValueError("COUNT 仅支持单个参数")
     check_function_token(node, sql, dialect)
@@ -120,7 +202,12 @@ def parse_readonly(sql: str, dialect: str) -> exp.Select:
     if not isinstance(sql, str) or not sql.strip() or len(sql) > 65536 or "\x00" in sql:
         raise ValueError("SQL 为空或过长")
     try:
-        queries = sqlglot.parse(sql, read=name)
+        if name == "doris":
+            dialect_obj = Doris()
+            queries = _DorisParser(dialect=dialect_obj).parse(dialect_obj.tokenize(sql), sql)
+        else:
+            dialect_obj = Presto()
+            queries = _PrestoParser(dialect=dialect_obj).parse(dialect_obj.tokenize(sql), sql)
         if len(queries) != 1 or not isinstance(queries[0], exp.Select):
             raise ValueError("只允许一条 SELECT 查询")
         tree = queries[0]

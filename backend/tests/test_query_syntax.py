@@ -134,6 +134,94 @@ def test_pruning_requires_literal_and_all_branches(predicate):
     assert result.partition_errors and not result.pruned
 
 
+def test_doris_string_cast_round_trips_per_expression():
+    sql = f"SELECT CAST(CAST(id AS string) AS /* type */ STRING), CAST(amount AS INT) FROM {FACT}"
+    normalized = parse_readonly(sql, "Doris").sql(dialect="doris")
+    assert normalized.count("AS STRING") == 2
+    assert parse_readonly(normalized, "Doris").sql(dialect="doris") == normalized
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "CAST(id AS TEXT)",
+        "CAST(id AS STRING(4))",
+        "CAST(id AS /* STRING */ TEXT)",
+        "CAST('CAST(id AS STRING)' AS TEXT)",
+        "CAST(id AS STRING), CAST(amount AS TEXT)",
+        "CAST(CAST(id AS TEXT) AS STRING)",
+        "CAST(CAST(id AS STRING) AS TEXT)",
+        "CAST(id AS STR\u0131NG)",
+        "CAST(id AS \u017fTRING)",
+        "id::STRING",
+    ],
+)
+def test_doris_string_requires_exact_cast_token(expr):
+    with pytest.raises(ValueError):
+        parse_readonly(f"SELECT {expr} FROM {FACT}", "Doris")
+
+
+def test_malformed_unclosed_doris_string_cast_raises_value_error():
+    with pytest.raises(ValueError):
+        parse_readonly("SELECT CAST(id AS STRING", "Doris")
+
+
+@pytest.mark.parametrize("dialect", ["Doris", "Presto"])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "CAST('2026-06-01' AS DATE())",
+        "CAST('2026-06-01' AS DATE(2))",
+        "CAST('2026-06-01' AS DATE COLLATE)",
+        "CAST('2026-06-01' AS DATE COLLATE day_num)",
+        "CAST('2026-06-01' AS DATE COLLATE 'x')",
+        "CAST('2026-06-01' AS DATE DEFAULT)",
+        "CAST('2026-06-01' AS DATE DEFAULT id)",
+        "CAST('2026-06-01' A\u017f DATE)",
+    ],
+)
+def test_date_cast_rejects_extra_type_or_cast_modifiers(dialect, expr):
+    with pytest.raises(ValueError):
+        parse_readonly(f"SELECT {expr} FROM {FACT} WHERE dt=1", dialect)
+
+
+@pytest.mark.parametrize("dialect", ["Doris", "Presto"])
+@pytest.mark.parametrize("col", ["default", "collate"])
+def test_cast_source_columns_named_default_or_collate_remain_valid(dialect, col):
+    assert parse_readonly(f"SELECT CAST(t.{col} AS INT) FROM {FACT} t WHERE t.dt=1", dialect)
+
+
+@pytest.mark.parametrize("target", ["STRING", "TEXT"])
+def test_presto_rejects_string_and_text(target):
+    with pytest.raises(ValueError):
+        parse_readonly(f"SELECT CAST(id AS {target}) FROM {FACT}", "Presto")
+
+
+def test_partition_exemption_belongs_to_an_accepted_scan_and_original_term():
+    from dataclasses import replace
+
+    tree = parse_readonly(
+        f"SELECT a.id FROM {FACT} a JOIN {FACT} b ON a.id=b.id WHERE a.dt=1 AND b.dt>=2",
+        "Doris",
+    )
+    result = analyze(tree, TABLES, PARTITIONS)
+    where = tree.args["where"].this
+    assert result.is_pure_partition_term(tree, where.this)
+    assert not result.is_pure_partition_term(tree, where.expression)
+    assert not result.is_pure_partition_term(tree.copy(), where.this)
+    assert not result.is_pure_partition_term(tree, where.this.copy())
+    # Explicitly verify that witness.pure is enforced (not mere dict membership)
+    # and independently re-parsed ASTs are rejected.
+    reparsed = parse_readonly(
+        f"SELECT a.id FROM {FACT} a JOIN {FACT} b ON a.id=b.id WHERE a.dt=1 AND b.dt>=2",
+        "Doris",
+    )
+    assert not result.is_pure_partition_term(reparsed, reparsed.args["where"].this.this)
+    key = (id(tree), id(where.this))
+    result.partition_terms[key] = replace(result.partition_terms[key], pure=False)
+    assert not result.is_pure_partition_term(tree, where.this)
+
+
 def test_each_scan_requires_local_predicate():
     result = check("""SELECT a.id FROM hive.air.sales a INNER JOIN hive.air.sales b
            ON a.id=b.id AND b.dt=1 WHERE a.dt=1""")
