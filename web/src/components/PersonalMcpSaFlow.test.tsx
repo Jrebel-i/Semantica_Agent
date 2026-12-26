@@ -1,4 +1,5 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+/** @vitest-environment-options {"url":"https://workbench.example.org/"} */
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { PersonalMcpSaPanel } from './PersonalMcpSaPanel';
 import type { SessionData } from '../lib/authApi';
 import userEvent from '@testing-library/user-event';
@@ -37,6 +38,8 @@ describe('PersonalMcpSaFlow integration', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -132,6 +135,189 @@ describe('PersonalMcpSaFlow integration', () => {
     expect(screen.queryByText('独立物理核查（未核验业务口径）')).toBeNull();
     expect(screen.queryByText('确认执行此计划一次')).toBeNull();
     expect(writes).toEqual([]);
+  });
+
+  it('copies client settings and downloads the preview for the selected authorized project', async () => {
+    const user = userEvent.setup();
+    const session: SessionData = (await sessionOk().json()).data;
+    const projects = [
+      {...session.authorized_projects![0], type:'warehouse', default_dialect:'Presto'},
+      {...session.authorized_projects![0], project_id:'kb', name:'知识库', type:'knowledge_only', default_dialect:null},
+    ];
+    const fetchMock = vi.fn(async (path:string) => okResponse('req', path.endsWith('/projects')
+      ? {items:projects, total:2}
+      : {items:[],total:0,issuable_projects:projects.map(p => ({...p, project_type:p.type,
+        scopes:[{code:'knowledge_read',required_permissions:['ask:chat']}]}))}));
+    vi.stubGlobal('fetch',fetchMock);
+    const panel = (actor:SessionData) => <PersonalMcpSaPanel session={actor} projectId="proj_dw" />;
+    const app = render(panel({...session, authorized_projects:projects}));
+    await screen.findByTestId('mcp-cli-command-template');
+    for (const [name, expected] of [['Codex','bearer_token_env_var'],['Cursor','${env:SEMANTICA_MCP_TOKEN}'],
+      ['pi','Streamable HTTP'],['通用 HTTP','notifications/initialized'],['Claude Code','mcpServers']]) {
+      await user.click(screen.getByRole('tab',{name}));
+      await user.click(screen.getByTestId('btn-copy-cli-template'));
+      expect(await navigator.clipboard.readText()).toContain(expected);
+    }
+    expect(fetchMock.mock.calls.some(([path]) => path.endsWith('/projects'))).toBe(false);
+    await user.click(screen.getByRole('tab',{name:'Claude Code'}));
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('tab',{name:'Codex'})).toHaveFocus();
+    await user.keyboard('{End}');
+    expect(screen.getByRole('tab',{name:'通用 HTTP',selected:true})).toHaveFocus();
+    await user.keyboard('{Home}');
+    expect(screen.getByRole('tab',{name:'Claude Code',selected:true})).toHaveFocus();
+    await user.click(screen.getByText('预览'));
+    const preview = screen.getByTestId('agents-preview').textContent!;
+    expect(preview).toContain('Presto');
+    expect(preview).toContain('数仓甲');
+    await user.click(screen.getByText('复制 AGENTS.md'));
+    expect(await navigator.clipboard.readText()).toBe(preview);
+    const create = vi.fn((_blob: Blob) => 'blob:rules');
+    const revoke = vi.fn();
+    vi.stubGlobal('URL',class extends URL { static createObjectURL = create; static revokeObjectURL = revoke; });
+    const click = vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(() => {});
+    await user.click(screen.getByText('下载 AGENTS.md'));
+    expect(click.mock.contexts[0]).toMatchObject({download:'AGENTS.md',href:'blob:rules'});
+    const reader = new FileReader();
+    reader.readAsText(create.mock.calls[0][0]);
+    await waitFor(() => expect(reader.result).toBe(preview));
+    await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:rules'));
+    await user.selectOptions(screen.getByTestId('select-cli-template-project'),'kb');
+    expect(screen.queryByTestId('agents-preview')).toBeNull();
+    await user.click(screen.getByText('预览'));
+    expect(screen.getByTestId('agents-preview')).toHaveTextContent('knowledge_only');
+    expect(screen.getByTestId('agents-preview')).not.toHaveTextContent('Presto');
+    await user.click(screen.getByText('复制本机自检脚本'));
+    expect(await navigator.clipboard.readText()).toContain('/mcp/kb');
+    expect(fetchMock.mock.calls.some(([path]) => path.includes('/mcp/'))).toBe(false);
+    app.rerender(panel(session));
+    expect(screen.queryByTestId('agents-preview')).toBeNull();
+    expect(document.body.textContent).not.toContain('/mcp/kb');
+  });
+
+  async function verificationPanel(options: {failure?:string; missingDialect?:boolean; accountFirst?:boolean} = {}) {
+    const session: SessionData = (await sessionOk().json()).data;
+    const marker = `sda_sa_${crypto.randomUUID()}.${crypto.randomUUID().replaceAll('-','')}`;
+    const grants = ['proj_dw','other'].map(project_id => ({...session.authorized_projects![0],project_id,
+      name:`订单 ${marker}`,type:'warehouse',default_dialect:options.missingDialect ? undefined : 'Doris'}));
+    const accounts = grants.map(p => ({sa_id:p.project_id, project_id:p.project_id, project_name:p.name,
+      client_id:`cli_${p.project_id}`,owner_user_id:session.user.user_id,status:'active',scope:'knowledge_read',
+      required_permissions:['ask:chat'],scope_label:'知识',expires_at_utc:new Date(Date.now()+(options.accountFirst ? 30000 : 120000)).toISOString()}));
+    const issuable_projects = grants.map(p => ({...p,project_type:p.type,scopes:[{code:'knowledge_read',required_permissions:['ask:chat']}]}));
+    let revoked = false;
+    let attempts = 0;
+    let finish!: (value:Response) => void;
+    const late = new Promise<Response>(resolve => { finish = resolve; });
+    let signal: AbortSignal | null | undefined;
+    const response = (i:number) => okResponse('verified',{...accounts[i],expires_at_utc:new Date(Date.now()+60000).toISOString()});
+    vi.stubGlobal('fetch',vi.fn(async (path:string,init?:RequestInit) => {
+      if (path.endsWith('/projects')) {
+        attempts++;
+        if (attempts === 1) return jsonResponse({code:'UNAVAILABLE'},503);
+        if (attempts === 2) return late;
+        return okResponse('retry',{items:[{...grants[1],default_dialect:'Presto'}]});
+      }
+      if (path.endsWith('/verify')) {
+        if (options.failure) {
+          revoked = true;
+          return jsonResponse({code:options.failure,request_id:'req_verify',message:marker},401);
+        }
+        if (JSON.parse(String(init?.body)).project_id === 'other') {
+          if (signal) return response(1);
+          signal = init?.signal;
+          return late;
+        }
+        return response(0);
+      }
+      return okResponse('list',{items:revoked ? [{...accounts[0],status:'revoked'}] : accounts,total:2,issuable_projects});
+    }));
+    render(<PersonalMcpSaPanel session={{...session,authorized_projects:grants}} projectId="proj_dw" />);
+    const selector = await screen.findByTestId('select-cli-template-project');
+    function verify(id = 'proj_dw') {
+      fireEvent.click(screen.getByTestId(`btn-verify-sa-${id}`));
+      fireEvent.change(screen.getByLabelText('服务账号密钥'),{target:{value:crypto.randomUUID()}});
+      fireEvent.click(screen.getByText('确认验证'));
+    }
+    return {marker,selector,verify,signal:() => signal,finish:() => act(async () => {
+      finish(options.missingDialect ? okResponse('late',{items:[{...grants[0],default_dialect:'Doris'}]}) : response(1));
+      await late;
+    })};
+  }
+
+  it('protects embedded credentials throughout the panel and preserves the verified project on cancellation', async () => {
+    const user = userEvent.setup();
+    const test = await verificationPanel();
+    await user.click(screen.getByText('预览'));
+    await user.click(screen.getByText('复制 AGENTS.md'));
+    expect(await navigator.clipboard.readText()).not.toContain(test.marker);
+    expect(document.body.innerHTML).not.toContain(test.marker);
+    test.verify();
+    await screen.findByText('范围通过');
+    const other = screen.getByTestId('btn-verify-sa-other');
+    await user.click(other);
+    expect(document.body.innerHTML).not.toContain(test.marker);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(other).toHaveFocus());
+    test.verify('other');
+    await user.keyboard('{Escape}');
+    expect(test.signal()?.aborted).toBe(true);
+    await test.finish();
+    expect(test.selector).toHaveValue('proj_dw');
+    expect(screen.getByTestId('agents-preview')).toHaveTextContent('/mcp/proj_dw');
+    expect(screen.getByText('范围通过')).toBeVisible();
+    test.verify('other');
+    await waitFor(() => expect(test.selector).toHaveValue('other'));
+    expect(screen.getByTestId('sa-checks')).toHaveTextContent('cli_other');
+  });
+
+  it.each(['timer','focus','account'])('expires verification at the earlier deadline via %s',async trigger => {
+    const test = await verificationPanel({accountFirst:trigger === 'account'});
+    vi.useFakeTimers({toFake:['Date','setTimeout','clearTimeout']});
+    test.verify();
+    await act(async () => {});
+    expect(screen.getByText('账号通过')).toBeVisible();
+    if (trigger !== 'focus') act(() => vi.advanceTimersByTime(trigger === 'account' ? 30001 : 60001));
+    else { vi.setSystemTime(Date.now()+60001); fireEvent.focus(window); }
+    expect(screen.getByTestId('sa-checks')).not.toHaveTextContent('通过');
+    expect(screen.getByTestId('mcp-sa-action-banner')).toHaveTextContent('已过期');
+  });
+
+  it.each([['MCP_SA_REVOKED','已吊销'],['MCP_SA_EXPIRED','已过期'],['MCP_SA_PROJECT_MISMATCH','项目不匹配'],
+    ['MCP_SA_SCOPE_INSUFFICIENT','范围不足']])('retains safe diagnostics after a revoked readback for %s',async (failure,reason) => {
+    const test = await verificationPanel({failure});
+    test.verify();
+    await waitFor(() => expect(screen.getByTestId('sa-status-proj_dw')).toHaveTextContent('已吊销'));
+    expect(screen.getByTestId('sa-checks')).toHaveTextContent('账号未确认');
+    const banner = screen.getByTestId('mcp-sa-action-banner');
+    expect(banner).toHaveTextContent(failure);
+    expect(banner).toHaveTextContent(reason);
+    expect(banner).toHaveTextContent('req_verify');
+    expect(document.body.innerHTML).not.toContain(test.marker);
+  });
+
+  it('retries missing dialects and ignores a late previous-project response',async () => {
+    const test = await verificationPanel({missingDialect:true});
+    fireEvent.click(await screen.findByText('重试'));
+    fireEvent.change(test.selector,{target:{value:'other'}});
+    fireEvent.click(await screen.findByText('预览'));
+    await test.finish();
+    expect(screen.getByTestId('agents-preview')).toHaveTextContent('Presto');
+    expect(screen.getByTestId('agents-preview')).toHaveTextContent('/mcp/other');
+  });
+
+  it('blocks copying and downloads on unsupported HTTP without throwing during render', async () => {
+    const dom = (globalThis as typeof globalThis & {jsdom:{reconfigure(options:{url:string}):void}}).jsdom;
+    const url = location.href;
+    try {
+      dom.reconfigure({url:'http://localhost:5173/'});
+      await verificationPanel();
+      expect(screen.getByRole('alert')).toHaveTextContent(/HTTPS.*127.0.0.1.*\[::1\]/);
+      expect(screen.getByTestId('btn-copy-cli-template')).toBeDisabled();
+      expect(screen.getByText('下载 AGENTS.md')).toBeDisabled();
+      expect(screen.getByText('复制本机自检脚本')).toBeDisabled();
+      expect(screen.queryByTestId('mcp-cli-command-template')).toBeNull();
+      expect(screen.getByTestId('btn-open-issue-sa')).toBeDisabled();
+    } finally { dom.reconfigure({url}); }
   });
 
   async function delayedAccount() {
@@ -450,6 +636,10 @@ describe('PersonalMcpSaFlow integration', () => {
         expect(screen.queryByTestId('sa-one-time-secret-modal')).not.toBeInTheDocument();
       });
       expect(document.body.innerHTML).not.toContain(issuedToken);
+      await user.click(await screen.findByText('预览'));
+      expect(screen.getByTestId('agents-preview')).toHaveTextContent('Doris');
+      await user.click(screen.getByText('复制 AGENTS.md'));
+      expect(await navigator.clipboard.readText()).not.toContain(issuedToken);
       for (const token of ['invalid', issuedToken]) {
         await user.click(await screen.findByTestId('btn-verify-sa-sa_new123456'));
         const field = screen.getByLabelText('服务账号密钥');
@@ -457,6 +647,8 @@ describe('PersonalMcpSaFlow integration', () => {
         await user.type(field, token);
         await user.click(screen.getByText('确认验证'));
         expect(await screen.findByTestId('mcp-sa-action-banner')).toHaveTextContent(token === issuedToken ? '已通过项目权限验证' : '验证失败');
+        expect(screen.getByTestId('sa-checks')).toHaveTextContent(token === issuedToken
+          ? /账号通过.*项目通过.*范围通过/ : /账号未确认.*项目未确认.*范围未确认/);
         expect(localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBe('valid.jwt');
         expect(document.body.innerHTML).not.toContain(issuedToken);
       }
@@ -483,6 +675,7 @@ describe('PersonalMcpSaFlow integration', () => {
       });
       expect(screen.queryByTestId('btn-revoke-sa-sa_new123456')).not.toBeInTheDocument();
       expect(screen.queryByTestId('btn-verify-sa-sa_new123456')).toBeNull();
+      expect(screen.getByTestId('sa-checks')).toHaveTextContent('账号待验证');
       await user.click(screen.getByTestId('settings-tab-account'));
       await user.click(screen.getByTestId('settings-tab-mcp_sa'));
       expect(await screen.findByTestId('sa-status-sa_new123456')).toHaveTextContent('已吊销');
