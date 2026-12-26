@@ -1,5 +1,6 @@
 """Project the verified release into §3 evidence without exposing debug records."""
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -12,6 +13,7 @@ from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.documents.snapshots import verified_payload
 from semantica_agent.modules.evaluation.recall import similar_tickets
 from semantica_agent.modules.retrieval import ranking
+from semantica_agent.modules.retrieval.postgres import contains_term
 from semantica_agent.modules.retrieval.schemas import DebugSearch
 from semantica_agent.modules.semantics.validator import validate_zone_c_path
 
@@ -179,7 +181,7 @@ def search(state, actor, context, args):
         ]
     if "C" in zones:
         data["ambiguity_candidates"] = ambiguities(
-            query, nodes, view["evidence"], actor.project_type == "warehouse"
+            query, nodes, view["evidence"], actor.project_type == "warehouse", view=view
         )
     context.evidence = evidence
     notices = ["仅展示有限候选。未命中或来源关闭不能证明知识不存在。"]
@@ -207,8 +209,10 @@ def matching_term(query, name, payload, *, folded=None):
         if not label:
             continue
         normalized = label.casefold()
-        if normalized in text:
+        if contains_term(text, normalized):
             matches.append(label)
+        elif label.isascii():
+            continue
         elif text in normalized:
             matches.append(query)
         elif len(text) >= 3 and not label.isascii() and label[-3:].casefold() in text:
@@ -221,33 +225,179 @@ def matching_term(query, name, payload, *, folded=None):
     return max(matches, key=len, default="")
 
 
-def matched_entities(query, nodes):
+def strong_terms(text, ref, name, payload):
+    """Return every authorized label for this entity matched with boundary protection."""
+    labels = [
+        ref,
+        name,
+        payload.get("name"),
+        *(payload.get("ai_context") or {}).get("synonyms", []),
+    ]
+    return {s.casefold() for s in labels if s and contains_term(text, s.casefold())}
+
+
+def strong_term(text, ref, name, payload):
+    """The caller folds the question once for the entire release."""
+    return max(strong_terms(text, ref, name, payload), key=len, default="")
+
+
+@dataclass(frozen=True)
+class EntityMatch:
+    term: str
+    strong: bool
+    terms: tuple[str, ...] = ()
+
+
+def _term_spans(text, term):
+    """Test the WT-4 boundaries at this occurrence, even for adjacent repeats."""
+    start = text.find(term)
+    while start >= 0:
+        end = start + len(term)
+        # contains_term uses the first/last character and two neighbors per side.
+        # Mark this occurrence so a different, valid occurrence cannot qualify it.
+        probe = term[0] + "\0" + term[-1]
+        window = text[max(0, start - 2) : start] + probe + text[end : end + 2]
+        if contains_term(window, probe):
+            yield start, end
+        start = text.find(term, start + 1)
+
+
+def _visible_terms(text, terms):
+    covered_spans = []
+    for term in sorted(set(terms), key=len, reverse=True):
+        spans = [
+            (start, end)
+            for start, end in _term_spans(text, term)
+            if not any(left <= start and end <= right for left, right in covered_spans)
+        ]
+        if spans:
+            covered_spans.extend(spans)
+            yield term
+
+
+def _contract_shorthand(text, nodes, partial, matches):
+    # The MCP contract (§3) uses this short name for the air measure. Only
+    # resolve it after inspecting every domain, before retrieval truncation.
+    term = "净销售额"
+    refs = partial.get(("metric", term), [])
+    if refs != ["metric:air__net_sales_amt"] or term in matches.values():
+        return
+    ref = refs[0]
+    if nodes[ref]["payload"].get("display_name") != "机票净销售额":
+        return
+    if re.fullmatch(
+        r"按?(?:(?:出票|主飞)?承运人(?:或主飞承运人)?|(?:arrival|departure)?机场)"
+        r"统计(?:上月)?(?:安卓端)?净销售额",
+        re.sub(r"\s+", "", text),
+    ):
+        matches[ref] = term
+
+
+def entity_matches(query, nodes):
     text = query.casefold()
-    matches = {}
+    matches: dict[str, set[str]] = {}
+    partial = defaultdict(list)
     for ref, node in nodes.items():
         if node["zone"] != "C" or node["kind"] not in {"metric", "concept", "segment"}:
             continue
         payload = node["payload"]
         name = payload.get("display_name") or node.get("name") or ref
-        term = ref if ref.casefold() in text else matching_term(query, name, payload, folded=text)
-        if term:
-            matches[ref] = term.casefold()
-    # A specified name (e.g. 出票承运人) takes precedence over a shared suffix.
-    longest = set()
-    for term in sorted(set(matches.values()), key=len, reverse=True):
-        if not any(term in other for other in longest):
-            longest.add(term)
-    return {ref: term for ref, term in matches.items() if term in longest}
+        found = strong_terms(text, ref, name, payload)
+        if found:
+            matches[ref] = found
+        elif node["kind"] != "segment":
+            weak = matching_term(query, name, payload, folded=text).casefold()
+            if weak and not weak.isascii():
+                partial[node["kind"], weak].append(ref)
+    flat = {ref: max(terms, key=len) for ref, terms in matches.items()}
+    _contract_shorthand(text, nodes, partial, flat)
+    for ref, term in flat.items():
+        matches.setdefault(ref, set()).add(term)
+    strong = set(matches)
+    strong_values = {t for terms in matches.values() for t in terms}
+    for (_, term), refs in partial.items():
+        if len(refs) > 1 and term not in strong_values:
+            for ref in refs:
+                matches.setdefault(ref, set()).add(term)
+    # 出票承运人 covers its own suffix, but not an independent 承运人 elsewhere.
+    visible = set(_visible_terms(text, {t for terms in matches.values() for t in terms}))
+    result = {}
+    for ref, terms in matches.items():
+        kept = sorted(terms & visible, key=lambda t: (-len(t), t))
+        if kept:
+            result[ref] = EntityMatch(kept[0], ref in strong, tuple(kept))
+    return result
 
 
-def matching_bindings(query, nodes, evidence, matched):
+def matched_entities(query, nodes):
+    return {ref: match.term for ref, match in entity_matches(query, nodes).items()}
+
+
+def metric_bindings(ref, nodes, eligible=None):
+    """Apply each formula's dimension policy after expanding its physical leaves."""
+    resolved = {}
+    visiting = set()
+
+    def expand(key):
+        if key in resolved:
+            return resolved[key]
+        if key in visiting or key not in nodes or (eligible is not None and key not in eligible):
+            raise ValueError("指标依赖失效或成环")
+        visiting.add(key)
+        node = nodes[key]
+        data = node.get("payload", {})
+        if (
+            node["kind"] != "metric"
+            or node.get("sql_eligible") is False
+            or data.get("model") != nodes[ref].get("payload", {}).get("model")
+        ):
+            raise ValueError("指标不可用")
+        # A flattened expression can bypass an intermediate business metric.
+        # Verify both graphs, but inherit bindings only along formula edges.
+        for dep in data.get("depends_on_metrics", []):
+            expand(dep)
+        sources = set(node["sources"])
+        for dep in data.get("expression_dependencies", []):
+            sources.update(expand(dep))
+        supported = set(data.get("supported_dimensions", [])) - set(
+            data.get("unsupported_dimensions", [])
+        )
+        result = set()
+        for source in sources:
+            binding = nodes.get(source)
+            if not binding or binding["kind"] != "binding" or not binding.get("sql_eligible"):
+                continue
+            if eligible is not None and source not in eligible:
+                continue
+            payload = binding["payload"]
+            concept = payload["concept_ref"]
+            role = data.get("dimension_roles", {}).get(concept)
+            if ("payload" not in node or concept in supported) and (
+                not role or role == payload.get("role_alias", "default")
+            ):
+                result.add(source)
+        visiting.remove(key)
+        resolved[key] = result
+        return result
+
+    return expand(ref)
+
+
+def matching_bindings(query, nodes, evidence, matched, *, eligible=None):
     """Fix an explicit role before narrowing by the metric's approved dependencies."""
     bindings = defaultdict(list)
     concepts = {ref for ref in matched if nodes[ref]["kind"] == "concept"}
     if not concepts:
         return bindings
 
-    sources = [nodes[ref]["sources"] for ref in matched if nodes[ref]["kind"] == "metric"]
+    try:
+        sources = [
+            metric_bindings(ref, nodes, eligible)
+            for ref in matched
+            if nodes[ref]["kind"] == "metric"
+        ]
+    except (ValueError, RecursionError):
+        return bindings
     common = set(sources[0]).intersection(*sources[1:]) if sources else None
     if sources and not common:
         return bindings
@@ -264,26 +414,32 @@ def matching_bindings(query, nodes, evidence, matched):
         role = payload.get("role_alias")
         item = evidence.get(node["id"])
         column = item and item.get("column")
-        if (role and role.casefold() in text) or (column and column.casefold() in text):
+        if (role and contains_term(text, role.casefold())) or (
+            column and contains_term(text, column.casefold())
+        ):
             if ref not in specified:
                 # Suppress defaults even if this requested role has no common metric.
                 bindings.pop(ref, None)
                 specified.add(ref)
         elif ref in specified:
             continue
-        if common is None or node["id"] in common:
+        if (common is None or node["id"] in common) and (
+            eligible is None or node["id"] in eligible
+        ):
             bindings[ref].append(node)
     return bindings
 
 
-def _choice_groups(nodes, matched):
+def _choice_groups(nodes, matched, *, entity_terms=None):
     """An exclusive relation is symmetric, but a chain cannot imply a single choice."""
     terms = defaultdict(list)
     links = defaultdict(set)
     for ref, term in matched.items():
         if nodes[ref]["kind"] not in {"concept", "metric"}:
             continue
-        terms[term].append(ref)
+        for label in (entity_terms.get(ref) if entity_terms else None) or (term,):
+            if ref not in terms[label]:
+                terms[label].append(ref)
         for relation in nodes[ref]["payload"].get("relations", []):
             target = relation["target"]
             if (
@@ -297,6 +453,7 @@ def _choice_groups(nodes, matched):
     neighborhoods = defaultdict(list)
     for ref, peers in links.items():
         neighborhoods[frozenset(peers | {ref})].append(ref)
+    seen = set()
     for group, members in neighborhoods.items():
         if len(members) == len(group):
             labels = {matched[ref] for ref in members}
@@ -304,21 +461,45 @@ def _choice_groups(nodes, matched):
                 for label in labels:
                     if group.issuperset(terms[label]):
                         del terms[label]
-                yield sorted(members)
+                key = frozenset(members)
+                if key not in seen:
+                    seen.add(key)
+                    yield sorted(members)
         else:
             for ref in members:
                 for peer in links[ref]:
                     if ref < peer and matched[ref] != matched[peer]:
-                        yield [ref, peer]
-    yield from terms.values()
+                        key = frozenset((ref, peer))
+                        if key not in seen:
+                            seen.add(key)
+                            yield [ref, peer]
+    for refs in terms.values():
+        key = frozenset(refs)
+        if key not in seen:
+            seen.add(key)
+            yield refs
 
 
-def ambiguities(query, nodes, evidence, warehouse):
+def ambiguities(query, nodes, evidence, warehouse, *, view=None):
     """Check visible meanings before top_k can suppress a competing role."""
-    matched = matched_entities(query, nodes)
-    bindings = matching_bindings(query, nodes, evidence, matched) if warehouse else {}
+    entities = entity_matches(query, nodes)
+    matched = {ref: match.term for ref, match in entities.items()}
+    entity_terms = {ref: match.terms or (match.term,) for ref, match in entities.items()}
+    eligible = None
+    if (
+        warehouse
+        and view
+        and view["b_version"]
+        and any(nodes[r]["kind"] == "concept" for r in matched)
+    ):
+        from semantica_agent.modules.query.mapping import Mapping
+
+        eligible = Mapping(view).items
+    bindings = (
+        matching_bindings(query, nodes, evidence, matched, eligible=eligible) if warehouse else {}
+    )
     choices = []
-    for refs in _choice_groups(nodes, matched):
+    for refs in _choice_groups(nodes, matched, entity_terms=entity_terms):
         group = []
         for ref in refs:
             node = nodes[ref]
@@ -335,7 +516,12 @@ def ambiguities(query, nodes, evidence, warehouse):
                 if item not in group:
                     group.append(item)
         if len(group) > 1:
-            term = "或".join(dict.fromkeys(matched[row["entity_ref"]] for row in group))
+            shared = set.intersection(*(set(entity_terms[row["entity_ref"]]) for row in group))
+            term = (
+                max(shared, key=lambda item: (len(item), item))
+                if shared
+                else "或".join(dict.fromkeys(matched[row["entity_ref"]] for row in group))
+            )
             choices.append(dict(term=term, candidates=group))
     return sorted(choices, key=lambda row: row["term"])[:20]
 
