@@ -65,8 +65,15 @@ def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
         return
     evidence = inputs["evidence"]
     blocked = set(disabled)
+    proofs = inputs.get("grain_proofs", {})
+    for name, proof in list(proofs.items()):
+        remaining = [ref for ref in proof["affected_refs"] if ref not in blocked]
+        if remaining:
+            proofs[name] = dict(proof, affected_refs=remaining)
+        else:
+            del proofs[name]
     for ref, reasons in disabled.items():
-        inputs["quarantine"][ref] = reasons
+        inputs["quarantine"][ref] = sorted(set(inputs["quarantine"].get(ref, ())) | set(reasons))
         inputs.get("join_proofs", {}).pop(ref, None)
         if ref in evidence:
             evidence[ref]["sql_eligible"] = False

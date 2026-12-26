@@ -3,6 +3,7 @@
 import hashlib
 import json
 from collections import defaultdict
+from dataclasses import asdict
 from functools import cache
 from itertools import batched
 
@@ -522,9 +523,21 @@ def _reviewed_links(session, project_id, view, assets, files, allow_stale):
     return links
 
 
-def _semantics(session, settings, project, view, files, nodes, allow_stale):
+def _semantics(
+    session, settings, project, view, files, nodes, allow_stale, actor_user_id, grain_permission
+):
     docs = _tree(session, settings, project, view, files)
-    assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
+    proofs = {}
+    assets = analyze(
+        session,
+        project,
+        docs,
+        view["b_version"],
+        include_yaml=False,
+        grain_proofs=proofs,
+        actor_user_id=actor_user_id,
+        grain_permission=grain_permission,
+    )
     view["metric_index"] = metric_index(assets)
     links = _reviewed_links(session, project.project_id, view, assets, files, allow_stale)
     paragraph_reviews = defaultdict(list)
@@ -604,7 +617,25 @@ def _semantics(session, settings, project, view, files, nodes, allow_stale):
                 ).removesuffix("\r")
                 _chunks(view, ref, "C", body, source_path=asset.file_path, **section)
             continue
+    from .diff import _walk
+    from .impacts import dependencies
     from .public_assets import definition
+
+    if proofs:
+        edges, _ = dependencies(view)
+        for ref, node in nodes.items():
+            for parent in node["sources"]:
+                edges[parent].add(ref)
+        for name, proof in sorted(proofs.items()):
+            if proof.source != "verified_declaration":
+                continue
+            key = "table:" + name
+            affected = sorted((_walk(edges, [key]) - {key}) & nodes.keys())
+            if affected:
+                view.setdefault("grain_proofs", {})[name] = dict(
+                    asdict(proof), table_fqn=name, schema_core_hash=nodes[key]["schema_core_hash"],
+                    affected_refs=affected,
+                )
 
     for ref, node in nodes.items():
         if node["zone"] == "C" and node["kind"] != "knowledge":
@@ -617,7 +648,13 @@ def _semantics(session, settings, project, view, files, nodes, allow_stale):
 
 
 def compile_sources(
-    session: Session, settings: Settings, project: Project, *, allow_stale: bool = False
+    session: Session,
+    settings: Settings,
+    project: Project,
+    *,
+    allow_stale: bool = False,
+    actor_user_id: str | None = None,
+    grain_permission: str = "builds:manage",
 ) -> dict:
     """Return deterministic JSON or fail before any candidate can be written."""
     view = dict(
@@ -661,7 +698,10 @@ def compile_sources(
                 and not latest_success(session, project.project_id)
             ):
                 _warehouse(session, settings, project.project_id, view, nodes)
-        _semantics(session, settings, project, view, files, nodes, allow_stale)
+        _semantics(
+            session, settings, project, view, files, nodes, allow_stale, actor_user_id,
+            grain_permission,
+        )
         for node in nodes.values():
             node["reverse_refs"] = []
         for ref in sorted(nodes):

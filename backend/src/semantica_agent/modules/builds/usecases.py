@@ -139,6 +139,8 @@ def list_builds(
                 project,
                 view,
                 online_recall=effective_recall(session, view, pinned),
+                actor_user_id=actor.user.user_id,
+                permission="builds:manage",
             )
             for ref, causes in sorted(impacts.items()):
                 status = "hidden" if ref in view.get("topics", {}) else "quarantine"
@@ -178,7 +180,14 @@ def compile_manifest(
 
     try:
         previous = baseline(session, project.project_id, base) if base else None
-        inputs = compile_sources(session, settings, project, allow_stale=bool(previous))
+        inputs = compile_sources(
+            session,
+            settings,
+            project,
+            allow_stale=bool(previous),
+            actor_user_id=actor_id,
+            grain_permission="builds:manage",
+        )
         inputs["index_config"] = index_config(settings, engine, project)
         inputs["project_id"] = project.project_id
         if inputs["index_config"]["backend"] == "postgresql":

@@ -7,7 +7,7 @@ from semantica_agent.modules.semantics.join_proofs import report_for
 from .diff import _walk
 
 
-def join_blocks(session, project, inputs):
+def join_blocks(session, project, inputs, *, actor_user_id, permission):
     proofs = inputs.get("join_proofs", {})
     if not proofs:
         return {}
@@ -16,7 +16,7 @@ def join_blocks(session, project, inputs):
         for key in item["sources"]:
             edges[key].add(ref)
     current = proofs
-    if project.git_head != inputs["c_commit"]:
+    if (project.git_head or "empty_tree") != inputs["c_commit"]:
         from semantica_agent.modules.semantics.ledger import _current_files, analyze
         from semantica_agent.modules.semantics.validator import load_zone_c
 
@@ -25,7 +25,10 @@ def join_blocks(session, project, inputs):
             for path, row in _current_files(session, project.project_id).items()
             if row.layer == "semantic"
         }
-        assets = analyze(session, project, docs, inputs["b_version"], include_yaml=False)
+        assets = analyze(
+            session, project, docs, inputs["b_version"], include_yaml=False,
+            actor_user_id=actor_user_id, grain_permission=permission,
+        )
         current = {k: a.join_proof for k, a in assets.items() if a.join_proof}
     disabled = {}
     for ref, proof in proofs.items():

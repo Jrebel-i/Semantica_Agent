@@ -20,6 +20,7 @@ LABELS = {
     "source_withdrawn": "项目来源已撤回",
     "evidence_damaged": "证据损坏或授权失效",
     "physical": "物理依赖失效",
+    "grain_proof": "粒度声明失效",
     "join_proof": "关联证明失效",
     "unknown": "影响范围待人工复核",
 }
@@ -105,6 +106,31 @@ def save(db, build, items):
             db.add(row)
         row.source_job_id = build.job_id
         row.reasons = json.dumps(values, ensure_ascii=False, sort_keys=True)
+
+
+def grain_invalidated(db, declaration):
+    """Persist current impacts under the same lock as revocation or supersession."""
+    from ..warehouse.grain import grain_reason
+    from .models import Build, CurrentRelease
+    from .policy import baseline
+
+    pid = declaration.project_id
+    pointer = db.get(CurrentRelease, pid)
+    if not pointer:
+        return
+    view = baseline(db, pid, pointer.release_id)
+    proof = view.get("grain_proofs", {}).get(declaration.table_fqn)
+    if not proof or proof["declaration_id"] != declaration.declaration_id:
+        return
+    build = db.scalar(select(Build).filter_by(project_id=pid, release_id=pointer.release_id))
+    items = entries(db, view)
+    for ref in proof["affected_refs"]:
+        reason = grain_reason(pid, proof, ref)
+        item = cause(view, ref, "grain_proof", reason, reason)
+        item["table_fqn"] = declaration.table_fqn
+        items[item["id"]] = item
+    save(db, build, items)
+    db.flush()
 
 
 def imported_batch(db, batch):
@@ -336,6 +362,13 @@ def damaged_approvals(item, records):
 
 
 def applies(view, item, by_ref=None):
+    if item["cause_code"] == "grain_proof":
+        from ..warehouse.grain import grain_reason
+
+        proof = view.get("grain_proofs", {}).get(item["table_fqn"])
+        return bool(proof) and item["trigger_evidence"] == grain_reason(
+            view["project_id"], proof, item["ref"]
+        )
     if item["cause_code"] in LOCAL_CAUSES:
         version = definition(view, item["ref"])
         return version == item["definition_sha256"]
@@ -467,7 +500,8 @@ def impacts(db, view, failures=None, *, online_recall=None):
         if not proof and not applies(view, item, by_ref):
             continue
         root = item["ref"]
-        targets = _walk(edges, [root])
+        # Each grain finding already belongs to exactly one frozen downstream reference.
+        targets = {root} if item["cause_code"] == "grain_proof" else _walk(edges, [root])
         if item["cause_code"] == "unknown" and item.get("confirmed_at"):
             # Bound unresolved impact to the reviewed model and its consumers.
             model = view["evidence"].get(root, {}).get("payload", {}).get("model")

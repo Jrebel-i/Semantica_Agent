@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from semantica_agent.modules.warehouse.grain import GrainProof
 from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 
 from .mapping_types import MappingAsset
@@ -86,6 +87,7 @@ def _check_dataset(
     items: Assets,
     table: ZoneBTableSnapshot | None,
     previous: ZoneBTableSnapshot | None,
+    proof: GrainProof | None,
 ) -> _Schema | None:
     fields = {name: items[f"field:{ds.dataset}.{name}"] for name in ds.payload["fields"]}
     current = None
@@ -134,9 +136,13 @@ def _check_dataset(
     for field in grain:
         _require(ds, field)
     keys = {f.column for f in grain if f}
-    if not grain or (current and not current.grain):
+    # Compare raw snapshot drift independently of the revocable proof.
+    effective = current.grain if current else set()
+    if current and not effective and proof and proof.source == "verified_declaration":
+        effective = set(proof.columns)
+    if not grain or (current and not effective):
         _block(ds, "unverified", "数据集缺少经证明的物理粒度")
-    elif len(keys) != len(grain) or (current and keys != current.grain):
+    elif len(keys) != len(grain) or (current and keys != effective):
         _block(ds, "incompatible", "数据集粒度与 B1 键不一致")
     ds.sql_eligible = ds.status == "valid"
     for field in fields.values():
@@ -284,6 +290,7 @@ def check_physical(
     tables: dict[str, ZoneBTableSnapshot],
     previous: dict[str, ZoneBTableSnapshot],
     *,
+    grain_proofs: dict[str, GrainProof] | None = None,
     verify_join: Callable[[MappingAsset], None] | None = None,
 ) -> None:
     """Populate physical statuses before propagating failures through logical dependencies."""
@@ -293,7 +300,10 @@ def check_physical(
     defaults = Counter()
     for item in items.values():
         if item.kind == "dataset":
-            schema = _check_dataset(item, items, tables.get(item.table_ref), previous.get(item.ref))
+            schema = _check_dataset(
+                item, items, tables.get(item.table_ref), previous.get(item.ref),
+                (grain_proofs or {}).get(item.table_ref),
+            )
             if schema:
                 schemas[item.dataset] = schema
                 for key, field in item.payload["fields"].items():

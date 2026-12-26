@@ -909,6 +909,7 @@ def _build_proposal_detail(
     latest: DistillationRevision | None = None,
     *,
     viewer: SessionData | None = None,
+    grain_permission: str = "distill:manage",
 ) -> DistillationProposalDetail:
     # Writers read their flushed revision and history before releasing the proposal lock.
     # Otherwise the next writer can append a newer revision or decision to this response.
@@ -952,6 +953,8 @@ def _build_proposal_detail(
             _require_project(session, proposal.project_id),
             raw_files,
             latest.b_snapshot_ref,
+            actor_user_id=viewer.user.user_id if viewer else None,
+            grain_permission=grain_permission,
         )
     from semantica_agent.modules.semantics.batch_validator import needs_b_snapshot
 
@@ -1309,6 +1312,7 @@ def _create_frozen_proposal_record(
     decision_rationale: str,
     summary_note: str = "Initial proposal revision",
     previous: DistillationProposal | None = None,
+    grain_permission: str = "distill:manage",
 ) -> DistillationProposalDetail:
     if (
         project.project_type == "warehouse"
@@ -1396,7 +1400,9 @@ def _create_frozen_proposal_record(
         reason_code=f"{proposal_id}:{source}",
     )
     session.flush()
-    return _build_proposal_detail(session, proposal, revision, viewer=actor)
+    return _build_proposal_detail(
+        session, proposal, revision, viewer=actor, grain_permission=grain_permission
+    )
 
 
 def create_distillation_proposal(
@@ -1430,7 +1436,9 @@ def create_distillation_proposal(
         if payload.topic_bindings:
             require_permission(actor, "distill:manage", project_id=project_id)
             require_permission(actor, "knowledge:assets", project_id=project_id)
-        result = _register_draft(session, project, actor, payload, request_id, ts)
+        result = _register_draft(
+            session, project, actor, payload, request_id, ts, grain_permission=permission
+        )
         if (
             not {"admin:platform", "distill:manage"}.intersection(grants)
             and "topic_evidence" in result.impact_summary
@@ -1633,7 +1641,9 @@ def _expansion_requirements(impact):
         yield dict(item.model_dump(), depends_on_metrics=candidate["depends_on_metrics"])
 
 
-def _register_draft(session, project, actor, payload, request_id, ts):
+def _register_draft(
+    session, project, actor, payload, request_id, ts, *, grain_permission: str = "distill:manage"
+):
     """Register a validated draft in the caller's existing transaction."""
     if payload.source == "b_zone_alignment" and project.project_type == "knowledge_only":
         raise AppError.invalid(
@@ -1682,7 +1692,9 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         payload.topic_bindings,
     )
     if duplicate:
-        return _build_proposal_detail(session, duplicate, viewer=actor)
+        return _build_proposal_detail(
+            session, duplicate, viewer=actor, grain_permission=grain_permission
+        )
     if payload.evidence_release_id and not impact_summary.get("evidence_only"):
         raise approved_evidence.stale()
     _check_active_metric_conflicts(session, project.project_id, impact_summary)
@@ -1718,6 +1730,7 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         ambiguities=ambiguities,
         clarifications=clarifications,
         decision_rationale=payload.decision_rationale,
+        grain_permission=grain_permission,
     )
 
 
@@ -2346,8 +2359,14 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
     from semantica_agent.modules.semantics.join_proofs import require_join_reports
     from semantica_agent.modules.semantics.ledger import require_promotions
 
-    require_promotions(session, project, raw_files, current_rev.b_snapshot_ref, reviewed)
-    require_join_reports(session, project, raw_files, current_rev.b_snapshot_ref)
+    require_promotions(
+        session, project, raw_files, current_rev.b_snapshot_ref, reviewed,
+        actor_user_id=actor.user.user_id, grain_permission="distill:manage",
+    )
+    require_join_reports(
+        session, project, raw_files, current_rev.b_snapshot_ref,
+        actor_user_id=actor.user.user_id, grain_permission="distill:manage",
+    )
 
 
 def _review_decision(proposal, rev, actor, ts, action, comment) -> DistillationDecision:

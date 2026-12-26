@@ -34,7 +34,7 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
 
 OLD = "0064_user_directory"
-HEAD = "0065_evolution_foundation"
+HEAD = "0066_grain_declaration_rls"
 TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_daily_budgets")
 
 
@@ -52,6 +52,10 @@ def test_evolution_head_and_replay(kb):
         before = schema()
         command.upgrade(cfg, HEAD)
         after = schema()
+        command.downgrade(cfg, "0065_evolution_foundation")
+        assert schema() == after
+        command.upgrade(cfg, HEAD)
+        assert schema() == after
         command.stamp(cfg, OLD)
         command.upgrade(cfg, HEAD)
         assert schema() == after

@@ -820,6 +820,8 @@ def get_zone_c_entities(
             },
             batch_id,
             include_yaml=False,
+            actor_user_id=actor.user.user_id,
+            grain_permission="knowledge:assets",
         )
 
         mapping_summary = _mapping_summary(graph) if project.project_type == "warehouse" else None
@@ -988,6 +990,8 @@ def create_zone_c_draft(
                 payload.mapping_batch_id,
                 norm_path,
                 load_zone_c(norm_path, canonical_yaml),
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
             )
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         old_yaml = existing_file.yaml_content if existing_file else ""
@@ -1991,8 +1995,14 @@ def _execute_reconcile_or_commit(
 
             from .ledger import require_promotions
 
-            require_promotions(session, project, raw_files, rev.b_snapshot_ref, frozen)
-            require_join_reports(session, project, raw_files, rev.b_snapshot_ref)
+            require_promotions(
+                session, project, raw_files, rev.b_snapshot_ref, frozen,
+                actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+            )
+            require_join_reports(
+                session, project, raw_files, rev.b_snapshot_ref,
+                actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+            )
 
             writer = _FencedGitAdapter(
                 git_adapter.repo_dir, lambda: _check_fence(session, fence, proposal, rev)

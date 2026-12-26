@@ -453,7 +453,7 @@ def require_reviewed(db, proposal, user_id, settings=None):
     if runs and proposal.source != "manual":
         from .synthesis_draft import check_routes
 
-        check_routes(db, proposal, runs)
+        check_routes(db, proposal, runs, actor_user_id=user_id)
 
 
 def reviewed_runs(db, proposal, *, lock=False):
