@@ -31,7 +31,7 @@ def _table(ref, title=None, **payload):
 )
 def test_compiled_dictionary_keeps_order_duplicates_overlap_and_case(text, words):
     vocabulary = [*words, "", "订单", "订", "SS", "ß", *reversed(words)]
-    for version in ("identifiers-v1", "identifiers-v2"):
+    for version in ("identifiers-v1", "identifiers-v2", "mixed-v3"):
         supplied = vocabulary.copy()
         tokenize = compile_terms(supplied, version)
         assert tokenize(text) == terms(text, vocabulary, version)
@@ -140,6 +140,43 @@ def test_cached_graph_and_pg_candidates_follow_each_change_in_visibility(monkeyp
             )
 
 
+def test_sentence_matches_dimension_aliases_and_visible_graph_without_identifier_prefixes():
+    graph = [
+        dict(_table(ref, title, ai_context=dict(synonyms=[alias])), zone="C", kind="concept")
+        for ref, title, alias in [
+            ("concept:device", "设备", "安卓端"),
+            ("concept:air", "航司", "国航"),
+            ("concept:sales", "净销售额", "GMV"),
+            ("concept:other", "其他", "GMV2"),
+            ("concept:fragment", "销售", "其他词"),
+        ]
+    ]
+    graph[0]["sources"] = ["table:orders"]
+    graph.append(_table("table:orders"))
+    data = dict(
+        graph=graph, chunks=[], mentions=[], quarantine={}, dictionary=["安卓端", "国航", "GMV"]
+    )
+    release = ReleaseView("demo", "v1", data, vectors={})
+
+    def matches(query, channel):
+        request = DebugSearch(query=query, channels=[channel], rerank_enabled=False)
+        return {h.ref for h in ranking.rank(None, None, release, request).hits}
+
+    query = "统计安卓端国航净销售额"
+    for channel in ("exact", "dim_values", "c_graph"):
+        assert matches("统计GMV2", channel) == {"concept:other"}
+        assert matches("统计GMV", channel) == {"concept:sales"}
+        assert not matches("统计GMV_rate", channel)
+    assert matches(query, "exact") == {"concept:device", "concept:air"}
+    data["dictionary"] = []
+    assert matches(query, "dim_values") == {"concept:device", "concept:air"}
+    assert {"concept:device", "concept:air", "concept:sales", "table:orders"} <= matches(
+        query, "c_graph"
+    )
+    graph[0]["payload"]["ai_context"]["synonyms"] = ["苹果端"]
+    assert "table:orders" not in matches(query, "c_graph")
+
+
 def test_pg_shortlist_reads_only_needed_table_columns(monkeypatch):
     class Columns(list):
         reads = 0
@@ -211,6 +248,199 @@ def test_page_size_never_changes_rerank_pool_or_hides_pinned_evidence(monkeypatc
                 ranking.rank(None, None, release, missing)
             assert exc.value.code == "EVIDENCE_UNAVAILABLE"
     assert len(batches) == 3
+
+
+@pytest.mark.parametrize("mode", ["off", "success", "timeout"])
+def test_multi_zone_quota_and_fixed_rerank_pool(monkeypatch, mode):
+    graph = [dict(_table(f"concept:{i:02}"), zone="C", kind="concept") for i in range(30)]
+    graph.extend(_table(f"table:{i}") for i in range(4))
+    chunks = [
+        dict(
+            id=f"doc:{i}",
+            zone="A",
+            source="v:s",
+            text=f"doc:{i}",
+            doc_id="d",
+            version_id="v",
+            section_id="s",
+            start_line=1,
+            end_line=1,
+        )
+        for i in range(2)
+    ]
+    data = dict(graph=graph, chunks=chunks, mentions=[], quarantine={})
+    release = ReleaseView("demo", "v1", data)
+    scores = {n["id"]: 1 for n in graph + chunks}
+    monkeypatch.setattr(ranking, "candidates", lambda *args: dict(exact=scores))
+    batches = []
+
+    def rerank(*args):
+        batches.append([text.split()[0] for text in args[-1]])
+        if mode == "timeout":
+            raise TimeoutError
+        return [int(ref.startswith("table:")) for ref in batches[-1]]
+
+    monkeypatch.setattr(ranking, "rerank", rerank)
+    request = DebugSearch(query="销量", channels=["exact"], rerank_enabled=mode != "off")
+    previous = set()
+    for size in range(1, 11):
+        page = ranking.rank(None, None, release, request.model_copy(update={"top_k": size}))
+        refs = {h.ref for h in page.hits}
+        assert len(refs) == size and previous <= refs
+        previous = refs
+        assert bool(page.degraded) == (mode == "timeout")
+        zones = "".join(h.zone for h in page.hits)
+        assert zones == "".join(sorted(zones, key="CAB".index))
+        if size in (1, 2, 3, 8):
+            best = mode == "success"
+            assert (
+                zones
+                == {1: "B" if best else "C", 2: "CB" if best else "CA", 3: "CAB", 8: "CCCAABBB"}[
+                    size
+                ]
+            )
+        for zone in set(zones):
+            positions = [h.ranks["exact"] for h in page.hits if h.zone == zone]
+            assert positions == list(range(1, len(positions) + 1))
+    if mode != "off":
+        assert len(batches) == 10 and all(batch == batches[0] for batch in batches)
+        assert len(batches[0]) == 25 and batches[0][:3] == ["concept:00", "doc:0", "table:0"]
+    disabled = replace(release, a_recall_enabled=False)
+    assert [h.zone for h in ranking.rank(None, None, disabled, request).hits] == list("CCCCBBBB")
+    docs = replace(release, manifest=dict(data, graph=[]))
+    assert [h.zone for h in ranking.rank(None, None, docs, request).hits] == ["A", "A"]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"), [("{}", 2.0), (None, 2.0), ('{"timeout_seconds": 3.5}', 3.5)]
+)
+def test_http_rerank_timeout_keeps_initial_hits(monkeypatch, params, expected):
+    from semantica_agent.modules.builds import index_http
+
+    service = SimpleNamespace(endpoint="https://fixture.invalid", version=1, params_json=params)
+    db = SimpleNamespace(get=lambda *args: service)
+    monkeypatch.setattr(ranking, "Session", lambda *a, **kw: nullcontext(db))
+    monkeypatch.setattr(ranking, "validate_infra_endpoint", lambda *args: None)
+    monkeypatch.setattr(
+        ranking, "resolve_credential_secret", lambda *a, **kw: SimpleNamespace(secret="demo")
+    )
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        raise TimeoutError
+
+    monkeypatch.setattr(index_http, "HTTPSConnection", timeout)
+    data = dict(graph=[_table("table:orders", "订单")], chunks=[], mentions=[])
+    release = ReleaseView("demo", "v1", data, vectors={})
+    request = DebugSearch(query="订单", channels=["exact"], zones=["B"])
+    result = ranking.rank(None, None, release, request)
+    assert calls == [expected]
+    assert result.degraded == ["重排不可用，已保留初排"]
+    initial = ranking.rank(
+        None, None, release, request.model_copy(update={"rerank_enabled": False})
+    )
+    assert result.hits == initial.hits
+
+
+def test_corrupted_empty_rerank_params_degrades_cleanly(monkeypatch):
+    from semantica_agent.modules.builds import index_http
+
+    service = SimpleNamespace(endpoint="https://fixture.invalid", version=1, params_json="")
+    db = SimpleNamespace(get=lambda *args: service)
+    monkeypatch.setattr(ranking, "Session", lambda *a, **kw: nullcontext(db))
+    monkeypatch.setattr(ranking, "validate_infra_endpoint", lambda *args: None)
+    monkeypatch.setattr(
+        ranking, "resolve_credential_secret", lambda *a, **kw: SimpleNamespace(secret="demo")
+    )
+    calls = []
+    monkeypatch.setattr(
+        index_http, "HTTPSConnection", lambda *a, **kw: calls.append((a, kw))
+    )
+    data = dict(graph=[_table("table:orders", "订单")], chunks=[], mentions=[])
+    release = ReleaseView("demo", "v1", data, vectors={})
+    request = DebugSearch(query="订单", channels=["exact"], zones=["B"])
+    result = ranking.rank(None, None, release, request)
+    assert calls == []
+    assert result.degraded == ["重排不可用，已保留初排"]
+
+
+def test_local_signed_dimension_codes_do_not_bleed_positive_digits():
+    from semantica_agent.modules.retrieval.postgres import dimension_terms, exact_terms
+
+    for query, expected_in, forbidden in (
+        ("-1", "-1", "1"),
+        ("状态为-1", "-1", "1"),
+        ("+1", "+1", "1"),
+        ("状态为+1", "+1", "1"),
+        ("A+1", "a+1", "a"),
+        ("状态为A+1", "a+1", "a"),
+        ("查询ORD-2026-01", "ord-2026-01", "2026"),
+    ):
+        exact = exact_terms(query.casefold(), ["-1", "+1", "1", "A", "A+1", "ORD-2026-01"])
+        dims = dimension_terms(query.casefold(), exact)
+        assert expected_in in exact and expected_in in dims
+        assert forbidden not in exact and forbidden not in dims
+
+    bindings = [
+        dict(
+            id=f"binding:{key}",
+            zone="C",
+            kind="binding",
+            name=name,
+            sql_eligible=True,
+            sources=[],
+            reverse_refs=[],
+            payload=dict(
+                display_name=name,
+                concept_ref="",
+                field="flag_code",
+                filter_predicate=f"flag_code = '{code}'",
+                ai_context={"synonyms": [code]},
+            ),
+        )
+        for key, name, code in (
+            ("neg", "负值项", "-1"),
+            ("plus", "正号项", "+1"),
+            ("pos", "常规项", "1"),
+            ("dec", "小数项", "+1.5"),
+            ("grade_a", "甲级项", "A"),
+            ("grade_ap1", "甲加项", "A+1"),
+            ("ord", "单号项", "ORD-2026-01"),
+        )
+    ]
+    release = ReleaseView(
+        "demo",
+        "v1",
+        dict(
+            graph=bindings,
+            chunks=[],
+            mentions=[],
+            quarantine={},
+            dictionary=["-1", "+1", "1", "A", "A+1"],
+        ),
+        vectors={},
+    )
+    for query, expected in (
+        ("-1", {"binding:neg"}),
+        ("状态为-1", {"binding:neg"}),
+        ("+1", {"binding:plus"}),
+        ("状态为+1", {"binding:plus"}),
+        ("状态为+1.5", {"binding:dec"}),
+        ("状态为1", {"binding:pos"}),
+        ("A", {"binding:grade_a"}),
+        ("A+1", {"binding:grade_ap1"}),
+        ("状态为A+1", {"binding:grade_ap1"}),
+        ("查询ORD-2026-01", {"binding:ord"}),
+    ):
+        for channel in ("exact", "lexical", "dim_values"):
+            req = DebugSearch(
+                query=query,
+                channels=[channel],
+                zones=["C"],
+                rerank_enabled=False,
+            )
+            assert {h.ref for h in ranking.rank(None, None, release, req).hits} == expected
 
 
 def test_invalid_reranker_batches_preserve_the_complete_initial_ranking(monkeypatch):

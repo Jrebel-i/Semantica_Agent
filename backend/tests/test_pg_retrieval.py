@@ -18,6 +18,11 @@ sandbox_pg = store.sandbox_pg
 stores = store.stores
 
 
+@pytest.fixture(autouse=True)
+def _isolate_vector_threshold(monkeypatch):
+    monkeypatch.delenv("SEMANTICA_VECTOR_MIN_SIMILARITY", raising=False)
+
+
 def _view(stores, word, extra_terms=()):
     pid, owner, reader, builder = stores
     graph, chunks = [], []
@@ -67,7 +72,7 @@ def test_pg_candidates_filter_before_limit_and_use_the_pinned_vocabulary(stores,
     from semantica_agent.modules.builds import indexes
 
     pid, owner, reader, _ = stores
-    old = _view(stores, "国内", ["票"])
+    old = _view(stores, "国内", ["票", "退票量"])
     other = _view(stores, "国内")
     newer = _view(stores, "国际")
     monkeypatch.setattr(indexes, "open_embedder", lambda *args: lambda texts: [[1, 0]])
@@ -89,6 +94,32 @@ def test_pg_candidates_filter_before_limit_and_use_the_pinned_vocabulary(stores,
     assert len(get("退票张数国内")["exact"]) == 3
     assert not get("退票张数国内", view=newer)["exact"]
     assert len(get("退票量")["dim_values"]) == 3
+    calls = []
+
+    def embed(texts):
+        calls.append(texts)
+        return [[1, 0]]
+
+    monkeypatch.setattr(indexes, "open_embedder", lambda *args: embed)
+    combined = candidates(
+        reader,
+        None,
+        old,
+        owner,
+        "ask:chat",
+        "统计退票量",
+        ["C", "B"],
+        ["exact", "dim_values", "vector"],
+    )
+    assert len(combined["vector"]) == 28
+    assert len(combined["exact"]) == 28
+    assert len(combined["dim_values"]) == 3
+    assert calls == [["统计退票量"]]
+    with monkeypatch.context() as patch:
+        patch.setenv("SEMANTICA_VECTOR_MIN_SIMILARITY", "0.5")
+        patch.setattr(indexes, "open_embedder", lambda *args: lambda texts: [[0, 1]])
+        filtered = get("退票量")
+        assert not filtered["vector"] and len(filtered["exact"]) == 3
     assert len(get("国内")["vector"]) == 3
     assert len(get("grossRevenue ADP 退票")["lexical"]) == 3
     assert len(get("revenue")["lexical"]) == 3
@@ -131,6 +162,154 @@ def test_pg_candidates_filter_before_limit_and_use_the_pinned_vocabulary(stores,
     assert all(not hit.sql_eligible for hit in result.hits)
 
 
+def test_pg_sentence_terms_keep_identifier_boundaries(stores):
+    pid, owner, reader, builder = stores
+    graph = [
+        dict(
+            id=f"concept:{i}",
+            name=f"实体{i}",
+            kind="concept",
+            zone="C",
+            sources=[],
+            reverse_refs=[],
+            payload={"ai_context": {"synonyms": [alias]}},
+        )
+        for i, alias in enumerate(["安卓端", "国航", "GMV", "GMV2"])
+    ]
+    chunks = [dict(id=n["id"] + ":0", source=n["id"], zone="C", text=n["name"]) for n in graph]
+    index_cfg = dict(
+        backend="postgresql",
+        model="sample",
+        model_version="1",
+        dim=2,
+        preprocessing_version="v1",
+        batch_size=2,
+        services={},
+        tokenizer_version="mixed-v3",
+        card_version="v1",
+    )
+    data = store._build(
+        stores,
+        overlay=dict(
+            graph=graph,
+            chunks=chunks,
+            mentions=[],
+            dictionary=["安卓端", "GMV"],
+            index_config=index_cfg,
+        ),
+    )
+    job, version, inputs = data
+    write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
+    store._publish(stores, *data)
+    release = ReleaseView(pid, version, inputs, None, "postgresql", job.input_version)
+    request = DebugSearch(
+        query="统计安卓端国航GMV2",
+        channels=["exact", "lexical", "dim_values", "c_graph"],
+        zones=["C"],
+        rerank_enabled=False,
+    )
+    result = ranking.rank(reader, None, release, request, user_id=owner)
+    assert "concept:2" not in {h.ref for h in result.hits}
+    assert {h.ref: set(h.scores) for h in result.hits} == {
+        "concept:0": set(request.channels),
+        "concept:1": {"lexical", "dim_values", "c_graph"},
+        "concept:3": set(request.channels),
+    }
+    # Reverse direction: querying GMV must never hit GMV2 on any channel including lexical.
+    reverse = ranking.rank(
+        reader,
+        None,
+        release,
+        DebugSearch(
+            query="统计GMV",
+            channels=["exact", "lexical", "dim_values", "c_graph"],
+            zones=["C"],
+            rerank_enabled=False,
+        ),
+        user_id=owner,
+    )
+    assert {h.ref for h in reverse.hits} == {"concept:2"}
+
+
+def test_signed_and_hyphenated_dimension_codes_keep_sign_and_boundaries(sandbox_pg, stores):
+    pid, owner, reader, builder = stores
+    graph = [
+        dict(
+            id=f"binding:{key}",
+            zone="C",
+            kind="binding",
+            name=name,
+            sql_eligible=True,
+            sources=[],
+            reverse_refs=[],
+            payload=dict(
+                display_name=name,
+                concept_ref="",
+                field="flag_code",
+                filter_predicate=f"flag_code = '{code}'",
+                ai_context={"synonyms": [code]},
+            ),
+        )
+        for key, name, code in (
+            ("neg", "负值项", "-1"),
+            ("plus", "正号项", "+1"),
+            ("pos", "常规项", "1"),
+            ("grade_a", "甲级项", "A"),
+            ("grade_ap1", "甲加项", "A+1"),
+            ("ord", "单号项", "ORD-2026-01"),
+        )
+    ]
+    chunks = [dict(id=n["id"] + ":0", source=n["id"], zone="C", text=n["name"]) for n in graph]
+    index_cfg = dict(
+        backend="postgresql",
+        model="sample",
+        model_version="1",
+        dim=2,
+        preprocessing_version="v1",
+        batch_size=2,
+        services={},
+        tokenizer_version="mixed-v3",
+        card_version="v1",
+    )
+    data = store._build(
+        stores,
+        overlay=dict(
+            policy=dict(project_type="warehouse"),
+            graph=graph,
+            chunks=chunks,
+            mentions=[],
+            dictionary=["-1", "+1", "1", "A", "A+1"],
+            index_config=index_cfg,
+        ),
+    )
+    job, version, inputs = data
+    write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
+    store._publish(stores, *data)
+    release = ReleaseView(pid, version, inputs, None, "postgresql", job.input_version)
+    for query, expected_refs, check_lexical in (
+        ("-1", {"binding:neg"}, True),
+        ("状态为-1", {"binding:neg"}, True),
+        ("+1", {"binding:plus"}, False),
+        ("状态为+1", {"binding:plus"}, False),
+        ("状态为1", {"binding:pos"}, True),
+        ("A", {"binding:grade_a"}, False),
+        ("A+1", {"binding:grade_ap1"}, True),
+        ("状态为A+1", {"binding:grade_ap1"}, True),
+        ("查询ORD-2026-01", {"binding:ord"}, True),
+    ):
+        channels = ("exact", "dim_values", "lexical") if check_lexical else ("exact", "dim_values")
+        for channel in channels:
+            req = DebugSearch(
+                query=query,
+                channels=[channel],
+                zones=["C"],
+                rerank_enabled=False,
+            )
+            assert {
+                h.ref for h in ranking.rank(reader, None, release, req, user_id=owner).hits
+            } == expected_refs
+
+
 def _assert_unavailable(client, stores, release, channels):
     pid, owner, reader, _ = stores
     request = DebugSearch(
@@ -147,6 +326,7 @@ def _assert_unavailable(client, stores, release, channels):
 def test_invalid_pg_query_vectors_never_publish_partial_results(sandbox_pg, stores, monkeypatch):
     from semantica_agent.modules.builds import indexes
 
+    monkeypatch.delenv("SEMANTICA_VECTOR_MIN_SIMILARITY", raising=False)
     client, *_ = sandbox_pg
     pid, owner, reader, _ = stores
     release = _view(stores, "向量")
