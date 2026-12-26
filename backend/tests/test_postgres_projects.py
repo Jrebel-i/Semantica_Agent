@@ -174,7 +174,8 @@ def test_evolution_roles_scope_and_savepoint(evolution_pg):
                 text(
                     "SELECT count(*) FROM pg_class WHERE "
                     "relnamespace='semantica_evolution'::regnamespace AND relkind='r' "
-                    "AND relrowsecurity AND relforcerowsecurity"
+                    "AND relname IN ('zone_b_grain_declarations', 'project_evolution_policies', "
+                    "'project_daily_budgets') AND relrowsecurity AND relforcerowsecurity"
                 )
             )
             == 3

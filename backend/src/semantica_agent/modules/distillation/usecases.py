@@ -2360,12 +2360,21 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
     from semantica_agent.modules.semantics.ledger import require_promotions
 
     require_promotions(
-        session, project, raw_files, current_rev.b_snapshot_ref, reviewed,
-        actor_user_id=actor.user.user_id, grain_permission="distill:manage",
+        session,
+        project,
+        raw_files,
+        current_rev.b_snapshot_ref,
+        reviewed,
+        actor_user_id=actor.user.user_id,
+        grain_permission="distill:manage",
     )
     require_join_reports(
-        session, project, raw_files, current_rev.b_snapshot_ref,
-        actor_user_id=actor.user.user_id, grain_permission="distill:manage",
+        session,
+        project,
+        raw_files,
+        current_rev.b_snapshot_ref,
+        actor_user_id=actor.user.user_id,
+        grain_permission="distill:manage",
     )
 
 
@@ -2728,6 +2737,32 @@ def _maybe_auto_approve_in_session(
         raw_files, _ = reviewed_files(current_rev)
     except AppError:
         return False
+    if proposal.source != "migration":
+        from . import evolution_policy
+
+        try:
+            # L0 is only a candidate. The policy verifies the frozen source, dependencies
+            # and the actual before/after description before it can authorize this edit.
+            with session.begin_nested():
+                allowed, mode = evolution_policy.resolve_effective_approval_mode(
+                    session,
+                    settings,
+                    project.project_id,
+                    proposal_source=proposal.source,
+                    has_topic_disclosure=bool(reviewed.get("topic_evidence")),
+                    is_user_correction_claim=(
+                        proposal.source == "correction"
+                        or bool(reviewed.get("is_user_correction_claim"))
+                    ),
+                    is_evidence_only=bool(reviewed.get("evidence_only")),
+                    risk_level=reviewed.get("risk_level"),
+                    revision_id=current_rev.revision_id,
+                    actor_user_id=actor.user.user_id,
+                )
+                if allowed is not True or mode != "tiered_auto":
+                    return False
+        except Exception:
+            return False
     if (
         not raw_files
         or reviewed.get("review_only_blocker")

@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import logging
 import re
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -11,7 +12,7 @@ from threading import Event, Timer
 from time import monotonic
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.core.errors import AppError
@@ -42,7 +43,7 @@ from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.request_budget import BudgetError, ModelBudget
 from semantica_agent.semantic_audit.diagnostics import extract_usage_metrics
 
-from . import frozen_sources, paged_tools, synthesis
+from . import evolution_policy, frozen_sources, paged_tools, synthesis
 from .native_plan import native_concept
 from .usecases import (
     ConflictSide,
@@ -111,6 +112,10 @@ def _safe_protocol_headers(extra_headers):
             raise ValueError(f"reserved transport header {name}")
         result[name] = value
     return result
+
+
+class _RequestRejected(ValueError):
+    """Invalid endpoint or explicit client rejection before inference."""
 
 
 class PolicyRejectionResponse(synthesis.InvalidResponse):
@@ -343,7 +348,7 @@ class HttpInvestigator:
             or url.query
             or url.fragment
         ):
-            raise ValueError
+            raise _RequestRejected
         transport = (
             http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         )
@@ -363,6 +368,8 @@ class HttpInvestigator:
                 with conn.getresponse() as response:
                     if response.status in (408, 504):
                         raise TimeoutError
+                    if 400 <= response.status < 500:
+                        raise _RequestRejected
                     if response.status != 200:
                         raise ValueError
                     raw = response.read(self.wire_limit + 1)
@@ -572,7 +579,59 @@ def _platform(engine, settings, *, verify=False, stage2=False):
     )
 
 
-def _ask(client, config, budget, data, attempt):
+class ProjectBudgetExhausted(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _ProjectCalls:
+    engine: Engine
+    project_id: str
+    job_lease: tuple[str, str, int]
+    is_p0: bool
+
+    def check_available(self):
+        with database_session(self.engine) as db:
+            if not evolution_policy.has_available_project_budget(
+                db, self.project_id, job_lease=self.job_lease, is_p0=self.is_p0
+            ):
+                raise ProjectBudgetExhausted
+
+    def reserve(self):
+        with database_session(self.engine) as db, db.begin():
+            ticket = evolution_policy.reserve_project_budget(
+                db, self.project_id, job_lease=self.job_lease, is_p0=self.is_p0, calls=1
+            )
+            if ticket is None:
+                raise ProjectBudgetExhausted
+            return ticket
+
+    def finish(self, ticket, *, mode):
+        move = {
+            "settle": evolution_policy.settle_project_budget,
+            "unknown": evolution_policy.mark_budget_unknown,
+            "void": evolution_policy.void_project_budget,
+        }[mode]
+        # A fresh transaction can recover a transient failure. Never resend the model
+        # request or mask its result. Unreconciled tickets still count against the cap.
+        for retry in range(2):
+            try:
+                with database_session(self.engine) as db, db.begin():
+                    if not move(db, self.project_id, job_lease=self.job_lease, reservation=ticket):
+                        raise RuntimeError("Project budget ticket was not outstanding")
+                return
+            except Exception as exc:
+                logging.getLogger(__name__).error(
+                    "Project budget %s failed job=%s ticket=%s retry=%d error=%s",
+                    mode,
+                    self.job_lease[0],
+                    ticket.reservation_id,
+                    retry,
+                    type(exc).__name__,
+                )
+
+
+def _ask(client, config, budget, data, attempt, project_calls):
     _check_data(data, config.key)
     window = config.window
     request = synthesis.serialize(
@@ -583,18 +642,62 @@ def _ask(client, config, budget, data, attempt):
         disable_thinking=config.disable_thinking,
     )
     timeout = min(30, budget.left())
-    with attempt.model(
-        budget.rounds + 1, len(request), window.output_reserve, timeout
-    ) as available:
-        budget.rounds += 1
-        answer = client.complete(
-            base_url=config.url,
-            model=config.model,
-            api_key=config.key,
-            request=request,
-            timeout=min(available, budget.left()),
+    # Reserve project daily budget before task-level ledger reservation so a rejected
+    # project call never records a phantom unknown on the task budget ledger.
+    ticket = project_calls.reserve() if project_calls else None
+    sent = False
+    unknown = True
+    try:
+        timeout = min(30, budget.left())
+        with attempt.model(
+            budget.rounds + 1, len(request), window.output_reserve, timeout
+        ) as available:
+            try:
+                call_timeout = min(available, budget.left())
+            except BaseException:
+                attempt.mark_unsent()
+                raise
+            budget.rounds += 1
+            sent = True
+            answer = client.complete(
+                base_url=config.url,
+                model=config.model,
+                api_key=config.key,
+                request=request,
+                timeout=call_timeout,
+            )
+            usage = getattr(answer, "usage", {})
+            unknown = not isinstance(usage, dict) or not all(
+                type(usage.get(k)) is int and usage[k] > 0
+                for k in ("prompt_tokens", "completion_tokens")
+            )
+            attempt.account(answer, len(request), window.output_reserve)
+    except synthesis.PreDispatchError:
+        sent = False
+        unknown = False
+        raise
+    except (AppError, _RequestRejected, PolicyRejectionResponse):
+        unknown = False
+        raise
+    except Exception:
+        # If the HTTP transport already accounted positive usage before a post-parse error,
+        # treat the project call as settled rather than unknown.
+        recorded = attempt._actual.get(getattr(attempt, "_model_key", None)) or getattr(
+            attempt, "last_model_actual", {}
         )
-        attempt.account(answer, len(request), window.output_reserve)
+        if (
+            isinstance(recorded, dict)
+            and type(recorded.get("input_tokens")) is int
+            and recorded["input_tokens"] > 0
+            and type(recorded.get("output_tokens")) is int
+            and recorded["output_tokens"] > 0
+        ):
+            unknown = False
+        raise
+    finally:
+        if ticket is not None:
+            mode = "void" if not sent else ("unknown" if unknown else "settle")
+            project_calls.finish(ticket, mode=mode)
     budget.left()
     _check_data(answer, config.key)
     return answer
@@ -623,10 +726,15 @@ def investigate(
     tables=None,
     alternatives=None,
     job_id=None,
+    job_lease=None,
+    is_p0=False,
     require_management=False,
 ):
     """Run serial, deduplicated reads against one verified publication for one attempt."""
     budget = _Budget(monotonic())
+    project_calls = (
+        _ProjectCalls(engine, project_id, job_lease, is_p0) if job_lease is not None else None
+    )
     attempt = synthesis.Attempt(job_id, None)
     config = None
     evidence = []
@@ -706,6 +814,8 @@ def investigate(
             budget.left()
             if budget.rounds >= 4:
                 raise BudgetError
+            if project_calls:
+                project_calls.check_available()
             before = budget.calls
             try:
                 loaded = len(
@@ -796,7 +906,7 @@ def investigate(
             if _platform(engine, settings) != config:
                 raise ValueError
             authorize()
-            answer = _ask(client, config, budget, data, attempt)
+            answer = _ask(client, config, budget, data, attempt, project_calls)
             if not isinstance(answer, dict):
                 raise ValueError
             if "search" in answer:
@@ -824,6 +934,8 @@ def investigate(
                 budget.left()
                 return result
         raise ValueError
+    except ProjectBudgetExhausted:
+        return finish("BUDGET_EXHAUSTED", remaining=["项目今日调查额度已用尽。"])
     except (TimeoutError, BudgetError) as failure:
         remaining = [f"{zone} 区未核实，起点 {offset}" for zone, _, offset in queue[:12]]
         reason = (

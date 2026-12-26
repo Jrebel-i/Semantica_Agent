@@ -890,19 +890,46 @@ def scan_and_recover_jobs(
 
         for row in rows:
             transition = reset.filter_by(job_id=row.job_id, attempt=row.attempt, idempotent=True)
+            is_budget_job = row.kind in ("feedback.draft", "distillation.regenerate") and bool(
+                row.project_id
+            )
             if row.attempt < row.max_attempts:
                 with session_factory.begin() as session:
+                    if is_budget_job:
+                        from semantica_agent.modules.projects.models import Project
+
+                        session.execute(
+                            select(Project.project_id)
+                            .where(Project.project_id == row.project_id)
+                            .with_for_update()
+                        ).scalar_one_or_none()
                     res = session.execute(
                         transition.values(state="pending_dispatch", dispatched_at=None)
                     )
                     if res.rowcount != 1:
                         continue
+                    if is_budget_job:
+                        from semantica_agent.modules.distillation.evolution_policy import (
+                            reconcile_reclaimed_job_budget,
+                        )
+
+                        reconcile_reclaimed_job_budget(
+                            session, row.project_id, job_id=row.job_id, attempt=row.attempt
+                        )
                 if dispatch_pending_job(engine, row.job_id, deliver, now=ts, settings=settings):
                     requeued_expired += 1
                     recovered_ids.append(row.job_id)
                 continue
 
             with session_factory() as session:
+                if is_budget_job:
+                    from semantica_agent.modules.projects.models import Project
+
+                    session.execute(
+                        select(Project.project_id)
+                        .where(Project.project_id == row.project_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
                 if row.kind == "zone_c_commit":
                     from semantica_agent.modules.jobs.business import sync_commit_failure
 
@@ -965,6 +992,14 @@ def scan_and_recover_jobs(
                         update(Feedback)
                         .where(Feedback.job_id == row.job_id, Feedback.status == "open")
                         .values(status="SOURCE_UNAVAILABLE")
+                    )
+                if is_budget_job:
+                    from semantica_agent.modules.distillation.evolution_policy import (
+                        reconcile_reclaimed_job_budget,
+                    )
+
+                    reconcile_reclaimed_job_budget(
+                        session, row.project_id, job_id=row.job_id, attempt=row.attempt
                     )
                 session.commit()
                 marked_failed += 1

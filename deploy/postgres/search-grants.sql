@@ -56,15 +56,39 @@ GRANT SELECT (decision_id, project_id, action, evidence_sha256, proposal_id, rev
 GRANT SELECT (project_id, proposal_id, revision, evidence_sha256, manifest_sha256, base_c_commit)
     ON public.distillation_revisions TO semantica_builder;
 
--- 0065/0066. Grain-only runtime access is fenced by grain_scope RLS.
--- Builders retain only the nine fingerprint columns under evolution_builder_read.
+-- 0065..0068. Builders can read only grain fingerprints and commit verification fields.
 GRANT USAGE ON SCHEMA semantica_evolution TO semantica_runtime, semantica_builder;
 GRANT SELECT, INSERT, UPDATE ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.project_evolution_policies,
-    semantica_evolution.project_daily_budgets TO semantica_runtime;
+    semantica_evolution.project_daily_budgets,
+    semantica_evolution.evolution_cases,
+    semantica_evolution.evolution_signals,
+    semantica_evolution.evolution_case_signals,
+    semantica_evolution.evolution_revision_sources,
+    semantica_evolution.evolution_rejections,
+    semantica_evolution.domain_assignments,
+    semantica_evolution.cli_evolution_clues,
+    semantica_evolution.zone_c_commit_groups,
+    semantica_evolution.zone_c_commit_group_members,
+    semantica_evolution.coldstart_sql_templates TO semantica_runtime;
 REVOKE ALL ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.project_evolution_policies,
-    semantica_evolution.project_daily_budgets FROM semantica_builder;
+    semantica_evolution.project_daily_budgets,
+    semantica_evolution.evolution_cases,
+    semantica_evolution.evolution_signals,
+    semantica_evolution.evolution_case_signals,
+    semantica_evolution.evolution_revision_sources,
+    semantica_evolution.evolution_rejections,
+    semantica_evolution.domain_assignments,
+    semantica_evolution.cli_evolution_clues,
+    semantica_evolution.zone_c_commit_groups,
+    semantica_evolution.zone_c_commit_group_members,
+    semantica_evolution.coldstart_sql_templates FROM semantica_builder;
 GRANT SELECT (project_id, declaration_id, batch_id, table_fqn, scope_hash,
               schema_core_hash, grain_digest, state, version)
     ON semantica_evolution.zone_b_grain_declarations TO semantica_builder;
+GRANT SELECT (project_id, group_id, state, base_c_commit, committed_sha, sealed_digest, member_count)
+    ON semantica_evolution.zone_c_commit_groups TO semantica_builder;
+GRANT SELECT (project_id, group_id, proposal_id, revision, revision_id, decision_id,
+              approved_by_user_id, manifest_sha256, evidence_sha256, state)
+    ON semantica_evolution.zone_c_commit_group_members TO semantica_builder;

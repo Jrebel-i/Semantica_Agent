@@ -14,6 +14,7 @@ class BackgroundJob(Base):
 
     __tablename__ = "background_jobs"
     __table_args__ = (
+        Index("uq_background_jobs_project_job", "project_id", "job_id", unique=True),
         Index(
             "uq_background_jobs_active_dedupe",
             "project_id",

@@ -44,6 +44,7 @@ class DtbPullBatch(Base):
 
     __tablename__ = "dtb_pull_batches"
     __table_args__ = (
+        Index("uq_dtb_pull_batches_project_batch", "project_id", "batch_id", unique=True),
         Index("ix_dtb_pull_batches_project_created", "project_id", "created_at"),
         Index("ix_dtb_pull_batches_project_status", "project_id", "status"),
     )

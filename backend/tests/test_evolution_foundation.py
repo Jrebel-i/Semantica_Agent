@@ -39,7 +39,8 @@ TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_da
 
 
 def test_evolution_head_and_replay(kb):
-    assert get_expected_migration_head() == HEAD
+    assert get_expected_migration_head() == "0068_commit_groups_and_coldstart"
+    # Replay only the original 0065/0066 pair for the schema equality checks below.
     url = kb[1].database_url
     cfg = build_alembic_config(url)
     command.downgrade(cfg, OLD)
@@ -303,7 +304,15 @@ def test_policy_defaults_blockers_and_read_failure(kb, worker):
         rev.impact_summary_json = freeze()["impact_summary_json"]
         rev.evidence_sha256 = freeze()["evidence_sha256"]
         assert resolve()[0]
-        for level in (None, "L1", "L2", "L3", "unexpected"):
+        assert resolve(risk_level=None) == (True, "tiered_auto")
+        for level in ("L0", "L1", "L2", "L3"):
+            frozen = freeze(risk_level=level)
+            rev.impact_summary_json = frozen["impact_summary_json"]
+            rev.evidence_sha256 = frozen["evidence_sha256"]
+            assert resolve(risk_level=None)[0] is (level == "L0")
+        rev.impact_summary_json = freeze()["impact_summary_json"]
+        rev.evidence_sha256 = freeze()["evidence_sha256"]
+        for level in ("L1", "L2", "L3", "unexpected"):
             assert resolve(risk_level=level) == manual
         for source in (
             "correction",

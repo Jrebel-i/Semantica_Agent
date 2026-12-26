@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -12,6 +12,11 @@ class DistillationProposal(Base):
     """Human review proposal record bound to a project and its current revision."""
 
     __tablename__ = "distillation_proposals"
+    __table_args__ = (
+        Index(
+            "uq_distillation_proposals_project_proposal", "project_id", "proposal_id", unique=True
+        ),
+    )
 
     proposal_id: Mapped[str] = mapped_column(String(40), primary_key=True)
     project_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -57,6 +62,21 @@ class DistillationRevision(Base):
     __tablename__ = "distillation_revisions"
     __table_args__ = (
         UniqueConstraint("proposal_id", "revision", name="uq_distillation_revision_num"),
+        Index(
+            "uq_distillation_revisions_proj_prop_rev_id",
+            "project_id",
+            "proposal_id",
+            "revision_id",
+            unique=True,
+        ),
+        Index(
+            "uq_distillation_revisions_proj_prop_num_id",
+            "project_id",
+            "proposal_id",
+            "revision",
+            "revision_id",
+            unique=True,
+        ),
     )
 
     revision_id: Mapped[str] = mapped_column(String(40), primary_key=True)
@@ -96,6 +116,16 @@ class DistillationDecision(Base):
     """Append-only review decision history across revisions (approve / reject / reopen)."""
 
     __tablename__ = "distillation_decisions"
+    __table_args__ = (
+        Index(
+            "uq_distillation_decisions_proj_prop_num_id",
+            "project_id",
+            "proposal_id",
+            "revision",
+            "decision_id",
+            unique=True,
+        ),
+    )
 
     decision_id: Mapped[str] = mapped_column(String(40), primary_key=True)
     proposal_id: Mapped[str] = mapped_column(
