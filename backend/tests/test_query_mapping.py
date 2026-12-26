@@ -22,14 +22,15 @@ def release(warehouse):
     return compile_project(warehouse[0], "proj_dw")
 
 
-def check(manifest, sql, *refs, dialect="Doris"):
+def check(manifest, sql, *refs, dialect="Doris", partitions=None):
     tree = parse_readonly(sql, dialect)
     tables = {
         node["payload"]["table_fqn"]: {col["name"] for col in node["payload"]["columns"]}
         for node in manifest["graph"]
         if node["kind"] == "table"
     }
-    analysis = analyze(tree, tables, {})
+    analysis = analyze(tree, tables, partitions or {})
+    assert not analysis.partition_errors
     return check_mapping(tree, analysis, manifest, set(refs), dialect=dialect)
 
 
@@ -118,6 +119,137 @@ def test_normalized_sql_rechecks_rewrites_and_keeps_the_same_three_proofs(releas
         parsed.clear()
 
 
+def test_required_window_uses_exactly_one_closed_interval_on_the_scan(release):
+    from semantica_agent.modules.query.validation import validate
+
+    formula = "ROUND(SUM(net_sales_amt),2)"
+    query = f"SELECT {formula} FROM {SALES} s WHERE "
+    pair = "s.day_num>=20260601 AND day_num<=20260630"
+    cast_sql = f"select cast(day_num as string) from {SALES} s where {pair}"
+    result, _ = validate(release, cast_sql, "Doris", set())
+    assert result["valid"] and "AS STRING" in result["normalized_sql"], result
+    for dialect in ("Doris", "Presto"):
+        result, _ = validate(release, query + pair, dialect, {NET})
+        assert result["valid"], result
+        for term in [
+            pair,
+            "20260630>=day_num AND 20260601<=s.day_num",
+            "day_num=20260615",
+            "'2026-06-15'=day_num",
+            "day_num>=CAST('20260601' AS DATE) AND day_num<=CAST('20260630' AS DATE)",
+            "day_num>=CAST('2026-06-01' AS DATE) AND day_num<=CAST('2026-06-30' AS DATE)",
+        ]:
+            assert NET in check(release, query + term, NET, dialect=dialect)
+    for term in [
+        "day_num>=20260601",
+        "day_num<=20260630",
+        "day_num=20260230",
+        "day_num>=20260630 AND day_num<=20260601",
+        "day_num>20260601 AND day_num<=20260630",
+        "day_num>=20260601 AND day_num<20260630",
+        "day_num=20260601 OR os_type='CN'",
+        "ABS(day_num)=20260601",
+        "day_num>='20260601' AND day_num<='2026-06-30'",
+        "day_num BETWEEN '20260601' AND '2026-06-30'",
+        "day_num>=20260601 AND day_num<='20260630'",
+        "day_num>=CAST('20260601' AS DATE) AND day_num<=CAST('2026-06-30' AS DATE)",
+        "day_num=CAST('2026-06-01' AS DATE DEFAULT os_type)",
+        "day_num=CAST('2026-06-01' AS DATE COLLATE day_num)",
+        "day_num=CAST('2026-06-01' AS DATE COLLATE 'x')",
+        "day_num=CAST('2026-06-01' AS DATE())",
+        "day_num=CAST('2026-06-01' AS DATE(2))",
+        "day_num=CAST('2026-06-01' AS DATE COLLATE)",
+        "day_num=CAST('2026-06-01' AS DATE DEFAULT)",
+        pair + " AND day_num>=20260602",
+        pair + " AND day_num=20260701",
+        PERIOD + " AND day_num<20261115",
+    ]:
+        with pytest.raises(ValueError):
+            check(
+                release,
+                query + term,
+                NET,
+                partitions={SALES: {"day_num"}} if term.startswith((pair, PERIOD)) else {},
+            )
+    for invalid in [
+        f"SELECT ROUND(SUM(a.net_sales_amt),2) FROM {SALES} a JOIN {SALES} b "
+        "ON a.day_num=b.day_num WHERE a.day_num>=20260601 AND b.day_num<=20260630",
+        f"WITH q AS (SELECT net_sales_amt,day_num FROM {SALES} WHERE day_num>=20260601) "
+        f"SELECT {formula} FROM q WHERE day_num<=20260630",
+        query.replace(formula, f"COALESCE({formula},0)") + pair,
+        query.replace(formula, f"ROUND({formula},2)") + pair,
+    ]:
+        with pytest.raises(ValueError):
+            check(release, invalid, NET)
+
+
+def test_only_pure_partition_terms_are_exempt_from_dimensions(release):
+    query = f"SELECT ROUND(SUM(net_sales_amt),2) FROM {SALES} WHERE "
+    partitions = {SALES: {"day_num"}}
+    either = "(day_num=20260601 OR day_num IN (20260602,20260603))"
+    with pytest.raises(ValueError, match="日期窗口"):
+        check(release, query + either, NET, partitions=partitions)
+
+    # Isolate pruning from the metric's own mandatory window.
+    release["evidence"][NET]["payload"]["required_filters"] = []
+    next(n for n in release["graph"] if n["id"] == NET)["payload"]["required_filters"] = []
+    for term in [
+        either,
+        "day_num>=20260601 AND day_num<20260701",
+        either + " AND main_carrier='X'",
+    ]:
+        assert NET in check(release, query + term, NET, partitions=partitions)
+    for term in [
+        "(day_num=20260601 AND os_type='CN') OR (day_num=20260602 AND os_type='US')",
+        either + " AND os_type='CN'",
+        either + " AND ABS(day_num)=20260601",
+        either + " GROUP BY day_num",
+    ]:
+        with pytest.raises(ValueError, match="维度|角色|筛选|缺少"):
+            check(release, query + term, NET, partitions=partitions)
+    # Defense-in-depth: even bypassing parse_readonly via raw sqlglot AST,
+    # non-plain DATE casts cannot prove partition pruning or exempt columns.
+    import sqlglot
+
+    tables = {
+        node["payload"]["table_fqn"]: {col["name"] for col in node["payload"]["columns"]}
+        for node in release["graph"]
+        if node["kind"] == "table"
+    }
+    for bad_partition_term in [
+        "day_num=CAST('2026-06-01' AS DATE DEFAULT os_type)",
+        "(day_num=CAST('2026-06-01' AS DATE DEFAULT os_type) OR day_num=20260602)",
+        "day_num=CAST('2026-06-01' AS DATE COLLATE os_type)",
+        "day_num=CAST('2026-06-01' AS DATE COLLATE day_num)",
+        "day_num=CAST('2026-06-01' AS DATE COLLATE 'x')",
+        "day_num=CAST('2026-06-01' AS DATE())",
+        "day_num=CAST('2026-06-01' AS DATE(2))",
+    ]:
+        raw_tree = sqlglot.parse_one(query + bad_partition_term, read="doris")
+        analysis = analyze(raw_tree, tables, partitions)
+        assert analysis.partition_errors
+        with pytest.raises(ValueError):
+            parse_readonly(query + bad_partition_term, "Doris")
+        with pytest.raises(ValueError):
+            parse_readonly(query + bad_partition_term, "Presto")
+    from semantica_agent.modules.query.validation import validate
+
+    for dropped_modifier_term in [
+        "day_num=CAST('2026-06-01' AS DATE COLLATE)",
+        "day_num=CAST('2026-06-01' AS DATE DEFAULT)",
+        "day_num=CAST('2026-06-01' AS DATE())",
+    ]:
+        for dialect in ("Doris", "Presto"):
+            with pytest.raises(ValueError):
+                parse_readonly(query + dropped_modifier_term, dialect)
+            res, _ = validate(release, query + dropped_modifier_term, dialect, {NET})
+            assert not res["valid"]
+    with pytest.raises(ValueError, match="输出表达式"):
+        check(release, f"SELECT day_num FROM {SALES} WHERE {either}", NET, partitions=partitions)
+    with pytest.raises(ValueError, match="必选筛选"):
+        check(release, query + either, NET, ANDROID, partitions=partitions)
+
+
 def test_selected_binding_is_not_optional(release):
     formula = "ROUND(SUM(net_sales_amt),2)"
     sql = f"SELECT {formula} FROM {SALES} WHERE {PERIOD}"
@@ -180,6 +312,14 @@ def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monke
         assert ANDROID in check(roles, statement, ANDROID, segment, dialect=dialect)
         with pytest.raises(ValueError, match="未使用选定维度"):
             check(no_filter, statement, ANDROID, segment, dialect=dialect)
+    with pytest.raises(ValueError, match="必选筛选"):
+        check(
+            roles,
+            sql.replace(PERIOD, "day_num=20260601"),
+            NET,
+            segment,
+            partitions={SALES: {"day_num"}},
+        )
     assert segment in check(roles, filtered, NET, segment)
     with pytest.raises(ValueError):
         check(roles, filtered, NET, ANDROID)
