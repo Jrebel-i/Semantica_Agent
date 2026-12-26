@@ -1,5 +1,6 @@
 """Project registration and authorized transactions for the PostgreSQL search backend."""
 
+import json
 import re
 from contextlib import contextmanager
 from typing import Literal, get_args
@@ -11,7 +12,8 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.authz import require_permission
-from semantica_agent.modules.iam.usecases import resolve_job_actor
+from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
+from semantica_agent.modules.jobs.models import BackgroundJob
 
 from .models import Project
 
@@ -77,18 +79,51 @@ _EVOLUTION_TABLES = (
     "zone_b_grain_declarations",
     "project_evolution_policies",
     "project_daily_budgets",
+    "evolution_cases",
+    "evolution_signals",
+    "evolution_case_signals",
+    "evolution_revision_sources",
+    "evolution_rejections",
+    "domain_assignments",
+    "cli_evolution_clues",
+    "zone_c_commit_groups",
+    "zone_c_commit_group_members",
+    "coldstart_sql_templates",
 )
-_GRAIN_COLUMNS = (
-    "project_id",
-    "declaration_id",
-    "batch_id",
-    "table_fqn",
-    "scope_hash",
-    "schema_core_hash",
-    "grain_digest",
-    "state",
-    "version",
-)
+_BUILDER_COLUMNS = {
+    "zone_b_grain_declarations": (
+        "project_id",
+        "declaration_id",
+        "batch_id",
+        "table_fqn",
+        "scope_hash",
+        "schema_core_hash",
+        "grain_digest",
+        "state",
+        "version",
+    ),
+    "zone_c_commit_groups": (
+        "project_id",
+        "group_id",
+        "state",
+        "base_c_commit",
+        "committed_sha",
+        "sealed_digest",
+        "member_count",
+    ),
+    "zone_c_commit_group_members": (
+        "project_id",
+        "group_id",
+        "proposal_id",
+        "revision",
+        "revision_id",
+        "decision_id",
+        "approved_by_user_id",
+        "manifest_sha256",
+        "evidence_sha256",
+        "state",
+    ),
+}
 _EVOLUTION_ACL = text("""
 SELECT c.relname, bool_and((
     c.relowner = (SELECT relowner FROM pg_class WHERE oid='semantica_search.projects'::regclass)
@@ -96,28 +131,31 @@ SELECT c.relname, bool_and((
     AND row_security_active(c.oid)
     AND has_schema_privilege(r.oid,n.oid,'USAGE') AND NOT has_schema_privilege(r.oid,n.oid,'CREATE')
     AND NOT has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER,REFERENCES')
+    AND CASE WHEN current_setting('server_version_num')::int >= 170000 THEN
+        NOT has_table_privilege(r.oid,c.oid,'MAINTAIN') ELSE true END
     AND NOT has_any_column_privilege(r.oid,c.oid,'REFERENCES')
     AND has_table_privilege(r.oid,c.oid,'SELECT') = (r.rolname='semantica_runtime')
     AND has_table_privilege(r.oid,c.oid,'INSERT') = (r.rolname='semantica_runtime')
     AND has_table_privilege(r.oid,c.oid,'UPDATE') = (r.rolname='semantica_runtime')
-    AND (r.rolname='semantica_runtime' OR (
-        NOT has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE') AND NOT EXISTS (
-            SELECT FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-            AND has_column_privilege(r.oid,c.oid,a.attnum,'SELECT') <>
-              (c.relname='zone_b_grain_declarations' AND a.attname = ANY(:columns))
-        )
-    ))
-) IS TRUE) AND count(*)=2 AS safe
+    AND (r.rolname='semantica_runtime' OR
+        (NOT has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE')
+         AND NOT has_any_column_privilege(r.oid,c.oid,'SELECT WITH GRANT OPTION')))
+) IS TRUE) AND count(*)=2 AS safe,
+ARRAY(SELECT a.attname FROM pg_attribute a
+      WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+      AND has_column_privilege('semantica_builder',c.oid,a.attnum,'SELECT')) AS readable
 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN pg_roles r
-WHERE n.nspname='semantica_evolution' AND c.relname = ANY(:tables)
-AND r.rolname IN ('semantica_runtime','semantica_builder') GROUP BY c.relname
+WHERE n.nspname='semantica_evolution' AND c.relkind IN ('r','p')
+AND r.rolname IN ('semantica_runtime','semantica_builder') GROUP BY c.oid, c.relname
 """)
 
 
 def _preflight_evolution(db):
     tables = list(_EVOLUTION_TABLES)
-    rows = db.execute(_EVOLUTION_ACL, {"tables": tables, "columns": list(_GRAIN_COLUMNS)}).all()
-    if len(rows) != len(tables) or not all(row.safe for row in rows):
+    rows = db.execute(_EVOLUTION_ACL).all()
+    if {row.relname for row in rows} != set(tables) or not all(
+        row.safe and set(row.readable) == set(_BUILDER_COLUMNS.get(row.relname, ())) for row in rows
+    ):
         raise _failure("演进表角色或项目隔离未通过核验")
 
     general = "(current_setting('semantica.evolution_scope'::text, true) = 'authorized'::text)"
@@ -134,6 +172,11 @@ def _preflight_evolution(db):
     expected = {
         (table, "evolution_project_scope"): ("ALL", runtime, runtime) for table in governance
     }
+    budget = predicate(
+        _RUNTIME, "(current_setting('semantica.budget_scope'::text, true) = 'job_budget'::text)"
+    )
+    expected["project_evolution_policies", "budget_runtime_policy_read"] = ("SELECT", budget, None)
+    expected["project_daily_budgets", "budget_runtime_ledger"] = ("ALL", budget, budget)
     setting = "current_setting('semantica.grain_scope'::text, true)"
     read = predicate(
         _RUNTIME, f"(({setting} = ANY (ARRAY['read'::text, 'write'::text])) OR {general})"
@@ -142,11 +185,8 @@ def _preflight_evolution(db):
     expected[grain, "grain_runtime_read"] = ("SELECT", read, None)
     expected[grain, "grain_runtime_insert"] = ("INSERT", None, write)
     expected[grain, "grain_runtime_update"] = ("UPDATE", write, write)
-    expected["zone_b_grain_declarations", "evolution_builder_read"] = (
-        "SELECT",
-        predicate(_BUILDER),
-        None,
-    )
+    for table in _BUILDER_COLUMNS:
+        expected[table, "evolution_builder_read"] = ("SELECT", predicate(_BUILDER), None)
     policies = db.execute(
         text("""
         SELECT tablename,policyname,roles,permissive,cmd,qual,with_check FROM pg_policies
@@ -197,6 +237,82 @@ def authorize_evolution_scope(
             db.execute(text("SELECT set_config('semantica.evolution_scope','authorized',true)"))
 
 
+def authorize_job_budget_scope(
+    db: Session,
+    *,
+    project_id: str,
+    job_id: str,
+    lease_token: str | None,
+    attempt: int,
+    settle_only: bool = False,
+    recovery: bool = False,
+) -> BackgroundJob:
+    """Authorize only accounting for one persisted feedback or regeneration attempt."""
+    if (
+        not isinstance(project_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", project_id)
+        or not isinstance(job_id, str)
+        or not job_id.strip()
+        or len(job_id) > 64
+        or type(attempt) is not int
+        or attempt <= 0
+        or type(settle_only) is not bool
+        or type(recovery) is not bool
+    ):
+        raise ValueError("Invalid project budget lease")
+    if recovery:
+        if not settle_only or lease_token is not None:
+            raise ValueError("Invalid project budget lease")
+    elif not isinstance(lease_token, str) or not lease_token.strip() or len(lease_token) > 64:
+        raise ValueError("Invalid project budget lease")
+    job = db.get(BackgroundJob, job_id, populate_existing=True)
+    project = db.get(Project, project_id, populate_existing=True)
+    if (
+        not project
+        or not job
+        or job.project_id != project_id
+        or job.kind not in ("feedback.draft", "distillation.regenerate")
+    ):
+        raise _failure("预算任务租约不匹配")
+    if settle_only:
+        # A recovered or retried attempt clears lease_token or advances job.attempt.
+        # Settlement still verifies the original token hash and attempt in the ledger entry.
+        if attempt > job.attempt:
+            raise _failure("预算任务租约不匹配")
+        if (
+            recovery
+            and job.state == "running"
+            and job.attempt == attempt
+            and job.lease_token is not None
+        ):
+            raise _failure("预算任务仍在运行")
+    else:
+        if (
+            project.status != "active"
+            or job.state != "running"
+            or job.lease_token != lease_token
+            or job.attempt != attempt
+            or not job.lease_until
+            or _as_utc(job.lease_until) <= _utc_now()
+        ):
+            raise _failure("预算任务租约失效")
+        actor = resolve_job_actor(db, user_id=job.user_id, job_id=job_id, project_id=project_id)
+        require_permission(actor, "ask:chat", project_id=project_id)
+        payload = json.loads(job.payload_json)
+        if not isinstance(payload, dict):
+            raise _failure("预算任务参数无效")
+        if job.kind == "distillation.regenerate" or payload.get("retry"):
+            require_permission(actor, "distill:manage", project_id=project_id)
+    if db.get_bind().dialect.name == "postgresql":
+        with db.begin_nested():
+            preflight(db, _RUNTIME)
+            _preflight_evolution(db)
+            _bind_project(db, project_id)
+            _verify(db, project)
+            db.execute(text("SELECT set_config('semantica.budget_scope','job_budget',true)"))
+    return job
+
+
 def authorize_grain_scope(
     db: Session,
     *,
@@ -216,7 +332,8 @@ def authorize_grain_scope(
         or type(write) is not bool
         or not isinstance(permission, str)
         or (write and permission != "knowledge:assets")
-        or permission not in (
+        or permission
+        not in (
             "ask:chat",
             "knowledge:assets",
             "retrieval:debug",

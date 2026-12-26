@@ -69,7 +69,7 @@ def assert_mapped_schema(engine):
     def references(table):
         return {
             (
-                tuple((c.parent.name, c.target_fullname) for c in key.elements),
+                tuple((c.parent.name, stored_name(c.target_fullname)) for c in key.elements),
                 key.ondelete or "NO ACTION",
                 key.onupdate or "NO ACTION",
             )

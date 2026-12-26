@@ -430,7 +430,8 @@ def test_feedback_worker_auto_approves_authorized_and_falls_back_for_chat_only(c
             return proposal.status, proposal.commit_job_id
 
     admin_status, admin_job = run_correction_for(None, path, "auto_fb_admin", "AutoOrder")
-    assert admin_status == "approved" and admin_job is not None
+    # D1 requires human review of correction claims, including administrators' claims.
+    assert admin_status == "pending_review" and admin_job is None
 
     chat_only_headers = _seed_user(
         settings, user_id="chat_only_u", username="chat_only_u", role_id="user"
