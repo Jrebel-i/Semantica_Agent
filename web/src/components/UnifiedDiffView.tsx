@@ -98,7 +98,7 @@ export function UnifiedDiffView({ diffText, filePath, compact, maxHeightClass = 
   return (
     <div data-testid={testId} className="min-w-0 overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--sheet)]">
       {filePath && <div className="bg-[var(--rail)] px-3 py-2 font-mono text-xs">{filePath}</div>}
-      {diffText.trim() ? <div className={`overflow-auto ${maxHeightClass}`}>
+      {diffText.trim() ? <div tabIndex={0} className={`overflow-auto ${maxHeightClass}`}>
         <div className={`table w-full font-mono leading-6 ${compact ? 'text-xs' : 'text-[13px]'}`}>
           <DiffRows key={diffText} text={diffText} />
         </div>
