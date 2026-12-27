@@ -3,7 +3,38 @@ import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
 
+import {scanColdstart} from '../lib/coldstartApi';
+
 type Report=components['schemas']['ScanReport'];
+const buckets=new Map([
+  ['SQL_OUT_OF_WINDOW_OR_DUPLICATE','超出时间窗或重复'],
+  ['SQL_DIALECT_OR_SYNTAX_INVALID','方言或语法错误'],
+  ['SQL_UNSAFE_OR_NON_READONLY','不安全或非只读'],
+  ['SQL_SENSITIVE_OR_REDACTED','敏感或已脱敏内容'],
+  ['SQL_TABLE_NOT_IN_B1','表不在已发布 B1'],
+  ['SQL_TABLE_QUARANTINED_OR_UNQUERYABLE','表已隔离或不可查询'],
+  ['SQL_COLUMN_NOT_FOUND','字段不存在'],
+  ['SQL_GRAIN_UNVERIFIED','粒度未验证'],
+  ['SQL_MAPPING_UNMAPPED_OR_AMBIGUOUS','未映射或映射有歧义'],
+]);
+
+function receipt(row:Report,channel:Report['channel']):Report|null {
+  if(!row || row.channel!==channel || typeof row.scan_id!=='string' || !row.scan_id || typeof row.release_id!=='string' ||
+    ![row.start,row.end,row.created_at].every(value=>typeof value==='string' && Number.isFinite(Date.parse(value)))) return null;
+  const {scan_id,release_id,start,end,created_at,mode,scanned=0,deduplicated=0,queued=0,drafted=0,failed=0,skipped=0,
+    discovered=0,qualified=0,failures=[],structured_failures=[],error_buckets={}}=row;
+  if(mode!==undefined && mode!==null && mode!=='discovery' && mode!=='mapped') return null;
+  if(!error_buckets || typeof error_buckets!=='object' || Array.isArray(error_buckets) ||
+    ![scanned,deduplicated,queued,drafted,failed,skipped,discovered,qualified,...Object.values(error_buckets)]
+      .every(n=>Number.isSafeInteger(n) && n>=0) ||
+    !Array.isArray(failures) || !failures.every(reason=>typeof reason==='string') ||
+    !Array.isArray(structured_failures) || !structured_failures.every(item=>item && Number.isSafeInteger(item.index) &&
+      item.index>0 && typeof item.code==='string' && buckets.has(item.code))) return null;
+  return {scan_id,channel,release_id,start,end,created_at,mode,scanned,deduplicated,queued,drafted,failed,skipped,discovered,qualified,
+    failures:channel==='conversation'?failures:[],
+    error_buckets:Object.fromEntries(Object.entries(error_buckets).filter(([code])=>buckets.has(code))),
+    structured_failures:structured_failures.map(({index,code})=>({index,code}))};
+}
 type Props={
   project:components['schemas']['ProjectItem'];
   channel:'conversation'|'coldstart';
@@ -21,6 +52,7 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
   const upload=useRef<HTMLInputElement>(null);
   const batchText=useRef<HTMLTextAreaElement>(null);
   const guard=useRef(new RequestGenerationGuard());
+  const [mode,setMode]=useState<components['schemas']['HistoryWindow']['mode']>('discovery');
   const [reports,setReports]=useState<Report[]>([]);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
@@ -37,11 +69,12 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
       if(signal.aborted) return;
       setLoading(false);
       if([401,403].includes(result.httpStatus)) return onDenied();
-      if(!result.ok || !Array.isArray(result.data) || result.data.some(row=>row.channel!==channel)){
+      const rows=result.ok && Array.isArray(result.data)?result.data.map(row=>receipt(row,channel)):null;
+      if(!rows || !rows.every(row=>row!==null)){
         setProblem('扫描记录加载失败，请刷新重试。');
         return;
       }
-      setReports(result.data);
+      setReports(rows);
     });
     return ()=>requests.abort();
   },[base,channel,onDenied,onUnauthorized,revision]);
@@ -59,16 +92,18 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
     const start=String(input.get('start'));
     const end=String(input.get('end'));
     const limit=Number(input.get('limit'));
+    const file=upload.current?.files?.[0];
+    if(sql) clearBatch();
     const range=scanWindow(start,end,limit);
     if(!range) return setProblem('请核对时间窗和扫描上限。结束须晚于开始，跨度不能超过 90 天。');
     setAuthorized(false);
     setProblem('');
     setBusy(true);
     const {signal}=guard.current.next();
-    let batch;
+    let body:components['schemas']['HistoryWindow']|undefined;
     if(sql){
       try{
-        batch=await sqlBatch(input,upload.current?.files?.[0]);
+        body={...range,...await sqlBatch(input,file,mode),mode};
       }catch{
         if(signal.aborted) return;
         setBusy(false);
@@ -77,19 +112,20 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
       }
     }
     if(signal.aborted) return;
-    const body={...range,...batch};
-    if(sql && new TextEncoder().encode(JSON.stringify(body)).length>maxBatchBytes){
+    if(body && new TextEncoder().encode(JSON.stringify(body)).length>maxBatchBytes){
       setBusy(false);
       return setProblem('请求超过 1 MiB，请减少记录。');
     }
-    const result=await apiRequest<Report>(base+(sql?'/scan':'/extract'),{method:'POST',body,signal,onUnauthorized});
+    const result=body?await scanColdstart(project.project_id,body,signal,onUnauthorized)
+      :await apiRequest<Report>(base+'/extract',{method:'POST',body:range,signal,onUnauthorized});
     if(signal.aborted) return;
     setBusy(false);
     if([401,403].includes(result.httpStatus)) return onDenied();
-    const row=result.data;
+    const row=result.ok && result.data?receipt(result.data,channel):null;
+    if(sql && result.httpStatus===409) return setProblem('请核对当前 B 区基线及发布状态后重新扫描。');
     if(result.httpStatus===413) return setProblem('请求超过 1 MiB，请减少记录。');
     if(result.httpStatus===422) return setProblem('请检查时间窗、授权范围和扫描参数。');
-    if(!result.ok || row?.channel!==channel) return setProblem('无法确认扫描结果，请先刷新记录。');
+    if(!row || (sql && row.mode!==mode)) return setProblem('无法确认扫描结果，请先刷新记录。');
     clearBatch();
     setReports(previous=>[row,...previous.filter(item=>item.scan_id!==row.scan_id)].slice(0,20));
     onScanned();
@@ -106,11 +142,16 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
         </div>
         <p className="text-xs text-[var(--muted)]">包含开始时间，不包含结束时间。最多 90 天，每次 1–100 条。</p>
         {sql && <div className="space-y-2" onChange={()=>setAuthorized(false)}>
+          <label>扫描模式<select className={field} value={mode} onChange={e=>setMode(e.target.value==='mapped'?'mapped':'discovery')}>
+            <option value="discovery">发现模式 · 从已发布 B1 提取模板</option>
+            <option value="mapped">已映射模式 · 按现有映射校验</option>
+          </select></label>
           <label>最低模板频次<input type="number" name="min_frequency" required min={1} max={100} defaultValue={2} className={field}/></label>
-          <p>上传或粘贴 UTF-8 JSON 数组，1–100 条，请求最多 1 MiB。请移除结果行、凭据和个人信息。</p>
+          <p>上传或粘贴 UTF-8 JSON 数组，1–100 条，请求最多 1 MiB。请移除结果行、凭据和个人信息。提交后立即清空输入，失败需重新提供批次。</p>
+          <p>{mode==='discovery'?'发现模式允许混合方言，dialect 为 1–64 个字符，由服务端逐条分析并分桶。':'已映射模式仅支持 Doris 或 Presto。'}</p>
           <details>
             <summary className="cursor-pointer text-[var(--accent)]">查看 JSON 格式</summary>
-            <p>source_id 只允许 1–64 位英文字母、数字、下划线和连字符。occurred_at 须含时区。dialect 为 Doris 或 Presto。每条 sql 最多 8000 字符。</p>
+            <p>source_id 只允许 1–64 位英文字母、数字、下划线和连字符。occurred_at 须含时区。每条 sql 最多 8000 字符。</p>
             <code>{'[{"source_id":"query_1","occurred_at":"2026-01-01T12:00:00Z","dialect":"Presto","sql":"SELECT quantity FROM orders"}]'}</code>
           </details>
           <label className="block">上传 JSON 文件<input ref={upload} type="file" className={field} accept=".json,application/json"/></label>
@@ -123,6 +164,9 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
           {busy?'扫描中…':sql?'扫描历史 SQL':'扫描对话'}
         </button>
       </fieldset>
+      {busy && <button type="button" className="text-[var(--accent)]" onClick={()=>{
+        guard.current.abort();setBusy(false);clearBatch();setProblem('已取消等待，请刷新记录核对结果。');
+      }}>取消等待</button>}
     </form>:<p>扫描需要同时具备问数与审校权限。</p>)}
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-semibold">最近扫描</h3>
@@ -146,7 +190,20 @@ function Summary({row}:{row:Report}){
     <p className="flex flex-wrap gap-x-4 gap-y-1 font-medium" role="status">
       <span>扫描 {row.scanned}</span><span>去重 {row.deduplicated}</span><span>入队 {row.queued}</span>
       <span>成稿 {row.drafted}</span><span>失败 {row.failed}</span><span>跳过 {row.skipped}</span>
+      {row.channel==='coldstart' && <><span>{row.mode==='discovery'?'发现模式':row.mode==='mapped'?'已映射模式':'未记录扫描模式'}</span>
+        <span>发现 {row.discovered??0}</span><span>达标 {row.qualified??0}</span></>}
     </p>
+    {row.channel==='coldstart' && <>
+      <h4 className="pt-2 font-medium">错误分桶</h4>
+      <ul className="grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from(buckets,([code,label])=><li key={code} className="flex justify-between gap-2 rounded-lg bg-[var(--paper)] p-2">
+          {label} <strong>{row.error_buckets?.[code]??0}</strong>
+        </li>)}
+      </ul>
+      <ol className="max-h-36 overflow-y-auto">
+        {row.structured_failures?.map(({index,code},i)=><li key={i}>第 {index} 条 · {buckets.get(code)??'未知原因'}</li>)}
+      </ol>
+    </>}
     <div className="max-h-36 overflow-y-auto">
       {row.failures?.map((reason,index)=><p key={index}>{reason}</p>)}
     </div>

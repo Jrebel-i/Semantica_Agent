@@ -1,8 +1,21 @@
 import {expect,it} from 'vitest';
-import {parseBatch,scanWindow} from './feedbackScan';
+import {parseBatch,scanWindow,sqlBatch} from './feedbackScan';
 import {isWarehouseOnlySubView} from './projectsApi';
 
 const entry={source_id:'d-1',occurred_at:'2026-01-01T12:00:00Z',dialect:'Doris',sql:'SELECT count(*) FROM t'};
+it.each([
+  ['X',true],['Spark',true],['界'.repeat(64),true],['x'.repeat(65),false],['',false],[null,false],[12,false],
+] as const)('validates mixed dialect %j by scan mode',async(dialect,valid)=>{
+  const input=new FormData();
+  const records=[entry,{...entry,source_id:'d-2',dialect}];
+  input.set('batch',JSON.stringify(records));
+  input.set('min_frequency','2');
+  const discovery=sqlBatch(input,undefined,'discovery');
+  if(valid) await expect(discovery).resolves.toEqual({records,min_frequency:2});
+  else await expect(discovery).rejects.toThrow('Invalid record');
+  await expect(sqlBatch(input)).rejects.toThrow('Invalid record');
+  await expect(sqlBatch(input,undefined,'mapped')).rejects.toThrow('Invalid record');
+});
 it.each([
   [[entry],true],[[{...entry,occurred_at:'2026-02-02T11:52:30.001+08:00',dialect:'Presto'}],true],
   [[],false],[{},false],[[null],false],[Array(101).fill(entry),false],[[{...entry,sql:' '}],false],

@@ -16,13 +16,15 @@ function timestamp(value:unknown){
   return Number.isFinite(Date.parse(value)) && new Date(date).toISOString().startsWith(date);
 }
 
-export function parseBatch(text:string):components['schemas']['HistoryRecord'][] {
+type ScanMode='discovery'|'mapped';
+export function parseBatch(text:string,mode:ScanMode='mapped'):components['schemas']['HistoryRecord'][] {
   const items:unknown=JSON.parse(text);
   if(!Array.isArray(items) || items.length<1 || items.length>100) throw new Error('Invalid batch');
   for(const item of items){
     if(!item || typeof item!=='object' || Object.keys(item).length!==4 ||
       typeof item.source_id!=='string' || !/^[A-Za-z0-9_-]{1,64}$/.test(item.source_id) ||
-      !timestamp(item.occurred_at) || !['Doris','Presto'].includes(item.dialect) ||
+      !timestamp(item.occurred_at) || typeof item.dialect!=='string' ||
+      (mode==='discovery' ? !item.dialect.length || Array.from(item.dialect).length>64 : !['Doris','Presto'].includes(item.dialect)) ||
       typeof item.sql!=='string' || !item.sql.trim() || Array.from(item.sql).length>8000){
       throw new Error('Invalid record');
     }
@@ -39,7 +41,7 @@ function readFile(file:File){
   });
 }
 
-export async function sqlBatch(input:FormData,file?:File){
+export async function sqlBatch(input:FormData,file?:File,mode:ScanMode='mapped'){
   const frequency=Number(input.get('min_frequency'));
   if(!Number.isInteger(frequency) || frequency<1 || frequency>100) throw new Error('Invalid frequency');
   let text=String(input.get('batch') ?? '');
@@ -48,5 +50,5 @@ export async function sqlBatch(input:FormData,file?:File){
     text=new TextDecoder('utf-8',{fatal:true}).decode(await readFile(file));
   }
   if(new TextEncoder().encode(text).length>maxBatchBytes) throw new Error('Batch too large');
-  return {min_frequency:frequency,records:parseBatch(text)};
+  return {min_frequency:frequency,records:parseBatch(text,mode)};
 }

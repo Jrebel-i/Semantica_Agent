@@ -1,5 +1,6 @@
 import {useReview} from './ReviewBatch';
 import {FeedbackScan} from './FeedbackScan';
+import {ColdstartWizard} from './ColdstartWizard';
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
@@ -9,13 +10,16 @@ type Page = components['schemas']['FeedbackPage'];
 type Props = {
   project: components['schemas']['ProjectItem'];
   channel: Feedback['channel'];
+  promotionSlot?: ReactNode;
   canRetry: boolean;
+  canReadKnowledge?: boolean;
+  canReadBuilds?: boolean;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
   renderProposal: (id:string, deny:()=>void)=>ReactNode;
 };
 
 const sourceKinds:Record<string,string>={clarification:'已完成澄清',correction:'用户纠错',ticket:'审定工单',sql:'脱敏历史 SQL'};
-const channelLabels={gaps:'知识缺口',correction:'用户纠错',conversation:'对话演化',coldstart:'历史 SQL 冷启动'};
+const channelLabels={gaps:'知识缺口',correction:'用户纠错',conversation:'对话演化',coldstart:'冷启动向导'};
 const labels:Record<string,string> = {
   open:'已入队', RESOLVED:'已解决', CONFLICTED:'存在冲突', UNRESOLVED:'未解决',
   BUDGET_EXHAUSTED:'预算耗尽', SOURCE_UNAVAILABLE:'来源不可用',
@@ -24,7 +28,7 @@ const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-
 const action='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
 const limit=20;
 
-export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderProposal}:Props) {
+export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderProposal,promotionSlot,canReadKnowledge=true,canReadBuilds=true}:Props) {
   const root='/api/v1/distillation/'+encodeURIComponent(project.project_id)+'/'+channel+'/items';
   const [stale,setStale]=useState(false);
   const [denied,setDenied]=useState(false);
@@ -183,15 +187,18 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
       <button className={control} ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</button>
       {renderProposal(item.proposal_id,deny)}
     </div>;
+  const scanProps={project,canScan:canRetry,onUnauthorized,onDenied:deny,onScanned:()=>{
+    if(hasSelection.current) setStale(true);
+    else setQuery(prev=>({...prev,offset:0}));
+  }};
   const offset=query.offset;
   return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px] [overflow-wrap:anywhere]">
     <h2 className="text-base font-semibold">{channelLabels[channel]} · {project.name}</h2>
-    {!denied && (channel==='conversation' || channel==='coldstart') &&
-      <FeedbackScan key={project.status+String(canRetry)} channel={channel} project={project} canScan={canRetry} onUnauthorized={onUnauthorized}
-        onDenied={deny} onScanned={()=>{
-          if(hasSelection.current) setStale(true);
-          else setQuery(prev=>({...prev,offset:0}));
-        }}/>}
+    {!denied && channel==='conversation' && <FeedbackScan key={project.status+String(canRetry)} channel={channel} {...scanProps}/>}
+    {!denied && channel==='coldstart' && <>
+      <ColdstartWizard {...scanProps} canReadKnowledge={canReadKnowledge} canReadBuilds={canReadBuilds} promotionSlot={promotionSlot}/>
+      <h3 className="border-t border-[var(--line)] pt-4 font-semibold">历史冷启动反馈与提案审校</h3>
+    </>}
     {stale && <p role="status">扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</p>}
       <form className={wide?'hidden':'flex flex-wrap gap-2'} onSubmit={e=>{
       e.preventDefault();
