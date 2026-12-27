@@ -1106,6 +1106,8 @@ def _build_proposal_detail(
             if proposal.commit_status == "evidence_only"
             else proposal.committed_sha,
             viewer=viewer,
+            proposal_id=proposal.proposal_id,
+            revision=latest.revision,
             b_version=latest.b_snapshot_ref
             if generated
             or needs_b_snapshot(impact)
@@ -2095,6 +2097,9 @@ def patch_distillation_draft(
         project = _require_zone_c_project(session, project_id, require_writable=True)
         cases = clustering.proposal_cases(session, project_id, proposal_id, actor)
         proposal = _require_proposal(session, project_id, proposal_id, lock=True)
+        from semantica_agent.modules.semantics.commit_groups import reject_held
+
+        reject_held(session, project_id, proposal_id, actor, permission="distill:manage")
         _expect_revision(proposal, payload.expected_revision)
         current_rev = _current_revision(session, proposal)
         current_impact = verify_review_evidence(current_rev)
@@ -2744,6 +2749,9 @@ def _decide_in_session(
     project_id = project.project_id
     cases = clustering.proposal_cases(session, project_id, proposal_id, actor)
     proposal = _require_proposal(session, project_id, proposal_id, lock=True)
+    from semantica_agent.modules.semantics.commit_groups import reject_held
+
+    reject_held(session, project_id, proposal_id, actor, permission="distill:manage")
     _expect_revision(proposal, payload.expected_revision)
     if proposal.status != "pending_review":
         raise AppError.conflict(
@@ -3238,6 +3246,9 @@ def reopen_distillation_item(
         project = _require_zone_c_project(session, project_id, require_writable=True)
         cases = clustering.proposal_cases(session, project_id, proposal_id, actor)
         proposal = _require_proposal(session, project_id, proposal_id, lock=True)
+        from semantica_agent.modules.semantics.commit_groups import reject_held
+
+        reject_held(session, project_id, proposal_id, actor, permission="distill:manage")
         _require_reconciled(engine, project, proposal, zone_c_git_root)
         if payload.expected_revision is not None:
             _expect_revision(proposal, payload.expected_revision)

@@ -240,6 +240,7 @@ def history(db, sid, *, settings):
             ChatRun.run_id,
             ChatRun.message_id,
             ChatRun.project_id,
+            ChatRun.user_id,
             ChatRun.release_id,
             ChatRun.seq,
             ChatRun.content,

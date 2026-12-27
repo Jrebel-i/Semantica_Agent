@@ -119,7 +119,7 @@ it('batch approves reviewed snapshots across pages, retaining the conflicting re
   expect(screen.getByTestId('distill-review-comment')).toHaveValue('已核对字段');
   expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
   expect(screen.getByText('批量批准')).toBeDisabled();
-  expect(writes).toEqual([{items:['a','b'].map(id=>({proposal_id:id,action:'approve',expected_revision:1,
+  expect(writes).toEqual([{protocol_version:1,items:['a','b'].map(id=>({proposal_id:id,action:'approve',expected_revision:1,
     expected_manifest_sha256:id+'manifest1',expected_evidence_sha256:id+'anchors1',comment:id==='a'?'':'已核对字段'}))}]);
 });
 it('restores unsaved edits and filters across channel changes and blocks stale approval',async()=>{
@@ -226,7 +226,7 @@ it.each([
 it.each(['review-head','merged-head'])('clears failed delivery on refresh after a successful retry at %s',async buildCommit=>{
   const item={...proposal('a'),status:'approved',committed_sha:'review-head',commit_status:'committed'};
   let delivery:components['schemas']['RevisionDelivery']={
-    state:'failed',job_id:'failed-job',failure:'INDEX_FAILED',effective:false,
+    state:'failed',job_id:'failed-job',failure:'INDEX_FAILED',effective:false,eligibility:'unknown',evidence_only:false,
     build_commit:buildCommit,current_commit:'old-head',current_release:'old-release',
   };
   const {user}=await start(path=>{
@@ -355,7 +355,7 @@ it('prevents approval when a required check is unresolved but allows a reasoned 
   await user.click(screen.getByText('批量驳回'));
   await user.click(screen.getByText('确认驳回 1 项'));
   expect(await screen.findByText(/本批成功 1 项/)).toBeVisible();
-  expect(writes).toEqual([{items:[expect.objectContaining({action:'reject',proposal_id:'a',comment:'待核对'})]}]);
+  expect(writes).toEqual([{protocol_version:1,items:[expect.objectContaining({action:'reject',proposal_id:'a',comment:'待核对'})]}]);
 });
 it('approves eligible rows without sending or clearing blocked selections',async()=>{
   const writes:unknown[]=[];
@@ -382,7 +382,7 @@ it('approves eligible rows without sending or clearing blocked selections',async
   expect(await screen.findByText(/本批成功 1 项，待核对 1 项/)).toBeVisible();
   expect(screen.getByText(/b · 存在未决事项/)).toBeVisible();
   expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
-  expect(writes).toEqual([{items:[expect.objectContaining({proposal_id:'a'})]}]);
+  expect(writes).toEqual([{protocol_version:1,items:[expect.objectContaining({proposal_id:'a'})]}]);
 });
 it('saves edited YAML and evidence together when saving from evidence',async()=>{
   const writes:unknown[]=[];

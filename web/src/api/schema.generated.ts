@@ -503,6 +503,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/cli-contributions": {
+        parameters: EmptyParameters;
+        /** Contributions */
+        get: operations["contributions_api_v1_chat_cli_contributions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/cli-contributions/{clue_id}/revoke": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Revoke */
+        post: operations["revoke_api_v1_chat_cli_contributions__clue_id__revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/cli-tasks/summary": {
         parameters: EmptyParameters;
         /** Cli Tasks Summary */
@@ -677,7 +701,8 @@ export interface paths {
     };
     "/api/v1/chat/sessions/{session_id}/corrections": {
         parameters: EmptyParameters;
-        get?: never;
+        /** Corrections */
+        get: operations["corrections_api_v1_chat_sessions__session_id__corrections_get"];
         put?: never;
         /** Correct */
         post: operations["correct_api_v1_chat_sessions__session_id__corrections_post"];
@@ -844,6 +869,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/batch-decision/preview": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Preview Batch */
+        post: operations["preview_batch_api_v1_distillation__project_id__batch_decision_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/cases/{case_id}": {
+        parameters: EmptyParameters;
+        /** Detail */
+        get: operations["detail_api_v1_distillation__project_id__cases__case_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/cases/{case_id}/action": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Action */
+        post: operations["action_api_v1_distillation__project_id__cases__case_id__action_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/coldstart/scan": {
         parameters: EmptyParameters;
         get?: never;
@@ -856,12 +917,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/commit-groups/{group_id}/reconcile": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Reconcile Group */
+        post: operations["reconcile_group_api_v1_distillation__project_id__commit_groups__group_id__reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/conversation/extract": {
         parameters: EmptyParameters;
         get?: never;
         put?: never;
         /** Extract */
         post: operations["extract_api_v1_distillation__project_id__conversation_extract_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/inbox": {
+        parameters: EmptyParameters;
+        /** Inbox */
+        get: operations["inbox_api_v1_distillation__project_id__inbox_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2318,6 +2403,18 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** ActionRecord */
+        ActionRecord: {
+            /** Action */
+            action: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Reason */
+            reason: string;
+        };
         /**
          * AdminLoginData
          * @description Response payload for POST /api/v1/auth/admin/login.
@@ -2543,6 +2640,8 @@ export interface components {
         ApiEnvelope_AttachmentItem_: ApiEnvelope<components["schemas"]["AttachmentItem"]>;
         /** ApiEnvelope[AuditPage] */
         ApiEnvelope_AuditPage_: ApiEnvelope<components["schemas"]["AuditPage"]>;
+        /** ApiEnvelope[BatchPreviewResult] */
+        ApiEnvelope_BatchPreviewResult_: ApiEnvelope<components["schemas"]["BatchPreviewResult"]>;
         /** ApiEnvelope[BatchResult] */
         ApiEnvelope_BatchResult_: ApiEnvelope<components["schemas"]["BatchResult"]>;
         /** ApiEnvelope[BuildItem] */
@@ -2551,6 +2650,10 @@ export interface components {
         ApiEnvelope_BuildPage_: ApiEnvelope<components["schemas"]["BuildPage"]>;
         /** ApiEnvelope[BusinessRequests] */
         ApiEnvelope_BusinessRequests_: ApiEnvelope<components["schemas"]["BusinessRequests"]>;
+        /** ApiEnvelope[CaseActionResult] */
+        ApiEnvelope_CaseActionResult_: ApiEnvelope<components["schemas"]["CaseActionResult"]>;
+        /** ApiEnvelope[CaseDetailData] */
+        ApiEnvelope_CaseDetailData_: ApiEnvelope<components["schemas"]["CaseDetailData"]>;
         /** ApiEnvelope[CaseItem] */
         ApiEnvelope_CaseItem_: ApiEnvelope<components["schemas"]["CaseItem"]>;
         /** ApiEnvelope[ChangeAdminPasswordData] */
@@ -2559,6 +2662,8 @@ export interface components {
         ApiEnvelope_ChatSessionItem_: ApiEnvelope<components["schemas"]["ChatSessionItem"]>;
         /** ApiEnvelope[CliCard] */
         ApiEnvelope_CliCard_: ApiEnvelope<components["schemas"]["CliCard"]>;
+        /** ApiEnvelope[CliContributionReceipt] */
+        ApiEnvelope_CliContributionReceipt_: ApiEnvelope<components["schemas"]["CliContributionReceipt"]>;
         /** ApiEnvelope[CliPlan] */
         ApiEnvelope_CliPlan_: ApiEnvelope<components["schemas"]["CliPlan"]>;
         /** ApiEnvelope[CliPlans] */
@@ -2605,6 +2710,8 @@ export interface components {
         ApiEnvelope_HealthData_: ApiEnvelope<components["schemas"]["HealthData"]>;
         /** ApiEnvelope[IamUserItem] */
         ApiEnvelope_IamUserItem_: ApiEnvelope<components["schemas"]["IamUserItem"]>;
+        /** ApiEnvelope[InboxPageData] */
+        ApiEnvelope_InboxPageData_: ApiEnvelope<components["schemas"]["InboxPageData"]>;
         /** ApiEnvelope[InfraServiceItem] */
         ApiEnvelope_InfraServiceItem_: ApiEnvelope<components["schemas"]["InfraServiceItem"]>;
         /** ApiEnvelope[InfraServicesListData] */
@@ -2660,6 +2767,8 @@ export interface components {
         ApiEnvelope_PaginatedData_ZoneAMigrationTaskItem__: ApiEnvelope<components["schemas"]["PaginatedData_ZoneAMigrationTaskItem_"]>;
         /** ApiEnvelope[PermissionCheckData] */
         ApiEnvelope_PermissionCheckData_: ApiEnvelope<components["schemas"]["PermissionCheckData"]>;
+        /** ApiEnvelope[PersonalCorrectionsData] */
+        ApiEnvelope_PersonalCorrectionsData_: ApiEnvelope<components["schemas"]["PersonalCorrectionsData"]>;
         /** ApiEnvelope[PersonalCredentialsData] */
         ApiEnvelope_PersonalCredentialsData_: ApiEnvelope<components["schemas"]["PersonalCredentialsData"]>;
         /** ApiEnvelope[PersonalEnvVarsData] */
@@ -2694,6 +2803,8 @@ export interface components {
         ApiEnvelope_QueryExecution_: ApiEnvelope<components["schemas"]["QueryExecution"]>;
         /** ApiEnvelope[ReadinessData] */
         ApiEnvelope_ReadinessData_: ApiEnvelope<components["schemas"]["ReadinessData"]>;
+        /** ApiEnvelope[ReconciledGroup] */
+        ApiEnvelope_ReconciledGroup_: ApiEnvelope<components["schemas"]["ReconciledGroup"]>;
         /** ApiEnvelope[RecoverySummary] */
         ApiEnvelope_RecoverySummary_: ApiEnvelope<components["schemas"]["RecoverySummary"]>;
         /** ApiEnvelope[Report] */
@@ -2824,6 +2935,19 @@ export interface components {
             code: string;
             /** Data */
             data?: components["schemas"]["CliCard"][] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[list[CliContributionReceipt]] */
+        ApiEnvelope_list_CliContributionReceipt__: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: components["schemas"]["CliContributionReceipt"][] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -2993,6 +3117,25 @@ export interface components {
              */
             unedited_downstream: boolean;
         };
+        /** BatchPreviewResult */
+        BatchPreviewResult: {
+            /** Blocked Items */
+            blocked_items: components["schemas"]["PreviewBlock"][];
+            /** Conflict Items */
+            conflict_items: components["schemas"]["PreviewConflict"][];
+            /** Expires At */
+            expires_at: number;
+            /** Mergeable Groups */
+            mergeable_groups: components["schemas"]["PreviewGroup"][];
+            /** Preview Digest */
+            preview_digest: string;
+            /** Reject Items */
+            reject_items: components["schemas"]["PreviewItem"][];
+            /** Requires Disclosure */
+            requires_disclosure: components["schemas"]["PreviewItem"][];
+            /** Standalone Evidence Only */
+            standalone_evidence_only: components["schemas"]["PreviewItem"][];
+        };
         /** BatchProgress */
         BatchProgress: {
             /** Context */
@@ -3018,11 +3161,26 @@ export interface components {
         };
         /** BatchRequest */
         BatchRequest: {
+            /** Delivery Mode */
+            delivery_mode?: ("approve_handoff" | "approve_commit" | "approve_publish" | "none") | null;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
             /** Items */
             items: components["schemas"]["Reviewed"][];
+            /** Preview Digest */
+            preview_digest?: string | null;
+            /**
+             * Protocol Version
+             * @default 1
+             */
+            protocol_version: number;
         };
         /** BatchResult */
         BatchResult: {
+            /** Commit Job Id */
+            commit_job_id?: string | null;
+            /** Group Id */
+            group_id?: string | null;
             /** Items */
             items: components["schemas"]["Outcome"][];
         };
@@ -3316,6 +3474,92 @@ export interface components {
             /** Items */
             items: components["schemas"]["BusinessRequest"][];
         };
+        /** CaseAction */
+        CaseAction: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "merge" | "supplement" | "answered_by_existing" | "defer" | "assign_domain_owner" | "close_duplicate";
+            /** Domain Key */
+            domain_key?: string | null;
+            /** Expected Generation */
+            expected_generation: number;
+            /** Owner User Id */
+            owner_user_id?: string | null;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Target Case Id */
+            target_case_id?: string | null;
+            /** Target Expected Generation */
+            target_expected_generation?: number | null;
+        };
+        /** CaseActionResult */
+        CaseActionResult: {
+            /** Case Id */
+            case_id: string;
+            /** Generation */
+            generation: number;
+            /** Status */
+            status: string;
+        };
+        /** CaseDetailData */
+        CaseDetailData: {
+            /** Actions */
+            actions: components["schemas"]["ActionRecord"][];
+            /** Case Id */
+            case_id: string | null;
+            /** Claim Groups */
+            claim_groups: components["schemas"]["ClaimGroup"][];
+            /** Disposition */
+            disposition: string | null;
+            /** Disposition Reason */
+            disposition_reason: string;
+            /** Domain Key */
+            domain_key: string | null;
+            /** Generation */
+            generation: number | null;
+            /** Has Conflict */
+            has_conflict: boolean;
+            /**
+             * Next Action
+             * @enum {string}
+             */
+            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage";
+            /** Owner User Id */
+            owner_user_id: string | null;
+            /**
+             * Priority
+             * @enum {string}
+             */
+            priority: "P0" | "P1" | "P2" | "P3";
+            /** Proposal Id */
+            proposal_id: string | null;
+            /** Requires Action */
+            requires_action: boolean;
+            /** Signal Count */
+            signal_count: number;
+            /** Signals */
+            signals: components["schemas"]["SignalDetail"][];
+            /** Source Channels */
+            source_channels: string[];
+            /** Status */
+            status: string;
+            /** Target Ref */
+            target_ref: string | null;
+            /** Title */
+            title: string;
+            /** Unique Reporters */
+            unique_reporters: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /** CaseItem */
         CaseItem: {
             /** Case Id */
@@ -3443,6 +3687,19 @@ export interface components {
              */
             updated_at: string;
         };
+        /** ClaimGroup */
+        ClaimGroup: {
+            /** Authority Signal Ids */
+            authority_signal_ids: string[];
+            /** Claim */
+            claim: string;
+            /** Signal Ids */
+            signal_ids: string[];
+            /** Trigger Count */
+            trigger_count: number;
+            /** Unique Reporters */
+            unique_reporters: number;
+        };
         /** CliCard */
         CliCard: {
             /** Clarification Id */
@@ -3455,6 +3712,36 @@ export interface components {
             revision: number;
             /** Selected Option Key */
             selected_option_key: string | null;
+        };
+        /** CliContributionReceipt */
+        CliContributionReceipt: {
+            /** Clue Id */
+            clue_id: string;
+            /** Consent Version */
+            consent_version: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Project Id */
+            project_id: string;
+            /** Reason */
+            reason: string | null;
+            /** Revoked At */
+            revoked_at: string | null;
+            /** Selected Ref */
+            selected_ref: string | null;
+            /**
+             * Stage
+             * @enum {string}
+             */
+            stage: "captured" | "clustered" | "drafted" | "in_review" | "sealed_or_committed" | "published";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ACTIVE" | "REVOKED";
         };
         /** CliOption */
         CliOption: {
@@ -3503,6 +3790,11 @@ export interface components {
             expected_revision: number;
             /** Selected Option Key */
             selected_option_key: string;
+            /**
+             * Share Evolution Clue
+             * @default false
+             */
+            share_evolution_clue: boolean;
         };
         /**
          * CommitApprovedRevisionInput
@@ -4236,8 +4528,26 @@ export interface components {
             rejected_reason: string | null;
             /** Rejected Revision */
             rejected_revision: number | null;
+            /** Revision Sources */
+            revision_sources?: {
+                [key: string]: unknown;
+            }[];
             /** Revisions */
             revisions: components["schemas"]["ProposalRevisionSummary"][];
+            /** Semantic Diff Facts */
+            semantic_diff_facts?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Semantic Diff Status
+             * @default unavailable
+             * @enum {string}
+             */
+            semantic_diff_status: "ready" | "empty" | "unavailable";
+            /** Semantic Diffs */
+            semantic_diffs?: {
+                [key: string]: unknown;
+            }[];
             /** Source */
             source: string;
             /** Status */
@@ -4372,10 +4682,7 @@ export interface components {
             /** Updated At */
             updated_at: string;
         };
-        /**
-         * DistillationRevisionDetail
-         * @description Full immutable read-only view of a specific historical or current revision.
-         */
+        /** DistillationRevisionDetail */
         DistillationRevisionDetail: {
             /** A Snapshot Ref */
             a_snapshot_ref?: string | null;
@@ -4449,6 +4756,29 @@ export interface components {
             revision: number;
             /** Revision Id */
             revision_id: string;
+            /** Revision Sources */
+            revision_sources?: {
+                [key: string]: unknown;
+            }[];
+            /** Semantic Diff Facts */
+            semantic_diff_facts?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Semantic Diff Status
+             * @default unavailable
+             * @enum {string}
+             */
+            semantic_diff_status: "ready" | "empty" | "unavailable";
+            /** Semantic Diffs */
+            semantic_diffs?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Source
+             * @default
+             */
+            source: string;
             /** Summary Note */
             summary_note: string;
         };
@@ -5360,6 +5690,75 @@ export interface components {
             /** Trigger Evidence */
             trigger_evidence: string;
         };
+        /** InboxPageData */
+        InboxPageData: {
+            /** By Source */
+            by_source: {
+                [key: string]: number;
+            };
+            /** Items */
+            items: components["schemas"]["InboxRow"][];
+            /**
+             * Non Additive
+             * @default true
+             * @constant
+             */
+            non_additive: true;
+            /** Outstanding Total */
+            outstanding_total: number;
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+            /** Truncated */
+            truncated: boolean;
+        };
+        /** InboxRow */
+        InboxRow: {
+            /** Case Id */
+            case_id: string | null;
+            /** Generation */
+            generation: number | null;
+            /** Has Conflict */
+            has_conflict: boolean;
+            /**
+             * Next Action
+             * @enum {string}
+             */
+            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage";
+            /**
+             * Priority
+             * @enum {string}
+             */
+            priority: "P0" | "P1" | "P2" | "P3";
+            /** Proposal Id */
+            proposal_id: string | null;
+            /** Requires Action */
+            requires_action: boolean;
+            /** Signal Count */
+            signal_count: number;
+            /** Source Channels */
+            source_channels: string[];
+            /** Status */
+            status: string;
+            /** Target Ref */
+            target_ref: string | null;
+            /** Title */
+            title: string;
+            /** Unique Reporters */
+            unique_reporters: number;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /**
          * InfraServiceItem
          * @description Serialized independent infra service config & real probe state.
@@ -5972,6 +6371,8 @@ export interface components {
             preview_id?: string | null;
             /** Preview Manifest Sha256 */
             preview_manifest_sha256?: string | null;
+            /** Resolution Ops */
+            resolution_ops?: (components["schemas"]["ResolvePending"] | components["schemas"]["ResolveConflict"] | components["schemas"]["SelectCandidate"] | components["schemas"]["VerifyCorrection"] | components["schemas"]["RecordRationale"])[] | null;
             /** Summary */
             summary?: string | null;
             /**
@@ -6066,6 +6467,49 @@ export interface components {
             project_id?: string | null;
             /** Reason */
             reason: string;
+        };
+        /** PersonalCorrection */
+        PersonalCorrection: {
+            /** Adopted Release Id */
+            adopted_release_id: string | null;
+            /**
+             * Adoption
+             * @enum {string}
+             */
+            adoption: "undecided" | "accepted" | "partially_accepted" | "rejected" | "unrelated";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Item Id */
+            item_id: string;
+            /** Message Id */
+            message_id: string;
+            /** Receipt Id */
+            receipt_id: string;
+            /**
+             * Registration Kind
+             * @enum {string}
+             */
+            registration_kind: "created" | "merged" | "replayed";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "submitted" | "in_review" | "adopted_effective" | "topic_updated" | "not_adopted" | "rolled_back" | "superseded";
+            /** Target Entity Ref */
+            target_entity_ref: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** PersonalCorrectionsData */
+        PersonalCorrectionsData: {
+            /** Items */
+            items: components["schemas"]["PersonalCorrection"][];
         };
         /**
          * PersonalCredentialsData
@@ -6486,6 +6930,54 @@ export interface components {
              * @enum {string}
              */
             status: "queued" | "ready" | "failed";
+        };
+        /** PreviewBlock */
+        PreviewBlock: {
+            /** Code */
+            code: string;
+            /** Evidence Sha256 */
+            evidence_sha256: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
+        };
+        /** PreviewConflict */
+        PreviewConflict: {
+            /** Code */
+            code: string;
+            /** Evidence Sha256 */
+            evidence_sha256: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Paths */
+            paths: string[];
+            /** Proposal Id */
+            proposal_id: string;
+            /** Proposals */
+            proposals: string[];
+            /** Refs */
+            refs: string[];
+            /** Revision */
+            revision: number;
+        };
+        /** PreviewGroup */
+        PreviewGroup: {
+            /** Members */
+            members: components["schemas"]["PreviewItem"][];
+        };
+        /** PreviewItem */
+        PreviewItem: {
+            /** Evidence Sha256 */
+            evidence_sha256: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
         };
         /**
          * ProbeModelCapabilityInput
@@ -6912,6 +7404,34 @@ export interface components {
             /** Revision */
             revision: number;
         };
+        /** ReconciledGroup */
+        ReconciledGroup: {
+            /** Build Job Id */
+            build_job_id?: string | null;
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /**
+             * Source Revoked
+             * @default false
+             */
+            source_revoked: boolean;
+            /**
+             * State
+             * @default committed
+             * @enum {string}
+             */
+            state: "committed" | "aborted";
+        };
+        /** RecordRationale */
+        RecordRationale: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "record_rationale";
+            /** Rationale */
+            rationale: string;
+        };
         /**
          * RecoverJobsInput
          * @description Optional controls for manual recovery invocation.
@@ -7028,6 +7548,35 @@ export interface components {
             /** Expected Revision */
             expected_revision: number;
         };
+        /** ResolveConflict */
+        ResolveConflict: {
+            /**
+             * Chosen Side
+             * @enum {string}
+             */
+            chosen_side: "side_a" | "side_b" | "a" | "b";
+            /** Conflict Id */
+            conflict_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "resolve_conflict";
+            /** Resolution Rationale */
+            resolution_rationale: string;
+        };
+        /** ResolvePending */
+        ResolvePending: {
+            /** Item Id */
+            item_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "resolve_pending";
+            /** Resolution Note */
+            resolution_note: string;
+        };
         /** ResultPreview */
         ResultPreview: {
             /** Columns */
@@ -7086,6 +7635,8 @@ export interface components {
         RevisionDelivery: {
             /** Available Actions */
             available_actions?: string[];
+            /** Blocking Reasons */
+            blocking_reasons?: string[];
             /** Build Commit */
             build_commit?: string | null;
             /** Current Commit */
@@ -7097,8 +7648,21 @@ export interface components {
              * @default false
              */
             effective: boolean;
+            /**
+             * Eligibility
+             * @default unknown
+             * @enum {string}
+             */
+            eligibility: "eligible" | "blocked" | "unknown" | "not_applicable";
+            /**
+             * Evidence Only
+             * @default false
+             */
+            evidence_only: boolean;
             /** Failure */
             failure?: string | null;
+            /** Group Id */
+            group_id?: string | null;
             /** Job Id */
             job_id?: string | null;
             /** Published Release */
@@ -7108,7 +7672,15 @@ export interface components {
             /** State */
             state?: string | null;
             /** Waiting Reason */
-            waiting_reason?: string | null;
+            waiting_reason?: ("commit_reconcile_required" | "commit_failed" | "dispatch_pending" | "commit_queued" | "recovery_incomplete" | "build_failed" | "release_rolled_back" | "release_superseded" | "build_running" | "build_queued" | "event_superseded" | "initial_full_build_required" | "build_queue_locked" | "build_permission_missing" | "group_open" | "group_sealed" | "group_committing" | "group_aborted" | "group_needs_reconcile" | "publish_required" | "approval_required" | "handoff_required" | "evidence_pending" | "evidence_superseded" | "source_revoked" | "source_stale" | "grain_proof_invalid" | "join_report_invalid" | "build_policy_blocked" | "build_input_changed") | null;
+        };
+        /** Revocation */
+        Revocation: {
+            /**
+             * Reason
+             * @default 本人撤回
+             */
+            reason: string;
         };
         /** RevokeJoinRequest */
         RevokeJoinRequest: {
@@ -7562,6 +8134,18 @@ export interface components {
              */
             zone: "A" | "B" | "C";
         };
+        /** SelectCandidate */
+        SelectCandidate: {
+            /** Candidate Id */
+            candidate_id: string;
+            /** Item Id */
+            item_id: string;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "select_candidate";
+        };
         /** SelectMeaning */
         SelectMeaning: {
             /** Expected Revision */
@@ -7773,6 +8357,22 @@ export interface components {
             question_summary: string;
             /** Release Id */
             release_id: string;
+        };
+        /** SignalDetail */
+        SignalDetail: {
+            /** Channel */
+            channel: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Evidence Role */
+            evidence_role: string;
+            /** Signal Id */
+            signal_id: string;
+            /** Summary */
+            summary: string;
         };
         /**
          * SkillFileEntryModel
@@ -8752,6 +9352,21 @@ export interface components {
             candidate_version?: string | null;
             /** Expected Version */
             expected_version?: number | null;
+        };
+        /** VerifyCorrection */
+        VerifyCorrection: {
+            /**
+             * Conclusion
+             * @enum {string}
+             */
+            conclusion: "accepted" | "partially_accepted" | "rejected" | "unrelated";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            op: "verify_correction";
+            /** Source Refs */
+            source_refs: string[];
         };
         /**
          * VerifyServiceAccountInput
@@ -10663,6 +11278,36 @@ export interface operations {
         requestBody: JsonRequest<components["schemas"]["CliResolution"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_CliCard_"]>;
     };
+    contributions_api_v1_chat_cli_contributions_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_list_CliContributionReceipt__"]>;
+    };
+    revoke_api_v1_chat_cli_contributions__clue_id__revoke_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                clue_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Revocation"] | null;
+            };
+        };
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_CliContributionReceipt_"]>;
+    };
     cli_tasks_summary_api_v1_chat_cli_tasks_summary_get: {
         parameters: {
             query: {
@@ -10988,6 +11633,21 @@ export interface operations {
             };
         };
     };
+    corrections_api_v1_chat_sessions__session_id__corrections_get: {
+        parameters: {
+            query?: {
+                message_ids?: string[] | null;
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_PersonalCorrectionsData_"]>;
+    };
     correct_api_v1_chat_sessions__session_id__corrections_post: {
         parameters: {
             query?: {
@@ -11215,15 +11875,78 @@ export interface operations {
         requestBody: JsonRequest<components["schemas"]["BatchRequest"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_BatchResult_"]>;
     };
+    preview_batch_api_v1_distillation__project_id__batch_decision_preview_post: {
+        parameters: ProjectParameters;
+        requestBody: JsonRequest<components["schemas"]["BatchRequest"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_BatchPreviewResult_"]>;
+    };
+    detail_api_v1_distillation__project_id__cases__case_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_CaseDetailData_"]>;
+    };
+    action_api_v1_distillation__project_id__cases__case_id__action_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: JsonRequest<components["schemas"]["CaseAction"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_CaseActionResult_"]>;
+    };
     coldstart_api_v1_distillation__project_id__coldstart_scan_post: {
         parameters: ProjectParameters;
         requestBody: JsonRequest<components["schemas"]["HistoryWindow"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_ScanReport_"]>;
     };
+    reconcile_group_api_v1_distillation__project_id__commit_groups__group_id__reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_ReconciledGroup_"]>;
+    };
     extract_api_v1_distillation__project_id__conversation_extract_post: {
         parameters: ProjectParameters;
         requestBody: JsonRequest<components["schemas"]["Window"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_ScanReport_"]>;
+    };
+    inbox_api_v1_distillation__project_id__inbox_get: {
+        parameters: {
+            query?: {
+                view?: "actionable" | "waiting_others" | "waiting_system" | "all";
+                source?: string | null;
+                channel?: string | null;
+                snapshot_id?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_InboxPageData_"]>;
     };
     get_distillation_queue_items_api_v1_distillation__project_id__items_get: {
         parameters: {

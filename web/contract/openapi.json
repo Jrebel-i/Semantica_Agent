@@ -1,6 +1,30 @@
 {
   "components": {
     "schemas": {
+      "ActionRecord": {
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "reason",
+          "created_at"
+        ],
+        "title": "ActionRecord",
+        "type": "object"
+      },
       "AdminLoginData": {
         "description": "Response payload for POST /api/v1/auth/admin/login.",
         "properties": {
@@ -899,6 +923,50 @@
         "title": "ApiEnvelope[AuditPage]",
         "type": "object"
       },
+      "ApiEnvelope_BatchPreviewResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BatchPreviewResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[BatchPreviewResult]",
+        "type": "object"
+      },
       "ApiEnvelope_BatchResult_": {
         "properties": {
           "code": {
@@ -1075,6 +1143,94 @@
         "title": "ApiEnvelope[BusinessRequests]",
         "type": "object"
       },
+      "ApiEnvelope_CaseActionResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CaseActionResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CaseActionResult]",
+        "type": "object"
+      },
+      "ApiEnvelope_CaseDetailData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CaseDetailData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CaseDetailData]",
+        "type": "object"
+      },
       "ApiEnvelope_CaseItem_": {
         "properties": {
           "code": {
@@ -1249,6 +1405,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[CliCard]",
+        "type": "object"
+      },
+      "ApiEnvelope_CliContributionReceipt_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CliContributionReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CliContributionReceipt]",
         "type": "object"
       },
       "ApiEnvelope_CliPlan_": {
@@ -2263,6 +2463,50 @@
         "title": "ApiEnvelope[IamUserItem]",
         "type": "object"
       },
+      "ApiEnvelope_InboxPageData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxPageData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[InboxPageData]",
+        "type": "object"
+      },
       "ApiEnvelope_InfraServiceItem_": {
         "properties": {
           "code": {
@@ -3225,6 +3469,50 @@
         "title": "ApiEnvelope[PermissionCheckData]",
         "type": "object"
       },
+      "ApiEnvelope_PersonalCorrectionsData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalCorrectionsData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PersonalCorrectionsData]",
+        "type": "object"
+      },
       "ApiEnvelope_PersonalCredentialsData_": {
         "properties": {
           "code": {
@@ -3971,6 +4259,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[ReadinessData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ReconciledGroup_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReconciledGroup"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ReconciledGroup]",
         "type": "object"
       },
       "ApiEnvelope_RecoverySummary_": {
@@ -6224,6 +6556,54 @@
         "title": "ApiEnvelope[list[CliCard]]",
         "type": "object"
       },
+      "ApiEnvelope_list_CliContributionReceipt__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CliContributionReceipt"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[list[CliContributionReceipt]]",
+        "type": "object"
+      },
       "ApiEnvelope_list_ScanReport__": {
         "properties": {
           "code": {
@@ -6690,6 +7070,72 @@
         "title": "BatchIssueModel",
         "type": "object"
       },
+      "BatchPreviewResult": {
+        "properties": {
+          "blocked_items": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewBlock"
+            },
+            "title": "Blocked Items",
+            "type": "array"
+          },
+          "conflict_items": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewConflict"
+            },
+            "title": "Conflict Items",
+            "type": "array"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "mergeable_groups": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewGroup"
+            },
+            "title": "Mergeable Groups",
+            "type": "array"
+          },
+          "preview_digest": {
+            "title": "Preview Digest",
+            "type": "string"
+          },
+          "reject_items": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewItem"
+            },
+            "title": "Reject Items",
+            "type": "array"
+          },
+          "requires_disclosure": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewItem"
+            },
+            "title": "Requires Disclosure",
+            "type": "array"
+          },
+          "standalone_evidence_only": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewItem"
+            },
+            "title": "Standalone Evidence Only",
+            "type": "array"
+          }
+        },
+        "required": [
+          "mergeable_groups",
+          "standalone_evidence_only",
+          "requires_disclosure",
+          "blocked_items",
+          "conflict_items",
+          "reject_items",
+          "preview_digest",
+          "expires_at"
+        ],
+        "title": "BatchPreviewResult",
+        "type": "object"
+      },
       "BatchProgress": {
         "properties": {
           "context": {
@@ -6773,6 +7219,36 @@
       },
       "BatchRequest": {
         "properties": {
+          "delivery_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "approve_handoff",
+                  "approve_commit",
+                  "approve_publish",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Mode"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/Reviewed"
@@ -6781,6 +7257,25 @@
             "minItems": 1,
             "title": "Items",
             "type": "array"
+          },
+          "preview_digest": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Digest"
+          },
+          "protocol_version": {
+            "default": 1,
+            "maximum": 2.0,
+            "minimum": 1.0,
+            "title": "Protocol Version",
+            "type": "integer"
           }
         },
         "required": [
@@ -6791,6 +7286,28 @@
       },
       "BatchResult": {
         "properties": {
+          "commit_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Job Id"
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/Outcome"
@@ -7657,6 +8174,296 @@
         "title": "BusinessRequests",
         "type": "object"
       },
+      "CaseAction": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "merge",
+              "supplement",
+              "answered_by_existing",
+              "defer",
+              "assign_domain_owner",
+              "close_duplicate"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "domain_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Domain Key"
+          },
+          "expected_generation": {
+            "minimum": 1.0,
+            "title": "Expected Generation",
+            "type": "integer"
+          },
+          "owner_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner User Id"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 512,
+            "title": "Reason",
+            "type": "string"
+          },
+          "target_case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Case Id"
+          },
+          "target_expected_generation": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Expected Generation"
+          }
+        },
+        "required": [
+          "action",
+          "expected_generation"
+        ],
+        "title": "CaseAction",
+        "type": "object"
+      },
+      "CaseActionResult": {
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "status",
+          "generation"
+        ],
+        "title": "CaseActionResult",
+        "type": "object"
+      },
+      "CaseDetailData": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ActionRecord"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Id"
+          },
+          "claim_groups": {
+            "items": {
+              "$ref": "#/components/schemas/ClaimGroup"
+            },
+            "title": "Claim Groups",
+            "type": "array"
+          },
+          "disposition": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disposition"
+          },
+          "disposition_reason": {
+            "title": "Disposition Reason",
+            "type": "string"
+          },
+          "domain_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Domain Key"
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
+          },
+          "has_conflict": {
+            "title": "Has Conflict",
+            "type": "boolean"
+          },
+          "next_action": {
+            "enum": [
+              "wait_system",
+              "wait_owner",
+              "resolve_conflict",
+              "review_proposal",
+              "triage"
+            ],
+            "title": "Next Action",
+            "type": "string"
+          },
+          "owner_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner User Id"
+          },
+          "priority": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ],
+            "title": "Priority",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "requires_action": {
+            "title": "Requires Action",
+            "type": "boolean"
+          },
+          "signal_count": {
+            "title": "Signal Count",
+            "type": "integer"
+          },
+          "signals": {
+            "items": {
+              "$ref": "#/components/schemas/SignalDetail"
+            },
+            "title": "Signals",
+            "type": "array"
+          },
+          "source_channels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Channels",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ref"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "unique_reporters": {
+            "title": "Unique Reporters",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "generation",
+          "proposal_id",
+          "priority",
+          "next_action",
+          "requires_action",
+          "source_channels",
+          "signal_count",
+          "unique_reporters",
+          "has_conflict",
+          "status",
+          "target_ref",
+          "title",
+          "updated_at",
+          "domain_key",
+          "owner_user_id",
+          "disposition",
+          "disposition_reason",
+          "claim_groups",
+          "signals",
+          "actions"
+        ],
+        "title": "CaseDetailData",
+        "type": "object"
+      },
       "CaseItem": {
         "properties": {
           "case_id": {
@@ -8006,6 +8813,45 @@
         "title": "ChatSessionItem",
         "type": "object"
       },
+      "ClaimGroup": {
+        "properties": {
+          "authority_signal_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Authority Signal Ids",
+            "type": "array"
+          },
+          "claim": {
+            "title": "Claim",
+            "type": "string"
+          },
+          "signal_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Signal Ids",
+            "type": "array"
+          },
+          "trigger_count": {
+            "title": "Trigger Count",
+            "type": "integer"
+          },
+          "unique_reporters": {
+            "title": "Unique Reporters",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "claim",
+          "signal_ids",
+          "unique_reporters",
+          "trigger_count",
+          "authority_signal_ids"
+        ],
+        "title": "ClaimGroup",
+        "type": "object"
+      },
       "CliCard": {
         "properties": {
           "clarification_id": {
@@ -8047,6 +8893,94 @@
           "revision"
         ],
         "title": "CliCard",
+        "type": "object"
+      },
+      "CliContributionReceipt": {
+        "properties": {
+          "clue_id": {
+            "title": "Clue Id",
+            "type": "string"
+          },
+          "consent_version": {
+            "title": "Consent Version",
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "selected_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Ref"
+          },
+          "stage": {
+            "enum": [
+              "captured",
+              "clustered",
+              "drafted",
+              "in_review",
+              "sealed_or_committed",
+              "published"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "ACTIVE",
+              "REVOKED"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clue_id",
+          "project_id",
+          "stage",
+          "state",
+          "selected_ref",
+          "created_at",
+          "consent_version",
+          "revoked_at",
+          "reason"
+        ],
+        "title": "CliContributionReceipt",
         "type": "object"
       },
       "CliOption": {
@@ -8176,6 +9110,11 @@
             "minLength": 1,
             "title": "Selected Option Key",
             "type": "string"
+          },
+          "share_evolution_clue": {
+            "default": false,
+            "title": "Share Evolution Clue",
+            "type": "boolean"
           }
         },
         "required": [
@@ -10247,11 +11186,42 @@
             ],
             "title": "Rejected Revision"
           },
+          "revision_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Revision Sources",
+            "type": "array"
+          },
           "revisions": {
             "items": {
               "$ref": "#/components/schemas/ProposalRevisionSummary"
             },
             "title": "Revisions",
+            "type": "array"
+          },
+          "semantic_diff_facts": {
+            "additionalProperties": true,
+            "title": "Semantic Diff Facts",
+            "type": "object"
+          },
+          "semantic_diff_status": {
+            "default": "unavailable",
+            "enum": [
+              "ready",
+              "empty",
+              "unavailable"
+            ],
+            "title": "Semantic Diff Status",
+            "type": "string"
+          },
+          "semantic_diffs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Semantic Diffs",
             "type": "array"
           },
           "source": {
@@ -10702,7 +11672,6 @@
         "type": "object"
       },
       "DistillationRevisionDetail": {
-        "description": "Full immutable read-only view of a specific historical or current revision.",
         "properties": {
           "a_snapshot_ref": {
             "anyOf": [
@@ -10872,6 +11841,42 @@
           },
           "revision_id": {
             "title": "Revision Id",
+            "type": "string"
+          },
+          "revision_sources": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Revision Sources",
+            "type": "array"
+          },
+          "semantic_diff_facts": {
+            "additionalProperties": true,
+            "title": "Semantic Diff Facts",
+            "type": "object"
+          },
+          "semantic_diff_status": {
+            "default": "unavailable",
+            "enum": [
+              "ready",
+              "empty",
+              "unavailable"
+            ],
+            "title": "Semantic Diff Status",
+            "type": "string"
+          },
+          "semantic_diffs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Semantic Diffs",
+            "type": "array"
+          },
+          "source": {
+            "default": "",
+            "title": "Source",
             "type": "string"
           },
           "summary_note": {
@@ -13394,6 +14399,194 @@
         "title": "ImpactReason",
         "type": "object"
       },
+      "InboxPageData": {
+        "properties": {
+          "by_source": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Source",
+            "type": "object"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InboxRow"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "non_additive": {
+            "const": true,
+            "default": true,
+            "title": "Non Additive",
+            "type": "boolean"
+          },
+          "outstanding_total": {
+            "title": "Outstanding Total",
+            "type": "integer"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "snapshot_id": {
+            "title": "Snapshot Id",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages",
+          "outstanding_total",
+          "by_source",
+          "snapshot_id",
+          "truncated"
+        ],
+        "title": "InboxPageData",
+        "type": "object"
+      },
+      "InboxRow": {
+        "properties": {
+          "case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Id"
+          },
+          "generation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generation"
+          },
+          "has_conflict": {
+            "title": "Has Conflict",
+            "type": "boolean"
+          },
+          "next_action": {
+            "enum": [
+              "wait_system",
+              "wait_owner",
+              "resolve_conflict",
+              "review_proposal",
+              "triage"
+            ],
+            "title": "Next Action",
+            "type": "string"
+          },
+          "priority": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ],
+            "title": "Priority",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "requires_action": {
+            "title": "Requires Action",
+            "type": "boolean"
+          },
+          "signal_count": {
+            "title": "Signal Count",
+            "type": "integer"
+          },
+          "source_channels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Channels",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ref"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "unique_reporters": {
+            "title": "Unique Reporters",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "generation",
+          "proposal_id",
+          "priority",
+          "next_action",
+          "requires_action",
+          "source_channels",
+          "signal_count",
+          "unique_reporters",
+          "has_conflict",
+          "status",
+          "target_ref",
+          "title",
+          "updated_at"
+        ],
+        "title": "InboxRow",
+        "type": "object"
+      },
       "InfraServiceItem": {
         "description": "Serialized independent infra service config & real probe state.",
         "properties": {
@@ -15394,6 +16587,7 @@
         "type": "object"
       },
       "PatchDraftRequest": {
+        "additionalProperties": false,
         "description": "Save an edited draft revision (files and/or evidence/conflicts/rationale).",
         "properties": {
           "clarifications": {
@@ -15546,6 +16740,48 @@
               }
             ],
             "title": "Preview Manifest Sha256"
+          },
+          "resolution_ops": {
+            "anyOf": [
+              {
+                "items": {
+                  "discriminator": {
+                    "mapping": {
+                      "record_rationale": "#/components/schemas/RecordRationale",
+                      "resolve_conflict": "#/components/schemas/ResolveConflict",
+                      "resolve_pending": "#/components/schemas/ResolvePending",
+                      "select_candidate": "#/components/schemas/SelectCandidate",
+                      "verify_correction": "#/components/schemas/VerifyCorrection"
+                    },
+                    "propertyName": "op"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ResolvePending"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ResolveConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SelectCandidate"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VerifyCorrection"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RecordRationale"
+                    }
+                  ]
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Ops"
           },
           "summary": {
             "anyOf": [
@@ -15791,6 +17027,117 @@
           "reason"
         ],
         "title": "PermissionCheckData",
+        "type": "object"
+      },
+      "PersonalCorrection": {
+        "properties": {
+          "adopted_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adopted Release Id"
+          },
+          "adoption": {
+            "enum": [
+              "undecided",
+              "accepted",
+              "partially_accepted",
+              "rejected",
+              "unrelated"
+            ],
+            "title": "Adoption",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "message_id": {
+            "title": "Message Id",
+            "type": "string"
+          },
+          "receipt_id": {
+            "title": "Receipt Id",
+            "type": "string"
+          },
+          "registration_kind": {
+            "enum": [
+              "created",
+              "merged",
+              "replayed"
+            ],
+            "title": "Registration Kind",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "submitted",
+              "in_review",
+              "adopted_effective",
+              "topic_updated",
+              "not_adopted",
+              "rolled_back",
+              "superseded"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target_entity_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Entity Ref"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "message_id",
+          "item_id",
+          "target_entity_ref",
+          "registration_kind",
+          "adoption",
+          "status",
+          "adopted_release_id",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "PersonalCorrection",
+        "type": "object"
+      },
+      "PersonalCorrectionsData": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PersonalCorrection"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PersonalCorrectionsData",
         "type": "object"
       },
       "PersonalCredentialsData": {
@@ -16980,6 +18327,140 @@
         "title": "Preview",
         "type": "object"
       },
+      "PreviewBlock": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "evidence_sha256": {
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "revision",
+          "manifest_sha256",
+          "evidence_sha256",
+          "code"
+        ],
+        "title": "PreviewBlock",
+        "type": "object"
+      },
+      "PreviewConflict": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "evidence_sha256": {
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Paths",
+            "type": "array"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "proposals": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Proposals",
+            "type": "array"
+          },
+          "refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Refs",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "revision",
+          "manifest_sha256",
+          "evidence_sha256",
+          "code",
+          "proposals",
+          "paths",
+          "refs"
+        ],
+        "title": "PreviewConflict",
+        "type": "object"
+      },
+      "PreviewGroup": {
+        "properties": {
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewItem"
+            },
+            "title": "Members",
+            "type": "array"
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "title": "PreviewGroup",
+        "type": "object"
+      },
+      "PreviewItem": {
+        "properties": {
+          "evidence_sha256": {
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "revision",
+          "manifest_sha256",
+          "evidence_sha256"
+        ],
+        "title": "PreviewItem",
+        "type": "object"
+      },
       "ProbeModelCapabilityInput": {
         "additionalProperties": false,
         "description": "Payload for POST /api/v1/admin/litellm/models/{model_id}/probe.",
@@ -18056,6 +19537,70 @@
         "title": "ReconcileZoneCCommitInput",
         "type": "object"
       },
+      "ReconciledGroup": {
+        "properties": {
+          "build_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Job Id"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Sha"
+          },
+          "source_revoked": {
+            "default": false,
+            "title": "Source Revoked",
+            "type": "boolean"
+          },
+          "state": {
+            "default": "committed",
+            "enum": [
+              "committed",
+              "aborted"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "title": "ReconciledGroup",
+        "type": "object"
+      },
+      "RecordRationale": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "record_rationale",
+            "title": "Op",
+            "type": "string"
+          },
+          "rationale": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Rationale",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "rationale"
+        ],
+        "title": "RecordRationale",
+        "type": "object"
+      },
       "RecoverJobsInput": {
         "description": "Optional controls for manual recovery invocation.",
         "properties": {
@@ -18339,6 +19884,75 @@
         "title": "Reset",
         "type": "object"
       },
+      "ResolveConflict": {
+        "additionalProperties": false,
+        "properties": {
+          "chosen_side": {
+            "enum": [
+              "side_a",
+              "side_b",
+              "a",
+              "b"
+            ],
+            "title": "Chosen Side",
+            "type": "string"
+          },
+          "conflict_id": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Conflict Id",
+            "type": "string"
+          },
+          "op": {
+            "const": "resolve_conflict",
+            "title": "Op",
+            "type": "string"
+          },
+          "resolution_rationale": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Resolution Rationale",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "conflict_id",
+          "chosen_side",
+          "resolution_rationale"
+        ],
+        "title": "ResolveConflict",
+        "type": "object"
+      },
+      "ResolvePending": {
+        "additionalProperties": false,
+        "properties": {
+          "item_id": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Item Id",
+            "type": "string"
+          },
+          "op": {
+            "const": "resolve_pending",
+            "title": "Op",
+            "type": "string"
+          },
+          "resolution_note": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Resolution Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "item_id",
+          "resolution_note"
+        ],
+        "title": "ResolvePending",
+        "type": "object"
+      },
       "ResultPreview": {
         "properties": {
           "columns": {
@@ -18482,6 +20096,13 @@
             "title": "Available Actions",
             "type": "array"
           },
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
           "build_commit": {
             "anyOf": [
               {
@@ -18520,6 +20141,22 @@
             "title": "Effective",
             "type": "boolean"
           },
+          "eligibility": {
+            "default": "unknown",
+            "enum": [
+              "eligible",
+              "blocked",
+              "unknown",
+              "not_applicable"
+            ],
+            "title": "Eligibility",
+            "type": "string"
+          },
+          "evidence_only": {
+            "default": false,
+            "title": "Evidence Only",
+            "type": "boolean"
+          },
           "failure": {
             "anyOf": [
               {
@@ -18530,6 +20167,17 @@
               }
             ],
             "title": "Failure"
+          },
+          "group_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group Id"
           },
           "job_id": {
             "anyOf": [
@@ -18578,6 +20226,38 @@
           "waiting_reason": {
             "anyOf": [
               {
+                "enum": [
+                  "commit_reconcile_required",
+                  "commit_failed",
+                  "dispatch_pending",
+                  "commit_queued",
+                  "recovery_incomplete",
+                  "build_failed",
+                  "release_rolled_back",
+                  "release_superseded",
+                  "build_running",
+                  "build_queued",
+                  "event_superseded",
+                  "initial_full_build_required",
+                  "build_queue_locked",
+                  "build_permission_missing",
+                  "group_open",
+                  "group_sealed",
+                  "group_committing",
+                  "group_aborted",
+                  "group_needs_reconcile",
+                  "publish_required",
+                  "approval_required",
+                  "handoff_required",
+                  "evidence_pending",
+                  "evidence_superseded",
+                  "source_revoked",
+                  "source_stale",
+                  "grain_proof_invalid",
+                  "join_report_invalid",
+                  "build_policy_blocked",
+                  "build_input_changed"
+                ],
                 "type": "string"
               },
               {
@@ -18588,6 +20268,19 @@
           }
         },
         "title": "RevisionDelivery",
+        "type": "object"
+      },
+      "Revocation": {
+        "properties": {
+          "reason": {
+            "default": "\u672c\u4eba\u64a4\u56de",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "Revocation",
         "type": "object"
       },
       "RevokeJoinRequest": {
@@ -19766,6 +21459,35 @@
         "title": "SearchHit",
         "type": "object"
       },
+      "SelectCandidate": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_id": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Candidate Id",
+            "type": "string"
+          },
+          "item_id": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Item Id",
+            "type": "string"
+          },
+          "op": {
+            "const": "select_candidate",
+            "title": "Op",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "item_id",
+          "candidate_id"
+        ],
+        "title": "SelectCandidate",
+        "type": "object"
+      },
       "SelectMeaning": {
         "additionalProperties": false,
         "properties": {
@@ -20343,6 +22065,40 @@
           "release_id"
         ],
         "title": "SharedSummary",
+        "type": "object"
+      },
+      "SignalDetail": {
+        "properties": {
+          "channel": {
+            "title": "Channel",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "evidence_role": {
+            "title": "Evidence Role",
+            "type": "string"
+          },
+          "signal_id": {
+            "title": "Signal Id",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "signal_id",
+          "channel",
+          "evidence_role",
+          "summary",
+          "created_at"
+        ],
+        "title": "SignalDetail",
         "type": "object"
       },
       "SkillFileEntryModel": {
@@ -23044,6 +24800,44 @@
           }
         },
         "title": "VerifyAgentRunnerInput",
+        "type": "object"
+      },
+      "VerifyCorrection": {
+        "additionalProperties": false,
+        "properties": {
+          "conclusion": {
+            "enum": [
+              "accepted",
+              "partially_accepted",
+              "rejected",
+              "unrelated"
+            ],
+            "title": "Conclusion",
+            "type": "string"
+          },
+          "op": {
+            "const": "verify_correction",
+            "title": "Op",
+            "type": "string"
+          },
+          "source_refs": {
+            "items": {
+              "maxLength": 1000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Source Refs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "op",
+          "conclusion",
+          "source_refs"
+        ],
+        "title": "VerifyCorrection",
         "type": "object"
       },
       "VerifyServiceAccountInput": {
@@ -28940,6 +30734,130 @@
         ]
       }
     },
+    "/api/v1/chat/cli-contributions": {
+      "get": {
+        "operationId": "contributions_api_v1_chat_cli_contributions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_list_CliContributionReceipt__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Contributions",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/cli-contributions/{clue_id}/revoke": {
+      "post": {
+        "operationId": "revoke_api_v1_chat_cli_contributions__clue_id__revoke_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "clue_id",
+            "required": true,
+            "schema": {
+              "title": "Clue Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Revocation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CliContributionReceipt_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/api/v1/chat/cli-tasks/summary": {
       "get": {
         "operationId": "cli_tasks_summary_api_v1_chat_cli_tasks_summary_get",
@@ -30049,6 +31967,81 @@
       }
     },
     "/api/v1/chat/sessions/{session_id}/corrections": {
+      "get": {
+        "operationId": "corrections_api_v1_chat_sessions__session_id__corrections_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "message_ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Message Ids"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalCorrectionsData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Corrections",
+        "tags": [
+          "distillation"
+        ]
+      },
       "post": {
         "operationId": "correct_api_v1_chat_sessions__session_id__corrections_post",
         "parameters": [
@@ -31014,6 +33007,170 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/batch-decision/preview": {
+      "post": {
+        "operationId": "preview_batch_api_v1_distillation__project_id__batch_decision_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_BatchPreviewResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Batch",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/cases/{case_id}": {
+      "get": {
+        "operationId": "detail_api_v1_distillation__project_id__cases__case_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CaseDetailData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Detail",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/cases/{case_id}/action": {
+      "post": {
+        "operationId": "action_api_v1_distillation__project_id__cases__case_id__action_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaseAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CaseActionResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Action",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/coldstart/scan": {
       "post": {
         "operationId": "coldstart_api_v1_distillation__project_id__coldstart_scan_post",
@@ -31066,6 +33223,57 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/commit-groups/{group_id}/reconcile": {
+      "post": {
+        "operationId": "reconcile_group_api_v1_distillation__project_id__commit_groups__group_id__reconcile_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "title": "Group Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ReconciledGroup_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reconcile Group",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/conversation/extract": {
       "post": {
         "operationId": "extract_api_v1_distillation__project_id__conversation_extract_post",
@@ -31113,6 +33321,135 @@
           }
         },
         "summary": "Extract",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/inbox": {
+      "get": {
+        "operationId": "inbox_api_v1_distillation__project_id__inbox_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "actionable",
+                "waiting_others",
+                "waiting_system",
+                "all"
+              ],
+              "title": "View",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
+            "in": "query",
+            "name": "channel",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Channel"
+            }
+          },
+          {
+            "in": "query",
+            "name": "snapshot_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Snapshot Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_InboxPageData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Inbox",
         "tags": [
           "distillation"
         ]

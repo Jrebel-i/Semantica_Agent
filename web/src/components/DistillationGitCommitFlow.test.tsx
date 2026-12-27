@@ -30,6 +30,7 @@ function makeProposalDetail(opts: {
   return {
     synthesis_blocked: false,
     alignment_generated: false,
+    semantic_diff_status: 'empty',
     proposal_id: 'prop_git_1',
     project_id: 'proj_air',
     source: 'manual',

@@ -579,6 +579,14 @@ def synchronize(db, pid, uid, *, project_locked=False):
         )
 
 
+def sync_pending_mentions(db, pid, uid):
+    """Ingest unclustered Feedback/Mention rows inside a #20-locked tx before locking #80/#95+."""
+    authorize(db, pid, uid)
+    rows = db.execute(_missing(pid)).all()
+    if rows:
+        _admit_batch(db, pid, rows)
+
+
 def sync_before_review(engine, pid, actor):
     # Finish intake in its own transaction, so even a refused approval leaves a
     # durable, inspectable R1. The writer rechecks after acquiring Project.
@@ -607,17 +615,46 @@ def revision_sources(db, revision, uid, *, verify=False):
         )
         .order_by(Source.source_type, Source.source_id)
     )
+    cli_types = ("cli", "cli_clue", "cli_evolution_clue")
     result = []
     for row in sources:
-        if verify and row.source_type in ("cli", "cli_clue", "cli_evolution_clue"):
-            clue = db.get(CliEvolutionClue, row.source_id, populate_existing=True)
-            if (
-                not clue
-                or clue.project_id != revision.project_id
-                or clue.state != "ACTIVE"
-                or clue.consent_version != row.consent_version
-            ):
-                raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
+        if verify:
+            st = (row.source_type or "").lower()
+            direct = (
+                db.get(CliEvolutionClue, row.source_id, populate_existing=True)
+                if row.source_id
+                else None
+            )
+            sig = db.get(Signal, row.signal_id, populate_existing=True) if row.signal_id else None
+            sig_clue = (
+                db.get(CliEvolutionClue, sig.source_ref, populate_existing=True)
+                if sig and sig.project_id == revision.project_id and sig.source_ref
+                else None
+            )
+            if st in cli_types:
+                clue = direct if (direct and direct.project_id == revision.project_id) else sig_clue
+                if (
+                    not clue
+                    or clue.project_id != revision.project_id
+                    or clue.state != "ACTIVE"
+                    or clue.consent_version != row.consent_version
+                ):
+                    raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
+            elif direct and direct.project_id == revision.project_id:
+                if direct.state != "ACTIVE" or direct.consent_version != row.consent_version:
+                    raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
+            if sig and sig.project_id == revision.project_id:
+                payload = json.loads(sig.payload_json or "{}")
+                if payload.get("revoked") is True:
+                    raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
+                if sig_clue and sig_clue.project_id == revision.project_id:
+                    if (
+                        sig_clue.state != "ACTIVE"
+                        or sig_clue.consent_version != row.consent_version
+                    ):
+                        raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
+                elif (sig.channel or "").lower() in cli_types:
+                    raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
         result.append(
             dict(
                 proposal_id=row.proposal_id,
@@ -779,6 +816,96 @@ def replace_anchors(previous, old_items, items):
                 consent_version=1,
             )
     return list(sources.values())
+
+
+def proposals_cases(db, pid, proposal_ids, actor, *, lock=True, fail_on_reassigned=True):
+    """Load (and optionally lock) EvolutionCases & sources for a batch in strict PK order."""
+    ordered = sorted(set(proposal_ids))
+    if not ordered or not can_manage(actor, pid):
+        empty = {p: [] for p in ordered}
+        return empty if fail_on_reassigned else (empty, set())
+    authorize(db, pid, actor.user.user_id)
+    from ..feedback import Feedback, Mention
+
+    def maybe_lock(stmt):
+        return locked(stmt) if lock else stmt
+
+    source_ids = select(Source.source_id).where(
+        Source.project_id == pid, Source.proposal_id.in_(ordered)
+    )
+    if lock:
+        list(
+            db.scalars(
+                maybe_lock(
+                    select(CliEvolutionClue)
+                    .where(
+                        CliEvolutionClue.project_id == pid,
+                        CliEvolutionClue.clue_id.in_(source_ids),
+                    )
+                    .order_by(CliEvolutionClue.clue_id)
+                )
+            )
+        )
+        mention_key = func.coalesce(Mention.receipt_id, Mention.fingerprint)
+        item_ids = select(Mention.item_id).where(mention_key.in_(source_ids))
+        list(
+            db.scalars(
+                maybe_lock(
+                    select(Feedback)
+                    .where(Feedback.project_id == pid, Feedback.item_id.in_(item_ids))
+                    .order_by(Feedback.item_id)
+                )
+            )
+        )
+        list(
+            db.scalars(
+                maybe_lock(
+                    select(Mention)
+                    .where(
+                        Mention.item_id.in_(select(Feedback.item_id).filter_by(project_id=pid)),
+                        mention_key.in_(source_ids),
+                    )
+                    .order_by(Mention.fingerprint)
+                )
+            )
+        )
+    assoc_rows = db.execute(
+        select(Source.proposal_id, Link.case_id)
+        .join(Link, (Link.signal_id == Source.signal_id) & (Link.project_id == Source.project_id))
+        .where(Source.project_id == pid, Source.proposal_id.in_(ordered))
+    ).all()
+    assoc_by_case = defaultdict(set)
+    for prop_id, cid in assoc_rows:
+        assoc_by_case[cid].add(prop_id)
+    cases = list(
+        db.scalars(
+            maybe_lock(
+                select(Case)
+                .where(
+                    Case.project_id == pid,
+                    or_(
+                        Case.active_proposal_id.in_(ordered),
+                        (Case.case_id.in_(list(assoc_by_case))) & Case.state.not_in(CLOSED),
+                    ),
+                )
+                .order_by(Case.case_id)
+            )
+        )
+    )
+    by_proposal = {p: [] for p in ordered}
+    reassigned: set[str] = set()
+    for c in cases:
+        owners = set(assoc_by_case.get(c.case_id, ()))
+        if c.active_proposal_id in by_proposal:
+            owners.add(c.active_proposal_id)
+        for prop_id in owners:
+            if c.active_proposal_id != prop_id:
+                if fail_on_reassigned:
+                    raise AppError.conflict("CASE_PROPOSAL_CHANGED", "事项已关联其他提案")
+                reassigned.add(prop_id)
+                continue
+            by_proposal[prop_id].append(c)
+    return by_proposal if fail_on_reassigned else (by_proposal, reassigned)
 
 
 def proposal_cases(db, pid, proposal_id, actor):
@@ -1017,13 +1144,101 @@ def stage_verification(db, rev, decisions, sources):
             )
 
 
-def apply_decision(db, proposal, rev, cases, uid, approved, reason, now):
+def stage_group_approval(db, proposal, rev, cases, uid, now):
+    """Validate and hold EvolutionCases for a CommitGroup without premature receipt writes."""
+    checked = check_decision(db, proposal, rev, cases, uid, True)
+    if checked is None:
+        return
+    for case in cases:
+        if case.state not in ("OPEN", "NEEDS_REVIEW", "CONFLICTED", "DRAFTING"):
+            raise AppError.conflict("CASE_STATE_INVALID", "事项当前状态不允许提交")
+        case.state = "APPROVED"
+        case.conflict_flag = False
+        case.generation += 1
+        case.updated_at = now
+
+
+def finalize_group_approval(db, proposal, rev, cases, executor_uid, approved_by_uid, reason, now):
+    """Persist personal dispositions and declined rejections only when the CommitGroup commits."""
+    if not cases:
+        return
+    sources = revision_sources(db, rev, executor_uid, verify=False)
+    ids = {s["signal_id"] for s in sources if s["signal_id"]}
+    if not ids:
+        return
+    key = f"{rev.proposal_id}:{rev.revision}"
+    mentions = _correction_mentions(db, proposal.project_id, sources)
+    declined = set()
+    for m in mentions:
+        verdict = m.fields.get("draft_verifications", {}).get(key)
+        m_key = m.receipt_id or m.fingerprint
+        if verdict:
+            m.fields = dict(
+                m.fields, approved_proposal_id=rev.proposal_id, approved_revision=rev.revision
+            )
+            m.adopted_release_id = None
+            m.personal_disposition = verdict
+            if verdict in ("rejected", "unrelated"):
+                declined.add(m_key)
+    for case in cases:
+        signals = case_signals(db, case.project_id, case.case_id)
+        if declined:
+            reject_signals(
+                db,
+                case,
+                [s for s in signals if s.signal_id in ids and s.source_ref in declined],
+                approved_by_uid,
+                reason or "未采纳本次建议",
+                now,
+            )
+        post_seal = [
+            s
+            for s in signals
+            if s.signal_id not in ids
+            and (json.loads(s.payload_json).get("expected_definition") or s.channel == "correction")
+        ]
+        if post_seal:
+            # Post-Git recovery must never erase newly arrived conflicting feedback.
+            aggregate(db, case, now)
+            if not case.conflict_flag:
+                case.state = "NEEDS_REVIEW"
+        else:
+            case.state = "COMMITTED"
+            case.conflict_flag = False
+        case.generation += 1
+        case.updated_at = now
+
+
+def reopen_aborted_cases(db, cases, ts):
+    """Restore EvolutionCases whose CommitGroup aborted back to pending review."""
+    for case in cases:
+        if case.state == "APPROVED":
+            aggregate(db, case, ts)
+            case.state = (
+                "CONFLICTED"
+                if case.conflict_flag
+                else ("NEEDS_REVIEW" if case.active_proposal_id else "OPEN")
+            )
+            case.generation += 1
+            case.updated_at = ts
+
+
+def check_decision(db, proposal, rev, cases, uid, approved):
+    from ..feedback import PREFIXES
+
     sources = revision_sources(db, rev, uid, verify=approved)
     ids = {s["signal_id"] for s in sources if s["signal_id"]}
     if not cases:
-        if ids:
+        if ids and (
+            db.scalar(
+                select(Link.case_id)
+                .where(Link.project_id == proposal.project_id, Link.signal_id.in_(ids))
+                .limit(1)
+            )
+            or any(s["source_channel"] in PREFIXES for s in sources if s["signal_id"])
+        ):
             raise AppError.conflict("CASE_PROPOSAL_CHANGED", "修订已失去事项关联")
-        return
+        return None
     if not ids:
         raise AppError.conflict("REVISION_SOURCES_MISSING", "受治理提案缺少冻结来源")
     key = f"{rev.proposal_id}:{rev.revision}"
@@ -1050,6 +1265,14 @@ def apply_decision(db, proposal, rev, cases, uid, approved, reason, now):
         and not all(key in m.fields.get("draft_verifications", {}) for m in mentions)
     ):
         raise AppError.conflict("DISTILL_CONFLICT_UNRESOLVED", "请逐项核验本修订的相反纠错意见")
+    return sources, ids, key, mentions
+
+
+def apply_decision(db, proposal, rev, cases, uid, approved, reason, now):
+    checked = check_decision(db, proposal, rev, cases, uid, approved)
+    if checked is None:
+        return
+    sources, ids, key, mentions = checked
     declined = set()
     preserved = set()
     for m in mentions:

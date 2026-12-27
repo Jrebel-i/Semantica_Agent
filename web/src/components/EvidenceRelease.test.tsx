@@ -18,7 +18,7 @@ const proposal: DistillationProposalDetail = {
   clarifications: {}, revisions: [], decisions: [], files: [], file_count: 0, file_paths: [], approved_revision: null,
   approved_at: null, approved_by_username: null, rejected_at: null, rejected_by_username: null, rejected_reason: null,
   rejected_revision: null, created_by_user_id: 'editor', created_by_username: 'editor', created_at: '2026-01-01T00:00:00Z',
-  updated_at: '2026-01-01T00:00:00Z', synthesis_blocked: false, alignment_generated: false, blocking_count: 0,
+  updated_at: '2026-01-01T00:00:00Z', synthesis_blocked: false, alignment_generated: false, semantic_diff_status: 'empty', blocking_count: 0,
   unresolved_pending_count: 0, unresolved_ambiguities_count: 0, open_conflicts_count: 0,
 };
 
@@ -98,7 +98,7 @@ it.each(['old', 'readonly'])('hides replacement when the catalog has no writable
 it('shows removed and added sources separately from approval and publication', () => {
   const impact_summary = {evidence_only:true,evidence_changes:[{entity_ref:'metric:air__gmv', previous_proposal_id:'first',previous_revision:1,added:['new'],removed:['old']}]};
   render(<><EvidenceChanges impact={impact_summary}/><ScenarioDelivery refresh={()=>{}} detail={{status:'approved',approved_by_username:'审校人',commit_status:'evidence_only',impact_summary,
-    delivery:{effective:true,current_release:'published',state:'succeeded'}}}/></>);
+    delivery:{effective:true,eligibility:'unknown',evidence_only:true,current_release:'published',state:'succeeded'}}}/></>);
   expect(screen.getByText('移除依据 · old')).toBeVisible();
   expect(screen.getByText('新增依据 · new')).toBeVisible();
   expect(screen.getByText('交付进度 · 已生效')).toBeVisible();

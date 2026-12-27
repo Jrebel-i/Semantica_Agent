@@ -270,9 +270,11 @@ def evolution_read_scope(db, *, project_id, actor_user_id, permission):
                 savepoint.rollback()
 
 
-def authorize_commit_group_hold_check(db, *, project_id, actor_user_id):
+def authorize_commit_group_hold_check(
+    db, *, project_id, actor_user_id, permission="knowledge:assets"
+):
     return evolution_read_scope(
-        db, project_id=project_id, actor_user_id=actor_user_id, permission="knowledge:assets"
+        db, project_id=project_id, actor_user_id=actor_user_id, permission=permission
     )
 
 

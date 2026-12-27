@@ -1005,3 +1005,735 @@ def test_dual_linked_cli_source_detects_revoked_signal_clue(manual_revision):
         with pytest.raises(AppError) as err:
             check_sources(db, rev)
         assert err.value.code == "SOURCE_REVOKED"
+
+
+def test_commit_group_abort_restores_evolution_case_and_orphaned_signal_blocked(manual_revision):
+    from semantica_agent.modules.distillation.evolution_models import (
+        CliEvolutionClue,
+        EvolutionCase,
+        EvolutionCaseSignal,
+        EvolutionRevisionSource,
+        EvolutionSignal,
+    )
+    from semantica_agent.modules.distillation.models import DistillationProposal
+
+    # Cross-worktree integration:
+    # 1. Batch v2 hold() transitions linked EvolutionCase -> APPROVED, and aborting the group
+    #    (SOURCE_REVOKED before Git switch) restores EvolutionCase back to NEEDS_REVIEW/CONFLICTED.
+    # 2. Removing the Case link (orphaned governed signal) is caught right in preview blocked_items.
+    client, settings, first = manual_revision
+    engine = client.app.state.engine
+    first_detail = detail(client, first)
+    rev_id = first_detail["revisions"][-1]["revision_id"]
+    now = zone._utc_now()
+    with Session(engine) as db, db.begin():
+        p1 = db.get(DistillationProposal, first["proposal_id"])
+        db.add(
+            CliEvolutionClue(
+                clue_id="clue_int_abort",
+                project_id="proj_air",
+                user_id=p1.created_by_user_id,
+                release_id="rel_0",
+                question_redacted="集成测试",
+                selected_option_key="1",
+                context_json="{}",
+                state="ACTIVE",
+                consent_version=1,
+                created_at=now,
+            )
+        )
+        db.add(
+            EvolutionCase(
+                case_id="case_int_abort",
+                project_id="proj_air",
+                subject_key="ck_int_abort",
+                state="NEEDS_REVIEW",
+                active_proposal_id=p1.proposal_id,
+                conflict_flag=False,
+                generation=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.add(
+            EvolutionSignal(
+                signal_id="sig_int_abort",
+                project_id="proj_air",
+                source_key="cli:clue_int_abort",
+                channel="cli_clue",
+                source_ref="clue_int_abort",
+                actor_user_id=p1.created_by_user_id,
+                evidence_role="USAGE_HINT",
+                payload_json="{}",
+                created_at=now,
+            )
+        )
+        db.flush()
+        db.add(
+            EvolutionCaseSignal(
+                project_id="proj_air",
+                case_id="case_int_abort",
+                signal_id="sig_int_abort",
+                linked_at=now,
+            )
+        )
+        db.add(
+            EvolutionRevisionSource(
+                id="src_int_abort",
+                project_id="proj_air",
+                proposal_id=p1.proposal_id,
+                revision_id=rev_id,
+                signal_id="sig_int_abort",
+                source_type="cli_clue",
+                source_id="clue_int_abort",
+                source_version="1",
+                consent_version=1,
+                required=True,
+                evidence_role="USAGE_HINT",
+                frozen_at=now,
+            )
+        )
+    res = batch(client, "proj_air", [decision(detail(client, first))], key="int-abort-1")
+    with Session(engine) as db:
+        assert db.get(EvolutionCase, "case_int_abort").state == "APPROVED"
+        db.get(CliEvolutionClue, "clue_int_abort").state = "REVOKED"
+        db.commit()
+    assert run_claimed_job(engine, res["commit_job_id"], settings=settings) == "failed"
+    with Session(engine) as db:
+        assert db.get(Group, res["group_id"]).state == "ABORTED"
+        assert db.get(DistillationProposal, first["proposal_id"]).status == "pending_review"
+        assert db.get(EvolutionCase, "case_int_abort").state == "NEEDS_REVIEW"
+        # Restore clue active, detach case -> preview must catch CASE_PROPOSAL_CHANGED!
+        db.get(CliEvolutionClue, "clue_int_abort").state = "ACTIVE"
+        c = db.get(EvolutionCase, "case_int_abort")
+        c.active_proposal_id = None
+        c.state = "CLOSED"
+        db.commit()
+    url = "/api/v1/distillation/proj_air/batch-decision/preview"
+    view = response_data(
+        client.post(
+            url,
+            json=dict(
+                items=[decision(detail(client, first))],
+                protocol_version=2,
+                delivery_mode="approve_publish",
+            ),
+        )
+    )
+    assert any(b.get("code") == "CASE_PROPOSAL_CHANGED" for b in view["blocked_items"]), view
+
+
+def test_aborted_group_defers_mention_dispositions_and_mixed_reassigned_preview(manual_revision):
+    from semantica_agent.modules.distillation import feedback as feedback_mod
+    from semantica_agent.modules.distillation.evolution_models import (
+        CliEvolutionClue,
+        EvolutionCase,
+        EvolutionCaseSignal,
+        EvolutionRejection,
+        EvolutionRevisionSource,
+        EvolutionSignal,
+    )
+    from semantica_agent.modules.distillation.feedback import Feedback, Mention
+    from semantica_agent.modules.distillation.models import DistillationProposal
+
+    # R2 Blocking #1 + Non-blocking #1:
+    # 1. Holding a correction proposal inside a CommitGroup must NOT prematurely write
+    #    Mention.personal_disposition ("rejected"/"accepted") or 30-day EvolutionRejection rows;
+    #    when the group aborts, Mention remains undecided and zero rejections exist, while
+    #    committing a healthy group atomically finalizes dispositions & rejections.
+    # 2. Previewing a mixed batch with a reassigned OPEN Case isolates only the bad item.
+    client, settings, first = manual_revision
+    engine = client.app.state.engine
+    healthy = draft(client, "proj_air", 91)
+    replacement = draft(client, "proj_air", 92)
+    first_detail = detail(client, first)
+    rev_id = first_detail["revisions"][-1]["revision_id"]
+    now = zone._utc_now()
+    with Session(engine) as db, db.begin():
+        p1 = db.get(DistillationProposal, first["proposal_id"])
+        fb = Feedback(
+            item_id="corr_grp_1",
+            project_id="proj_air",
+            channel="correction",
+            scope_key="corr_grp_1",
+            release_id="rel_0",
+            trigger_count=1,
+            details={"proposal_id": p1.proposal_id},
+            content_version=1,
+            created_at=now,
+        )
+        feedback_mod.enqueue(db, fb, p1.created_by_user_id)
+        fb.status = "succeeded"
+        db.add(fb)
+        db.flush()
+        db.add(
+            Mention(
+                fingerprint="fp_grp_a",
+                receipt_id="rcpt_grp_a",
+                item_id="corr_grp_1",
+                user_id=p1.created_by_user_id,
+                source_ref="msg_a",
+                fields={
+                    "expected_definition": "排除退票",
+                    "draft_verifications": {f"{p1.proposal_id}:1": "accepted"},
+                },
+                personal_disposition="undecided",
+                created_at=now,
+            )
+        )
+        db.add(
+            Mention(
+                fingerprint="fp_grp_b",
+                receipt_id="rcpt_grp_b",
+                item_id="corr_grp_1",
+                user_id="other_u",
+                source_ref="msg_b",
+                fields={
+                    "expected_definition": "包含退票",
+                    "draft_verifications": {f"{p1.proposal_id}:1": "rejected"},
+                },
+                personal_disposition="undecided",
+                created_at=now,
+            )
+        )
+        db.add(
+            CliEvolutionClue(
+                clue_id="clue_grp_defer",
+                project_id="proj_air",
+                user_id=p1.created_by_user_id,
+                release_id="rel_0",
+                question_redacted="延迟落库测试",
+                selected_option_key="1",
+                context_json="{}",
+                state="ACTIVE",
+                consent_version=1,
+                created_at=now,
+            )
+        )
+        db.add(
+            EvolutionCase(
+                case_id="case_grp_defer",
+                project_id="proj_air",
+                subject_key="sk_grp_defer",
+                state="CONFLICTED",
+                active_proposal_id=p1.proposal_id,
+                conflict_flag=True,
+                generation=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        for sid, ch, sref, payload in (
+            (
+                "sig_grp_a",
+                "correction",
+                "rcpt_grp_a",
+                json.dumps(
+                    dict(
+                        item_id="corr_grp_1",
+                        consent_version=1,
+                        expected_definition="排除退票",
+                        rejection_key="rk_a",
+                        operation_digest="od_a",
+                    )
+                ),
+            ),
+            (
+                "sig_grp_b",
+                "correction",
+                "rcpt_grp_b",
+                json.dumps(
+                    dict(
+                        item_id="corr_grp_1",
+                        consent_version=1,
+                        expected_definition="包含退票",
+                        rejection_key="rk_b",
+                        operation_digest="od_b",
+                    )
+                ),
+            ),
+            ("sig_grp_cli", "cli_clue", "clue_grp_defer", "{}"),
+        ):
+            db.add(
+                EvolutionSignal(
+                    signal_id=sid,
+                    project_id="proj_air",
+                    source_key=f"{ch}:{sref}",
+                    channel=ch,
+                    source_ref=sref,
+                    actor_user_id=p1.created_by_user_id,
+                    evidence_role="USAGE_HINT",
+                    payload_json=payload,
+                    created_at=now,
+                )
+            )
+        db.flush()
+        for sid in ("sig_grp_a", "sig_grp_b", "sig_grp_cli"):
+            db.add(
+                EvolutionCaseSignal(
+                    project_id="proj_air",
+                    case_id="case_grp_defer",
+                    signal_id=sid,
+                    linked_at=now,
+                )
+            )
+        for idx, (sid, st, sref) in enumerate(
+            (
+                ("sig_grp_a", "correction", "rcpt_grp_a"),
+                ("sig_grp_b", "correction", "rcpt_grp_b"),
+                ("sig_grp_cli", "cli_clue", "clue_grp_defer"),
+            )
+        ):
+            db.add(
+                EvolutionRevisionSource(
+                    id=f"src_grp_{idx}",
+                    project_id="proj_air",
+                    proposal_id=p1.proposal_id,
+                    revision_id=rev_id,
+                    signal_id=sid,
+                    source_type=st,
+                    source_id=sref,
+                    source_version="1",
+                    consent_version=1,
+                    required=True,
+                    evidence_role="USAGE_HINT",
+                    frozen_at=now,
+                )
+            )
+    res = batch(client, "proj_air", [decision(detail(client, first))], key="defer-abort-1")
+    with Session(engine) as db:
+        assert db.get(Mention, "fp_grp_a").personal_disposition == "undecided"
+        assert db.get(Mention, "fp_grp_b").personal_disposition == "undecided"
+        assert (
+            db.scalar(select(EvolutionRejection.rejection_id).filter_by(case_id="case_grp_defer"))
+            is None
+        )
+        db.get(CliEvolutionClue, "clue_grp_defer").state = "REVOKED"
+        db.commit()
+    assert run_claimed_job(engine, res["commit_job_id"], settings=settings) == "failed"
+    with Session(engine) as db:
+        assert db.get(Group, res["group_id"]).state == "ABORTED"
+        c = db.get(EvolutionCase, "case_grp_defer")
+        assert c.state == "CONFLICTED" and c.conflict_flag is True
+        assert db.get(Mention, "fp_grp_a").personal_disposition == "undecided"
+        assert db.get(Mention, "fp_grp_b").personal_disposition == "undecided"
+        assert (
+            db.scalar(select(EvolutionRejection.rejection_id).filter_by(case_id="case_grp_defer"))
+            is None
+        )
+        # Re-activate clue & reassign OPEN case -> mixed preview isolates only first.
+        db.get(CliEvolutionClue, "clue_grp_defer").state = "ACTIVE"
+        c.active_proposal_id = replacement["proposal_id"]
+        db.commit()
+    url = "/api/v1/distillation/proj_air/batch-decision/preview"
+    view = response_data(
+        client.post(
+            url,
+            json=dict(
+                items=[decision(detail(client, first)), decision(detail(client, healthy))],
+                protocol_version=2,
+                delivery_mode="approve_publish",
+            ),
+        )
+    )
+    assert any(
+        b["proposal_id"] == first["proposal_id"] and b.get("code") == "CASE_PROPOSAL_CHANGED"
+        for b in view["blocked_items"]
+    ), view
+    assert any(
+        m["proposal_id"] == healthy["proposal_id"]
+        for grp in view["mergeable_groups"]
+        for m in grp["members"]
+    ), view
+    # Restore case ownership and verify committed group finalizes dispositions + rejection!
+    with Session(engine) as db, db.begin():
+        db.get(EvolutionCase, "case_grp_defer").active_proposal_id = first["proposal_id"]
+        orig_uid = db.get(DistillationProposal, first["proposal_id"]).created_by_user_id
+    item_payload = [decision(detail(client, first))]
+    res2 = batch(client, "proj_air", item_payload, key="defer-commit-2")
+    assert run_claimed_job(engine, res2["commit_job_id"], settings=settings) == "succeeded"
+    with Session(engine) as db:
+        assert db.get(EvolutionCase, "case_grp_defer").state == "COMMITTED"
+        assert db.get(Mention, "fp_grp_a").personal_disposition == "accepted"
+        assert db.get(Mention, "fp_grp_b").personal_disposition == "rejected"
+        rejs = list(db.scalars(select(EvolutionRejection).filter_by(case_id="case_grp_defer")))
+        assert len(rejs) == 1
+        assert rejs[0].rejected_by_user_id == orig_uid
+        assert rejs[0].expires_at - rejs[0].rejected_at == timedelta(days=30)
+        # N2: idempotent replay succeeds even if case state / reassignment changes afterward.
+        db.get(EvolutionCase, "case_grp_defer").active_proposal_id = replacement["proposal_id"]
+        db.commit()
+    replay_body = dict(
+        items=item_payload,
+        protocol_version=2,
+        delivery_mode="approve_publish",
+        preview_digest="ignored-on-replay",
+        idempotency_key="defer-commit-2",
+    )
+    replay = client.post(ROOT + "/batch-decision", json=replay_body)
+    assert replay.status_code == 200 and response_data(replay) == res2
+
+
+def test_r3_head_drift_revoked_approver_reconcile_and_post_seal_conflict(
+    manual_revision, monkeypatch
+):
+    from semantica_agent.modules.chat.models import ChatEvent, ChatRun, ChatSession
+    from semantica_agent.modules.distillation import feedback as feedback_mod
+    from semantica_agent.modules.distillation.evolution_models import (
+        EvolutionCase,
+        EvolutionCaseSignal,
+        EvolutionRejection,
+        EvolutionRevisionSource,
+        EvolutionSignal,
+    )
+    from semantica_agent.modules.distillation.feedback import Feedback, Mention
+    from semantica_agent.modules.distillation.models import DistillationProposal
+    from semantica_agent.modules.iam.models import IamRole
+    from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
+
+    client, settings, first = manual_revision
+    engine = client.app.state.engine
+    factory = create_session_factory(engine)
+    perms = ["distill:manage", "knowledge:assets", "builds:manage"]
+    approver = member(
+        (client, settings, factory, None), "r3_approver", "distill:manage", "proj_air"
+    )
+    reconciler = member(
+        (client, settings, factory, None), "r3_reconciler", "distill:manage", "proj_air"
+    )
+    chatter = member((client, settings, factory, None), "r3_chatter", "ask:chat", "proj_air")
+    with factory.begin() as db:
+        for role_id in ("r3_approver", "r3_reconciler"):
+            db.get(IamRole, role_id).permissions_json = json.dumps(perms)
+
+    target_ref = "concept:air__order"
+    case_sk = feedback_mod.digest(target_ref, "", {}, None, None)
+    first_detail = detail(client, first)
+    rev_id = first_detail["revisions"][-1]["revision_id"]
+    now = zone._utc_now()
+    with Session(engine) as db, db.begin():
+        p1 = db.get(DistillationProposal, first["proposal_id"])
+        b_job = submit_job_in_session(
+            db,
+            SubmitJobInput(
+                project_id="proj_air",
+                kind="knowledge.build",
+                dedupe_key="r3_seed_rel_0",
+                max_attempts=1,
+                payload={},
+            ),
+            user_id="usr_r3_approver",
+        )
+        b_job.state = "succeeded"
+        from semantica_agent.modules.builds.policy import digest as manifest_digest
+
+        seed_manifest = json.dumps(
+            dict(
+                project_id="proj_air",
+                b_version="",
+                quarantine={},
+                documents={},
+                policy=dict(project_type="knowledge_only"),
+                evidence={},
+                grain_proofs={},
+                reviews={},
+                asset_reviews={},
+                topics={},
+            )
+        )
+        db.add(
+            Build(
+                job_id=b_job.job_id,
+                project_id="proj_air",
+                storage_backend="postgresql",
+                trigger_reason="seed",
+                manifest=seed_manifest,
+                stage="published",
+                graph_total=0,
+                chunk_total=0,
+                graph_count=0,
+                chunk_count=0,
+                release_id="rel_0",
+                published_digest=manifest_digest(seed_manifest),
+            )
+        )
+        db.flush()
+        db.add(
+            ChatSession(
+                session_id="sess_r3_chat",
+                owner_user_id="usr_r3_chatter",
+                project_id="proj_air",
+                title="口径核对",
+                agent_runner="claude",
+                model_id="m",
+                lifecycle="active",
+                updated_at=now,
+            )
+        )
+        db.flush()
+        for run_id, msg_id, question in (
+            ("run_r3_1", "msg_r3_1", "问法一：本月订单口径怎么算"),
+            ("run_r3_2", "msg_r3_2", "问法二：上季订单是否包含退票"),
+        ):
+            db.add(
+                ChatRun(
+                    run_id=run_id,
+                    session_id="sess_r3_chat",
+                    login_session_id="login_r3",
+                    message_id=msg_id,
+                    client_request_id="req_" + run_id,
+                    fingerprint="fp_" + run_id,
+                    content=question,
+                    user_id="usr_r3_chatter",
+                    project_id="proj_air",
+                    release_id="rel_0",
+                    backend="postgresql",
+                    agent_runner="claude",
+                    model_id="m",
+                    mcp_hash="h",
+                    model_hash="h",
+                    status="completed",
+                    seq=1,
+                    created_at=now,
+                    expires_at=now + timedelta(hours=1),
+                )
+            )
+            db.flush()
+            db.add(
+                ChatEvent(
+                    run_id=run_id,
+                    seq=1,
+                    event="tool.result",
+                    payload={
+                        "citations": [
+                            {
+                                "zone": "C",
+                                "ref": target_ref,
+                                "release_id": "rel_0",
+                            }
+                        ]
+                    },
+                )
+            )
+        fb = Feedback(
+            item_id="corr_r3",
+            project_id="proj_air",
+            channel="correction",
+            scope_key="corr_r3",
+            release_id="rel_0",
+            trigger_count=1,
+            details={"proposal_id": p1.proposal_id, "target_entity_ref": target_ref},
+            content_version=1,
+            created_at=now,
+        )
+        feedback_mod.enqueue(db, fb, "usr_r3_approver")
+        fb.status = "succeeded"
+        db.add(fb)
+        db.flush()
+        db.add(
+            Mention(
+                fingerprint="fp_r3_a",
+                receipt_id="rcpt_r3_a",
+                item_id="corr_r3",
+                user_id="usr_r3_approver",
+                source_ref="msg_r3_a",
+                fields={
+                    "expected_definition": "排除退票",
+                    "target_entity_ref": target_ref,
+                    "draft_verifications": {f"{p1.proposal_id}:1": "accepted"},
+                },
+                personal_disposition="undecided",
+                created_at=now,
+            )
+        )
+        db.add(
+            Mention(
+                fingerprint="fp_r3_b",
+                receipt_id="rcpt_r3_b",
+                item_id="corr_r3",
+                user_id="other_r3",
+                source_ref="msg_r3_b",
+                fields={
+                    "expected_definition": "包含退票",
+                    "target_entity_ref": target_ref,
+                    "draft_verifications": {f"{p1.proposal_id}:1": "rejected"},
+                },
+                personal_disposition="undecided",
+                created_at=now,
+            )
+        )
+        db.add(
+            EvolutionCase(
+                case_id="case_r3",
+                project_id="proj_air",
+                subject_key=case_sk,
+                target_ref=target_ref,
+                state="CONFLICTED",
+                active_proposal_id=p1.proposal_id,
+                conflict_flag=True,
+                generation=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        for sid, sref, claim, rk in (
+            ("sig_r3_a", "rcpt_r3_a", "排除退票", "rk_r3_a"),
+            ("sig_r3_b", "rcpt_r3_b", "包含退票", "rk_r3_b"),
+        ):
+            db.add(
+                EvolutionSignal(
+                    signal_id=sid,
+                    project_id="proj_air",
+                    source_key=f"correction:{sref}",
+                    channel="correction",
+                    source_ref=sref,
+                    actor_user_id="usr_r3_approver",
+                    evidence_role="USAGE_HINT",
+                    subject_key=case_sk,
+                    target_ref=target_ref,
+                    payload_json=json.dumps(
+                        dict(
+                            item_id="corr_r3",
+                            consent_version=1,
+                            expected_definition=claim,
+                            rejection_key=rk,
+                            operation_digest="od_" + rk,
+                        )
+                    ),
+                    created_at=now,
+                )
+            )
+        db.flush()
+        for idx, (sid, sref) in enumerate((("sig_r3_a", "rcpt_r3_a"), ("sig_r3_b", "rcpt_r3_b"))):
+            db.add(
+                EvolutionCaseSignal(
+                    project_id="proj_air", case_id="case_r3", signal_id=sid, linked_at=now
+                )
+            )
+            db.add(
+                EvolutionRevisionSource(
+                    id=f"src_r3_{idx}",
+                    project_id="proj_air",
+                    proposal_id=p1.proposal_id,
+                    revision_id=rev_id,
+                    signal_id=sid,
+                    source_type="correction",
+                    source_id=sref,
+                    source_version="1",
+                    consent_version=1,
+                    required=True,
+                    evidence_role="USAGE_HINT",
+                    frozen_at=now,
+                )
+            )
+
+    def submit_as(headers, key):
+        url = ROOT + "/batch-decision"
+        body = dict(
+            items=[decision(detail(client, first))],
+            protocol_version=2,
+            delivery_mode="approve_publish",
+        )
+        view = response_data(client.post(url + "/preview", json=body, headers=headers))
+        body.update(preview_digest=view["preview_digest"], idempotency_key=key)
+        return response_data(client.post(url, json=body, headers=headers))
+
+    # B3 (pre-Git via real ask:chat-only correction API): opposing correction submitted
+    # after SEALED writes only Mention (no EvolutionSignal yet) -> worker syncs & aborts
+    # cleanly BEFORE Git switches!
+    res_pre = submit_as(approver, "r3-pre-conflict")
+    head_before = _manual_repo(settings).get_head_sha()
+    corr_pre = client.post(
+        "/api/v1/chat/sessions/sess_r3_chat/corrections?project_id=proj_air",
+        json=dict(
+            message_id="msg_r3_1",
+            target_entity_ref=target_ref,
+            reason="新业务规则按自然日",
+            expected_definition="按自然日口径计算",
+        ),
+        headers=chatter,
+    )
+    assert corr_pre.status_code == 200, corr_pre.text
+    pre_rcpt = response_data(corr_pre)["receipt_id"]
+    with Session(engine) as db:
+        assert db.scalar(select(EvolutionSignal.signal_id).filter_by(source_ref=pre_rcpt)) is None
+    assert run_claimed_job(engine, res_pre["commit_job_id"], settings=settings) == "failed"
+    assert _manual_repo(settings).get_head_sha() == head_before
+    with Session(engine) as db, db.begin():
+        assert db.get(Group, res_pre["group_id"]).state == "ABORTED"
+        assert db.get(EvolutionCase, "case_r3").state == "CONFLICTED"
+        assert db.get(Mention, "fp_r3_a").personal_disposition == "undecided"
+        late_sig = db.scalar(select(EvolutionSignal).filter_by(source_ref=pre_rcpt))
+        assert late_sig is not None
+        db.delete(db.get(EvolutionCaseSignal, ("proj_air", "case_r3", late_sig.signal_id)))
+        db.delete(late_sig)
+        late_m = db.scalar(select(Mention).filter_by(receipt_id=pre_rcpt))
+        late_fb_id = late_m.item_id
+        db.delete(late_m)
+        db.delete(db.get(Feedback, late_fb_id))
+
+    # B2 + B3 (post-Git via real ask:chat-only correction API): original approver revoked
+    # AND ask:chat-only user submits an opposing correction on a DIFFERENT question after Git
+    # switched -> another maintainer reconciles, syncing the pending Mention, preserving
+    # original rejection attribution, and keeping the newly arrived conflict!
+    res_rec = submit_as(approver, "r3-post-reconcile")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("crash right after git commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zone, "_apply_files", boom)
+        assert (
+            run_claimed_job(engine, res_rec["commit_job_id"], settings=settings)
+            == "needs_reconcile"
+        )
+    with Session(engine) as db, db.begin():
+        db.get(IamRole, "r3_approver").permissions_json = json.dumps(["ask:chat"])
+    corr_post = client.post(
+        "/api/v1/chat/sessions/sess_r3_chat/corrections?project_id=proj_air",
+        json=dict(
+            message_id="msg_r3_2",
+            target_entity_ref=target_ref,
+            reason="退票处理补充意见",
+            expected_definition="新增冲突口径：含部分退票",
+        ),
+        headers=chatter,
+    )
+    assert corr_post.status_code == 200, corr_post.text
+    post_rcpt = response_data(corr_post)["receipt_id"]
+    with Session(engine) as db:
+        assert db.scalar(select(EvolutionSignal.signal_id).filter_by(source_ref=post_rcpt)) is None
+    rec = client.post(
+        ROOT + "/commit-groups/" + res_rec["group_id"] + "/reconcile", headers=reconciler
+    )
+    assert rec.status_code == 200, rec.text
+    with Session(engine) as db:
+        assert db.get(Group, res_rec["group_id"]).state == "COMMITTED"
+        assert db.get(Mention, "fp_r3_a").personal_disposition == "accepted"
+        assert db.get(Mention, "fp_r3_b").personal_disposition == "rejected"
+        rejs = list(db.scalars(select(EvolutionRejection).filter_by(case_id="case_r3")))
+        assert len(rejs) == 1 and rejs[0].rejected_by_user_id == "usr_r3_approver"
+        assert (
+            db.scalar(select(EvolutionSignal.signal_id).filter_by(source_ref=post_rcpt)) is not None
+        )
+        c = db.get(EvolutionCase, "case_r3")
+        assert c.state == "CONFLICTED" and c.conflict_flag is True
+
+    # B1: final HEAD drift right before DB commit cleanly transitions to NEEDS_RECONCILE
+    # without crashing on tuple unpacking.
+    extra = draft(client, "proj_air", 93)
+    res_b1 = batch(client, "proj_air", [decision(detail(client, extra))], key="r3-b1-head-drift")
+    orig_apply = zone._apply_committed_revision_to_db
+
+    def drift_head(*args, **kwargs):
+        orig_apply(*args, **kwargs)
+        _manual_repo(settings)._run_git(["commit", "--allow-empty", "-m", "external drift"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zone, "_apply_committed_revision_to_db", drift_head)
+        assert (
+            run_claimed_job(engine, res_b1["commit_job_id"], settings=settings) == "needs_reconcile"
+        )
+    with Session(engine) as db:
+        g = db.get(Group, res_b1["group_id"])
+        assert g.state == "NEEDS_RECONCILE" and g.error_code == "COMMIT_RECONCILE_MISMATCH"

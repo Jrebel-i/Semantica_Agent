@@ -482,7 +482,7 @@ it.each(samples)('withEntries 只替换场景并保留原对象 · %s',(_,doc)=>
 });
 
 it.each(['scenario','pending_metric','concept'])('shows delivery guidance for the changed kind %s',kind=>{
-  const detail={delivery:{effective:false},committed_sha:null,status:'pending_review',approved_by_username:null,
+  const detail={delivery:{effective:false,eligibility:'unknown' as const,evidence_only:false},committed_sha:null,status:'pending_review',approved_by_username:null,
     commit_status:null,impact_summary:{changed_keys:[{kind}]}};
   render(<ScenarioDelivery detail={detail} refresh={vi.fn()}/>);
   expect(!!screen.queryByText(/场景随所属本体发布，可检索和浏览/)).toBe(kind==='scenario');

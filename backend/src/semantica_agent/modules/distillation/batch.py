@@ -173,7 +173,9 @@ def _permissions(actor, pid, mode):
         require_permission(actor, "builds:manage", project_id=pid)
 
 
-def _classify(db, project, actor, payload, settings):
+def _classify(db, project, actor, payload, settings, *, cases_by_pid=None, reassigned_pids=()):
+    from .evolution import clustering
+
     buckets = {
         k: []
         for k in (
@@ -240,6 +242,8 @@ def _classify(db, project, actor, payload, settings):
         try:
             if key in held:
                 raise AppError.conflict("PROPOSAL_HELD_BY_COMMIT_GROUP", "提案已由提交组持有")
+            if key in reassigned_pids:
+                raise AppError.conflict("CASE_PROPOSAL_CHANGED", "事项已关联其他提案")
             p = proposals.get(key)
             if not p:
                 raise AppError.not_found("DISTILL_PROPOSAL_NOT_FOUND", "提案不存在")
@@ -261,6 +265,10 @@ def _classify(db, project, actor, payload, settings):
             if item.action == "reject":
                 if p.source == "b_zone_alignment" and not item.comment.strip():
                     raise AppError.invalid("REJECTION_REASON_REQUIRED", "请填写驳回理由")
+                if cases_by_pid is not None:
+                    clustering.check_decision(
+                        db, p, r, cases_by_pid.get(key, ()), actor.user.user_id, False
+                    )
                 standalone[key] = (p, r, item, [])
                 buckets["reject_items"].append(row)
                 continue
@@ -269,6 +277,10 @@ def _classify(db, project, actor, payload, settings):
             if payload.delivery_mode == "none":
                 raise AppError.invalid("DELIVERY_MODE_REQUIRED", "批准须选择交付方式")
             _permissions(actor, pid, payload.delivery_mode)
+            if cases_by_pid is not None:
+                clustering.check_decision(
+                    db, p, r, cases_by_pid.get(key, ()), actor.user.user_id, True
+                )
             files, impact = groups.validate(db, project, p, r, actor)
             if (
                 any(f["file_path"].endswith(".md") for f in files)
@@ -342,14 +354,58 @@ def _v2(request, pid, payload, preview):
         ]
     )
     request_id = get_request_id(request)
+    from .evolution import clustering
+
+    clustering.sync_before_review(state.engine, pid, actor)
     with create_session_factory(state.engine).begin() as db:
         prepare(db, pid, {i.proposal_id for i in payload.items if i.action == "approve"})
         actor = groups.zone.lock_revision_actor(db, pid, actor, "distill:manage")
         authorize_evolution_scope(db, project_id=pid, actor_user_id=uid, action="write")
         project = groups.zone._require_zone_c_project(db, pid, require_writable=True)
         now = _utc_now()
+        receipt_key = digest([pid, uid, payload.idempotency_key]) if not preview else ""
         if not preview:
             _permissions(actor, pid, mode)
+            # Check idempotency read-only before ensure_current/cases to prevent replay races.
+            prior_group = db.scalar(
+                select(groups.Group).filter_by(
+                    project_id=pid,
+                    requested_by_user_id=uid,
+                    idempotency_key=payload.idempotency_key,
+                )
+            )
+            if prior_group:
+                if prior_group.request_digest != signature:
+                    raise AppError.conflict("IDEMPOTENCY_CONFLICT", "幂等键已用于其他请求")
+                return reply(request, _receipt(prior_group, payload))
+            prior_recorded = db.scalar(
+                select(AuthAuditLog.reason_code).filter_by(
+                    action="distillation_batch_decided",
+                    project_id=pid,
+                    actor_user_id=uid,
+                    target_id=receipt_key,
+                )
+            )
+            if prior_recorded:
+                if prior_recorded != signature:
+                    raise AppError.conflict("IDEMPOTENCY_CONFLICT", "幂等键已用于其他请求")
+                return reply(request, _receipt(None, payload))
+        clustering.ensure_current(db, pid, actor)
+        if preview:
+            cases_by_pid, reassigned_pids = clustering.proposals_cases(
+                db,
+                pid,
+                {i.proposal_id for i in payload.items},
+                actor,
+                lock=False,
+                fail_on_reassigned=False,
+            )
+        else:
+            cases_by_pid = clustering.proposals_cases(
+                db, pid, {i.proposal_id for i in payload.items}, actor, lock=True
+            )
+            reassigned_pids = ()
+        if not preview:
             existing = db.scalar(
                 select(groups.Group)
                 .filter_by(
@@ -364,7 +420,6 @@ def _v2(request, pid, payload, preview):
                 if existing.request_digest != signature:
                     raise AppError.conflict("IDEMPOTENCY_CONFLICT", "幂等键已用于其他请求")
                 return reply(request, _receipt(existing, payload))
-            receipt_key = digest([pid, uid, payload.idempotency_key])
             recorded = db.scalar(
                 select(AuthAuditLog.reason_code).filter_by(
                     action="distillation_batch_decided",
@@ -409,7 +464,15 @@ def _v2(request, pid, payload, preview):
                 )
                 db.add(g)
                 db.flush()
-        buckets, plans, standalone = _classify(db, project, actor, payload, state.settings)
+        buckets, plans, standalone = _classify(
+            db,
+            project,
+            actor,
+            payload,
+            state.settings,
+            cases_by_pid=cases_by_pid,
+            reassigned_pids=reassigned_pids,
+        )
         snapshot = digest([signature, buckets])
         if preview:
             expiry = int(time.time()) + 300
@@ -436,9 +499,23 @@ def _v2(request, pid, payload, preview):
                 )
         if bool(g) != bool(plans and mode in ("approve_commit", "approve_publish")):
             raise AppError.conflict("INVALID_PREVIEW", "分组已变化，请重新预览")
-        held = [groups.hold(db, g, *args, request_id) for args in plans.values()]
+        held = [
+            groups.hold(db, g, *args, request_id, cases=cases_by_pid.get(args[0].proposal_id, ()))
+            for args in plans.values()
+        ]
         for p, r, item, files in standalone.values():
-            groups.hold(db, None, p, r, actor, item, files, None, request_id)
+            groups.hold(
+                db,
+                None,
+                p,
+                r,
+                actor,
+                item,
+                files,
+                None,
+                request_id,
+                cases=cases_by_pid.get(p.proposal_id, ()),
+            )
         for p, r, item, _ in standalone.values():
             if item.action == "approve":
                 review.approved_evidence.enqueue(db, p, r, now, delivery_mode=mode)

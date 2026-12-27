@@ -40,9 +40,9 @@ from semantica_agent.modules.projects import pg_scope
 from . import usecases as zone
 
 
-def reject_held(db, pid, proposal_id, actor):
+def reject_held(db, pid, proposal_id, actor, *, permission="knowledge:assets"):
     with pg_scope.authorize_commit_group_hold_check(
-        db, project_id=pid, actor_user_id=actor.user.user_id
+        db, project_id=pid, actor_user_id=actor.user.user_id, permission=permission
     ):
         held = db.scalar(
             select(Group.group_id)
@@ -102,9 +102,25 @@ def proof(member, files):
     )
 
 
-def hold(db, g, p, r, actor, item, files, fp, request_id):
+def hold(db, g, p, r, actor, item, files, fp, request_id, *, cases=()):
     now = _utc_now()
     comment = ("已确认项目知识读者可见。" if item.disclosure == "confirmed" else "") + item.comment
+    from semantica_agent.modules.distillation.evolution import clustering
+
+    if g is not None and item.action == "approve":
+        # Defer Mention.personal_disposition & EvolutionRejection writes until Git commit lands.
+        clustering.stage_group_approval(db, p, r, cases, actor.user.user_id, now)
+    else:
+        clustering.apply_decision(
+            db,
+            p,
+            r,
+            cases,
+            actor.user.user_id,
+            item.action == "approve",
+            item.comment.strip() if item.action == "reject" else comment,
+            now,
+        )
     if item.action == "reject":
         p.status = "rejected"
         p.rejected_revision = r.revision
@@ -308,6 +324,48 @@ def _lease(db, fence, g):
     return job
 
 
+def _lock_group_cases(db, pid, group_id, *, lock_mentions=False, sync_uid=None):
+    """Lock #70 Mentions (optional), sync pending Mentions, then lock #80 Cases before #95 Group."""
+    from semantica_agent.modules.distillation.evolution_models import EvolutionCase as Case
+
+    proposal_ids = select(Member.proposal_id).filter_by(project_id=pid, group_id=group_id)
+    if lock_mentions:
+        from sqlalchemy import func
+
+        from semantica_agent.modules.distillation.feedback import Feedback, Mention
+
+        source_ids = select(EvolutionRevisionSource.source_id).where(
+            EvolutionRevisionSource.project_id == pid,
+            EvolutionRevisionSource.proposal_id.in_(proposal_ids),
+        )
+        mention_key = func.coalesce(Mention.receipt_id, Mention.fingerprint)
+        list(
+            db.scalars(
+                select(Mention)
+                .where(
+                    Mention.item_id.in_(select(Feedback.item_id).filter_by(project_id=pid)),
+                    mention_key.in_(source_ids),
+                )
+                .order_by(Mention.fingerprint)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+    if sync_uid:
+        from semantica_agent.modules.distillation.evolution import clustering
+
+        clustering.sync_pending_mentions(db, pid, sync_uid)
+    return list(
+        db.scalars(
+            select(Case)
+            .where(Case.project_id == pid, Case.active_proposal_id.in_(proposal_ids))
+            .order_by(Case.case_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+
+
 def _locked(db, fence, actor, *, manual=False):
     pid = fence.project_id
     actor = zone.lock_revision_actor(db, pid, actor, "distill:manage")
@@ -315,6 +373,9 @@ def _locked(db, fence, actor, *, manual=False):
         db, project_id=pid, actor_user_id=actor.user.user_id, action="write"
     )
     project = zone._require_zone_c_project(db, pid, require_writable=True)
+    cases = _lock_group_cases(
+        db, pid, fence.group_id, lock_mentions=True, sync_uid=actor.user.user_id
+    )
     g = db.scalar(
         select(Group)
         .filter_by(project_id=pid, group_id=fence.group_id, commit_job_id=fence.job_id)
@@ -334,7 +395,7 @@ def _locked(db, fence, actor, *, manual=False):
         job = db.get(BackgroundJob, fence.job_id, with_for_update=True, populate_existing=True)
         if not job or job.project_id != pid or job.state not in ("failed", "needs_reconcile"):
             raise AppError.conflict("GROUP_NOT_RECOVERABLE", "提交任务仍在运行或状态已变化")
-    return project, g, members, proposals, actor
+    return project, g, members, proposals, actor, cases
 
 
 def _lock_members(db, g):
@@ -387,7 +448,18 @@ def _runs(db, g, *, lock=False):
     return {(r.proposal_id, r.revision): r for r in db.scalars(stmt)}
 
 
-def _verify(db, project, g, members, proposals, actor, *, allow_revoked_post_git=False):
+def _verify(
+    db,
+    project,
+    g,
+    members,
+    proposals,
+    actor,
+    *,
+    cases=(),
+    allow_revoked_post_git=False,
+    post_git=False,
+):
     require_permission(actor, "knowledge:assets", project_id=g.project_id)
     if g.delivery_mode == "approve_publish":
         require_permission(actor, "builds:manage", project_id=g.project_id)
@@ -460,6 +532,11 @@ def _verify(db, project, g, members, proposals, actor, *, allow_revoked_post_git
         else:
             try:
                 files, impact = validate(db, project, p, r, actor)
+                if not post_git:
+                    from semantica_agent.modules.distillation.evolution import clustering
+
+                    prop_cases = [c for c in cases if c.active_proposal_id == p.proposal_id]
+                    clustering.check_decision(db, p, r, prop_cases, actor.user.user_id, True)
             except AppError as exc:
                 if exc.code == "SOURCE_REVOKED":
                     raise AppError.conflict(
@@ -525,7 +602,7 @@ def _matches(repo, g, trailers, tree):
     )
 
 
-def _terminal(db, g, members, proposals, code, uncertain, *, offending_ids=None):
+def _terminal(db, g, members, proposals, code, uncertain, *, offending_ids=None, cases=()):
     g.state = "NEEDS_RECONCILE" if uncertain else "ABORTED"
     g.error_code = code
     g.updated_at = _utc_now()
@@ -556,10 +633,14 @@ def _terminal(db, g, members, proposals, code, uncertain, *, offending_ids=None)
                 p.approved_by_username = None
                 p.approved_at = None
                 p.commit_job_id = None
+    if not uncertain and cases:
+        from semantica_agent.modules.distillation.evolution import clustering
+
+        clustering.reopen_aborted_cases(db, cases, g.updated_at)
 
 
-def _stop(db, g, members, proposals, fence, code, uncertain, *, offending_ids=None):
-    _terminal(db, g, members, proposals, code, uncertain, offending_ids=offending_ids)
+def _stop(db, g, members, proposals, fence, code, uncertain, *, offending_ids=None, cases=()):
+    _terminal(db, g, members, proposals, code, uncertain, offending_ids=offending_ids, cases=cases)
     # run_claimed_job recognizes these two fenced terminal outcomes. Keep the
     # more specific validation reason on the group and all affected proposals.
     job = _lease(db, fence, g)
@@ -594,6 +675,7 @@ def finish_failed_group(
     with repo.project_lock() if repo else nullcontext(), factory.begin() as db:
         lock_project(db, pid)
         project = pg_scope.authorize_commit_cleanup(db, project_id=pid, job_id=jid, group_id=gid)
+        cases = _lock_group_cases(db, pid, gid)
         g = db.scalar(
             select(Group)
             .filter_by(project_id=pid, group_id=gid, commit_job_id=jid)
@@ -641,7 +723,7 @@ def finish_failed_group(
         elif job.state not in ("failed", "needs_reconcile") or job.attempt != attempt:
             return
         deadline = job.lease_until
-        _terminal(db, g, members, proposals, code, uncertain)
+        _terminal(db, g, members, proposals, code, uncertain, cases=cases)
         job.state = "needs_reconcile" if uncertain else "failed"
         job.lease_until = job.lease_token = None
         job.updated_at = g.updated_at
@@ -737,7 +819,8 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
     with base.project_lock(), factory() as db:
 
         def load(*, allow_revoked=False):
-            project, g, members, proposals, fresh = _locked(db, fence, actor, manual=manual)
+            project, g, members, proposals, fresh, cases = _locked(db, fence, actor, manual=manual)
+            post_git = allow_revoked or (base.get_head_sha() != project.git_head)
             try:
                 verified = _verify(
                     db,
@@ -746,7 +829,9 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
                     members,
                     proposals,
                     fresh,
+                    cases=cases,
                     allow_revoked_post_git=allow_revoked,
+                    post_git=post_git,
                 )
             except AppError as exc:
                 if manual:
@@ -766,12 +851,13 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
                     code,
                     _head_changed_or_unverified(base, project),
                     offending_ids=offenders,
+                    cases=cases,
                 )
-            return project, g, members, proposals, fresh, verified
+            return project, g, members, proposals, fresh, verified, cases
 
         head = base.get_head_sha()
         if manual:
-            project, g, members, proposals, fresh = _locked(db, fence, actor, manual=True)
+            project, g, members, proposals, fresh, cases = _locked(db, fence, actor, manual=True)
             baseline = {
                 p: f.yaml_content
                 for p, f in zone.load_baseline_file_records(db, g.project_id).items()
@@ -792,7 +878,7 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
                     or job.dedupe_key != "zone_c_commit:group:" + g.group_id
                 ):
                     raise AppError.conflict("GROUP_NOT_RECOVERABLE", "对账状态已变化")
-                _terminal(db, g, members, proposals, "COMMIT_NOT_APPLIED", False)
+                _terminal(db, g, members, proposals, "COMMIT_NOT_APPLIED", False, cases=cases)
                 job.state = "failed"
                 job.error_code = "COMMIT_NOT_APPLIED"
                 job.error_message = "Git 未切换，已释放提交组"
@@ -803,11 +889,19 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
             if not g.prepared_commit_oid or head != g.prepared_commit_oid:
                 raise AppError.conflict("COMMIT_RECONCILE_MISMATCH", "HEAD 与组提交意图不符")
             verified = _verify(
-                db, project, g, members, proposals, fresh, allow_revoked_post_git=True
+                db,
+                project,
+                g,
+                members,
+                proposals,
+                fresh,
+                cases=cases,
+                allow_revoked_post_git=True,
+                post_git=True,
             )
             parts, reviews, files, baseline, revoked_members = verified
         else:
-            project, g, members, proposals, fresh, verified = load()
+            project, g, members, proposals, fresh, verified, cases = load()
             parts, reviews, files, baseline, revoked_members = verified
             head = base.get_head_sha()
         if not base.has_verified_parent(project.git_head, g.base_c_commit, baseline) or (
@@ -815,20 +909,20 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
         ):
             if manual:
                 raise AppError.conflict("COMMIT_RECONCILE_MISMATCH", "父提交无法核验")
-            _stop(db, g, members, proposals, fence, "COMMIT_HEAD_UNKNOWN", True)
+            _stop(db, g, members, proposals, fence, "COMMIT_HEAD_UNKNOWN", True, cases=cases)
         trailers = _trailers(g, reviews)
         recovering = head != project.git_head
         if not recovering:
 
             def before_ref():
-                nonlocal project, g, members, proposals, fresh, parts
+                nonlocal project, g, members, proposals, fresh, parts, cases
                 g.state = "COMMITTING"
                 g.prepared_commit_oid = repo.attempted_commit_sha
                 g.updated_at = _utc_now()
                 _lease(db, fence, g)
                 db.commit()
                 db.expire_all()
-                project, g, members, proposals, fresh, rechecked = load()
+                project, g, members, proposals, fresh, rechecked, cases = load()
                 parts = rechecked[0]
                 if g.prepared_commit_oid != repo.attempted_commit_sha:
                     raise zone._lost_lease()
@@ -853,7 +947,7 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
         if not _matches(base, g, trailers, tree):
             if manual:
                 raise AppError.conflict("COMMIT_RECONCILE_MISMATCH", "Git 树与审批不符")
-            _stop(db, g, members, proposals, fence, "COMMIT_RECONCILE_MISMATCH", True)
+            _stop(db, g, members, proposals, fence, "COMMIT_RECONCILE_MISMATCH", True, cases=cases)
         runs = _runs(db, g)
         sha = g.prepared_commit_oid
         now = _utc_now()
@@ -902,6 +996,21 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
             )
             if p.proposal_id in revoked_members:
                 p.commit_error_code = "SOURCE_REVOKED"
+            else:
+                prop_cases = [c for c in cases if c.active_proposal_id == p.proposal_id]
+                if prop_cases:
+                    from semantica_agent.modules.distillation.evolution import clustering
+
+                    clustering.finalize_group_approval(
+                        db,
+                        p,
+                        r,
+                        prop_cases,
+                        fresh.user.user_id,
+                        m.approved_by_user_id,
+                        "未采纳本次建议",
+                        now,
+                    )
         g.state = "COMMITTED"
         g.error_code = "SOURCE_REVOKED" if revoked_members else None
         g.committed_sha = sha
@@ -928,8 +1037,8 @@ def execute_group(engine, settings, actor, fence, *, manual=False):
             if manual:
                 raise AppError.conflict("COMMIT_RECONCILE_MISMATCH", "HEAD 已变化")
             db.rollback()
-            _, g, members, proposals, _ = _locked(db, fence, actor)
-            _stop(db, g, members, proposals, fence, "COMMIT_RECONCILE_MISMATCH", True)
+            _, g, members, proposals, _, cases = _locked(db, fence, actor)
+            _stop(db, g, members, proposals, fence, "COMMIT_RECONCILE_MISMATCH", True, cases=cases)
         deadline = job.lease_until
         job.state = "succeeded"
         job.error_code = job.error_message = None

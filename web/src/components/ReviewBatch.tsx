@@ -77,7 +77,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign}:{
     const {signal}=controller.current=new AbortController();
     setPending(true);
     const response=await apiRequest<Result>('/api/v1/distillation/'+encodeURIComponent(projectId)+'/batch-decision',
-      {method:'POST',body:{items} satisfies components['schemas']['BatchRequest'],signal,onUnauthorized});
+      {method:'POST',body:{items,protocol_version:1} satisfies components['schemas']['BatchRequest'],signal,onUnauthorized});
     if(signal.aborted) return;
     setPending(false);
     setAction(null);

@@ -211,6 +211,8 @@ def _group_progress(session, pid, result, viewer, proposal_id, revision):
         result.waiting("handoff_required", "review_commit")
         return
     permissions = get_project_effective_permissions(viewer, pid)
+    if not {"admin:platform", "distill:manage", "knowledge:assets"}.intersection(permissions):
+        return
     permission = (
         "distill:manage"
         if {"distill:manage", "admin:platform"}.intersection(permissions)
@@ -263,7 +265,12 @@ def revision_delivery(
     if not event_id:
         _group_progress(session, pid, result, viewer, proposal_id, revision)
     permissions = get_project_effective_permissions(viewer, pid) if viewer else []
-    if result.group_id and result.state is None and viewer:
+    if (
+        result.group_id
+        and result.state is None
+        and viewer
+        and {"admin:platform", "distill:manage", "knowledge:assets"}.intersection(permissions)
+    ):
         with evolution_read_scope(
             session,
             project_id=pid,
@@ -311,7 +318,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         permission = (
             "distill:manage"
             if {"distill:manage", "admin:platform"}.intersection(perms)
-            else "knowledge:assets"
+            else ("knowledge:assets" if "knowledge:assets" in perms else "ask:chat")
         )
         blocks = _runtime_blocks(
             session,

@@ -66,27 +66,44 @@ def verified_inputs(
         for s in clustering.replace_anchors([], [], json.loads(rev.evidence_items_json))
     }
     rows = {}
+    cli_types = ("cli", "cli_clue", "cli_evolution_clue")
     for entry in sources:
         channel, key = entry["source_channel"], entry["source_id"]
         if not clustering.role_allowed(channel, entry["evidence_role"]):
             raise stale()
         if entry["signal_id"]:
             signal = db.get(clustering.Signal, entry["signal_id"], populate_existing=True)
-            if not signal or (
-                signal.project_id,
-                signal.channel,
-                signal.source_ref,
-                signal.evidence_role,
-            ) != (pid, channel, key, entry["evidence_role"]):
-                raise stale()
-            payload = json.loads(signal.payload_json)
-            if payload.get("consent_version") != entry["consent_version"]:
-                raise stale()
+            is_cli_signal = bool(
+                signal
+                and (signal.channel or "").lower() in cli_types
+                and channel.lower() in (*cli_types, "evolution_signal", "signal")
+                and key in (signal.source_ref, signal.signal_id)
+            )
             if (
-                channel not in PREFIXES
-                and str(payload.get("source_version")) != entry["source_version"]
+                not signal
+                or (
+                    not is_cli_signal
+                    and (
+                        signal.project_id,
+                        signal.channel,
+                        signal.source_ref,
+                        signal.evidence_role,
+                    )
+                    != (pid, channel, key, entry["evidence_role"])
+                )
+                or signal.project_id != pid
+                or signal.evidence_role != entry["evidence_role"]
             ):
                 raise stale()
+            payload = json.loads(signal.payload_json or "{}")
+            if not is_cli_signal:
+                if payload.get("consent_version") != entry["consent_version"]:
+                    raise stale()
+                if (
+                    channel not in PREFIXES
+                    and str(payload.get("source_version")) != entry["source_version"]
+                ):
+                    raise stale()
         if channel in PREFIXES:
             feedback = db.scalar(
                 select(Feedback)

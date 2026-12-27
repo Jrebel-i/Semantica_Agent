@@ -41,6 +41,7 @@ function makeMultifileDetail(opts: {
   return {
     synthesis_blocked: false,
     alignment_generated: false,
+    semantic_diff_status: 'empty',
     proposal_id: 'prop_air_multi',
     project_id: 'proj_air',
     source: 'conversation',
@@ -248,6 +249,8 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       revision_id: 'drev_1',
       proposal_id: baseRev1.proposal_id,
       project_id: baseRev1.project_id,
+      source: baseRev1.source,
+      semantic_diff_status: 'empty',
       revision: 1,
       manifest_sha256: baseRev1.manifest_sha256,
       manifest_version: 'v1',
