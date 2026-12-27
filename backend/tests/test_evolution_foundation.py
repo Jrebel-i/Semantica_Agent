@@ -39,7 +39,7 @@ TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_da
 
 
 def test_evolution_head_and_replay(kb):
-    assert get_expected_migration_head() == "0069_evolution_governance_ext"
+    assert get_expected_migration_head() == "0070_mcp_knowledge_contributions"
     # Replay only the original 0065/0066 pair for the schema equality checks below.
     url = kb[1].database_url
     cfg = build_alembic_config(url)

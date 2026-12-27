@@ -86,7 +86,7 @@ def test_governance_rls(evolution_pg, project, pg):
     other = pid + "_other"
     data(client.post(BASE, json=dict(PAYLOAD, id=other)))
     with admin.connect() as db:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")).startswith("0069")
+        assert db.scalar(text("SELECT version_num FROM alembic_version")).startswith("0070")
     policy = root + "/governance/policy"
     data(client.put(policy, json={"daily_llm_call_budget": 12}))
     now = datetime.now(UTC)

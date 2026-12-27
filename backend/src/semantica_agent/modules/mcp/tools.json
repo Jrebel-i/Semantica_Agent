@@ -332,5 +332,213 @@
         }
       }
     }
+  },
+  {
+    "name": "submit_knowledge_correction",
+    "description": "提交对当前检索所返回的已发布概念或指标的结构化纠错建议。调用前须向用户展示脱敏后的纠错目标、原因和期望定义并取得明确确认。建议须经人工审校，不会立即修改知识或授予取数资格。成功登记后当前会话可以继续使用，已有查询计划可能需要重新校验。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_entity_ref",
+        "reason",
+        "expected_definition"
+      ],
+      "properties": {
+        "target_entity_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^(concept|metric):[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
+          "description": "本次知识检索实际返回的稳定资产标识。"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "当前已发布定义存在的问题及其业务影响。"
+        },
+        "expected_definition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "用户期望的业务定义、公式或规则。仅作为待核实主张。"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "domain_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "scope_context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "业务适用范围、统计对象、排除条件等。"
+        },
+        "effective_from": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "effective_to": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "candidate_b_tables": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 160,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){2}$"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "submit_knowledge_supplement",
+    "description": "主动提交新业务术语、规则、指标口径或物理映射建议。请先检索相关知识，确认建议内容并取得用户明确同意。允许检索无匹配结果。所有建议均为待核实来源，必须经过人工审校，不会立即生效。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "concept_name",
+        "contribution_kind",
+        "reason",
+        "expected_definition"
+      ],
+      "properties": {
+        "concept_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "希望补充的术语、业务规则或指标名称。"
+        },
+        "contribution_kind": {
+          "type": "string",
+          "enum": [
+            "concept",
+            "business_rule",
+            "metric",
+            "mapping"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "补充该知识的业务背景和必要性。"
+        },
+        "expected_definition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "建议新增的业务定义、公式、规则或映射说明。"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "domain_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "scope_context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "effective_from": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "effective_to": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "candidate_b_tables": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 160,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){2}$"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "contribution_kind": {
+                "const": "mapping"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "candidate_b_tables"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "get_feedback_status",
+    "description": "只读查询本人在当前项目通过 MCP 提交的反馈进度。可按个人回执编号查询单条，按事项编号查询本人相关回执，或列出最近提交。无需先执行知识检索。不会返回其他用户的意见、内部调查内容或管理审校信息。",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "receipt_id": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{32}|[0-9a-f]{64})$"
+        },
+        "item_id": {
+          "type": "string",
+          "pattern": "^(COR|GAP)-[0-9a-f]{32}$"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 10
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "receipt_id",
+              "item_id"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "receipt_id",
+              "limit"
+            ]
+          }
+        }
+      ]
+    }
   }
 ]

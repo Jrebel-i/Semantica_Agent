@@ -97,9 +97,12 @@ describe('project MCP onboarding', () => {
   it.each(['','file:///tmp','https://user:secret@example.org','https://example.org/?token=x',"https://host'bad"])('rejects unsafe origins %j', value => {
     expect(() => buildMcpTemplates('dw',value,'warehouse')).toThrow();
   });
-  it.each(['empty','hit','no type','wrong tools','duplicate','wrong project','missing project','wrong type','malformed','bad version','tool error'])('runs the local session check against a loopback server — %s', async scenario => {
+  it.each(['empty','hit','ext11','ext13','unknown ext','no type','wrong tools','duplicate','wrong project','missing project','wrong type','malformed','bad version','tool error'])('runs the local session check against a loopback server — %s', async scenario => {
     const names = ['search_knowledge','read_knowledge_doc','describe_tables','lookup_dim_values','trace_lineage',
       'sample_table_data','request_clarification','validate_sql','execute_query','report_knowledge_gap'];
+    if (scenario === 'ext11') names.push('get_feedback_status');
+    if (scenario === 'ext13') names.push('get_feedback_status','submit_knowledge_correction','submit_knowledge_supplement');
+    if (scenario === 'unknown ext') names.push('get_feedback_status','submit_knowledge_correction');
     if (scenario === 'wrong tools') names[0] = 'not_search';
     if (scenario === 'duplicate') names.push(names[0]);
     const token = crypto.randomUUID();
@@ -141,15 +144,19 @@ describe('project MCP onboarding', () => {
       for (const stream of [child.stdout,child.stderr]) stream.on('data',chunk => { output += chunk; });
       child.stdin.end(script);
       const [exit] = await once(child,'close');
-      const success = ['empty','hit'].includes(scenario);
+      const success = ['empty','hit','ext11','ext13'].includes(scenario);
       expect(exit).toBe(success ? 0 : 1);
       expect(output).not.toContain(token);
       expect(output).not.toContain(sid);
-      if (success) expect(output).toContain(scenario === 'hit' ? '首搜有结果' : '首搜无结果');
+      if (success) {
+        expect(output).toContain(scenario === 'hit' ? '首搜有结果' : '首搜无结果');
+        if (scenario === 'ext11') expect(output).toContain('已发现 11 项工具');
+        if (scenario === 'ext13') expect(output).toContain('已发现 13 项工具');
+      }
       else expect(output).not.toMatch(/连接成功|首搜有结果/);
       if (scenario === 'bad version') expect(calls).toEqual(['initialize']);
       else expect(calls).toEqual(['initialize','notifications/initialized','tools/list',
-        ...(['wrong tools','duplicate'].includes(scenario) ? [] : ['tools/call']),'DELETE']);
+        ...(['wrong tools','duplicate','unknown ext'].includes(scenario) ? [] : ['tools/call']),'DELETE']);
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));

@@ -4416,6 +4416,11 @@ export interface components {
          */
         CreateServiceAccountInput: {
             /**
+             * Allow Knowledge Contributions
+             * @default false
+             */
+            allow_knowledge_contributions: boolean;
+            /**
              * Expires Days
              * @default 90
              */
@@ -5912,11 +5917,19 @@ export interface components {
              * @default 1
              */
             content_version: number;
+            /** Contribution Kind */
+            contribution_kind?: string | null;
             /**
              * Created At
              * Format: date-time
              */
             created_at: string;
+            /** Domain Key */
+            domain_key?: string | null;
+            /** Effective From */
+            effective_from?: string | null;
+            /** Effective To */
+            effective_to?: string | null;
             /** Elapsed Ms */
             elapsed_ms: number;
             /** Error Code */
@@ -5945,8 +5958,17 @@ export interface components {
             release_id: string;
             /** Remaining */
             remaining: string[];
+            /**
+             * Requires Manual Review
+             * @default false
+             */
+            requires_manual_review: boolean;
             /** Rounds */
             rounds: number;
+            /** Scope */
+            scope?: string | {
+                [key: string]: string;
+            } | null;
             /** Searched Scope */
             searched_scope: string[];
             /**
@@ -7488,6 +7510,11 @@ export interface components {
         /** PolicyData */
         PolicyData: {
             /**
+             * Allow Mcp Knowledge Contributions
+             * @default false
+             */
+            allow_mcp_knowledge_contributions: boolean;
+            /**
              * Approval Mode
              * @default manual_all
              * @enum {string}
@@ -7527,6 +7554,11 @@ export interface components {
         };
         /** PolicyInput */
         PolicyInput: {
+            /**
+             * Allow Mcp Knowledge Contributions
+             * @default false
+             */
+            allow_mcp_knowledge_contributions: boolean;
             /**
              * Approval Mode
              * @default manual_all
@@ -9013,6 +9045,8 @@ export interface components {
          * @description Non-secret persisted view of an issued MCP Service Account.
          */
         ServiceAccountItem: {
+            /** Allow Knowledge Contributions */
+            allow_knowledge_contributions: boolean;
             /** Client Id */
             client_id: string;
             /** Created At Utc */
@@ -10233,6 +10267,11 @@ export interface components {
          * @description Verified caller identity and effective bounded scope returned to S08 MCP handlers.
          */
         VerifiedMcpServiceAccount: {
+            /**
+             * Allow Knowledge Contributions
+             * @default false
+             */
+            allow_knowledge_contributions: boolean;
             /** Client Id */
             client_id: string;
             /** Effective Permissions */
@@ -10300,6 +10339,11 @@ export interface components {
         VerifyServiceAccountInput: {
             /** Project Id */
             project_id: string;
+            /**
+             * Require Knowledge Contributions
+             * @default false
+             */
+            require_knowledge_contributions: boolean;
             /** Required Permission */
             required_permission?: string | null;
             /** Required Scope */

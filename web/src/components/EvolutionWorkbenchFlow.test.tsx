@@ -277,6 +277,36 @@ it('切项后返回队列恢复当前触发行焦点，隐藏面板不处理快�
   expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('未保存');
 });
 
+it('仅逐条核验需要个人核验的主动补充，排除传统缺口与明确免核验的纠错',async()=>{
+  resize(1366);
+  const revision_sources=[
+    {source_channel:'gaps',source_kind:'mcp_supplement',source_id:'supp',requires_personal_verification:true},
+    {source_channel:'gaps',source_kind:'mcp_gap',source_id:'gap'},
+    {source_channel:'correction',source_id:'skip',requires_personal_verification:false},
+  ];
+  const writes:unknown[]=[];
+  const item={channel:'gaps',item_id:'supp',source_kind:'mcp_supplement',question:'建议补充订单定义',proposal_id:'a',status:'open',expert_hint:''};
+  const detail={...proposal(),source:'gaps',semantic_diff_status:undefined,revision_sources};
+  vi.stubGlobal('fetch',vi.fn(async(url:string,init:RequestInit)=>{
+    if(url.includes('/gaps/items?')) return ok({items:[item],total:1});
+    if(url.endsWith('/gaps/items/supp')) return ok(item);
+    if(url.endsWith('/items/a')) return ok(detail);
+    if(url.endsWith('/items/a/draft')){writes.push(JSON.parse(String(init.body)));return ok({...detail,current_revision:2});}
+    return ok(null);
+  }));
+  render(<DistillationReviewPanel project={project} subView="gaps"/>);
+  fireEvent.click(await screen.findByText(item.question));
+  fireEvent.click(await screen.findByText('查看候选定义与修订'));
+  const choice=await screen.findByLabelText(/主动补充 supp/);
+  expect(screen.queryByLabelText(/gap|skip/)).toBeNull();
+  fireEvent.change(choice,{target:{value:'partially_accepted'}});
+  click('提交全部个人核验');
+  await screen.findByText(/已保存 rev 2/);
+  expect(writes).toEqual([expect.objectContaining({resolution_ops:[
+    {op:'verify_correction',source_refs:['supp'],conclusion:'partially_accepted'},
+  ]})]);
+});
+
 it.each([false,true])('同立场多人、相反立场按冻结信号一次核验，全部驳回=%s',async reject=>{
   resize(1366);
   const a=row('a','c');

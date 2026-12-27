@@ -1,5 +1,5 @@
 import { EvolutionInboxQueue, rowKey, type QueueFilter } from './EvolutionInboxQueue';
-import { ClaimGroupsBar } from './ClaimGroupsBar';
+import { ClaimGroupsBar, isVerifiableSource } from './ClaimGroupsBar';
 import { LayeredCandidateReader, fileKey, requiresFileReview, filesConfirmed } from './LayeredCandidateReader';
 import { DeliveryV2Badge } from './DeliveryV2Badge';
 import { TargetedFieldEditor, targetedFiles, type FieldDraft } from './TargetedFieldEditor';
@@ -860,7 +860,7 @@ function ProposalReviewPanel({
   const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
 
   const layered=!!scopedDetail && requiresFileReview(scopedDetail);
-  const showSemantics=!!inbox || !!scopedDetail?.semantic_diff_status || !!scopedDetail?.revision_sources?.some(s=>s.source_channel==='correction');
+  const showSemantics=!!inbox || !!scopedDetail?.semantic_diff_status || !!scopedDetail?.revision_sources?.some(isVerifiableSource);
   const row=currentRow ?? inbox?.items.find(item=>selectedId && item.proposal_id===selectedId);
   useLayoutEffect(() => { activeRow.current = row; }, [row]);
   const selectedCase=!!row?.case_id && !row.proposal_id;
@@ -1558,7 +1558,7 @@ function ProposalReviewPanel({
               staleDraft={staleSide}
               restoreStale={()=>{
                 if(!staleSide) return;
-                const valid=new Set(scopedDetail?.revision_sources?.filter(s=>s.source_channel==='correction' && s.source_id).map(s=>String(s.source_id)) ?? []);
+                const valid=new Set(scopedDetail?.revision_sources?.filter(s=>isVerifiableSource(s) && s.source_id).map(s=>String(s.source_id)) ?? []);
                 const conclusions=Object.fromEntries(Object.entries(staleSide.conclusions).filter(([id])=>valid.has(id)));
                 saveSide(sideScope,sideVersion,{...staleSide,conclusions});
               }}

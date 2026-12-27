@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import unicodedata
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Literal
 from uuid import uuid4
 
@@ -29,6 +30,68 @@ Channel = Literal["correction", "gaps", "conversation", "coldstart"]
 PREFIXES = {"correction": "COR-", "gaps": "GAP-", "conversation": "CHAT-", "coldstart": "SQL-"}
 KIND = "feedback.draft"
 ERROR_STATUSES = {"SOURCE_UNAVAILABLE", "BUDGET_EXHAUSTED"}
+
+
+MANUAL_MCP_SOURCES = ("mcp_correction", "mcp_supplement")
+
+
+@dataclass(frozen=True)
+class FeedbackClaimContext:
+    source_kind: str = ""
+    contribution_kind: str | None = None
+    domain_key: str | None = None
+    scope: str | dict[str, str] | None = None
+    effective_from: str | None = None
+    effective_to: str | None = None
+
+    def checked_fields(self):
+        if self.source_kind not in ("", "web_correction", "mcp_gap", *MANUAL_MCP_SOURCES):
+            raise invalid()
+        if self.contribution_kind not in (None, "concept", "business_rule", "metric", "mapping"):
+            raise invalid()
+        fields = {}
+        if self.domain_key:
+            fields["domain_key"] = checked(self.domain_key, 128)
+        if self.scope:
+            fields["scope"] = (
+                checked(self.scope, 256)
+                if isinstance(self.scope, str)
+                else {checked(str(k), 64): checked(str(v), 256) for k, v in self.scope.items()}
+            )
+        for key, value in (
+            ("effective_from", self.effective_from),
+            ("effective_to", self.effective_to),
+        ):
+            if value in (None, ""):
+                continue
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    raise invalid()
+            except (TypeError, ValueError) as exc:
+                raise invalid() from exc
+            fields[key] = value
+        if self.effective_from and self.effective_to and self.effective_from > self.effective_to:
+            raise invalid()
+        return fields
+
+
+def requires_manual_review(channel, details):
+    return bool(
+        channel == "correction"
+        or details.get("requires_manual_review")
+        or details.get("source_kind") in MANUAL_MCP_SOURCES
+        or details.get("expected_definition")
+    )
+
+
+def _comparable_details(channel, details):
+    comparable = dict(details)
+    comparable["requires_manual_review"] = requires_manual_review(channel, details)
+    if channel == "gaps" and comparable.get("source_kind") in ("", "mcp_gap", None):
+        comparable.pop("source_kind", None)
+    elif channel == "correction" and comparable.get("source_kind") in ("", "web_correction", None):
+        comparable.pop("source_kind", None)
+    return comparable
 
 
 class Feedback(Base):
@@ -125,6 +188,12 @@ class FeedbackItem(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     budget: FeedbackBudget | None = None
     source_kind: str = ""
+    contribution_kind: str | None = None
+    domain_key: str | None = None
+    scope: str | dict[str, str] | None = None
+    effective_from: str | None = None
+    effective_to: str | None = None
+    requires_manual_review: bool = False
     source_refs: list[str] = Field(default_factory=list)
     item_id: str
     channel: Channel
@@ -344,6 +413,9 @@ def register(
     scope_context=None,
     effective_from=None,
     effective_to=None,
+    source_kind: str = "",
+    contribution_kind: str | None = None,
+    validate_all_tables: bool = False,
 ):
     pid = project.project_id
     build = db.scalar(
@@ -355,39 +427,52 @@ def register(
         raise invalid()
     if len(missing) > 12 or len(tables) > 12:
         raise invalid()
+    target_ref = checked(target, 160, identifier="ref") if target else ""
+    if question is None:
+        if source_kind != "mcp_correction" or not target_ref:
+            raise invalid()
+        checked_question = f"纠正知识定义:{target_ref}"
+    else:
+        checked_question = checked(question, multiline=True)
     fields = dict(
-        question=checked(question, multiline=True),
-        target_entity_ref=checked(target, 160, identifier="ref") if target else "",
+        question=checked_question,
+        target_entity_ref=target_ref,
         reason=checked(reason, 400, multiline=True) if reason else "",
         expected_definition=checked(expected, multiline=True) if expected else "",
         missing_concepts=sorted({checked(term, 120) for term in missing}),
         searched_scope=[checked(value) for value in searched],
         candidate_b_tables=sorted({checked(table, 160, identifier="fqn") for table in tables}),
     )
-    if domain_key:
-        fields["domain_key"] = checked(domain_key, 128)
-    if scope_context:
-        fields["scope"] = (
-            checked(scope_context, 256)
-            if isinstance(scope_context, str)
-            else {checked(str(k), 64): checked(str(v), 256) for k, v in scope_context.items()}
-        )
-    if effective_from:
-        fields["effective_from"] = checked(effective_from, 32)
-    if effective_to:
-        fields["effective_to"] = checked(effective_to, 32)
+    claim = FeedbackClaimContext(
+        source_kind, contribution_kind, domain_key, scope_context, effective_from, effective_to
+    )
+    fields.update(claim.checked_fields())
+    if source_kind in ("mcp_correction", "web_correction") and channel != "correction":
+        raise invalid()
+    if source_kind in ("mcp_supplement", "mcp_gap") and channel != "gaps":
+        raise invalid()
+    if source_kind == "mcp_supplement" and contribution_kind is None:
+        raise invalid()
+    if contribution_kind is not None and source_kind != "mcp_supplement":
+        raise invalid()
+    if contribution_kind == "mapping" and (project.project_type == "knowledge_only" or not tables):
+        raise invalid()
+    if source_kind in MANUAL_MCP_SOURCES:
+        validate_all_tables = True
     if tables:
         from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 
-        long_names = {
-            name for name in fields["candidate_b_tables"] if re.search(r"[a-zA-Z0-9_]{32,}", name)
+        names = {
+            name
+            for name in fields["candidate_b_tables"]
+            if validate_all_tables or re.search(r"[a-zA-Z0-9_]{32,}", name)
         }
-        if long_names and long_names != set(
+        if names and names != set(
             db.scalars(
                 select(ZoneBTableSnapshot.table_fqn).where(
                     ZoneBTableSnapshot.project_id == pid,
                     ZoneBTableSnapshot.batch_id == build.b_version,
-                    ZoneBTableSnapshot.table_fqn.in_(long_names),
+                    ZoneBTableSnapshot.table_fqn.in_(names),
                 )
             )
         ):
@@ -406,20 +491,44 @@ def register(
 
     scope = group_key(fields)
     raw_question = (
-        unicodedata.normalize("NFKC", original_question or question)
+        unicodedata.normalize(
+            "NFKC",
+            original_question
+            if original_question is not None
+            else (question if question is not None else checked_question),
+        )
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .strip()
     )
     if not scope_version and raw_question != fields["question"]:
         scope_version = digest("redacted_question", raw_question)
+    if source_kind in MANUAL_MCP_SOURCES:
+        claim_scope = digest(
+            "mcp_feedback_v1",
+            source_kind,
+            contribution_kind or "",
+            fields.get("domain_key", ""),
+            fields.get("scope", ""),
+            fields.get("effective_from", ""),
+            fields.get("effective_to", ""),
+        )
+        scope_version = digest(scope_version, claim_scope) if scope_version else claim_scope
     if channel == "conversation" and ref.startswith("cli_clue:"):
         scope_version = ref
     if scope_version:
         scope = digest(scope, scope_version)
+    # Legacy Web/gap fingerprints predate the source labels and derived review flag.
+    labels = {}
+    if source_kind:
+        labels["source_kind"] = source_kind
+    if contribution_kind:
+        labels["contribution_kind"] = contribution_kind
+    if source_kind in MANUAL_MCP_SOURCES:
+        fields.update(labels)
     fingerprint = digest(scope, uid, ref, fields)
     mention = db.get(Mention, fingerprint)
-    if not mention and channel in {"correction", "gaps"}:
+    if not mention and channel in {"correction", "gaps"} and source_kind not in MANUAL_MCP_SOURCES:
         # Reconstruct only the old digest. Never save the raw contacts on new mentions.
         def original(value):
             return unicodedata.normalize("NFKC", value).strip()
@@ -450,6 +559,8 @@ def register(
             receipt_id=mention.receipt_id,
             auto_draft_triggered=False,
         )
+    fields.update(labels)
+    fields["requires_manual_review"] = requires_manual_review(channel, fields)
     from semantica_agent.modules.jobs.models import BackgroundJob
 
     from .evolution import clustering
@@ -503,6 +614,11 @@ def register(
     else:
         row.trigger_count += 1
         updated = dict(row.details)
+        for key, value in labels.items():
+            updated.setdefault(key, value)
+        updated["requires_manual_review"] = (
+            requires_manual_review(channel, updated) or fields["requires_manual_review"]
+        )
         for key in ("searched_scope", "candidate_b_tables"):
             updated[key] = sorted(set(updated[key] + fields[key]))
         reasons = feedback_reasons(db, row)
@@ -517,7 +633,7 @@ def register(
             for k in ("alternatives", "candidate_b_tables", "searched_scope", "reasons")
         ):
             raise invalid()
-        changed = updated != row.details
+        changed = _comparable_details(channel, updated) != _comparable_details(channel, row.details)
         if changed:
             row.content_version += 1
         if changed and row.status != "open":
@@ -597,6 +713,7 @@ def register(
 
 def item(row, *, detail=True):
     details = redact_contacts(row.details)
+    details["requires_manual_review"] = requires_manual_review(row.channel, details)
     if "reasons" not in details:
         details["reasons"] = feedback_reasons(object_session(row), row)
     evidence = {}

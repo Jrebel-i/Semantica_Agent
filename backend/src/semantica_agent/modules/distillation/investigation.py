@@ -731,6 +731,12 @@ def investigate(
     job_lease=None,
     is_p0=False,
     require_management=False,
+    source_kind="",
+    contribution_kind=None,
+    domain_key=None,
+    scope_context=None,
+    effective_from=None,
+    effective_to=None,
 ):
     """Run serial, deduplicated reads against one verified publication for one attempt."""
     budget = _Budget(monotonic())
@@ -805,8 +811,21 @@ def investigate(
             sources=[],
             tables=(tables or []) if "B" in zones else [],
         )
+        context = dict(
+            source_kind=source_kind,
+            contribution_kind=contribution_kind,
+            domain_key=domain_key,
+            scope_context=scope_context,
+            effective_from=effective_from,
+            effective_to=effective_to,
+        )
+        data.update({k: v for k, v in context.items() if v})
         _check_data(data, config.key)
-        queue = [(zone, term, 0) for zone in zones]
+        skip_physical_supplement = (
+            source_kind == "mcp_supplement" and contribution_kind != "mapping" and not tables
+        )
+        initial_zones = tuple(z for z in zones if not (z == "B" and skip_physical_supplement))
+        queue = [(zone, term, 0) for zone in initial_zones]
         if "B" in zones:
             queue.extend(("B", table, 0) for table in tables or [])
         queue.extend(("A", q, 0) for q in missing or [])
@@ -1142,6 +1161,30 @@ def _review(
         if len({m["business_domain"] for m in cited_mentions}) == 1:
             mentions = cited_mentions
     domain = mentions[0]["business_domain"] if mentions else None
+    for key, label in (
+        ("domain_key", "建议业务域"),
+        ("scope_context", "适用范围"),
+        ("effective_from", "生效日期"),
+        ("effective_to", "失效日期"),
+    ):
+        if data.get(key):
+            pending.append(f"待核实{label}：{data[key]}")
+
+    def unassigned():
+        blocker = "unassigned: 待维护者确认业务域归属与本体"
+        proposal = CreateProposalRequest(
+            source=source,
+            title=f"待归属：{term}"[:256],
+            summary=definition,
+            evidence_items=anchors,
+            evidence_refs=[source_id],
+            pending_items=[
+                PendingVerificationItemInput(description=text[:512]) for text in [blocker, *pending]
+            ],
+            conflicts=conflicts,
+        )
+        return finish("UNRESOLVED", proposal, [blocker])
+
     with database_session(engine) as db:
         project = db.get(Project, project_id)
         baseline = load_baseline_file_records(db, project_id)
@@ -1153,6 +1196,8 @@ def _review(
             assignments_for_actor(db, project_id, user_id) if scope.get("base_c_commit") else []
         )
         if assignments is None and not symbol:
+            if data.get("source_kind") == "mcp_supplement":
+                return unassigned()
             return finish("UNRESOLVED", remaining=["blocked: 待维护者确认业务域归属"])
         resolver = TargetResolution(docs, assignments or ())
         mention_attrs = dict(mentions[0]) if mentions else {}
@@ -1168,10 +1213,15 @@ def _review(
                 mention_attrs.pop("business_domain", None)
                 mention_attrs.pop("domain", None)
                 resolved_domain = None
+        for key in ("effective_from", "effective_to", "scope_context"):
+            if data.get(key):
+                mention_attrs.setdefault(
+                    "applicable_scope" if key == "scope_context" else key, data[key]
+                )
         resolved = resolver.resolve(
             ref=symbol["ref"] if symbol else None,
             name=term,
-            domain_key=resolved_domain,
+            domain_key=resolved_domain or data.get("domain_key"),
             **mention_attrs,
         )
     if (
@@ -1182,6 +1232,8 @@ def _review(
     ):
         pending.append("业务身份待核对：" + ", ".join(resolved.conflict_fields))
     elif stale or resolved.disposition in ("blocked", "conflicted", "ambiguous"):
+        if not stale and not symbol and data.get("source_kind") == "mcp_supplement":
+            return unassigned()
         return finish(
             "UNRESOLVED", remaining=["blocked: " + ("发布基线已变化" if stale else resolved.reason)]
         )
@@ -1190,13 +1242,18 @@ def _review(
         if not symbol:
             symbol = next((i for i in items if i["zone"] == "C" and i["ref"] == ref), None)
         if not symbol or not ref.startswith(("metric:", "concept:")):
+            if not symbol and data.get("source_kind") == "mcp_supplement":
+                return unassigned()
             return finish("UNRESOLVED", remaining=["blocked: 请先核对候选引用 " + ref])
         changes = [_edit(docs, resolver.assets[ref], symbol, definition)]
-    elif resolved.file_path or (
-        domain
-        and not resolver.ontologies
-        and grounded
-        and mentions[0].get("mention_role") == "primary_def"
+    elif mentions and (
+        resolved.file_path
+        or (
+            domain
+            and not resolver.ontologies
+            and grounded
+            and mentions[0].get("mention_role") == "primary_def"
+        )
     ):
         # An explicit primary domain in a cited source can seed the first real ontology.
         stem = resolver.ontologies.get(resolved.file_path) or _domain(domain)
@@ -1219,25 +1276,21 @@ def _review(
             )
         ]
     else:
-        return finish(
-            "UNRESOLVED",
-            CreateProposalRequest(
-                source=source,
-                title=f"待归属：{term}"[:256],
-                summary=definition,
-                evidence_items=anchors,
-                evidence_refs=[source_id],
-                pending_items=[
-                    PendingVerificationItemInput(description="unassigned: 请选择业务域和本体")
-                ],
-                conflicts=conflicts,
-            ),
-            ["unassigned: 请选择业务域和本体"],
-        )
+        return unassigned()
+    skip_physical_supplement = (
+        data.get("source_kind") == "mcp_supplement"
+        and data.get("contribution_kind") != "mapping"
+        and not data["tables"]
+    )
     if (
         "B" in data["zones"]
         and ref.startswith("concept:")
-        and (answer.get("mapping") or data["tables"] or source == "gaps")
+        and (
+            answer.get("mapping")
+            or data["tables"]
+            or (source == "gaps" and not skip_physical_supplement)
+            or data.get("contribution_kind") == "mapping"
+        )
     ):
         mapping = _mapping(stem, concept, items, answer.get("mapping")) if not symbol else None
         if mapping:

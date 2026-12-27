@@ -19,6 +19,7 @@ from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.dependencies import require_actor
 
+from . import feedback_receipts
 from .feedback import (
     Channel,
     Correction,
@@ -144,120 +145,21 @@ class PersonalCorrectionsData(BaseModel):
 
 
 def _personal_receipt(db, mention, row):
-    from semantica_agent.modules.builds.delivery import revision_delivery
-    from semantica_agent.modules.builds.models import CurrentRelease, Rollback
-    from semantica_agent.modules.iam.usecases import _as_utc
-
-    from .models import DistillationProposal
-
-    adoption = mention.personal_disposition or "undecided"
-    release = mention.adopted_release_id
-    pid = row.project_id
-    proposal_id = (
-        mention.fields.get("approved_proposal_id")
-        or mention.fields.get("reviewed_proposal_id")
-        or row.details.get("proposal_id")
+    receipt = feedback_receipts.compute_personal_receipt(db, mention, row)
+    # Web preserves its historical lazy snapshot. MCP never calls this write path.
+    feedback_receipts.snapshot_adopted_release(
+        db,
+        mention,
+        receipt["adopted_release_id"],
+        adoption=receipt["adoption"],
+        approved_revision=mention.fields.get(
+            "approved_revision", mention.fields.get("reviewed_revision")
+        ),
     )
-    approved_revision = mention.fields.get(
-        "approved_revision", mention.fields.get("reviewed_revision")
-    )
-    proposal = db.get(DistillationProposal, proposal_id) if proposal_id else None
-    if proposal and proposal.project_id != pid:
-        raise missing()
-    status = "in_review" if proposal else "submitted"
-    if adoption in ("unrelated", "rejected"):
-        status = "not_adopted"
-        release = None
-    elif adoption in ("accepted", "partially_accepted"):
-        if (
-            proposal
-            and proposal.approved_revision == approved_revision
-            and proposal.approved_revision
-        ):
-            commit_sha = proposal.committed_sha
-            if proposal.commit_status == "evidence_only":
-                from .models import DistillationRevision
-
-                commit_sha = db.scalar(
-                    select(DistillationRevision.base_c_commit).filter_by(
-                        project_id=pid,
-                        proposal_id=proposal.proposal_id,
-                        revision=proposal.approved_revision,
-                    )
-                )
-            delivery = revision_delivery(
-                db,
-                pid,
-                proposal.build_job_id or proposal.commit_job_id,
-                commit_sha,
-                b_version=None,
-                affected=[],
-            )
-            release = (
-                release
-                or delivery.published_release
-                or (delivery.current_release if delivery.effective else None)
-            )
-            if release and not mention.adopted_release_id:
-                from sqlalchemy import update
-
-                db.execute(
-                    update(Mention)
-                    .where(
-                        Mention.fingerprint == mention.fingerprint,
-                        Mention.adopted_release_id.is_(None),
-                        Mention.personal_disposition == adoption,
-                        Mention.fields == mention.fields
-                        if db.get_bind().dialect.name == "sqlite"
-                        else Mention.fields["approved_revision"].as_integer() == approved_revision,
-                    )
-                    .values(adopted_release_id=release)
-                    .execution_options(synchronize_session=False)
-                )
-            if delivery.effective:
-                status = "adopted_effective"
-            elif delivery.waiting_reason == "release_rolled_back":
-                status = "rolled_back"
-            elif delivery.waiting_reason == "release_superseded":
-                status = "superseded"
-        elif release:
-            current = db.get(CurrentRelease, pid)
-            if current and current.release_id == release:
-                status = "adopted_effective"
-            elif current and db.scalar(
-                select(Rollback.rollback_id).filter_by(
-                    project_id=pid, previous=release, target=current.release_id
-                )
-            ):
-                status = "rolled_back"
-            else:
-                status = "superseded"
-        elif proposal and proposal.current_revision != approved_revision:
-            status = "superseded"
-    elif proposal and proposal.committed_sha:
-        delivery = revision_delivery(
-            db,
-            pid,
-            proposal.build_job_id or proposal.commit_job_id,
-            proposal.committed_sha,
-            b_version=None,
-            affected=[],
-        )
-        if delivery.effective:
-            status = "topic_updated"
-    return dict(
-        receipt_id=mention.receipt_id or mention.fingerprint,
+    return PersonalCorrection(
+        **receipt,
         message_id=mention.source_ref,
-        item_id=row.item_id,
-        target_entity_ref=mention.fields.get("target_entity_ref") or None,
         registration_kind=mention.registration_kind or "created",
-        adoption=adoption,
-        status=status,
-        adopted_release_id=release,
-        created_at=_as_utc(mention.created_at),
-        updated_at=max(_as_utc(mention.created_at), _as_utc(proposal.updated_at))
-        if proposal
-        else _as_utc(mention.created_at),
     )
 
 
@@ -285,6 +187,7 @@ def corrections(
                 Feedback.project_id == pid,
                 Feedback.channel == "correction",
                 Mention.user_id == uid,
+                ~Mention.source_ref.startswith("mcp_corr:", autoescape=True),
                 Mention.source_ref.in_(
                     select(ChatRun.message_id).filter_by(
                         session_id=session_id,

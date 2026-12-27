@@ -30,9 +30,15 @@ from semantica_agent.modules.mcp.models import McpSession
 
 
 def test_schema_bytes():
-    assert len(router.TOOLS) == 10
+    assert len(router.TOOLS) == 13
+    raw = Path(router.__file__).with_name("tools.json").read_bytes()
+    base = raw.split(b',\n  {\n    "name": "submit_knowledge_correction"')[0] + b"\n]\n"
     assert (
-        hashlib.sha256(Path(router.__file__).with_name("tools.json").read_bytes()).hexdigest()
+        hashlib.sha256(raw).hexdigest()
+        == "f6eb71a449af5ab5e2a225467dae4914735efff85bf56b1ee0cb8143e37a907b"
+    )
+    assert (
+        hashlib.sha256(base).hexdigest()
         == "8429522fc8053e37784ea331da3b24f57aba46a614fab78859d50643ec1e98ad"
     )
 
@@ -44,10 +50,20 @@ def test_projection_filters_rows_and_requires_unique_selection():
         a_zone_chunks=[{"token": "credential"}],
     )
     choice = SimpleNamespace(selected_refs=[target], options=[])
-    view = feedback_context.project_evidence(result, choice)
-    assert view == dict(refs=[target], target_entity_ref=target, document_count=1)
+    view = feedback_context.project_evidence(result, choice, ["A", "C"], "订单")
+    assert "订单" not in str(view.pop("searched_scope"))
+    assert view == dict(
+        refs=[target],
+        correctable_refs=[target],
+        target_entity_ref=target,
+        document_count=1,
+        zones=["A", "C"],
+    )
     choice.selected_refs.append("metric:other")
-    assert feedback_context.project_evidence(result, choice)["target_entity_ref"] is None
+    assert (
+        feedback_context.project_evidence(result, choice, ["C"], "订单")["target_entity_ref"]
+        is None
+    )
 
 
 def test_four_layers(kb, monkeypatch):

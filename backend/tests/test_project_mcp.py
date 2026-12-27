@@ -11,11 +11,25 @@ ACCOUNTS = "/api/v1/me/service-accounts"
 VERSION = "2025-11-25"
 
 
-def account(client, suffix="cli", project="proj_kb", *, scope="knowledge_read", headers=None):
+def account(
+    client,
+    suffix="cli",
+    project="proj_kb",
+    *,
+    scope="knowledge_read",
+    headers=None,
+    contributions=False,
+):
     response = client.post(
         ACCOUNTS,
         headers=headers,
-        json=dict(project_id=project, name_suffix=suffix, scope=scope, expires_days=30),
+        json=dict(
+            project_id=project,
+            name_suffix=suffix,
+            scope=scope,
+            expires_days=30,
+            allow_knowledge_contributions=contributions,
+        ),
     )
     assert response.status_code == 201, response.json().get("code")
     data = response.json()["data"]
@@ -54,10 +68,18 @@ def tool_schemas():
     contract = (
         Path(__file__).resolve().parents[2] / "init" / "Semantica Api And Mcp Contracts.md"
     ).read_text()
-    return {
-        part.split("`")[1]: json.loads(part.split("```json")[1].split("```")[0])
-        for part in contract.split("### 3.2")[1].split("#### 工具 ")[1:11]
-    }
+    schemas = {}
+    for part in contract.split("### 3.2")[1].split("#### 工具 ")[1:14]:
+        block = json.loads(part.split("```json")[1].split("```")[0])
+        schemas[part.split("`")[1]] = block.get("inputSchema", block)
+    assert len(schemas) == 13
+    return schemas
+
+
+def default_cli_schemas():
+    schemas = tool_schemas()
+    del schemas["submit_knowledge_correction"], schemas["submit_knowledge_supplement"]
+    return schemas
 
 
 def test_negotiated_cli_tools_revocation_and_close(kb):
@@ -65,8 +87,8 @@ def test_negotiated_cli_tools_revocation_and_close(kb):
     h, sa = account(client)
     headers = initialize(client, h)
     tools = rpc(client, headers, "tools/list").json()["result"]["tools"]
-    assert len(tools) == 10
-    assert {t["name"]: t["inputSchema"] for t in tools} == tool_schemas()
+    assert len(tools) == 11 and tools[-1]["name"] == "get_feedback_status"
+    assert {t["name"]: t["inputSchema"] for t in tools} == default_cli_schemas()
     gap = next(t for t in tools if t["name"] == "report_knowledge_gap")
     assert "不可用" not in gap["description"]
     assert "用户确认" in gap["description"]

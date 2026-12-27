@@ -6,7 +6,7 @@
 
 跨模块设计见[快照差异与 B-C 双向对齐](../snapshot-alignment.md)，覆盖 S04–S11 和 S14。[跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)补充文档提及、证据失效、跨篇检索及修订校验。#77 承接已合入的 #32，供 #36 与 #55 复用。
 
-架构与接口从 `92c5f8b` 演进，C 区按[三层设计](../../init/c_zone/README.md)细化。开发时核对当前的[总体架构](../../init/Semantica%20System%20Architecture.md)、[契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[运行时规则](../../init/Agents.md)和[检索技能](../../init/Skill.md)。执行时核对本仓库[最新工程约束](../code-standards.md)与后续决策。已确认事项见 [ADR 0001](../adr/0001-modular-monolith.md) 和 [ADR 0002](../adr/0002-pg-hybrid-retrieval.md)。其余新增接口与未决事项为建议，10 个 MCP 工具保持不变。旧项目只作[接入参考](../legacy-integrations.md)和[交互回归参考](../ui-implementation-review.md)。
+架构与接口从 `92c5f8b` 演进，C 区按[三层设计](../../init/c_zone/README.md)细化。开发时核对当前的[总体架构](../../init/Semantica%20System%20Architecture.md)、[契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[运行时规则](../../init/Agents.md)和[检索技能](../../init/Skill.md)。执行时核对本仓库[最新工程约束](../code-standards.md)与后续决策。已确认事项见 [ADR 0001](../adr/0001-modular-monolith.md)、[ADR 0002](../adr/0002-pg-hybrid-retrieval.md) 和 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)（外部 MCP 扩展至 13 项，在线保持 10 项）。其余新增接口与未决事项为建议。旧项目只作[接入参考](../legacy-integrations.md)和[交互回归参考](../ui-implementation-review.md)。
 
 开发任务按[主 Issue 与子任务依赖表](tickets.md)推进。模块编号用于查找设计，表中的前置任务决定开工顺序。
 

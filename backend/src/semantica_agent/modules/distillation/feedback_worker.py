@@ -17,10 +17,12 @@ from . import investigation
 from .evolution import clustering
 from .feedback import (
     Feedback,
+    _comparable_details,
     check_scan_sources,
     feedback_reasons,
     invalid,
     redact_contacts,
+    requires_manual_review,
 )
 from .models import DistillationProposal
 from .usecases import (
@@ -47,6 +49,12 @@ def _investigate(engine, settings, job, row):
         project_type=frozen["project_type"],
         frozen=frozen,
         source=row.channel,
+        source_kind=d.get("source_kind", ""),
+        contribution_kind=d.get("contribution_kind"),
+        domain_key=d.get("domain_key"),
+        scope_context=d.get("scope"),
+        effective_from=d.get("effective_from"),
+        effective_to=d.get("effective_to"),
         source_id=row.item_id,
         job_id=job.job_id,
         job_lease=(job.job_id, job.lease_token, job.attempt),
@@ -211,7 +219,9 @@ def execute_feedback(engine, settings, job):
         )
         row.status = result.status
         created_proposal_id = None
-        if initial.details != row.details:
+        if _comparable_details(initial.channel, initial.details) != _comparable_details(
+            row.channel, row.details
+        ):
             row.status = "UNRESOLVED"
             details["remaining"] = ["补证期间收到新反馈，请重新核对。"]
         elif result.proposal:
@@ -240,6 +250,8 @@ def execute_feedback(engine, settings, job):
             and created_proposal_id
             and preload_ok
             and row.channel != "correction"
+            # shared includes the primary row, all reloaded under lock after investigation.
+            and not any(requires_manual_review(s.channel, s.details) for s in shared)
         ):
             actor = resolve_job_actor(
                 db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id

@@ -23,6 +23,19 @@ from .models import McpSession, TurnSession
 router = APIRouter(include_in_schema=False)
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 TOOLS = json.loads(Path(__file__).with_name("tools.json").read_text(encoding="utf8"))
+BASE_TOOLS = TOOLS[:10]
+EXTERNAL_CONTRIBUTION_TOOLS = {"submit_knowledge_correction", "submit_knowledge_supplement"}
+EXTERNAL_STATUS_TOOL = "get_feedback_status"
+
+
+def available_tools(session, actor):
+    from .feedback_context import enabled
+
+    if isinstance(actor, turn.TurnActor):
+        return BASE_TOOLS
+    if enabled(session, actor):
+        return TOOLS
+    return [tool for tool in TOOLS if tool["name"] not in EXTERNAL_CONTRIBUTION_TOOLS]
 
 
 def error(code, message, status=400, rid=None):
@@ -258,7 +271,7 @@ def dispatch(request, raw, actor):
         if not context.initialized:
             return error(-32002, "Session not initialized", 200, rid)
         if method == "tools/list":
-            return result(rid, {"tools": TOOLS})
+            return result(rid, {"tools": available_tools(session, actor)})
         if method == "tools/call":
             tool = next((t for t in TOOLS if t["name"] == params.get("name")), None)
             if not tool:
@@ -286,9 +299,40 @@ def tool_result(rid, data, failed=False, notice=None):
     return response
 
 
-def call_tool(request, session, context, actor, rid, params, tool):
+def argument_error(tool, args):
     from jsonschema import Draft202012Validator
 
+    schema = tool["inputSchema"]
+    validator = Draft202012Validator(
+        schema,
+        format_checker=Draft202012Validator.FORMAT_CHECKER
+        if tool["name"] in EXTERNAL_CONTRIBUTION_TOOLS
+        else None,
+    )
+    errors = validator.iter_errors(args)
+    issue = next(errors, None)
+    if not issue and not (args.keys() - schema["properties"].keys()):
+        return None
+    # The contract limits the pattern to supported assets. Distinguish a valid
+    # ref of another kind only when that pattern is the sole violation.
+    if (
+        tool["name"] == "submit_knowledge_correction"
+        and issue
+        and issue.validator == "pattern"
+        and list(issue.path) == ["target_entity_ref"]
+        and next(errors, None) is None
+    ):
+        from semantica_agent.modules.distillation.feedback import checked
+
+        try:
+            checked(issue.instance, 160, identifier="ref")
+        except AppError:
+            return "INVALID_TOOL_ARGUMENTS"
+        return "FEEDBACK_TARGET_UNSUPPORTED"
+    return "INVALID_TOOL_ARGUMENTS"
+
+
+def call_tool(request, session, context, actor, rid, params, tool):
     from semantica_agent.modules.builds.pg_retention import pin_release
 
     from . import evidence, metadata
@@ -296,9 +340,29 @@ def call_tool(request, session, context, actor, rid, params, tool):
     web = isinstance(context, TurnSession)
     name = tool["name"]
     args = params.get("arguments", {})
-    schema = tool["inputSchema"]
-    if not Draft202012Validator(schema).is_valid(args) or args.keys() - schema["properties"].keys():
-        return tool_result(rid, "INVALID_TOOL_ARGUMENTS", True)
+    contribution = name in EXTERNAL_CONTRIBUTION_TOOLS
+    if web and (contribution or name == EXTERNAL_STATUS_TOOL):
+        return tool_result(rid, "TOOL_UNAVAILABLE", True)
+    if code := argument_error(tool, args):
+        return tool_result(rid, code, True)
+    if name == EXTERNAL_STATUS_TOOL:
+        from semantica_agent.modules.distillation import feedback_receipts
+
+        try:
+            # JSON Schema also accepts integral numbers such as 1.0 for integer.
+            if "limit" in args:
+                args = dict(args, limit=int(args["limit"]))
+            data = feedback_receipts.list_personal_mcp_receipts(
+                session, project_id=context.project_id, user_id=context.user_id, **args
+            )
+        except AppError as exc:
+            return tool_result(rid, exc.code, True)
+        return tool_result(rid, data, notice="仅展示本人在当前项目的 MCP 反馈进度。")
+    if contribution:
+        from . import feedback_context
+
+        if not feedback_context.enabled(session, actor):
+            return tool_result(rid, "MCP_CONTRIBUTIONS_DISABLED", True)
     if actor.project_type == "knowledge_only" and (
         name
         in {
@@ -308,6 +372,10 @@ def call_tool(request, session, context, actor, rid, params, tool):
             "validate_sql",
             "execute_query",
         }
+        or (
+            contribution
+            and ("candidate_b_tables" in args or args.get("contribution_kind") == "mapping")
+        )
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
@@ -363,21 +431,34 @@ def call_tool(request, session, context, actor, rid, params, tool):
         except AppError as exc:
             session.rollback()
             return tool_result(rid, exc.code + " · 请核对本会话已检索的口径与出处", True)
-    if name == "report_knowledge_gap":
+    if name == "report_knowledge_gap" or contribution:
         from semantica_agent.modules.distillation.feedback import gap
         from semantica_agent.modules.query.plans import invalidate_cli
 
         try:
             # Capture the caller's pre-lock turn before waiting on Project/McpSession.
+            original_revision = context.revision
+            original_turn = (context.decision or {}).get("turn_id")
+            session_hash = context.session_hash
+            project_id = context.project_id
+            user_id = context.user_id
+            release_id = context.release_id
+            searched_release = context.searched_release
+            backend = context.backend
+            verified_target = None
             if not web:
                 from . import feedback_context, rate_limit
 
-                rate_limit.gateway(request.app.state, context.user_id)
-            original_revision = context.revision
-            original_turn = (context.decision or {}).get("turn_id")
-            args_digest = hashlib.sha256(
-                json.dumps(args, sort_keys=True, ensure_ascii=False).encode()
-            ).hexdigest()
+                rate_limit.gateway(request.app.state, user_id, contribution=contribution)
+                if contribution and args.get("target_entity_ref"):
+                    verified_target = feedback_context.preflight_target(
+                        request.app.state, session, context, args["target_entity_ref"]
+                    )
+            args_digest = None
+            if name == "report_knowledge_gap":
+                args_digest = hashlib.sha256(
+                    json.dumps(args, sort_keys=True, ensure_ascii=False).encode()
+                ).hexdigest()
             if web:
                 run = turn.check(session, request, context)
                 from semantica_agent.modules.query.plans import QueryPlan, web_slot
@@ -388,7 +469,7 @@ def call_tool(request, session, context, actor, rid, params, tool):
                 from semantica_agent.modules.projects.models import Project
 
                 project = session.get(
-                    Project, context.project_id, with_for_update=True, populate_existing=True
+                    Project, project_id, with_for_update=True, populate_existing=True
                 )
                 if not project or project.status != "active":
                     return tool_result(rid, "MCP_SESSION_CHANGED", True)
@@ -397,9 +478,9 @@ def call_tool(request, session, context, actor, rid, params, tool):
                 select(model)
                 .execution_options(populate_existing=True)
                 .where(
-                    model.session_hash == context.session_hash,
-                    model.release_id == context.release_id,
-                    model.searched_release == context.searched_release,
+                    model.session_hash == session_hash,
+                    model.release_id == release_id,
+                    model.searched_release == searched_release,
                 )
                 .with_for_update()
             )
@@ -412,55 +493,71 @@ def call_tool(request, session, context, actor, rid, params, tool):
                     and live_decision.get("turn_id") == original_turn
                 )
                 same_gap_replay = bool(
-                    live_decision.get("gap_id")
+                    not contribution
+                    and live_decision.get("gap_id")
                     and live_decision.get("gap_from_revision") == original_revision
                     and live_decision.get("gap_from_turn") == original_turn
                     and live_decision.get("gap_request_digest") == args_digest
                 )
                 if not (same_turn or same_gap_replay):
                     return tool_result(rid, "MCP_SESSION_CHANGED", True)
-            if context.release_id:
-                if context.backend != "postgresql":
+            if release_id:
+                if backend != "postgresql":
                     return tool_result(rid, "MCP_SESSION_CHANGED", True)
                 pin_release(
                     session,
-                    context.user_id,
-                    context.project_id,
-                    context.release_id,
+                    user_id,
+                    project_id,
+                    release_id,
                     permission="ask:chat",
                 )
+            if contribution:
+                data = feedback_context.contribute(
+                    session,
+                    active,
+                    actor,
+                    args,
+                    settings=request.app.state.settings,
+                    project=project,
+                    verified_target=verified_target,
+                )
+                session.commit()
+                return tool_result(rid, data, notice=data["user_facing_notice"])
             if web:
-                data = gap(session, context, args)
-            elif (context.decision or {}).get("gap_id"):
-                if context.decision.get("gap_request_digest") != args_digest:
+                data = gap(session, active, args)
+            elif (active.decision or {}).get("gap_id"):
+                if active.decision.get("gap_request_digest") != args_digest:
                     return tool_result(rid, "请新建 MCP 会话继续后续问题", True)
                 data = feedback_context.receipt_data(
-                    context.decision["gap_id"],
-                    context.decision.get("confirmed_draft", False),
-                    context.decision.get("gap_status", "open"),
+                    active.decision["gap_id"],
+                    active.decision.get("confirmed_draft", False),
+                    active.decision.get("gap_status", "open"),
                 )
             else:
-                data = feedback_context.report(session, context, args)
+                data = feedback_context.report(session, active, args)
             if web:
                 turn.finish_gap(session, run, data)
-            elif not (context.decision or {}).get("gap_id"):
-                invalidate_cli(session, context)
-                context.decision = {
+            elif not (active.decision or {}).get("gap_id"):
+                invalidate_cli(session, active)
+                active.decision = {
                     "gap_status": data["status"],
                     "gap_id": data["gap_id"],
                     # Replaying a confirmed choice returns its original receipt.
                     "confirmed_draft": bool(
-                        context.active_clarification and data["auto_draft_triggered"]
+                        active.active_clarification and data["auto_draft_triggered"]
                     ),
                     "gap_from_turn": original_turn,
                     "gap_from_revision": original_revision,
                     "gap_request_digest": args_digest,
                 }
-                context.active_clarification = None
+                active.active_clarification = None
             session.commit()
             return tool_result(rid, data, notice=data["user_facing_notice"])
         except AppError as exc:
             session.rollback()
+            if contribution:
+                code = "INVALID_TOOL_ARGUMENTS" if exc.code == "INVALID_FEEDBACK" else exc.code
+                return tool_result(rid, code, True)
             return tool_result(rid, exc.code + " · 请先检索并提供脱敏缺口", True)
     if (
         name not in {"search_knowledge", "read_knowledge_doc", "validate_sql", "sample_table_data"}
