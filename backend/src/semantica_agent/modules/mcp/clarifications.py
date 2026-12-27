@@ -108,6 +108,7 @@ def remember(state, ctx, result, kind, query):
         ),
         key=lambda row: (row["anchor"], row["line_range"]),
     )
+    zones = ctx._choice_search[1] if hasattr(ctx, "_choice_search") else ()
     current = dict(
         # A later table search cannot turn a known business request into a physical one.
         business_context=bool(
@@ -117,7 +118,7 @@ def remember(state, ctx, result, kind, query):
             or previous.get("blocked")
         )
         or bool(decision.selected_refs or decision.options or decision.reason),
-        feedback_context=project_evidence(result, decision),
+        feedback_context=project_evidence(result, decision, zones, query),
         query_hash=digest(query.strip()),
         anchors=anchors,
         options=decision.options,

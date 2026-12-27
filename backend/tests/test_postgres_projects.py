@@ -1351,7 +1351,8 @@ def test_service_account_upgrade_and_downgrade_do_not_truncate_existing_ids(pg):
             assert db.scalar(reference, bind) == full
             assert db.scalar(text("SELECT to_regclass('ix_mcp_service_accounts_owner_page')"))
         db.rollback()
-    assert len(rpc(client, headers, "tools/list", url=url).json()["result"]["tools"]) == 10
+    tools = rpc(client, headers, "tools/list", url=url).json()["result"]["tools"]
+    assert len(tools) == 11 and tools[-1]["name"] == "get_feedback_status"
 
 
 @pytest.mark.parametrize("size", [1, 17, 129])

@@ -128,6 +128,8 @@ def check_sql(client, headers):
         return call(client, headers, name, URL, **args)
 
     tools = rpc(client, headers, "tools/list", url=URL).json()["result"]["tools"]
+    if "X-Semantica-Run-Id" not in headers:
+        assert len(tools) == 11 and tools.pop()["name"] == "get_feedback_status"
     assert len(tools) == 10
     evidence = check_evidence(invoke)
     valid = ARGS["sql"]

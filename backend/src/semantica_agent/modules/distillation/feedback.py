@@ -427,9 +427,16 @@ def register(
         raise invalid()
     if len(missing) > 12 or len(tables) > 12:
         raise invalid()
+    target_ref = checked(target, 160, identifier="ref") if target else ""
+    if question is None:
+        if source_kind != "mcp_correction" or not target_ref:
+            raise invalid()
+        checked_question = f"纠正知识定义:{target_ref}"
+    else:
+        checked_question = checked(question, multiline=True)
     fields = dict(
-        question=checked(question, multiline=True),
-        target_entity_ref=checked(target, 160, identifier="ref") if target else "",
+        question=checked_question,
+        target_entity_ref=target_ref,
         reason=checked(reason, 400, multiline=True) if reason else "",
         expected_definition=checked(expected, multiline=True) if expected else "",
         missing_concepts=sorted({checked(term, 120) for term in missing}),
@@ -484,7 +491,12 @@ def register(
 
     scope = group_key(fields)
     raw_question = (
-        unicodedata.normalize("NFKC", original_question or question)
+        unicodedata.normalize(
+            "NFKC",
+            original_question
+            if original_question is not None
+            else (question if question is not None else checked_question),
+        )
         .replace("\r\n", "\n")
         .replace("\r", "\n")
         .strip()

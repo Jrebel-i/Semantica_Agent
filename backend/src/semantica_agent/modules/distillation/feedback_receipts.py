@@ -14,7 +14,7 @@ def is_personal_claim_feedback(channel: str, source_kind: str = "") -> bool:
 
 
 def mention_source_kind(mention, row) -> str:
-    kind = mention.fields.get("source_kind") or row.details.get("source_kind")
+    kind = mention.fields.get("source_kind")
     if kind:
         return kind
     if mention.source_ref.startswith("mcp_corr:"):
@@ -247,13 +247,10 @@ def _mcp_sources():
 
     from .feedback import Feedback, Mention
 
-    # Filter before LIMIT. Unmarked legacy gaps must match an external McpSession,
-    # never a Web TurnSession sharing the same 64-hex hash format.
+    # Filter before LIMIT using each mention's own source. Unmarked legacy gaps
+    # must match an external McpSession, never a Web TurnSession or sibling mention.
     ref = Mention.source_ref
-    explicit_kind = func.coalesce(
-        func.nullif(Mention.fields["source_kind"].as_string(), ""),
-        func.nullif(Feedback.details["source_kind"].as_string(), ""),
-    )
+    explicit_kind = func.nullif(Mention.fields["source_kind"].as_string(), "")
     is_external_session = exists(
         select(McpSession.session_hash).where(
             McpSession.session_hash == ref,
@@ -275,7 +272,11 @@ def _mcp_sources():
             (Feedback.channel == "correction")
             & ref.startswith("mcp_corr:", autoescape=True)
             & (kind == "mcp_correction"),
-            (Feedback.channel == "gaps") & kind.in_(("mcp_gap", "mcp_supplement")),
+            (Feedback.channel == "gaps")
+            & (
+                ((kind == "mcp_supplement") & ref.startswith("mcp_supp:", autoescape=True))
+                | (kind == "mcp_gap")
+            ),
         ),
     )
 
