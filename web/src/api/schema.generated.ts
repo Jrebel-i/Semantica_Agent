@@ -5917,11 +5917,19 @@ export interface components {
              * @default 1
              */
             content_version: number;
+            /** Contribution Kind */
+            contribution_kind?: string | null;
             /**
              * Created At
              * Format: date-time
              */
             created_at: string;
+            /** Domain Key */
+            domain_key?: string | null;
+            /** Effective From */
+            effective_from?: string | null;
+            /** Effective To */
+            effective_to?: string | null;
             /** Elapsed Ms */
             elapsed_ms: number;
             /** Error Code */
@@ -5950,8 +5958,17 @@ export interface components {
             release_id: string;
             /** Remaining */
             remaining: string[];
+            /**
+             * Requires Manual Review
+             * @default false
+             */
+            requires_manual_review: boolean;
             /** Rounds */
             rounds: number;
+            /** Scope */
+            scope?: string | {
+                [key: string]: string;
+            } | null;
             /** Searched Scope */
             searched_scope: string[];
             /**

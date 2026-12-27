@@ -15105,10 +15105,54 @@
             "title": "Content Version",
             "type": "integer"
           },
+          "contribution_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contribution Kind"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "domain_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Domain Key"
+          },
+          "effective_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective From"
+          },
+          "effective_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective To"
           },
           "elapsed_ms": {
             "title": "Elapsed Ms",
@@ -15195,9 +15239,31 @@
             "title": "Remaining",
             "type": "array"
           },
+          "requires_manual_review": {
+            "default": false,
+            "title": "Requires Manual Review",
+            "type": "boolean"
+          },
           "rounds": {
             "title": "Rounds",
             "type": "integer"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
           },
           "searched_scope": {
             "items": {
