@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ApiResult } from '../lib/apiClient';
 import type { components } from '../api/schema.generated';
 import { createDistillationProposal } from '../lib/distillationApi';
 import { readPublishedModels, type PublishedCatalog } from '../lib/semanticsApi';
@@ -20,11 +21,17 @@ export function EvidenceChanges({ impact }: { impact: Record<string, unknown> })
   </section>;
 }
 
-export function PublishedRevision({projectId,proposal,revision}:{projectId:string;proposal:string;revision:number}) {
+export function PublishedRevision({projectId,proposal,revision,onDenied}:{
+  projectId:string;proposal:string;revision:number;onDenied?:(result:ApiResult<unknown>)=>void;
+}) {
   const [catalog,setCatalog]=useState<PublishedCatalog>();
   const [message,setMessage]=useState('');
   const request=useRef<AbortController|null>(null);
-  useEffect(()=>()=>request.current?.abort(),[]);
+  useLayoutEffect(()=>{
+    setCatalog(undefined);
+    setMessage('');
+    return ()=>request.current?.abort();
+  },[projectId,proposal,revision]);
   async function check(){
     request.current?.abort();
     request.current=new AbortController();
@@ -33,6 +40,10 @@ export function PublishedRevision({projectId,proposal,revision}:{projectId:strin
     setMessage('正在核对当前发布…');
     const result=await readPublishedModels(projectId,'',signal);
     if(signal.aborted) return;
+    if(onDenied && [401,403].includes(result.httpStatus)) {
+      setMessage('');
+      return onDenied(result);
+    }
     const current=result.data;
     if(!result.ok || !current) return setMessage('无法核对当前发布，请刷新项目权限和构建状态。');
     const entries=current.evidence_manifest.filter(row=>row.proposal_id===proposal && row.revision===revision);

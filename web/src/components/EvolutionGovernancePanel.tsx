@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
+import type { ApiResult } from '../lib/apiClient';
 import { useUnsavedChanges } from './UnsavedChanges';
 import type { ProjectItem } from '../lib/projectsApi';
 import { getAutoAlignment, getDomains, getPolicy, putDomain, putPolicy, triggerAutoAlignment,
   useGovernanceRequest, type PolicyInput, type Unauthorized } from '../lib/governanceApi';
 
-type Props = { project: ProjectItem; canAlign: boolean; onUnauthorized?: Unauthorized };
+type Props = { project: ProjectItem; canAlign: boolean; onUnauthorized?: Unauthorized; onDenied?: (result: ApiResult<unknown>) => void };
 type Schema = components['schemas'];
 const field = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 min-w-0 max-w-full';
 const card = 'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4';
@@ -52,10 +53,10 @@ function formatPolicyValue(field: PolicyField, form: PolicyForm) {
   return form[field] || '无';
 }
 
-function PolicyCard({ project, canAlign, onUnauthorized }: Props) {
+function PolicyCard({ project, canAlign, onUnauthorized, onDenied }: Props) {
   const id = project.project_id;
   const warehouse = project.type === 'warehouse';
-  const request = useGovernanceRequest(signal => getPolicy(id, signal), onUnauthorized);
+  const request = useGovernanceRequest(signal => getPolicy(id, signal), onUnauthorized, { onDenied });
   const { data: policy, busy, locked } = request;
   const [saved, setSaved] = useState('');
   const [draft, setDraft] = useState<PolicyDraft>();
@@ -193,9 +194,9 @@ function Alignment({ id, disabled, onUnauthorized }: { id: string; disabled: boo
   </section>;
 }
 
-function DomainOwners({ project, onUnauthorized }: Props) {
+function DomainOwners({ project, onUnauthorized, onDenied }: Props) {
   const id = project.project_id;
-  const request = useGovernanceRequest(signal => getDomains(id, signal), onUnauthorized);
+  const request = useGovernanceRequest(signal => getDomains(id, signal), onUnauthorized, { onDenied });
   const domains = request.data?.items;
   const [drafts, setDrafts] = useState(new Map<string, string>());
   const [name, setName] = useState('');

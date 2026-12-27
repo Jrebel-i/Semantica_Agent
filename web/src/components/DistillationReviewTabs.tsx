@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
-import { COMMIT_STATUS_LABELS, PENDING_STATUS_META, formatShortTime, labelOf } from '../lib/reviewLabels';
+import { VERDICT_OPTIONS, COMMIT_STATUS_LABELS, PENDING_STATUS_META, formatShortTime, labelOf } from '../lib/reviewLabels';
+import { isVerifiableSource } from './ClaimGroupsBar';
 import { EvidenceExcerptCard } from './EvidenceExcerptCard';
 import { ReviewAuditDetails } from './ReviewAuditDetails';
 import { ReviewMarkdownView } from './ReviewMarkdownView';
@@ -88,6 +89,12 @@ export function getStructuredPrimaryFields(doc: Record<string, unknown>) {
   };
 }
 
+export function remainingVerifications(detail: DistillationProposalDetail) {
+  const missing = detail.revision_sources?.filter(source => isVerifiableSource(source) &&
+    (source.verification_revision !== detail.current_revision || !VERDICT_OPTIONS.some(option => option.value === String(source.verification_conclusion ?? '').trim())));
+  return Math.max(detail.personal_verification?.remaining_count ?? 0, missing?.length ?? 0);
+}
+
 export function detectBlockingGate(detail: DistillationProposalDetail): {
   blocked: boolean;
   code: string;
@@ -107,7 +114,7 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
     return {
       blocked: true,
       code: 'DISTILL_CONFLICT_UNRESOLVED',
-      message: '存在未裁决或缺少裁决理由的证据冲突，请先在「证据」页签完成裁决。',
+      message: '存在未裁决或缺少裁决理由的证据冲突，请先完成裁决。',
     };
   }
   const unresolvedPending = pendingItems.some(
@@ -139,13 +146,14 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
       message: '自动生成的沉淀提案必须具备可追溯原文或日志证据后方可批准。',
     };
   }
+  if (remainingVerifications(detail)) return { blocked:true, code:'PERSONAL_VERIFICATION_REQUIRED', message:'请先保存当前修订的个人核验结论。' };
   if (detail.blocking_count > 0) return {
     blocked:true, code:'DISTILL_BLOCKING_ITEMS_UNRESOLVED', message:'存在未决事项，请核对本次修订的证据与影响范围。',
   };
   return { blocked: false, code: '', message: '' };
 }
 
-function FrozenEvidence({ item, testId }: { item: Record<string, unknown>; testId?: string }) {
+export function FrozenEvidence({ item, testId }: { item: Record<string, unknown>; testId?: string }) {
   return <EvidenceExcerptCard compact testId={testId}
     excerpt={String(item.excerpt ?? '')} sourceType={String(item.source_type ?? '')}
     docId={String(item.doc_id ?? '')} targetRef={String(item.target_ref ?? '')}
@@ -890,7 +898,9 @@ export function EvidenceConflictsTab({
 export function ImpactHistoryTab({
   detail,
   activeView,
+  impactOnly,
 }: {
+  impactOnly?: boolean;
   detail: DistillationProposalDetail;
   activeView: DistillationProposalDetail | DistillationRevisionDetail;
 }) {
@@ -971,7 +981,13 @@ export function ImpactHistoryTab({
         </div>
       )}
 
-      <div className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3" data-testid="distill-history">
+      {!impactOnly && <DecisionHistory detail={detail} />}
+    </div>
+  );
+}
+
+export function DecisionHistory({detail}: {detail: DistillationProposalDetail}) {
+  return <div className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3" data-testid="distill-history">
         <div className="mb-1.5 flex items-center gap-1.5 font-semibold">
           <History className="h-3.5 w-3.5 text-[var(--accent)]" />
           <span>
@@ -990,7 +1006,5 @@ export function ImpactHistoryTab({
             </div>
           ))}
         </div>
-      </div>
-    </div>
-  );
+      </div>;
 }

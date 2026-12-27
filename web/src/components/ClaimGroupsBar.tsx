@@ -201,7 +201,7 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
         {discardStale && <button type="button" className="wb-btn wb-btn-danger" onClick={discardStale}>舍弃旧版右栏草稿</button>}
       </div>
     </div>}
-    {data?.claim_groups.map((group,i)=><article key={i} className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
+    {data?.claim_groups.map((group,i)=><section key={i} className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
       <p className="font-semibold">{group.claim}</p>
       <small className="text-[var(--muted)]">独立 {group.unique_reporters} 人 · 触发 {group.trigger_count} 次</small>
       {group.authority_signal_ids.map(id=><div className="rounded-lg border-l-4 border-[var(--accent)] bg-[var(--tint2)] p-2" key={id}>
@@ -209,7 +209,7 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
         <p className="mt-1 font-medium">权威制度 · {data.signals.find(s=>s.signal_id===id)?.summary ?? '暂无摘要'}</p>
       </div>)}
       {group.signal_ids.filter(id=>!group.authority_signal_ids.includes(id)).map(id=><p className="border-t border-[var(--line)] pt-2 text-[var(--sub)]" key={id}>普通意见 · {data.signals.find(s=>s.signal_id===id)?.summary ?? '暂无摘要'}</p>)}
-    </article>)}
+    </section>)}
     {detail?.evidence_items?.map((e,i)=><blockquote key={i} className="min-w-0 space-y-2 rounded-lg bg-[var(--rail)] p-3">
       <p className="text-xs text-[var(--muted)]">{String(e.target_ref || '证据摘录')}</p>
       <EvidenceExcerpt excerpt={e.excerpt}/>

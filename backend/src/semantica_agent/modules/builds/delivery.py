@@ -16,9 +16,10 @@ from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.projects.pg_scope import evolution_read_scope
-from semantica_agent.modules.semantics.models import ZoneCCommitRun
+from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCCommitRun
 
 from .models import Build, CurrentRelease, Rollback
+from .policy import digest as manifest_digest
 from .views import _runtime_blocks
 
 WaitingReason = Literal[
@@ -78,9 +79,148 @@ class RevisionDelivery(BaseModel):
         return self
 
 
+def _parse_json_obj(raw: str | None) -> dict | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_manifest_dict(
+    raw: str | None,
+    *,
+    expected_project_id: str | None = None,
+    expected_c_commit: str | None = None,
+    expected_digest: str | None = None,
+    require_digest: bool = False,
+) -> dict | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    if require_digest and not expected_digest:
+        return None
+    if expected_digest is not None and manifest_digest(raw) != expected_digest:
+        return None
+    parsed = _parse_json_obj(raw)
+    if parsed is None:
+        return None
+    if expected_project_id and parsed.get("project_id") != expected_project_id:
+        return None
+    c_commit = parsed.get("c_commit")
+    if not isinstance(c_commit, str) or not c_commit:
+        return None
+    if expected_c_commit and c_commit != expected_c_commit:
+        return None
+    if "b_version" not in parsed or (
+        parsed["b_version"] is not None and not isinstance(parsed["b_version"], str)
+    ):
+        return None
+    graph = parsed.get("graph")
+    if not isinstance(graph, list) or any(
+        not isinstance(node, dict)
+        or (node.get("zone") == "C" and not isinstance(node.get("id"), str))
+        for node in graph
+    ):
+        return None
+    for dict_key in (
+        "topics",
+        "quarantine",
+        "evidence",
+        "evidence_coverage",
+        "reviews",
+        "asset_reviews",
+        "a_policy",
+    ):
+        if dict_key in parsed and not isinstance(parsed[dict_key], dict):
+            return None
+    if "evidence_manifest" in parsed and not isinstance(parsed["evidence_manifest"], list):
+        return None
+    return parsed
+
+
+def _valid_optional_str(payload: dict, key: str) -> tuple[bool, str | None]:
+    if key not in payload:
+        return True, None
+    val = payload[key]
+    if isinstance(val, str) and val:
+        return True, val
+    return False, None
+
+
+def _commit_is_ancestor(session, pid: str, ancestor_sha: str, descendant_sha: str) -> bool:
+    if not ancestor_sha or not descendant_sha:
+        return False
+    if ancestor_sha == descendant_sha:
+        return True
+    rows = session.execute(
+        select(ZoneCCommit.commit_sha, ZoneCCommit.parent_commit_sha)
+        .where(ZoneCCommit.project_id == pid)
+        .distinct()
+    ).all()
+    parents: dict[str, set[str]] = {}
+    for sha, parent in rows:
+        if sha and parent:
+            parents.setdefault(sha, set()).add(parent)
+    visited = {descendant_sha}
+    stack = [descendant_sha]
+    while stack:
+        cur = stack.pop()
+        for parent in parents.get(cur, ()):
+            if parent == ancestor_sha:
+                return True
+            if parent not in visited:
+                visited.add(parent)
+                stack.append(parent)
+    return False
+
+
+def merged_build_covers(
+    session,
+    pid: str,
+    payload: dict,
+    commit: str,
+    target_c_commit: str | None,
+    target_manifest: str | None,
+    target_kind: str | None,
+    *,
+    target_digest: str | None = None,
+    target_stage: str | None = None,
+) -> bool:
+    if target_kind != "s07_build" or not target_c_commit:
+        return False
+    manifest_dict = parse_manifest_dict(
+        target_manifest,
+        expected_project_id=pid,
+        expected_c_commit=target_c_commit,
+        expected_digest=target_digest,
+        require_digest=(target_stage == "published"),
+    )
+    if manifest_dict is None:
+        return False
+    from .events import covered
+
+    if covered(payload, manifest_dict):
+        return True
+    if "base_commit_sha" in payload or payload.get("group_id"):
+        return False
+    return (
+        bool(commit)
+        and target_c_commit != commit
+        and _commit_is_ancestor(session, pid, commit, target_c_commit)
+    )
+
+
 def _commit_progress(session, pid, result, job):
     if job and job.kind == "zone_c_commit":
-        result.group_id = json.loads(job.payload_json).get("group_id")
+        job_payload = _parse_json_obj(job.payload_json)
+        if job_payload is None:
+            return result.waiting("recovery_incomplete", "refresh")
+        ok, group_id = _valid_optional_str(job_payload, "group_id")
+        if not ok:
+            return result.waiting("recovery_incomplete", "refresh")
+        result.group_id = group_id
         if result.group_id:
             return result.waiting(
                 {
@@ -262,7 +402,7 @@ def revision_delivery(
         viewer=viewer,
         settings=settings,
     )
-    if not event_id:
+    if not event_id and result.waiting_reason != "recovery_incomplete":
         _group_progress(session, pid, result, viewer, proposal_id, revision)
     permissions = get_project_effective_permissions(viewer, pid) if viewer else []
     if (
@@ -308,8 +448,21 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
     )
     can_be_eligible = False
     hidden_topic = False
+    current_view = (
+        parse_manifest_dict(
+            current.manifest,
+            expected_project_id=pid,
+            expected_c_commit=current.c_commit,
+            expected_digest=current.published_digest,
+            require_digest=True,
+        )
+        if current
+        else None
+    )
+    if current and current_view is None:
+        return result.waiting("recovery_incomplete", "refresh")
     if current and affected:
-        view = json.loads(current.manifest)
+        view = current_view
         if settings is None:
             settings = get_settings()
             root = session.get_bind().get_execution_options().get("zone_a_root")
@@ -321,14 +474,17 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             if {"distill:manage", "admin:platform"}.intersection(perms)
             else ("knowledge:assets" if "knowledge:assets" in perms else "ask:chat")
         )
-        blocks = _runtime_blocks(
-            session,
-            settings,
-            session.get(Project, pid),
-            view,
-            actor_user_id=viewer.user.user_id if viewer else None,
-            permission=permission,
-        )
+        try:
+            blocks = _runtime_blocks(
+                session,
+                settings,
+                session.get(Project, pid),
+                view,
+                actor_user_id=viewer.user.user_id if viewer else None,
+                permission=permission,
+            )
+        except (KeyError, TypeError, ValueError, AttributeError, AppError):
+            return result.waiting("recovery_incomplete", "refresh")
         hidden_topic = any(ref in view.get("topics", {}) and ref in blocks for ref in affected)
         reasons = {
             reason
@@ -367,10 +523,23 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         return result.waiting("recovery_incomplete", "refresh")
     source = event
     build = None
-    payload = json.loads(event.payload_json)
-    event_result = json.loads(event.result_json or "{}")
+    try:
+        payload = json.loads(event.payload_json)
+        event_result = json.loads(event.result_json or "{}")
+    except (TypeError, ValueError):
+        return result.waiting("recovery_incomplete", "refresh")
+    if not isinstance(payload, dict) or not isinstance(event_result, dict):
+        return result.waiting("recovery_incomplete", "refresh")
+    for field_name in ("merged_into", "attempt_job_id"):
+        if field_name in event_result and (
+            not isinstance(event_result[field_name], str) or not event_result[field_name]
+        ):
+            return result.waiting("recovery_incomplete", "refresh")
     merged = event_result.get("merged_into")
-    result.group_id = payload.get("group_id")
+    ok_group, group_id = _valid_optional_str(payload, "group_id")
+    if not ok_group:
+        return result.waiting("recovery_incomplete", "refresh")
+    result.group_id = group_id
     if event_result.get("source_revoked") or (
         event.state == "failed" and event.error_code == "SOURCE_REVOKED"
     ):
@@ -384,41 +553,79 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         result.evidence_only = True
         from .events import covered
 
-        target = merged or json.loads(event.result_json or "{}").get("attempt_job_id")
+        target = merged or event_result.get("attempt_job_id")
         result.job_id = event_id
         result.state = event.state
         result.failure = event.error_code
-        if (
-            target
-            and (build := session.get(Build, target))
-            and build.project_id == pid
-            and covered(payload, json.loads(build.manifest))
-        ):
+        matched = False
+        if target:
+            build = session.get(Build, target)
             attempt = session.get(BackgroundJob, target)
-            if not attempt or attempt.project_id != pid or attempt.kind != "s07_build":
-                return result.waiting("recovery_incomplete", "refresh")
-            result.job_id = target
-            result.state = attempt.state
-            result.failure = attempt.error_code
-            result.stage = build.stage
-            result.build_commit = build.c_commit
-            result.published_release = build.release_id
+            if (
+                build
+                and build.project_id == pid
+                and attempt
+                and attempt.project_id == pid
+                and merged_build_covers(
+                    session,
+                    pid,
+                    payload,
+                    commit,
+                    build.c_commit,
+                    build.manifest,
+                    attempt.kind,
+                    target_digest=build.published_digest,
+                    target_stage=build.stage,
+                )
+            ):
+                matched = True
+                result.job_id = target
+                result.state = attempt.state
+                result.failure = attempt.error_code
+                result.stage = build.stage
+                result.build_commit = build.c_commit
+                result.published_release = build.release_id
+        if target and not matched:
+            result.effective = False
+            return result.waiting("recovery_incomplete", "refresh")
         result.effective = bool(
             current
+            and current_view is not None
             and not hidden_topic
             and event.state == "succeeded"
-            and covered(payload, json.loads(current.manifest))
+            and covered(payload, current_view)
         )
-        if target and result.job_id != target:
-            return result.waiting("recovery_incomplete", "refresh")
         if result.effective and result.eligibility == "unknown" and can_be_eligible:
             result.eligibility = "eligible"
         return _progress(session, pid, result, source, payload, build)
     # A coalesced build can include later revisions. Its retries use the actual Git head.
     target = merged or event_id
-    built_commit = session.scalar(
-        select(Build.c_commit).where(Build.project_id == pid, Build.job_id == target)
-    )
+    if merged:
+        merged_build = session.get(Build, target)
+        merged_job = session.get(BackgroundJob, target)
+        if (
+            not merged_build
+            or merged_build.project_id != pid
+            or not merged_job
+            or merged_job.project_id != pid
+            or not merged_build_covers(
+                session,
+                pid,
+                payload,
+                commit,
+                merged_build.c_commit,
+                merged_build.manifest,
+                merged_job.kind,
+                target_digest=merged_build.published_digest,
+                target_stage=merged_build.stage,
+            )
+        ):
+            return result.waiting("recovery_incomplete", "refresh")
+        built_commit = merged_build.c_commit
+    else:
+        built_commit = session.scalar(
+            select(Build.c_commit).where(Build.project_id == pid, Build.job_id == target)
+        )
     latest = session.execute(
         select(Build, BackgroundJob)
         .join(BackgroundJob)
@@ -443,7 +650,9 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         if result.group_id:
             from .events import covered
 
-            result.effective = bool(current and covered(payload, json.loads(current.manifest)))
+            result.effective = bool(
+                current and current_view is not None and covered(payload, current_view)
+            )
         if hidden_topic:
             result.effective = False
         if result.effective and result.eligibility == "unknown" and can_be_eligible:

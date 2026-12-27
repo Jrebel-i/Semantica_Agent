@@ -1,11 +1,12 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { PublishedCatalog } from '../lib/semanticsApi';
 import type { DistillationProposalDetail } from '../lib/distillationApi';
 import { PublishedModels } from './NativeModels';
-import { EvidenceChanges } from './EvidenceRelease';
-import { ScenarioDelivery } from './ScenarioReview';
+import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
+import { JointRevision, ScenarioDelivery } from './ScenarioReview';
+import { jsonResponse, okResponse } from '../test/httpFixtures';
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -21,6 +22,34 @@ const proposal: DistillationProposalDetail = {
   updated_at: '2026-01-01T00:00:00Z', synthesis_blocked: false, alignment_generated: false, semantic_diff_status: 'empty', blocking_count: 0,
   unresolved_pending_count: 0, unresolved_ambiguities_count: 0, open_conflicts_count: 0,
 };
+
+it('切换修订后旧的发布核对 403 不会清除新修订', async () => {
+  let resolve!: (response: Response) => void;
+  const pending = new Promise<Response>(done => { resolve = done; });
+  const onDenied = vi.fn();
+  vi.stubGlobal('fetch', vi.fn(() => pending));
+  const view = (revision: number) => <PublishedRevision projectId="proj_dw" proposal="replacement" revision={revision} onDenied={onDenied} />;
+  const app = render(view(1));
+  fireEvent.click(screen.getByText('核对当前发布与获批修订'));
+  app.rerender(view(2));
+  await act(async () => resolve(jsonResponse({code:'DENIED', message:'无权读取', request_id:'old'}, 403)));
+  expect(onDenied).not.toHaveBeenCalled();
+  expect(screen.queryByRole('status')).toBeNull();
+});
+
+it('独立使用联合修订时由组件保留路径和文件编辑', async () => {
+  const path = 'ontology/extra.yaml';
+  vi.stubGlobal('fetch', vi.fn(async () => okResponse('extra', {selected_file: {project_id:proposal.project_id, file_path:path, yaml_content:'原文'}})));
+  render(<JointRevision detail={proposal} edits={{}} busy={false} onDenied={vi.fn()} submit={vi.fn()} />);
+  fireEvent.change(screen.getByLabelText('关联文件路径'), {target:{value:path}});
+  fireEvent.click(screen.getByText('加入现有文件'));
+  const editor = await screen.findByLabelText(path);
+  expect(screen.getByLabelText('关联文件路径')).toHaveValue('');
+  fireEvent.change(editor, {target:{value:'修订'}});
+  expect(editor).toHaveValue('修订');
+  fireEvent.click(screen.getByText('移出修订'));
+  expect(screen.queryByLabelText(path)).toBeNull();
+});
 
 function catalog(release_id: string, evidence_base_sha256: string | null, entity_ref: string, section_anchor: string | null): PublishedCatalog {
   return { release_id, commit_sha: '1'.repeat(40), build_contract_version: 's17.5', evidence_base_sha256, evidence_sha256: initial,

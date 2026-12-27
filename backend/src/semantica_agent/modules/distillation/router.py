@@ -128,7 +128,7 @@ def get_distillation_queue_items(
     page: int = Query(1, ge=1, le=1000000),
     page_size: int = Query(20, ge=1, le=100),
     keyword: str = Query("", max_length=200),
-    layer: Literal["ontology", "mappings", "semantic", "scenarios"] | None = None,
+    layer: Literal["ontology", "mappings", "semantic", "scenarios", "knowledge"] | None = None,
     source: str | None = None,
     status: str | None = None,
 ) -> ApiEnvelope[DistillationItemsListData]:

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema.generated';
-import { apiRequest } from '../lib/apiClient';
+import { apiRequest, type ApiResult } from '../lib/apiClient';
 import type { ProposalFileSnapshot } from '../lib/distillationApi';
 
 function inlineCode(text: string) {
@@ -41,7 +41,7 @@ export function TopicPreview({ text }: { text: string }) {
       blocks.push(<p key={i} className="whitespace-pre-wrap leading-[1.85]">{inlineCode(line)}</p>);
     }
   }
-  return <article aria-label="专题预览" className="min-w-0 space-y-4 text-[15px] leading-[1.85] [overflow-wrap:anywhere]">{blocks}</article>;
+  return <section aria-label="专题预览" className="min-w-0 space-y-4 text-[15px] leading-[1.85] [overflow-wrap:anywhere]">{blocks}</section>;
 }
 
 export type Row = components['schemas']['TopicComparison'];
@@ -51,15 +51,20 @@ const field = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 min-
 const blank = (): Span => ({ doc_id: '', version_id: '', start_line: 1, end_line: 1 });
 
 type Props = {
+  onDenied?: (result: ApiResult<unknown>) => void;
   project: string; proposal: string; revision: number; files: ProposalFileSnapshot[];
   rows: Row[]; bindings: Binding[]; change: (rows: Binding[]) => void; disabled: boolean;
 };
 
-export function TopicReview({ project, proposal, revision, files, rows, bindings, change, disabled }: Props) {
+export function TopicReview({ project, proposal, revision, files, rows, bindings, change, disabled, onDenied }: Props) {
   const [comparison, setComparison] = useState<Row[]>();
   const [error, setError] = useState('');
   const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => {
+    setComparison(undefined);
+    setError('');
+    return () => request.current?.abort();
+  }, [project, proposal, revision]);
   async function compare() {
     setError('');
     setComparison(undefined);
@@ -68,6 +73,7 @@ export function TopicReview({ project, proposal, revision, files, rows, bindings
     const { signal } = request.current;
     const res = await apiRequest<Row[]>(`/api/v1/distillation/${encodeURIComponent(project)}/items/${encodeURIComponent(proposal)}/revisions/${revision}/topic-sources`, { method: 'GET', signal });
     if (signal.aborted) return;
+    if (onDenied && [401, 403].includes(res.httpStatus)) return onDenied(res);
     if (!res.ok || !res.data) return setError(res.message);
     setComparison(res.data);
   }

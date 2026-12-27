@@ -1,3 +1,4 @@
+import { previewResponse, decisionResponse, openSource } from '../test/reviewFixtures';
 import { projectFixture } from '../test/projectFixtures';
 import preview from '../test/adp-preview.json';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
@@ -125,7 +126,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     vi.unstubAllGlobals();
   });
 
-  it('以变更背景开篇，跨页签保留折叠审计信息并排版差异和证据', async () => {
+  it('以变更原因开篇，跨区块保留折叠审计信息并排版差异和证据', async () => {
     const user = userEvent.setup();
     const detail = makeProposalDetail({ status: 'pending_review', commitStatus: null });
     detail.summary = '同步**航司**与 `code` 的映射';
@@ -142,12 +143,12 @@ describe('DistillationGitCommitFlow (#36)', () => {
       : makeJsonResponse({ code: 'OK', data: url.endsWith(detail.proposal_id) ? detail : { items: [detail] } }));
     render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
     await user.click(await screen.findByTestId('distill-item-prop_git_1'));
-    const overview = await screen.findByTestId('review-tab-panel-overview');
-    expect(within(overview).getByRole('heading', { name: '变更背景' })).toBeVisible();
+    const overview=await screen.findByRole('region',{name:'提案概览'});
+    expect(within(overview).getByRole('heading', { name: '变更原因' })).toBeVisible();
     expect(within(overview).getByText('航司', { selector: 'strong' })).toBeVisible();
     expect(within(overview).getByText('code', { selector: 'code' })).toBeVisible();
     const header = screen.getByRole('heading', { name: detail.title }).closest('header');
-    expect(header).toHaveTextContent('待审校');
+    expect(header).toHaveTextContent('待补证');
     expect(header).not.toHaveTextContent(/prop_git_1|pending_review|manifest:|man_aaaa/);
     for (const id of ['frozen-base-c-commit', 'frozen-a-snapshot', 'frozen-b-snapshot', 'frozen-evidence-sha']) {
       expect(screen.getByTestId(id).closest('details')).toHaveProperty('open', false);
@@ -158,11 +159,11 @@ describe('DistillationGitCommitFlow (#36)', () => {
     expect(audit).toHaveTextContent(detail.proposal_id);
     expect(audit).toHaveTextContent(detail.manifest_sha256);
     for (const tab of ['files', 'impact', 'evidence']) {
-      await user.click(screen.getByTestId(`tab-review-${tab}`));
+      await user.click(screen.getByText(tab==='files'?'源码差异':tab==='impact'?'影响范围与下游依赖':'更多依据'));
       expect(screen.getByTestId('detail-status').closest('details')).toBe(audit);
       expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 1');
-      expect(screen.queryByRole('heading', { name: '变更背景' })).toBeNull();
-      if (tab === 'files') expect(screen.getByTestId('distill-file-diff').querySelector('code')).toHaveTextContent('航司二字码');
+      expect(screen.getByRole('heading',{name:'变更原因'})).toBeVisible();
+      if(tab==='files') expect(screen.getByRole('region',{name:detail.files[0].file_path})).toHaveTextContent('航司二字码');
       if (tab === 'impact') {
         expect(screen.getByTestId('distill-reverse-deps')).toHaveTextContent(/metric:air.*air\.yaml.*引用/);
         expect(screen.getByTestId('distill-reverse-deps')).toHaveTextContent(/concept:air__code.*metric:air__rate.*rate\.yaml.*depends_on/);
@@ -176,7 +177,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
   });
 
-  it('B1 & B2: 历史回溯跨页签保留横幅且不混用当前摘要与指标，归属本体选择在切页期间不丢失', async () => {
+  it('B1 & B2: 历史回溯跨区块保留横幅且不混用当前摘要与指标，归属本体选择在切页期间不丢失', async () => {
     const user = userEvent.setup();
     const detail = makeProposalDetail({ status: 'pending_review', commitStatus: null });
     detail.current_revision = 2;
@@ -216,24 +217,23 @@ describe('DistillationGitCommitFlow (#36)', () => {
     await user.click(await screen.findByRole('button', { name: '选择归属本体' }));
     const ontoSelect = await screen.findByLabelText('归属本体');
     await user.selectOptions(ontoSelect, 'ontology/air.ontology.yaml');
-    await user.click(screen.getByTestId('tab-review-files'));
-    await user.click(screen.getByTestId('tab-review-overview'));
+    await user.click(screen.getByText('完整正文'));
+    await user.click(screen.getByText('源码差异'));
     expect(screen.getByLabelText('归属本体')).toHaveValue('ontology/air.ontology.yaml');
 
     // B1: inspect rev 1 -> historical banner stays across tabs, does not leak rev 2 summary/metrics.
-    await user.click(screen.getByTestId('btn-inspect-rev-1'));
+    await user.click(screen.getByText('修订与审批记录')); await user.click(screen.getByTestId('btn-inspect-rev-1'));
     expect(await screen.findByTestId('historical-revision-banner')).toBeVisible();
-    const header = screen.getByRole('heading', { name: detail.title }).closest('header');
-    expect(header).toHaveTextContent('历史回溯第 1 次修订（当前第 2 次）');
+    expect(screen.getByTestId('historical-revision-banner')).toHaveTextContent('第 1 版，当前为第 2 版');
     expect(screen.queryByText('当前第2版最新摘要')).toBeNull();
     expect(screen.getByText('初版冻结说明')).toBeVisible();
-    expect(screen.getByText('metric:rev1_only')).toBeVisible();
+    await user.click(screen.getByText('影响范围与下游依赖'));expect(screen.getByText(/metric:rev1_only/)).toBeVisible();
     expect(screen.queryByText('metric:current_only')).toBeNull();
 
     // Banner persists on Files and Impact tabs.
-    await user.click(screen.getByTestId('tab-review-files'));
+    await user.click(screen.getByText('完整正文'));
     expect(screen.getByTestId('historical-revision-banner')).toBeVisible();
-    await user.click(screen.getByTestId('tab-review-impact'));
+    await user.click(screen.getByText('影响范围与下游依赖'));
     expect(screen.getByTestId('historical-revision-banner')).toBeVisible();
     await user.click(screen.getByTestId('btn-return-current-revision'));
     expect(screen.queryByTestId('historical-revision-banner')).toBeNull();
@@ -247,7 +247,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
     await userEvent.click(await screen.findByTestId('distill-item-prop_git_1'));
     expect(await screen.findByText(/INDEX_FAILED/)).toBeVisible();
-    expect(screen.getByText(/active_1/)).toBeVisible();
+    expect(screen.getByRole('region',{name:'交付进度'})).toHaveTextContent('active_1');
     expect(screen.getByText(/场景随所属本体发布/)).toBeVisible();
   });
 
@@ -274,7 +274,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     });
     render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
     await user.click(await screen.findByTestId('distill-item-prop_git_1'));
-    await user.click(await screen.findByTestId('tab-review-files'));
+    await user.click(await screen.findByText('联合修改其他关联文件'));
     await user.type(screen.getByLabelText('关联文件路径'),path);
     await user.click(screen.getByText('加入现有文件'));
     await user.click(screen.getByText('预览整份修订'));
@@ -311,7 +311,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     vi.stubGlobal('fetch', fetchMock);
     const view = render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
     await user.click(await screen.findByTestId('distill-item-prop_git_1'));
-    await user.click(await screen.findByTestId('tab-review-files'));
+    await user.click(await screen.findByText('联合修改其他关联文件'));
     await user.type(screen.getByLabelText('关联文件路径'), path);
     await user.click(screen.getByText('加入现有文件'));
     await user.click(screen.getByText('预览整份修订'));
@@ -358,12 +358,12 @@ describe('DistillationGitCommitFlow (#36)', () => {
     await user.click(screen.getByText('联合送审'));
     fetchMock.mockImplementation(async url => url.includes('/inbox') ? makeJsonResponse({},404) : makeJsonResponse({ code: 'OK', data: { items: [] } }));
     view.rerender(<DistillationReviewPanel canAlign project={{ ...WAREHOUSE_PROJECT, project_id: 'other' }} subView="all" onUnauthorized={onUnauthorized} />);
-    await screen.findByTestId('distill-queue-empty');
+    await screen.findByText('暂无待审提案');
     setStoredAccessToken('later-session');
     await act(async () => { resolve(makeJsonResponse({ code: 'DENIED', message: '已失效' }, 401)); });
     expect(onUnauthorized).not.toHaveBeenCalled();
     expect(getStoredAccessToken()).toBe('later-session');
-    expect(screen.getByTestId('distill-queue-empty')).toBeVisible();
+    expect(screen.getByText('暂无待审提案')).toBeVisible();
   });
 
   it('commits approved revision atomically, displays build job, and preserves local edits on 409 BASE_COMMIT_STALE', async () => {
@@ -491,7 +491,8 @@ describe('DistillationGitCommitFlow (#36)', () => {
         });
       }
 
-      if (url.endsWith('/decide') && method === 'POST') {
+      if(url.endsWith('/preview')) return previewResponse(init);
+      if(url.endsWith('/batch-decision') && method==='POST'){
         state = {
           status: 'approved',
           commitStatus: 'queued',
@@ -500,12 +501,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
           commitErrorCode: null,
           commitErrorMessage: null,
         };
-        return makeJsonResponse({
-          ok: true,
-          code: 'OK',
-          data: makeProposalDetail(state),
-          request_id: 'req_decide_ok',
-        });
+        return decisionResponse('prop_git_1');
       }
 
       return makeJsonResponse({ ok: false, code: 'NOT_FOUND', message: url, request_id: 'req_404' }, 404);
@@ -514,50 +510,49 @@ describe('DistillationGitCommitFlow (#36)', () => {
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
     render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
-    expect(await screen.findByTestId('distill-commit-badge-prop_git_1')).toHaveTextContent('提交已排队');
+    expect(await screen.findByTestId('distill-status-prop_git_1')).toHaveTextContent('提交中');
     expect(screen.getByTestId('distill-blocking-badge-prop_git_1')).toHaveClass('sr-only');
     await user.click(screen.getByTestId('distill-item-prop_git_1'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('commit-status-card')).toBeInTheDocument();
-      expect(screen.getByTestId('commit-status-value')).toHaveTextContent('提交已排队');
+      expect(screen.getByLabelText('发布进度')).toBeVisible();
+      expect(screen.getByRole('region',{name:'提案概览'})).toHaveTextContent('提交已排队');
     });
 
 
-    // Type local unsaved edit in Files tab before triggering a conflicting commit
-    await user.click(screen.getByTestId('tab-review-files'));
-    const yamlArea = screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement;
-    await user.type(yamlArea, '\n# manual note preserved');
+    expect(screen.queryByText('直接编辑源码')).toBeNull();
+    expect(screen.queryByText('联合修改其他关联文件')).toBeNull();
+    expect(screen.getByTestId('btn-distill-reopen')).toBeEnabled();
 
-    // Commit on Overview hits 409 BASE_COMMIT_STALE -> displays conflict banner & preserves draft
-    await user.click(screen.getByTestId('tab-review-overview'));
-    await user.click(screen.getByTestId('btn-commit-approved-revision'));
+    await user.click(screen.getByText('提交到 Git'));
     await waitFor(() => {
       expect(screen.getByTestId('commit-conflict-banner')).toBeInTheDocument();
     });
     expect(screen.getByTestId('commit-conflict-banner')).toHaveTextContent('BASE_COMMIT_STALE');
 
-    // Jump via conflict CTA to Files tab and verify manual YAML edit was preserved
+    // The server returns the conflicted proposal to pending review before editing is allowed.
+    const yamlArea=openSource('ontology/air.ontology.yaml') as HTMLTextAreaElement;
+    await user.type(yamlArea, '\n# manual note preserved');
     await user.click(screen.getByTestId('btn-rebase-preserve-draft'));
     expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).toContain(
       '# manual note preserved',
     );
 
     // The saved revision may only be approved after explicitly dropping local changes.
-    expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
-    await user.click(screen.getByText('撤销未保存修改'));
+    expect(screen.queryByTestId('btn-distill-approve')).toBeNull();
+    await user.click(screen.getByText('撤销全部修改'));
     expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).not.toContain('# manual note preserved');
-    await user.click(screen.getByTestId('tab-review-overview'));
+
     await waitFor(() => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-distill-approve'));
     await user.click(screen.getByLabelText('已核对 ontology/air.ontology.yaml'));
-    await user.click(screen.getByRole('button',{name:'仅批准，等待提交'}));
+    await user.click(screen.getByTestId('btn-inline-confirm-approve'));
     await waitFor(() => {
-      expect(screen.getByTestId('btn-commit-approved-revision')).toBeInTheDocument();
+      expect(screen.getByText('提交到 Git')).toBeInTheDocument();
     });
-    await user.click(screen.getByTestId('btn-commit-approved-revision'));
+    await user.click(screen.getByText('提交到 Git'));
     await waitFor(() => {
       expect(screen.getByTestId('committed-git-sha')).toHaveTextContent('a'.repeat(40));
     });

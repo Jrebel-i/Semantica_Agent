@@ -1,3 +1,4 @@
+import { openClues, openSource } from '../test/reviewFixtures';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -40,7 +41,7 @@ function start(handler:(url:string,body:unknown)=>Response|Promise<Response>|und
     return handler(route,init.body?JSON.parse(String(init.body)):null) ?? ok(route.startsWith('inbox')?inbox([row('a'),row('b')]):proposal(route.split('/').at(-1)));
   });
   vi.stubGlobal('fetch',fetch);
-  return {...render(ui()),fetch};
+  const view=render(ui());openClues();return {...view,fetch};
 }
 function startGuarded(handler:(url:string,body:unknown)=>Response|Promise<Response>|undefined=()=>undefined){
   const fetch=vi.fn(async(url:string,init:RequestInit)=>{
@@ -49,7 +50,7 @@ function startGuarded(handler:(url:string,body:unknown)=>Response|Promise<Respon
   });
   vi.stubGlobal('fetch',fetch);
   const router=createMemoryRouter([{path:'/',element:<UnsavedChanges>{ui()}</UnsavedChanges>}]);
-  return {...render(<RouterProvider router={router}/>),fetch};
+  const view=render(<RouterProvider router={router}/>);openClues();return {...view,fetch};
 }
 const click=(label:string)=>fireEvent.click(screen.getByRole('button',{name:label}));
 async function open(){fireEvent.click(await screen.findByTestId('distill-item-a'));await screen.findByText('定义 a');}
@@ -65,8 +66,7 @@ it('去重、冻结分页，409 后刷新及跨断点、切项时保留编辑',a
   await open();
   expect(screen.getAllByTestId('distill-item-a')).toHaveLength(1);
   expect(screen.getByText(/不可相加/)).toBeVisible();
-  fireEvent.keyDown(document,{key:'e'});
-  const editor=screen.getByTestId('textarea-distill-yaml');
+  const editor=openSource(path);
   fireEvent.change(editor,{target:{value:'草稿内容'}});
   resize(1366);resize(1120);resize(390);resize(width);
   expect(editor).toHaveValue('草稿内容');
@@ -76,10 +76,10 @@ it('去重、冻结分页，409 后刷新及跨断点、切项时保留编辑',a
   click('刷新列表');
   await waitFor(()=>expect(screen.queryByText(/草稿已保留/)).toBeNull());
   await waitFor(()=>expect(screen.getByTestId('distill-item-b')).toBeEnabled());
-  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('草稿内容');
+  expect(openSource(path)).toHaveValue('草稿内容');
   fireEvent.keyDown(document,{key:'j'});await screen.findByText('定义 b');
   fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');
-  fireEvent.keyDown(document,{key:'e'});
+  openSource(path);
   expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('草稿内容');
 });
 
@@ -92,7 +92,7 @@ it('输入框、IME 及可编辑区域忽略快捷键，逐文件显式确认后
     }
   });
   await open();
-  const comment=screen.getByTestId('distill-review-comment');
+  click('驳回');const comment=screen.getByTestId('distill-review-comment');
   const editable=document.createElement('div');editable.setAttribute('contenteditable','true');comment.parentElement!.append(editable);
   for(const target of [comment,screen.getByLabelText('下一步'),editable]) for(const key of ['j','k','e','v','s','Enter']) fireEvent.keyDown(target,{key,ctrlKey:['s','Enter'].includes(key)});
   editable.remove();
@@ -101,16 +101,15 @@ it('输入框、IME 及可编辑区域忽略快捷键，逐文件显式确认后
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.getByText('定义 a')).toBeVisible();
   fireEvent.keyDown(document,{key:'v'});
-  const dialog=within(screen.getByRole('dialog'));
+  const dialog=within(screen.getByTestId('inline-final-check'));
   const checks=dialog.getAllByRole('checkbox');
-  const publish=dialog.getByRole('button',{name:'批准并发布'});
+  const publish=dialog.getByTestId('btn-inline-confirm-approve');
   fireEvent.scroll(dialog.getByText('name: air'));
   expect(checks).toHaveLength(2);
   checks.forEach(check=>expect(check).not.toBeChecked());
   fireEvent.click(checks[0]);expect(publish).toBeDisabled();
-  fireEvent.keyDown(document,{key:'Enter',ctrlKey:true});expect(writes).toHaveLength(0);
-  fireEvent.click(checks[1]);expect(publish).toBeEnabled();fireEvent.click(publish);
-  await screen.findByText('确认批准并发布 1 项');
+  fireEvent.keyDown(document,{key:'Enter',ctrlKey:true});expect(writes).toHaveLength(1);
+  fireEvent.click(checks[1]);await waitFor(()=>expect(publish).toBeEnabled());expect(screen.queryByRole('dialog')).toBeNull();
   expect(writes).toHaveLength(1);
   fireEvent.keyDown(document,{key:'Enter',ctrlKey:true});
   await waitFor(()=>expect(writes).toHaveLength(2));
@@ -142,19 +141,17 @@ it.each([false,true])('按路径、ref、字段、摘要定位，兄弟实体不
     if(url.endsWith('/draft')){bodies.push(body);return ok({...proposal(),current_revision:2});}
   });
   await open();expect(screen.getByText(/移除必要筛选/)).toBeVisible();expect(screen.getByText(/等价性核验/)).toBeVisible();
-  fireEvent.click(screen.getByText('业务描述'));
-  const input=screen.getByLabelText('目标字段');expect(input).toHaveValue('订单定义');
+  click('编辑 业务描述');
+  const input=screen.getByLabelText('编辑 业务描述');expect(input).toHaveValue('订单定义');
   fireEvent.change(input,{target:{value:'新定义'}});
   fireEvent.keyDown(input,{key:'s',ctrlKey:true});expect(bodies).toHaveLength(0);
-  fireEvent.keyDown(document,{key:'e'});
-  expect(screen.getByTestId('textarea-distill-yaml')).toHaveAttribute('readonly');
-  expect(screen.queryByTestId('btn-distill-save-draft')).toBeNull();
-  fireEvent.keyDown(document,{key:'d'});
-  expect(screen.getByLabelText('目标字段')).toHaveValue('新定义');
+  expect(screen.getByTestId('btn-distill-save-draft')).toBeDisabled();
+  expect(input).toHaveValue('新定义');
+  click('应用到草稿');
   fireEvent.keyDown(document,{key:'s',ctrlKey:true});
-  if(stale){await screen.findByText(/文件摘要、修订/);expect(bodies).toHaveLength(0);expect(screen.getByLabelText('目标字段')).toHaveValue('新定义');return;}
+  if(stale){await screen.findByText(/文件摘要、修订/);expect(bodies).toHaveLength(0);expect(screen.getByText('新定义')).toBeVisible();return;}
   await screen.findByText(/已保存 rev 2/);
-  expect(bodies).toEqual([{expected_revision:1,summary_note:expect.any(String),files:[{file_path:path,operation:'update',structured_doc:{ontology:[doc.ontology[0],concept(ref,'新定义')]}},
+  expect(bodies).toEqual([{expected_revision:1,summary_note:expect.any(String),conflicts:[],pending_items:[],clarifications:{},decision_rationale:'',files:[{file_path:path,operation:'update',structured_doc:{ontology:[doc.ontology[0],concept(ref,'新定义')]}},
     {file_path:'ontology/b.ontology.yaml',operation:'update',yaml_content:'name: b'}]}]);
 });
 it.each([[ref,'description',true],['concept:missing','description',false],[ref,'constructor',false],[ref,'unknown',false]] as const)('定位 %s %s', (id,key,found)=>{
@@ -177,12 +174,12 @@ it.each([true,false])('立场与制度分列，按是否有稿提交互斥裁决
   await screen.findByText('包含取消订单');
   expect(screen.getByText(/独立 2 人 · 触发 5 次/)).toBeVisible();expect(screen.getByText('权威制度 · 制度条款')).toBeVisible();
   if(hasProposal){
-    fireEvent.click(await screen.findByText(/采用排除口径/));
+    fireEvent.click(await screen.findByText('采用来源 B 口径'));
     await screen.findByText(/已保存 rev 2/);
     expect(writes).toEqual([['items/a/draft',{expected_revision:1,summary_note:'逐项裁决',resolution_ops:[{op:'resolve_conflict',conflict_id:'conflict',chosen_side:'side_b',resolution_rationale:'排除取消订单'}]}]]);
   }else{
     fireEvent.change(screen.getByLabelText('处置方式'),{target:{value:'defer'}});click('确认处置');
-    await screen.findByText('选择事项查看业务差异与证据。');
+    await screen.findByText(/请从左侧队列/);
     expect(writes).toEqual([['cases/c1/action',{action:'defer',expected_generation:3,reason:''}]]);
   }
 });
@@ -195,7 +192,7 @@ it('精确深链独立于队列，切项目后迟到详情无法覆盖新选择'
   await screen.findByTestId('distill-item-b');
   expect(app.fetch.mock.calls.some(([url])=>url.endsWith('/items/exact'))).toBe(true);
   fireEvent.click(screen.getByTestId('distill-item-b'));await screen.findByText('定义 b');
-  app.rerender(ui('other'));await screen.findByText('暂无匹配事项');
+  app.rerender(ui('other'));openClues();await screen.findByText('暂无匹配事项');
   await act(async()=>resolve(ok(proposal('exact'))));
   expect(screen.queryByText('定义 exact')).toBeNull();expect(screen.queryByText('定义 b')).toBeNull();
 });
@@ -216,11 +213,11 @@ it('从阅读器加入批量，摘要变动后清除核对记录',async()=>{
   const a=proposal();
   start(url=>url==='items/a'?ok(a):undefined);
   await open();
-  expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeDisabled();
-  click('核对并批准');
-  const dialog=within(screen.getByRole('dialog'));
+  expect(screen.queryByText('批量批准')).toBeNull();
+  fireEvent.click(screen.getByTestId('btn-distill-approve'));
+  const dialog=within(screen.getByTestId('inline-final-check'));
   for(const check of dialog.getAllByRole('checkbox')) fireEvent.click(check);
-  click('加入批量预览');expect(screen.getByText('批量批准')).toBeEnabled();
+  click('加入批量审校');expect(screen.getByText('批量批准')).toBeEnabled();
   fireEvent.click(screen.getByTestId('distill-item-b'));await screen.findByText('定义 b');
   a.files[1].content_sha256='changed';await open();
   expect(screen.queryByText('批量批准')).toBeNull();
@@ -261,14 +258,14 @@ it.each(['断网','服务异常','缺失快照'])('首次%s后重试仍走事项
   fireEvent.click(await screen.findByText('重试'));
   await screen.findByTestId('distill-item-a');
   expect(attempts).toBe(2);
-  expect(app.fetch.mock.calls.every(([url])=>url.includes('/inbox'))).toBe(true);
+  expect(app.fetch.mock.calls.slice(1).every(([url])=>url.includes('/inbox'))).toBe(true);
 });
 
 it('切项后返回队列恢复当前触发行焦点，隐藏面板不处理快捷键',async()=>{
   const app=start();await open();
   fireEvent.keyDown(document,{key:'j'});await screen.findByText('定义 b');
   click('返回审校列表');expect(screen.getByTestId('distill-item-b')).toHaveFocus();
-  await open();fireEvent.keyDown(document,{key:'e'});
+  await open();openSource(path);
   fireEvent.change(screen.getByTestId('textarea-distill-yaml'),{target:{value:'未保存'}});
   app.container.hidden=true;
   for(const key of ['s','j','k','e','d','v','Enter']) fireEvent.keyDown(document,{key,ctrlKey:key==='s'||key==='Enter'});
@@ -301,7 +298,7 @@ it('仅逐条核验需要个人核验的主动补充，排除传统缺口与明�
   expect(screen.queryByTestId('verify-source-gap')).toBeNull();
   expect(screen.queryByTestId('verify-source-skip')).toBeNull();
   fireEvent.click(within(group).getByRole('radio',{name:'部分采纳'}));
-  click('提交全部个人核验');
+  click('保存核验结果');
   await screen.findByText(/已保存 rev 2/);
   expect(writes).toEqual([expect.objectContaining({resolution_ops:[
     {op:'verify_correction',source_refs:['supp'],conclusion:'partially_accepted'},
@@ -324,13 +321,13 @@ it.each([false,true])('同立场多人、相反立场按冻结信号一次核验
   await open();
   const pick=(id:string,label:string)=>fireEvent.click(within(screen.getByTestId(`verify-source-${id}`)).getByRole('radio',{name:label}));
   await screen.findByTestId('verify-source-r0');
-  expect(screen.getByTestId('verify-source-r0')).toHaveTextContent(/纠错 #1 · 包含 · 甲建议/);
+  await waitFor(()=>expect(screen.getByTestId('verify-source-r0')).toHaveTextContent(/纠错 #1.*包含.*甲建议/));
   pick('r0',reject?'不采纳':'采纳');
-  expect(screen.getByText('提交全部纠错核验')).toBeDisabled();
+  expect(screen.getByText('保存核验结果')).toBeDisabled();
   pick('r1',reject?'不采纳':'部分采纳');
   pick('r2',reject?'不采纳':'无关');
   expect(writes).toHaveLength(0);
-  click('提交全部纠错核验');await screen.findByText(/已保存 rev 2/);
+  click('保存核验结果');await screen.findByText(/已保存 rev 2/);
   expect(writes).toEqual([expect.objectContaining({expected_revision:1,resolution_ops:reject?
     [{op:'verify_correction',source_refs:['r0','r1','r2'],conclusion:'rejected'}]:
     ['accepted','partially_accepted','unrelated'].map((conclusion,i)=>({op:'verify_correction',source_refs:[`r${i}`],conclusion}))})]);
@@ -347,17 +344,17 @@ it('裁决、核验和无稿处置在切项、断点和过期刷新后恢复，�
   });
   await open();
   const change=async(label:string|RegExp,value:string)=>fireEvent.change(await screen.findByLabelText(label),{target:{value}});
-  await change('裁决说明','保留说明');
+  await change('核验说明','保留说明');
   fireEvent.click(within(await screen.findByTestId('verify-source-r')).getByRole('radio',{name:'采纳'}));
   fireEvent.keyDown(document,{key:'j'});
   await change('处置方式','merge');await change('目标事项','目的地');await change('处置方式','assign_domain_owner');
   await change('负责人','张三');await change('业务域','航旅');await change('处置理由','核实');
   click('下一页');fireEvent.click(await screen.findByText('刷新列表'));
   await waitFor(()=>expect(screen.queryByText('刷新列表')).toBeNull());
-  resize(1120);fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');fireEvent.click(screen.getByRole('button',{name:/查看立场与证据/}));
-  expect(await screen.findByLabelText('裁决说明')).toHaveValue('保留说明');
+  resize(1120);fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');
+  expect(await screen.findByLabelText('核验说明')).toHaveValue('保留说明');
   expect(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'})).toBeChecked();resize(1366);
-  click('重置裁决');expect(screen.getByLabelText('裁决说明')).toHaveValue('');
+  click('重置核验');expect(screen.getByLabelText('核验说明')).toHaveValue('');
   fireEvent.click(screen.getByTestId('distill-item-d'));
   expect(await screen.findByLabelText('负责人')).toHaveValue('张三');expect(screen.getByLabelText('业务域')).toHaveValue('航旅');
   expect(screen.getByLabelText('处置理由')).toHaveValue('核实');await change('处置方式','merge');expect(screen.getByLabelText('目标事项')).toHaveValue('目的地');
@@ -413,16 +410,16 @@ it.each([false,true])('人工对账防双击，失败可重试，切项忽略迟
   const pending=new Promise<Response>(resolve=>{finish=resolve;});
   let calls=0;
   const app=start(url=>{
-    if(url==='items/a') return ok({...proposal(),delivery:{effective:false,eligibility:'blocked',waiting_reason:'group_needs_reconcile',group_id:'g'}});
+    if(url==='items/a') return ok({...proposal(),status:'approved',delivery:{effective:false,eligibility:'blocked',waiting_reason:'group_needs_reconcile',group_id:'g'}});
     if(url==='commit-groups/g/reconcile') return ++calls===1?pending:ok({group_id:'g'});
   });
-  await open();const button=screen.getByText('人工对账');fireEvent.click(button);fireEvent.click(button);
+  await open();const button=screen.getByText('核验 Git 并恢复补记');fireEvent.click(button);fireEvent.click(button);
   expect(button).toBeDisabled();expect(calls).toBe(1);
   if(leave){history.replaceState({},'','/p/dw/distillation/all?proposal=b');app.rerender(ui());await screen.findByText('定义 b');}
   await act(async()=>finish(jsonResponse({code:'FAILED',message:'对账失败'},500)));
   if(leave){expect(screen.queryByText(/对账失败/)).toBeNull();expect(screen.getByText('定义 b')).toBeVisible();return;}
-  await screen.findByText(/对账失败/);click('人工对账');await waitFor(()=>expect(calls).toBe(2));
-  await waitFor(()=>expect(screen.getByText('人工对账')).toBeEnabled());
+  await screen.findByText(/对账失败/);click('核验 Git 并恢复补记');await waitFor(()=>expect(calls).toBe(2));
+  await waitFor(()=>expect(screen.getByText('核验 Git 并恢复补记')).toBeEnabled());
 });
 
 it('批量提交等待响应时禁止重复点击，无资产或构建权限不能切到对应交付方式',async()=>{
@@ -433,10 +430,10 @@ it('批量提交等待响应时禁止重复点击，无资产或构建权限不�
     if(url==='batch-decision/preview') return ok(preview());
     if(url==='batch-decision'){calls++;return pending;}
   });
-  app.rerender(<DistillationReviewPanel project={project} subView="all"/>);
-  await open();click('核对并批准');
-  within(screen.getByRole('dialog')).getAllByRole('checkbox').forEach(el=>fireEvent.click(el));
-  click('加入批量预览');click('批量批准');
+  app.rerender(<DistillationReviewPanel project={project} subView="all"/>);openClues();
+  await open();fireEvent.click(screen.getByTestId('btn-distill-approve'));
+  within(screen.getByTestId('inline-final-check')).getAllByRole('checkbox').forEach(el=>fireEvent.click(el));
+  click('加入批量审校');click('批量批准');
   const button=await screen.findByText('确认批准并移交 1 项');
   for(const name of ['批准并发布','批准并提交']) expect(screen.getByRole('option',{name})).toBeDisabled();
   fireEvent.click(button);fireEvent.click(button);expect(calls).toBe(1);expect(button).toBeDisabled();
@@ -455,7 +452,7 @@ it('B4: 409 刷新同步重载详情；仅 revision 变化也能检出旧右栏�
     if(url==='items/a') return ok({...proposal(),current_revision:rev,revision_sources:sources});
   });
   await open();
-  fireEvent.change(await screen.findByLabelText('裁决说明'),{target:{value:'旧版裁决说明'}});
+  fireEvent.change(await screen.findByLabelText('核验说明'),{target:{value:'旧版核验说明'}});
   fireEvent.click(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'}));
   fireEvent.click(within(screen.getByTestId('verify-source-old_src')).getByRole('radio',{name:'不采纳'}));
   // 离开保护已激活
@@ -468,28 +465,28 @@ it('B4: 409 刷新同步重载详情；仅 revision 变化也能检出旧右栏�
   sources=[{source_channel:'correction',source_id:'r'}];
   click('下一页');
   fireEvent.click(await screen.findByText('刷新列表'));
-  await screen.findByText(/已保留旧版右栏草稿/);
+  await screen.findByText(/已保留旧版核验草稿/);
   // B4-2: 旧稿待恢复期间右栏输入与重置按钮均禁用，防止覆盖旧稿
-  expect(await screen.findByLabelText('裁决说明')).toBeDisabled();
-  expect(screen.getByText('重置裁决')).toBeDisabled();
-  expect(screen.getByText('核对旧版右栏草稿')).toBeVisible();
+  expect(await screen.findByLabelText('核验说明')).toBeDisabled();
+  expect(screen.getByText('重置核验')).toBeDisabled();
+  expect(screen.getByText('核对旧版核验草稿')).toBeVisible();
   click('恢复到当前版本');
-  expect(await screen.findByLabelText('裁决说明')).toHaveValue('旧版裁决说明');
-  expect(screen.getByLabelText('裁决说明')).toBeEnabled();
+  expect(await screen.findByLabelText('核验说明')).toHaveValue('旧版核验说明');
+  expect(screen.getByLabelText('核验说明')).toBeEnabled();
   expect(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'})).toBeChecked();
 
   // 再次修订变化后直接核对已恢复草稿中 old_src 已被过滤，再舍弃旧稿验证 beforeunload 释放
   rev=3;
   click('下一页');
   fireEvent.click(await screen.findByText('刷新列表'));
-  await screen.findByText(/已保留旧版右栏草稿/);
-  fireEvent.click(screen.getByText('核对旧版右栏草稿'));
-  const restoredPreview=screen.getByText(/"note": "旧版裁决说明"/);
+  await screen.findByText(/已保留旧版核验草稿/);
+  fireEvent.click(screen.getByText('核对旧版核验草稿'));
+  const restoredPreview=screen.getByText(/"note": "旧版核验说明"/);
   expect(restoredPreview.textContent).toContain('"r": "accepted"');
   expect(restoredPreview.textContent).not.toContain('old_src');
-  click('舍弃旧版右栏草稿');
-  await waitFor(()=>expect(screen.queryByText(/已保留旧版右栏草稿/)).toBeNull());
-  expect(screen.getByLabelText('裁决说明')).toHaveValue('');
+  click('舍弃旧版核验草稿');
+  await waitFor(()=>expect(screen.queryByText(/已保留旧版核验草稿/)).toBeNull());
+  expect(screen.getByLabelText('核验说明')).toHaveValue('');
   const guardAfter=new Event('beforeunload',{cancelable:true});
   window.dispatchEvent(guardAfter);
   expect(guardAfter.defaultPrevented).toBe(false);
@@ -513,7 +510,7 @@ it('B4-1: 仅修改主稿时，刷新加载中、详情请求失败与修订变�
     }
   });
   await open();
-  fireEvent.keyDown(document,{key:'e'});
+  openSource(path);
   fireEvent.change(screen.getByTestId('textarea-distill-yaml'),{target:{value:'仅修改主稿内容'}});
   expect(checkBeforeUnload()).toBe(true);
 
@@ -553,20 +550,21 @@ it('B4-1: 旧修订已加入批量并填写意见时，修订变化进入 older 
     if(url==='items/a') return ok({...proposal(),current_revision:rev});
   });
   await open();
-  fireEvent.change(screen.getByTestId('distill-review-comment'),{target:{value:'旧批量意见'}});
-  click('核对并批准');
-  within(screen.getByRole('dialog')).getAllByRole('checkbox').forEach(el=>fireEvent.click(el));
-  click('加入批量预览');
+  click('驳回');fireEvent.change(screen.getByTestId('distill-review-comment'),{target:{value:'旧批量意见'}});
+  fireEvent.click(screen.getByTestId('btn-distill-approve'));
+  within(screen.getByTestId('inline-final-check')).getAllByRole('checkbox').forEach(el=>fireEvent.click(el));
+  click('加入批量审校');
   expect(checkBeforeUnload()).toBe(true);
 
   rev=2;
   click('下一页');
   fireEvent.click(await screen.findByText('刷新列表'));
   await screen.findByText(/已保留旧版人工稿/);
-  expect(screen.getByTestId('distill-review-comment')).toHaveValue('');
+  expect(screen.queryByTestId('distill-review-comment')).toBeNull();
   expect(checkBeforeUnload()).toBe(true);
   click('舍弃旧版人工稿，使用当前修订');
   await waitFor(()=>expect(screen.queryByText(/已保留旧版人工稿/)).toBeNull());
+  click('驳回');
   expect(screen.getByTestId('distill-review-comment')).toHaveValue('');
   expect(checkBeforeUnload()).toBe(false);
 });

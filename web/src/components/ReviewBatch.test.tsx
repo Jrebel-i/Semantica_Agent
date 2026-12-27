@@ -1,10 +1,27 @@
+import { openSource } from '../test/reviewFixtures';
 import {fireEvent,render,screen,within,waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import type {components} from '../api/schema.generated';
 import {DistillationReviewPanel} from './DistillationReviewPanel';
+import {ReviewWorkspace, useReview} from './ReviewBatch';
 
 const project={project_id:'dw',type:'warehouse',status:'active',name:'甲'} as components['schemas']['ProjectItem'];
+it('撤权时清空提案队列、线索和反馈的筛选缓存',()=>{
+  let workspace!: ReturnType<typeof useReview>;
+  function Consumer(){
+    workspace=useReview();
+    return <button onClick={workspace.deny}>模拟撤权</button>;
+  }
+  render(<ReviewWorkspace projectId="dw" canAlign canReadBuilds onUnauthorized={undefined}><Consumer/></ReviewWorkspace>);
+  workspace.queues.set('all',{tab:'all',page:1,search:'敏感口径',layer:'',sourceFilter:'',statusFilter:'',id:'a'});
+  workspace.inboxFilters.set('all',{keyword:'受限线索'});
+  workspace.filters.set('gaps',{keyword:'受限问题',status:'',offset:0});
+  fireEvent.click(screen.getByText('模拟撤权'));
+  expect(screen.getByRole('alert')).toHaveTextContent('无权访问');
+  for(const cache of [workspace.queues,workspace.inboxFilters,workspace.filters]) expect(cache.size).toBe(0);
+});
+
 const root='/api/v1/distillation/dw/';
 function proposal(id:string,source='manual',rev=1){
   return {project_id:'dw',source,proposal_id:id,title:'定义 '+id,status:'pending_review',
@@ -39,12 +56,25 @@ async function start(handler:(path:string,body:unknown)=>Response|Promise<Respon
 }
 async function checkFiles(user:ReturnType<typeof userEvent.setup>){
   const approve=await screen.findByTestId('btn-distill-approve');
+  if(approve.hasAttribute('disabled') && !screen.queryByText('逐文件核对')){
+    await user.click(screen.getByLabelText('更多工具'));
+    await user.click(screen.getByText('批量审校模式'));
+  }
   await user.click(approve.hasAttribute('disabled')?screen.getByText('逐文件核对'):approve);
-  for(const check of within(screen.getByRole('dialog')).getAllByRole('checkbox')) await user.click(check);
+  const checkPanel=within(screen.getByTestId('inline-final-check'));
+  for(const check of checkPanel.queryAllByRole('checkbox')) await user.click(check);
 }
 async function joinBatch(user:ReturnType<typeof userEvent.setup>){
   await checkFiles(user);
-  await user.click(screen.getByText('加入批量预览'));
+  await user.click(screen.getByText('加入批量审校'));
+}
+async function expandTools(user:ReturnType<typeof userEvent.setup>){
+  const summary=await screen.findByText('修订辅助工具');
+  if(!summary.closest('details')?.open) await user.click(summary);
+}
+async function editSource(){
+  await screen.findByText('直接编辑源码');
+  openSource('ontology/a.ontology.yaml');
 }
 afterEach(()=>{vi.unstubAllGlobals();});
 
@@ -60,7 +90,7 @@ it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migr
       items:[{fingerprint:'f',anchor:{doc_id:'流程',version_id:'v1',start_line:1,end_line:2},status:'MERGED',rules:[{fingerprint:'s',destination:'skip',reason:'签名页无业务内容'}]}]});
     return reply(null);
   },'review',{canAlign:true});
-  await user.click(await screen.findByRole('button',{name:'核对迁移去向与出处'}));
+  await expandTools(user);await user.click(await screen.findByRole('button',{name:'核对迁移去向与出处'}));
   expect(await screen.findByText('签名页无业务内容')).toBeVisible();
   expect(screen.getByText(/已用 6 批.*120\/500/)).toBeVisible();
   expect(screen.getByText(/技术阻断.*第七批待续扫/)).toBeVisible();
@@ -72,13 +102,14 @@ it('只变更证据时沿用原提交，排队不等于已生效',async()=>{
     impact_summary:{evidence_only:true,evidence_changes:[{entity_ref:'metric:gmv',previous_revision:1,removed:['旧依据'],added:['新依据']}]},
     delivery:{state:'queued',current_release:'旧发布',effective:false,job_id:'job'}};
   const {user}=await start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
-  expect(await screen.findByText(/交付进度 · 构建已排队/)).toBeVisible();
+  await user.click(await screen.findByText('交付详情'));expect(screen.getByText(/交付进度 · 构建已排队/)).toBeVisible();
   expect(screen.getByText(/新增依据 · 新依据/)).toBeVisible();
-  expect(screen.queryByTestId('btn-commit-approved-revision')).toBeNull();
-  expect(screen.queryByText(/已生效/)).toBeNull();
-  await user.click(screen.getByText('原文件（无变更）'));
-  expect(screen.queryByTestId('distill-file-diff')).toBeNull();
-  expect(screen.getByTestId('textarea-distill-yaml')).toHaveAttribute('readonly');
+  expect(screen.queryByText('提交到 Git')).toBeNull();
+  expect(screen.queryByTestId('btn-distill-reopen')).toBeNull();
+  expect(screen.getByLabelText('发布进度').querySelector('[aria-current]')).not.toHaveTextContent('已生效');
+  expect(screen.getByText(/仅证据修订 · 文件正文无变更/)).toBeVisible();
+  expect(screen.queryByText('源码差异')).toBeNull();
+  expect(screen.queryByText('直接编辑源码')).toBeNull();
   expect(screen.queryByTestId('btn-distill-save-draft')).toBeNull();
 });
 
@@ -87,7 +118,7 @@ it('手工修订有阻塞时禁止批准，单条和批量驳回都需要理由'
   const {user}=await start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
   await joinBatch(user);
   expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
-  expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
+  await user.click(screen.getByText('驳回'));expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
   expect(screen.getByText('批量驳回')).toBeDisabled();
   await user.type(screen.getByTestId('distill-review-comment'),'依据有误');
   expect(screen.getByText('批量驳回')).toBeEnabled();
@@ -126,7 +157,7 @@ it('batch approves reviewed snapshots across pages, retaining the conflicting re
   await user.click(screen.getByRole('button',{name:'返回审校列表'}));
   await user.click(screen.getByText('下一页'));
   await user.click(await screen.findByTestId('distill-item-b'));
-  await user.type(await screen.findByTestId('distill-review-comment'),'已核对字段');
+  await user.click(await screen.findByText('驳回'));await user.type(await screen.findByTestId('distill-review-comment'),'已核对字段');
   await joinBatch(user);
   await user.click(screen.getByText('批量批准'));
   const dialog=within(screen.getByRole('dialog'));
@@ -136,7 +167,7 @@ it('batch approves reviewed snapshots across pages, retaining the conflicting re
   await user.click(dialog.getByText('确认批准并移交 2 项'));
   expect(await screen.findByText(/REVISION_CONFLICT/)).toBeVisible();
   expect(screen.getByTestId('distill-review-comment')).toHaveValue('已核对字段');
-  expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
+  expect(screen.getByText('移出批量')).toBeEnabled();
   expect(screen.getByText('批量批准')).toBeDisabled();
   expect(writes).toEqual([{protocol_version:2,delivery_mode:'approve_handoff',preview_digest:'signature',idempotency_key:expect.any(String),items:['a','b'].map(id=>({proposal_id:id,action:'approve',expected_revision:1,
     expected_manifest_sha256:id+'manifest1',expected_evidence_sha256:id+'anchors1',comment:id==='a'?'':'已核对字段'}))}]);
@@ -150,19 +181,19 @@ it('restores unsaved edits and filters across channel changes and blocks stale a
     if(path==='items/a') return reply(proposal('a','manual',rev));
     return reply({items:[],total:0});
   },'all',{canAlign:true});
-  await screen.findByTestId('tab-review-files');
+  await screen.findByText('直接编辑源码');
   await user.click(screen.getByRole('button',{name:'筛选'}));
   await user.selectOptions(screen.getByLabelText('提案层级'),'ontology');
   await user.type(screen.getByLabelText('提案关键词'),'订单{Enter}');
-  await joinBatch(user);
-  await user.click(screen.getByTestId('tab-review-files'));
+  await user.click(await screen.findByTestId('distill-item-a'));await joinBatch(user);
+  await editSource();
   await user.type(screen.getByTestId('textarea-distill-yaml'),' changed');
   expect(screen.queryByText('批量批准')).toBeNull();
-  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  expect(screen.queryByTestId('btn-distill-approve')).toBeNull();
   visit('gaps');
   await screen.findByText('没有符合条件的问题。');
   visit('all');
-  await user.click(await screen.findByTestId('tab-review-files'));
+  await editSource();await user.click(screen.getByRole('button',{name:/筛选/}));
   expect(screen.getByLabelText('提案层级')).toHaveValue('ontology');
   expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 changed');
   expect(paths.some(path=>path.includes('layer=ontology') && path.includes('keyword='+encodeURIComponent('订单')))).toBe(true);
@@ -186,7 +217,7 @@ it.each(['prev', 'review_2', 'p-42'])('only adopts the server preview %s and res
       draft:{expected_revision:1,files:[{file_path:'ontology/a.ontology.yaml',operation:'update',yaml_content:'name: revised'}],evidence_refs:['doc:2']}});
     return reply(proposal('a','correction',++rev));
   });
-  await user.type(await screen.findByLabelText('重生成提示'),'核对口径');
+  await expandTools(user);await user.type(await screen.findByLabelText('重生成提示'),'核对口径');
   await user.click(screen.getByText('重生成预览'));
   expect(await screen.findByText('name: revised')).toBeVisible();
   expect(screen.getByText('doc:2')).toBeVisible();
@@ -194,7 +225,7 @@ it.each(['prev', 'review_2', 'p-42'])('only adopts the server preview %s and res
   await user.click(screen.getByText('采纳为新修订'));
   await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 2'));
   expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
-  await user.click(screen.getByText('恢复初稿'));
+  await expandTools(user);await user.click(screen.getByText('恢复初稿'));
   expect(writes).toHaveLength(2);
   await user.click(screen.getByText('确认恢复为新修订'));
   await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3'));
@@ -238,7 +269,7 @@ it.each([
   const item={...proposal('a'),status:'approved',committed_sha:'new',commit_status:'committed',
     delivery:{current_commit:current,current_release:'rel',effective,state,build_commit:'new',job_id:'j1'}};
   await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
-  expect(await screen.findByText('交付进度 · '+label)).toBeVisible();
+  fireEvent.click(await screen.findByText('交付详情'));expect(await screen.findByText('交付进度 · '+label)).toBeVisible();
   expect(screen.queryByText(/仅交付管理清单/)).toBeNull();
   expect(screen.queryByLabelText('已审阅整份修订，加入批量')).toBeNull();
 });
@@ -260,7 +291,7 @@ it.each(['review-head','merged-head'])('clears failed delivery on refresh after 
   delivery={...delivery,state:'succeeded',job_id:'retry-job',failure:null,effective:true,
     current_commit:buildCommit,current_release:'retry-release'};
   await user.click(within(failed).getByRole('button',{name:'刷新交付状态'}));
-  expect(await screen.findByText('交付进度 · 已生效')).toBeVisible();
+  await user.click(await screen.findByText('交付详情'));expect(await screen.findByText('交付进度 · 已生效')).toBeVisible();
   const active=screen.getByRole('region',{name:'交付进度'});
   expect(active).toHaveTextContent('Git 提交 · review-head');
   expect(active).toHaveTextContent('构建 · succeeded retry-job');
@@ -277,7 +308,7 @@ it('opens a gap under the question and keeps the same draft through wide and com
   await user.type(screen.getByLabelText('问题或编号'),'订单{Enter}');
   await user.click(await screen.findByRole('button',{name:/如何计算订单/}));
   await user.click(await screen.findByText('查看候选定义与修订'));
-  await user.click(await screen.findByTestId('tab-review-files'));
+  await editSource();
   await user.type(screen.getByTestId('textarea-distill-yaml'),' amended');
   await user.click(screen.getByText('宽屏编辑'));
   expect(screen.getByText('返回问题详情')).toHaveFocus();
@@ -302,11 +333,11 @@ it('仅审校权限不能批量批准纯证据修订，但能保留选择并填�
     if(body) writes.push(body);
     return reply(path.startsWith('items?')?{items:[item],total:1}:item);
   },'all',{canAlign:false,canRetryFeedback:false});
-  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   expect(screen.getByText(/a · 批准仅证据修订需要知识资产权限/)).toBeVisible();
   expect(screen.getByText('批量批准')).toBeDisabled();
   await user.click(screen.getByText('批量批准'));
-  await user.type(screen.getByTestId('distill-review-comment'),'依据待补充');
+  await user.click(screen.getByText('驳回'));await user.type(screen.getByTestId('distill-review-comment'),'依据待补充');
   expect(screen.getByText('批量驳回')).toBeEnabled();
   expect(writes).toEqual([]);
 });
@@ -330,7 +361,7 @@ it('keeps local YAML and feedback when regeneration fails and disables acceptanc
     if(path==='items/a/re-reason')return reply(body?{revision:1,status:'failed',error_code:'TIMEOUT'}:null);
     return reply(path.startsWith('items?')?{items:[item],total:1}:item);
   });
-  await user.click(await screen.findByTestId('tab-review-files'));
+  await editSource();await expandTools(user);
   await user.type(screen.getByTestId('textarea-distill-yaml'),' 类型未确认');
   await user.click(screen.getByText('重生成预览'));
   expect(await screen.findByText(/重生成失败/)).toBeVisible();
@@ -343,11 +374,11 @@ it('returns focus to the same row and ignores a late decision for a previous pro
   const wait=new Promise<Response>(resolve=>{finish=resolve;});
   const {user,visit}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[proposal('a'),proposal('b')],total:2});
-    if(path.endsWith('decide')) return wait;
+    if(path==='batch-decision') return wait;
     return reply(proposal(path.slice(6)));
   });
   await checkFiles(user);
-  await user.click(screen.getByText('仅批准，等待提交'));
+  await user.click(screen.getByTestId('btn-inline-confirm-approve'));
   expect(screen.getByRole('button',{name:'返回审校列表'})).toBeDisabled();
   visit('conversation');
   visit('review');
@@ -358,7 +389,7 @@ it('returns focus to the same row and ignores a late decision for a previous pro
   await screen.findByRole('heading',{name:'定义 b'});
   await user.click(screen.getByTestId('btn-mobile-back-to-list'));
   expect(trigger()).toHaveFocus();
-  finish(reply({...proposal('a'),status:'approved'}));
+  finish(reply({items:[{proposal_id:'a',ok:true}]}));
   await user.click(trigger());
   expect(await screen.findByRole('heading',{name:'定义 b'})).toBeVisible();
   expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
@@ -375,7 +406,7 @@ it('prevents approval when a required check is unresolved but allows a reasoned 
     }
     return reply(item);
   });
-  await user.type(await screen.findByTestId('distill-review-comment'),'待核对');
+  await user.click(await screen.findByText('驳回'));await user.type(await screen.findByTestId('distill-review-comment'),'待核对');
   await joinBatch(user);
   expect(screen.getByText('批量批准')).toBeDisabled();
   await user.click(screen.getByText('批量驳回'));
@@ -407,7 +438,7 @@ it('approves eligible rows without sending or clearing blocked selections',async
   await user.click(modal.getByText('确认批准并移交 1 项'));
   expect(await screen.findByText(/本批成功 1 项，待核对 1 项/)).toBeVisible();
   expect(screen.getByText(/b · 存在未决事项/)).toBeVisible();
-  expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
+  expect(screen.getByText('移出批量')).toBeEnabled();
   expect(writes).toEqual([{protocol_version:2,delivery_mode:'approve_handoff',preview_digest:'signature',idempotency_key:expect.any(String),items:[expect.objectContaining({proposal_id:'a'})]}]);
 });
 it('saves edited YAML and evidence together when saving from evidence',async()=>{
@@ -421,21 +452,21 @@ it('saves edited YAML and evidence together when saving from evidence',async()=>
     }
     return reply(item);
   },'all',{canAlign:true});
-  await user.click(await screen.findByTestId('tab-review-files'));
+  await editSource();
   await user.type(screen.getByTestId('textarea-distill-yaml'),' changed');
-  await user.click(screen.getByTestId('tab-review-evidence'));
+  await user.click(screen.getByText('更多依据'));
   await user.type(screen.getByTestId('input-evidence-rationale'),'已核对');
-  await user.click(screen.getByTestId('btn-save-evidence-revision'));
+  await user.click(screen.getByTestId('btn-distill-save-draft'));
   expect(writes).toEqual([expect.objectContaining({expected_revision:1,decision_rationale:'已核对',
     files:[{operation:'update',file_path:'ontology/a.ontology.yaml',yaml_content:'name: a1 changed'}]})]);
-  await user.click(screen.getByTestId('tab-review-files'));
+  await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 2'));await editSource();
   expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 changed');
 });
 it('requires a nonblank alignment reason for individual and batch rejection',async()=>{
   const item=proposal('a','b_zone_alignment');
   const {user}=await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
   await joinBatch(user);
-  const comment=screen.getByTestId('distill-review-comment');
+  await user.click(screen.getByText('驳回'));const comment=screen.getByTestId('distill-review-comment');
   await user.type(comment,'   ');
   expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
   expect(screen.getByText('批量驳回')).toBeDisabled();
@@ -447,7 +478,7 @@ it('requires a nonblank alignment reason for individual and batch rejection',asy
 it('reads the frozen file in both modes for a historical revision with the same path',async()=>{
   function revision(rev:number){
     const item=proposal('a','manual',rev);
-    return {...item,revision_id:'r'+rev,revision:rev,
+    return {...item,revision_id:'r'+rev,revision:rev,semantic_diff_status:'ready',semantic_diffs:[{file_path:item.file_paths[0],ref:'concept:air__order',kind:'concept',field_diffs:[{field:'display_name',label:'名称',after:'名称'+rev}]}],
       files:[{...item.files[0],structured_doc:{version:'0.3.0.dev0',name:'a',ontology:[{concept:'Order',type:'ValueType',extends:['String'],description:'订单',annotations:{semantica:{schema_version:1,ref:'concept:air__order',display_name:'名称'+rev}}}]}}]};
   }
   const current={...revision(2),revisions:[revision(1),revision(2)]};
@@ -457,18 +488,15 @@ it('reads the frozen file in both modes for a historical revision with the same 
     const {revision_id,revision:rev,...detail}=current;
     return reply(detail);
   });
-  await user.click(await screen.findByTestId('btn-inspect-rev-1'));
+  await user.click(await screen.findByText('修订与审批记录'));await user.click(await screen.findByTestId('btn-inspect-rev-1'));
   await screen.findByTestId('historical-revision-banner');
-  await user.click(screen.getByTestId('tab-review-files'));
-  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1');
-  await user.click(screen.getByTestId('btn-mode-form'));
-  expect(screen.getByTestId('input-distill-form-display-name')).toHaveValue('名称1');
-  await user.click(screen.getByTestId('tab-review-overview'));
-  await user.click(screen.getByTestId('btn-return-current-revision'));
-  await user.click(screen.getByTestId('tab-review-files'));
-  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a2');
-  await user.click(screen.getByTestId('btn-mode-form'));
-  expect(screen.getByTestId('input-distill-form-display-name')).toHaveValue('名称2');
+  for(const rev of [1,2]){
+    if(rev===2) await user.click(screen.getByTestId('btn-return-current-revision'));
+    await user.click(screen.getByText('完整正文'));
+    expect(screen.getByText('name: a'+rev)).toBeVisible();
+    await user.click(screen.getByText('业务差异'));
+    expect(screen.getByText('名称'+rev)).toBeVisible();
+  }
 });
 
 it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('跨篇归并沿用 %s 的人工稿修订，预览不落稿',async source=>{
@@ -485,7 +513,7 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
       evidence_items:[{doc_id:'doc2',version_id:'v2',start_line:2,end_line:4}]}});
     return reply(null);
   },'all',{canAlign:true});
-  await user.click(await screen.findByRole('button',{name:'跨篇归并'}));
+  await expandTools(user);await user.click(await screen.findByRole('button',{name:'跨篇归并'}));
   await user.type(screen.getByLabelText('指定概念'),'订单');
   await user.click(screen.getByText('预览范围'));
   expect(await screen.findByText('范围内没有可迁移的概念')).toBeVisible();

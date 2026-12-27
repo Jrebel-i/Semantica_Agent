@@ -1,5 +1,5 @@
 import { useUnsavedChanges } from './UnsavedChanges';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { patchDistillationDraft, type DistillationProposalDetail } from '../lib/distillationApi';
 import { fetchScenarioEditor } from '../lib/semanticsApi';
@@ -100,20 +100,35 @@ export function AssignOntology({detail,refresh,onDenied,busy}:{detail:Assignment
 type JointProps = {
   detail: DistillationProposalDetail;
   edits: Record<string,string>;
+  extra?: BatchChange[];
+  onChangeExtra?: (next: BatchChange[]) => void;
+  draftPath?: string;
+  onChangeDraftPath?: (next: string) => void;
   busy: boolean;
   onDenied: (result: ApiResult<unknown>) => void;
   submit: (files: BatchChange[], digest: string) => void;
 };
 
-export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps) {
-  const [path,setPath] = useState('');
-  const [extra,setExtra] = useState<BatchChange[]>([]);
+export function JointRevision({detail, edits, busy, submit, onDenied, extra: controlledExtra, onChangeExtra,
+  draftPath, onChangeDraftPath}:JointProps) {
+  const [localPath,setLocalPath] = useState('');
+  const [localExtra,setLocalExtra] = useState<BatchChange[]>([]);
+  const path = draftPath ?? localPath;
+  const extra = controlledExtra ?? localExtra;
+  const setPath = onChangeDraftPath ?? setLocalPath;
+  const setExtra = onChangeExtra ?? setLocalExtra;
   const [error,setError] = useState('');
   const [pending,setPending] = useState(false);
-  useUnsavedChanges(extra.length > 0 || !!path);
+  useUnsavedChanges(extra.length > 0 || !!path.trim());
   const [preview,setPreview] = useState<{data:BatchPreview; edits:JointProps['edits']}>();
   const [controller] = useState(() => new RequestGenerationGuard());
-  useEffect(() => () => controller.abort(),[controller]);
+  // Undo or replacement of the controlled draft also invalidates pending reads and previews.
+  useLayoutEffect(() => {
+    setPending(false);
+    setPreview(undefined);
+    setError('');
+    return () => controller.abort();
+  },[controller,extra,path]);
   const files:BatchChange[] = detail.files.map(f => f.operation === 'delete'
     ? {file_path:f.file_path,operation:'delete'}
     : {file_path:f.file_path,operation:f.operation === 'create' ? 'create':'update',yaml_content:edits[f.file_path] ?? f.yaml_content});
@@ -172,7 +187,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps
       <button className={button} onClick={()=>{setExtra(extra.filter(row=>row!==f));setPreview(undefined);}}>移出修订</button>
     </div>)}
     {error && <p role="alert">{error}</p>}
-    <button className={button} onClick={()=>void check()}>预览整份修订</button>
+    <button className={button} disabled={!!path.trim()} onClick={()=>void check()}>预览整份修订</button>
     {data && <RevisionPreview data={data} />}
     {data?.valid && <button className={button} onClick={()=>{
       setPreview(undefined);

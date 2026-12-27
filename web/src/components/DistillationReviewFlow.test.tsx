@@ -1,5 +1,6 @@
+import { previewResponse, decisionResponse, openSource } from '../test/reviewFixtures';
 import { projectFixture } from '../test/projectFixtures';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse, okResponse } from '../test/httpFixtures';
@@ -33,36 +34,27 @@ describe('DistillationReviewFlow', () => {
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign={false}/>);
     const row = await screen.findByTestId('distill-item-manual');
-    expect(screen.queryByTestId('distill-detail-panel')).toBeNull();
+    expect(screen.getByTestId('distill-detail-panel')).toHaveTextContent('请从左侧队列');
     expect(screen.queryByRole('button', {name:'下一页'})).toBeNull();
     await user.click(row);
-    const overview=await screen.findByTestId('tab-review-overview');
+    await screen.findByRole('region',{name:'提案概览'});
     const approve=screen.getByTestId('btn-distill-approve');
     if(evidenceOnly){
       expect(approve).toBeDisabled();
       expect(screen.getByText(/批准仅证据修订需要知识资产权限/)).toBeVisible();
       await user.click(approve);
     }else expect(approve).toBeEnabled();
-    overview.focus();
-    for(const [key,id] of [['ArrowLeft','impact'],['ArrowRight','overview'],['End','impact'],['Home','overview'],['ArrowRight','files']]){
-      await user.keyboard(`{${key}}`);
-      const tab=screen.getByTestId('tab-review-'+id);
-      const panel=screen.getByRole('tabpanel', {name:tab.textContent!});
-      expect(tab).toHaveFocus();
-      expect(tab).toHaveAttribute('aria-selected','true');
-      expect(tab).toHaveAttribute('aria-controls',panel.id);
-      expect(panel).toHaveAttribute('aria-labelledby',tab.id);
-      const tabs = within(screen.getByRole('tablist', {name:'审校详情视图'}));
-      expect(tabs.getAllByRole('tab').filter(t=>t.tabIndex===0)).toEqual([tab]);
+    if(!evidenceOnly){
+      screen.getByText('完整正文').focus();
+      await user.keyboard('{Enter}');
     }
-    const yaml=screen.getByTestId('textarea-distill-yaml');
-    expect(yaml).toHaveAttribute('readonly');
-    await user.type(yaml,' changed');
-    expect(yaml).toHaveValue('name: original');
+    expect(screen.getByText('name: original')).toBeVisible();
+    expect(screen.queryByText('直接编辑源码')).toBeNull();
+    expect(screen.queryByTestId('textarea-distill-yaml')).toBeNull();
     expect(screen.queryByTestId('btn-distill-save-draft')).toBeNull();
     expect(screen.queryByLabelText('关联文件路径')).toBeNull();
-    await user.click(screen.getByTestId('tab-review-evidence'));
-    if(evidenceOnly) expect(screen.queryByTestId('btn-save-evidence-revision')).toBeNull();
+    await user.click(screen.getByText('更多依据'));
+    if(evidenceOnly) expect(screen.getByTestId('input-evidence-rationale')).toBeDisabled();
     expect(writes).toEqual([]);
   });
 
@@ -76,19 +68,28 @@ describe('DistillationReviewFlow', () => {
       return okResponse('r', {items:[],total:40}, 'ok');
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
-    expect(screen.queryByTestId('select-distill-status-filter')).toBeNull();
+    expect(screen.queryByLabelText('提案状态')).toBeNull();
+    await user.click(screen.getByRole('tab',{name:/全部提案/}));
     await user.click(screen.getByRole('button', {name:'筛选'}));
-    const select = screen.getByTestId('select-distill-status-filter');
+    const select=screen.getByLabelText('提案状态');
     await waitFor(() => expect(screen.getByRole('button', { name: '下一页' })).toBeEnabled());
     await user.click(screen.getByRole('button', { name: '下一页' }));
     await waitFor(() => expect(queries.at(-1)).toEqual([null, '2']));
-    await user.click(screen.getByRole('tab', {name:'待审校'}));
-    expect(select).toHaveValue('pending_review');
-    await user.selectOptions(select, 'approved');
-    expect(screen.getByRole('tab', {name:'已批准'})).toHaveAttribute('aria-selected', 'true');
-    await user.click(screen.getByRole('tab', {name:'全部提案'}));
-    expect(select).toHaveValue('');
-    expect(queries).toEqual([[null, '1'], [null, '2'], ['pending_review', '1'], ['approved', '1'], [null, '1']]);
+    await user.selectOptions(select,'approved');
+    expect(select).toHaveValue('approved');
+    const tabs=within(screen.getByRole('tablist',{name:'审校范围'}));
+    tabs.getByRole('tab',{name:/全部提案/}).focus();
+    for(const [key,label] of [['ArrowLeft','待审批'],['ArrowRight','全部提案'],['End','线索'],['Home','待审批']]){
+      await user.keyboard(`{${key}}`);
+      const tab=tabs.getByRole('tab',{name:new RegExp(label)});
+      expect(tab).toHaveFocus();
+      expect(tab).toHaveAttribute('aria-selected','true');
+      const panel=screen.getByRole('tabpanel');
+      expect(tab).toHaveAttribute('aria-controls',panel.id);
+      expect(panel).toHaveAttribute('aria-labelledby',tab.id);
+      expect(tabs.getAllByRole('tab').filter(t=>t.tabIndex===0)).toEqual([tab]);
+    }
+    expect(queries).toEqual([['pending_review','1'],[null,'1'],[null,'2'],['approved','1'],['pending_review','1'],['approved','1'],['pending_review','1']]);
   });
 
   it('compares original lines only on demand and requires project disclosure before approving a topic', async () => {
@@ -105,7 +106,8 @@ describe('DistillationReviewFlow', () => {
       if(url.includes('/inbox')) return jsonResponse({},404);
       const ok = (data:unknown)=>okResponse('topic', data);
       if (url.endsWith('/revisions/1/topic-sources')) return ok([{...row,source_evidence_refs:[{excerpt:'原文仅审校可见'}]}]);
-      if (url.endsWith('/decide')) approval=JSON.parse(String(init.body));
+      if(url.endsWith('/preview')) return previewResponse(init);
+      if(url.endsWith('/batch-decision')) {approval=JSON.parse(String(init.body)).items[0];return decisionResponse('flow');}
       return ok(url.includes('/items/flow')?detail:{items:[detail]});
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView={null} />);
@@ -119,7 +121,7 @@ describe('DistillationReviewFlow', () => {
     await user.click(disclose);
     await user.click(screen.getByTestId('btn-distill-approve'));
     await user.click(screen.getByLabelText('已核对 '+path));
-    await user.click(screen.getByText('加入批量预览'));
+    await user.click(screen.getByText('加入批量审校'));
     expect(screen.getByText('批量批准')).toBeEnabled();
     await user.click(disclose);
     expect(screen.queryByText('批量批准')).toBeNull();
@@ -127,12 +129,12 @@ describe('DistillationReviewFlow', () => {
     await user.click(disclose);
     await user.click(screen.getByTestId('btn-distill-approve'));
     await user.click(screen.getByLabelText('已核对 '+path));
-    await user.click(screen.getByText('仅批准，等待提交'));
+    await user.click(screen.getByTestId('btn-inline-confirm-approve'));
     expect(approval).toMatchObject({action:'approve',disclosure:'confirmed',expected_revision:1});
   });
 
   it(
-    'supports Form/YAML editing, ambiguity gating, clarification save, approve, reject, and reopen',
+    'supports inline source editing, ambiguity gating, clarification save, approve, reject, and reopen',
     async () => {
       let currentStatus = 'pending_review';
       let currentRevision = 1;
@@ -233,14 +235,16 @@ describe('DistillationReviewFlow', () => {
           if (body.clarifications?.amb_amt) {
             clarifiedCandidate = body.clarifications.amb_amt;
           }
-          const formDoc = body.files?.[0]?.structured_doc;
+          const formDoc = body.files?.[0]?.structured_doc ?? JSON.parse(body.files[0].yaml_content);
           if (formDoc?.ontology?.[0]?.annotations?.semantica?.display_name) {
             currentDisplayName = formDoc.ontology[0].annotations.semantica.display_name;
           }
           return okResponse('r3', makeDetail(), 'draft_updated');
         }
-        if (url.endsWith('/items/prop_align_1/decide') && method === 'POST') {
-          const body = JSON.parse(String(init?.body ?? '{}'));
+        if(url.endsWith('/preview')) return previewResponse(init);
+        if ((url.endsWith('/items/prop_align_1/decide') || url.endsWith('/batch-decision')) && method === 'POST') {
+          const request=JSON.parse(String(init?.body));
+          const body=request.items?.[0] ?? request;
           if (body.action === 'approve' && !clarifiedCandidate) {
             return jsonResponse(
               {
@@ -266,7 +270,7 @@ describe('DistillationReviewFlow', () => {
               created_at: '2026-12-14T10:05:00Z',
             },
           ];
-          return okResponse('r4', makeDetail(), 'decision_recorded');
+          return request.items?decisionResponse('prop_align_1'):okResponse('r4', makeDetail(), 'decision_recorded');
         }
         if (url.endsWith('/items/prop_align_1/reopen') && method === 'POST') {
           currentRevision += 1;
@@ -296,10 +300,10 @@ describe('DistillationReviewFlow', () => {
       await user.click(await screen.findByTestId('distill-item-prop_align_1'));
 
       await waitFor(() => {
-        expect(screen.getByTestId('tab-review-impact')).toBeInTheDocument();
+        expect(screen.getByText('影响范围与下游依赖')).toBeInTheDocument();
       });
 
-      await user.click(screen.getByTestId('tab-review-impact'));
+      await user.click(screen.getByText('影响范围与下游依赖'));
       await waitFor(() => {
         expect(screen.getByTestId('distill-field-pairs')).toBeInTheDocument();
       });
@@ -307,14 +311,11 @@ describe('DistillationReviewFlow', () => {
       expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
 
       // Switch to Evidence tab to clarify ambiguous field, then Files tab Form mode -> save rev 2
-      await user.click(screen.getByTestId('tab-review-evidence'));
+
       await user.selectOptions(screen.getByTestId('clarify-select-amb_amt'), 'orders.net_amt');
 
-      await user.click(screen.getByTestId('tab-review-files'));
-      await user.click(screen.getByTestId('btn-mode-form'));
-      const displayInput = screen.getByTestId('input-distill-form-display-name');
-      await user.clear(displayInput);
-      await user.type(displayInput, '净额对齐指标');
+      const displayInput=openSource('ontology/align.ontology.yaml');
+      fireEvent.change(displayInput,{target:{value:JSON.stringify(ontology('净额对齐指标'))}});
       await user.click(screen.getByTestId('btn-distill-save-draft'));
 
       await waitFor(() => {
@@ -324,7 +325,7 @@ describe('DistillationReviewFlow', () => {
       // Approve now succeeds without Git writes
       await user.click(screen.getByTestId('btn-distill-approve'));
       await user.click(screen.getByLabelText(/^已核对 ontology/));
-      await user.click(screen.getByText('仅批准，等待提交'));
+      await user.click(screen.getByTestId('btn-inline-confirm-approve'));
       await waitFor(() => {
         expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
       });
@@ -336,12 +337,13 @@ describe('DistillationReviewFlow', () => {
         expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
       });
 
+      await user.click(screen.getByText('驳回'));
       await user.type(screen.getByTestId('distill-review-comment'), '需要补充注释');
       await user.click(screen.getByTestId('btn-distill-reject'));
       await waitFor(() => {
         expect(screen.getByTestId('detail-status')).toHaveTextContent('rejected');
       });
-      await user.click(screen.getByRole('button',{name:'重新提交为 rev 4'}));
+      await user.click(screen.getByTestId('btn-distill-reopen'));
       await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 4'));
       expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
     },
@@ -386,9 +388,11 @@ describe('DistillationReviewFlow', () => {
         layer: 'ontology',
         operation: 'update',
         content_sha256: 'file-sha',
+        diff_text: '+name: original',
         yaml_content: 'name: original',
         structured_doc: ontology('订单金额'),
       }],
+      decisions: [],
       revisions: [{
         revision_id: 'drev_delay_1', revision: 1, summary_note: '',
         manifest_sha256: 'a'.repeat(64), manifest_version: 'v1', evidence_sha256: '',
@@ -407,7 +411,8 @@ describe('DistillationReviewFlow', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if(url.includes('/inbox')) return jsonResponse({},404);
-      if (url.includes('/items/prop_delay/decide') && init?.method === 'POST') return pendingApprove;
+      if(url.endsWith('/preview')) return previewResponse(init);
+      if(url.endsWith('/batch-decision') && init?.method==='POST') return pendingApprove;
       if (url.includes('/items/prop_delay')) {
         return okResponse('r', { ...baseDetail, status }, 'ok');
       }
@@ -420,12 +425,12 @@ describe('DistillationReviewFlow', () => {
     expect(backBtn).toBeEnabled();
     await user.click(await screen.findByTestId('btn-distill-approve'));
     await user.click(screen.getByLabelText(/^已核对 ontology/));
-    await user.click(screen.getByText('仅批准，等待提交'));
+    await user.click(screen.getByTestId('btn-inline-confirm-approve'));
     expect(backBtn).toBeDisabled();
     await user.click(backBtn);
     expect(screen.getByTestId('distill-detail-panel')).toBeVisible();
     status = 'approved';
-    resolveApprove(okResponse('r', { ...baseDetail, status: 'approved' }, 'ok'));
+    resolveApprove(decisionResponse('prop_delay'));
     await waitFor(() => expect(screen.getByTestId('detail-status')).toHaveTextContent('approved'));
     expect(backBtn).toBeEnabled();
   });
