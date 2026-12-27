@@ -105,7 +105,7 @@ function defaultPresentation(item: DistillationProposalSummary): QueueItemPresen
     sourceLabel: labelOf(SOURCE_CHANNEL_LABELS, item.source, '未知来源'),
     proposerText: item.created_by_username ? `${item.created_by_username}提出` : '提出者未知',
     updatedAtText: formatShortTime(item.updated_at),
-    evidenceOnly: item.commit_status === 'evidence_only' || (item.file_count === 0 && !!item.evidence_sha256),
+    evidenceOnly: item.commit_status === 'evidence_only',
     layers: layers.flatMap(({ layer, label, directory }) => {
       const count = paths.filter(path => path.startsWith(`${directory}/`)).length;
       return count ? [{ layer, label, count }] : [];
@@ -154,7 +154,7 @@ function ProposalList(props: ReviewProposalQueueProps) {
       <select className={field} aria-label="提案层级" value={filters.layer}
         onChange={event => onFiltersChange({ ...filters, layer: event.target.value })}>
         <option value="">全部层级</option>
-        {layers.map(({ layer, label }) => warehouse || layer !== 'mappings'
+        {layers.map(({ layer, label }) => warehouse || layer === 'ontology' || layer === 'knowledge'
           ? <option key={layer} value={layer}>{label}</option> : null)}
       </select>
       {activeTab === 'all' && <select className={field} aria-label="提案状态" value={filters.status}
