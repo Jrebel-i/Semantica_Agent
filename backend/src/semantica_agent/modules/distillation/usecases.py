@@ -612,8 +612,7 @@ def _parse_event_outcome(raw: str | None) -> dict[str, Any] | None:
     if not isinstance(parsed, dict):
         return None
     for key in ("merged_into", "attempt_job_id"):
-        val = parsed.get(key)
-        if val is not None and (not isinstance(val, str) or not val):
+        if key in parsed and (not isinstance(parsed[key], str) or not parsed[key]):
             return None
     return parsed
 
@@ -1656,7 +1655,13 @@ def _build_payload(event):
         payload = json.loads(event.payload_json)
     except (ValueError, TypeError):
         return None
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    if "group_id" in payload and (
+        not isinstance(payload["group_id"], str) or not payload["group_id"]
+    ):
+        return None
+    return payload
 
 
 def _valid_build_payload(event, payload, proposal, revision):
@@ -1906,14 +1911,20 @@ def _build_wait(result, build, rolled_back):
     }.get(result.state, "recovery_incomplete")
 
 
-def _page_builds(session, pid, inputs, targets, payloads):
-    """Fetch evidence attempts by ID and the latest retry of each file commit."""
+def _page_builds(session, pid, inputs, targets, payloads, outcomes):
+    """Fetch evidence and merged attempts by ID and the latest retry of each file commit."""
     from sqlalchemy import case
 
     if not targets:
         return {}, {}
     job = BackgroundJob
-    evidence = {t for key, t in targets.items() if t and "base_commit_sha" in payloads[key]}
+    with_manifest = {
+        t
+        for key, t in targets.items()
+        if t
+        and ("base_commit_sha" in payloads[key] or (outcomes.get(key) or {}).get("merged_into"))
+    }
+    target_ids = {t for t in targets.values() if t}
     query = (
         select(
             Build.job_id,
@@ -1921,20 +1932,25 @@ def _page_builds(session, pid, inputs, targets, payloads):
             Build.b_version,
             Build.stage,
             Build.release_id,
+            Build.published_digest,
             job.state,
             job.kind,
         )
         .join(job)
         .where(Build.project_id == pid, job.project_id == pid)
     )
-    builds = {
-        b.job_id: b
-        for b in session.execute(
-            query.add_columns(
-                case((Build.job_id.in_(evidence), Build.manifest)).label("manifest")
-            ).where(Build.job_id.in_(targets.values()))
-        )
-    }
+    builds = (
+        {
+            b.job_id: b
+            for b in session.execute(
+                query.add_columns(
+                    case((Build.job_id.in_(with_manifest), Build.manifest)).label("manifest")
+                ).where(Build.job_id.in_(target_ids))
+            )
+        }
+        if target_ids
+        else {}
+    )
     commits = {i["commit"] for i in inputs.values() if i["commit"]} | {
         b.c_commit for b in builds.values() if b.c_commit
     }
@@ -1949,6 +1965,7 @@ def _page_builds(session, pid, inputs, targets, payloads):
 def _page_delivery(session, pid, actor, rows):
     """Read S07 state once per page. No build history, actions or payloads leave this projection."""
     from semantica_agent.config import get_settings
+    from semantica_agent.modules.builds.delivery import merged_build_covers, parse_manifest_dict
     from semantica_agent.modules.builds.events import covered
     from semantica_agent.modules.builds.views import _runtime_blocks
 
@@ -1978,7 +1995,24 @@ def _page_delivery(session, pid, actor, rows):
         .where(CurrentRelease.project_id == pid, Build.project_id == pid)
         .options(undefer(Build.manifest))
     )
-    view = _parse_json_dict(current.manifest) if current else {}
+    view = (
+        parse_manifest_dict(
+            current.manifest,
+            expected_project_id=pid,
+            expected_c_commit=current.c_commit,
+            expected_digest=current.published_digest,
+            require_digest=True,
+        )
+        if current
+        else {}
+    )
+    if current and view is None:
+        return {
+            p.proposal_id: RevisionDelivery(current_release=current.release_id).waiting(
+                "recovery_incomplete"
+            )
+            for p, _, _ in approved
+        }
     nodes = {n["id"]: n.get("sql_eligible") for n in view.get("graph", []) if n.get("zone") == "C"}
     blocks = {}
     project = session.get(Project, pid)
@@ -1990,14 +2024,22 @@ def _page_delivery(session, pid, actor, rows):
         # Keep runtime evidence findings local to this read-only queue snapshot.
         session.info["impact_snapshot"] = {}
         session.info["pending_evidence_damage"] = {}
-        blocks = _runtime_blocks(
-            session,
-            settings,
-            project,
-            view,
-            actor_user_id=actor.user.user_id,
-            permission="distill:manage",
-        )
+        try:
+            blocks = _runtime_blocks(
+                session,
+                settings,
+                project,
+                view,
+                actor_user_id=actor.user.user_id,
+                permission="distill:manage",
+            )
+        except (KeyError, TypeError, ValueError, AttributeError, AppError):
+            return {
+                p.proposal_id: RevisionDelivery(current_release=current.release_id).waiting(
+                    "recovery_incomplete"
+                )
+                for p, _, _ in approved
+            }
 
     job = BackgroundJob
     event_ids = {i["event_id"] for i in inputs.values() if i["event_id"]}
@@ -2029,7 +2071,7 @@ def _page_delivery(session, pid, actor, rows):
         for key, outcome in outcomes.items()
         if key in payloads and outcome is not None
     }
-    builds, latest = _page_builds(session, pid, inputs, targets, payloads)
+    builds, latest = _page_builds(session, pid, inputs, targets, payloads, outcomes)
     release = current.release_id if current else None
     rolled_back = (
         set(session.scalars(select(Rollback.previous).filter_by(project_id=pid, target=release)))
@@ -2101,10 +2143,16 @@ def _page_delivery(session, pid, actor, rows):
         if "base_commit_sha" in payload:
             result.state = event.state
             if target:
-                if (
-                    not build
-                    or build.kind != "s07_build"
-                    or not covered(payload, _parse_json_dict(build.manifest))
+                if not build or not merged_build_covers(
+                    session,
+                    pid,
+                    payload,
+                    commit,
+                    build.c_commit,
+                    build.manifest,
+                    build.kind,
+                    target_digest=build.published_digest,
+                    target_stage=build.stage,
                 ):
                     result.waiting("recovery_incomplete")
                     continue
@@ -2113,9 +2161,20 @@ def _page_delivery(session, pid, actor, rows):
                 current and not hidden and event.state == "succeeded" and covered(payload, view)
             )
         else:
-            if outcome.get("merged_into") and not build:
-                result.waiting("recovery_incomplete")
-                continue
+            if outcome.get("merged_into"):
+                if not build or not merged_build_covers(
+                    session,
+                    pid,
+                    payload,
+                    commit,
+                    build.c_commit,
+                    build.manifest,
+                    build.kind,
+                    target_digest=build.published_digest,
+                    target_stage=build.stage,
+                ):
+                    result.waiting("recovery_incomplete")
+                    continue
             sha = (build and build.c_commit) or commit
             build = latest.get(sha)
             result.state = build.state if build else event.state

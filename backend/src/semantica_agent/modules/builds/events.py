@@ -334,7 +334,8 @@ def covered(data, inputs):
     if "base_commit_sha" in data:
         if not isinstance(data.get("proposal_id"), str):
             return False
-        record = inputs.get("evidence_coverage", {}).get(data["proposal_id"])
+        coverage = inputs.get("evidence_coverage")
+        record = coverage.get(data["proposal_id"]) if isinstance(coverage, dict) else None
         keys = ("revision", "base_commit_sha", "evidence_sha256", "manifest_sha256")
     elif "batch_id" in data:
         return (

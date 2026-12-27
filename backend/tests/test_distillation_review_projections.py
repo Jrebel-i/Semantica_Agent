@@ -11,6 +11,7 @@ from test_zone_b_publication import warehouse as warehouse
 from test_zone_c_git_commit import ITEMS, _approve_manual
 from test_zone_c_git_commit import manual_revision as manual_revision
 
+from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.distillation.evolution_models import (
     EvolutionCase,
     EvolutionCaseSignal,
@@ -546,9 +547,14 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
     for broken_result in (
         "{",
         "[]",
+        "null",
         json.dumps({"merged_into": "job_missing_999"}),
+        json.dumps({"merged_into": event_id}),
         json.dumps({"merged_into": [1]}),
+        json.dumps({"merged_into": None}),
+        json.dumps({"attempt_job_id": event_id}),
         json.dumps({"attempt_job_id": [1]}),
+        json.dumps({"attempt_job_id": None}),
     ):
         with Session(engine) as db, db.begin():
             db.get(BackgroundJob, event_id).result_json = broken_result
@@ -558,14 +564,44 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
     with Session(engine) as db, db.begin():
         db.get(BackgroundJob, event_id).result_json = original_result
     assert check(evidence)["effective"]
-    # Normal published file proposal must also fail closed on dangling/non-string merged_into
+    # Normal file proposals must fail closed on dangling, non-string, or unrelated merged_into
     first_detail = _get(client, f"{REVIEW}/items/{first_prop['proposal_id']}")
     file_event_id = first_detail["build_job_id"]
+    # Create an unrelated earlier-commit build check: commit a second topic without building,
+    # then point its merged_into to the earlier build that does NOT contain the second commit.
+    second_file_prop = propose(
+        client,
+        [topic(text="# ADP 流程\n\n补充说明。\n", operation="update")],
+        bind([second], paragraph="补充说明。"),
+    )
+    commit(client, second_file_prop)
+    second_file_detail = _get(client, f"{REVIEW}/items/{second_file_prop['proposal_id']}")
+    second_file_event_id = second_file_detail["build_job_id"]
+    with Session(engine) as db:
+        orig_second_result = db.get(BackgroundJob, second_file_event_id).result_json
+        earlier_build_id = db.scalar(
+            select(Build.job_id).where(
+                Build.project_id == "proj_dw",
+                Build.stage == "published",
+            )
+        )
+    assert earlier_build_id
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, second_file_event_id).result_json = json.dumps(
+            {"merged_into": earlier_build_id}
+        )
+    unrelated_projection = check(second_file_detail)
+    assert unrelated_projection["effective"] is False
+    assert unrelated_projection["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, second_file_event_id).result_json = orig_second_result
     with Session(engine) as db:
         orig_file_result = db.get(BackgroundJob, file_event_id).result_json
     for broken_file_result in (
         json.dumps({"merged_into": "job_missing_999"}),
         json.dumps({"merged_into": [1]}),
+        json.dumps({"merged_into": None}),
+        json.dumps({"attempt_job_id": None}),
     ):
         with Session(engine) as db, db.begin():
             db.get(BackgroundJob, file_event_id).result_json = broken_file_result
@@ -574,9 +610,112 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
         assert projection["waiting_reason"] == "recovery_incomplete"
     with Session(engine) as db, db.begin():
         db.get(BackgroundJob, file_event_id).result_json = orig_file_result
+    with Session(engine) as db:
+        orig_file_payload = db.get(BackgroundJob, file_event_id).payload_json
+    for bad_gid in (None, "", []):
+        patched = {**json.loads(orig_file_payload), "group_id": bad_gid}
+        with Session(engine) as db, db.begin():
+            db.get(BackgroundJob, file_event_id).payload_json = json.dumps(patched)
+        bad_gid_proj = check(first_detail)
+        assert bad_gid_proj["effective"] is False
+        assert bad_gid_proj["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, file_event_id).payload_json = orig_file_payload
     assert check(first_detail)["effective"]
+    # Corrupt current release manifest must fail closed across both list and detail without 500
+    from semantica_agent.modules.builds.policy import digest as manifest_digest
+
+    with Session(engine) as db:
+        cur_build = db.scalar(
+            select(Build)
+            .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
+            .where(CurrentRelease.project_id == "proj_dw", Build.project_id == "proj_dw")
+        )
+        assert cur_build is not None
+        orig_manifest = cur_build.manifest
+        orig_digest = cur_build.published_digest
+        cur_build_id = cur_build.job_id
+        cur_commit = cur_build.c_commit
+    for broken_manifest, recompute_digest in (
+        ("{", False),
+        ("[]", False),
+        ("null", False),
+        ("{}", True),
+        (json.dumps({"c_commit": cur_commit, "graph": []}), True),
+        (
+            json.dumps(
+                {"project_id": "proj_dw", "c_commit": cur_commit, "b_version": None, "graph": None}
+            ),
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "project_id": "proj_dw",
+                    "c_commit": cur_commit,
+                    "b_version": None,
+                    "graph": [],
+                    "asset_reviews": None,
+                }
+            ),
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "project_id": "proj_dw",
+                    "c_commit": cur_commit,
+                    "b_version": None,
+                    "graph": [],
+                    "evidence_coverage": None,
+                }
+            ),
+            True,
+        ),
+        (
+            json.dumps(
+                {"project_id": "proj_dw", "c_commit": "wrong_sha", "b_version": None, "graph": []}
+            ),
+            True,
+        ),
+    ):
+        with Session(engine) as db, db.begin():
+            row = db.get(Build, cur_build_id)
+            row.manifest = broken_manifest
+            row.published_digest = (
+                manifest_digest(broken_manifest) if recompute_digest else orig_digest
+            )
+        for target_item in (evidence, first_detail):
+            projection = check(target_item)
+            assert projection["effective"] is False
+            assert projection["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        row = db.get(Build, cur_build_id)
+        row.manifest = orig_manifest
+        row.published_digest = orig_digest
+    assert check(first_detail)["effective"]
+    assert check(evidence)["effective"]
     drafts = [draft(client, "proj_dw", n) for n in (91, 92)]
     group = batch(client, "proj_dw", [decision(item) for item in drafts])
+    assert check(drafts[0])["waiting_reason"] == "group_sealed"
+    # Corrupt zone_c_commit payload (e.g. non-string group_id) must fail closed without 500
+    with Session(engine) as db:
+        commit_job = db.get(BackgroundJob, group["commit_job_id"])
+        orig_commit_payload = commit_job.payload_json
+    for broken_commit_payload in (
+        "{",
+        "[]",
+        json.dumps({"group_id": []}),
+        json.dumps({"group_id": None}),
+        json.dumps({"group_id": ""}),
+    ):
+        with Session(engine) as db, db.begin():
+            db.get(BackgroundJob, group["commit_job_id"]).payload_json = broken_commit_payload
+        corrupt_commit_proj = check(drafts[0])
+        assert corrupt_commit_proj["effective"] is False
+        assert corrupt_commit_proj["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, group["commit_job_id"]).payload_json = orig_commit_payload
     assert check(drafts[0])["waiting_reason"] == "group_sealed"
     state = client.app.state
     assert (
