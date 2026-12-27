@@ -1,9 +1,12 @@
 """Authorized, reviewable conversation clues for S11."""
 
+import re
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlalchemy import literal, select, union_all
+from sqlalchemy import Integer, literal, select, union_all
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
@@ -11,7 +14,9 @@ from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.evaluation import sanitize
 from semantica_agent.modules.evaluation.models import Ticket, Transfer
 from semantica_agent.modules.iam.usecases import _as_utc
+from semantica_agent.modules.projects.pg_scope import evolution_read_scope
 
+from .evolution_models import CliEvolutionClue
 from .feedback import Feedback, Mention, checked
 
 
@@ -22,8 +27,65 @@ class Clue:
     reason: str
     terms: list[str]
     references: list[str]
-    kind: Literal["clarification", "correction", "ticket"]
+    kind: Literal["clarification", "correction", "ticket", "cli_clue"]
     target: str
+    clue_id: str | None = None
+    consent_version: int | None = None
+
+    @property
+    def dedupe_key(self):
+        return f"cli_clue:{self.clue_id}" if self.clue_id else self.source_ref
+
+
+def _cli_events(pid, release_id, require_current=True):
+    # Consent belongs to the project contribution, independently of MCP session lifetime.
+    clue = CliEvolutionClue
+    query = select(
+        clue.clue_id.label("message_id"),
+        literal("cli_clue").label("kind"),
+        clue.created_at.label("occurred"),
+        clue.clue_id.label("tie"),
+        clue.clue_id.label("reference"),
+        clue.question_redacted.label("question"),
+        literal("").label("detail"),
+        clue.selected_ref.label("target"),
+        clue.consent_version,
+    ).where(
+        clue.project_id == pid,
+        clue.release_id == release_id,
+        clue.state == "ACTIVE",
+        clue.revoked_at.is_(None),
+    )
+    if require_current:
+        query = query.join(
+            CurrentRelease,
+            (CurrentRelease.project_id == pid) & (CurrentRelease.release_id == clue.release_id),
+        )
+    return query
+
+
+def _cli_ref(key, version):
+    # MCP issues 64 hex digits. The mention column fits 64 characters including prefix.
+    if re.fullmatch("[0-9a-f]{64}", key):
+        encoded = urlsafe_b64encode(bytes.fromhex(key)).decode().rstrip("=")
+        return f"cli_clue:~{encoded}.{version}"
+    if not re.fullmatch("[A-Za-z0-9_-]{1,44}", key):
+        raise AppError.invalid("INVALID_CLUE", "线索编号无效")
+    return f"cli_clue:{key}" if version == 1 else f"cli_clue:{key}.{version}"
+
+
+def decode_cli_ref(source_ref: str) -> tuple[str, int] | None:
+    match = re.fullmatch(
+        r"cli_clue:(~[\w-]{43}|[\w-]{1,44})(?:\.([1-9][0-9]{0,9}))?", source_ref, re.ASCII
+    )
+    if not match:
+        return None
+    key, version = match[1], int(match[2] or 1)
+    if key.startswith("~"):
+        key = urlsafe_b64decode(key[1:] + "=").hex()
+    if version > 2**31 - 1 or _cli_ref(key, version) != source_ref:
+        return None
+    return key, version
 
 
 def _events(uid, pid, release_id, *, require_current: bool = True):
@@ -39,6 +101,7 @@ def _events(uid, pid, release_id, *, require_current: bool = True):
                 question.label("question"),
                 detail.label("detail"),
                 (literal("") if target is None else target).label("target"),
+                literal(None).cast(Integer).label("consent_version"),
             )
             .select_from(ChatRun)
             .join(ChatSession, ChatSession.session_id == ChatRun.session_id)
@@ -136,6 +199,19 @@ def _events(uid, pid, release_id, *, require_current: bool = True):
 def _clue(row):
     question = checked(sanitize.question(row.question))
     terms = [question[:120]]
+    if row.kind == "cli_clue":
+        target = checked(row.target, 160, identifier="ref") if row.target else ""
+        return Clue(
+            _cli_ref(row.message_id, row.consent_version),
+            question,
+            "CLI 授权澄清仅供检索，不能作为业务定义。",
+            terms,
+            [f"cli_clue:{row.message_id}@{row.consent_version}"],
+            row.kind,
+            target,
+            row.message_id,
+            row.consent_version,
+        )
     if row.kind == "clarification":
         reason = "个人澄清偏好仅供检索，不能作为业务定义。"
         terms = [checked(sanitize.label(row.detail))[:120]]
@@ -157,7 +233,29 @@ def _clue(row):
 
 
 def collect(db, *, uid, pid, release_id, start, end, limit, exclude_messages=()) -> list[Clue]:
+    if limit <= 0:
+        return []
+    # Keep ordinary chat events visible under their original rules. Only the CLI
+    # branch needs the extra read scope, whose savepoint suppresses autoflush.
+    if db.autoflush:
+        db.flush()
     events = _events(uid, pid, release_id)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(
+                evolution_read_scope(
+                    db, project_id=pid, actor_user_id=uid, permission="distill:manage"
+                )
+            )
+        except AppError as exc:
+            if exc.status_code not in (401, 403) and exc.code != "PROJECT_NOT_READY":
+                raise
+        else:
+            events = union_all(select(events), _cli_events(pid, release_id)).subquery()
+        return _collect(db, events, start, end, limit, exclude_messages)
+
+
+def _collect(db, events, start, end, limit, exclude_messages):
     cols = events.c
     query = (
         select(events)
@@ -166,13 +264,16 @@ def collect(db, *, uid, pid, release_id, start, end, limit, exclude_messages=())
     )
     seen = set(exclude_messages)
     results = []
-    if limit <= 0:
-        return results
     for row in db.execute(query.execution_options(yield_per=64)):
-        if row.message_id in seen:
-            continue
         try:
-            results.append(_clue(row))
+            clue = _clue(row)
+            if (
+                row.message_id in seen
+                or clue.source_ref.partition(":")[2] in seen
+                or clue.dedupe_key in seen
+            ):
+                continue
+            results.append(clue)
         except AppError as exc:
             if exc.status_code != 422:
                 raise
@@ -185,6 +286,24 @@ def collect(db, *, uid, pid, release_id, start, end, limit, exclude_messages=())
 
 def still_valid(db, *, uid, pid, release_id, source_ref, require_current: bool = True) -> bool:
     kind, _, mid = source_ref.partition(":")
+    if kind == "cli_clue":
+        decoded = decode_cli_ref(source_ref)
+        if not decoded:
+            return False
+        mid, version = decoded
+        with evolution_read_scope(
+            db, project_id=pid, actor_user_id=uid, permission="distill:manage"
+        ):
+            query = _cli_events(pid, release_id, require_current).where(
+                CliEvolutionClue.clue_id == mid, CliEvolutionClue.consent_version == version
+            )
+            row = db.execute(query).one_or_none()
+            try:
+                return row is not None and _clue(row).source_ref == source_ref
+            except AppError as exc:
+                if exc.status_code != 422:
+                    raise
+                return False
     events = _events(uid, pid, release_id, require_current=require_current)
     query = select(events).where(events.c.kind == kind, events.c.message_id == mid)
     for row in db.execute(query):

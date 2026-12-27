@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
@@ -16,7 +17,7 @@ from semantica_agent.db.engine import (
 )
 from semantica_agent.modules.iam.dependencies import require_actor
 
-from .models import Ticket, TicketItem, TicketReceipt
+from .models import Ticket, TicketItem, TicketReceipt, Transfer
 from .tickets import authorize, missing, review, vote
 
 router = APIRouter(tags=["tickets"])
@@ -103,6 +104,41 @@ def approve_ticket(request: Request, project_id: str, ticket_id: str) -> ApiEnve
 @router.post(ITEM + "/promote-to-eval")
 def promote_ticket(request: Request, project_id: str, ticket_id: str) -> ApiEnvelope[TicketItem]:
     return _change(request, project_id, ticket_id, "evaluation")
+
+
+class EvolutionSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_entity_ref: str = Field(default="", max_length=160)
+
+
+class EvolutionReceipt(BaseModel):
+    ticket_id: str
+    evolution_id: str
+    feedback_id: str
+
+
+@router.post(ITEM + "/evolution")
+def transfer_ticket(
+    request: Request, project_id: str, ticket_id: str, payload: EvolutionSelection | None = None
+) -> ApiEnvelope[EvolutionReceipt]:
+    uid = _uid(request, project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        row = review(
+            db,
+            uid,
+            project_id,
+            ticket_id,
+            "evolution",
+            target=payload.target_entity_ref if payload else "",
+        )
+        db.flush()
+        transfer = db.get(Transfer, row.evolution_id)
+        return reply(
+            request,
+            EvolutionReceipt(
+                ticket_id=ticket_id, evolution_id=row.evolution_id, feedback_id=transfer.feedback_id
+            ),
+        )
 
 
 @router.post(ITEM + "/send-to-evolution")

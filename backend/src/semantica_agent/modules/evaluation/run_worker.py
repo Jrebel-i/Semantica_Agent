@@ -23,7 +23,7 @@ from . import run_queries, scoring
 from .cases import CaseRevision
 from .gold import Gold
 from .run_router import snapshot
-from .runs import UNFINISHED, Batch, Task, scoring_turn, unavailable
+from .runs import UNFINISHED, Batch, Task, gold_digest, scoring_turn, unavailable
 from .tickets import authorize
 
 # Cache only the query structure. Bind the current job and task on every read.
@@ -224,7 +224,7 @@ def _work(state, job):
         status, scores = _score(state, batch, task, gold)
     with locked(state, job) as (db, batch, task):
         task.status = status
-        task.report = scores
+        task.report = dict(scores, gold_digest=gold_digest(gold))
         _finish(db, job)
 
 

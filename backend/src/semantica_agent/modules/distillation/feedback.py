@@ -413,6 +413,8 @@ def register(
     )
     if not scope_version and raw_question != fields["question"]:
         scope_version = digest("redacted_question", raw_question)
+    if channel == "conversation" and ref.startswith("cli_clue:"):
+        scope_version = ref
     if scope_version:
         scope = digest(scope, scope_version)
     fingerprint = digest(scope, uid, ref, fields)
