@@ -64,6 +64,11 @@ class ProjectEvolutionPolicy(Base):
     __table_args__ = (
         sa.CheckConstraint("approval_mode IN ('manual_all','tiered_auto')", name="approval_mode"),
         sa.CheckConstraint("daily_llm_call_budget >= 0", name="daily_budget"),
+        sa.CheckConstraint("auto_alignment_daily_cap >= 0", name="alignment_cap"),
+        sa.CheckConstraint(
+            "NOT auto_alignment_enabled OR auto_alignment_actor_user_id IS NOT NULL",
+            name="alignment_actor",
+        ),
         sa.CheckConstraint("policy_version > 0", name="policy_version"),
         {"schema": SCHEMA},
     )
@@ -72,6 +77,10 @@ class ProjectEvolutionPolicy(Base):
     )
     approval_mode: Mapped[str] = mapped_column(sa.String(24), server_default="manual_all")
     auto_alignment_on_b_drift: Mapped[bool] = mapped_column(server_default=sa.false())
+    auto_alignment_enabled: Mapped[bool] = mapped_column(server_default=sa.false())
+    auto_alignment_actor_user_id: Mapped[str | None] = mapped_column(sa.String(64))
+    auto_alignment_daily_cap: Mapped[int] = mapped_column(server_default="10")
+    tier0_auto_enabled: Mapped[bool] = mapped_column(server_default=sa.false())
     daily_llm_call_budget: Mapped[int] = mapped_column(server_default="200")
     budget_timezone: Mapped[str] = mapped_column(sa.String(64), server_default="Asia/Shanghai")
     policy_version: Mapped[int] = mapped_column(server_default="1")
@@ -154,6 +163,56 @@ class EvolutionCase(Base):
     last_signal_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True))
+
+
+class EvolutionVerificationRun(Base):
+    __tablename__ = "evolution_verification_runs"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "status IN ('PUBLISHED_UNVERIFIED','VERIFIED_RESOLVED','REGRESSED')", name="status"
+        ),
+        sa.ForeignKeyConstraint(
+            ["project_id", "case_id"],
+            [f"{SCHEMA}.evolution_cases.project_id", f"{SCHEMA}.evolution_cases.case_id"],
+        ),
+        sa.ForeignKeyConstraint(
+            ["project_id", "proposal_id"],
+            ["distillation_proposals.project_id", "distillation_proposals.proposal_id"],
+        ),
+        sa.CheckConstraint("recurrence_count >= 0", name="recurrence_count"),
+        sa.ForeignKeyConstraint(
+            ["project_id", "release_id"],
+            ["knowledge_builds.project_id", "knowledge_builds.release_id"],
+        ),
+        sa.Index("ix_verification_history", "project_id", "case_id", "created_at"),
+        {"schema": SCHEMA},
+    )
+    verification_id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(sa.String(64))
+    case_id: Mapped[str] = mapped_column(sa.String(64))
+    release_id: Mapped[str] = mapped_column(sa.String(32))
+    proposal_id: Mapped[str | None] = mapped_column(sa.String(40))
+    status: Mapped[str] = mapped_column(sa.String(32))
+    verified_by_user_id: Mapped[str | None] = mapped_column(sa.String(64))
+    basis: Mapped[str | None] = mapped_column(sa.Text)
+    recurrence_count: Mapped[int] = mapped_column(server_default="0")
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), default=_now)
+    verified_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+
+
+class EvolutionGovernanceAudit(Base):
+    __tablename__ = "evolution_governance_audits"
+    __table_args__ = (
+        sa.Index("ix_governance_actions", "project_id", "action", "created_at"),
+        {"schema": SCHEMA},
+    )
+    audit_id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(sa.String(64), sa.ForeignKey("projects.project_id"))
+    actor_user_id: Mapped[str] = mapped_column(sa.String(64))
+    action: Mapped[str] = mapped_column(sa.String(64))
+    target_key: Mapped[str] = mapped_column(sa.String(128))
+    details_json: Mapped[str] = mapped_column(sa.Text, server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), default=_now)
 
 
 class EvolutionSignal(Base):

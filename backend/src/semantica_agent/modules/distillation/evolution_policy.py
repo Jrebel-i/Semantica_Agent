@@ -238,7 +238,11 @@ def resolve_effective_approval_mode(
     try:
         with db.begin_nested():
             authorize_evolution_scope(db, project_id=project_id, actor_user_id=actor_user_id)
-            mode = db.scalar(select(Policy.approval_mode).where(Policy.project_id == project_id))
+            mode = db.scalar(
+                select(Policy.approval_mode).where(
+                    Policy.project_id == project_id, Policy.tier0_auto_enabled.is_(True)
+                )
+            )
             if mode == "tiered_auto" and _tier_zero(db, project_id, revision_id, proposal_source):
                 return True, mode
     except Exception:

@@ -40,6 +40,14 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
     if settings is None:
         return False
     payload = _safe_json_loads(row.payload_json) or {}
+    if row.kind == "evolution.auto_alignment":
+        from semantica_agent.modules.distillation.evolution.verification import alignment_ready
+        from semantica_agent.modules.projects.pg_scope import valid_alignment_job
+
+        if not valid_alignment_job(row, payload):
+            return False
+        with create_session_factory(engine)() as session:
+            return alignment_ready(session, row)
     with create_session_factory(engine)() as session:
         if row.kind == "synthesis":
             from semantica_agent.modules.distillation import synthesis_worker
@@ -245,6 +253,10 @@ def execute(
         from semantica_agent.modules.distillation import synthesis_worker
 
         return synthesis_worker.execute(engine, settings, job)
+    if job.kind == "evolution.auto_alignment":
+        from semantica_agent.modules.distillation.evolution.verification import execute_alignment
+
+        return execute_alignment(engine, settings, job)
     if job.kind == "distillation.regenerate":
         from semantica_agent.modules.distillation import regeneration
 

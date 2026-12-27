@@ -89,6 +89,8 @@ _EVOLUTION_TABLES = (
     "zone_c_commit_groups",
     "zone_c_commit_group_members",
     "coldstart_sql_templates",
+    "evolution_verification_runs",
+    "evolution_governance_audits",
 )
 _BUILDER_COLUMNS = {
     "zone_b_grain_declarations": (
@@ -237,9 +239,9 @@ def authorize_evolution_scope(
             db.execute(text("SELECT set_config('semantica.evolution_scope','authorized',true)"))
 
 
-def _runtime_evolution_binding(db, pid):
+def _runtime_evolution_binding(db, pid, *, require_active=True):
     project = db.get(Project, pid)
-    if not project or project.status != "active":
+    if not project or (require_active and project.status != "active"):
         raise AppError.conflict("PROJECT_NOT_READY", "项目不可用")
     if db.get_bind().dialect.name == "postgresql":
         preflight(db, _RUNTIME)
@@ -296,6 +298,90 @@ def authorize_cli_clue_owner_scope(db, *, project_id, actor_user_id):
             text("SELECT set_config('semantica.evolution_scope',:prior,true)"),
             {"prior": previous or ""},
         )
+
+
+def alignment_batch_key(version, number):
+    if type(number) is not int or not 1 <= number <= 2147483647:
+        raise ValueError("Invalid alignment batch")
+    return f"alignment:{version}" if number == 1 else f"alignment:{version}:batch:{number}"
+
+
+def valid_alignment_job(row, payload):
+    try:
+        number = payload.get("batch", 1)
+        expected = {"b_version": row.input_version}
+        if number != 1:
+            expected["batch"] = number
+        return (
+            row.dedupe_key == alignment_batch_key(row.input_version, number) and payload == expected
+        )
+    except (ValueError, AttributeError):
+        return False
+
+
+@contextmanager
+def alignment_import_scope(db, batch):
+    """Only a newly imported batch with its matching S07 outbox event can bind this scope."""
+    from semantica_agent.modules.warehouse.publication import latest_success
+
+    pid = batch.project_id
+    current = latest_success(db, pid, summary=True)
+    event = db.get(BackgroundJob, batch.build_job_id)
+    if (
+        not current
+        or current.batch_id != batch.batch_id
+        or current.snapshot_status != "imported"
+        or current.build_job_id != batch.build_job_id
+        or not event
+        or event.project_id != pid
+        or event.kind != "s07_build"
+        or event.state != "pending_dispatch"
+        or json.loads(event.payload_json)
+        != {
+            "project_id": pid,
+            "batch_id": current.batch_id,
+            "scope_hash": current.scope_hash,
+            "manifest_sha256": current.manifest_sha256,
+        }
+    ):
+        raise _failure("自动对齐批次无效")
+    pg = db.get_bind().dialect.name == "postgresql"
+    if pg:
+        previous = db.scalar(text("SELECT current_setting('semantica.evolution_scope', true)"))
+    yield _runtime_evolution_binding(db, pid)
+    db.flush()
+    if pg:
+        db.execute(
+            text("SELECT set_config('semantica.evolution_scope',:prior,true)"),
+            {"prior": previous or ""},
+        )
+
+
+def authorize_alignment_job_scope(db, job):
+    """Bind a persisted, live alignment attempt for policy checks and denial audits.
+
+    The worker still needs current D+K grants before reading any alignment inputs.
+    """
+    from semantica_agent.modules.jobs.usecases import live_attempt
+
+    row = db.scalar(
+        select(BackgroundJob).where(
+            live_attempt(job.job_id, job.lease_token, job.attempt, _utc_now()),
+            BackgroundJob.kind == "evolution.auto_alignment",
+            BackgroundJob.project_id == job.project_id,
+            BackgroundJob.user_id == job.user_id,
+            BackgroundJob.input_version == job.input_version,
+            BackgroundJob.dedupe_key == job.dedupe_key,
+        )
+    )
+    if (
+        row is None
+        or not valid_alignment_job(row, job.payload)
+        or json.loads(row.payload_json) != job.payload
+    ):
+        raise AppError.conflict("AUTO_ALIGNMENT_LEASE_LOST", "自动对齐任务租约已失效")
+    # An archived project still needs the denial receipt for an already queued job.
+    return _runtime_evolution_binding(db, job.project_id, require_active=False)
 
 
 def authorize_commit_cleanup(db, *, project_id, job_id, group_id):

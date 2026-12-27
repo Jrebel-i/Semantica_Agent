@@ -56,7 +56,7 @@ GRANT SELECT (decision_id, project_id, action, evidence_sha256, proposal_id, rev
 GRANT SELECT (project_id, proposal_id, revision, evidence_sha256, manifest_sha256, base_c_commit)
     ON public.distillation_revisions TO semantica_builder;
 
--- 0065..0068. Builders can read only grain fingerprints and commit verification fields.
+-- 0065..0069. Builders can read only grain fingerprints and commit verification fields.
 GRANT USAGE ON SCHEMA semantica_evolution TO semantica_runtime, semantica_builder;
 GRANT SELECT, INSERT, UPDATE ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.project_evolution_policies,
@@ -70,6 +70,8 @@ GRANT SELECT, INSERT, UPDATE ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.cli_evolution_clues,
     semantica_evolution.zone_c_commit_groups,
     semantica_evolution.zone_c_commit_group_members,
+    semantica_evolution.evolution_verification_runs,
+    semantica_evolution.evolution_governance_audits,
     semantica_evolution.coldstart_sql_templates TO semantica_runtime;
 REVOKE ALL ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.project_evolution_policies,
@@ -83,6 +85,8 @@ REVOKE ALL ON semantica_evolution.zone_b_grain_declarations,
     semantica_evolution.cli_evolution_clues,
     semantica_evolution.zone_c_commit_groups,
     semantica_evolution.zone_c_commit_group_members,
+    semantica_evolution.evolution_verification_runs,
+    semantica_evolution.evolution_governance_audits,
     semantica_evolution.coldstart_sql_templates FROM semantica_builder;
 GRANT SELECT (project_id, declaration_id, batch_id, table_fqn, scope_hash,
               schema_core_hash, grain_digest, state, version)

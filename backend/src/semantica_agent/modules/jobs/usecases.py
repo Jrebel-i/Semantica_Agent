@@ -172,6 +172,7 @@ class JobExecutionOutcome:
 
 JobDispatcher = Callable[[str], bool | None]
 BUSINESS_KINDS = {
+    "evolution.auto_alignment",
     "synthesis",
     "evaluation.case",
     "distillation.regenerate",
@@ -654,7 +655,12 @@ def run_claimed_job(
     if row.kind == "synthesis":
         timeout = settings.zone_a_migration_timeout_seconds if settings else 0
         lease_seconds = max(lease_seconds, synthesis_lease_seconds(timeout))
-    if row.kind in ("distillation.regenerate", "query.execute", "feedback.draft"):
+    if row.kind in (
+        "distillation.regenerate",
+        "query.execute",
+        "feedback.draft",
+        "evolution.auto_alignment",
+    ):
         lease_seconds = max(lease_seconds, 120)
     if row.kind == "evaluation.case":
         lease_seconds = max(lease_seconds, 360)
@@ -678,7 +684,7 @@ def run_claimed_job(
         )
         return "failed" if recorded else "stale_lease_rejected"
 
-    if claimed.kind in ("zone_a.migrate", "synthesis", "zone_c_commit"):
+    if claimed.kind in ("zone_a.migrate", "synthesis", "zone_c_commit", "evolution.auto_alignment"):
         # Generation and verification can each outlive the original claim.
         with job_heartbeat(engine, claimed, lease_seconds):
             outcome = handler(claimed)
@@ -701,6 +707,7 @@ def run_claimed_job(
             )
         # Git commits and build publications finalize their outbox rows atomically.
         if not committed and claimed.kind in {
+            "evolution.auto_alignment",
             "distillation.regenerate",
             "synthesis",
             "zone_c_commit",
@@ -748,6 +755,7 @@ def run_claimed_job(
         "SYNTHESIS_LEASE_LOST",
         "REGENERATION_LEASE_LOST",
         "QUERY_LEASE_LOST",
+        "AUTO_ALIGNMENT_LEASE_LOST",
         "BUILD_LEASE_LOST",
     ):
         return "stale_lease_rejected"
