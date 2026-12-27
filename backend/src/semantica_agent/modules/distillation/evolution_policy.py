@@ -19,9 +19,10 @@ from semantica_agent.modules.semantics.models import ZoneCFile
 from semantica_agent.modules.semantics.validator import load_strict_yaml
 
 from . import approved_evidence
+from .evolution_models import EvolutionRevisionSource, EvolutionSignal
 from .evolution_models import ProjectDailyBudget as Budget
 from .evolution_models import ProjectEvolutionPolicy as Policy
-from .feedback import PREFIXES, Feedback
+from .feedback import PREFIXES, Feedback, Mention
 from .models import DistillationProposal, DistillationRevision
 from .usecases import (
     EvidenceAnchorInput,
@@ -31,6 +32,54 @@ from .usecases import (
 )
 
 _MANUAL = (False, "manual_all")
+
+
+def _manual_marker(data):
+    return data.get("requires_manual_review") is True or data.get("source_kind") in (
+        "mcp_correction",
+        "mcp_supplement",
+    )
+
+
+def requires_manual_review(db, rev):
+    """Follow frozen receipts and signals, including earlier revisions of a reused proposal."""
+    frozen = db.execute(
+        select(EvolutionRevisionSource, EvolutionSignal)
+        .outerjoin(EvolutionSignal, EvolutionSignal.signal_id == EvolutionRevisionSource.signal_id)
+        .where(
+            EvolutionRevisionSource.project_id == rev.project_id,
+            EvolutionRevisionSource.proposal_id == rev.proposal_id,
+        )
+    )
+    ids = set(json.loads(rev.evidence_refs_json))
+    for source, signal in frozen:
+        if source.source_type in ("correction", "mcp_correction", "mcp_supplement"):
+            return True
+        if source.source_type in PREFIXES:
+            ids.add(source.source_id)
+        if signal:
+            payload = json.loads(signal.payload_json)
+            if signal.project_id != rev.project_id or _manual_marker(payload):
+                return True
+            ids.update((signal.source_ref, payload.get("item_id")))
+    # A second feedback item can reuse a draft before its sources are extended.
+    rows = db.execute(
+        select(Feedback.details, Mention.fields, Mention.source_ref)
+        .outerjoin(Mention)
+        .where(
+            Feedback.project_id == rev.project_id,
+            (Feedback.details["proposal_id"].as_string() == rev.proposal_id)
+            | Feedback.item_id.in_(ids)
+            | Mention.receipt_id.in_(ids)
+            | Mention.fingerprint.in_(ids),
+        )
+    )
+    return any(
+        _manual_marker(details)
+        or _manual_marker(fields or {})
+        or (ref or "").startswith(("mcp_corr:", "mcp_supp:"))
+        for details, fields, ref in rows
+    )
 
 
 def _verified_feedback(db, rev, source, *, target_ref, target_path):
@@ -50,6 +99,7 @@ def _verified_feedback(db, rev, source, *, target_ref, target_path):
         or origin.status != "RESOLVED"
         or origin.details.get("proposal_id") != rev.proposal_id
         or origin.details.get("target_entity_ref") not in ("", None, target_ref)
+        or _manual_marker(origin.details)
         or origin.details.get("expected_definition")
         or origin.details.get("alternatives")
         or origin.details.get("is_user_correction_claim")
@@ -243,8 +293,16 @@ def resolve_effective_approval_mode(
                     Policy.project_id == project_id, Policy.tier0_auto_enabled.is_(True)
                 )
             )
-            if mode == "tiered_auto" and _tier_zero(db, project_id, revision_id, proposal_source):
-                return True, mode
+            if mode == "tiered_auto":
+                rev = db.scalar(
+                    select(DistillationRevision).filter_by(
+                        project_id=project_id, revision_id=revision_id
+                    )
+                )
+                if not rev or requires_manual_review(db, rev):
+                    return _MANUAL
+                if _tier_zero(db, project_id, revision_id, proposal_source):
+                    return True, mode
     except Exception:
         # Missing privileges, stale evidence and unrecognized revisions all require review.
         return _MANUAL

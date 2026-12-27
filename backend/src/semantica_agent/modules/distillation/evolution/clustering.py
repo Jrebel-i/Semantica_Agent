@@ -23,6 +23,11 @@ from ..evolution_models import EvolutionCaseSignal as Link
 from ..evolution_models import EvolutionRejection as Rejection
 from ..evolution_models import EvolutionRevisionSource as Source
 from ..evolution_models import EvolutionSignal as Signal
+from ..feedback_receipts import (
+    is_personal_claim_feedback,
+    mention_source_kind,
+    snapshot_adopted_release,
+)
 from ..models import DistillationProposal, DistillationRevision
 from .resolution import normalize
 
@@ -182,6 +187,8 @@ def _admit(
     priority="P2",
     item_id=None,
     mention_key=None,
+    source_kind="",
+    requires_manual_review=False,
     batch=None,
 ):
     from ..feedback import checked, digest
@@ -233,6 +240,10 @@ def _admit(
         rejection_key=rejection_key,
         item_id=item_id,
     )
+    if source_kind:
+        payload["source_kind"] = source_kind
+    if requires_manual_review:
+        payload["requires_manual_review"] = True
     if mention_key is not None:
         payload["mention_key"] = mention_key
     signal = Signal(
@@ -376,6 +387,9 @@ def admit_mention(db, row, mention, *, batch=None, owners=None, clues=None):
         row.project_id,
         **source,
         item_id=row.item_id,
+        source_kind=mention_source_kind(mention, row),
+        requires_manual_review=fields.get("requires_manual_review")
+        or row.details.get("requires_manual_review"),
         expected_definition=fields.get("expected_definition", ""),
         target_ref=fields.get("target_entity_ref"),
         subject=terms[0] if len(terms) == 1 else None,
@@ -393,7 +407,9 @@ def active_operation_job(db, row):
     from ..feedback import Feedback
 
     target = row.details.get("target_entity_ref")
-    if not target or row.channel != "correction":
+    if not target or not is_personal_claim_feedback(
+        row.channel, row.details.get("source_kind", "")
+    ):
         return None
     candidates = db.scalars(
         select(Feedback)
@@ -412,7 +428,8 @@ def active_operation_job(db, row):
     )
     for other in candidates:
         if (
-            dimensions({}, other.details) == dimensions({}, row.details)
+            is_personal_claim_feedback(other.channel, other.details.get("source_kind", ""))
+            and dimensions({}, other.details) == dimensions({}, row.details)
             and " ".join(other.details["expected_definition"].split())
             == " ".join(row.details["expected_definition"].split())
             and not other.details.get("alternatives")
@@ -787,6 +804,7 @@ def revision_sources(db, revision, uid, *, verify=False):
                 signal_id=row.signal_id,
             )
         )
+    _mark_personal_sources(db, revision.project_id, result)
     return result
 
 
@@ -1156,6 +1174,7 @@ def extend_sources(db, pid, proposal_id, sources, *, cases=()):
             )
             sources.append(entry)
             by_sig[signal.signal_id] = entry
+    _mark_personal_sources(db, pid, sources)
     return sources
 
 
@@ -1168,7 +1187,7 @@ def snapshot_adopted_releases(db, proposal, rev, uid):
     from semantica_agent.modules.builds.delivery import revision_delivery
 
     sources = revision_sources(db, rev, uid)
-    mentions = _correction_mentions(db, proposal.project_id, sources)
+    mentions = _personal_mentions(db, proposal.project_id, sources)
     if not mentions:
         return
     commit_sha = (
@@ -1194,7 +1213,9 @@ def snapshot_adopted_releases(db, proposal, rev, uid):
             and m.fields.get("approved_proposal_id") == proposal.proposal_id
             and m.fields.get("approved_revision") == rev.revision
         ):
-            m.adopted_release_id = release
+            snapshot_adopted_release(
+                db, m, release, adoption=m.personal_disposition, approved_revision=rev.revision
+            )
 
 
 def reset_cases(cases, ts):
@@ -1204,25 +1225,62 @@ def reset_cases(cases, ts):
         case.state = "CONFLICTED" if case.conflict_flag else "NEEDS_REVIEW"
 
 
-def _correction_mentions(db, pid, sources):
+def _feedback_mentions(db, pid, sources):
     from ..feedback import Feedback, Mention
 
-    ids = [s["source_id"] for s in sources if s["source_channel"] == "correction"]
-    return list(
-        db.scalars(
-            select(Mention)
-            .join(Feedback)
-            .where(
-                Feedback.project_id == pid,
-                Feedback.channel == "correction",
-                func.coalesce(Mention.receipt_id, Mention.fingerprint).in_(ids),
-            )
+    keys = {
+        (s["source_channel"], s["source_id"])
+        for s in sources
+        if s["source_channel"] in ("correction", "gaps")
+    }
+    if not keys:
+        return []
+    rows = db.execute(
+        select(Mention, Feedback)
+        .join(Feedback)
+        .where(
+            Feedback.project_id == pid,
+            Feedback.channel.in_(("correction", "gaps")),
+            func.coalesce(Mention.receipt_id, Mention.fingerprint).in_([key for _, key in keys]),
         )
+    )
+    return [
+        (m, row.channel, mention_source_kind(m, row))
+        for m, row in rows
+        if (row.channel, m.receipt_id or m.fingerprint) in keys
+    ]
+
+
+def _personal_mentions(db, pid, sources):
+    return [
+        m
+        for m, channel, kind in _feedback_mentions(db, pid, sources)
+        if is_personal_claim_feedback(channel, kind)
+    ]
+
+
+def _mark_personal_sources(db, pid, sources):
+    kinds = {
+        (channel, m.receipt_id or m.fingerprint): kind
+        for m, channel, kind in _feedback_mentions(db, pid, sources)
+    }
+    for source in sources:
+        channel = source["source_channel"]
+        kind = kinds.get((channel, source["source_id"]), "")
+        if kind:
+            source["source_kind"] = kind
+        source["requires_personal_verification"] = is_personal_claim_feedback(channel, kind)
+
+
+def _has_claim(signal):
+    payload = json.loads(signal.payload_json)
+    return payload.get("expected_definition") or is_personal_claim_feedback(
+        signal.channel, payload.get("source_kind", "")
     )
 
 
 def stage_verification(db, rev, decisions, sources):
-    mentions = _correction_mentions(db, rev.project_id, sources)
+    mentions = _personal_mentions(db, rev.project_id, sources)
     authorize(db, rev.project_id, rev.edited_by_user_id)
     subjects = dict(
         db.execute(
@@ -1243,12 +1301,18 @@ def stage_verification(db, rev, decisions, sources):
         m.receipt_id or m.fingerprint for m in mentions
     }:
         raise AppError.conflict("CONFLICTING_ADOPTION", "互斥建议不可同时采纳")
+    kinds = {
+        m.fingerprint: kind
+        for m, channel, kind in _feedback_mentions(db, rev.project_id, sources)
+        if is_personal_claim_feedback(channel, kind)
+    }
     for m in mentions:
         m_key = m.receipt_id or m.fingerprint
         verdict = decisions.get(m_key)
         claims = accepted[subjects[m_key]]
         if (
             not verdict
+            and kinds.get(m.fingerprint) not in ("mcp_correction", "mcp_supplement")
             and claims
             and " ".join(m.fields["expected_definition"].split()) not in claims
         ):
@@ -1284,7 +1348,7 @@ def finalize_group_approval(db, proposal, rev, cases, executor_uid, approved_by_
     if not ids:
         return
     key = f"{rev.proposal_id}:{rev.revision}"
-    mentions = _correction_mentions(db, proposal.project_id, sources)
+    mentions = _personal_mentions(db, proposal.project_id, sources)
     declined = set()
     for m in mentions:
         verdict = m.fields.get("draft_verifications", {}).get(key)
@@ -1308,12 +1372,7 @@ def finalize_group_approval(db, proposal, rev, cases, executor_uid, approved_by_
                 reason or "未采纳本次建议",
                 now,
             )
-        post_seal = [
-            s
-            for s in signals
-            if s.signal_id not in ids
-            and (json.loads(s.payload_json).get("expected_definition") or s.channel == "correction")
-        ]
+        post_seal = [s for s in signals if s.signal_id not in ids and _has_claim(s)]
         if post_seal:
             # Post-Git recovery must never erase newly arrived conflicting feedback.
             aggregate(db, case, now)
@@ -1359,17 +1418,13 @@ def check_decision(db, proposal, rev, cases, uid, approved):
     if not ids:
         raise AppError.conflict("REVISION_SOURCES_MISSING", "受治理提案缺少冻结来源")
     key = f"{rev.proposal_id}:{rev.revision}"
-    mentions = _correction_mentions(db, proposal.project_id, sources)
+    mentions = _personal_mentions(db, proposal.project_id, sources)
     if approved:
         for case in cases:
             unreviewed = [
                 s
                 for s in case_signals(db, case.project_id, case.case_id)
-                if s.signal_id not in ids
-                and (
-                    json.loads(s.payload_json).get("expected_definition")
-                    or s.channel == "correction"
-                )
+                if s.signal_id not in ids and _has_claim(s)
             ]
             if unreviewed:
                 raise AppError.conflict(
@@ -1381,7 +1436,17 @@ def check_decision(db, proposal, rev, cases, uid, approved):
         and len({m.fields.get("expected_definition") for m in mentions}) > 1
         and not all(key in m.fields.get("draft_verifications", {}) for m in mentions)
     ):
-        raise AppError.conflict("DISTILL_CONFLICT_UNRESOLVED", "请逐项核验本修订的相反纠错意见")
+        raise AppError.conflict("DISTILL_CONFLICT_UNRESOLVED", "请逐项核验本修订的相反意见")
+    if approved:
+        verified = {
+            m.receipt_id or m.fingerprint
+            for m in mentions
+            if key in m.fields.get("draft_verifications", {})
+        }
+        if any(
+            s["requires_personal_verification"] and s["source_id"] not in verified for s in sources
+        ):
+            raise AppError.conflict("DISTILL_CONFLICT_UNRESOLVED", "请逐项核验本修订的个人主张")
     return sources, ids, key, mentions
 
 
@@ -1486,7 +1551,9 @@ def dispose(db, pid, case_id, actor, payload, request_id):
             select(Signal.source_ref)
             .join(Link)
             .where(
-                Signal.project_id == pid, Link.case_id == case_id, Signal.channel == "correction"
+                Signal.project_id == pid,
+                Link.case_id == case_id,
+                Signal.channel.in_(("correction", "gaps")),
             )
         )
         list(
@@ -1587,22 +1654,12 @@ def dispose(db, pid, case_id, actor, payload, request_id):
         state = "CONFLICTED" if case.conflict_flag else "INVESTIGATING"
     else:
         reject_signals(db, case, signals, uid, reason, now)
-        db.execute(
-            update(Mention)
-            .where(
-                func.coalesce(Mention.receipt_id, Mention.fingerprint).in_(
-                    [s.source_ref for s in signals if s.channel == "correction"]
-                ),
-                Mention.item_id.in_(
-                    select(Feedback.item_id).filter_by(project_id=pid, channel="correction")
-                ),
-                Mention.personal_disposition.in_(["undecided"])
-                | Mention.personal_disposition.is_(None),
-            )
-            .values(
-                personal_disposition="unrelated" if action == "answered_by_existing" else "rejected"
-            )
-        )
+        sources = [dict(source_channel=s.channel, source_id=s.source_ref) for s in signals]
+        for mention in _personal_mentions(db, pid, sources):
+            if mention.personal_disposition in (None, "undecided"):
+                mention.personal_disposition = (
+                    "unrelated" if action == "answered_by_existing" else "rejected"
+                )
     if action == "defer":
         reject_signals(db, case, signals, uid, reason, now)
     result = db.execute(

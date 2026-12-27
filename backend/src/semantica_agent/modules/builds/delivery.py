@@ -450,6 +450,32 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             result.eligibility = "eligible"
         result.stage = build.stage
         result.build_commit = build.c_commit
+        # Preserve the original release that first published this commit, even if a later
+        # A/B-zone rebuild publishes a newer release_id on the same c_commit.
+        original_release = session.scalar(
+            select(Build.release_id).where(
+                Build.project_id == pid,
+                Build.job_id == target,
+                Build.stage == "published",
+                Build.release_id.is_not(None),
+            )
+        )
+        if not original_release:
+            original_release = session.scalar(
+                select(Build.release_id)
+                .join(BackgroundJob)
+                .where(
+                    Build.project_id == pid,
+                    BackgroundJob.project_id == pid,
+                    Build.stage == "published",
+                    Build.release_id.is_not(None),
+                    Build.c_commit == (built_commit or commit),
+                )
+                .order_by(BackgroundJob.created_at.asc(), Build.job_id.asc())
+                .limit(1)
+            )
+        if original_release:
+            result.published_release = original_release
     result.job_id = event.job_id
     result.state = event.state
     result.failure = event.error_code if event.state == "failed" else None
