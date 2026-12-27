@@ -231,7 +231,9 @@ def authorize_evolution_scope(
     if not project or project.status != "active":
         raise AppError.conflict("PROJECT_NOT_READY", "项目不可用")
     if db.get_bind().dialect.name == "postgresql":
-        with db.begin_nested():
+        # Use a Connection-level SAVEPOINT so preflight/GUC binding does not
+        # emit spurious ORM Session.after_commit events mid-transaction.
+        with db.connection().begin_nested():
             preflight(db, _BUILDER if building else _RUNTIME)
             _preflight_evolution(db)
             _bind_project(db, project_id)

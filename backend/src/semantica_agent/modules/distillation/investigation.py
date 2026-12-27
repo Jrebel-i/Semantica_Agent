@@ -1034,7 +1034,7 @@ def _review(
         for i in items
         if i["zone"] == "C"
         and i["ref"].startswith(("concept:", "metric:"))
-        and term in (i["ref"], i.get("name"))
+        and term in (i["ref"], i.get("name"), (i.get("payload") or {}).get("name"))
     ]
     if len(symbols) > 1:
         return finish("UNRESOLVED", remaining=["存在多个有效口径，请先澄清目标引用"])
@@ -1111,7 +1111,7 @@ def _review(
         and m.get("business_domain")
         and definition in items[i - 1]["text"].splitlines()
     ]
-    if not mentions:
+    if not mentions and not symbol:
         cited_mentions = [
             m
             for i in cited

@@ -3,7 +3,14 @@ import type { getEvolutionInbox, InboxPage, InboxRow } from '../lib/distillation
 import { field } from './ReviewBatch';
 
 export type QueueFilter = NonNullable<Parameters<typeof getEvolutionInbox>[1]> & { preset?: string };
-const actions = { wait_owner: '等待他人', wait_system: '等待系统', resolve_conflict: '裁决分歧', review_proposal: '核对提案', triage: '分派事项' };
+const actions: Record<InboxRow['next_action'], string> = {
+  wait_owner: '等待他人',
+  wait_system: '等待系统',
+  resolve_conflict: '裁决分歧',
+  review_proposal: '核对提案',
+  triage: '分派事项',
+  none: '已验证闭环',
+};
 const presets: Record<string, QueueFilter> = {
   每日优先处理: { view: 'actionable' }, 本周业务纠错: { source: 'correction' }, 待转正指标: { pendingMetric: true },
 };

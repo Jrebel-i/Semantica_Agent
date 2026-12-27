@@ -2572,6 +2572,27 @@ def patch_distillation_draft(
 def check_origin(session, project, proposal, actor, *, sources=None):
     project_id = project.project_id
     proposal_id = proposal.proposal_id
+    if proposal.source in {"conversation", "coldstart"}:
+        from .feedback import PREFIXES, Feedback
+
+        initial_refs = session.scalar(
+            select(DistillationRevision.evidence_refs_json).where(
+                DistillationRevision.proposal_id == proposal_id,
+                DistillationRevision.revision == 1,
+            )
+        )
+        primary = [
+            ref
+            for ref in _parse_json_list(initial_refs)
+            if isinstance(ref, str) and ref.startswith(PREFIXES[proposal.source])
+        ]
+        if not primary or any(
+            not (origin := session.get(Feedback, ref))
+            or origin.channel != proposal.source
+            or origin.project_id != project_id
+            for ref in primary
+        ):
+            raise AppError.conflict("FEEDBACK_CHANGED", "无法确认扫描来源，请重新核对")
     if clustering.can_manage(actor, project_id):
         from .regeneration_sources import verified_inputs
 

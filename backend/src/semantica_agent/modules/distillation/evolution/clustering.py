@@ -573,9 +573,17 @@ def _admit_batch(db, pid, rows):
     db.flush()
 
 
+def _has_pending_sync(db, pid):
+    from ..feedback import Feedback
+
+    if not db.scalar(select(Feedback.item_id).where(Feedback.project_id == pid).limit(1)):
+        return False
+    return bool(db.execute(_missing(pid).limit(1)).first() or db.scalar(_unbound(pid).limit(1)))
+
+
 def synchronize(db, pid, uid, *, project_locked=False):
     authorize(db, pid, uid)
-    if not db.execute(_missing(pid).limit(1)).first() and not db.scalar(_unbound(pid).limit(1)):
+    if not _has_pending_sync(db, pid):
         return
     if not project_locked:
         from semantica_agent.modules.warehouse.publication import lock_project
@@ -688,17 +696,30 @@ def sync_pending_mentions(db, pid, uid):
 def sync_before_review(engine, pid, actor):
     # Finish intake in its own transaction, so even a refused approval leaves a
     # durable, inspectable R1. The writer rechecks after acquiring Project.
-    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.db.engine import create_session_factory, database_session
 
-    if can_manage(actor, pid):
-        with create_session_factory(engine).begin() as db:
-            synchronize(db, pid, actor.user.user_id)
+    from ..feedback import Feedback
+
+    if not can_manage(actor, pid):
+        return
+    with database_session(engine) as db:
+        if not db.scalar(select(Feedback.item_id).where(Feedback.project_id == pid).limit(1)):
+            return
+        authorize(db, pid, actor.user.user_id)
+        if not _has_pending_sync(db, pid):
+            return
+    with create_session_factory(engine).begin() as db:
+        synchronize(db, pid, actor.user.user_id)
 
 
 def ensure_current(db, pid, actor):
+    from ..feedback import Feedback
+
     if can_manage(actor, pid):
+        if not db.scalar(select(Feedback.item_id).where(Feedback.project_id == pid).limit(1)):
+            return
         authorize(db, pid, actor.user.user_id)
-        if db.execute(_missing(pid).limit(1)).first() or db.scalar(_unbound(pid).limit(1)):
+        if _has_pending_sync(db, pid):
             raise AppError.conflict("FEEDBACK_CHANGED", "等待项目锁期间收到新反馈，请刷新重试")
 
 

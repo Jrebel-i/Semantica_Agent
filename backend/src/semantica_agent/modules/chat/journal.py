@@ -143,7 +143,7 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                     project,
                     view,
                     online_recall=online,
-                    actor_user_id=run.user_id,
+                    actor_user_id=getattr(run, "user_id", None),
                     permission="ask:chat",
                 )
                 cache[key] = (

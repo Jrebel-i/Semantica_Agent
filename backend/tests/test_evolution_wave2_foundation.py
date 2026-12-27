@@ -54,13 +54,14 @@ from semantica_agent.modules.projects.pg_scope import (
     authorize_job_budget_scope,
 )
 
+LATEST = "0069_evolution_governance_ext"
 HEAD = "0068_commit_groups_and_coldstart"
 CASES = "0067_evolution_cases_and_clues"
 GRAIN = "0066_grain_declaration_rls"
 
 
 def test_wave2_replay_and_data_guards(kb):
-    assert get_expected_migration_head() == HEAD
+    assert get_expected_migration_head() == LATEST
     url = kb[1].database_url
     cfg = build_alembic_config(url)
     command.downgrade(cfg, GRAIN)
@@ -153,6 +154,8 @@ def test_wave2_postgres_permissions_scope_and_downgrade(evolution_pg, pg):
             "zone_c_commit_groups",
             "zone_c_commit_group_members",
             "coldstart_sql_templates",
+            "evolution_verification_runs",
+            "evolution_governance_audits",
         }
         privileges = db.execute(
             text(
@@ -362,13 +365,13 @@ def test_worker_budget_and_write_lock_order(chat, monkeypatch, scenario):
     finally:
         event.remove(Session, "do_orm_execute", record_lock)
     writer = next(session for session, entity in locks if entity is Feedback)
-    resolved = scenario in ("success", "lost", "missing_usage", "chat_only", "retry_settlement")
+    drafted = scenario in ("success", "lost", "missing_usage", "retry_settlement")
     if scenario == "retry_settlement":
         assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert [entity for session, entity in locks if session is writer] == [
         Project,
         Feedback,
-        *([DistillationProposal] if resolved else []),
+        *([EvolutionCase, DistillationRevision, DistillationProposal] if drafted else []),
         BackgroundJob,
     ]
     with Session(engine) as db:
@@ -388,8 +391,11 @@ def test_worker_budget_and_write_lock_order(chat, monkeypatch, scenario):
         if scenario == "lost":
             assert db.scalar(select(DistillationProposal)) is None
             assert row.details == initial_details
-        elif resolved:
+        elif drafted:
             assert row.status == "RESOLVED" and row.details["proposal_id"]
+        elif scenario == "chat_only":
+            assert row.status == "UNRESOLVED" and not row.details.get("proposal_id")
+            assert row.details["remaining"] == ["blocked: 待维护者确认业务域归属"]
         elif scenario in ("floor", "timeout"):
             assert row.status == row.error_code == "BUDGET_EXHAUSTED"
             if scenario == "floor":
@@ -954,7 +960,11 @@ def test_d1_gate_uses_verified_revision_and_fails_closed(kb, worker, monkeypatch
             )
 
         assert not approve()
-        db.add(ProjectEvolutionPolicy(project_id="proj_kb", approval_mode="tiered_auto"))
+        db.add(
+            ProjectEvolutionPolicy(
+                project_id="proj_kb", approval_mode="tiered_auto", tier0_auto_enabled=True
+            )
+        )
         seen = []
 
         def unavailable(*args, **kwargs):

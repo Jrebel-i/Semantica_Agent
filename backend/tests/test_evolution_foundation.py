@@ -39,7 +39,7 @@ TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_da
 
 
 def test_evolution_head_and_replay(kb):
-    assert get_expected_migration_head() == "0068_commit_groups_and_coldstart"
+    assert get_expected_migration_head() == "0069_evolution_governance_ext"
     # Replay only the original 0065/0066 pair for the schema equality checks below.
     url = kb[1].database_url
     cfg = build_alembic_config(url)
@@ -171,8 +171,10 @@ def _revision(db, owner, worker, release):
         missing=[TERM],
         searched=["业务文档"],
     )
+    item = section()
+    item["mentions"][0].pop("applicable_scope", None)
     worker.items = [
-        section(),
+        item,
         dict(
             zone="C",
             ref=ref,
@@ -253,6 +255,9 @@ def test_policy_defaults_blockers_and_read_failure(kb, worker):
         db.flush()
         assert resolve() == manual
         policy.approval_mode = "tiered_auto"
+        db.flush()
+        assert resolve() == manual
+        policy.tier0_auto_enabled = True
         db.flush()
         assert resolve() == (True, "tiered_auto")
         from semantica_agent.modules.distillation.models import DistillationProposal
@@ -848,10 +853,11 @@ def test_mcp_gap_preserves_dates_and_separates_redacted_questions(chat):
 
     client, _, _ = setup(chat)
     url = "/mcp/kb_gamma"
-    headers = initialize(client, account(client, project="kb_gamma")[0], url)
-    assert not call(client, headers, url=url, query="销量口径")["isError"]
+    token = account(client, project="kb_gamma")[0]
 
     def report(q):
+        headers = initialize(client, token, url)
+        assert not call(client, headers, url=url, query="销量口径")["isError"]
         return call(
             client,
             headers,

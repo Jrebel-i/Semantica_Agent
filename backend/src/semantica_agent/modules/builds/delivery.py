@@ -307,6 +307,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         current_commit=current.c_commit if current else None,
     )
     can_be_eligible = False
+    hidden_topic = False
     if current and affected:
         view = json.loads(current.manifest)
         if settings is None:
@@ -328,6 +329,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             actor_user_id=viewer.user.user_id if viewer else None,
             permission=permission,
         )
+        hidden_topic = any(ref in view.get("topics", {}) and ref in blocks for ref in affected)
         reasons = {
             reason
             for ref in affected
@@ -403,6 +405,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             result.published_release = build.release_id
         result.effective = bool(
             current
+            and not hidden_topic
             and event.state == "succeeded"
             and covered(payload, json.loads(current.manifest))
         )
@@ -441,6 +444,8 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             from .events import covered
 
             result.effective = bool(current and covered(payload, json.loads(current.manifest)))
+        if hidden_topic:
+            result.effective = False
         if result.effective and result.eligibility == "unknown" and can_be_eligible:
             result.eligibility = "eligible"
         result.stage = build.stage

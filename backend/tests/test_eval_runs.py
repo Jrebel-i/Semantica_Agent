@@ -132,7 +132,9 @@ def test_freeze_history_and_exclusion(chat, monkeypatch):
     state = client.app.state
     dispatch.dispatch(state.engine, state.settings)
     dispatch.dispatch(state.engine, state.settings)
-    (job,) = queued
+    assert len(queued) == len(set(queued))
+    with create_session_factory(state.engine)() as db:
+        (job,) = [jid for jid in queued if db.get(BackgroundJob, jid).kind == "evaluation.case"]
     assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
     report = data(client.get(ROOT + "/" + rid))
     (item,) = report["items"]
