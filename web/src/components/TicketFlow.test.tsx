@@ -95,7 +95,7 @@ it('groups tickets by recorded day and separates approval, pending evaluation an
     writes.push([path,init.method,init.body]);
     if(path===root+'/T1/approve') return reply(approved);
     if(path===root+'/T1/promote-to-eval') return reply(promoted);
-    if(path===root+'/T1/send-to-evolution') return reply({...promoted,evolution_id:'evo1'});
+    if(path===root+'/T1/evolution') return reply({ticket_id:promoted.ticket_id,evolution_id:'evo1',feedback_id:'fb1'});
     return reply(null,404);
   });
   await user.click(await screen.findByText(ticket.question));
@@ -117,7 +117,7 @@ it('groups tickets by recorded day and separates approval, pending evaluation an
   await user.click(screen.getByText('转入演化'));
   expect(await screen.findByText(/evo1 · 待处理/)).toBeVisible();
   expect(screen.queryByText('转为评测题')).toBeNull();
-  expect(writes).toEqual(['approve','promote-to-eval','send-to-evolution'].map(op=>[root+'/T1/'+op,'POST',undefined]));
+  expect(writes).toEqual(['approve','promote-to-eval','evolution'].map(op=>[root+'/T1/'+op,'POST',undefined]));
 });
 
 it('confirms removal and clears stale details when the filtered page is empty',async()=>{

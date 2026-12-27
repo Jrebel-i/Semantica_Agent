@@ -204,7 +204,7 @@ export function EvaluationPanel({project,models,ask,workspace,bound,hasKey,onUna
       {baseline && <button className={control} disabled={busy} onClick={()=>compare(null)}>取消基准 · {baseline.run_id}</button>}
       {report && <>
         <button className={control} disabled={busy} onClick={()=>void load(report.run_id)}>刷新报告</button>
-        <EvaluationReport report={report} baseline={baseline} disabled={busy || !!problem || needsRefresh}
+        <EvaluationReport report={report} baseline={baseline} onUnauthorized={onUnauthorized} disabled={busy || !!problem || needsRefresh}
           canRun={canRun} confirmable={confirmable} review={setReview} retry={item=>act(item,'retry')}/>
         {review && confirmable && <EvaluationConfirmation item={review} report={report} busy={busy}
           close={()=>setReview(null)} confirm={()=>act(review,'confirm')}/>}
