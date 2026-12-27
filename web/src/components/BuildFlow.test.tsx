@@ -436,7 +436,7 @@ it('compares both complete releases before rollback and refreshes the current re
     method: 'POST', body: JSON.stringify({ expected_release_id: 'release_new' }),
   })]);
   expect(await screen.findByText('当前生效版本 · release_previous')).toBeVisible();
-  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20');
+  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20&cause_version=2');
   expect(screen.getByRole('status')).toHaveTextContent('待发布');
   expect(screen.queryByRole('dialog')).toBeNull();
 });
