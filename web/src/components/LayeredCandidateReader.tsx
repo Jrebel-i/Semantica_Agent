@@ -7,7 +7,7 @@ import { AccessibleModal } from './AccessibleModal';
 
 export const fileKey = (file:Detail['files'][number]) => JSON.stringify([file.file_path,file.content_sha256]);
 export function requiresFileReview(detail:Detail) {
-  return detail.files.length>0 && !detail.impact_summary?.evidence_only && detail.commit_status!=='evidence_only';
+  return detail.files.length>0 && !detail.evidence_only && !detail.impact_summary?.evidence_only && detail.commit_status!=='evidence_only';
 }
 export function filesConfirmed(detail:Detail,confirmed?:string[]) {
   if(!requiresFileReview(detail)) return true;

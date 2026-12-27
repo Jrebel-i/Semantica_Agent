@@ -49,6 +49,7 @@ export interface ProposalRequirementsProps {
   onChangeDisclosed?: (checked: boolean) => void;
   readOnly?: boolean;
   busy?: boolean;
+  verdictsDisabled?: boolean;
   staleVerdictNotice?: string;
 }
 
@@ -209,7 +210,7 @@ export function ProposalRequirements(props: ProposalRequirementsProps) {
 
   return <fieldset disabled={props.readOnly || props.busy} aria-label="核验与裁决"
     className="wb-card min-w-0 space-y-4 p-4 text-sm [overflow-wrap:anywhere]">
-    {personalSources.length > 0 && <PersonalVerification {...props} />}
+    {personalSources.length > 0 && <fieldset className="min-w-0" disabled={props.verdictsDisabled}><PersonalVerification {...props} /></fieldset>}
     {openConflicts.length > 0 && <section data-testid="distill-conflicts-section" className="space-y-2">
       <h3 className="font-semibold">冲突裁决</h3>
       {openConflicts.map(({ conflict, index }) => <ConflictCard key={conflict.conflict_id ?? index} conflict={conflict} index={index}

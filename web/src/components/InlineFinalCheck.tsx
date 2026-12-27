@@ -182,7 +182,7 @@ export function InlineFinalCheck({
   const panelRef = useRef<HTMLElement>(null);
   const confirm = useConfirmShortcut(panelRef);
   const locked = !!disabled || !!submitting;
-  const actualEvidenceOnly = Boolean(detail.impact_summary?.evidence_only) || detail.commit_status === 'evidence_only';
+  const actualEvidenceOnly = Boolean(detail.evidence_only || detail.impact_summary?.evidence_only) || detail.commit_status === 'evidence_only';
   const evidenceMismatch = evidenceOnly !== undefined && evidenceOnly !== actualEvidenceOnly;
 
   const effectiveAllowedModes = allowedModes

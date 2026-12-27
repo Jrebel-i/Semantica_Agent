@@ -2,13 +2,19 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import type { DistillationProposalDetail as Detail } from '../lib/distillationApi';
-import { LayeredCandidateReader } from './LayeredCandidateReader';
+import { LayeredCandidateReader, requiresFileReview, filesConfirmed } from './LayeredCandidateReader';
 
 const files = [
   { file_path: 'ontology/air.ontology.yaml', layer: 'ontology', operation: 'update', yaml_content: 'display_name: 净售票额', diff_text: '- display_name: 旧净售票额\n+ display_name: 净售票额' },
   { file_path: 'mappings/air_order.mapping.yaml', layer: 'mapping', operation: 'create', yaml_content: 'binding: sales.net_ticket_amt', diff_text: '+ binding: sales.net_ticket_amt' },
   { file_path: 'semantic_models/air_order.semantic_model.yaml', layer: 'semantic', operation: 'delete', yaml_content: '', diff_text: '- metric: air__net_sales_amt' },
 ].map((file, index) => ({ ...file, content_sha256: String(index + 1).repeat(64), base_commit: null, structured_doc: {}, template_version: 1 }));
+
+it('仅有顶层 evidence_only 标志时，原文件无需逐项确认', () => {
+  const detail = {files, evidence_only:true} as Detail;
+  expect(requiresFileReview(detail)).toBe(false);
+  expect(filesConfirmed(detail, [])).toBe(true);
+});
 
 function openReader(snapshots = files, opts: { canPublish?: boolean; allowBatch?: boolean } = {}) {
   const { canPublish = true, allowBatch = true } = opts;

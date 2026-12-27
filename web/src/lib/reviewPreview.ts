@@ -95,7 +95,7 @@ export function extractPreviewBlockers(preview: BatchPreviewResult): Blocker[] {
 }
 
 type PreviewResponse = {
-  httpStatus: number; message: string; requestId: string | null; aborted: boolean;
+  httpStatus: number; code: string; message: string; requestId: string | null; aborted: boolean;
   blockers: Blocker[]; fetchedAt: number; expiresAt: number | null;
 } & (
   | { ok: true; preview: BatchPreviewResult; signedRequest: SignedBatchRequest | null }
@@ -110,7 +110,7 @@ export async function fetchSignedDecisionPreview({ projectId, deliveryMode, item
   const aborted = !!(signal?.aborted || response.aborted);
   const fetchedAt = Date.now();
   const expiresAt = typeof preview?.expires_at === 'number' ? preview.expires_at : null;
-  const meta = { httpStatus, requestId, message, aborted, fetchedAt, expiresAt };
+  const meta = { httpStatus, code: response.code, requestId, message, aborted, fetchedAt, expiresAt };
   const failure: PreviewResponse = { ...meta, ok: false, preview: null, signedRequest: null, blockers: [] };
   if (aborted || !response.ok || !preview) return failure;
   const validation = validateSignedPreview(body.items, preview);

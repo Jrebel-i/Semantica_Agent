@@ -2,14 +2,17 @@ import type {components} from '../api/schema.generated';
 import {createContext,useCallback,useContext,useEffect,useState,type ReactNode} from 'react';
 import type {ApiRequestOptions} from '../lib/apiClient';
 import type {DistillationProposalDetail as Detail} from '../lib/distillationApi';
-import {detectBlockingGate,type ConflictRecord,type FormEditBuffer,type PendingItemRecord} from './DistillationReviewTabs';
+import {detectBlockingGate,type ConflictRecord,type PendingItemRecord} from './DistillationReviewTabs';
 import type {Binding} from './KnowledgeTopics';
 import { X } from 'lucide-react';
 import { ReviewAuditDetails } from './ReviewAuditDetails';
 import { StatusBadge } from './ui/StatusBadge';
 import { labelOf } from '../lib/reviewLabels';
 import { BatchPreviewDrawer } from './BatchPreviewDrawer';
-import type { FieldDraft } from './TargetedFieldEditor';
+import type {ActiveFieldEdit} from './ProposalChangesView';
+import type {ReviewDraftState} from '../lib/reviewDraft';
+import type {BatchChange} from '../lib/semanticsApi';
+import type {ReviewQueueTab} from './ReviewProposalQueue';
 import type { QueueFilter } from './EvolutionInboxQueue';
 import { filesConfirmed, requiresFileReview } from './LayeredCandidateReader';
 import { useUnsavedChanges } from './UnsavedChanges';
@@ -28,7 +31,7 @@ export function disclosureReady(detail:Detail, disclosed?:boolean){
 
 export function missingApprovalPermission(detail:Detail, hasAssets:boolean){
   if(hasAssets) return '';
-  if(detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only')
+  if(detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only')
     return '批准仅证据修订需要知识资产权限（knowledge:assets）。';
   if(detail.alignment_generated) return '批准自动对齐提案需要知识资产权限（knowledge:assets）。';
   return '';
@@ -38,19 +41,19 @@ type Selected={detail:Detail;comment:string;error?:string;confirmed?:string[];di
 type Action='approve'|'reject';
 type Result=components['schemas']['BatchResult'];
 export type Draft={
-  detail:Detail;editedYamls:Record<string,string>;formBuffers:Record<string,FormEditBuffer>;
+  detail:Detail;reviewDraft:ReviewDraftState;jointExtras:BatchChange[];jointPath:string;
   conflictsDraft:ConflictRecord[];pendingDraft:PendingItemRecord[];rationaleDraft:string;
-  clarificationDraft:Record<string,string>;summaryNote:string;reviewComment:string;editMode:'yaml'|'form';
-  topicBindings?:Binding[]; target?:FieldDraft;
+  clarificationDraft:Record<string,string>;summaryNote:string;reviewComment:string;
+  topicBindings?:Binding[]; target?:ActiveFieldEdit;
 };
-type Queue={page:number;search:string;layer:string;sourceFilter:string;statusFilter:string;id?:string};
+type Queue={tab:ReviewQueueTab;page:number;search:string;layer:string;sourceFilter:string;statusFilter:string;id?:string;caseId?:string};
 export type StoredSideDraft = { version: string; draft: SideDraft };
 type State={
   sideDrafts:Map<string,StoredSideDraft>;saveSide:(scope:string,version?:string,value?:SideDraft)=>void;
   inboxFilters:Map<string,QueueFilter>;
   queues:Map<string,Queue>;
   selected:Map<string,Selected>;choose:(id:string,row?:Selected)=>void;
-  drafts:Map<string,Draft>;filters:Map<string,{keyword:string;status:string;offset:number}>;
+  drafts:Map<string,Draft>;saveDraft:(id:string,draft?:Draft)=>void;filters:Map<string,{keyword:string;status:string;offset:number}>;
   refreshed:string[];deny:()=>void;
 };
 const Context=createContext<State|null>(null);
@@ -97,7 +100,8 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
 }){
   const [selected,setSelected]=useState(new Map<string,Selected>());
   const [sideDrafts,setSideDrafts]=useState(()=>new Map<string,StoredSideDraft>());
-  useUnsavedChanges(sideDrafts.size>0);
+  const [denied,setDenied]=useState(false);
+  useUnsavedChanges(!denied && sideDrafts.size>0);
   const saveSide=useCallback((scope:string,version?:string,value?:SideDraft)=>setSideDrafts(prev=>{
     const next=new Map(prev);
     if(version && value && JSON.stringify(value)!==JSON.stringify(emptySide)) next.set(scope,{version,draft:value});
@@ -105,15 +109,30 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
     return next;
   }),[]);
   const [drafts]=useState(()=>new Map<string,Draft>());
+  const [hasDrafts,setHasDrafts]=useState(false);
+  const saveDraft=useCallback((id:string,draft?:Draft)=>{
+    if(draft) drafts.set(id,draft); else drafts.delete(id);
+    setHasDrafts(drafts.size>0);
+  },[drafts]);
+  useUnsavedChanges(!denied && hasDrafts);
   const [inboxFilters]=useState(()=>new Map<string,QueueFilter>());
   const [queues]=useState(()=>new Map<string,Queue>());
   const [filters]=useState<State['filters']>(()=>new Map());
   const [refreshed,setRefreshed]=useState<string[]>([]);
-  const [denied,setDenied]=useState(false);
   const [action,setAction]=useState<Action|null>(null);
   const pending=!!action;
   const [result,setResult]=useState('');
-  const deny=useCallback(()=>setDenied(true),[]);
+  const deny=useCallback(()=>{
+    drafts.clear();
+    queues.clear();
+    inboxFilters.clear();
+    filters.clear();
+    setHasDrafts(false);
+    setSideDrafts(new Map());
+    setSelected(new Map());
+    setAction(null);
+    setDenied(true);
+  },[drafts,queues,inboxFilters,filters]);
   const choose=useCallback((id:string,row?:Selected)=>setSelected(prev=>{
     if(!row && !prev.has(id)) return prev;
     const next=new Map(prev);
@@ -129,14 +148,14 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
     const missing=missingApprovalPermission(detail,canAlign);
     if(missing) reasons.set(detail.proposal_id,missing);
     else if(!filesConfirmed(detail,confirmed)) reasons.set(detail.proposal_id,'请逐文件核对当前修订');
-    else if((detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only') && !canReadBuilds) reasons.set(detail.proposal_id,'仅证据修订需要构建权限');
+    else if((detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only') && !canReadBuilds) reasons.set(detail.proposal_id,'仅证据修订需要构建权限');
     else if(!disclosureReady(detail,disclosed)) reasons.set(detail.proposal_id,'请单独核对专题披露范围');
     else if(gate.blocked) reasons.set(detail.proposal_id,gate.message);
   }
   const approvable=reviewable.filter(row=>!reasons.has(row.detail.proposal_id));
   const rejectable=reviewable.filter(({comment})=>comment.trim());
   const targets=action==='approve'?approvable:rejectable;
-  const needsPublish=targets.some(({detail})=>detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only');
+  const needsPublish=targets.some(({detail})=>detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only');
   const items=targets.map(({detail:d,comment,disclosed})=>({proposal_id:d.proposal_id,action:action ?? 'approve',
     ...(disclosed && action==='approve'?{disclosure:'confirmed' as const}:{}), expected_revision:d.current_revision,
     expected_manifest_sha256:d.manifest_sha256,expected_evidence_sha256:d.evidence_sha256,comment:comment.trim()}));
@@ -149,7 +168,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
       const match=data?.items?.find(r=>r.proposal_id===id);
       if(match && match.ok===true){
         next.delete(id);
-        drafts.delete(id);
+        saveDraft(id);
         done.push(id);
       }else next.set(id,{...row,error:match?match.code+' · '+match.message:'结果未确认，请重新核对'});
     }
@@ -158,7 +177,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
     setResult('本批成功 '+done.length+' 项，待核对 '+next.size+' 项。');
   }
   if(denied) return <p role="alert">当前无权访问此来源，请检查项目权限。</p>;
-  return <Context.Provider value={{sideDrafts,saveSide,selected,choose,drafts,queues,inboxFilters,filters,refreshed,deny}}>
+  return <Context.Provider value={{sideDrafts,saveSide,selected,choose,drafts,saveDraft,queues,inboxFilters,filters,refreshed,deny}}>
     {result && <p role="status">{result}</p>}
     {list.length>0 && <section className="mb-3 space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-sm [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -194,7 +213,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
 }
 
 export function SavedFiles({detail}:{detail:Detail}){
-  const unchanged=detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only';
+  const unchanged=detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only';
   return detail.files.map(f=><div key={f.file_path} className="mt-2 space-y-1 text-xs [overflow-wrap:anywhere]">
     <p className="font-mono">{unchanged ? '原文件（无变更）' : labelOf({create:'新增',update:'修订',delete:'删除'},f.operation)} · {f.file_path}</p>
     <p className="text-[var(--sub)]">基准 {f.base_commit ?? '未知'}</p>
