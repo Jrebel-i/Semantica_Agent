@@ -2,9 +2,39 @@ import { previewBatchDecision, submitBatchDecision, type BatchPreviewResult, typ
 import { labelOf } from './reviewLabels';
 
 export const SIGNED_PREVIEW_TTL_MS = 270_000;
-export function isPreviewFresh(fetchedAt: number, now = Date.now()): boolean {
+const SERVER_EXPIRY_SAFETY_MS = 15_000;
+
+export type SignedBatchRequest = Omit<BatchRequest, 'protocol_version' | 'delivery_mode' | 'preview_digest' | 'idempotency_key'> & {
+  protocol_version: 2;
+  delivery_mode: NonNullable<BatchRequest['delivery_mode']>;
+  preview_digest: string;
+  idempotency_key: string;
+};
+
+function toExpiryMs(expiresAt?: number | null): number | null {
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+  // Backend batch.py emits Unix epoch seconds; accept ms defensively if >= 1e12.
+  return expiresAt >= 1e12 ? expiresAt : expiresAt * 1000;
+}
+
+export function isPreviewFresh(fetchedAt: number, now = Date.now(), serverExpiresAt?: number | null): boolean {
   const elapsed = now - fetchedAt;
-  return elapsed >= 0 && elapsed < SIGNED_PREVIEW_TTL_MS;
+  if (!(elapsed >= 0 && elapsed < SIGNED_PREVIEW_TTL_MS)) return false;
+  const expiryMs = toExpiryMs(serverExpiresAt);
+  if (expiryMs !== null && now >= expiryMs - SERVER_EXPIRY_SAFETY_MS) return false;
+  return true;
+}
+
+export function isValidSignedRequest(request: unknown): request is SignedBatchRequest {
+  if (!request || typeof request !== 'object') return false;
+  const req = request as Partial<SignedBatchRequest>;
+  return (
+    req.protocol_version === 2 &&
+    typeof req.delivery_mode === 'string' && req.delivery_mode.trim().length > 0 &&
+    typeof req.preview_digest === 'string' && req.preview_digest.trim().length > 0 &&
+    typeof req.idempotency_key === 'string' && req.idempotency_key.trim().length > 0 &&
+    Array.isArray(req.items) && req.items.length > 0
+  );
 }
 
 export function validateSignedPreview(items: BatchRequest['items'], preview: BatchPreviewResult):
@@ -64,33 +94,45 @@ export function extractPreviewBlockers(preview: BatchPreviewResult): Blocker[] {
 
 type PreviewResponse = {
   httpStatus: number; message: string; requestId: string | null; aborted: boolean;
-  blockers: Blocker[]; fetchedAt: number;
+  blockers: Blocker[]; fetchedAt: number; expiresAt: number | null;
 } & (
-  | { ok: true; preview: BatchPreviewResult; signedRequest: BatchRequest | null }
+  | { ok: true; preview: BatchPreviewResult; signedRequest: SignedBatchRequest | null }
   | { ok: false; preview: null; signedRequest: null }
 );
 export async function fetchSignedDecisionPreview({ projectId, deliveryMode, items, signal }: {
   projectId: string; deliveryMode: NonNullable<BatchRequest['delivery_mode']>; items: BatchRequest['items']; signal?: AbortSignal;
 }): Promise<PreviewResponse> {
-  const body: BatchRequest = { protocol_version: 2, delivery_mode: deliveryMode, items: structuredClone(items) };
+  const body = { protocol_version: 2 as const, delivery_mode: deliveryMode, items: structuredClone(items) };
   const response = await previewBatchDecision(projectId, body, signal);
   const { httpStatus, requestId, message, data: preview } = response;
   const aborted = !!(signal?.aborted || response.aborted);
-  const meta = { httpStatus, requestId, message, aborted, fetchedAt: Date.now() };
+  const fetchedAt = Date.now();
+  const expiresAt = typeof preview?.expires_at === 'number' ? preview.expires_at : null;
+  const meta = { httpStatus, requestId, message, aborted, fetchedAt, expiresAt };
   const failure: PreviewResponse = { ...meta, ok: false, preview: null, signedRequest: null, blockers: [] };
   if (aborted || !response.ok || !preview) return failure;
   const validation = validateSignedPreview(body.items, preview);
   if (!validation.ok) return { ...failure, message: validation.reason };
+  if (!isPreviewFresh(fetchedAt, fetchedAt, expiresAt)) {
+    return { ...failure, message: '预览签名已过期，请重新校验。' };
+  }
   const blockers = extractPreviewBlockers(preview);
-  const signedRequest = blockers.length ? null : {
+  const signedRequest: SignedBatchRequest | null = blockers.length ? null : {
     ...body, preview_digest: preview.preview_digest, idempotency_key: crypto.randomUUID(),
   };
   return { ...meta, ok: true, preview, signedRequest, blockers };
 }
 
 export async function submitSignedDecision({ projectId, request, signal }: {
-  projectId: string; request: BatchRequest; signal?: AbortSignal;
+  projectId: string; request: SignedBatchRequest; signal?: AbortSignal;
 }) {
+  if (!isValidSignedRequest(request)) {
+    return {
+      ok: false, kind: 'error' as const, httpStatus: 0, code: 'INVALID_SIGNED_REQUEST',
+      message: '缺少有效的 V2 预览签名或幂等键，请重新校验后再提交。',
+      requestId: null, data: null, fieldErrors: [], aborted: false,
+    };
+  }
   const response = await submitBatchDecision(projectId, request, signal);
   const aborted = !!(response.aborted || signal?.aborted);
   return { ...response, ok: !aborted && response.ok && !!response.data, aborted };

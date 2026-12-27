@@ -3,10 +3,15 @@ import type { DistillationProposalDetail, PatchDraftRequest, ProposalFileSnapsho
 
 type Detail = Pick<DistillationProposalDetail, 'files'>;
 type FieldEdit = { ref: string; key: string; sha: string; text: string };
-type FileDraft = { fieldEdits: Record<string, FieldEdit>; rawContent?: string; mode?: 'structured' | 'source' };
+type FileDraft = {
+  fieldEdits: Record<string, FieldEdit>;
+  rawContent?: string;
+  baseSha?: string;
+  mode?: 'structured' | 'source';
+};
 export type ReviewDraftState = Record<string, FileDraft>;
 type PatchFiles = NonNullable<PatchDraftRequest['files']>;
-const fieldId = (ref: string, key: string) => JSON.stringify([ref, key]);
+export const fieldEditId = (ref: string, key: string) => JSON.stringify([ref, key]);
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 
 export function createEmptyDraft(): ReviewDraftState { return {}; }
@@ -16,8 +21,8 @@ export function setFieldEdit(draft: ReviewDraftState, edit: FieldEdit & ({ path:
   const path = 'path' in edit ? edit.path : edit.filePath;
   const { ref, key, sha, text } = edit;
   const file = draft[path];
-  const fieldEdits = { ...file?.fieldEdits, [fieldId(ref, key)]: { ref, key, sha, text } };
-  return { ...draft, [path]: { ...file, fieldEdits, mode: 'structured' } };
+  const fieldEdits = { ...file?.fieldEdits, [fieldEditId(ref, key)]: { ref, key, sha, text } };
+  return { ...draft, [path]: { ...file, fieldEdits, baseSha: file?.baseSha ?? sha, mode: 'structured' } };
 }
 export function undoFileEdit(draft: ReviewDraftState, filePath: string): ReviewDraftState {
   const next = { ...draft };
@@ -26,16 +31,33 @@ export function undoFileEdit(draft: ReviewDraftState, filePath: string): ReviewD
 }
 export function undoFieldEdit(draft: ReviewDraftState, filePath: string, ref: string, key: string): ReviewDraftState {
   const file = draft[filePath];
-  const id = fieldId(ref, key);
+  const id = fieldEditId(ref, key);
   if (!file || !Object.hasOwn(file.fieldEdits, id)) return draft;
   const fieldEdits = { ...file.fieldEdits };
   delete fieldEdits[id];
   if (Object.keys(fieldEdits).length) return { ...draft, [filePath]: { ...file, fieldEdits } };
-  return file.rawContent === undefined ? undoFileEdit(draft, filePath) : setFileSourceEdit(draft, filePath, file.rawContent);
+  return file.rawContent === undefined
+    ? undoFileEdit(draft, filePath)
+    : setFileSourceEdit(draft, filePath, file.rawContent, file.baseSha);
 }
 // Source input is the complete editor buffer, including any edits already shown in the preview.
-export function setFileSourceEdit(draft: ReviewDraftState, filePath: string, rawContent: string): ReviewDraftState {
-  return { ...draft, [filePath]: { fieldEdits: {}, rawContent, mode: 'source' } };
+// baseSha binds the source edit to the file snapshot content_sha256 so stale source drafts never overwrite newer revisions.
+export function setFileSourceEdit(
+  draft: ReviewDraftState,
+  filePath: string,
+  rawContent: string,
+  baseSha?: string,
+): ReviewDraftState {
+  const priorSha = draft[filePath]?.baseSha;
+  return {
+    ...draft,
+    [filePath]: {
+      fieldEdits: {},
+      rawContent,
+      baseSha: priorSha !== undefined ? priorSha : baseSha,
+      mode: 'source',
+    },
+  };
 }
 
 function uniqueFile(detail: Detail, path: string) {
@@ -60,7 +82,7 @@ function sourceDoc(file: ProposalFileSnapshot, raw?: string): ProposalFileSnapsh
 }
 export function getEffectiveFieldText(detail: Detail, draft: ReviewDraftState, filePath: string, ref: string, key: string): string {
   const state = draft[filePath];
-  const edit = state?.fieldEdits[fieldId(ref, key)];
+  const edit = state?.fieldEdits[fieldEditId(ref, key)];
   if (edit) return edit.text;
   const file = uniqueFile(detail, filePath);
   if (!file || file.operation === 'delete') return '';
@@ -85,6 +107,9 @@ function materialize(detail: Detail, file: ProposalFileSnapshot | undefined, sta
   if (!file) return invalid('文件不存在或路径重复，请重新核对。');
   if (!state) return { content: original, dirty: false };
   if (file.operation === 'delete') return invalid('不能修改已删除的文件。');
+  if (state.baseSha !== undefined && (!state.baseSha || state.baseSha !== file.content_sha256)) {
+    return invalid('文件摘要不匹配，请重新核对修订。');
+  }
   if (!edits.length) return { content: raw ?? original, dirty: raw !== undefined && raw !== original };
   if (edits.some(edit => !edit.sha || edit.sha !== file.content_sha256)) return invalid('文件摘要不匹配，请重新核对修订。');
   let doc;
@@ -149,7 +174,6 @@ export function computeLineDiff(beforeText: string, afterText: string): DiffLine
   while (i < end && j < nextEnd && before[i] === after[j]) context();
   while (end > i && nextEnd > j && before[end - 1] === after[nextEnd - 1]) { end--; nextEnd--; }
   if (Math.max(before.length, after.length) > 800) {
-    // Bound work to a linear pass over the changed middle segment.
     while (i < end) del();
     while (j < nextEnd) add();
   } else {

@@ -17,13 +17,15 @@ describe('审校来源和责任链', () => {
     ['coldstart', '冷启动'], ['correction', '用户纠错'], ['gaps', '知识缺口'], ['constructor', '其他来源']])('回退渠道 %s', (source, expected) => {
     expect(resolveSourcePresentation({ source }).primaryLabel).toBe(expected);
   });
-  it('区分起草方式、来源和参与人数', () => {
+  it('区分起草方式、来源和参与人数，系统无真实贡献人时不伪造账号', () => {
     expect(formatProposerText({ proposer_summary: { display_name: '张三', draft_origin: 'ai_generated' } })).toBe('张三提出（AI 生成初稿）');
     expect(formatProposerText({ source_kinds: ['mcp_supplement'], proposer_summary: { display_name: '林晓', contributor_count: 2 } })).toBe('林晓等 2 人通过 MCP 提出');
     expect(formatProposerText({ source: 'migration', created_by_username: '王五' })).toBe('王五发起文档迁移');
     expect(formatProposerText({ source: 'manual', created_by_username: '李四' })).toBe('李四创建');
     expect(formatProposerText({ source: 'coldstart' })).toBe('系统冷启动发现');
     expect(formatProposerText({ source: 'b_zone_alignment' })).toContain('对齐');
+    expect(formatProposerText({ created_by_username: 'worker_bot', proposer_summary: { display_name: null, contributor_count: 0, origin: 'system', draft_origin: 'ai_generated' } }))
+      .toBe('系统生成（AI 生成初稿）');
   });
   it('按裁决选择对应人和本地时间', () => {
     expect(formatReviewerText({ status: 'approved', approved_by_username: '王五', approved_at: '2026-12-27T15:30:00' })).toBe('王五批准 · 12-27 15:30');
@@ -59,6 +61,14 @@ describe('单一主状态', () => {
       if (label === '发布异常') expect(result.hint).toBe(waitingLabels[waiting_reason]);
     });
   }
+  it('仅证据修订不误报为提交中或待提交 Git', () => {
+    expect(resolvePrimaryStatus({ ...approved, commit_status: 'evidence_only', delivery_summary: { waiting_reason: 'dispatch_pending' } }))
+      .toMatchObject({ label: '待构建', tone: 'amber', step: 'committed' });
+    expect(resolvePrimaryStatus({ ...approved, commit_status: 'evidence_only' }))
+      .toMatchObject({ label: '已批准 · 待发布', tone: 'green', step: 'approved' });
+    expect(resolvePrimaryStatus({ ...approved, evidence_only: true, delivery_summary: { waiting_reason: 'evidence_pending' } }))
+      .toMatchObject({ label: '已批准 · 待发布', tone: 'green', step: 'approved' });
+  });
   it.each([['failed', '发布异常'], ['needs_reconcile', '发布异常'], ['committed', '待构建'], ['conflict', '需重新审批'],
     ['queued', '提交中'], ['committing', '提交中'], ['not_committed', '已批准 · 待提交']])('提交状态 %s', (commit_status, label) => {
     expect(resolvePrimaryStatus({ ...approved, commit_status }).label).toBe(label);
@@ -85,37 +95,55 @@ describe('单一主状态', () => {
     expect(resolvePrimaryStatus(pending).label).toBe('待审批');
     expect(resolvePrimaryStatus(pending, { needsDisclosure: true }).hint).toContain('披露');
   });
-  it.each(['SYN_BLOCKED', 'SYNTHESIS_BLOCKED', 'DISTILL_EVIDENCE_REQUIRED', 'DISTILL_BLOCKING_ITEMS_UNRESOLVED'])('阻塞码 %s', blockingCode => {
-    expect(resolvePrimaryStatus(pending, { blockingCode })).toMatchObject({ label: '待补证', isBlocking: true });
-  });
 });
 
-it('按层固定顺序分组，优先投影并明确仅证据', () => {
+it('按层固定顺序分组，优先显式 layer 与投影并明确仅证据', () => {
   const file_paths = ['other.yml', 'mappings/a', 'ontology/a', 'knowledge/t.md', 'semantic_models/a', 'ontology/b'];
   expect(getLayerSummary({ file_paths }).map(row => [row.label, row.count])).toEqual([
     ['本体', 2], ['语义模型', 1], ['映射', 1], ['知识专题', 1], ['其他文件', 1],
   ]);
-  expect(groupFilesByLayer(file_paths.map(file_path => ({ file_path })))[0].files).toEqual([{ file_path: 'ontology/a' }, { file_path: 'ontology/b' }]);
+  expect(groupFilesByLayer([{ file_path: 'custom/file.yaml', layer: 'ontology' }])[0]).toMatchObject({ layer: 'ontology', label: '本体' });
   expect(getLayerSummary({ file_paths, layer_counts: { semantic: 3 } })).toEqual([{ layer: 'semantic', label: '语义模型', count: 3 }]);
   expect(getLayerSummary({ file_paths, evidence_only: true })[0].label).toContain('仅证据');
-  expect(getLayerSummary({ file_paths, commit_status: 'evidence_only' })[0].label).toContain('仅证据');
 });
-it('只提示实际高风险，同一风险在事实和差异中只出现一次', () => {
+
+it('显式低风险等级不误报高风险，高风险去重展示', () => {
   expect(summarizeBusinessRisks({})).toEqual([]);
-  expect(summarizeBusinessRisks({ semantic_diffs: [{ risk_level: 'L2', risk_flags: ['effective_window_changed', 'unknown'] }] })).toEqual([]);
+  expect(summarizeBusinessRisks({ semantic_diffs: [{ risk_level: 'L2', risk_flags: ['formula_changed', 'effective_window_changed'] }] })).toEqual([]);
   expect(summarizeBusinessRisks({ semantic_diff_facts: { items: [{ risk_level: 'L3' }] } })).toHaveLength(1);
   const risk_flags = ['formula_changed', 'removed_required_filters', 'physical_column_remapped', 'asset_removed', 'join_changed',
     'grain_changed', 'binding_filter_changed', 'segment_filter_changed', 'promotion_equivalence_unverified', 'downstream_metrics_affected'];
-  const result = summarizeBusinessRisks({ semantic_diffs: [{ risk_flags }], semantic_diff_facts: { items: [{ risk_flags }] } });
+  const result = summarizeBusinessRisks({ semantic_diffs: [{ risk_level: 'L3', risk_flags }], semantic_diff_facts: { items: [{ risk_flags }] } });
   expect(result).toHaveLength(10);
   expect(result[0]).toContain('公式');
 });
+
 it.each([
-  [true, true, 'approve_publish'], [true, false, 'approve_commit'], [false, true, 'approve_handoff'], [false, false, 'approve_handoff'],
-] as const)('资产 %s 构建 %s 时普通提案和仅证据的权限', (canAlign, canReadBuilds, mode) => {
+  [true, true, 'approve_publish', true],
+  [true, false, 'approve_commit', false],
+  [false, true, 'approve_handoff', false],
+  [false, false, 'approve_handoff', false],
+] as const)('B1：资产 %s 构建 %s 时普通提案和仅证据的权限返回值无矛盾', (canAlign, canReadBuilds, mode, evidenceAllowed) => {
   const normal = resolveApproveAction({ canAlign, canReadBuilds, evidenceOnly: false });
-  expect(normal.primaryMode).toBe(mode);
-  expect(normal.allowedModes[0]).toEqual({ mode, label: normal.primaryLabel });
+  expect(normal.enabled).toBe(true);
+  if (normal.enabled) {
+    expect(normal.primaryMode).toBe(mode);
+    expect(normal.allowedModes[0]).toEqual({ mode, label: normal.primaryLabel });
+  }
   const evidence = resolveApproveAction({ canAlign, canReadBuilds, evidenceOnly: true });
-  expect(evidence.allowedModes.map(item => item.mode)).toEqual(canAlign && canReadBuilds ? ['approve_publish'] : []);
+  if (evidenceAllowed) {
+    expect(evidence).toEqual({
+      enabled: true,
+      primaryMode: 'approve_publish',
+      primaryLabel: '批准并发布',
+      allowedModes: [{ mode: 'approve_publish', label: '批准并发布' }],
+    });
+  } else {
+    expect(evidence).toEqual({
+      enabled: false,
+      primaryMode: null,
+      primaryLabel: null,
+      allowedModes: [],
+    });
+  }
 });

@@ -79,6 +79,7 @@ export function resolvePrimaryStatus(p: Proposal, options: {
   const delivery = p.delivery ?? p.delivery_summary;
   const reason = delivery?.waiting_reason ?? '';
   const commit = p.commit_status;
+  const isEvidenceOnly = Boolean(p.evidence_only || commit === 'evidence_only' || p.delivery?.evidence_only || p.impact_summary?.evidence_only === true);
   const hint = labelOf(waitingLabels, reason, labelOf(COMMIT_STATUS_LABELS, commit, ''));
   if (delivery?.effective) {
     const invalid = reason === 'grain_proof_invalid' || reason === 'join_report_invalid';
@@ -93,6 +94,11 @@ export function resolvePrimaryStatus(p: Proposal, options: {
   if (commit === 'failed' || commit === 'needs_reconcile' || failures.has(reason))
     return { label: '发布异常', tone: 'danger', step: 'failed', hint };
   if (reason === 'build_running') return { label: '构建中', tone: 'amber', step: 'building' };
+  if (isEvidenceOnly) {
+    if (['dispatch_pending', 'build_queued', 'initial_full_build_required', 'build_queue_locked'].includes(reason))
+      return { label: '待构建', tone: 'amber', step: 'committed', hint };
+    return { label: '已批准 · 待发布', tone: 'green', step: 'approved', hint: hint || undefined };
+  }
   if (commit === 'committed' || ['build_queued', 'initial_full_build_required', 'build_queue_locked'].includes(reason))
     return { label: '待构建', tone: 'amber', step: 'committed', hint };
   if (commit === 'queued' || commit === 'committing' || ['commit_queued', 'dispatch_pending', 'group_committing'].includes(reason))
@@ -103,12 +109,15 @@ export function resolvePrimaryStatus(p: Proposal, options: {
 export function formatProposerText(p: Proposal): string {
   const summary = p.proposer_summary;
   const origin = summary?.origin ?? p.source;
+  if (origin === 'coldstart') return '系统冷启动发现';
+  if (origin === 'alignment' || origin === 'b_zone_alignment') return '系统发起 B-C 对齐';
+  if (summary && !summary.display_name?.trim() && (summary.contributor_count ?? 0) === 0) {
+    return summary.draft_origin === 'ai_generated' ? '系统生成（AI 生成初稿）' : '系统生成';
+  }
   const name = summary?.display_name?.trim() || p.created_by_username?.trim() || '系统';
   const count = summary?.contributor_count ?? 1;
   const who = count > 1 ? `${name}等 ${count} 人` : name;
   const suffix = summary?.draft_origin === 'ai_generated' ? '（AI 生成初稿）' : '';
-  if (origin === 'coldstart') return '系统冷启动发现';
-  if (origin === 'alignment' || origin === 'b_zone_alignment') return '系统发起 B-C 对齐';
   if (origin === 'migration') return `${who}发起文档迁移${suffix}`;
   if (origin === 'manual') return `${who}创建${suffix}`;
   const via = sourceKinds(p).some(kind => kind.startsWith('mcp_')) ? '通过 MCP ' : '';
@@ -130,20 +139,25 @@ const layers = [
   { layer: 'other', label: '其他文件', prefix: 'other' },
 ] as const;
 type Layer = typeof layers[number]['layer'];
-function layerOf(path: string): Layer {
+function resolveLayer(file: string | { file_path: string; layer?: string }): Layer {
+  if (typeof file !== 'string' && file.layer) {
+    const matched = layers.find(row => row.layer === file.layer || row.prefix === file.layer);
+    if (matched) return matched.layer;
+  }
+  const path = (typeof file === 'string' ? file : file.file_path).replace(/^c_zone\//, '');
   return layers.find(row => path.startsWith(`${row.prefix}/`))?.layer ?? 'other';
 }
-export function groupFilesByLayer<T extends string | { file_path: string }>(files: readonly T[]) {
+export function groupFilesByLayer<T extends string | { file_path: string; layer?: string }>(files: readonly T[]) {
   const groups = new Map<Layer, T[]>();
   for (const file of files) {
-    const layer = layerOf(typeof file === 'string' ? file : file.file_path);
+    const layer = resolveLayer(file);
     const group = groups.get(layer) ?? [];
     group.push(file);
     groups.set(layer, group);
   }
   return layers.flatMap(({ layer, label }) => {
-    const files = groups.get(layer);
-    return files ? [{ layer, label, files }] : [];
+    const grouped = groups.get(layer);
+    return grouped ? [{ layer, label, files: grouped }] : [];
   });
 }
 export function getLayerSummary(p: Proposal): Array<{ layer: Layer; label: string; count: number }> {
@@ -174,8 +188,11 @@ export function summarizeBusinessRisks(detail: Proposal): string[] {
   const messages = new Set<string>();
   let high = false;
   for (const row of rows) {
-    if (row?.risk_level === 'L3') high = true;
-    if (!Array.isArray(row?.risk_flags)) continue;
+    if (!row || typeof row !== 'object') continue;
+    const explicitLevel = typeof row.risk_level === 'string' && row.risk_level.trim() ? row.risk_level.trim() : null;
+    if (explicitLevel && explicitLevel !== 'L3') continue;
+    if (explicitLevel === 'L3') high = true;
+    if (!Array.isArray(row.risk_flags)) continue;
     for (const flag of row.risk_flags) {
       const message = labelOf(risks, flag, '');
       if (message) messages.add(message);
@@ -184,18 +201,24 @@ export function summarizeBusinessRisks(detail: Proposal): string[] {
   return high && !messages.size ? ['本次变更为高风险，请复核业务影响。'] : [...messages];
 }
 
+export type ApproveModeOption = { mode: 'approve_publish' | 'approve_commit' | 'approve_handoff'; label: string };
+export type ApproveActionResolution =
+  | { enabled: true; primaryMode: ApproveModeOption['mode']; primaryLabel: string; allowedModes: ApproveModeOption[] }
+  | { enabled: false; primaryMode: null; primaryLabel: null; allowedModes: [] };
+
 export function resolveApproveAction({ canAlign, canReadBuilds, evidenceOnly }: {
   canAlign: boolean; canReadBuilds: boolean; evidenceOnly: boolean;
-}) {
-  const publish = { mode: 'approve_publish', label: '批准并发布' } as const;
-  const commit = { mode: 'approve_commit', label: '批准并提交' } as const;
-  const handoff = { mode: 'approve_handoff', label: '批准并移交' } as const;
-  const allowedModes = [
+}): ApproveActionResolution {
+  const publish: ApproveModeOption = { mode: 'approve_publish', label: '批准并发布' };
+  const commit: ApproveModeOption = { mode: 'approve_commit', label: '批准并提交' };
+  const handoff: ApproveModeOption = { mode: 'approve_handoff', label: '批准并移交' };
+  const allowedModes: ApproveModeOption[] = [
     ...(canAlign && canReadBuilds ? [publish] : []),
     ...(canAlign && !evidenceOnly ? [commit] : []),
     ...(!evidenceOnly ? [handoff] : []),
   ];
-  // An empty list disables approval. Evidence revisions can never fall back to a Git action.
-  const primary = allowedModes[0] ?? publish;
-  return { primaryMode: primary.mode, primaryLabel: primary.label, allowedModes };
+  if (!allowedModes.length) {
+    return { enabled: false, primaryMode: null, primaryLabel: null, allowedModes: [] };
+  }
+  return { enabled: true, primaryMode: allowedModes[0].mode, primaryLabel: allowedModes[0].label, allowedModes };
 }
