@@ -669,4 +669,68 @@ describe('WorkbenchShell & App integration', () => {
     expect(await screen.findByText('暂无近期对话')).toBeVisible();
     expect(historyCalls).toBe(2);
   });
+
+  it('does not overwrite global or corrupt sidebar preferences during project resolution and preserves explicit group collapse', async () => {
+    const user = userEvent.setup();
+    const globalKey = 'semantica_sidebar:["usr_test_1",null]';
+    const projKey = 'semantica_sidebar:["usr_test_1","proj_a"]';
+    localStorage.setItem(globalKey, JSON.stringify({ collapsed: false, expanded: true, groups: ['governance'], closed: [] }));
+    localStorage.setItem(projKey, '{corrupt-json');
+
+    let resolveProjects!: (res: Response) => void;
+    let projectsCalls = 0;
+    const projectsPending = new Promise<Response>(done => { resolveProjects = done; });
+    window.history.pushState({}, '', '/p/proj_a/knowledge');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/auth/session')) return Promise.resolve(defaultSessionResponse());
+        if (url.includes('/api/v1/projects')) {
+          projectsCalls += 1;
+          if (projectsCalls === 1) return projectsPending;
+          return Promise.resolve(okResponse('req_proj_a_remount', {
+            items: [{ project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' }],
+            total: 1,
+          }));
+        }
+        if (url.includes('/api/v1/documents/')) return Promise.resolve(okResponse('req_docs', { items: [], folders: [], total: 0 }, 'ok'));
+        if (url.includes('/api/v1/chat/sessions?')) return Promise.resolve(okResponse('req_hist', { items: [], total: 0, total_pages: 1 }, 'ok'));
+        return Promise.resolve(okResponse('req_ok', { ready: true, build_aligned: true, items: [] }, 'ok'));
+      }),
+    );
+
+    const firstMount = render(<App />);
+    await screen.findByText(/正在核验项目/);
+    // Global prefs must remain untouched while project is unresolved
+    expect(JSON.parse(localStorage.getItem(globalKey)!).groups).toEqual(['governance']);
+
+    resolveProjects(okResponse('req_proj_a', {
+      items: [{ project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' }],
+      total: 1,
+    }));
+
+    // Default /knowledge subView resolves breadcrumb & active sidebar item (N1)
+    await waitFor(() => {
+      expect(screen.getByTestId('header-session-pill')).toHaveTextContent('知识资产 / 业务文档');
+    });
+    const sidebar = within(screen.getByTestId('desktop-sidebar'));
+    expect(sidebar.getByRole('link', { name: '业务文档' })).toHaveAttribute('aria-current', 'page');
+    // Corrupt JSON was not auto-overwritten on passive load (B1)
+    expect(localStorage.getItem(projKey)).toBe('{corrupt-json');
+
+    // Explicitly collapse active group 知识资产 and verify it persists across remount (B2)
+    await user.click(sidebar.getByRole('button', { name: '知识资产' }));
+    expect(sidebar.queryByRole('link', { name: '业务文档' })).toBeNull();
+    expect(JSON.parse(localStorage.getItem(projKey)!).closed).toContain('knowledge');
+    firstMount.unmount();
+
+    render(<App />);
+    await waitFor(() => {
+      const remountedSidebar = within(screen.getByTestId('desktop-sidebar'));
+      expect(remountedSidebar.getByRole('button', { name: '知识资产' })).toHaveAttribute('aria-expanded', 'false');
+      expect(remountedSidebar.queryByRole('link', { name: '业务文档' })).toBeNull();
+    });
+  });
 });

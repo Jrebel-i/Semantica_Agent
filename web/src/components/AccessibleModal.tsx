@@ -92,7 +92,7 @@ export function AccessibleModal({
         aria-describedby={description ? `${titleId}-description` : undefined}
         tabIndex={-1}
         data-testid={testId}
-        className={`relative z-10 flex max-h-[94dvh] sm:max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink)] shadow-[var(--shadow-lg)]`}
+        className={`relative z-10 flex max-h-[94dvh] sm:max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink)] shadow-surface-lg`}
       >
         <div className={`flex shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-3 sm:px-5 ${tone === 'danger' ? 'bg-[var(--rose)] text-[var(--danger)]' : ''}`}>
           <div className="min-w-0">

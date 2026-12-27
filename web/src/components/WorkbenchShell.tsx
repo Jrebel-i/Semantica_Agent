@@ -47,40 +47,103 @@ const projectStates = {
   initializing: ['初始化中', 'info', 'bg-[var(--info)]'],
 } as const;
 
-function readSidebar(key: string, allowed: string[], current?: string) {
-  const openGroups = new Set<string>(current ? [current] : []);
+interface SidebarPrefs {
+  key: string;
+  enabled: boolean;
+  openGroups: Set<string>;
+  closedGroups: Set<string>;
+  expanded: boolean;
+  collapsed: boolean;
+}
+
+function saveSidebar(prefs: SidebarPrefs) {
+  if (!prefs.enabled) return;
   try {
-    const stored = JSON.parse(localStorage.getItem(key) ?? 'null');
-    if (Array.isArray(stored?.groups)) {
-      for (const id of allowed) if (stored.groups.includes(id)) openGroups.add(id);
+    localStorage.setItem(
+      prefs.key,
+      JSON.stringify({
+        collapsed: prefs.collapsed,
+        expanded: prefs.expanded,
+        groups: [...prefs.openGroups],
+        closed: [...prefs.closedGroups],
+      })
+    );
+  } catch { /* Preferences remain available in memory. */ }
+}
+
+function readSidebar(key: string, allowed: string[], current: string | undefined, enabled: boolean): SidebarPrefs {
+  const openGroups = new Set<string>();
+  const closedGroups = new Set<string>();
+  if (!enabled) {
+    if (current) openGroups.add(current);
+    return { key, enabled: false, openGroups, closedGroups, expanded: true, collapsed: false };
+  }
+  try {
+    const raw = localStorage.getItem(key);
+    const stored = raw === null ? null : JSON.parse(raw);
+    if (stored !== null && (typeof stored !== 'object' || Array.isArray(stored))) {
+      if (current) openGroups.add(current);
+      return { key, enabled: true, openGroups, closedGroups, expanded: true, collapsed: false };
     }
-    return { key, openGroups, expanded: stored?.expanded !== false, collapsed: stored?.collapsed === true };
+    if (Array.isArray(stored?.closed)) {
+      for (const id of allowed) if (stored.closed.includes(id)) closedGroups.add(id);
+    }
+    if (Array.isArray(stored?.groups)) {
+      for (const id of allowed) if (stored.groups.includes(id) && !closedGroups.has(id)) openGroups.add(id);
+    }
+    if (current && !closedGroups.has(current)) openGroups.add(current);
+    return {
+      key,
+      enabled: true,
+      openGroups,
+      closedGroups,
+      expanded: stored?.expanded !== false,
+      collapsed: stored?.collapsed === true,
+    };
   } catch {
-    return { key, openGroups, expanded: true, collapsed: false };
+    if (current) openGroups.add(current);
+    return { key, enabled: true, openGroups, closedGroups, expanded: true, collapsed: false };
   }
 }
 
-function useSidebar(key: string, allowed: string[], current?: string) {
-  const [prefs, setPrefs] = useState(() => readSidebar(key, allowed, current));
-  if (prefs.key !== key) setPrefs(readSidebar(key, allowed, current));
+function useSidebar(key: string, allowed: string[], current: string | undefined, enabled: boolean) {
+  const [prefs, setPrefs] = useState(() => readSidebar(key, allowed, current, enabled));
+  if (prefs.key !== key || prefs.enabled !== enabled) setPrefs(readSidebar(key, allowed, current, enabled));
   useEffect(() => {
-    if (!current) return;
-    setPrefs(prev => prev.openGroups.has(current) ? prev : { ...prev, openGroups: new Set(prev.openGroups).add(current) });
-  }, [key, current]);
-  useEffect(() => {
-    const { key, collapsed, expanded, openGroups } = prefs;
-    try {
-      localStorage.setItem(key, JSON.stringify({ collapsed, expanded, groups: [...openGroups] }));
-    } catch { /* Preferences remain available in memory. */ }
-  }, [prefs]);
-  function toggleGroup(id: string) {
-    const openGroups = new Set(prefs.openGroups);
-    if (openGroups.has(id)) openGroups.delete(id);
-    else openGroups.add(id);
-    setPrefs({ ...prefs, openGroups });
+    if (!enabled || !current) return;
+    setPrefs(prev =>
+      prev.closedGroups.has(current) || prev.openGroups.has(current)
+        ? prev
+        : { ...prev, openGroups: new Set(prev.openGroups).add(current) }
+    );
+  }, [key, current, enabled]);
+  function update(transform: (prev: SidebarPrefs) => SidebarPrefs) {
+    setPrefs(prev => {
+      const next = transform(prev);
+      saveSidebar(next);
+      return next;
+    });
   }
-  return { ...prefs, toggleGroup, toggleExpanded: () => setPrefs({ ...prefs, expanded: !prefs.expanded }),
-    toggleCollapsed: () => setPrefs({ ...prefs, collapsed: !prefs.collapsed }) };
+  function toggleGroup(id: string) {
+    update(prev => {
+      const openGroups = new Set(prev.openGroups);
+      const closedGroups = new Set(prev.closedGroups);
+      if (openGroups.has(id)) {
+        openGroups.delete(id);
+        closedGroups.add(id);
+      } else {
+        openGroups.add(id);
+        closedGroups.delete(id);
+      }
+      return { ...prev, openGroups, closedGroups };
+    });
+  }
+  return {
+    ...prefs,
+    toggleGroup,
+    toggleExpanded: () => update(prev => ({ ...prev, expanded: !prev.expanded })),
+    toggleCollapsed: () => update(prev => ({ ...prev, collapsed: !prev.collapsed })),
+  };
 }
 
 export function WorkbenchShell({ route, session, projects, activeProject, clientBuild, versionState,
@@ -93,7 +156,10 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const currentGroup = nav.groups.find(group => group.items.some(item => item.view === route.view));
   const { collapsed, expanded, openGroups, toggleGroup, toggleExpanded, toggleCollapsed } = useSidebar(
     `semantica_sidebar:${JSON.stringify([session.user.user_id, activeProject?.project_id ?? null])}`,
-    nav.sidebarGroups.map(group => group.items[0].view), currentGroup?.items[0].view);
+    nav.sidebarGroups.map(group => group.items[0].view),
+    currentGroup?.items[0].view,
+    !unresolved
+  );
   const [projectFilter, setProjectFilter] = useState('');
   const projectState = activeProject && projectStates[activeProject.status];
   const desktopToggle = useRef<HTMLButtonElement>(null);
@@ -116,8 +182,11 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const user = session.user;
   const display = user.display_name || user.username;
   const view = getViewDefinition(route.view);
+  const effectiveSubView = route.isUnknownPath
+    ? route.subView
+    : route.subView ?? (route.view === 'knowledge' ? 'documents' : route.view === 'builds' ? 'pipeline' : route.subView);
   const page = route.view === 'governance' && currentGroup ? governanceTab(session, location.search).label
-    : view.subViews?.find(item => item.id === route.subView)?.label ?? view.label;
+    : view.subViews?.find(item => item.id === effectiveSubView)?.label ?? view.label;
   const canList = Boolean(nav.ask && chat.shareId === null && !route.isUnknownPath);
   const canReturn = nav.ask || (!activeProject && canAccessView(session, 'ask', null));
   const sessions = canList && !chat.runs.blocked && !chat.historyError ? chat.history?.items ?? [] : [];
@@ -178,9 +247,9 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
 
   function renderLink(item: Destination, sidebar=false) {
     const isProjectsTab = new URLSearchParams(location.search).get('tab') === 'projects';
-    const selected = item.view === route.view && (item.view === 'governance'
+    const selected = !route.isUnknownPath && item.view === route.view && (item.view === 'governance'
       ? item.path.endsWith('?tab=projects') === isProjectsTab
-      : item.subView === route.subView || (item.view === 'distillation' && item.subView === 'all' && sidebar && route.subView !== 'coldstart') || (item.subView === 'semantics' && route.subView === 'mapping'));
+      : item.subView === effectiveSubView || (item.view === 'distillation' && item.subView === 'all' && sidebar && effectiveSubView !== 'coldstart') || (item.subView === 'semantics' && effectiveSubView === 'mapping'));
     return <Link key={item.path} className="workbench-nav" to={item.path} onClick={leaveNav}
       aria-current={selected ? 'page' : undefined}>{item.label}</Link>;
   }

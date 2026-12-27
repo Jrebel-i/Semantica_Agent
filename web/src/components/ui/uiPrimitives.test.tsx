@@ -3,6 +3,8 @@ import { createRef, useState } from 'react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { WorkbenchTabs } from '../WorkbenchTabs';
+import { governanceTab } from '../WorkbenchView';
+import type { SessionData } from '../../lib/authApi';
 import { Button } from './Button';
 import { IconButton } from './IconButton';
 import { SelectField, TextareaField, TextField } from './FormControls';
@@ -70,8 +72,28 @@ it('keeps a blocked tab focused and wraps navigation with linked panels', async 
   expect(screen.getByRole('tabpanel', { name: '丙' })).toHaveTextContent('c');
   await user.keyboard('{Home}');
   expect(screen.getByText('甲')).toHaveFocus();
+  await user.click(screen.getByText('乙'));
+  expect(screen.getByText('甲')).toHaveFocus();
+  expect(screen.getByRole('tabpanel', { name: '甲' })).toHaveTextContent('a');
   await user.keyboard('{End}');
   expect(screen.getByText('丙')).toHaveFocus();
+});
+
+it.each([
+  ['admin', '?tab=audit', 'audit', '审计台账', true],
+  ['admin', '?tab=unknown', 'projects', '项目空间', true],
+  ['admin', '', 'projects', '项目空间', true],
+  ['member', '?tab=platform', 'rbac', '角色与成员授权', false],
+  ['member', '?tab=projects', 'rbac', '角色与成员授权', false],
+] as const)('resolves governanceTab for %s with %s', (role, search, expectedKey, expectedLabel, expectedAdmin) => {
+  const session = {
+    user: {
+      status: 'active',
+      role_id: role === 'admin' ? 'platform_admin' : 'project_admin',
+      permissions: role === 'admin' ? ['admin:platform', 'iam:grant_users'] : ['iam:grant_users'],
+    },
+  } as SessionData;
+  expect(governanceTab(session, search)).toEqual({ key: expectedKey, label: expectedLabel, admin: expectedAdmin });
 });
 
 it('supports focusable table scroll, batch context and bounded pagination in a split panel', async () => {
