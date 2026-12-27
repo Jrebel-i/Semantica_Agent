@@ -1,3 +1,9 @@
+import type { ReactNode } from 'react';
+import { COMMIT_STATUS_LABELS, PENDING_STATUS_META, formatShortTime, labelOf } from '../lib/reviewLabels';
+import { EvidenceExcerptCard } from './EvidenceExcerptCard';
+import { ReviewAuditDetails } from './ReviewAuditDetails';
+import { ReviewMarkdownView } from './ReviewMarkdownView';
+import { UnifiedDiffView } from './UnifiedDiffView';
 import type { ApiResult } from '../lib/apiClient';
 import { Notice } from './ui/Notice';
 import { StatusBadge } from './ui/StatusBadge';
@@ -139,38 +145,16 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
   return { blocked: false, code: '', message: '' };
 }
 
-const PENDING_STATUS_HINT: Record<string, { label: string; hint: string; cls: string }> = {
-  RESOLVED: {
-    label: '已解决 (RESOLVED)',
-    hint: '已核对原文或绑定证明',
-    cls: 'bg-[var(--tint)] text-[var(--accent)]',
-  },
-  CONFLICTED: {
-    label: '存在冲突 (CONFLICTED)',
-    hint: '同范围证据矛盾，请在冲突区并列核对后裁决',
-    cls: 'bg-red-500/15 text-red-800 dark:text-red-200',
-  },
-  UNRESOLVED: {
-    label: '待补充 (UNRESOLVED)',
-    hint: '当前检查范围内尚缺依据，请补充证据或人工说明',
-    cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200',
-  },
-  BUDGET_EXHAUSTED: {
-    label: '预算耗尽 (BUDGET_EXHAUSTED)',
-    hint: '后台检索达到轮次/时间上限，可缩小范围重试或人工核对',
-    cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200',
-  },
-  QUARANTINED: {
-    label: '已隔离',
-    hint: '该来源未入稿。核对隔离清单后可人工批准已核验内容。',
-    cls: 'bg-amber-500/15 text-amber-900',
-  },
-  SOURCE_UNAVAILABLE: {
-    label: '来源不可用 (SOURCE_UNAVAILABLE)',
-    hint: '关联版本、索引或权限暂不可用，请修复来源后重试',
-    cls: 'bg-red-500/15 text-red-800 dark:text-red-200',
-  },
-};
+function FrozenEvidence({ item, testId }: { item: Record<string, unknown>; testId?: string }) {
+  return <EvidenceExcerptCard compact testId={testId}
+    excerpt={String(item.excerpt ?? '')} sourceType={String(item.source_type ?? '')}
+    docId={String(item.doc_id ?? '')} targetRef={String(item.target_ref ?? '')}
+    versionId={String(item.version_id ?? '')}
+    startLine={typeof item.start_line === 'number' ? item.start_line : undefined}
+    endLine={typeof item.end_line === 'number' ? item.end_line : undefined}
+    scope={String(item.scope ?? '')} effectiveFrom={String(item.effective_from ?? '')}
+    effectiveTo={String(item.effective_to ?? '')} />;
+}
 
 export function OverviewTab({
   detail,
@@ -185,6 +169,8 @@ export function OverviewTab({
   submitting = false,
   onInspectRevision,
   onReturnToCurrent,
+  semanticsSlot,
+  hideHistoricalBanner = false,
 }: {
   detail: DistillationProposalDetail;
   activeView: DistillationProposalDetail | DistillationRevisionDetail;
@@ -198,18 +184,28 @@ export function OverviewTab({
   submitting?: boolean;
   onInspectRevision: (rev: number) => void;
   onReturnToCurrent: () => void;
+  semanticsSlot?: ReactNode;
+  hideHistoricalBanner?: boolean;
 }) {
   const isHistorical = 'revision_id' in activeView;
   const displayRevision = isHistorical ? activeView.revision : detail.current_revision;
+  const evidence = activeView.evidence_items ?? [];
+  const preview = detail.source === 'b_zone_alignment'
+    ? evidence.filter(item => item.source_type !== 'zone_b') : evidence;
   const gate = detectBlockingGate(detail);
+  const affectedMetrics = isHistorical
+    ? (Array.isArray(activeView.impact_summary?.affected_metrics)
+        ? activeView.impact_summary.affected_metrics.map(String)
+        : [])
+    : detail.affected_metrics;
+  const historicalNote = isHistorical ? activeView.summary_note?.trim() : '';
 
   return (
     <div data-testid="review-tab-panel-overview" className="space-y-4 text-sm leading-relaxed">
-      <h4 className="text-base font-semibold">修订概览</h4>
-      {isHistorical && (
+      {isHistorical && !hideHistoricalBanner && (
         <div
           data-testid="historical-revision-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-900 dark:text-amber-200"
+          className="flex flex-wrap items-center justify-between gap-2 wb-note wb-note-amber text-[var(--warning)]"
         >
           <span>
             正在只读回溯历史版本 <strong className="font-mono">rev {displayRevision}</strong>（展示该版冻结的证据与基线）
@@ -218,12 +214,30 @@ export function OverviewTab({
             type="button"
             data-testid="btn-return-current-revision"
             onClick={onReturnToCurrent}
-            className="rounded-lg border border-amber-500/40 bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
+            className="wb-btn wb-btn-border"
           >
             返回最新修订 rev {detail.current_revision}
           </button>
         </div>
       )}
+
+      {!isHistorical && detail.summary?.trim() && (
+        <section className="wb-card space-y-2 border-l-4 border-l-[var(--accent)] bg-[var(--paper)] p-4">
+          <h4 className="font-semibold text-[var(--accent)]">变更背景</h4>
+          <ReviewMarkdownView text={detail.summary} />
+        </section>
+      )}
+      {isHistorical && (
+        <section className="wb-card space-y-2 border-l-4 border-l-[var(--line)] bg-[var(--paper)] p-4">
+          <h4 className="font-semibold text-[var(--sub)]">第 {displayRevision} 次修订说明</h4>
+          {historicalNote ? (
+            <ReviewMarkdownView text={historicalNote} />
+          ) : (
+            <p className="text-[var(--muted)]">历史修订未单独冻结提案摘要，当前仅展示该版本冻结的快照、文件与证据。</p>
+          )}
+        </section>
+      )}
+      {semanticsSlot}
 
       {!isHistorical && Object.entries(detail.join_reports ?? {}).map(([name, proof]) => (
         <ReviewJoin key={JSON.stringify([detail.project_id, detail.proposal_id, displayRevision, name])}
@@ -236,7 +250,7 @@ export function OverviewTab({
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
               <div className="font-semibold">
-                整份修订存在阻塞项（{detail.blocking_count ?? 1} 项），暂不可批准
+                整份修订存在阻塞项{detail.blocking_count > 0 && `（${detail.blocking_count} 项）`}，暂不可批准
               </div>
               <p className="mt-1 text-[13px] text-[var(--sub)]">{gate.message}</p>
             </div>
@@ -245,7 +259,7 @@ export function OverviewTab({
             type="button"
             data-testid="btn-jump-to-blockers"
             onClick={onJumpToBlockers}
-            className="rounded-lg border border-amber-500/40 bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
+            className="wb-btn wb-btn-border"
           >
             定位阻塞项
           </button>
@@ -253,46 +267,25 @@ export function OverviewTab({
         </Notice>
       )}
 
-      <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px] sm:grid-cols-2">
-        <div className="space-y-0.5">
-          <div className="text-[11px] text-[var(--muted)]">整树 C 基准 (base_c_commit)</div>
-          <div data-testid="frozen-base-c-commit" className="font-mono text-xs text-[var(--ink)]">
-            {activeView.base_c_commit ?? '未冻结'}
-          </div>
-        </div>
-        <div className="space-y-0.5">
-          <div className="text-[11px] text-[var(--muted)]">清单版本与摘要</div>
-          <div className="font-mono text-xs text-[var(--ink)]">
-            {activeView.manifest_version ?? 'v1'} · {activeView.manifest_sha256.slice(0, 14)}…
-          </div>
-        </div>
-        <div className="space-y-0.5">
-          <div className="text-[11px] text-[var(--muted)]">A 区冻结快照</div>
-          <div data-testid="frozen-a-snapshot" className="font-mono text-xs text-[var(--ink)]">
-            {activeView.a_snapshot_ref ?? 'a_snap_empty'}
-          </div>
-        </div>
-        {!isKnowledgeOnly && (
-          <div className="space-y-0.5">
-            <div className="text-[11px] text-[var(--muted)]">B 区冻结快照</div>
-            <div data-testid="frozen-b-snapshot" className="font-mono text-xs text-[var(--ink)]">
-              {activeView.b_snapshot_ref ?? 'b_snap_empty'}
-            </div>
-          </div>
-        )}
-        <div className="space-y-0.5 sm:col-span-2">
-          <div className="text-[11px] text-[var(--muted)]">证据摘要 (evidence_sha256)</div>
-          <div data-testid="frozen-evidence-sha" className="font-mono text-xs text-[var(--ink)]">
-            {activeView.evidence_sha256 ? `${activeView.evidence_sha256.slice(0, 20)}…` : '待补全'}
-          </div>
-        </div>
-      </div>
+      {affectedMetrics.length > 0 && (
+        <section className="flex flex-wrap items-center gap-2">
+          <h4 className="font-semibold">受影响指标</h4>
+          {affectedMetrics.map(metric => (
+            <span key={metric} className="wb-chip min-w-0 whitespace-normal">{metric}</span>
+          ))}
+        </section>
+      )}
 
-      {detail.affected_metrics.length > 0 && (
-        <div className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3">
-          <span className="font-medium text-[var(--muted)]">受影响指标：</span>
-          <span className="font-mono">{detail.affected_metrics.join(', ')}</span>
-        </div>
+      {(preview.length > 0 || evidence.length > 2) && (
+        <section className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-semibold">关键依据</h4>
+            {evidence.length > 2 && <button type="button" className="wb-btn" onClick={onJumpToBlockers}>
+              查看全部 {evidence.length} 条证据
+            </button>}
+          </div>
+          {preview.slice(0, 2).map((item, i) => <FrozenEvidence key={String(item.evidence_id ?? i)} item={item} />)}
+        </section>
       )}
 
       {!isHistorical && detail.commit_status !== 'evidence_only' &&
@@ -304,12 +297,12 @@ export function OverviewTab({
             className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4"
           >
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1 space-y-2">
+              <div className="min-w-0 flex-[1_1_16rem] space-y-2">
                 <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--ink)]">
                   <span>Git 原子提交与构建状态</span>
-                  <span data-testid="commit-status-value" className="font-mono">
+                  <span data-testid="commit-status-value">
                     <StatusBadge tone={detail.commit_status === 'committed' ? 'green' : detail.commit_status === 'conflict' ? 'danger' : 'amber'}>
-                      {detail.commit_status ?? 'not_committed'}
+                      {labelOf(COMMIT_STATUS_LABELS, detail.commit_status ?? 'not_committed')}
                     </StatusBadge>
                   </span>
                 </div>
@@ -320,7 +313,8 @@ export function OverviewTab({
                       ? '基线已在提交前推进，旧批准已作废并完整保留当前人工草稿。'
                       : detail.commit_status === 'needs_reconcile'
                         ? '检测到 Git 与关系库状态不一致，需核验提交历史与摘要后再补记或重审。'
-                        : '已批准并冻结清单，待提交至 Git。'}
+                        : detail.commit_status === 'failed' ? '提交失败，请核验 Git 记录。'
+                        : detail.status === 'approved' ? '已批准并冻结清单，待提交至 Git。' : '批准后可提交至 Git。'}
                 </Notice>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -333,7 +327,7 @@ export function OverviewTab({
                       disabled={submitting}
                       data-testid="btn-commit-approved-revision"
                       onClick={onCommitApproved}
-                      className="rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+                      className="wb-btn wb-btn-primary"
                     >
                       原子提交至 Git
                     </button>
@@ -346,7 +340,7 @@ export function OverviewTab({
                       disabled={submitting}
                       data-testid="btn-reconcile-commit"
                       onClick={onReconcileCommit}
-                      className="rounded-[9px] border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[12px] font-medium text-amber-900 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-200"
+                      className="wb-btn wb-btn-border"
                     >
                       核验 Git 并恢复补记
                     </button>
@@ -354,31 +348,15 @@ export function OverviewTab({
               </div>
             </div>
 
-            {(detail.committed_sha || detail.build_job_id) && (
-              <div className="flex flex-wrap gap-4 font-mono text-[11px] text-[var(--muted)]">
-                {detail.committed_sha && (
-                  <span>
-                    commit_sha:{' '}
-                    <strong data-testid="committed-git-sha" className="text-[var(--ink)]">
-                      {detail.committed_sha}
-                    </strong>
-                  </span>
-                )}
-                {detail.build_job_id && (
-                  <span>
-                    build_job_id:{' '}
-                    <strong data-testid="commit-build-job-id" className="text-[var(--ink)]">
-                      {detail.build_job_id}
-                    </strong>
-                  </span>
-                )}
-              </div>
-            )}
+            <ReviewAuditDetails title="提交与构建溯源" subtitle="" showEmpty items={[
+              { label: 'Git 提交', value: detail.committed_sha, testId: 'committed-git-sha' },
+              { label: '构建任务', value: detail.build_job_id, testId: 'commit-build-job-id' },
+            ]} />
 
             {detail.commit_status === 'conflict' && (
               <div
                 data-testid="commit-conflict-banner"
-                className="space-y-1.5 rounded-lg border border-red-500/40 bg-red-500/10 p-2.5 text-[11px] text-red-900 dark:text-red-200"
+                className="space-y-1.5 wb-note wb-note-bad text-[var(--danger)]"
               >
                 <div className="font-semibold">
                   冲突状态 ({detail.commit_error_code ?? 'BASE_COMMIT_STALE'}):{' '}
@@ -389,7 +367,7 @@ export function OverviewTab({
                     type="button"
                     data-testid="btn-rebase-preserve-draft"
                     onClick={onJumpToFiles}
-                    className="rounded-md border border-red-500/40 bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
+                    className="wb-btn wb-btn-border whitespace-normal"
                   >
                     保留人工草稿去文件页重审
                   </button>
@@ -406,7 +384,6 @@ export function OverviewTab({
         </div>
         <div className="flex flex-wrap gap-1.5">
           {detail.revisions.map((r) => {
-            const selectedRev = 'revision_id' in activeView ? activeView.revision : detail.current_revision;
             return (
               <button
                 key={r.revision_id}
@@ -417,18 +394,27 @@ export function OverviewTab({
                     ? onReturnToCurrent()
                     : onInspectRevision(r.revision)
                 }
-                className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
-                  selectedRev === r.revision
+                className={`wb-btn max-w-full whitespace-normal border px-2.5 py-1 text-xs ${
+                  displayRevision === r.revision
                     ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
                     : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)] hover:bg-[var(--hover)]'
                 }`}
               >
-                rev {r.revision} · {r.summary_note || 'revision'}
+                第 {r.revision} 次修订 · {r.summary_note || '修订记录'}
               </button>
             );
           })}
         </div>
       </div>
+
+      <ReviewAuditDetails title="冻结基线与快照溯源" subtitle="" showEmpty items={[
+        { label: 'C 区基准', value: activeView.base_c_commit ?? '未冻结', testId: 'frozen-base-c-commit' },
+        { label: '清单版本', value: activeView.manifest_version ?? 'v1' },
+        { label: '清单指纹', value: activeView.manifest_sha256 },
+        { label: 'A 区快照', value: activeView.a_snapshot_ref ?? 'a_snap_empty', testId: 'frozen-a-snapshot' },
+        ...(isKnowledgeOnly ? [] : [{ label: 'B 区快照', value: activeView.b_snapshot_ref ?? 'b_snap_empty', testId: 'frozen-b-snapshot' }]),
+        { label: '证据指纹', value: activeView.evidence_sha256 || '待补全', testId: 'frozen-evidence-sha' },
+      ]} />
     </div>
   );
 }
@@ -474,6 +460,14 @@ export function FilesDiffTab({
     ? getStructuredPrimaryFields(activeFile.structured_doc)
     : getStructuredPrimaryFields({});
 
+  if (!activeFile) {
+    return (
+      <div data-testid="distill-draft-editor" className="space-y-2.5">
+        <p className="wb-empty">当前修订未包含文件变更。</p>
+      </div>
+    );
+  }
+
   return (
     <div data-testid="distill-draft-editor" className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -484,7 +478,7 @@ export function FilesDiffTab({
               type="button"
               data-testid={`btn-select-file-${f.file_path}`}
               onClick={() => onSelectFileIndex(idx)}
-              className={`rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
+              className={`wb-btn max-w-full whitespace-normal border px-2.5 py-1 text-xs ${
                 idx === selectedFileIndex
                   ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
                   : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)]'
@@ -500,7 +494,7 @@ export function FilesDiffTab({
             type="button"
             data-testid="btn-mode-yaml"
             onClick={() => onChangeEditMode('yaml')}
-            className={`rounded-md px-2 py-1 ${
+            className={`wb-btn px-2 py-1 ${
               editMode === 'yaml' ? 'bg-[var(--tint)] font-semibold' : ''
             }`}
           >
@@ -511,7 +505,7 @@ export function FilesDiffTab({
             data-testid="btn-mode-form"
             disabled={!fallbackFields.labels}
             onClick={() => onChangeEditMode('form')}
-            className={`rounded-md px-2 py-1 ${
+            className={`wb-btn px-2 py-1 ${
               editMode === 'form' ? 'bg-[var(--tint)] font-semibold' : ''
             }`}
           >
@@ -522,12 +516,10 @@ export function FilesDiffTab({
 
       {activeFile && (
         <div className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[var(--muted)]">
-            <span>
-              {evidenceOnly ? '仅证据修订 · 文件内容未变' :
-                `层级 ${activeFile.layer} · 操作 ${activeFile.operation} · 基准 ${activeFile.base_commit ?? '新增'}`}
-            </span>
-            <span>content_sha={activeFile.content_sha256.slice(0, 12)}…</span>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="wb-chip">{labelOf({ ontology: '本体', mapping: '映射', semantic: '语义模型', knowledge: '知识专题' }, activeFile.layer, '其他文件')}</span>
+            {evidenceOnly ? '仅证据修订 · 文件内容未变' :
+              labelOf({ create: '新增', update: '修订', delete: '删除' }, activeFile.operation)}
           </div>
 
           {editMode === 'yaml' || !fallbackFields.labels ? (
@@ -541,9 +533,9 @@ export function FilesDiffTab({
               className="w-full rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 font-mono text-[12px]"
             />
           ) : (
-            <div className="grid gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 sm:grid-cols-2">
+            <div className="grid gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 min-[721px]:grid-cols-2 [&_label]:min-w-0">
               <label className="text-[12px]">
-                <span className="text-[var(--muted)]">首项显示名称 (display_name)</span>
+                <span className="text-[var(--muted)]">首项显示名称</span>
                 <input
                   data-testid="input-distill-form-display-name"
                   readOnly={readOnly || activeFile.operation === 'delete'}
@@ -555,7 +547,7 @@ export function FilesDiffTab({
                 />
               </label>
               <label className="text-[12px]">
-                <span className="text-[var(--muted)]">首项业务描述 (description)</span>
+                <span className="text-[var(--muted)]">首项业务描述</span>
                 <input
                   data-testid="input-distill-form-description"
                   readOnly={readOnly || activeFile.operation === 'delete'}
@@ -572,18 +564,14 @@ export function FilesDiffTab({
           {!evidenceOnly && <div className="min-w-0 space-y-3">
             <h4 className="flex items-center gap-2 text-base font-semibold">
               <FileCode2 size={17} />
-              <span>结构化差异预览 (Unified Diff)</span>
+              <span>文件差异预览</span>
             </h4>
-            <pre
-              data-testid="distill-file-diff"
-              tabIndex={0}
-              className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] py-3 font-mono text-[13px] leading-6"
-            >
-              {activeFile.diff_text.split(/(?<=\n)/).map((line, i) => (
-                <span key={i} className={`block px-4 ${line.startsWith('+') ? 'bg-[var(--tint)] text-[var(--accent)]' : line.startsWith('-') ? 'bg-[var(--rose)] text-[var(--danger)]' : ''}`}>{line}</span>
-              ))}
-            </pre>
+            <UnifiedDiffView testId="distill-file-diff" diffText={activeFile.diff_text} maxHeightClass="max-h-[50vh]" />
           </div>}
+          <ReviewAuditDetails key={activeFile.file_path} title="文件溯源" subtitle="" items={[
+            { label: '文件基准', value: activeFile.base_commit },
+            { label: '内容指纹', value: activeFile.content_sha256 },
+          ]} />
         </div>
       )}
 
@@ -593,17 +581,17 @@ export function FilesDiffTab({
             data-testid="input-distill-summary-note"
             value={summaryNote}
             onChange={(e) => onChangeSummaryNote(e.target.value)}
-            placeholder="修订说明（保存新 revision 时记录）"
-            className="min-w-[220px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[12px]"
+            placeholder="修订说明（保存时记录）"
+            className="min-w-0 flex-[1_1_14rem] rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[12px]"
           />
           <button
             type="button"
             disabled={submitting}
             data-testid="btn-distill-save-draft"
             onClick={onSaveDraft}
-            className="rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+            className="wb-btn wb-btn-primary"
           >
-            保存新修订 (rev {nextRevision})
+            保存第 {nextRevision} 次修订
           </button>
         </div>
       )}
@@ -645,9 +633,9 @@ export function EvidenceConflictsTab({
   readOnly: boolean;
 }) {
   return (
-    <div data-testid="review-tab-panel-evidence" className="space-y-4 text-sm leading-relaxed">
+    <div data-testid="review-tab-panel-evidence" className="space-y-4 text-sm leading-relaxed [&_select]:max-w-full">
       {/* Frozen Evidence Anchors */}
-      <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3">
+      <section className="space-y-2">
         <div className="flex items-center gap-1.5 font-semibold">
           <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" />
           <span>冻结证据锚点 ({evidenceItems.length} 条锚点 / {evidenceRefs.length} 条引用)</span>
@@ -657,28 +645,8 @@ export function EvidenceConflictsTab({
         ) : (
           <div className="space-y-2">
             {evidenceItems.map((ev, idx) => (
-              <div
-                key={String(ev.evidence_id ?? idx)}
-                data-testid={`evidence-anchor-${String(ev.evidence_id ?? idx)}`}
-                className="space-y-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
-                  <span className="font-semibold text-[var(--ink)]">
-                    {String(ev.doc_id ?? ev.source_type ?? 'source')}
-                    {ev.version_id ? `@${String(ev.version_id)}` : ''}
-                    {ev.start_line ? ` L${String(ev.start_line)}-${String(ev.end_line ?? ev.start_line)}` : ''}
-                  </span>
-                  <span className="text-[var(--muted)]">
-                    {ev.scope ? `范围: ${String(ev.scope)}` : ''}
-                    {ev.effective_from || ev.effective_to
-                      ? ` · 有效期: ${String(ev.effective_from ?? '?')}~${String(ev.effective_to ?? '长期')}`
-                      : ''}
-                  </span>
-                </div>
-                {typeof ev.excerpt === 'string' && ev.excerpt.length > 0 && (
-                  <p className="text-[12px] text-[var(--ink)]">{ev.excerpt}</p>
-                )}
-              </div>
+              <FrozenEvidence key={String(ev.evidence_id ?? idx)} item={ev}
+                testId={`evidence-anchor-${String(ev.evidence_id ?? idx)}`} />
             ))}
             {evidenceRefs.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
@@ -694,15 +662,15 @@ export function EvidenceConflictsTab({
             )}
           </div>
         )}
-      </div>
+      </section>
 
       {/* Side-by-Side Conflicts */}
       {conflicts.length > 0 && (
         <div
           data-testid="distill-conflicts-section"
-          className="space-y-2.5 rounded-xl border border-red-500/30 bg-red-500/5 p-3"
+          className="space-y-2.5 wb-note wb-note-amber p-3"
         >
-          <div className="flex items-center gap-1.5 font-semibold text-red-900 dark:text-red-200">
+          <div className="flex items-center gap-1.5 font-semibold text-[var(--warning)]">
             <AlertTriangle className="h-4 w-4" />
             <span>同范围冲突并列裁决（解决全部冲突后方可批准）</span>
           </div>
@@ -717,8 +685,8 @@ export function EvidenceConflictsTab({
                 className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono font-semibold">
-                    {cnf.target_ref || cid} · 范围：{cnf.scope || '通用'} · 时间：
+                  <span className="font-semibold">
+                    {cnf.target_ref || `冲突 ${idx + 1}`} · 范围：{cnf.scope || '通用'} · 时间：
                     {cnf.effective_window || '同一时期'}
                   </span>
                   <span
@@ -726,28 +694,28 @@ export function EvidenceConflictsTab({
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                       resolved
                         ? 'bg-[var(--tint)] text-[var(--accent)]'
-                        : 'bg-red-500/15 text-red-800 dark:text-red-200'
+                        : 'bg-[var(--rose)] text-[var(--danger)]'
                     }`}
                   >
                     {resolved ? '已裁决' : '未裁决（阻塞批准）'}
                   </span>
                 </div>
 
-                <div className="grid gap-2.5 md:grid-cols-2">
+                <div className="grid gap-2.5 min-[721px]:grid-cols-2">
                   {[
                     { label: '来源 A', side: cnf.side_a },
                     { label: '来源 B', side: cnf.side_b },
                   ].map(({ label, side }) => (
                     <div
                       key={label}
-                      className="space-y-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2.5"
+                      className="min-w-0 space-y-2 rounded-lg border border-[var(--line)] bg-[var(--paper)] p-3"
                     >
-                      <div className="font-mono text-[11px] text-[var(--muted)]">
-                        {label} · {side?.source_ref ?? ''}
+                      <div className="text-xs text-[var(--sub)]">
+                        <strong className="text-[var(--ink)]">{label}</strong> · {side?.source_ref || side?.doc_id || '未注明'}
                         {side?.version_id ? `@${side.version_id}` : ''}
                         {side?.lines ? ` (${side.lines})` : ''}
                       </div>
-                      <p className="text-[12px] text-[var(--ink)]">{side?.claim ?? ''}</p>
+                      <ReviewMarkdownView compact text={side?.claim ?? ''} />
                       <div className="text-[11px] text-[var(--muted)]">
                         适用范围：{side?.scope || '-'} · 有效期：{side?.effective_window || '-'}
                       </div>
@@ -765,17 +733,18 @@ export function EvidenceConflictsTab({
                           resolution_rationale: e.target.value,
                         })
                       }
-                      placeholder="填写人工裁决依据（例如采纳财务口径并限定 scope）"
-                      className="min-w-[220px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px]"
+                      placeholder="填写人工裁决依据（例如采纳财务口径并限定适用范围）"
+                      className="min-w-0 flex-[1_1_14rem] rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px]"
                     />
                     <select
+                      aria-label={`冲突 ${idx + 1} 的裁决状态`}
                       data-testid={`select-conflict-status-${cid}`}
                       value={cnf.status ?? 'open'}
                       onChange={(e) => onChangeConflict(cid, { status: e.target.value })}
                       className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px]"
                     >
-                      <option value="open">未裁决 (open)</option>
-                      <option value="resolved">已裁决 (resolved)</option>
+                      <option value="open">未裁决</option>
+                      <option value="resolved">已裁决</option>
                     </select>
                   </div>
                 )}
@@ -794,11 +763,10 @@ export function EvidenceConflictsTab({
           <h4 className="text-base font-semibold">{pendingItems.some(item => item.status === 'QUARANTINED') ? '待核验项与隔离来源' : '待核验必要项（任一阻塞状态禁止批准）'}</h4>
           {pendingItems.map((item, idx) => {
             const iid = String(item.item_id ?? `pnd_${idx}`);
-            const st = PENDING_STATUS_HINT[String(item.status ?? 'UNRESOLVED')] ?? {
-              label: String(item.status ?? 'UNRESOLVED'),
-              hint: '需人工核对后标记为 RESOLVED',
-              cls: 'bg-amber-500/15 text-amber-900',
-            };
+            const status = item.status ?? 'UNRESOLVED';
+            const st = Object.hasOwn(PENDING_STATUS_META, status)
+              ? PENDING_STATUS_META[status as keyof typeof PENDING_STATUS_META]
+              : { label: '状态待确认', hint: '请核对来源后再处理。', tone: 'neutral' as const };
             return (
               <div
                 key={iid}
@@ -810,9 +778,7 @@ export function EvidenceConflictsTab({
                     {item.target_ref ? `[${item.target_ref}] ` : ''}
                     {item.description}
                   </span>
-                  <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${st.cls}`}>
-                    {st.label}
-                  </span>
+                  <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
                 </div>
                 <p className="text-[11px] text-[var(--muted)]">下一步：{st.hint}</p>
                 {!readOnly && item.status !== 'QUARANTINED' && (
@@ -824,19 +790,18 @@ export function EvidenceConflictsTab({
                         onChangePendingItem(iid, { resolution_note: e.target.value })
                       }
                       placeholder="核对备注"
-                      className="min-w-[180px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px]"
+                      className="min-w-0 flex-[1_1_11rem] rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px]"
                     />
                     <select
+                      aria-label={`核验项 ${idx + 1} 的状态`}
                       data-testid={`select-pending-status-${iid}`}
                       value={item.status ?? 'UNRESOLVED'}
                       onChange={(e) => onChangePendingItem(iid, { status: e.target.value })}
                       className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1 text-[12px]"
                     >
-                      <option value="UNRESOLVED">UNRESOLVED</option>
-                      <option value="CONFLICTED">CONFLICTED</option>
-                      <option value="BUDGET_EXHAUSTED">BUDGET_EXHAUSTED</option>
-                      <option value="SOURCE_UNAVAILABLE">SOURCE_UNAVAILABLE</option>
-                      <option value="RESOLVED">RESOLVED</option>
+                      {(['UNRESOLVED', 'CONFLICTED', 'BUDGET_EXHAUSTED', 'SOURCE_UNAVAILABLE', 'RESOLVED'] as const).map(value => (
+                        <option key={value} value={value}>{PENDING_STATUS_META[value].label}</option>
+                      ))}
                     </select>
                   </div>
                 )}
@@ -850,9 +815,9 @@ export function EvidenceConflictsTab({
       {ambiguities.length > 0 && (
         <div
           data-testid="distill-ambiguity-box"
-          className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[12px]"
+          className="space-y-2 wb-note wb-note-amber p-3 text-[12px]"
         >
-          <div className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-1.5 font-semibold text-[var(--warning)]">
             <AlertTriangle className="h-4 w-4" />
             <span>对齐歧义澄清（存在未澄清多候选时禁止批准）</span>
           </div>
@@ -865,7 +830,7 @@ export function EvidenceConflictsTab({
             return (
               <div
                 key={itemId}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-[var(--sheet)] px-2.5 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-2"
               >
                 <span className="font-mono">
                   {String(amb.old_field ?? itemId)} ({itemId})
@@ -910,10 +875,10 @@ export function EvidenceConflictsTab({
               disabled={submitting}
               data-testid="btn-save-evidence-revision"
               onClick={onSaveEvidenceRevision}
-              className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+              className="wb-btn wb-btn-primary whitespace-normal"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>保存证据与裁决为 rev {nextRevision}</span>
+              <span>保存证据与裁决为第 {nextRevision} 次修订</span>
             </button>
           </div>
         </div>
@@ -957,9 +922,9 @@ export function ImpactHistoryTab({
                 {reverseDeps.map((dep, idx) => (
                   <tr key={idx} className="border-t border-[var(--line)] font-mono">
                     <td className="px-2.5 py-1.5">{String(dep.source_ref ?? '')}</td>
-                    <td className="px-2.5 py-1.5">{String(dep.dependent_ref ?? '')}</td>
-                    <td className="px-2.5 py-1.5">{String(dep.dependent_file_path ?? '')}</td>
-                    <td className="px-2.5 py-1.5">{String(dep.relationship ?? '')}</td>
+                    <td className="px-2.5 py-1.5">{String(dep.dependent_ref ?? dep.ref ?? '')}</td>
+                    <td className="px-2.5 py-1.5">{String(dep.dependent_file_path ?? dep.file_path ?? '')}</td>
+                    <td className="px-2.5 py-1.5">{String(dep.relationship ?? dep.relation ?? '')}</td>
                   </tr>
                 ))}
               </tbody>
@@ -979,7 +944,7 @@ export function ImpactHistoryTab({
         <div data-testid="distill-field-pairs" className="space-y-1.5">
           <div className="flex items-center gap-1.5 text-[12px] font-semibold">
             <GitCompareArrows className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>新旧字段对照 (Field Pairs)</span>
+            <span>新旧字段对照</span>
           </div>
           <div className="overflow-x-auto rounded-lg border border-[var(--line)] bg-[var(--sheet)]">
             <table className="w-full text-left text-[12px]">
@@ -997,7 +962,7 @@ export function ImpactHistoryTab({
                     <td className="px-2.5 py-1.5">{String(fp.old_field ?? '')}</td>
                     <td className="px-2.5 py-1.5">{String(fp.new_field ?? '')}</td>
                     <td className="px-2.5 py-1.5">{String(fp.target_asset ?? '')}</td>
-                    <td className="px-2.5 py-1.5">{String(fp.status ?? '')}</td>
+                    <td className="px-2.5 py-1.5">{labelOf({ matched: '已匹配', ambiguous: '待澄清' }, fp.status, String(fp.status ?? ''))}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1013,17 +978,17 @@ export function ImpactHistoryTab({
             审校决策台账 ({detail.revisions.length} 版本 / {detail.decisions.length} 决策)
           </span>
         </div>
-        <div className="space-y-1 font-mono text-[11px] text-[var(--muted)]">
-          {detail.decisions.length === 0 ? (
-            <div>尚无批准、驳回或重开记录。</div>
-          ) : (
-            detail.decisions.map((dec) => (
-              <div key={dec.decision_id}>
-                [{dec.created_at}] rev {dec.revision} · {dec.action} by {dec.reviewer_username}
-                {dec.comment ? ` — ${dec.comment}` : ''}
+        <div className="space-y-3 text-[13px] text-[var(--sub)]">
+          {detail.decisions.length === 0 ? <p>尚无批准、驳回或重开记录。</p> : detail.decisions.map(dec => (
+            <div key={dec.decision_id} className="border-l-2 border-[var(--line)] pl-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="text-[var(--ink)]">{labelOf({ approve: '批准', reject: '驳回', reopen: '重开' }, dec.action, '其他操作')}</strong>
+                <span>第 {dec.revision} 次修订 · {dec.reviewer_username}</span>
+                <time dateTime={dec.created_at}>{formatShortTime(dec.created_at)}</time>
               </div>
-            ))
-          )}
+              {dec.comment && <p className="mt-1 whitespace-pre-wrap text-[var(--ink)]">{dec.comment}</p>}
+            </div>
+          ))}
         </div>
       </div>
     </div>

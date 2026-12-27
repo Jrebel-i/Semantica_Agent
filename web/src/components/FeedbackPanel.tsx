@@ -1,4 +1,8 @@
-import {useReview} from './ReviewBatch';
+import {field, useReview} from './ReviewBatch';
+import {ReviewAuditDetails} from './ReviewAuditDetails';
+import {ReviewMarkdownView} from './ReviewMarkdownView';
+import {StatusBadge} from './ui/StatusBadge';
+import {CONTRIBUTION_KIND_LABELS, SOURCE_KIND_LABELS, PENDING_STATUS_META, labelOf} from '../lib/reviewLabels';
 import {FeedbackScan} from './FeedbackScan';
 import {ColdstartWizard} from './ColdstartWizard';
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
@@ -18,21 +22,13 @@ type Props = {
   renderProposal: (id:string, deny:()=>void)=>ReactNode;
 };
 
-const sourceKinds:Record<string,string>={
-  clarification:'已完成澄清',correction:'用户纠错',ticket:'审定工单',sql:'脱敏历史 SQL',
-  web_correction:'Web 用户纠错',mcp_gap:'外部 MCP · 知识缺口',
-  mcp_correction:'外部 MCP · 结构化纠错',mcp_supplement:'外部 MCP · 主动补充',
-};
-const contributionKinds:Record<string,string>={
-  concept:'业务概念',business_rule:'业务规则',metric:'指标口径',mapping:'物理映射',
-};
 
 function FeedbackBadges({item}:{item:Feedback}) {
   if(!item.source_kind && !item.contribution_kind && !item.requires_manual_review) return null;
   const badge='rounded-full bg-[var(--tint2)] px-2 py-0.5';
   return <span className="my-1 flex flex-wrap gap-1 text-xs">
-    {item.source_kind && <span className={badge}>{sourceKinds[item.source_kind] ?? '其他'}</span>}
-    {item.contribution_kind && <span className={badge}>建议类型 · {contributionKinds[item.contribution_kind] ?? '其他'}</span>}
+    {item.source_kind && <span className={badge}>{labelOf(SOURCE_KIND_LABELS,item.source_kind,'其他')}</span>}
+    {item.contribution_kind && <span className={badge}>建议类型 · {labelOf(CONTRIBUTION_KIND_LABELS,item.contribution_kind,'其他')}</span>}
     {item.requires_manual_review && <span className={badge+' font-medium text-[var(--accent)]'}>强制人工审校</span>}
   </span>;
 }
@@ -41,8 +37,8 @@ const labels:Record<string,string> = {
   open:'已入队', RESOLVED:'已解决', CONFLICTED:'存在冲突', UNRESOLVED:'未解决',
   BUDGET_EXHAUSTED:'预算耗尽', SOURCE_UNAVAILABLE:'来源不可用',
 };
-const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
-const action='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+const control='wb-btn wb-btn-border';
+const action='wb-btn wb-btn-primary';
 const limit=20;
 
 export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderProposal,promotionSlot,canReadKnowledge=true,canReadBuilds=true}:Props) {
@@ -146,13 +142,31 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
   }
 
   const inline=channel==='gaps';
-  const detail=item && <article className={'min-w-0 space-y-3 '+(wide?'hidden':mobileDetail?'':'hidden lg:block')}>
+  const detail=item && <article className={'min-w-0 space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 '+(wide?'hidden':mobileDetail?'':'hidden lg:block')}>
         <button ref={backButton} type="button" className={control+' lg:hidden'}
           onClick={()=>setMobileDetail(false)}>返回问题列表</button>
-        <h3 className="font-semibold">{item.question}</h3>
-        <p className="text-xs text-[var(--muted)]">{item.item_id} · 发布版本 {item.release_id} · {labels[item.status]} · 触发 {item.trigger_count} 次</p>
-        <FeedbackBadges item={item}/>
+        <header className="space-y-2">
+          <h3 className="text-lg font-semibold">{item.question}</h3>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+            <StatusBadge tone={PENDING_STATUS_META[item.status as keyof typeof PENDING_STATUS_META]?.tone ?? 'neutral'}>
+              {labelOf(labels,item.status)}
+            </StatusBadge>
+            <span>触发 {item.trigger_count} 次</span>
+            <FeedbackBadges item={item}/>
+          </div>
+        </header>
+        {(item.reason || item.expected_definition) && <div className={'grid gap-3 '+(item.reason && item.expected_definition ? 'min-[721px]:grid-cols-2' : '')}>
+          {item.reason && <section className="min-w-0 space-y-2 rounded-xl bg-[var(--warm)] p-3">
+            <h4 className="font-medium text-[var(--warning)]">{channel==='correction'?'纠错原因':'登记原因'}</h4>
+            <ReviewMarkdownView compact text={item.reason}/>
+          </section>}
+          {item.expected_definition && <section className="min-w-0 space-y-2 rounded-xl bg-[var(--tint2)] p-3">
+            <h4 className="font-medium text-[var(--accent)]">期望定义</h4>
+            <ReviewMarkdownView compact text={item.expected_definition}/>
+          </section>}
+        </div>}
         <dl className="space-y-2">
+          <Field title="有冲突的其他期望定义" value={item.alternatives}/>
           <Field title="建议业务域" value={item.domain_key ?? undefined}/>
           <Field title="适用范围" value={typeof item.scope==='string' ? item.scope :
             Object.entries(item.scope ?? {}).map(([key,value])=>`${key}：${value}`)}/>
@@ -161,17 +175,14 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
           ].filter(Boolean).join(' ')}/>
           <Field title="来源引用" value={item.source_refs}/>
           <Field title="目标引用" value={item.target_entity_ref}/>
-          <Field title={channel==='correction'?'纠错原因':'登记原因'} value={item.reason}/>
-          <Field title="期望定义" value={item.expected_definition}/>
-          <Field title="有冲突的其他期望定义" value={item.alternatives}/>
           <Field title="缺失概念" value={item.missing_concepts}/>
           <Field title="已检索范围" value={item.searched_scope}/>
           {project.type==='warehouse' && <Field title="候选 B 区表" value={item.candidate_b_tables}/>}
           <Field title="待核实" value={item.remaining}/>
           <Field title="已有专家提示" value={item.expert_hint}/>
         </dl>
-        <details>
-          <summary className="cursor-pointer text-[var(--accent)]">查看证据与补证预算</summary>
+        <details className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 text-sm">
+          <summary className="cursor-pointer font-medium text-[var(--accent)]">查看证据与补证预算</summary>
           <p>已用 {item.budget?.rounds ?? item.rounds} / 4 轮 · {item.budget?.calls ?? item.calls} / 12 次调用 · {(item.budget?.elapsed_ms ?? item.elapsed_ms)/1000} / 90 秒</p>
           {item.budget && <div className="space-y-1 text-sm [overflow-wrap:anywhere]">
             <p>{item.budget.model} · 窗口 {item.budget.window} · 单轮输入上限 {item.budget.input_limit} 字节 · 输出预留 {item.budget.output_reserve}</p>
@@ -184,11 +195,11 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
             if(project.type==='knowledge_only' && anchor.source_type==='zone_b') return null;
             const lines=anchor.start_line ? 'L'+anchor.start_line+
               (anchor.end_line && anchor.end_line!==anchor.start_line ? '–L'+anchor.end_line : '') : '';
-            return <blockquote key={index} className="mt-2 border-l-2 border-[var(--line)] pl-3">
+            return <blockquote key={index} className="space-y-1 rounded-lg border-l-2 border-[var(--accent)] bg-[var(--tint2)] p-3">
               <p className="text-xs text-[var(--muted)]">
                 {[anchor.doc_id,anchor.target_ref,anchor.version_id,lines].filter(Boolean).join(' · ')}
               </p>
-              <p className="whitespace-pre-wrap">{anchor.excerpt}</p>
+              <ReviewMarkdownView compact text={anchor.excerpt ?? ''}/>
             </blockquote>;
           })}
         </details>
@@ -200,11 +211,14 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
           e.preventDefault();
           void inspect(item.item_id,true);
         }}>
-          <label>专家提示<textarea rows={3} className={control+' mt-1 block w-full'} maxLength={400} value={hint}
+          <label>专家提示<textarea rows={3} className={field+' mt-1 block w-full'} maxLength={400} value={hint}
             placeholder="选填，最多 400 字。请勿填写结果行、附件内容或凭据。"
             disabled={loading} onChange={e=>setHint(e.target.value)}/></label>
           <button className={action} disabled={loading}>重试生成初稿</button>
         </form>}
+        <ReviewAuditDetails subtitle="反馈编号与发布版本" items={[
+          {label:'反馈编号',value:item.item_id}, {label:'发布版本',value:item.release_id},
+        ]}/>
       </article>;
   const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded} className={!expanded?undefined:!mobileDetail?'hidden lg:block':wide?'':'lg:ml-6 lg:border-l-2 lg:border-[var(--line)] lg:pl-3'}>
       <button className={control} ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</button>
@@ -227,9 +241,9 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
       e.preventDefault();
       setQuery({...query,keyword:keyword.trim(),offset:0});
     }}>
-      <input className={control+' min-w-0 grow'} aria-label="问题或编号" placeholder="搜索问题或编号"
+      <input className={field+' min-w-0 grow'} aria-label="问题或编号" placeholder="搜索问题或编号"
         maxLength={120} value={keyword} onChange={e=>setKeyword(e.target.value)}/>
-      <select className={control} aria-label="验证状态" value={query.status}
+      <select className={field} aria-label="验证状态" value={query.status}
         onChange={e=>setQuery({keyword:keyword.trim(),status:e.target.value,offset:0})}>
         <option value="">全部验证状态</option>
         {Object.entries(labels).map(([code,label])=><option key={code} value={code}>{label}</option>)}
@@ -245,11 +259,11 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
         <div className={inline?"space-y-3":"max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]"}>
           {page.items.map(row=><div key={row.item_id} className="space-y-2">
           <button ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
-            className={control+' w-full text-left aria-pressed:border-[var(--accent)] '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
+            className={control+' w-full space-y-1 whitespace-normal rounded-xl bg-[var(--paper)] p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
             onClick={()=>void inspect(row.item_id)}>
-            <span className="block font-medium">{row.question}</span>
+            <span className="block text-sm">{row.question}</span>
             {(channel==='gaps' || channel==='correction') && <FeedbackBadges item={row}/>}
-            <span className="text-xs text-[var(--muted)]">{labels[row.status]} · <span>触发 {row.trigger_count} 次</span></span>
+            <span className="text-xs text-[var(--muted)]">{labelOf(labels,row.status)} · 触发 {row.trigger_count} 次</span>
           </button>
           {inline && item?.item_id===row.item_id && <>{detail}{proposal}</>}
           </div>)}
