@@ -1,4 +1,7 @@
-import { BookOpen, ChevronRight, Copy, Download, Info } from 'lucide-react';
+import { Panel } from './ui/Panel';
+import { Toolbar } from './ui/Toolbar';
+import { Button } from './ui/Button';
+import { ChevronRight, Copy, Download, Info } from 'lucide-react';
 import { useState } from 'react';
 import contract from '../generated/ossieContract.generated.json';
 import { StatusBadge } from './ui/StatusBadge';
@@ -68,26 +71,9 @@ export function OssieContractPanel() {
 
   return (
     <article className="min-w-0 space-y-5 pb-10 text-sm leading-relaxed [overflow-wrap:anywhere]">
-      {/* Hero Contract Band matching S18 prototype */}
-      <header className="rounded-[12px] bg-[var(--tint2)] px-5 py-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3.5">
-            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-[10px] bg-[var(--tint)] text-[var(--accent)] max-[720px]:hidden">
-              <BookOpen size={19} />
-            </span>
-            <div>
-              <h3 className="text-[17px] font-semibold tracking-tight text-[var(--ink)]">
-                Apache Ossie{' '}
-                <span className="font-mono text-[var(--accent)]">{contract.version}</span>
-              </h3>
-              <p className="mt-0.5 text-[13px] text-[var(--sub)]">
-                {contract.draft} · Semantica 扩展 v1 · 只读参考
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <details className="group mt-3 border-t border-[var(--line)] pt-2.5 text-[12.5px]">
+      <Panel variant="subtle" title="Apache Ossie" badge={<StatusBadge tone="info">{contract.version}</StatusBadge>}
+        description={`${contract.draft} · Semantica 扩展 v1 · 只读参考`}>
+        <details className="group mt-3 border-t border-[var(--line)] pt-2.5 text-[13px]">
           <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 font-medium text-[var(--accent)] hover:underline [&::-webkit-details-marker]:hidden">
             <Info size={14} />
             <span>版本详情与许可</span>
@@ -98,27 +84,27 @@ export function OssieContractPanel() {
               锁定修订 <code className="font-mono text-[var(--ink)]">{contract.revision}</code>
             </p>
             {Object.values(contract.schemas).map((s) => (
-              <p key={s.path} className="font-mono text-[11.5px]">
+              <p key={s.path} className="font-mono text-[12px]">
                 {s.path} · SHA-256 <code>{s.sha256}</code>
               </p>
             ))}
             <p className="pt-1 font-medium text-[var(--ink)]">Apache-2.0 · LICENSE 与 NOTICE</p>
-            <pre className="max-h-56 overflow-auto rounded-[9px] border border-[var(--line)] bg-[var(--rail)] p-3 font-mono text-[11px] leading-relaxed text-[var(--ink)]">
+            <pre tabIndex={0} className="max-h-56 overflow-auto rounded-lg border border-[var(--line)] bg-[var(--rail)] p-3 font-mono text-[12px] leading-relaxed text-[var(--ink)]">
               {contract.NOTICE}
               {'\n'}
               {contract.LICENSE}
             </pre>
           </div>
         </details>
-      </header>
+      </Panel>
 
       {/* Segmented Model Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="wb-segment text-[13px]" role="group" aria-label="契约模型类型">
+      <Toolbar>
+        <div className="wb-segment max-w-full flex-wrap text-[13px]" role="group" aria-label="契约模型类型">
           {(Object.keys(models) as Model[]).map((key) => (
-            <button
+            <Button
               type="button"
-              className="wb-segment-btn"
+              variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
               key={key}
               aria-pressed={model === key}
               onClick={() => {
@@ -128,17 +114,17 @@ export function OssieContractPanel() {
               }}
             >
               {models[key].label}
-            </button>
+            </Button>
           ))}
         </div>
         <span className="text-[12px] text-[var(--muted)] max-[720px]:hidden">
           Semantica 扩展 · v1
         </span>
-      </div>
+      </Toolbar>
 
       {/* Balanced 2-Column Spec & Live Template/Schema Viewer */}
-      <div className="grid min-w-0 gap-7 lg:grid-cols-[42%_minmax(0,1fr)]">
-        <section className="space-y-4">
+      <div className="grid min-w-0 gap-5 lg:grid-cols-[42%_minmax(0,1fr)]">
+        <section className="min-w-0 space-y-4">
           <div className="space-y-1">
             <h4 className="text-[18px] font-semibold text-[var(--ink)]">{info.title}</h4>
             <p className="text-[13px] leading-relaxed text-[var(--sub)]">{info.summary}</p>
@@ -149,11 +135,11 @@ export function OssieContractPanel() {
 
           {schema && (
             <div className="space-y-1.5">
-              <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">上游必填字段</h5>
+              <h5 className="text-[13px] font-semibold text-[var(--muted)]">上游必填字段</h5>
               <div className="divide-y divide-[var(--line)] border-y border-[var(--line)]">
                 {schema.required.map((field) => (
                   <div key={field} className="flex items-center justify-between gap-2 py-2.5">
-                    <code className="font-mono text-[13.5px] font-semibold text-[var(--ink)]">
+                    <code className="font-mono text-[14px] font-semibold text-[var(--ink)]">
                       {field}
                     </code>
                     <StatusBadge tone="green">必填</StatusBadge>
@@ -164,14 +150,14 @@ export function OssieContractPanel() {
           )}
 
           <div className="space-y-2">
-            <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">Semantica 项目约束</h5>
+            <h5 className="text-[13px] font-semibold text-[var(--muted)]">Semantica 项目约束</h5>
             <p className="text-[13px] leading-[1.75] text-[var(--sub)]">{info.constraints}</p>
-            <p className="text-[12.5px] leading-[1.7] text-[var(--muted)]">
+            <p className="text-[13px] leading-[1.7] text-[var(--muted)]">
               扩展使用整数 <code className="font-mono text-[var(--ink)]">schema_version: 1</code>。
               <code className="font-mono text-[var(--ink)]">version</code> 是 Ossie 文件版本，
               <code className="font-mono text-[var(--ink)]">template_version</code> 是文件接口返回的模板版本。
             </p>
-            <p className="text-[12.5px] leading-[1.7] text-[var(--muted)]">
+            <p className="text-[13px] leading-[1.7] text-[var(--muted)]">
               语义模型和映射模型仅适用于数仓项目。复制和下载只保存到本地，不创建草稿或发布。
               <code className="font-mono text-[var(--ink)]">commit_sha</code> 标识 C 区提交，
               <code className="font-mono text-[var(--ink)]">release_id</code> 标识知识发布，最终以服务端完整候选树校验为准。
@@ -179,7 +165,7 @@ export function OssieContractPanel() {
           </div>
 
           {schema && (
-            <div className="rounded-[9px] bg-[var(--tint2)] px-3.5 py-2.5 font-mono text-[11px] text-[var(--muted)]">
+            <div className="rounded-lg bg-[var(--tint2)] px-3.5 py-2.5 font-mono text-[12px] text-[var(--muted)]">
               <div>{schema.path}</div>
               <div className="mt-0.5 break-all">
                 SHA-256 <code className="text-[var(--sub)]">{schema.sha256}</code>
@@ -190,10 +176,10 @@ export function OssieContractPanel() {
 
         <section className="min-w-0 space-y-2.5 lg:sticky lg:top-4 lg:self-start">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="wb-segment text-[12.5px]" role="group" aria-label="契约源码切换">
-              <button
+            <div className="wb-segment max-w-full flex-wrap text-[13px]" role="group" aria-label="契约源码切换">
+              <Button
                 type="button"
-                className="wb-segment-btn"
+                variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
                 aria-pressed={!raw}
                 onClick={() => {
                   setRaw(false);
@@ -201,11 +187,11 @@ export function OssieContractPanel() {
                 }}
               >
                 {schema ? 'YAML' : 'Markdown'} 模板
-              </button>
+              </Button>
               {schema && (
-                <button
+                <Button
                   type="button"
-                  className="wb-segment-btn"
+                  variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
                   aria-pressed={raw}
                   onClick={() => {
                     setRaw(true);
@@ -213,36 +199,36 @@ export function OssieContractPanel() {
                   }}
                 >
                   上游 JSON Schema
-                </button>
+                </Button>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
-              <button
+              <Button
                 type="button"
-                className="wb-btn !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+                variant="ghost" size="sm"
                 onClick={copy}
               >
                 <Copy size={13.5} />
                 <span>复制{raw ? ' Schema' : '模板'}</span>
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="wb-btn !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+                variant="ghost" size="sm"
                 onClick={() => downloadText(template.path, template.text)}
               >
                 <Download size={13.5} />
                 <span>下载模板</span>
-              </button>
+              </Button>
               {schema && (
-                <button
+                <Button
                   type="button"
-                  className="wb-btn !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+                  variant="ghost" size="sm"
                   onClick={() => downloadText(schema.path, schema.text)}
                 >
                   <Download size={13.5} />
                   <span>下载 Schema</span>
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -253,13 +239,13 @@ export function OssieContractPanel() {
             </p>
           )}
 
-          <div className="overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--rail)]">
+          <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--rail)]">
             <div className="border-b border-[var(--line)] px-4 py-2 font-mono text-[12px] text-[var(--sub)]">
               <code>{source.path}</code>
             </div>
             <pre
               tabIndex={0}
-              className="max-h-[58vh] overflow-auto px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[var(--ink)]"
+              className="max-h-[58vh] overflow-auto px-4 py-3.5 font-mono text-[13px] leading-[1.7] text-[var(--ink)]"
             >
               {source.text}
             </pre>

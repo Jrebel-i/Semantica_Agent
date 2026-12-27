@@ -1,3 +1,6 @@
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
+import { Button } from './ui/Button';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema.generated';
 import { apiRequest, type ApiResult } from '../lib/apiClient';
@@ -41,13 +44,13 @@ export function TopicPreview({ text }: { text: string }) {
       blocks.push(<p key={i} className="whitespace-pre-wrap leading-[1.85]">{inlineCode(line)}</p>);
     }
   }
-  return <section aria-label="专题预览" className="min-w-0 space-y-4 text-[15px] leading-[1.85] [overflow-wrap:anywhere]">{blocks}</section>;
+  return <Panel variant="section" aria-label="专题预览" className="min-w-0 space-y-4 text-[15px] leading-[1.85] [overflow-wrap:anywhere]">{blocks}</Panel>;
 }
 
 export type Row = components['schemas']['TopicComparison'];
 export type Binding = components['schemas']['TopicBinding'];
 type Span = components['schemas']['SourceSpan'];
-const field = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 min-w-0';
+const field = 'wb-field min-h-[36px] min-w-0';
 const blank = (): Span => ({ doc_id: '', version_id: '', start_line: 1, end_line: 1 });
 
 type Props = {
@@ -77,9 +80,9 @@ export function TopicReview({ project, proposal, revision, files, rows, bindings
     if (!res.ok || !res.data) return setError(res.message);
     setComparison(res.data);
   }
-  return <section className="space-y-3 rounded-xl border border-[var(--line)] p-3 text-sm">
-    <button className={field} onClick={compare}>按当前权限对照原文</button>
-    {error && <p role="alert">{error}</p>}
+  return <Panel className="space-y-3 text-sm [overflow-wrap:anywhere]">
+    <Button onClick={compare}>按当前权限对照原文</Button>
+    {error && <Notice tone="danger">{error}</Notice>}
     {rows.map(row => {
       const { knowledge_ref, section_anchor, content_sha256, start_line, end_line } = row;
       const same = (entry: Binding | Row) => entry.knowledge_ref === knowledge_ref && entry.section_anchor === section_anchor;
@@ -107,11 +110,11 @@ export function TopicReview({ project, proposal, revision, files, rows, bindings
               <input className={field} type={n<2?'text':'number'} min={1} value={span[key]}
                 onChange={e => edit(spans.map((s,j) => j===i ? {...s,[key]: n<2 ? e.target.value : Number(e.target.value)} : s))} />
             </label>)}
-            <button className={field} onClick={() => edit(spans.filter((_,j)=>j!==i))}>移除本次输入</button>
+            <Button variant="danger" onClick={() => edit(spans.filter((_,j)=>j!==i))}>移除本次输入</Button>
           </div>)}
-          <button className={field} onClick={() => edit([...(spans ?? []),blank()])}>{spans || row.needs_rebind ? '添加依据' : '替换本段依据'}</button>
+          <Button onClick={() => edit([...(spans ?? []),blank()])}>{spans || row.needs_rebind ? '添加依据' : '替换本段依据'}</Button>
         </fieldset>}
       </div>;
     })}
-  </section>;
+  </Panel>;
 }

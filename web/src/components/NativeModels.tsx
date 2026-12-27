@@ -1,4 +1,9 @@
 /// <reference types="vite/client" />
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
+import { StatusBadge } from './ui/StatusBadge';
+import { Toolbar } from './ui/Toolbar';
 import { fileFolder, groupBy } from './semanticBrowser';
 import { checkPending, type Baselines } from './pendingMetrics';
 import { RevisionConflict } from './RevisionConflict';
@@ -31,9 +36,8 @@ const sample: BatchChange[] = [
   },
   { operation: 'create', file_path: 'mappings/air_order.mapping.yaml', yaml_content: mapping },
 ];
-const control =
-  'rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-sm disabled:opacity-50';
-const input = control + ' w-full min-w-0';
+const control = 'wb-field min-h-[36px] min-w-0 flex-1 py-1';
+const input = 'wb-field min-h-[36px] min-w-0 py-2';
 
 type Props = {
   projectId: string;
@@ -78,7 +82,7 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
     setResult(res.ok ? res.data : null);
   }
   return (
-    <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+    <Panel className="space-y-3">
       <form
         className="flex flex-wrap items-center gap-2"
         onSubmit={(e) => {
@@ -101,7 +105,7 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
         />
         <input aria-label="对比发布号" placeholder="可选，核对另一份证据清单" className={control}
           value={compare} onChange={e => { guard.abort(); setCompare(e.target.value); setResult(null); setMessage(''); }} />
-        <button className={control}>读取发布</button>
+        <Button type="submit">读取发布</Button>
         <span role="status" className="text-xs">
           {message}
         </span>
@@ -123,12 +127,12 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
               {byAsset?.get(asset.entity_ref)?.map(row =>
                 <ReplaceEvidence key={row.entity_ref + row.section_anchor} projectId={projectId} release={result.release_id} row={row} base={result.evidence_base_sha256!} />)}
               {typeof asset.definition.markdown === 'string' ? <TopicPreview text={asset.definition.markdown} /> :
-                <pre className="overflow-auto p-2 text-xs">{JSON.stringify(asset.definition, null, 2)}</pre>}
+                <pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px]">{JSON.stringify(asset.definition, null, 2)}</pre>}
             </details>
           ))}
         </>
       )}
-    </section>
+    </Panel>
   );
 }
 
@@ -178,6 +182,7 @@ function Fields({
     <label className="block min-w-0 break-all text-xs">
       {path}
       <textarea
+        data-field-path={path}
         className={input}
         rows={value.includes('\n') ? 4 : 1}
         value={value}
@@ -267,6 +272,18 @@ export function NativeEditor({
   );
   const [form, setForm] = useState(false);
   const [preview, setPreview] = useState<BatchPreview | null>(null);
+  const [issues, setIssues] = useState<BatchPreview['issues']>();
+  const editors = useRef<HTMLFieldSetElement>(null);
+  function locate(index: number, path: string) {
+    const section = editors.current?.children[index];
+    if (!(section instanceof HTMLElement)) return;
+    const matches = Array.from(section.querySelectorAll<HTMLTextAreaElement>('textarea'))
+      .filter(field => field.dataset.fieldPath === path || field.dataset.fieldPath === undefined);
+    const pathInput = path === `files[${index}].file_path` ? section.querySelector('input') : null;
+    const target = pathInput ?? (matches.length === 1 ? matches[0] : section);
+    target.focus();
+    target.scrollIntoView?.({ block: 'center' });
+  }
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
@@ -279,12 +296,17 @@ export function NativeEditor({
     commit_sha:detail.commit_sha, yaml_content:detail.source_file_yaml, structured_doc:detail.structured_doc,
   }} : {});
   const [conflict,setConflict] = useState<BatchPreview>();
+  const feedback = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (issues?.length || conflict || preview || message) feedback.current?.focus();
+  }, [issues, conflict, preview, message]);
   const promotions = preview ? checkPending(bases,preview,pending).promotions : undefined;
   const inapplicable = (path:string) => knowledgeOnly && !['ontology','knowledge'].includes(fileFolder(path) ?? '');
   const isMovedTopic = !!detail?.file_path.endsWith('.md') && files.some((f) => f.operation === 'delete' && f.file_path === detail.file_path);
   function moveTopic() {
     if (!detail || !detail.file_path.endsWith('.md') || isMovedTopic) return;
     const current = files[0];
+    setIssues(undefined);
     setPreview(null);
     setMessage('');
     setFiles([
@@ -314,15 +336,24 @@ export function NativeEditor({
       setMessage(res.message || '未找到目标文件');
       return;
     }
+    setIssues(undefined);
     setPreview(null);
     setExtraPath('');
     setBases({...bases,[target]:selected});
     setConflict(undefined);
     setFiles([...files, { file_path: target, operation: 'update', yaml_content: content }]);
   }
+  function addFile(item: BatchChange) {
+    setIssues(undefined);
+    setMessage('');
+    setPreview(null);
+    setConflict(undefined);
+    setFiles([...files, item]);
+  }
   function removeFile(index:number) {
     const file=files[index];
     if (!window.confirm(`从本次草稿移除 ${file.file_path} 并放弃该文件的修改？`)) return;
+    setIssues(undefined);
     setFiles(files.filter((_,i)=>i!==index));
     if (file.operation==='update') {
       const next={...bases};
@@ -334,6 +365,7 @@ export function NativeEditor({
     setMessage('');
   }
   function update(i: number, patch: Partial<BatchChange>) {
+    setIssues(undefined);
     setConflict(undefined);
     setFiles(files.map((f, j) => (i === j ? { ...f, ...patch } : f)));
     setPreview(null);
@@ -357,6 +389,7 @@ export function NativeEditor({
   }
   async function validate(next = form) {
     if (files.some(f=>inapplicable(f.file_path))) return setMessage('纯知识项目仅允许本体和知识专题');
+    setIssues(undefined);
     setConflict(undefined);
     const { generation, signal } = guard.next();
     setBusy(true);
@@ -374,11 +407,16 @@ export function NativeEditor({
     const paths=Object.keys(bases);
     const changed=paths.filter(path=>Object.hasOwn(data.base_commits ?? {},path) && data.base_commits?.[path]!==bases[path].commit_sha);
     const issues=data.valid ? '' : data.issues?.map(i=>[i.file_path,i.path,i.message].join(' · ')).join('\n') || '校验失败';
+    setIssues(data.valid ? [] : data.issues);
     if (changed.length || paths.some(path=>!Object.hasOwn(data.base_commits ?? {},path))) {
       setConflict(data);
-      return setMessage(`${changed.length ? '基准冲突 · '+changed.join('、') : '需核对基准版本'}。当前输入已保留。\n${issues}`);
+      return setMessage(
+        `${changed.length ? '基准冲突 · ' + changed.join('、') : '需核对基准版本'}。当前输入已保留。${data.issues?.length ? '' : issues ? `\n${issues}` : ''}`
+      );
     }
-    if (!data.valid) return setMessage(issues);
+    if (!data.valid) {
+      return setMessage(data.issues?.length ? '校验未通过，请修正后重新预览。' : issues);
+    }
     const preservation=checkPending(bases,data,pending);
     if (preservation.error) return setMessage(preservation.error);
     if (next !== form) {
@@ -441,6 +479,12 @@ export function NativeEditor({
       open
       maxWidthClass="max-w-4xl"
       title="编辑原生模型"
+      footer={<>
+        <Button disabled={busy || sent} onClick={() => void validate()}>预览校验</Button>
+        <Button variant="primary" disabled={!preview?.manifest_sha256 || sent || busy} onClick={() => void submit()}>
+          保存草稿并送审
+        </Button>
+      </>}
       description={
         detail
           ? '修改完整源文件，核对差异后再送审。'
@@ -462,40 +506,33 @@ export function NativeEditor({
           <p>原业务公式 · {formula}</p>
           <p>保留引用 · {references.join('、') || '本批无直接引用'}</p>
           <p>候选正式指标 · 请人工核对计算口径</p>
-          <pre className="overflow-auto text-xs">{JSON.stringify(metric,null,2)}</pre>
+          <pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{JSON.stringify(metric,null,2)}</pre>
         </section>)}
-        <div className="flex flex-wrap gap-2">
-          <button
-            className={control}
-            disabled={busy || sent || form || files.every(f => f.file_path.endsWith('.md'))}
-            onClick={() => void validate(true)}
-          >
-            表单
-          </button>
-          <button
-            className={control}
-            disabled={busy || sent || !form}
-            onClick={() => void validate(false)}
-          >
-            YAML
-          </button>
-          {!form && sample.map((item,i)=> knowledgeOnly && i>0 ? null : <button key={item.file_path} className={control}
-            disabled={busy || sent} onClick={()=>{setPreview(null);setFiles([...files,item]);}}>
+        <Toolbar>
+          <div role="group" aria-label="编辑模式" className="wb-segment">
+            <Button variant="ghost" size="sm" className="wb-segment-btn" aria-pressed={form}
+              disabled={busy || sent || form || files.every(f => f.file_path.endsWith('.md'))}
+              onClick={() => void validate(true)}>
+              表单
+            </Button>
+            <Button variant="ghost" size="sm" className="wb-segment-btn" aria-pressed={!form}
+              disabled={busy || sent || !form} onClick={() => void validate(false)}>
+              YAML
+            </Button>
+          </div>
+          {!form && sample.map((item,i)=> knowledgeOnly && i>0 ? null : <Button key={item.file_path}
+            disabled={busy || sent} onClick={() => addFile(item)}>
             添加{['本体','语义','映射'][i]}文件
-          </button>)}
-          {!form && <button className={control} disabled={busy || sent} onClick={()=>{
-            setPreview(null);
-            setFiles([...files,{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}]);
-          }}>添加专题</button>}
+          </Button>)}
+          {!form && <Button disabled={busy || sent} onClick={() => addFile({
+            file_path: 'knowledge/air/adp_flow.md', operation: 'create', yaml_content: '# ',
+          })}>添加专题</Button>}
           {detail?.file_path.endsWith('.md') && !form && !isMovedTopic && (
-            <button className={control} disabled={busy || sent} onClick={moveTopic}>
+            <Button disabled={busy || sent} onClick={moveTopic}>
               移动/改键
-            </button>
+            </Button>
           )}
-          <button className={control} disabled={busy || sent} onClick={() => void validate()}>
-            预览校验
-          </button>
-        </div>
+        </Toolbar>
         {!form && (
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -506,33 +543,31 @@ export function NativeEditor({
               value={extraPath}
               onChange={(e) => setExtraPath(e.target.value)}
             />
-            <button
+            <Button
               type="button"
-              className={control}
               disabled={busy || sent || !extraPath.trim()}
               onClick={() => void attachExistingFile()}
             >
               添加已有文件
-            </button>
+            </Button>
           </div>
         )}
-        {preview && <ScopePreview preview={preview} />}
-        <fieldset disabled={busy || sent} className="space-y-3">
+        <fieldset ref={editors} disabled={busy || sent} className="min-w-0 space-y-3">
           {files.map((file, i) => (
-            <section key={i} className="space-y-2 rounded-xl border border-[var(--line)] p-3">
-              <div className="flex items-center gap-2">
+            <Panel key={i} tabIndex={-1} className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
-                  className={input}
+                  className={control}
                   aria-label={'文件路径 ' + (i + 1)}
                   readOnly={form || file.operation !== 'create'}
                   value={file.file_path}
                   onChange={(e) => update(i, { file_path: e.target.value })}
                 />
-                <span className="shrink-0 font-mono text-xs text-[var(--muted)]">
-                  {file.operation}
-                </span>
+                <StatusBadge tone={file.operation === 'delete' ? 'danger' : 'neutral'}>
+                  {file.operation === 'delete' ? '删除' : file.operation === 'create' ? '新建' : '修改'}
+                </StatusBadge>
                 {!form && files.length>1 && (!detail || i>(isMovedTopic ? 1 : 0)) && (
-                  <button type="button" className={control+' shrink-0'} aria-label={`移除文件 ${i+1}`} onClick={()=>removeFile(i)}>移除</button>
+                  <Button type="button" variant="danger" size="sm" aria-label={`移除文件 ${i+1}`} onClick={()=>removeFile(i)}>移除</Button>
                 )}
               </div>
               {file.operation === 'delete' ? (
@@ -565,7 +600,8 @@ export function NativeEditor({
                     </div>
                   ) : (
                     <textarea
-                      className={input + ' font-mono'}
+                      className={input + ' max-h-[55vh] overflow-auto font-mono leading-relaxed'}
+                      spellCheck={false} wrap="off"
                       aria-label={file.file_path}
                       rows={10}
                       value={file.yaml_content ?? ''}
@@ -574,32 +610,42 @@ export function NativeEditor({
                   )}
                 </>
               )}
-            </section>
+            </Panel>
           ))}
         </fieldset>
-        {conflict && Object.keys(bases).length>0 && <RevisionConflict projectId={projectId} files={files} bases={bases}
-          onUnauthorized={onUnauthorized} autoRead={!conflict.valid} adopt={latest=>{
-            setBases(latest);
-            setConflict(undefined);
-            setPreview(null);
-            setMessage('已采用最新基准，人工输入保持不变，请重新预览校验。');
-          }}/>}
-        {(conflict ?? preview)?.files_summary?.map((f) => (
-          <details key={f.file_path} open={!!conflict || undefined}>
-            <summary className="cursor-pointer break-all text-sm">核对差异 · {f.file_path}</summary>
-            <pre className="overflow-auto text-xs">{f.diff_text}</pre>
-          </details>
-        ))}
-        <p role="status" className="whitespace-pre-wrap break-all text-sm">
-          {busy ? '处理中…' : message}
-        </p>
-        <button
-          className={control}
-          disabled={!preview?.manifest_sha256 || sent || busy}
-          onClick={() => void submit()}
-        >
-          保存草稿并送审
-        </button>
+        <div ref={feedback} tabIndex={-1} className="space-y-3 empty:hidden [overflow-wrap:anywhere]">
+          {preview && <ScopePreview preview={preview} />}
+          {!!issues?.length && <Notice tone="danger" title="校验问题">
+            {issues.map((issue, i) => {
+              const index = files.findIndex(file => file.file_path === issue.file_path);
+              const unique = index >= 0 && files.every((file, j) => j === index || file.file_path !== issue.file_path);
+              return <div key={i} className="mt-2 space-y-1 [overflow-wrap:anywhere]">
+                <p>{[issue.file_path, issue.path, issue.message].filter(Boolean).join(' · ')}</p>
+                {unique && <Button size="sm" className="max-w-full whitespace-normal text-left"
+                  aria-label={`定位 ${issue.file_path} · ${issue.path ?? ''}`}
+                  disabled={busy} onClick={() => locate(index, issue.path ?? '')}>
+                  定位到文件 {index + 1}
+                </Button>}
+              </div>;
+            })}
+          </Notice>}
+          {conflict && Object.keys(bases).length>0 && <RevisionConflict projectId={projectId} files={files} bases={bases}
+            onUnauthorized={onUnauthorized} autoRead={!conflict.valid} adopt={latest=>{
+              setBases(latest);
+              setConflict(undefined);
+              setPreview(null);
+              setMessage('已采用最新基准，人工输入保持不变，请重新预览校验。');
+            }}/>}
+          {(conflict ?? preview)?.files_summary?.map((f) => (
+            <details key={f.file_path} open={!!conflict || undefined} className="min-w-0 rounded-xl border border-[var(--line)] p-3">
+              <summary className="cursor-pointer break-all text-sm">核对差异 · {f.file_path}</summary>
+              <pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{f.diff_text}</pre>
+            </details>
+          ))}
+          {(busy || message) && <Notice tone={busy ? 'info' : sent ? 'success' : 'warning'} className="whitespace-pre-wrap break-all">
+            {busy ? '处理中…' : message}
+          </Notice>}
+        </div>
       </div>
     </AccessibleModal>
   );

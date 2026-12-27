@@ -1,4 +1,12 @@
-import { ArrowLeft, BookOpen, ChevronRight, Ellipsis, FileCode2, FileText, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import { WorkbenchTabs } from './WorkbenchTabs';
+import { EmptyState } from './ui/EmptyState';
+import { SelectField, TextField } from './ui/FormControls';
+import { IconButton } from './ui/IconButton';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { SplitPane } from './ui/SplitPane';
+import { Button } from './ui/Button';
+import { ArrowLeft, ChevronRight, Ellipsis, FileCode2, FileText, Plus, SlidersHorizontal } from 'lucide-react';
 import { PageHeader } from './ui/PageHeader';
 import { type ReactNode, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ScenarioEditor } from './ScenarioEditor';
@@ -8,7 +16,7 @@ import { MappingLedgerPanel, mappingStatuses } from './MappingLedgerPanel';
 import { NativeEditor, PublishedModels } from './NativeModels';
 import { OssieContractPanel } from './OssieContractPanel';
 import { ScenarioPanel } from './ScenarioPanel';
-import { SemanticFile, action, filename, title } from './SemanticFile';
+import { SemanticFile, filename, title } from './SemanticFile';
 import { ZoneCOssieExport } from './ZoneCOssieExport';
 import {
   allowed,
@@ -63,9 +71,8 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
   const panelId = useId();
   const [scenarioEdit, setScenarioEdit] = useState<{ scenario_ref: string }>();
   const scenes = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLDivElement>(null);
   const index = useRef<HTMLDivElement>(null);
-  const content = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLElement>(null);
   const view = history.current;
   const { tab, entry, ledger, repository, page } = view;
   const { files, entities, entity, file, error } = useSemanticCatalog(
@@ -169,6 +176,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
       (trigger ?? pane).focus({ preventScroll: true });
     } else if (detail && pane && !history.implicit) {
       pane.scrollTop = 0;
+      if (pane === content.current && !ledger && pane.parentElement) pane.parentElement.scrollTop = 0;
       pane.focus();
     }
   }, [tab, detail, ledger, loading, error, restore, entry, view.path, history.implicit]);
@@ -184,18 +192,13 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
             : '返回文件列表';
   const mobileOnlyBack = backLabel === '返回文件列表';
   const backButton = (
-    <button
-      type="button"
-      className={
-        'inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] hover:underline ' +
-        (mobileOnlyBack ? 'min-[721px]:hidden' : '')
-      }
+    <Button variant="ghost" className={mobileOnlyBack ? 'min-[721px]:hidden' : ''}
       data-testid="btn-zone-c-mobile-back"
       onClick={goBack}
     >
       <ArrowLeft size={15} />
       <span>{backLabel}</span>
-    </button>
+    </Button>
   );
   const openLedger = (ref = '') =>
     visit({
@@ -238,22 +241,21 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
 
   return (
     <div
-      ref={root}
       data-testid="zone-c-semantics-panel"
       className="min-w-0 space-y-4 text-sm [overflow-wrap:anywhere]"
     >
       <PageHeader title="语义资产" actions={
         <div className="flex flex-wrap items-center gap-2">
           {tab !== 'contract' && tab !== 'scenarios' && !ledger && !denied && (
-            <button
+            <Button
               disabled={archived}
               data-testid="btn-open-zone-c-editor"
-              className="wb-btn wb-btn-primary order-last disabled:opacity-50"
+              variant="primary" className="order-last"
               onClick={() => setEditor('new')}
             >
               <Plus size={16} />
               新建草稿
-            </button>
+            </Button>
           )}
           <div
             className="relative"
@@ -264,29 +266,26 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
               }
             }}
           >
-            <button
-              type="button"
-              className="wb-icon-btn h-[35px] w-[35px] border border-[var(--line)] bg-[var(--sheet)]"
-              aria-label="更多操作"
+            <IconButton variant="border" label="更多操作"
               aria-expanded={more}
               onClick={() => setMore(!more)}
             >
               <Ellipsis size={17} />
-            </button>
+            </IconButton>
             {more && (
-              <div className="wb-session-popup absolute right-0 z-10 mt-2 grid w-64 max-w-[85vw] gap-1 rounded-[12px] border border-[var(--line)] bg-[var(--sheet)] p-1.5">
-                <button
+              <div className="wb-session-popup absolute right-0 z-10 mt-2 grid w-64 max-w-[85vw] gap-1 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-1.5">
+                <Button
                   type="button"
-                  className="flex w-full items-center gap-2 rounded-[7px] px-3 py-2 text-left text-[13px] text-[var(--ink)] hover:bg-[var(--tint2)] hover:text-[var(--accent)]"
+                  variant="ghost" className="w-full justify-start"
                   onClick={() => switchTab('scenarios')}
                 >
                   按场景浏览
-                </button>
+                </Button>
                 {!knowledgeOnly && (
                   <>
-                    <button
+                    <Button
                       type="button"
-                      className="flex w-full items-center gap-2 rounded-[7px] px-3 py-2 text-left text-[13px] text-[var(--ink)] hover:bg-[var(--tint2)] hover:text-[var(--accent)] disabled:opacity-50"
+                      variant="ghost" className="w-full justify-start"
                       disabled={archived}
                       onClick={() => {
                         setPublished(!published);
@@ -294,7 +293,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                       }}
                     >
                       核对发布
-                    </button>
+                    </Button>
                     <div className="border-t border-[var(--line)] pt-1">
                       <ZoneCOssieExport
                         projectId={projectId}
@@ -317,57 +316,9 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
       {published && !knowledgeOnly && !denied && (
         <PublishedModels projectId={projectId} onUnauthorized={onUnauthorized} />
       )}
-      <div
-        role="tablist"
-        aria-label="语义资产"
-        className="flex gap-6 overflow-x-auto border-b border-[var(--line)] max-[720px]:justify-between max-[720px]:gap-1"
-      >
-        {tabs.map((t) => (
-          <button
-            key={t}
-            role="tab"
-            id={`${panelId}-tab-${t}`}
-            aria-controls={`${panelId}-panel-${t}`}
-            tabIndex={selectedTab === t ? 0 : -1}
-            aria-selected={selectedTab === t}
-            data-testid={`tab-zone-c-${t}`}
-            onClick={() => switchTab(t)}
-            onKeyDown={(e) => {
-              const i = tabs.indexOf(t);
-              const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
-              if (next === undefined) return;
-              e.preventDefault();
-              const target = tabs[(next + tabs.length) % tabs.length];
-              root.current?.querySelector<HTMLElement>(`[data-testid="tab-zone-c-${target}"]`)?.focus();
-              switchTab(target);
-            }}
-            className={
-              'inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-0.5 py-2.5 text-[14px] text-[var(--sub)] transition-colors hover:text-[var(--accent)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)] max-[720px]:text-[13px] ' +
-              (t === 'contract' ? 'min-[721px]:ml-auto' : '')
-            }
-          >
-            {t === 'contract' && <BookOpen size={15} className="max-[720px]:hidden" />}
-            {labels[t]}
-          </button>
-        ))}
-      </div>
-      {tabs
-        .filter((t) => t !== selectedTab)
-        .map((t) => (
-          <div
-            key={t}
-            hidden
-            role="tabpanel"
-            id={`${panelId}-panel-${t}`}
-            aria-labelledby={`${panelId}-tab-${t}`}
-          />
-        ))}
-      <div
-        role="tabpanel"
-        id={`${panelId}-panel-${selectedTab}`}
-        aria-labelledby={`${panelId}-tab-${selectedTab}`}
-        className="min-w-0 space-y-4"
-      >
+      <WorkbenchTabs label="语义资产" testPrefix="tab-zone-c-" active={selectedTab}
+        tabs={Object.fromEntries(tabs.map(t => [t, labels[t]]))}
+        select={key => switchTab(key as Tab)}>
         {scenarioView && !denied && (
           <div hidden={tab !== 'scenarios'} ref={scenes} tabIndex={-1} className="space-y-4">
             <h3 className="text-xl font-semibold">按场景浏览</h3>
@@ -385,18 +336,18 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
           </div>
         )}
         {tab === 'scenarios' && error && (
-          <div role="alert" className="flex flex-wrap items-center gap-3">
+          <Notice tone="danger">
             <span>{denied ? '无权浏览业务场景' : error.message}</span>
             {error.requestId && <code>request_id: {error.requestId}</code>}
-            <button className={action} onClick={files.reload}>
+            <Button onClick={files.reload}>
               重试
-            </button>
-          </div>
+            </Button>
+          </Notice>
         )}
         {tab === 'contract' ? (
           <OssieContractPanel />
         ) : tab === 'scenarios' ? null : ledger ? (
-          <div ref={content} tabIndex={-1} className="space-y-3">
+          <Panel variant="section" ref={content} tabIndex={-1} className="space-y-3">
             {backButton}
             <MappingLedgerPanel
               {...common}
@@ -405,72 +356,56 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
               batchId={view.batch || null}
               entityRef={entry || null}
             />
-          </div>
+          </Panel>
         ) : (
           <>
             {!detail && previous && backButton}
             {tab === 'mappings' && !denied && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--tint2)] px-3.5 py-2 text-[12.5px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--tint2)] px-3.5 py-2 text-[13px]">
                 <span className="text-[var(--sub)]">需要核对绑定状态、关联唯一性证明或反查物理变更影响？</span>
-                <button
+                <Button
                   type="button"
-                  className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
+                  variant="ghost" className="whitespace-normal text-left text-[var(--accent)]"
                   onClick={() => openLedger()}
                 >
                   <span>映射台账 · 绑定、关联证明与影响反查</span>
                   <ChevronRight size={14} />
-                </button>
+                </Button>
               </div>
             )}
             {error && (
-              <div role="alert" className="flex flex-wrap items-center gap-3 rounded-[9px] bg-[var(--rose)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]">
+              <Notice tone="danger">
                 <span>{error.message}</span>
                 {error.requestId && <code className="text-[12px]">request_id: {error.requestId}</code>}
-                <button
+                <Button
                   type="button"
-                  className="wb-btn wb-btn-border !min-h-[28px] !px-2.5 !py-1 !text-[12px]"
+                  size="sm"
                   onClick={() => {
                     files.reload();
                     entities.reload();
                   }}
                 >
                   重试
-                </button>
-              </div>
+                </Button>
+              </Notice>
             )}
-            <div className="grid min-w-0 gap-6 min-[721px]:grid-cols-[minmax(268px,31%)_minmax(0,1fr)]">
+            <SplitPane mobileShowDetail={detail} className="min-[721px]:max-h-[max(24rem,calc(100dvh-240px))]" master={
               <div
                 ref={index}
                 tabIndex={-1}
                 data-testid="zone-c-index-pane"
-                className={
-                  'min-w-0 space-y-3 focus:outline-none [&:focus-visible]:outline-none min-[721px]:sticky min-[721px]:top-4 min-[721px]:self-start min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ' +
-                  (detail ? 'max-[720px]:hidden' : '')
-                }
+                className="min-w-0 space-y-3 p-1"
               >
-                <div className="flex items-center gap-2">
-                  <div className="relative min-w-0 flex-1">
-                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
-                    <input
-                      type="search"
-                      maxLength={120}
-                      className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] py-1.5 pl-9 pr-3 text-[13px]"
-                      aria-label={repository ? '全库实体检索' : '已加载文件名筛选'}
+                <div className="flex items-end gap-2">
+                  <div className="min-w-0 flex-1">
+                    <TextField id={`${panelId}-search`} size="medium" type="search" maxLength={120}
+                      label={repository ? '全库实体检索' : '已加载文件名筛选'}
                       placeholder={repository ? '跨文件搜索名称、标识、描述或路径' : '筛选本页文件名'}
                       value={repository ? view.search : view.filter}
-                      onChange={(e) =>
-                        filter(
-                          repository
-                            ? { search: e.target.value }
-                            : { filter: e.target.value, page, modelName: undefined },
-                        )
-                      }
+                      onValue={value => filter(repository ? { search: value } : { filter: value, page, modelName: undefined })}
                     />
                   </div>
-                  <button
-                    type="button"
-                    className="wb-icon-btn h-[35px] w-[35px] shrink-0 rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] aria-expanded:border-[var(--accent)] aria-expanded:bg-[var(--tint)] aria-expanded:text-[var(--accent)]"
-                    aria-label="筛选条件"
+                  <IconButton variant="border" label="筛选条件" title="切换文件名筛选与全库实体检索" className="shrink-0 aria-expanded:bg-[var(--tint)]"
                     aria-expanded={showFilters}
                     onClick={() => {
                       setFilterOpen(!showFilters);
@@ -480,13 +415,11 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                     }}
                   >
                     <SlidersHorizontal size={15} />
-                  </button>
+                  </IconButton>
                 </div>
                 {showFilters && (
                   <div className="grid gap-2">
-                    <select
-                      className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px]"
-                      aria-label="搜索范围"
+                    <SelectField id={`${panelId}-scope`} label="搜索范围"
                       value={repository ? 'repository' : 'files'}
                       onChange={(e) =>
                         filter({
@@ -499,11 +432,9 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                     >
                       <option value="files">已加载文件名筛选</option>
                       <option value="repository">全库实体检索</option>
-                    </select>
+                    </SelectField>
                     {repository && !knowledgeOnly && (
-                      <select
-                        className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px]"
-                        aria-label="绑定状态"
+                      <SelectField id={`${panelId}-binding`} label="绑定状态"
                         value={view.binding}
                         onChange={(e) => filter({ binding: e.target.value })}
                       >
@@ -512,39 +443,38 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                         {Object.entries(mappingStatuses).map(([key, label]) => (
                           <option key={key} value={key}>{label}</option>
                         ))}
-                      </select>
+                      </SelectField>
                     )}
                   </div>
                 )}
                 {repository && (
-                  <button
+                  <Button
                     type="button"
-                    className="text-[12.5px] font-medium text-[var(--accent)] hover:underline"
+                    className="text-[13px] font-medium text-[var(--accent)] hover:underline"
                     onClick={() => {
                       setFilterOpen(false);
                       filter({ repository: false, search: '', binding: '', filter: '' });
                     }}
                   >
                     清空并返回文件列表
-                  </button>
+                  </Button>
                 )}
                 {!repository && !loading && (
                   <div className="flex flex-wrap items-center justify-between gap-1 px-0.5 text-[12px] text-[var(--muted)]">
                     <span>模型文件 · {directory?.length ?? 0}</span>
                     {!denied && files.data?.current_head && (
-                      <span className="max-w-[55%] truncate font-mono text-[11px]" title={files.data.current_head}>
+                      <span className="max-w-[55%] truncate font-mono text-[12px]" title={files.data.current_head}>
                         最新提交 · {files.data.current_head.slice(0, 10)}
                       </span>
                     )}
-                    {view.filter && <span>已加载文件名筛选</span>}
                   </div>
                 )}
-                {!repository && view.commit && (
-                  <p className="rounded-[8px] bg-[var(--tint2)] px-2.5 py-1.5 text-[12px] text-[var(--sub)]">
+                {!repository && view.commit && !detail && (
+                  <p className="rounded-lg bg-[var(--tint2)] px-2.5 py-1.5 text-[12px] text-[var(--sub)]">
                     列表按提交 {view.commit} 筛选，详情始终读取当前文件。
                   </p>
                 )}
-                <div className="max-h-[calc(100dvh-260px)] space-y-1 overflow-y-auto pr-0.5">
+                <div className="space-y-1">
                   {loading && <p role="status" className="px-2 py-4 text-[13px] text-[var(--muted)]">正在读取…</p>}
                   {!error &&
                     !repository &&
@@ -570,29 +500,16 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                             visit({ path: f.file_path, entry: '' }, f.file_path);
                           }
                         }}
-                        className="group relative flex w-full items-center gap-2.5 overflow-hidden rounded-[9px] px-3 py-2.5 text-left transition-colors hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)] aria-pressed:before:absolute aria-pressed:before:inset-y-0 aria-pressed:before:left-0 aria-pressed:before:w-[3px] aria-pressed:before:bg-[var(--accent)]"
+                        className="group relative flex w-full items-center gap-2.5 overflow-hidden rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)] aria-pressed:before:absolute aria-pressed:before:inset-y-0 aria-pressed:before:left-0 aria-pressed:before:w-[3px] aria-pressed:before:bg-[var(--accent)]"
                       >
                         <FileIcon size={17} className="shrink-0 text-[var(--muted)] group-aria-pressed:text-[var(--accent)]" />
                         <span className="min-w-0 flex-1">
-                          {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) ? (
-                            <>
-                              <strong className="block truncate text-[13.5px] font-semibold">
-                                {names[f.content_sha256]}
-                              </strong>
-                              <code className="block truncate text-[12px] text-[var(--sub)] group-aria-pressed:text-[var(--accent)]/85">
-                                {filename(f.file_path)}
-                              </code>
-                            </>
-                          ) : (
-                            <code className="block truncate text-[13px] font-medium">
-                              {filename(f.file_path)}
-                            </code>
+                          {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) && (
+                            <strong className="block truncate text-[14px]">{names[f.content_sha256]}</strong>
                           )}
-                          {tab === 'knowledge' && (
-                            <small className="block truncate text-[11.5px] text-[var(--muted)]">
-                              {f.file_path}
-                            </small>
-                          )}
+                          <code className="block text-[13px] leading-5 text-[var(--sub)]">
+                            {f.file_path.slice(0, f.file_path.lastIndexOf('/') + 1)}<span className="font-medium text-[var(--ink)]">{filename(f.file_path)}</span>
+                          </code>
                         </span>
                         <ChevronRight size={14} className="shrink-0 text-[var(--muted)]" />
                       </button>
@@ -604,11 +521,12 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                       if (!folder || !allowed(folder, knowledgeOnly)) return null;
                       return (
                         <section key={path} className="space-y-1 pb-2">
-                          <code className="block truncate px-1 text-[11.5px] text-[var(--muted)]">{path}</code>
+                          <code className="block truncate px-1 text-[12px] text-[var(--muted)]">{path}</code>
                           {hits.map((hit) => (
                             <button
                               type="button"
-                              className="block w-full rounded-[8px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--tint2)]"
+                              aria-pressed={entry === hit.entity_ref}
+                              className="block w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)]"
                               key={hit.entity_ref}
                               data-location={hit.entity_ref}
                               onClick={() =>
@@ -618,12 +536,12 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                               <div className="flex items-center justify-between gap-2">
                                 <strong className="truncate text-[13px] text-[var(--ink)]">{hit.display_name}</strong>
                                 {!knowledgeOnly && mappingStatuses[hit.binding_status] && (
-                                  <span className="shrink-0 text-[11px] text-[var(--muted)]">
+                                  <span className="shrink-0 text-[12px] text-[var(--muted)]">
                                     {mappingStatuses[hit.binding_status]}
                                   </span>
                                 )}
                               </div>
-                              <code className="block truncate text-[11.5px] text-[var(--muted)]">{hit.entity_ref}</code>
+                              <code className="block truncate text-[12px] text-[var(--muted)]">{hit.entity_ref}</code>
                             </button>
                           ))}
                         </section>
@@ -637,52 +555,49 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                   {!loading &&
                     !error &&
                     !(repository ? entities.data?.items.items.length : directory?.length) && (
-                      <p className="px-2 py-6 text-center text-[13px] text-[var(--muted)]">暂无匹配结果</p>
+                      <EmptyState title="暂无匹配结果" />
                     )}
                 </div>
                 {pages > 1 && (
                   <nav aria-label="资产翻页" className="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[12px]">
-                    <button
+                    <Button
                       type="button"
-                      className="wb-btn wb-btn-border !min-h-[28px] !px-2.5 !py-1 !text-[12px]"
+                      size="sm"
                       disabled={page <= 1}
                       onClick={() => filter({ page: page - 1 })}
                     >
                       上一页
-                    </button>
+                    </Button>
                     <span className="tabular-nums text-[var(--muted)]">
                       {page} / {pages}
                     </span>
-                    <button
+                    <Button
                       type="button"
-                      className="wb-btn wb-btn-border !min-h-[28px] !px-2.5 !py-1 !text-[12px]"
+                      size="sm"
                       disabled={page >= pages}
                       onClick={() => filter({ page: page + 1 })}
                     >
                       下一页
-                    </button>
+                    </Button>
                   </nav>
                 )}
                 {!denied &&
                   files.data?.drafts
                     ?.filter((d) => fileFolder(d.file_path) === tab)
                     .map((d) => (
-                      <p key={d.draft_id || d.proposal_id} className="rounded-[8px] bg-[var(--warm)] px-2.5 py-1.5 text-[11.5px] text-[var(--warning)]">
+                      <p key={d.draft_id || d.proposal_id} className="rounded-lg bg-[var(--warm)] px-2.5 py-1.5 text-[12px] text-[var(--warning)]">
                         待审草稿 · {d.file_path} · {d.status} · 未提交
                       </p>
                     ))}
               </div>
-              <div
-                ref={content}
-                tabIndex={-1}
-                data-testid="zone-c-detail-pane"
-                className={
-                  'min-w-0 space-y-3 pb-10 focus:outline-none [&:focus-visible]:outline-none ' + (!detail ? 'max-[720px]:hidden' : '')
-                }
-              >
+            } detail={
+              <Panel ref={content} tabIndex={-1} data-testid="zone-c-detail-pane" className="space-y-3">
                 {detail && backButton}
+                {detail && !repository && view.commit && (
+                  <Notice>列表按提交 {view.commit} 筛选，详情始终读取当前文件。</Notice>
+                )}
                 {!detail ? (
-                  <p className="py-8 text-center text-[var(--muted)]">选择文件查看内容</p>
+                  <EmptyState title={repository ? '选择实体查看条目' : '选择文件查看内容'} />
                 ) : loading ? (
                   <p>正在加载文件内容…</p>
                 ) : (
@@ -722,11 +637,11 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                     />
                   )
                 )}
-              </div>
-            </div>
+              </Panel>
+            } />
           </>
         )}
-      </div>
+      </WorkbenchTabs>
       {scenarioEdit && file && !archived && !denied && (
         <ScenarioEditor
           {...common}

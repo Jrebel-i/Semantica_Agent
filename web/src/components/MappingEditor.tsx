@@ -1,3 +1,6 @@
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
+import { Button } from './ui/Button';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import {
@@ -7,8 +10,7 @@ import {
 import { useUnsavedChanges } from './UnsavedChanges';
 import { AccessibleModal } from './AccessibleModal';
 
-const input = 'mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-2';
-const primary = 'rounded-lg bg-[var(--primary)] px-4 py-2 font-medium text-white disabled:opacity-50';
+const input = 'wb-field mt-1 min-h-[36px] min-w-0';
 
 export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
   ledger: MappingLedger;
@@ -175,10 +177,10 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
             <h3 className="font-semibold">影响范围 · {preview.impact_refs.length}</h3>
             <p>{preview.impact_refs.map(ref => items.find(i => i.ref === ref)?.name ?? ref).join('、') || '无下游引用'}</p>
             <h3 className="font-medium">{preview.file_path}</h3>
-            <pre className="max-h-60 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-xs">{preview.yaml_content}</pre>
+            <pre tabIndex={0} className="max-h-60 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-xs">{preview.yaml_content}</pre>
           </section>
         )}
-        {conflict && <section className="space-y-2 rounded-lg bg-[var(--rail)] p-3">
+        {conflict && <Panel variant="subtle" className="space-y-2">
           <h3 className="font-semibold">核对台账差异 · {dataset}.{field}</h3>
           <p>编辑基准 · {batch_id} · {commit_sha} · {source?.table_ref}.{source?.column}</p>
           <p>最新基准 · {conflict.batch_id} · {conflict.commit_sha} · {refreshed ? `${refreshed.table_ref}.${refreshed.column}` : '原字段已移除'}</p>
@@ -186,22 +188,22 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
           {remap && refreshed && !refreshed.columns?.includes(column) && <p>目标列已不可用，采用后请重新选择。</p>}
           {!remap && conflict.items.filter(i=>i.kind==='binding' && i.dataset===dataset && i.payload?.concept_ref===concept).map(i=>
             <p key={i.ref}>最新绑定 · {i.ref} · {String(i.payload?.role_alias ?? 'default')} · {String(i.payload?.filter_predicate ?? '')}</p>)}
-          <button className={primary} disabled={remap && !refreshed} onClick={()=>{
+          <Button variant="primary" disabled={remap && !refreshed} onClick={()=>{
             setBase(conflict);
             setConflict(undefined);
             setError('');
-          }}>确认采用最新基准</button>
-        </section>}
+          }}>确认采用最新基准</Button>
+        </Panel>}
         {!conflict && !remap && (missingConcept || (field && !source)) && <p role="alert">原概念或字段已移除，请重新选择。</p>}
-        {error && <p role="alert" className="text-red-700 dark:text-red-300">{error}</p>}
+        {error && <Notice tone="danger">{error}</Notice>}
         {saved && <p role="status" data-testid="mapping-saved">已保存待审草稿 · {saved.proposal_id}，尚未提交或发布。</p>}
-        <div className="flex justify-end gap-3">
-          <button disabled={busy} onClick={close}>关闭</button>
+        <div className="flex flex-wrap justify-end gap-3">
+          <Button disabled={busy} onClick={close}>关闭</Button>
           {!saved && (
-            <button className={primary} data-testid={preview ? 'mapping-save' : 'mapping-preview'}
+            <Button variant="primary" data-testid={preview ? 'mapping-save' : 'mapping-preview'}
               disabled={!complete || busy || !!conflict} onClick={() => void submit()}>
               {busy ? '处理中…' : preview ? '保存待审草稿' : '预览 YAML'}
-            </button>
+            </Button>
           )}
         </div>
       </div>
