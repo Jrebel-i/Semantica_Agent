@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/httpFixtures';
 import { SystemEventsPanel } from './SystemEventsPanel';
@@ -14,7 +14,20 @@ describe.each([
   const row = (id: string, project_id = 'air') => name === 'event'
     ? { project_id, id, title: id, category: 'note', severity: 'info', detail: '说明' }
     : { project_id, job_id: id, kind: 'system.noop', state: 'succeeded', dedupe_key: 'dedupe' };
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  it('shows the full identifier in detail and copies it without truncation', async () => {
+    const id = '12345678-1234-4321-9876-123456789abc';
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([row(id)])).mockResolvedValueOnce(ok(row(id))));
+    render(<Panel projectId="air" />);
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(id) }));
+    expect(await screen.findByTestId(name + '-detail-card')).toHaveTextContent(id);
+    fireEvent.click(screen.getByRole('button', { name: name === 'job' ? '复制任务编号' : '复制事件编号' }));
+    expect(await screen.findByText('已复制')).toBeVisible();
+    expect(writeText).toHaveBeenCalledWith(id);
+  });
 
   it('checks every project and identifier match, including a failed read followed by retry', async () => {
     for (let mismatch = 0; mismatch < 4; mismatch++) {

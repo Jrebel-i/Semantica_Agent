@@ -1,13 +1,12 @@
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  Eye,
-  Plus,
-  ShieldCheck,
-  Sliders,
-  Sparkles,
-} from 'lucide-react';
+import { Plus, ShieldCheck, Sliders, Activity } from 'lucide-react';
+import { SystemIdentifier } from './SystemIdentifier';
+import { ActionBanner } from './RequestStateView';
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { TableContainer } from './ui/TableContainer';
+import { StatusBadge, type StatusBadgeProps } from './ui/StatusBadge';
 import { FormActions, FormError, SelectField, TextField } from './ui/FormControls';
 import { modelLabel, operationFailure } from './operationLabels';
 import { useDraftDismissal } from './useDraftDismissal';
@@ -34,28 +33,29 @@ interface AgentRunnersModelsSectionProps {
   savingConfig:boolean;
   onRunnerSaved: (runner: AgentRunnerItem) => void;
   onCapabilityUpdated: (snapshot: ModelCapabilityItem) => void;
-  onBanner: (banner: { kind: 'ok' | 'error'; text: string } | null) => void;
   deny: (response: AccessResult) => boolean;
 }
 
-const READINESS_META: Record<string, { label: string; cls: string }> = {
-  pending_verification: { label: '待验证', cls: 'bg-[var(--rail)] text-[var(--muted)]' },
-  unverified: { label: '未验证', cls: 'bg-[var(--rail)] text-[var(--muted)]' },
-  ready: { label: '已就绪', cls: 'bg-[var(--tint)] text-[var(--accent)]' },
-  failed: { label: '验证失败', cls: 'bg-red-500/15 text-red-800 dark:text-red-200' },
-  unknown: { label: '未知', cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200' },
+type Feedback = { kind: 'ok' | 'error'; text: string } | null;
+type BadgeMap = Record<string, { label: string; tone: StatusBadgeProps['tone'] }>;
+const READINESS_META: BadgeMap = {
+  pending_verification: { label: '待验证', tone: 'neutral' },
+  unverified: { label: '未验证', tone: 'neutral' },
+  ready: { label: '已就绪', tone: 'green' },
+  failed: { label: '验证失败', tone: 'danger' },
+  unknown: { label: '未知', tone: 'amber' },
 };
 
-const VISION_BADGE: Record<string, { label: string; cls: string }> = {
-  supported: { label: '视觉：支持图片', cls: 'bg-[var(--tint)] text-[var(--accent)]' },
-  unsupported: { label: '视觉：纯文本', cls: 'bg-[var(--rail)] text-[var(--muted)]' },
-  unknown: { label: '视觉：未知', cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200' },
+const VISION_BADGE: BadgeMap = {
+  supported: { label: '视觉：支持图片', tone: 'green' },
+  unsupported: { label: '视觉：纯文本', tone: 'neutral' },
+  unknown: { label: '视觉：未知', tone: 'amber' },
 };
 
-const THINKING_BADGE: Record<string, { label: string; cls: string }> = {
-  supported: { label: '思考：支持', cls: 'bg-[var(--tint)] text-[var(--accent)]' },
-  unsupported: { label: '思考：仅标准推理', cls: 'bg-[var(--rail)] text-[var(--muted)]' },
-  unknown: { label: '思考：未知', cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200' },
+const THINKING_BADGE: BadgeMap = {
+  supported: { label: '思考：支持', tone: 'green' },
+  unsupported: { label: '思考：仅标准推理', tone: 'neutral' },
+  unknown: { label: '思考：未知', tone: 'amber' },
 };
 
 const protocols:Record<ProtocolFamily,string>={pi_rpc:'Pi RPC',anthropic_claude:'Claude Code 协议',openai_codex:'Codex 协议'};
@@ -81,7 +81,6 @@ export function AgentRunnersModelsSection({
   savingConfig,
   onRunnerSaved,
   onCapabilityUpdated,
-  onBanner,
   deny,
 }: AgentRunnersModelsSectionProps) {
   // Register modal state
@@ -122,6 +121,8 @@ export function AgentRunnersModelsSection({
   const exit=useDraftDismissal(dirty && !!(registerOpen || editingRunner || verifyingRunner),savingRegister || savingEdit || runningVerify,()=>{
     setRegisterOpen(false);setEditingRunner(null);setVerifyingRunner(null);setDirty(false);
   });
+  const [runnerBanner, onBanner] = useState<Feedback>(null);
+  const [probeBanner, setProbeBanner] = useState<Feedback>(null);
   const [probingModels, setProbingModels] = useState<string[]>([]);
   const probeSeqByModelRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
@@ -135,6 +136,7 @@ export function AgentRunnersModelsSection({
 
   useEffect(()=>{
     setProbingModels([]);
+    setProbeBanner(null);
     setQuickSelection(null);
   },[platformConfigVersion,gateway]);
 
@@ -286,14 +288,14 @@ export function AgentRunnersModelsSection({
     const epoch=configGeneration.current;
     const targetModel = selectedModelId.trim();
     if (!targetModel) {
-      onBanner({ kind: 'error', text: '请输入要探测的模型标识。' });
+      setProbeBanner({ kind: 'error', text: '请输入要探测的模型标识。' });
       return;
     }
 
     const nextSeq = (probeSeqByModelRef.current.get(targetModel) ?? 0) + 1;
     probeSeqByModelRef.current.set(targetModel, nextSeq);
     setProbingModels((prev) => (prev.includes(targetModel) ? prev : [...prev, targetModel]));
-    onBanner(null);
+    setProbeBanner(null);
 
     const res = await probeModelCapability(targetModel, {
       explicit_authorized: explicitAuthorized,
@@ -305,9 +307,9 @@ export function AgentRunnersModelsSection({
     setProbingModels(prev=>prev.filter(item=>item!==targetModel));
     if(epoch!==configGeneration.current) return;
     if (!res.ok || !res.data) {
-      onBanner({
+      setProbeBanner({
         kind: 'error',
-        text: operationFailure(res),
+        text: `${modelLabel(targetModel)} · ${operationFailure(res)}`,
       });
       return;
     }
@@ -315,7 +317,7 @@ export function AgentRunnersModelsSection({
     const snapshot=res.data.snapshot;
     if (res.data.stale_ignored || (snapshot && (snapshot.model_id!==targetModel ||
         snapshot.gateway_config_version!==platformConfigVersion || snapshot.gateway_base_url!==gateway))) {
-      onBanner({
+      setProbeBanner({
         kind: 'error',
         text: `模型 ${modelLabel(targetModel)} 的迟到探测结果未覆盖新配置（已丢弃过期写入）。`,
       });
@@ -330,7 +332,7 @@ export function AgentRunnersModelsSection({
     const visionLabel = VISION_BADGE[res.data.vision_status]?.label ?? res.data.vision_status;
     const thinkingLabel =
       THINKING_BADGE[res.data.thinking_status]?.label ?? res.data.thinking_status;
-    onBanner({
+    setProbeBanner({
       kind: res.data.probe_status === 'ok' ? 'ok' : 'error',
       text: `模型 ${modelLabel(targetModel)} 探测完成：${visionLabel}，${thinkingLabel}（测量时间：${res.data.measured_at_utc}）。${diagnostic}`,
     });
@@ -340,24 +342,13 @@ export function AgentRunnersModelsSection({
     <div className="space-y-6">
       {/* 1. Agent Runners Registry & Startup/Handshake Readiness */}
       {exit.confirmation}
-      <section data-testid="agent-runners-section" className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Cpu className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[16px] font-semibold">Agent 运行器注册与就绪状态</h2>
-          </div>
-          <button
-            type="button"
-            data-testid="btn-open-register-runner"
-            onClick={openRegisterModal}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>注册自定义运行器</span>
-          </button>
-        </div>
-
-        <div className="space-y-3">
+      <Panel id="platform-runners" tabIndex={-1} data-testid="agent-runners-section" className="scroll-mt-4 space-y-3"
+        title="Agent 运行器注册与就绪状态" description="核对生效版本与候选版本。候选验证失败时，原有可用版本继续提供服务。"
+        actions={<Button variant="primary" data-testid="btn-open-register-runner" onClick={openRegisterModal}
+          leadingIcon={<Plus size={16} />}>注册自定义运行器</Button>}>
+        <ActionBanner banner={runnerBanner} testId="runner-banner" icon />
+        {!runners.length && <EmptyState title="暂无已注册运行器" />}
+        <div className="divide-y divide-[var(--line)]">
           {runners.map((runner) => {
             const readyMeta = READINESS_META[runner.readiness_status] ?? READINESS_META.unverified;
             const defaultModels = runner.default_models ?? [];
@@ -365,54 +356,25 @@ export function AgentRunnersModelsSection({
               <article
                 key={runner.agent_id}
                 data-testid={`runner-card-${runner.agent_id}`}
-                className="min-w-0 space-y-2.5 [overflow-wrap:anywhere] rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+                className="min-w-0 space-y-2 py-4 [overflow-wrap:anywhere]"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[14px] font-semibold">{runner.display_name}</span>
-                    <span className="rounded-md bg-[var(--rail)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)]">
-                      {protocols[runner.protocol_family]}
-                    </span>
-                    <span className="rounded-md bg-[var(--rail)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
-                      {runner.builtin ? '内置' : '自定义'}
-                    </span>
-                    <span
-                      data-testid={`runner-readiness-${runner.agent_id}`}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${readyMeta.cls}`}
-                    >
-                      {readyMeta.label}
-                    </span>
-                    <span
-                      data-testid={`runner-selectable-${runner.agent_id}`}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                        runner.selectable
-                          ? 'bg-[var(--tint)] text-[var(--accent)]'
-                          : 'bg-[var(--rail)] text-[var(--muted)]'
-                      }`}
-                    >
+                    <StatusBadge tone="neutral">{protocols[runner.protocol_family]}</StatusBadge>
+                    <StatusBadge tone="neutral">{runner.builtin ? '内置' : '自定义'}</StatusBadge>
+                    <StatusBadge dot tone={readyMeta.tone} data-testid={`runner-readiness-${runner.agent_id}`}>{readyMeta.label}</StatusBadge>
+                    <StatusBadge tone={runner.selectable ? 'green' : runner.enabled ? 'amber' : 'neutral'}
+                      data-testid={`runner-selectable-${runner.agent_id}`}>
                       {runner.selectable ? '可选' : runner.enabled ? '未就绪不可选' : '已禁用'}
-                    </span>
+                    </StatusBadge>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid={`btn-open-verify-${runner.agent_id}`}
-                      onClick={() => openVerifyModal(runner)}
-                      className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
-                    >
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>验证启动与握手</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`btn-edit-runner-${runner.agent_id}`}
-                      onClick={() => openEditModal(runner)}
-                      className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1 text-[12px] font-medium hover:bg-[var(--hover)]"
-                    >
-                      <Sliders className="h-3.5 w-3.5" />
-                      <span>配置与升级</span>
-                    </button>
+                    <Button size="sm" data-testid={`btn-open-verify-${runner.agent_id}`} onClick={() => openVerifyModal(runner)}
+                      leadingIcon={<ShieldCheck size={16} />}>验证启动与握手</Button>
+                    <Button variant="ghost" size="sm" data-testid={`btn-edit-runner-${runner.agent_id}`} onClick={() => openEditModal(runner)}
+                      leadingIcon={<Sliders size={16} />}>配置与升级</Button>
                   </div>
                 </div>
 
@@ -448,15 +410,17 @@ export function AgentRunnersModelsSection({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
-                  <span className="break-all">
-                    生效镜像摘要：
-                    <span className="font-mono text-[var(--ink)]">
-                      {runner.active_image_digest ?? '尚未通过验证'}
-                    </span>
-                  </span>
-                  {runner.candidate_image_digest && runner.candidate_image_digest !== runner.active_image_digest && (
-                    <span className="break-all">候选镜像摘要：<code>{runner.candidate_image_digest}</code></span>
-                  )}
+                  <details>
+                    <summary className="cursor-pointer py-2 text-[var(--accent)]">运行器编号与镜像摘要</summary>
+                    <dl className="grid gap-2 text-[var(--ink)]">
+                      <SystemIdentifier label="运行器编号" value={runner.agent_id} />
+                      {runner.active_image_digest
+                        ? <SystemIdentifier key={runner.active_image_digest} label="生效镜像摘要" value={runner.active_image_digest} />
+                        : <div><dt>生效镜像摘要</dt><dd>尚未通过验证</dd></div>}
+                      {runner.candidate_image_digest && runner.candidate_image_digest !== runner.active_image_digest &&
+                        <SystemIdentifier key={runner.candidate_image_digest} label="候选镜像摘要" value={runner.candidate_image_digest} />}
+                    </dl>
+                  </details>
                   <span>
                     协议能力：
                     <span className="text-[var(--ink)]">
@@ -483,58 +447,27 @@ export function AgentRunnersModelsSection({
                 </div>
 
                 {runner.last_diagnostic && (
-                  <div
-                    data-testid={`runner-diagnostic-${runner.agent_id}`}
-                    className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-[12px] ${
-                      runner.candidate_status === 'ready' && runner.readiness_status === 'ready'
-                        ? 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                        : 'border-red-500/25 bg-[var(--rose)] text-red-900 dark:text-red-200'
-                    }`}
-                  >
-                    {runner.candidate_status === 'ready' ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <span className="break-words">{'未通过验证，请核对版本与握手协议。'}</span>
-                  </div>
+                  <Notice data-testid={`runner-diagnostic-${runner.agent_id}`}
+                    tone={runner.candidate_status === 'ready' && runner.readiness_status === 'ready' ? 'info' : 'warning'}>
+                    {runner.candidate_status === 'ready' && runner.readiness_status === 'ready'
+                      ? '验证已通过，详细诊断请在运行事件中核对。' : '未通过验证，请核对版本与握手协议。'}
+                  </Notice>
                 )}
               </article>
             );
           })}
         </div>
-      </section>
+      </Panel>
 
-      {/* 2. LiteLLM Model Capability Probe */}
-      <section
-        data-testid="model-capabilities-section"
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[16px] font-semibold">LiteLLM 模型视觉与思考能力实测探测</h2>
-          </div>
-          <span className="text-[12px] text-[var(--muted)]">
-            使用管理员个人 LiteLLM SK 与固定无敏感测试样例；不修改个人模型选择
-          </span>
-        </div>
+      <Panel id="platform-probes" tabIndex={-1} data-testid="model-capabilities-section" className="scroll-mt-4 space-y-4"
+        title="LiteLLM 模型视觉与思考能力探测" description="使用管理员个人 LiteLLM SK 与固定无敏感测试样例，不修改个人模型选择。">
 
         <form onSubmit={(e) => void handleProbeModel(e)} className="space-y-3">
           <div className="flex flex-wrap items-end gap-3">
             <div className="min-w-[220px] flex-1">
-              <label htmlFor="probe-model-id" className="block text-[12px] font-medium">
-                目标模型标识
-              </label>
-              <input
-                id="probe-model-id"
-                data-testid="input-probe-model-id"
-                type="text"
-                value={probeInput}
-                onChange={e=>{setQuickSelection(null);setProbeInput(e.target.value);}}
-                placeholder={quickSelection?'使用已选模型，输入可替换':'输入模型标识'}
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-              />
+              <TextField id="probe-model-id" data-testid="input-probe-model-id" label="目标模型标识" mono size="medium"
+                value={probeInput} onValue={value=>{setQuickSelection(null);setProbeInput(value);}}
+                placeholder={quickSelection?'使用已选模型，输入可替换':'输入模型标识'} />
             </div>
 
             <label className="inline-flex items-center gap-2 pb-1.5 text-[12px]">
@@ -547,113 +480,61 @@ export function AgentRunnersModelsSection({
               <span>管理员显式授权探测</span>
             </label>
 
-            <button
-              type="submit"
-              data-testid="btn-probe-model"
-              disabled={savingConfig || !explicitAuthorized || !selectedModelId.trim() || probingModels.includes(selectedModelId.trim())}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
-            >
+            <Button type="submit" data-testid="btn-probe-model" loading={probingModels.includes(selectedModelId.trim())}
+              disabled={savingConfig || !explicitAuthorized || !selectedModelId.trim()} leadingIcon={<Activity size={16} />}>
               {probingModels.includes(selectedModelId.trim()) ? '探测中…' : '立即探测能力'}
-            </button>
+            </Button>
           </div>
 
           {quickModels.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 text-[13px]">
               <span className="text-[var(--muted)]">快速选择：</span>
               {quickModels.map((mid) => (
-                <button
+                <Button size="sm" variant="ghost"
                   key={mid}
-                  type="button"
                   data-testid={`chip-probe-model-${modelLabel(mid)}`}
                   aria-pressed={selectedModelId===mid}
                   onClick={()=>{
                     setQuickSelection(mid);
                     setProbeInput(modelLabel(mid)===mid ? mid : '');
                   }}
-                  className={`rounded-full border px-2.5 py-0.5 font-mono ${
-                    selectedModelId === mid
-                      ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                      : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)] hover:bg-[var(--hover)]'
-                  }`}
+                  className="max-w-full font-mono aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
                 >
-                  {modelLabel(mid)}
-                </button>
+                  <span className="truncate">{modelLabel(mid)}</span>
+                </Button>
               ))}
             </div>
           )}
         </form>
 
-        <div className="space-y-2.5">
-          {capabilities.length === 0 ? (
-            <p className="text-[12px] text-[var(--muted)]">
-              暂无已保存的模型能力探测记录；点击“立即探测能力”记录真实测量时间与支持能力。
-            </p>
-          ) : (
-            capabilities.map((cap) => {
+        <ActionBanner banner={probeBanner} testId="model-probe-banner" icon />
+        {capabilities.length === 0 ? <EmptyState title="暂无已保存的模型能力探测记录" description="授权后点击立即探测能力，查看实测结果。" /> :
+          <TableContainer stickyHeader aria-label="模型实测能力" className="max-h-[420px]">
+            <table className="min-w-[760px]">
+              <thead><tr>{['模型','视觉','思考','配置版本','实测时间','延迟'].map(label=><th key={label} scope="col">{label}</th>)}</tr></thead>
+              <tbody>{capabilities.map((cap) => {
               const vBadge = VISION_BADGE[cap.vision_status] ?? VISION_BADGE.unknown;
               const tBadge = THINKING_BADGE[cap.thinking_status] ?? THINKING_BADGE.unknown;
               const levels = cap.thinking_levels ?? [];
               return (
-                <article
-                  key={cap.snapshot_id}
-                  data-testid={`capability-card-${modelLabel(cap.model_id)}`}
-                  className="space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[13px] font-semibold">{modelLabel(cap.model_id)}</span>
-                      <span
-                        data-testid={`cap-vision-${modelLabel(cap.model_id)}`}
-                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${vBadge.cls}`}
-                      >
-                        <Eye className="h-3 w-3" />
-                        <span>{vBadge.label}</span>
-                      </span>
-                      <span
-                        data-testid={`cap-thinking-${modelLabel(cap.model_id)}`}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${tBadge.cls}`}
-                      >
-                        {tBadge.label}
-                        {levels.length > 0 ? ` (${levels.join('/')})` : ''}
-                      </span>
-                      {cap.snapshot_stale && (
-                        <span
-                          data-testid={`cap-stale-${modelLabel(cap.model_id)}`}
-                          className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:text-amber-200"
-                        >
-                          过期快照，请重新探测
-                        </span>
-                      )}
-                    </div>
-                    <span className="font-mono text-[11px] text-[var(--muted)]">
-                      cfg v{cap.gateway_config_version}
-                    </span>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--muted)]">
-                    <span data-testid={`cap-probed-at-${modelLabel(cap.model_id)}`}>
-                      实测时间：{cap.probed_at_utc}
-                    </span>
-                    <span>
-                      延迟：{cap.latency_ms !== null && cap.latency_ms !== undefined ? `${cap.latency_ms} ms` : '-'}
-                    </span>
-
-                  </div>
-
-                  {cap.diagnostic && (
-                    <div
-                      data-testid={`cap-diagnostic-${modelLabel(cap.model_id)}`}
-                      className="break-words text-[11px] text-red-800 dark:text-red-200"
-                    >
-                      探测异常，请核对网关配置与模型授权。
-                    </div>
-                  )}
-                </article>
+                <tr key={cap.snapshot_id} data-testid={`capability-card-${modelLabel(cap.model_id)}`}>
+                  <th scope="row"><code>{modelLabel(cap.model_id)}</code>
+                    {cap.snapshot_stale && <StatusBadge tone="amber" data-testid={`cap-stale-${modelLabel(cap.model_id)}`}>过期快照，请重新探测</StatusBadge>}
+                    {cap.diagnostic && <Notice tone="warning" data-testid={`cap-diagnostic-${modelLabel(cap.model_id)}`}>探测异常，请核对网关配置与模型授权。</Notice>}
+                  </th>
+                  <td><StatusBadge tone={vBadge.tone} data-testid={`cap-vision-${modelLabel(cap.model_id)}`}>{vBadge.label}</StatusBadge></td>
+                  <td><StatusBadge tone={tBadge.tone} data-testid={`cap-thinking-${modelLabel(cap.model_id)}`}>
+                    {tBadge.label}{levels.length > 0 ? ` (${levels.join('/')})` : ''}
+                  </StatusBadge></td>
+                  <td className="font-mono">cfg v{cap.gateway_config_version}</td>
+                  <td data-testid={`cap-probed-at-${modelLabel(cap.model_id)}`}>{cap.probed_at_utc}</td>
+                  <td className="tabular-nums">{cap.latency_ms != null ? `${cap.latency_ms} ms` : '—'}</td>
+                </tr>
               );
-            })
-          )}
-        </div>
-      </section>
+            })}</tbody>
+            </table>
+          </TableContainer>}
+      </Panel>
 
       {/* Register Custom Runner Modal */}
       <AccessibleModal
@@ -738,20 +619,11 @@ export function AgentRunnersModelsSection({
           />
           <div>
             <p className="text-xs text-[var(--muted)]">当前 · {editingRunner?.default_models?.map(modelLabel).join('、') || '未设置'}{' '}
-              <button type="button" disabled={savingEdit} onClick={()=>{setDirty(true);setEditModelsCsv('');}}>清空模型列表</button>
+              <Button size="sm" variant="ghost" disabled={savingEdit} onClick={()=>{setDirty(true);setEditModelsCsv('');}}>清空模型列表</Button>
             </p>
-            <label htmlFor="edit-runner-models" className="block text-[12px] font-medium">
-              默认模型列表（逗号分隔）
-            </label>
-            <input
-              id="edit-runner-models"
-              data-testid="input-edit-runner-models"
-              type="text"
-              value={editModelsCsv ?? ''}
-              placeholder={editModelsCsv===null?'保留当前列表，输入后整体替换':'将替换当前列表'}
-              onChange={(e) => setEditModelsCsv(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
+            <TextField id="edit-runner-models" label="默认模型列表（逗号分隔）" mono data-testid="input-edit-runner-models"
+              value={editModelsCsv ?? ''} onValue={setEditModelsCsv}
+              placeholder={editModelsCsv===null?'保留当前列表，输入后整体替换':'将替换当前列表'} />
           </div>
           <label className="inline-flex items-center gap-2 text-[12px]">
             <input

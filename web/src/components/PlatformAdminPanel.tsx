@@ -1,13 +1,15 @@
-import { FormActions, FormError, SelectField, TextField } from './ui/FormControls';
+import { FormActions, FormError, SelectField, TextField, TextareaField } from './ui/FormControls';
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { PageHeader } from './ui/PageHeader';
+import { StatusBadge, type StatusBadgeProps } from './ui/StatusBadge';
+import { Notice } from './ui/Notice';
+import { Toolbar } from './ui/Toolbar';
 import { PlatformModelBudgets } from './PlatformModelBudgets';
 import {
   Activity,
-  AlertTriangle,
   CheckCircle2,
-  KeyRound,
-  Lock,
   RefreshCw,
-  Server,
   Sliders,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
@@ -46,27 +48,12 @@ interface PlatformAdminPanelProps {
   onPasswordChanged?: () => Promise<void> | void;
 }
 
-const INFRA_STATUS_META: Record<string, { label: string; cls: string }> = {
-  unconfigured: {
-    label: '未配置',
-    cls: 'bg-[var(--rail)] text-[var(--muted)]',
-  },
-  healthy: {
-    label: '可用',
-    cls: 'bg-[var(--tint)] text-[var(--accent)]',
-  },
-  degraded: {
-    label: '降级',
-    cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200',
-  },
-  unhealthy: {
-    label: '异常',
-    cls: 'bg-red-500/15 text-red-800 dark:text-red-200',
-  },
-  unknown: {
-    label: '未知',
-    cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200',
-  },
+const INFRA_STATUS_META: Record<string, { label: string; tone: StatusBadgeProps['tone'] }> = {
+  unconfigured: { label: '未配置', tone: 'neutral' },
+  healthy: { label: '可用', tone: 'green' },
+  degraded: { label: '降级', tone: 'amber' },
+  unhealthy: { label: '异常', tone: 'danger' },
+  unknown: { label: '未知', tone: 'amber' },
 };
 
 export function PlatformAdminPanel(props: PlatformAdminPanelProps) {
@@ -180,6 +167,9 @@ function PlatformConfiguration({
   }, [loadAll]);
 
   const [refreshingInfra,setRefreshingInfra]=useState(false);
+  const [passwordBanner, setPasswordBanner] = useState<typeof banner>(null);
+  const [infraBanner, setInfraBanner] = useState<typeof banner>(null);
+  const [probeBanner, setProbeBanner] = useState<typeof banner>(null);
   const refreshInfra = async () => {
     if (refreshingInfra || savingInfra || probingServiceId) return;
     const {signal}=guardRef.current.next();
@@ -187,7 +177,9 @@ function PlatformConfiguration({
     const res=await fetchInfraServices(signal);
     if(signal.aborted || deny(res)) return;
     setRefreshingInfra(false);
-    if(!res.ok || !res.data) return setBanner({kind:'error',text:operationFailure(res)});
+    if(!res.ok || !res.data) return setInfraBanner({kind:'error',text:operationFailure(res)});
+    setInfraBanner({kind:'ok',text:'已刷新服务状态，未发起新探测。'});
+    setProbeBanner(null);
     setProjects(res.data.search_backends ?? []);
     setInfraServices(res.data.items ?? []);
   };
@@ -196,29 +188,29 @@ function PlatformConfiguration({
     event.preventDefault();
     if (session.user.auth_method !== 'password' || savingPassword) return;
     if (!oldPassword || !newPassword) {
-      setBanner({ kind: 'error', text: '请输入当前密码与新密码。' });
+      setPasswordBanner({ kind: 'error', text: '请输入当前密码与新密码。' });
       return;
     }
     if (newPassword !== confirmPassword) {
-      setBanner({ kind: 'error', text: '两次输入的新密码不一致。' });
+      setPasswordBanner({ kind: 'error', text: '两次输入的新密码不一致。' });
       return;
     }
     setSavingPassword(true);
-    setBanner(null);
+    setPasswordBanner(null);
     const res = await changeAdminPassword({
       old_password: oldPassword,
       new_password: newPassword,
     });
     setSavingPassword(false);
-    if (deny(res)) return;
-    if (!res.ok || !res.data) {
-      setBanner({kind:'error',text:operationFailure(res)});
-      return;
-    }
     setOldPassword('');
     setNewPassword('');
     setConfirmPassword('');
-    setBanner({
+    if (deny(res)) return;
+    if (!res.ok || !res.data) {
+      setPasswordBanner({kind:'error',text:operationFailure(res)});
+      return;
+    }
+    setPasswordBanner({
       kind: 'ok',
       text: `管理员密码已修改，已撤销 ${res.data.revoked_sessions_count} 个旧登录态，即将返回登录页…`,
     });
@@ -262,8 +254,9 @@ function PlatformConfiguration({
     });
     if (deny(res) || epoch!==configGeneration.current) return;
     setSavingPlatformSk(false);
+    setPlatformApiKey('');
     if (!res.ok || !res.data) {
-      setBanner({kind:'error',text:operationFailure(res)});
+      setBanner({kind:'error',text:(res.httpStatus === 409 ? '配置版本已变化，请重新加载后核对。' : '') + operationFailure(res)});
       return;
     }
     const cfg=res.data;
@@ -297,7 +290,7 @@ function PlatformConfiguration({
 
   const handleSaveInfraService = async (event: FormEvent) => {
     event.preventDefault();
-    if (!editingService) return;
+    if (!editingService || savingInfra) return;
     let parsedParams: Record<string, unknown> = {};
     try {
       const raw = JSON.parse(editParamsJson);
@@ -326,16 +319,18 @@ function PlatformConfiguration({
       expected_version: editingService.version,
     });
     setSavingInfra(false);
-
+    setEditAccessSecret('');
     if (deny(res)) return;
     if (!res.ok || !res.data || res.data.service_id!==editingService.service_id) {
-      setEditError(operationFailure(res));
+      setEditError((res.httpStatus === 409 ? '配置版本已变化，请刷新服务状态后重新编辑。' : '') + operationFailure(res));
       return;
     }
 
     const updated = res.data;
     setEditingService(null);
-    setEditAccessSecret('');
+    setEditEndpoint('');
+    setEditParamsJson('{}');
+    setProbeBanner(null);
     if (updated.service_id === 'embedding') {
       const refreshed = await fetchInfraServices();
       if (deny(refreshed)) return;
@@ -344,7 +339,7 @@ function PlatformConfiguration({
     setInfraServices((prev) =>
       prev.map((item) => (item.service_id === updated.service_id && item.version <= updated.version ? updated : item)),
     );
-    setBanner({
+    setInfraBanner({
       kind: 'ok',
       text: `${updated.display_name} 已通过候选连通验证并保存（v${updated.version}）。`,
     });
@@ -352,20 +347,20 @@ function PlatformConfiguration({
 
   const handleProbeInfra = async (svc: InfraServiceItem) => {
     setProbingServiceId(svc.service_id);
-    setBanner(null);
+    setProbeBanner(null);
     const res = await runInfraServiceHealthcheck(svc.service_id);
     setProbingServiceId(null);
     if (deny(res)) return;
     if (!res.ok || !res.data || res.data.service_id!==svc.service_id) {
-      setBanner({kind:'error',text:operationFailure(res)});
+      setProbeBanner({kind:'error',text:`${svc.display_name} 探测失败。` + operationFailure(res)});
       return;
     }
     const updated = res.data;
     setInfraServices((prev) =>
       prev.map((item) => (item.service_id === updated.service_id && item.version <= updated.version ? updated : item)),
     );
-    setBanner({
-      kind: updated.health_status === 'healthy' || updated.health_status === 'unconfigured' ? 'ok' : 'error',
+    setProbeBanner({
+      kind: updated.health_status === 'healthy' ? 'ok' : 'error',
       text: `${updated.display_name} 探测完成：状态 ${INFRA_STATUS_META[updated.health_status]?.label ?? '未知'}${updated.last_latency_ms !== null && updated.last_latency_ms !== undefined ? `（${updated.last_latency_ms}ms）` : ''}。${res.requestId ? ' request_id: '+res.requestId : ''}`,
     });
   };
@@ -384,40 +379,23 @@ function PlatformConfiguration({
   return (
     <div data-testid="platform-admin-panel" className="space-y-6 [overflow-wrap:anywhere] [&_select]:max-w-full [&_div]:min-w-0">
       {infraExit.confirmation}
-      <p className="text-sm text-[var(--muted)]">平台默认模型和预算适用于所有项目的后台任务。个人问数与评测使用个人设置中的模型和凭据。</p>
-      <ActionBanner banner={banner} testId="platform-admin-banner" />
-
-      {/* 1. Platform SK & Default Background Models */}
-      <form
-        data-testid="platform-sk-section"
-        onSubmit={(e) => void handleSavePlatformSk(e)}
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[16px] font-semibold">后台模型与 Platform SK 配置</h2>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-[12px]">
-            <span
-              data-testid="platform-sk-bound-badge"
-              className={`rounded-full px-2.5 py-0.5 font-medium ${
-                platformConfig?.bound
-                  ? 'bg-[var(--tint)] text-[var(--accent)]'
-                  : 'bg-[var(--rail)] text-[var(--muted)]'
-              }`}
-            >
-              {platformConfig?.bound
-                ? '已绑定'
-                : '未绑定 Platform SK'}
-            </span>
-            <span className="font-mono text-[var(--muted)]">
-              v{platformConfig?.version ?? 1}
-            </span>
-          </div>
-        </div>
-
-        <div className="grid gap-3.5 sm:grid-cols-2">
+      <PageHeader as="h2" compact title="平台与基础设施" badge={<StatusBadge tone="info">全平台</StatusBadge>}
+        subtitle="平台默认模型和预算适用于所有项目的后台任务。个人问数与评测使用个人设置中的模型和凭据。" />
+      <nav aria-label="平台配置快速目录" className="border-b border-[var(--line)] pb-2">
+        <Toolbar>
+          <a className="wb-btn" href="#platform-models">后台模型与预算</a>
+          <a className="wb-btn" href="#platform-runners">Agent 运行器</a>
+          <a className="wb-btn" href="#platform-probes">模型能力探测</a>
+          <a className="wb-btn" href="#platform-infra">基础设施配置</a>
+          {session.user.auth_method === 'password' && <a className="wb-btn" href="#platform-password">管理员密码</a>}
+        </Toolbar>
+      </nav>
+      <Panel id="platform-models" tabIndex={-1} className="scroll-mt-4 space-y-5" title="后台模型与 Platform SK 配置"
+        badge={<StatusBadge dot tone={platformConfig?.bound ? 'green' : 'amber'} data-testid="platform-sk-bound-badge">
+          {platformConfig?.bound ? '已绑定' : '未绑定 Platform SK'}</StatusBadge>}
+        actions={<code>v{platformConfig?.version}</code>}>
+      <form data-testid="platform-sk-section" onSubmit={e => void handleSavePlatformSk(e)} className="space-y-4">
+        <fieldset disabled={savingPlatformSk} className="grid min-w-0 gap-4 sm:grid-cols-2">
           <SelectField
             id="plat-base-url" data-testid="select-platform-gateway" label="批准的网关地址" mono
             value={approvedGateways.indexOf(baseUrl)}
@@ -449,7 +427,7 @@ function PlatformConfiguration({
             disabled={savingPlatformSk} value={distillModel ?? ''} onValue={setDistillModel}
             placeholder={distillModel===null && platformConfig?.default_distill_model ? '保留当前模型' : '留空使用平台默认值'}
           >
-            {platformConfig?.default_distill_model && <p>当前 · {modelLabel(platformConfig.default_distill_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setDistillModel('')}>清除生成模型</button></p>}
+            {platformConfig?.default_distill_model && <p>当前 · {modelLabel(platformConfig.default_distill_model)} <Button variant="ghost" size="sm" onClick={()=>setDistillModel('')}>清除生成模型</Button></p>}
           </TextField>
 
           <TextField
@@ -457,7 +435,7 @@ function PlatformConfiguration({
             disabled={savingPlatformSk} value={verifyModel ?? ''} onValue={setVerifyModel}
             placeholder={verifyModel===null && platformConfig?.default_verify_model ? '保留当前模型' : '留空沿用生成模型'}
           >
-            {platformConfig?.default_verify_model && <p>当前 · {modelLabel(platformConfig.default_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setVerifyModel('')}>清除校验模型</button></p>}
+            {platformConfig?.default_verify_model && <p>当前 · {modelLabel(platformConfig.default_verify_model)} <Button variant="ghost" size="sm" onClick={()=>setVerifyModel('')}>清除校验模型</Button></p>}
           </TextField>
           <TextField
             id="plat-secondary-verify-model" data-testid="input-platform-secondary-verify-model"
@@ -466,18 +444,18 @@ function PlatformConfiguration({
             onValue={setSecondaryVerifyModel}
             placeholder={secondaryVerifyModel === null && platformConfig?.secondary_verify_model ? '保留当前模型' : '留空不启用第二核验模型'}
           >
-            {platformConfig?.secondary_verify_model && <p>当前 · {modelLabel(platformConfig.secondary_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={() => setSecondaryVerifyModel('')}>清除核验模型 2</button></p>}
+            {platformConfig?.secondary_verify_model && <p>当前 · {modelLabel(platformConfig.secondary_verify_model)} <Button variant="ghost" size="sm" onClick={() => setSecondaryVerifyModel('')}>清除核验模型 2</Button></p>}
           </TextField>
-        </div>
-        {platformConfig?.verification_policy && <span className="inline-flex rounded-full bg-[var(--paper)] px-3 py-1 text-xs">
+        </fieldset>
+        {platformConfig?.verification_policy && <Notice>
           语义核验策略：独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 {platformConfig.verification_policy.quorum_required} 票
           {platformConfig.verification_policy.stage1_protocol && `（当前协议：阶段一 ${platformConfig.verification_policy.stage1_protocol} / 阶段二 ${platformConfig.verification_policy.stage2_protocol}）`}
-        </span>}
-
+        </Notice>}
+        {platformSecretAction === 'clear' && <Notice tone="warning">保存后将清除全平台后台任务使用的 Platform SK。</Notice>}
         {platformSecretAction === 'replace' && (
           <TextField
             id="plat-sk-input" data-testid="input-platform-sk" label="新的 Platform SK（提交后 AES-GCM 加密保存）" mono
-            type="password" autoComplete="off" value={platformApiKey} onValue={setPlatformApiKey}
+            type="password" autoComplete="off" disabled={savingPlatformSk} value={platformApiKey} onValue={setPlatformApiKey}
             placeholder="输入新密钥"
           />
         )}
@@ -486,18 +464,14 @@ function PlatformConfiguration({
           <span className="text-[12px] text-[var(--muted)]">
             仅供 A 区双模型与离线蒸馏使用；保持动作（keep）更新模型名不会覆盖密钥。
           </span>
-          <button
-            type="submit"
-            data-testid="btn-save-platform-sk"
-            disabled={savingPlatformSk}
-            className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
-          >
+          <Button type="submit" variant="primary" data-testid="btn-save-platform-sk" loading={savingPlatformSk}>
             {savingPlatformSk ? '保存中…' : '保存后台模型配置'}
-          </button>
+          </Button>
         </div>
+        <ActionBanner banner={banner} testId="platform-admin-banner" icon />
       </form>
-
       {platformConfig && <PlatformModelBudgets config={platformConfig} />}
+      </Panel>
 
       {/* 2. Agent Runners Registry & LiteLLM Model Capability Probes (S13.2) */}
       <AgentRunnersModelsSection
@@ -533,94 +507,46 @@ function PlatformConfiguration({
               : [...prev, snapshot];
           });
         }}
-        onBanner={setBanner}
         deny={deny}
       />
 
       {/* 3. Independent Infra Services & Isolated Health Probes */}
-      <section data-testid="infra-services-section" className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[16px] font-semibold">独立基础设施服务与健康实测</h2>
-          </div>
-          <button
-            type="button"
-            data-testid="btn-refresh-infra-services"
-            disabled={refreshingInfra || !!probingServiceId || savingInfra}
-            onClick={() => void refreshInfra()}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>刷新实测状态</span>
-          </button>
-        </div>
-
+      <Panel id="platform-infra" tabIndex={-1} data-testid="infra-services-section" className="scroll-mt-4 space-y-3"
+        title="基础设施配置" description="刷新读取已有状态。立即探测检查当前服务，编辑配置后需验证并保存。"
+        actions={<Button data-testid="btn-refresh-infra-services" loading={refreshingInfra}
+          disabled={!!probingServiceId || savingInfra} onClick={() => void refreshInfra()}
+          leadingIcon={<RefreshCw size={16} />}>刷新实测状态</Button>}>
         <SearchBackendStatus projects={projects} />
-        <div className="space-y-3">
+        <ActionBanner banner={infraBanner} testId="infra-config-banner" icon />
+        <ActionBanner banner={probeBanner} testId="infra-probe-banner" icon />
+        <div className="divide-y divide-[var(--line)]">
           {infraServices.map((svc) => {
             const postgres = svc.service_id === 'postgresql';
             const isProbing = probingServiceId === svc.service_id;
             const statusMeta = isProbing
-              ? { label: '检测中', cls: 'bg-[var(--tint)] text-[var(--accent)]' }
+              ? { label: '检测中', tone: 'info' as const }
               : (INFRA_STATUS_META[svc.health_status] ?? INFRA_STATUS_META.unknown);
             return (
               <article
                 key={svc.service_id}
                 data-testid={`infra-card-${svc.service_id}`}
-                className="space-y-2 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+                className="space-y-2 py-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[14px] font-semibold">{svc.display_name}</span>
                     <span className="text-[12px] text-[var(--muted)]">{svc.component}</span>
-                    <span
-                      data-testid={`infra-status-${svc.service_id}`}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${statusMeta.cls}`}
-                    >
-                      {statusMeta.label}
-                    </span>
-                    {svc.snapshot_stale && (
-                      <span
-                        data-testid={`infra-stale-${svc.service_id}`}
-                        className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:text-amber-200"
-                      >
-                        过期快照
-                      </span>
-                    )}
-                    {svc.requires_rebuild && (
-                      <span
-                        data-testid={`infra-rebuild-${svc.service_id}`}
-                        className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:text-amber-200"
-                      >
-                        需 S07 重建验证
-                      </span>
-                    )}
+                    <StatusBadge dot tone={statusMeta.tone} data-testid={`infra-status-${svc.service_id}`}>{statusMeta.label}</StatusBadge>
+                    {svc.snapshot_stale && <StatusBadge tone="amber" data-testid={`infra-stale-${svc.service_id}`}>过期快照</StatusBadge>}
+                    {svc.requires_rebuild && <StatusBadge tone="amber" data-testid={`infra-rebuild-${svc.service_id}`}>需 S07 重建验证</StatusBadge>}
                   </div>
-
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid={`btn-healthcheck-${svc.service_id}`}
-                      disabled={refreshingInfra || !!probingServiceId}
-                      onClick={() => void handleProbeInfra(svc)}
-                      className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-55"
-                    >
-                      <Activity className="h-3.5 w-3.5" />
-                      <span>{isProbing ? '探测中…' : '立即探测'}</span>
-                    </button>
-                    {!postgres && (
-                      <button
-                        type="button"
-                        disabled={refreshingInfra || isProbing}
-                        data-testid={`btn-edit-infra-${svc.service_id}`}
-                        onClick={() => openEditInfraModal(svc)}
-                        className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
-                      >
-                        <Sliders className="h-3.5 w-3.5" />
-                        <span>编辑配置</span>
-                      </button>
-                    )}
+                    <Button size="sm" data-testid={`btn-healthcheck-${svc.service_id}`} loading={isProbing}
+                      disabled={refreshingInfra || !!probingServiceId || savingInfra} leadingIcon={<Activity size={16} />}
+                      onClick={() => void handleProbeInfra(svc)}>{isProbing ? '探测中…' : '立即探测'}</Button>
+                    {!postgres && <Button size="sm" variant="ghost" disabled={refreshingInfra || !!probingServiceId || savingInfra}
+                      data-testid={`btn-edit-infra-${svc.service_id}`} leadingIcon={<Sliders size={16} />}
+                      onClick={() => openEditInfraModal(svc)}>编辑配置</Button>}
                   </div>
                 </div>
 
@@ -646,7 +572,7 @@ function PlatformConfiguration({
                     实测延迟：{svc.last_latency_ms !== null && svc.last_latency_ms !== undefined ? `${svc.last_latency_ms} ms` : '-'}
                   </span>
                   {svc.last_probe_resource && (
-                    <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                    <span className="inline-flex items-center gap-1 font-mono text-[12px]">
                       <CheckCircle2 className="h-3 w-3 text-[var(--accent)]" />
                       <span>
                         隔离资源（{svc.last_probe_cleaned ? '已回收' : '待回收'}）
@@ -656,35 +582,20 @@ function PlatformConfiguration({
                 </div>
 
                 {svc.last_error && (
-                  <div
-                    data-testid={`infra-error-${svc.service_id}`}
-                    className="flex items-start gap-2 rounded-xl border border-red-500/25 bg-[var(--rose)] px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-                  >
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span className="break-words">{svc.last_error.includes('pg_trgm') ? '请核对 pg_trgm 扩展' : '服务检查未通过，请核对配置和运行事件。'}</span>
-                  </div>
+                  <Notice tone="danger" data-testid={`infra-error-${svc.service_id}`}>
+                    {svc.last_error.includes('pg_trgm') ? '请核对 pg_trgm 扩展' : '服务检查未通过，请核对配置和运行事件。'}
+                  </Notice>
                 )}
               </article>
             );
           })}
         </div>
-      </section>
+      </Panel>
 
-      {/* 3. Admin Local Password Change (revokes all old sessions) */}
-      {session.user.auth_method === 'password' && <form
-        data-testid="admin-password-section"
-        onSubmit={(e) => void handleChangePassword(e)}
-        className="space-y-3.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-      >
-        <div className="flex items-center gap-2">
-          <Lock className="h-4 w-4 text-[var(--accent)]" />
-          <h2 className="text-[16px] font-semibold">平台管理员安全改密</h2>
-        </div>
-        <p className="text-[12px] text-[var(--muted)]">
-          改密后将立即撤销本人所有历史在线会话（包括其他终端与浏览器标签），需使用新口令重新登录。
-        </p>
-
-        <div className="grid gap-3 sm:grid-cols-3">
+      {session.user.auth_method === 'password' && <Panel id="platform-password" tabIndex={-1} className="scroll-mt-4"
+        title="平台管理员安全改密" description="修改密码后将撤销本人所有旧会话，包括其他终端与浏览器标签。请使用新密码重新登录。">
+        <form data-testid="admin-password-section" onSubmit={e => void handleChangePassword(e)} className="space-y-4">
+        <fieldset disabled={savingPassword} className="grid min-w-0 gap-3 sm:grid-cols-3">
           <TextField
             id="admin-old-pw" data-testid="input-admin-old-password" label="当前密码" size="medium"
             type="password" autoComplete="current-password" value={oldPassword} onValue={setOldPassword}
@@ -697,19 +608,15 @@ function PlatformConfiguration({
             id="admin-confirm-pw" data-testid="input-admin-confirm-password" label="确认新密码" size="medium"
             type="password" autoComplete="new-password" value={confirmPassword} onValue={setConfirmPassword}
           />
-        </div>
-
+        </fieldset>
+        <ActionBanner banner={passwordBanner} testId="password-banner" icon />
         <div className="flex justify-end">
-          <button
-            type="submit"
-            data-testid="btn-submit-admin-password"
-            disabled={savingPassword}
-            className="rounded-[9px] border border-red-500/40 bg-red-600 px-4 py-1.5 text-[12px] font-medium text-white hover:bg-red-700 disabled:opacity-55"
-          >
+          <Button variant="danger" type="submit" data-testid="btn-submit-admin-password" loading={savingPassword}>
             {savingPassword ? '修改中…' : '修改密码并撤销旧会话'}
-          </button>
+          </Button>
         </div>
-      </form>}
+        </form>
+      </Panel>}
 
       {/* Edit Infra Service Modal (Candidate Validation Before Switching) */}
       <AccessibleModal
@@ -727,25 +634,9 @@ function PlatformConfiguration({
             placeholder="留空保留现有端点，输入新地址可替换"
           />
 
-          <div>
-            <label htmlFor="infra-edit-params" className="block text-[12px] font-medium">
-              服务参数 (JSON) · 空对象保留原配置，填写后整体替换
-            </label>
-            {editingService?.service_id === 'embedding' && (
-              <p className="mb-1 text-[12px] text-[var(--muted)]">
-                PostgreSQL 需填写 model、model_version 和 dim（1 至 16000）。
-                可指定 batch_size、dictionary_version 和 preprocessing_version。版本变更后需重建候选。
-              </p>
-            )}
-            <textarea
-              id="infra-edit-params"
-              data-testid="textarea-infra-params"
-              rows={4}
-              value={editParamsJson}
-              onChange={(e) => setEditParamsJson(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[12px]"
-            />
-          </div>
+          <TextareaField id="infra-edit-params" data-testid="textarea-infra-params" mono
+            label="服务参数 (JSON) · 空对象保留原配置，填写后整体替换" value={editParamsJson} onValue={setEditParamsJson}
+            hint={editingService?.service_id === 'embedding' && 'PostgreSQL 需填写 model、model_version 和 dim（1 至 16000）。可指定 batch_size、dictionary_version 和 preprocessing_version。版本变更后需重建候选。'} />
 
           <SelectField
             id="infra-edit-secret-action" data-testid="select-infra-secret-action" label="凭据动作" roomy
