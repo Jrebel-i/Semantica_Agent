@@ -1,6 +1,6 @@
 import { projectFixture } from '../test/projectFixtures';
 import preview from '../test/adp-preview.json';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setStoredAccessToken, getStoredAccessToken, clearStoredAccessToken } from '../lib/apiClient';
@@ -123,6 +123,120 @@ describe('DistillationGitCommitFlow (#36)', () => {
     cleanup();
     clearStoredAccessToken();
     vi.unstubAllGlobals();
+  });
+
+  it('以变更背景开篇，跨页签保留折叠审计信息并排版差异和证据', async () => {
+    const user = userEvent.setup();
+    const detail = makeProposalDetail({ status: 'pending_review', commitStatus: null });
+    detail.summary = '同步**航司**与 `code` 的映射';
+    detail.evidence_items = [{ evidence_id: 'air', source_type: 'zone_c', excerpt: '{"display_name":"航司代码","expression":"air.code"}' }];
+    detail.pending_items = [{ item_id: 'scope', description: '核对范围', status: 'UNRESOLVED' }];
+    detail.impact_summary = {
+      reverse_dependencies: [
+        { ref: 'metric:air', file_path: 'air.yaml', relation: '引用' },
+        { source_ref: 'concept:air__code', dependent_ref: 'metric:air__rate', dependent_file_path: 'rate.yaml', relationship: 'depends_on' },
+      ],
+    };
+    detail.blocking_count = 1;
+    vi.stubGlobal('fetch', async (url: string) => url.includes('/inbox') ? makeJsonResponse({}, 404)
+      : makeJsonResponse({ code: 'OK', data: url.endsWith(detail.proposal_id) ? detail : { items: [detail] } }));
+    render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
+    await user.click(await screen.findByTestId('distill-item-prop_git_1'));
+    const overview = await screen.findByTestId('review-tab-panel-overview');
+    expect(within(overview).getByRole('heading', { name: '变更背景' })).toBeVisible();
+    expect(within(overview).getByText('航司', { selector: 'strong' })).toBeVisible();
+    expect(within(overview).getByText('code', { selector: 'code' })).toBeVisible();
+    const header = screen.getByRole('heading', { name: detail.title }).closest('header');
+    expect(header).toHaveTextContent('待审校');
+    expect(header).not.toHaveTextContent(/prop_git_1|pending_review|manifest:|man_aaaa/);
+    for (const id of ['frozen-base-c-commit', 'frozen-a-snapshot', 'frozen-b-snapshot', 'frozen-evidence-sha']) {
+      expect(screen.getByTestId(id).closest('details')).toHaveProperty('open', false);
+    }
+    expect(screen.getByTestId('frozen-evidence-sha')).toHaveTextContent(detail.evidence_sha256!);
+    const audit = screen.getByTestId('detail-manifest-sha').closest('details');
+    expect(audit).toHaveProperty('open', false);
+    expect(audit).toHaveTextContent(detail.proposal_id);
+    expect(audit).toHaveTextContent(detail.manifest_sha256);
+    for (const tab of ['files', 'impact', 'evidence']) {
+      await user.click(screen.getByTestId(`tab-review-${tab}`));
+      expect(screen.getByTestId('detail-status').closest('details')).toBe(audit);
+      expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 1');
+      expect(screen.queryByRole('heading', { name: '变更背景' })).toBeNull();
+      if (tab === 'files') expect(screen.getByTestId('distill-file-diff').querySelector('code')).toHaveTextContent('航司二字码');
+      if (tab === 'impact') {
+        expect(screen.getByTestId('distill-reverse-deps')).toHaveTextContent(/metric:air.*air\.yaml.*引用/);
+        expect(screen.getByTestId('distill-reverse-deps')).toHaveTextContent(/concept:air__code.*metric:air__rate.*rate\.yaml.*depends_on/);
+      }
+    }
+    const anchor = within(screen.getByTestId('evidence-anchor-air'));
+    expect(anchor.getByText('计算公式')).toBeVisible();
+    expect(anchor.getByText('air.code', { selector: 'code' })).toBeVisible();
+    expect(screen.getByTestId('pending-item-scope')).not.toHaveTextContent(/UNRESOLVED|CONFLICTED/);
+    expect(screen.getByRole('option', { name: '待补充' })).toHaveValue('UNRESOLVED');
+    expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  });
+
+  it('B1 & B2: 历史回溯跨页签保留横幅且不混用当前摘要与指标，归属本体选择在切页期间不丢失', async () => {
+    const user = userEvent.setup();
+    const detail = makeProposalDetail({ status: 'pending_review', commitStatus: null });
+    detail.current_revision = 2;
+    detail.summary = '当前第2版最新摘要';
+    detail.affected_metrics = ['metric:current_only'];
+    detail.impact_summary = {
+      unassigned_metric: {
+        ref: 'metric:pending__rate',
+        display_name: '待绑定转化率',
+        business_formula: 'a / b',
+        pending_reason: '待绑定本体',
+      },
+    };
+    detail.revisions = [
+      { ...detail.revisions[0], revision_id: 'drev_1', revision: 1, summary_note: '初版冻结说明', manifest_sha256: 'rev1_manifest_' + '1'.repeat(50) },
+      { ...detail.revisions[0], revision_id: 'drev_2', revision: 2, summary_note: '第2版修订', manifest_sha256: detail.manifest_sha256 },
+    ];
+    const rev1 = {
+      revision_id: 'drev_1', proposal_id: detail.proposal_id, project_id: detail.project_id,
+      source: detail.source, revision: 1, manifest_sha256: 'rev1_manifest_' + '1'.repeat(50),
+      manifest_version: 'v1', base_c_commit: 'base_1', base_commits: {}, a_snapshot_ref: 'a1', b_snapshot_ref: 'b1',
+      evidence_sha256: 'ev1', evidence_refs: [], evidence_items: [], pending_items: [], conflicts: [],
+      impact_summary: { affected_metrics: ['metric:rev1_only'] }, field_pairs: [], ambiguous_candidates: [],
+      clarifications: {}, decision_rationale: '', files: detail.files, summary_note: '初版冻结说明',
+      edited_by_user_id: 'usr_admin', edited_by_username: 'ops-admin', created_at: '2026-12-15T00:00:00Z',
+    };
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.includes('/inbox')) return makeJsonResponse({}, 404);
+      if (url.includes('/zone-c/scenario-editor')) return makeJsonResponse({ code: 'OK', data: { project_id: 'proj_air', ontologies: { 'ontology/air.ontology.yaml': {} } } });
+      if (url.endsWith('/revisions/1')) return makeJsonResponse({ code: 'OK', data: rev1 });
+      return makeJsonResponse({ code: 'OK', data: url.endsWith(detail.proposal_id) ? detail : { items: [detail] } });
+    });
+    render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
+    await user.click(await screen.findByTestId('distill-item-prop_git_1'));
+
+    // B2: select ontology in AssignOntology, switch to Files tab and back -> selection preserved!
+    await user.click(await screen.findByRole('button', { name: '选择归属本体' }));
+    const ontoSelect = await screen.findByLabelText('归属本体');
+    await user.selectOptions(ontoSelect, 'ontology/air.ontology.yaml');
+    await user.click(screen.getByTestId('tab-review-files'));
+    await user.click(screen.getByTestId('tab-review-overview'));
+    expect(screen.getByLabelText('归属本体')).toHaveValue('ontology/air.ontology.yaml');
+
+    // B1: inspect rev 1 -> historical banner stays across tabs, does not leak rev 2 summary/metrics.
+    await user.click(screen.getByTestId('btn-inspect-rev-1'));
+    expect(await screen.findByTestId('historical-revision-banner')).toBeVisible();
+    const header = screen.getByRole('heading', { name: detail.title }).closest('header');
+    expect(header).toHaveTextContent('历史回溯第 1 次修订（当前第 2 次）');
+    expect(screen.queryByText('当前第2版最新摘要')).toBeNull();
+    expect(screen.getByText('初版冻结说明')).toBeVisible();
+    expect(screen.getByText('metric:rev1_only')).toBeVisible();
+    expect(screen.queryByText('metric:current_only')).toBeNull();
+
+    // Banner persists on Files and Impact tabs.
+    await user.click(screen.getByTestId('tab-review-files'));
+    expect(screen.getByTestId('historical-revision-banner')).toBeVisible();
+    await user.click(screen.getByTestId('tab-review-impact'));
+    expect(screen.getByTestId('historical-revision-banner')).toBeVisible();
+    await user.click(screen.getByTestId('btn-return-current-revision'));
+    expect(screen.queryByTestId('historical-revision-banner')).toBeNull();
   });
 
   it('shows failed scenario delivery independently of the previous active release', async () => {
@@ -400,11 +514,13 @@ describe('DistillationGitCommitFlow (#36)', () => {
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
     render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
-    expect(await screen.findByTestId('distill-commit-badge-prop_git_1')).toHaveTextContent('queued');
+    expect(await screen.findByTestId('distill-commit-badge-prop_git_1')).toHaveTextContent('提交已排队');
+    expect(screen.getByTestId('distill-blocking-badge-prop_git_1')).toHaveClass('sr-only');
     await user.click(screen.getByTestId('distill-item-prop_git_1'));
 
     await waitFor(() => {
       expect(screen.getByTestId('commit-status-card')).toBeInTheDocument();
+      expect(screen.getByTestId('commit-status-value')).toHaveTextContent('提交已排队');
     });
 
 
@@ -446,5 +562,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
       expect(screen.getByTestId('committed-git-sha')).toHaveTextContent('a'.repeat(40));
     });
     expect(screen.getByTestId('commit-build-job-id')).toHaveTextContent('job_s07_build_1');
+    expect(screen.getByTestId('committed-git-sha').closest('details')).toHaveProperty('open', false);
+    expect(screen.getByTestId('commit-build-job-id').closest('details')).toHaveProperty('open', false);
   });
 });
