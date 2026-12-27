@@ -1,5 +1,12 @@
+import { WorkbenchTabs } from './WorkbenchTabs';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { Toolbar } from './ui/Toolbar';
 import { PageControls } from './ui/PageControls';
-import { AlertTriangle, CheckCircle2, Copy, KeyRound, Plus, ShieldOff, Terminal } from 'lucide-react';
+import { CheckCircle2, Copy, KeyRound, Plus, ShieldOff, Terminal } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { buildMcpTemplates, buildProjectAgentsMd, isSupportedMcpOrigin, mcpEndpoint, safeProjectName } from '../lib/mcpTemplates';
 import { listProjects, type SqlDialect } from '../lib/projectsApi';
@@ -51,9 +58,8 @@ function accountProjectName(account: ServiceAccountItem) {
   return safeProjectName(account.project_name ?? '',account.project_id);
 }
 
-const secondary = 'rounded-lg border border-[var(--line)] px-3 py-1.5 text-[13px] hover:bg-[var(--hover)]';
 const step = 'border-t border-[var(--line)] pt-4 text-[15px] font-semibold text-[var(--ink)]';
-const codeBlock = 'max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3 font-mono text-xs leading-relaxed [overflow-wrap:anywhere]';
+const codeBlock = 'max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3 font-mono text-[13px] leading-relaxed [overflow-wrap:anywhere]';
 
 type Checks = { account: ServiceAccountItem; identity: boolean; project: boolean; scope: boolean; expiresAt: number };
 
@@ -80,9 +86,9 @@ function ProjectRules({project}: {project: OnboardingProject}) {
   }, [project_id, project_type, project.defaultDialect, attempt]);
 
   if (!name?.trim()) return <p role="alert">项目名称缺失，无法生成规则。</p>;
-  if (error) return <p role="alert">无法核对项目默认方言。 <button className={secondary} onClick={() => {
+  if (error) return <p role="alert">无法核对项目默认方言。 <Button size="sm" onClick={() => {
     setError(false); setAttempt(n => n + 1);
-  }}>重试</button></p>;
+  }}>重试</Button></p>;
   if (project_type === 'warehouse' && !dialect) return <p role="status">正在核对项目默认方言…</p>;
   const rules = buildProjectAgentsMd({project_id, project_type, name, default_sql_dialect:dialect}, location.origin);
   function download() {
@@ -102,9 +108,9 @@ function ProjectRules({project}: {project: OnboardingProject}) {
   return <>
     <p>{name} · {dialect ?? '纯知识项目'}。工作区已有 AGENTS.md 时请合并规则，勿覆盖原文件。</p>
     <div className="flex flex-wrap gap-2">
-      <button className={secondary} aria-expanded={preview} onClick={() => setPreview(!preview)}>{preview ? '收起预览' : '预览'}</button>
-      <button className={secondary} onClick={async () => setMessage(await copyToClipboard(rules) ? '已复制项目规则。' : '复制失败，请展开预览手动复制。')}>复制 AGENTS.md</button>
-      <button className={secondary} onClick={download}>下载 AGENTS.md</button>
+      <Button size="sm" aria-expanded={preview} onClick={() => setPreview(!preview)}>{preview ? '收起预览' : '预览'}</Button>
+      <Button size="sm" onClick={async () => setMessage(await copyToClipboard(rules) ? '已复制项目规则。' : '复制失败，请展开预览手动复制。')}>复制 AGENTS.md</Button>
+      <Button size="sm" onClick={download}>下载 AGENTS.md</Button>
     </div>
     {message && <p role="status">{message}</p>}
     {preview && <pre tabIndex={0} data-testid="agents-preview" className={codeBlock}>{rules}</pre>}
@@ -135,28 +141,17 @@ function Onboarding({project, checks}: {project: OnboardingProject; checks: Chec
     {import.meta.env.DEV && <p>开发环境请确认当前站点已代理 /mcp 路径。默认 Vite 开发服务不转发该路径，工作台验证通过后仍需在同源部署环境自检。</p>}
     <h3 className={step}>步骤 2 · 选择客户端并复制配置</h3>
     <p>用本机凭据管理器注入 <code>SEMANTICA_MCP_TOKEN</code>，只填令牌，勿加 Bearer 前缀。确认客户端能展开变量，勿把密钥写入仓库、命令历史或对话。</p>
-    <div role="tablist" aria-label="MCP 客户端" className="flex overflow-x-auto border-b border-[var(--line)]">
-      {templates.map(({name}, i) => <button key={name} role="tab" id={`mcp-tab-${i}`} aria-controls="mcp-config" aria-selected={i === index}
-        tabIndex={i === index ? 0 : -1} onClick={() => select(i)} onKeyDown={event => {
-          const n = templates.length;
-          const next = ({ArrowLeft:(i+n-1)%n, ArrowRight:(i+1)%n, Home:0, End:n-1} as Record<string,number>)[event.key];
-          if (next === undefined) return;
-          event.preventDefault();
-          select(next);
-          document.getElementById(`mcp-tab-${next}`)?.focus();
-        }} className={`shrink-0 border-b-2 px-3 py-2 ${i === index ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]' : 'border-transparent'}`}>{name}</button>)}
-    </div>
-    <div role="tabpanel" id="mcp-config" aria-labelledby={`mcp-tab-${index}`} className="min-w-0 space-y-2">
+    <WorkbenchTabs label="MCP 客户端" tabs={Object.fromEntries(templates.map(({ name }, i) => [i, name]))}
+      active={String(index)} select={key => select(Number(key))}>
       <p>{current.hint}</p>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span>{current.title}</span>
-        <button className={secondary} data-testid="btn-copy-cli-template" onClick={() => void copy(current.config)}>复制模板</button>
-      </div>
+      <Toolbar actions={<Button leadingIcon={<Copy size={15} />} data-testid="btn-copy-cli-template" onClick={() => void copy(current.config)}>复制模板</Button>}>
+        <span className="font-medium">{current.title}</span>
+      </Toolbar>
       <pre className={codeBlock} tabIndex={0}><code data-testid="mcp-cli-command-template">{current.config}</code></pre>
-      {current.command && <><button className={secondary} onClick={() => void copy(current.command)}>复制 Claude Code 命令</button>
-        <pre className={codeBlock}>{current.command}</pre></>}
-      {message && <p role="status">{message}</p>}
-    </div>
+      {current.command && <><Button size="sm" onClick={() => void copy(current.command)}>复制 Claude Code 命令</Button>
+        <pre className={codeBlock} tabIndex={0}>{current.command}</pre></>}
+      {message && <Notice>{message}</Notice>}
+    </WorkbenchTabs>
     <h3 className={step}>步骤 3 · 获取项目专属 AGENTS.md</h3>
     <ProjectRules project={project} />
     <h3 className={step}>步骤 4 · 分层连接自检</h3>
@@ -164,12 +159,13 @@ function Onboarding({project, checks}: {project: OnboardingProject; checks: Chec
     <p>在下方本人账号列表选择本项目的「验证账号」，核对密钥、账号有效期和授权。通过后还需在本机测试连接。</p>
     <div role="status" data-testid="sa-checks" className="flex flex-wrap gap-3 rounded-lg bg-[var(--tint2)] p-3">
       {checks && <code>{checks.account.client_id}</code>}
-      <span>账号{status(checks?.identity)}</span><span>项目{status(checks?.project)}</span><span>范围{status(checks?.scope)}</span>
+      {([['账号', checks?.identity], ['项目', checks?.project], ['范围', checks?.scope]] as const).map(([label, passed]) =>
+        <StatusBadge key={label} tone={!checks ? 'neutral' : passed ? 'green' : 'amber'}>{label}{status(passed)}</StatusBadge>)}
     </div>
     <h4 className="font-semibold">第二层 · 本机客户端</h4>
     <p>在线问数使用 10 项工具。外部 Agent 最多可用 13 项工具，含知识纠错、主动补充与本人回执查询。提交需项目开启知识贡献并由本人显式授权 SA。</p>
     <p>服务端拒绝带 Origin 的请求，浏览器不可直连 MCP。用 Bash、curl 和 jq 在本机检查协议协商、基础工具、首搜及 DELETE。首搜无结果表示连接成功，可换词再查。连接失败请检查地址和网络，鉴权失败请检查项目、SA 范围及有效期。</p>
-    <button className={secondary} onClick={async () => setScriptMessage(await copyToClipboard(script) ? '已复制本机自检脚本。' : '复制失败，请在通用 HTTP 标签手动复制。')}>复制本机自检脚本</button>
+    <Button size="sm" onClick={async () => setScriptMessage(await copyToClipboard(script) ? '已复制本机自检脚本。' : '复制失败，请在通用 HTTP 标签手动复制。')}>复制本机自检脚本</Button>
     {scriptMessage && <p role="status">{scriptMessage}</p>}
   </div>;
 }
@@ -580,62 +576,36 @@ function ServiceAccounts({
   const previewClientId = `sa_${selectedIssueProject?.project_id ?? '<project>'}_${session?.user.username ?? '<user>'}_${nameSuffix.trim() || '<suffix>'}`;
   const cliEndpointPath = supportedOrigin && activeTemplateProject ? mcpEndpoint(activeTemplateProject.project_id,location.origin) : '地址不可用';
 
-  const issueHeader = <>
-      {/* Header & Action */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-[17px] font-semibold">步骤 1 · 选择项目与签发本人 SA</h2>
-          <p className="mt-1 text-[13px] text-[var(--muted)]">
-            默认仅列出本人签发的服务账号。权限严格受限于本人在目标项目上的有效角色，关闭一次性弹窗或刷新后不再保留明文密钥。
-          </p>
-        </div>
-
-        <button
-          type="button"
+  const accounts = <Panel title="本人服务账号 · 全部项目" className="space-y-4"
+      description="服务账号仅使用本人在目标项目的有效权限。新密钥只在签发时显示一次。"
+      actions={<Button variant="primary" leadingIcon={<Plus size={16} />}
           data-testid="btn-open-issue-sa"
           disabled={!supportedOrigin || loading || !!loadError || issuableProjects.length === 0}
           onClick={openIssueModal}
-          className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Plus className="h-4 w-4" />
-          <span>新建服务账号</span>
-        </button>
-      </div>
-
-  </>;
-  const accounts = <>
-      <h3 className={step}>本人服务账号 · 全部项目</h3>
+        >新建服务账号</Button>}>
       <ActionBanner banner={banner} testId="mcp-sa-action-banner" />
 
       {/* Search & Status Filter */}
-      <div className="flex flex-wrap items-center gap-2.5">
-        <input
-          type="search"
-          aria-label="搜索服务账号"
+      <div className="grid gap-3 sm:grid-cols-[1fr_12rem]">
+        <TextField id="sa-search" size="medium" type="search" label="搜索服务账号"
           data-testid="input-sa-search"
           value={searchInput}
-          onChange={(e) => {
-            setSearchInput(e.target.value);
-            setPage(1);
-          }}
+          onValue={value => { setSearchInput(value); setPage(1); }}
           placeholder="搜索 client_id、项目或范围…"
-          className="h-[36px] min-w-[200px] flex-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 text-[13px] focus:border-[var(--accent)] focus:outline-none"
         />
-        <select
-          aria-label="状态筛选"
+        <SelectField id="sa-status" size="medium" label="状态筛选"
           data-testid="select-sa-status"
           value={statusFilter}
           onChange={(e) => {
             setStatusFilter(e.target.value as StatusFilter);
             setPage(1);
           }}
-          className="h-[36px] rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 text-[13px] focus:border-[var(--accent)] focus:outline-none"
         >
           <option value="all">全部状态</option>
           <option value="active">仅有效</option>
           <option value="revoked">已吊销</option>
           <option value="expired">已过期</option>
-        </select>
+        </SelectField>
       </div>
 
       {/* Service Accounts List */}
@@ -644,11 +614,9 @@ function ServiceAccounts({
       ) : loadError ? (
         <RequestStateView state={{ ...loadError, onRetry: () => void loadServiceAccounts() }} />
       ) : items.length === 0 ? (
-        <div
-          data-testid="sa-empty-state"
-          className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-6 text-center text-[13px] text-[var(--muted)]"
-        >
-          暂无匹配的项目 MCP 服务账号。点击右上角「新建服务账号」签发一条受权限边界保护的凭据。
+        <div data-testid="sa-empty-state">
+          <EmptyState title="暂无匹配的项目 MCP 服务账号。" description={searchInput || statusFilter !== 'all'
+            ? '请调整搜索词或状态筛选。' : '选择项目后，可通过「新建服务账号」签发密钥。'} />
         </div>
       ) : (
         <div className="space-y-3">
@@ -662,19 +630,14 @@ function ServiceAccounts({
                   : item.status === 'revoked'
                     ? '已吊销'
                     : '已过期';
-              const badgeClass =
-                usable
-                  ? 'bg-[var(--tint)] text-[var(--accent)]'
-                  : item.status === 'revoked'
-                    ? 'bg-[var(--rose)] text-red-700 dark:text-red-300'
-                    : 'bg-[var(--rail)] text-[var(--muted)]';
+              const tone = usable ? 'green' : item.status === 'revoked' ? 'danger' : 'neutral';
               return (
                 <div
                   key={item.sa_id}
                   data-testid={`sa-row-${item.sa_id}`}
                   className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-5"
                 >
-                  <div className="min-w-0 flex-1 space-y-1">
+                  <div className="min-w-0 flex-auto basis-72 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <Terminal className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                       <span
@@ -683,12 +646,7 @@ function ServiceAccounts({
                       >
                         {item.client_id}
                       </span>
-                      <span
-                        data-testid={`sa-status-${item.sa_id}`}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${badgeClass}`}
-                      >
-                        {badgeLabel}
-                      </span>
+                      <StatusBadge dot tone={tone} data-testid={`sa-status-${item.sa_id}`}>{badgeLabel}</StatusBadge>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
@@ -696,9 +654,9 @@ function ServiceAccounts({
                         项目：{accountProjectName(item)}（<span className="font-mono">{item.project_id}</span>）
                       </span>
                       <span>范围：{item.scope_label}</span>
-                      <span className="rounded-full bg-[var(--tint2)] px-2 py-0.5 font-medium">
+                      <StatusBadge tone={item.allow_knowledge_contributions === true ? 'info' : 'neutral'}>
                         {item.allow_knowledge_contributions === true ? '允许知识贡献' : '未授权知识贡献'}
-                      </span>
+                      </StatusBadge>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
@@ -707,7 +665,7 @@ function ServiceAccounts({
                         权限：{reqPerms.length > 0 ? reqPerms.join(', ') : '-'}
                       </span>
                       {item.revoked_at_utc && (
-                        <span className="text-red-700 dark:text-red-300">
+                        <span className="text-[var(--danger)]">
                           吊销时间：{item.revoked_at_utc}
                         </span>
                       )}
@@ -715,20 +673,10 @@ function ServiceAccounts({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
-                    {usable && canUse(item) && <button
-                      className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs" data-testid={`btn-verify-sa-${item.sa_id}`}
-                      disabled={!supportedOrigin} onClick={() => setVerifyTarget(item)}>验证账号</button>}
-                    {usable && (
-                      <button
-                        type="button"
-                        data-testid={`btn-revoke-sa-${item.sa_id}`}
-                        onClick={() => setRevokeTarget(item)}
-                        className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/35 px-3 py-1.5 text-[12px] font-medium text-red-700 hover:bg-red-500/10 dark:text-red-300"
-                      >
-                        <ShieldOff className="h-3.5 w-3.5" />
-                        <span>吊销</span>
-                      </button>
-                    )}
+                    {usable && canUse(item) && <Button size="sm" data-testid={`btn-verify-sa-${item.sa_id}`}
+                      disabled={!supportedOrigin} onClick={() => setVerifyTarget(item)}>验证账号</Button>}
+                    {usable && <Button size="sm" variant="ghost" className="text-[var(--danger)]" leadingIcon={<ShieldOff size={15} />}
+                      data-testid={`btn-revoke-sa-${item.sa_id}`} onClick={() => setRevokeTarget(item)}>吊销</Button>}
                   </div>
                 </div>
               );
@@ -739,51 +687,41 @@ function ServiceAccounts({
         </div>
       )}
 
-  </>;
+  </Panel>;
 
   return (
     <div data-testid="personal-mcp-sa-panel" className="flex min-w-0 flex-col gap-5">
-      {issueHeader}
       {!loading && data && !activeTemplateProject && <p role="status">暂无可接入的授权项目，请核对项目状态和问数权限。</p>}
-      {activeTemplateProject && <section
-        data-testid="mcp-cli-template-card"
-        className="min-w-0 space-y-4 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-4 sm:p-5"
-      >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <h3 className="text-[16px] font-semibold text-[var(--ink)]">项目 MCP · Streamable HTTP</h3>
-            <p className="text-[12.5px] text-[var(--muted)]">
-              项目地址 · <code className="select-all font-mono text-[13px] text-[var(--accent)] [overflow-wrap:anywhere]">{cliEndpointPath}</code>
-            </p>
-          </div>
+      {activeTemplateProject && <Panel data-testid="mcp-cli-template-card" className="space-y-4"
+        title="步骤 1 · 选择项目" badge={<StatusBadge tone="info">MCP · Streamable HTTP</StatusBadge>}>
           {issuableProjects.length > 0 && (
-            <select
-              aria-label="选择命令模板项目"
+            <SelectField id="template-project" label="选择命令模板项目" size="medium"
               data-testid="select-cli-template-project"
               value={activeTemplateProject?.project_id ?? ''}
               onChange={(e) => { setSelectedTemplateProjectId(e.target.value); setBanner(null); }}
-              className="h-[34px] max-w-full rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
             >
               {issuableProjects.map((proj) => (
                 <option key={proj.project_id} value={proj.project_id}>
                   {proj.name} ({proj.project_id})
                 </option>
               ))}
-            </select>
+            </SelectField>
           )}
-        </div>
+          <p className="rounded-lg bg-[var(--tint2)] p-3 text-[13px] text-[var(--sub)]">
+            项目地址 · <code className="select-all text-[var(--accent)] [overflow-wrap:anywhere]">{cliEndpointPath}</code>
+          </p>
 
         {supportedOrigin ? <Onboarding key={JSON.stringify([activeTemplateProject.project_id, activeTemplateProject.project_type, activeTemplateProject.name, activeTemplateProject.defaultDialect])}
           project={activeTemplateProject} checks={checks} /> : <>
           <p role="alert">当前地址不安全。请使用 HTTPS 打开工作台。HTTP 仅支持 127.0.0.1 或 [::1]，不支持 localhost。签发、验证和导出已停用。</p>
           <div className="flex flex-wrap gap-2 opacity-60">
-            <button disabled className={secondary} data-testid="btn-copy-cli-template">复制模板</button>
-            <button disabled className={secondary}>复制 AGENTS.md</button>
-            <button disabled className={secondary}>下载 AGENTS.md</button>
-            <button disabled className={secondary}>复制本机自检脚本</button>
+            <Button disabled data-testid="btn-copy-cli-template">复制模板</Button>
+            <Button disabled>复制 AGENTS.md</Button>
+            <Button disabled>下载 AGENTS.md</Button>
+            <Button disabled>复制本机自检脚本</Button>
           </div>
         </>}
-      </section>}
+      </Panel>}
 
       {accounts}
       {session?.user.status==='active' && (session.user.permissions.includes('personal:workspace') || session.user.permissions.includes('admin:platform')) &&
@@ -791,15 +729,13 @@ function ServiceAccounts({
       <AccessibleModal open={!!verifyTarget} title="验证服务账号" onClose={closeVerify}>
         {verifyTarget && <form className="space-y-3 text-sm" onSubmit={e => { e.preventDefault(); void verify(verifyTarget, token); }}>
           <p>{verifyTarget.client_id} · {accountProjectName(verifyTarget)} · {verifyTarget.scope_label}</p>
-          <label className="block">服务账号密钥
-            <input className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2" type="password" data-initial-focus
-              autoComplete="off" disabled={submitting} value={token} onChange={e => {
-                verification.current.abort();
-                setSubmitting(false);
-                setToken(e.target.value);
-              }} />
-          </label>
-          <button disabled={!token.trim() || submitting || !active(verifyTarget)} className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white">确认验证</button>
+          <TextField id="sa-verify-token" label="服务账号密钥" type="password" data-initial-focus size="medium"
+            autoComplete="off" disabled={submitting} value={token} onValue={value => {
+              verification.current.abort();
+              setSubmitting(false);
+              setToken(value);
+            }} />
+          <Button type="submit" variant="primary" loading={submitting} disabled={!token.trim() || !active(verifyTarget)}>确认验证</Button>
         </form>}
       </AccessibleModal>
 
@@ -831,16 +767,10 @@ function ServiceAccounts({
             placeholder="例如 local_cli 或 cursor_dev"
           />
 
-          <div>
-            <label htmlFor="sa-issue-scope" className="block text-[13px] font-medium">
-              权限范围（自动受本人项目有效权限约束）
-            </label>
-            <select
-              id="sa-issue-scope"
+          <SelectField id="sa-issue-scope" size="large" label="权限范围（自动受本人项目有效权限约束）" hint={selectedScopeMeta?.description}
               data-testid="select-sa-scope"
               value={selectedScopeMeta?.code ?? ''}
               onChange={(e) => setSelectedScope(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
             >
               {selectedIssueScopes.map((scope) => (
                 <option
@@ -852,13 +782,7 @@ function ServiceAccounts({
                   {scope.disabled_reason ? `（不可选：${scope.disabled_reason.replace('账号与凭据', '个人凭据')}）` : ''}
                 </option>
               ))}
-            </select>
-            {selectedScopeMeta && (
-              <p className="mt-1 text-[12px] text-[var(--muted)]">
-                {selectedScopeMeta.description}
-              </p>
-            )}
-          </div>
+          </SelectField>
 
           <SelectField
             id="sa-issue-ttl" data-testid="select-sa-expires-days" label="有效期" size="large"
@@ -872,8 +796,8 @@ function ServiceAccounts({
             ))}
           </SelectField>
 
-          <label className="flex items-start gap-2 text-[13px]">
-            <input type="checkbox" className="mt-1" checked={allowContributions}
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--line)] p-3 text-[13px]">
+            <input type="checkbox" className="mt-1 size-4 shrink-0 accent-[var(--primary)]" checked={allowContributions}
               onChange={e => setAllowContributions(e.target.checked)} />
             允许通过外部 MCP 提交知识纠错与补充（会使用项目每日调查额度，所有提交仍须维护者人工审校）
           </label>
@@ -907,23 +831,11 @@ function ServiceAccounts({
           <FormError message={issueError} testId="issue-sa-error" />
 
           <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              data-testid="btn-cancel-issue-sa"
-              disabled={issuing}
-              onClick={cancelIssue}
-              className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[13px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-issue-sa"
-              disabled={issuing || !selectedScopeMeta || Boolean(selectedScopeMeta.disabled_reason)}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
-            >
+            <Button data-testid="btn-cancel-issue-sa" disabled={issuing} onClick={cancelIssue}>取消</Button>
+            <Button type="submit" variant="primary" loading={issuing} data-testid="btn-submit-issue-sa"
+              disabled={!selectedScopeMeta || Boolean(selectedScopeMeta.disabled_reason)}>
               {issuing ? '签发中…' : '确认签发'}
-            </button>
+            </Button>
           </div>
         </form>
       </AccessibleModal>
@@ -938,10 +850,7 @@ function ServiceAccounts({
       >
         {oneTimeSecretData && (
           <div className="space-y-3.5">
-            <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-[12px] text-[var(--ink)]">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-              <span>关闭或刷新后无法再次查看密钥。请先保存到安全位置。</span>
-            </div>
+            <Notice tone="warning">关闭或刷新后无法再次查看密钥。请先保存到安全位置。</Notice>
 
             <div className="space-y-1 text-[12px] text-[var(--muted)]">
               <div>
@@ -961,15 +870,10 @@ function ServiceAccounts({
                   <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <span>client_secret（仅本次展示）</span>
                 </span>
-                <button
-                  type="button"
+                <Button size="sm" leadingIcon={<Copy size={15} />}
                   data-testid="btn-copy-one-time-secret"
                   onClick={() => void copyToClipboard(oneTimeSecretData.client_secret).then(ok => setCopyMessage(ok ? '已复制密钥' : '复制失败，请手动复制'))}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2.5 py-1 text-[12px] hover:bg-[var(--hover)]"
-                >
-                  <Copy className="h-3 w-3" />
-                  <span>复制密钥</span>
-                </button>
+                >复制密钥</Button>
               </div>
               <pre className="overflow-x-auto font-mono text-[12px] text-[var(--ink)]">
                 <code data-testid="sa-one-time-plaintext-secret" className="break-all whitespace-pre-wrap">
@@ -981,7 +885,7 @@ function ServiceAccounts({
             <div className="space-y-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
               {copyMessage && <p role="status">{copyMessage}</p>}
               <div className="text-[12px] font-medium">Streamable HTTP 配置（仅含占位符）</div>
-              <pre className="overflow-x-auto font-mono text-[11px] text-[var(--muted)]">
+              <pre className="overflow-x-auto font-mono text-[13px] text-[var(--sub)]">
                 <code data-testid="sa-one-time-cli-template" className="break-all whitespace-pre-wrap">
                   {supportedOrigin && selectedIssueProject && buildMcpTemplates(selectedIssueProject.project_id, location.origin, selectedIssueProject.project_type)[0].config}
                 </code>
@@ -989,15 +893,8 @@ function ServiceAccounts({
             </div>
 
             <div className="flex justify-end">
-              <button
-                type="button"
-                data-testid="btn-close-one-time-secret"
-                onClick={handleCloseOneTimeModal}
-                className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                <span>我已保存，关闭并清除明文</span>
-              </button>
+              <Button variant="primary" leadingIcon={<CheckCircle2 size={16} />} data-testid="btn-close-one-time-secret"
+                onClick={handleCloseOneTimeModal}>我已保存，关闭并清除明文</Button>
             </div>
           </div>
         )}
@@ -1005,7 +902,7 @@ function ServiceAccounts({
 
       {/* Dedicated Revoke Confirmation Modal */}
       <AccessibleModal
-        open={revokeTarget !== null}
+        tone="danger" open={revokeTarget !== null}
         title="确认吊销 MCP 服务账号？"
         description="吊销后立即拒绝一切新调用，历史记录仍保留在列表中标明「已吊销」。"
         testId="sa-revoke-confirm-modal"
@@ -1013,7 +910,7 @@ function ServiceAccounts({
       >
         {revokeTarget && (
           <div className="space-y-4">
-            <div className="space-y-1 rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 text-[13px] text-[var(--ink)]">
+            <div className="space-y-1 rounded-xl bg-[var(--rose)] p-3.5 text-[13px] text-[var(--ink)]">
               <div className="font-semibold">即将吊销的账号明细</div>
               <div className="break-all font-mono text-[12px]">{revokeTarget.client_id}</div>
               <div className="text-[12px]">
@@ -1027,24 +924,10 @@ function ServiceAccounts({
             </div>
 
             <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                data-testid="btn-cancel-revoke-sa"
-                disabled={submitting}
-                onClick={() => setRevokeTarget(null)}
-                className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[13px] hover:bg-[var(--hover)]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                data-testid="btn-confirm-revoke-sa"
-                disabled={submitting}
-                onClick={() => void handleConfirmRevoke()}
-                className="rounded-[9px] bg-red-600 px-4 py-1.5 text-[13px] font-medium text-white hover:bg-red-700 disabled:opacity-60"
-              >
+              <Button data-initial-focus data-testid="btn-cancel-revoke-sa" disabled={submitting} onClick={() => setRevokeTarget(null)}>取消</Button>
+              <Button variant="danger" data-testid="btn-confirm-revoke-sa" loading={submitting} onClick={() => void handleConfirmRevoke()}>
                 {submitting ? '吊销中…' : '确认吊销'}
-              </button>
+              </Button>
             </div>
           </div>
         )}

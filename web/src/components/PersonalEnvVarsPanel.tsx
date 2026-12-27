@@ -6,6 +6,10 @@ import {
   savePersonalEnvVars,
   type PersonalEnvVarItem,
 } from '../lib/workspaceApi';
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { TableContainer } from './ui/TableContainer';
 import { FormActions, TextField } from './ui/FormControls';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { PersonalDeleteDialog, PersonalItemActions } from './PersonalDeleteDialog';
@@ -153,29 +157,10 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
   };
 
   return (
-    <section data-testid="personal-env-vars-section" className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-[17px] font-semibold">个人环境变量配置</h2>
-          <p className="mt-1 text-[13px] text-[var(--muted)]">
-            敏感变量使用 AES-GCM 加密保存，编辑时不回显旧明文且仅支持替换；系统保留变量（如{' '}
-            <span className="font-mono">
-              {reservedPrefixes.slice(0, 4).join(', ') || 'SEMANTICA_, AUTH_'}
-            </span>{' '}
-            与 PATH/鉴权变量）禁止覆盖。
-          </p>
-        </div>
-
-        <button
-          type="button"
-          data-testid="btn-open-add-env"
-          onClick={() => openForm()}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>新增变量</span>
-        </button>
-      </div>
+    <Panel variant="section" data-testid="personal-env-vars-section" className="space-y-4" title="个人环境变量配置"
+      description={<>仅显示名称和状态。敏感值加密保存，修改在新会话生效。系统保留前缀包括 <code>{reservedPrefixes.slice(0, 4).join(', ') || 'SEMANTICA_, AUTH_'}</code>，禁止覆盖 PATH 和鉴权变量。</>}
+      actions={<Button variant="primary" leadingIcon={<Plus size={16} />} data-testid="btn-open-add-env"
+        disabled={loading || !!loadError} onClick={() => openForm()}>新增变量</Button>}>
 
       <ActionBanner banner={banner} testId="env-action-banner" icon />
 
@@ -192,36 +177,21 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
           }}
         />
       ) : (
-        <div data-testid="env-vars-list" className="divide-y divide-[var(--line)] rounded-2xl border border-[var(--line)] bg-[var(--sheet)]">
-          {items.map((item) => (
-            <div
-              key={item.env_var_id}
-              data-testid={`env-row-${item.key}`}
-              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
-            >
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[13px] font-semibold">{item.key}</span>
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                      item.secret
-                        ? 'bg-[var(--tint2)] text-[var(--ink)]'
-                        : 'bg-[var(--rail)] text-[var(--muted)]'
-                    }`}
-                  >
-                    {item.secret && <Lock className="h-3 w-3" />}
-                    <span>{item.secret ? '敏感加密' : '明文'}</span>
-                  </span>
-                </div>
-                <p className="text-xs text-[var(--muted)]">{item.has_value ? '已设置' : '未设置'}</p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <PersonalItemActions id={`env-${item.key}`} edit={() => openForm(item)} remove={() => setDeleteTarget(item)} />
-              </div>
-            </div>
-          ))}
-        </div>
+        <TableContainer data-testid="env-vars-list" aria-label="个人环境变量">
+          <table>
+            <thead><tr><th scope="col">变量名</th><th scope="col">存储方式</th><th scope="col">状态</th><th scope="col" className="text-right">操作</th></tr></thead>
+            <tbody>{items.map(item => <tr key={item.env_var_id} data-testid={`env-row-${item.key}`}>
+              <th scope="row" className="min-w-32 font-mono font-semibold">{item.key}</th>
+              <td><StatusBadge tone={item.secret ? 'info' : 'neutral'} icon={item.secret && <Lock size={13} />}>
+                {item.secret ? '敏感加密' : '明文'}
+              </StatusBadge></td>
+              <td><StatusBadge dot tone={item.has_value ? 'green' : 'neutral'}>{item.has_value ? '已设置' : '未设置'}</StatusBadge></td>
+              <td><div className="flex justify-end gap-2">
+                <PersonalItemActions id={`env-${item.key}`} name={item.key} edit={() => openForm(item)} remove={() => setDeleteTarget(item)} />
+              </div></td>
+            </tr>)}</tbody>
+          </table>
+        </TableContainer>
       )}
 
       {/* Add / Edit Env Var Modal */}
@@ -244,17 +214,8 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
             id="env-key-input" data-testid="input-env-key" label="变量名 (Key)" size="medium" mono
             value={keyInput} onValue={setKeyInput}
             placeholder="例如 CUSTOM_REPORT_TAG"
-          >
-            {keyError && (
-              <p
-                role="alert"
-                data-testid="env-key-error"
-                className="mt-1 text-[12px] text-red-700 dark:text-red-300"
-              >
-                {keyError}
-              </p>
-            )}
-          </TextField>
+            error={keyError && <span data-testid="env-key-error">{keyError}</span>}
+          />
 
           <label className="flex items-center gap-2 text-[13px]">
             <input
@@ -294,6 +255,6 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
         影响说明：删除环境变量 <span className="font-mono font-semibold">{deleteTarget?.key}</span>{' '}
         不影响当前进行中的历史轮次，但新开启的会话与工具沙箱将无法读取该变量。
       </PersonalDeleteDialog>
-    </section>
+    </Panel>
   );
 }

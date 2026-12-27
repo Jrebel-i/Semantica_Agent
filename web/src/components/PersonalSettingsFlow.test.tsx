@@ -498,6 +498,17 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(writes).toEqual([{ agent_id: 'pi', model_ids: hidden }]);
   });
 
+  it('shows the new default only after the selection is saved', async () => {
+    setup();
+    const user = userEvent.setup();
+    render(<App />);
+    await goModelSettings(user);
+    expect(await screen.findByText('新会话默认模型 · gpt-5.4')).toBeVisible();
+    await user.click(screen.getByLabelText('gpt-5.4'));
+    expect(await screen.findByText('默认模型已从 gpt-5.4 切换为 qwen-plus。')).toBeVisible();
+    expect(screen.getByText('新会话默认模型 · qwen-plus')).toBeVisible();
+  });
+
   it('fails closed on read error and preserves selections on save and sync errors', async () => {
     const { failures, writes } = setup();
     failures.read = true;
@@ -512,6 +523,8 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await user.click(await screen.findByLabelText('gpt-5.4'));
     expect(await screen.findByText(/保存失败/)).toBeVisible();
     expect(screen.getByLabelText('gpt-5.4')).toBeChecked();
+    expect(screen.getByText('新会话默认模型 · gpt-5.4')).toBeVisible();
+    expect(screen.queryByText(/默认模型已从/)).toBeNull();
     expect(writes).toEqual([]);
     failures.sync = true;
     await user.click(screen.getByRole('button', { name: '同步模型' }));
