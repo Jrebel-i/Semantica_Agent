@@ -101,10 +101,11 @@ function describe(result: ApiResult<unknown>) {
   return `${result.message} ${reason}（${result.code}，request_id ${result.requestId || '未返回'}）`;
 }
 
+const TARGET_USER_FORBIDDEN_CODES = new Set(['DOMAIN_OWNER_INVALID', 'AUTO_ALIGNMENT_ACTOR_REVOKED']);
 type Request<T> = (signal: AbortSignal) => Promise<ApiResult<T>>;
 // The owner is keyed by resource. Failed reads invalidate write access even when a previous value is visible.
 export function useGovernanceRequest<T>(read: Request<T>, onUnauthorized?: Unauthorized,
-  { pending = '', revision }: { pending?: string; revision?: string } = {}) {
+  { pending = '', revision, onDenied }: { pending?: string; revision?: string; onDenied?: (result: ApiResult<unknown>) => void } = {}) {
   const [guard] = useState(() => new RequestGenerationGuard());
   const writing = useRef(false);
   const [data, setData] = useState<T | null>();
@@ -113,8 +114,21 @@ export function useGovernanceRequest<T>(read: Request<T>, onUnauthorized?: Unaut
   const [error, setError] = useState('');
   const [uncertain, setUncertain] = useState(pending);
   const [requestId, setRequestId] = useState<string | null>(null);
-  const callbacks = useRef({ read, onUnauthorized });
-  useLayoutEffect(() => { callbacks.current = { read, onUnauthorized }; });
+  const callbacks = useRef({ read, onUnauthorized, onDenied });
+  useLayoutEffect(() => { callbacks.current = { read, onUnauthorized, onDenied }; });
+  const denied = useCallback((result: ApiResult<unknown>, allowTargetUser403 = false) => {
+    if (
+      callbacks.current.onDenied &&
+      (result.httpStatus === 401 ||
+        (result.httpStatus === 403 && !(allowTargetUser403 && TARGET_USER_FORBIDDEN_CODES.has(result.code))))
+    ) {
+      setData(undefined);
+      setReady(false);
+      callbacks.current.onDenied(result);
+      return true;
+    }
+    return reportUnauthorized(result, callbacks.current.onUnauthorized);
+  }, []);
   useLayoutEffect(() => () => guard.abort(), [guard]);
   const refresh = useCallback(async () => {
     if (writing.current) return;
@@ -125,12 +139,12 @@ export function useGovernanceRequest<T>(read: Request<T>, onUnauthorized?: Unaut
     const result = await callbacks.current.read(signal);
     if (!guard.isCurrent(generation)) return;
     setBusy(false);
-    if (result.aborted || reportUnauthorized(result, callbacks.current.onUnauthorized)) return;
+    if (result.aborted || denied(result, false)) return;
     if (!result.ok) return setError(describe(result));
     setRequestId(result.requestId);
     setData(result.data);
     setReady(true);
-  }, [guard]);
+  }, [guard, denied]);
   useEffect(() => { void refresh(); }, [refresh, revision]);
   const locked = busy || !ready || !!uncertain;
   async function write<R>(request: Request<R>, merge: (value: R) => T) {
@@ -149,7 +163,7 @@ export function useGovernanceRequest<T>(read: Request<T>, onUnauthorized?: Unaut
       return;
     }
     setBusy(false);
-    if (result.aborted || reportUnauthorized(result, callbacks.current.onUnauthorized)) return;
+    if (result.aborted || denied(result, true)) return;
     if (!result.ok || result.data == null) return setError(describe(result));
     setRequestId(result.requestId);
     setData(merge(result.data));

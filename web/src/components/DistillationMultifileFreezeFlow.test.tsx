@@ -1,6 +1,7 @@
+import { previewResponse, decisionResponse, openSource } from '../test/reviewFixtures';
 import { projectFixture } from '../test/projectFixtures';
 import preview from '../test/adp-preview.json';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -221,7 +222,7 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     vi.unstubAllGlobals();
   });
 
-  it('supports 4-tab review, multi-file draft preservation, conflict/pending resolution, rev 1 inspect, and 409 reload', async () => {
+  it('supports inline review, multi-file draft preservation, conflict/pending resolution, rev 1 inspect, and 409 reload', async () => {
     let revision = 1;
     let conflictStatus: 'open' | 'resolved' = 'open';
     let conflictRationale = '';
@@ -229,6 +230,7 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     let rationale = '';
     let simulateStaleConflict = false;
 
+    let approved=false;
     const currentDetail = () =>
       makeMultifileDetail({
         revision,
@@ -323,7 +325,7 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       }
 
       if (url.endsWith('/items/prop_air_multi') && method === 'GET') {
-        return makeJsonResponse({ ok: true, code: 'OK', data: currentDetail(), request_id: 'req_det' });
+        return makeJsonResponse({ok:true,code:'OK',data:approved?{...currentDetail(),status:'approved',approved_revision:revision,approved_by_username:'ops-admin',approved_at:'2026-12-14T10:05:00Z'}:currentDetail(),request_id:'req_det'});
       }
 
       if (url.endsWith('/draft') && method === 'PATCH') {
@@ -351,20 +353,8 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
         return makeJsonResponse({ ok: true, code: 'OK', data: currentDetail(), request_id: 'req_patch' });
       }
 
-      if (url.endsWith('/decide') && method === 'POST') {
-        return makeJsonResponse({
-          ok: true,
-          code: 'OK',
-          data: {
-            ...currentDetail(),
-            status: 'approved',
-            approved_revision: revision,
-            approved_by_username: 'ops-admin',
-            approved_at: '2026-12-14T10:05:00Z',
-          },
-          request_id: 'req_approve',
-        });
-      }
+      if(url.endsWith('/preview')) return previewResponse(init);
+      if(url.endsWith('/batch-decision') && method==='POST'){approved=true;return decisionResponse('prop_air_multi');}
 
       return makeJsonResponse({ ok: false, code: 'NOT_FOUND', message: url, request_id: 'req_404' }, 404);
     });
@@ -377,24 +367,18 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     );
 
     await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
-    // Overview tab initially rendered with 4 tabs & blocker summary
-    await waitFor(() => {
-      expect(screen.getByTestId('review-tab-panel-overview')).toBeInTheDocument();
-    });
-    expect(screen.getByTestId('tab-review-files')).toHaveTextContent('文件差异 (3)');
-    expect(screen.getByTestId('tab-review-evidence')).toHaveTextContent('(2 阻塞)');
+    await screen.findByRole('region',{name:'提案概览'});
+    expect(screen.getAllByLabelText('文件视图')).toHaveLength(3);
+    expect(screen.getByTestId('distill-blocking-badge-prop_air_multi')).toHaveTextContent('2 项阻塞');
 
     // Client-side blocker prevents approve with open conflict & unresolved pending item
     expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
-    expect(screen.getByTestId('overview-blocking-alert')).toHaveTextContent('证据冲突');
+    expect(screen.getByRole('region',{name:'提案概览'})).toHaveTextContent('证据冲突');
 
-    // Files tab preserves independent buffers across file switches + 409 conflict preservation
-    await user.click(screen.getByTestId('tab-review-files'));
-    await user.click(screen.getByTestId('btn-select-file-mappings/air_order.mapping.yaml'));
-    const yamlEditor = screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement;
-    await user.type(yamlEditor, '\n# local unsaved map edit');
-    await user.click(screen.getByTestId('btn-select-file-ontology/air.ontology.yaml'));
-    await user.click(screen.getByTestId('btn-select-file-mappings/air_order.mapping.yaml'));
+    const yamlEditor=openSource('mappings/air_order.mapping.yaml');
+    fireEvent.change(yamlEditor,{target:{value:(yamlEditor as HTMLTextAreaElement).value+'\n# local unsaved map edit'}});
+    await user.click(screen.getAllByText('完整正文')[0]);
+    await user.click(screen.getAllByText('源码差异')[0]);
     expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).toContain(
       '# local unsaved map edit',
     );
@@ -410,23 +394,27 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     );
 
     // Resolve conflict + pending item on Evidence tab and save evidence-only rev 2
-    await user.click(screen.getByTestId('tab-review-evidence'));
-    await user.type(screen.getByTestId('input-conflict-rationale-cnf_refund'), '采纳财务月报全税费扣减口径');
+    await user.click(screen.getByTestId('btn-reload-latest-revision'));
+    await screen.findByTestId('input-conflict-rationale-cnf_refund');
+    expect((openSource('mappings/air_order.mapping.yaml') as HTMLTextAreaElement).value).toContain('# local unsaved map edit');
+    fireEvent.change(screen.getByTestId('input-conflict-rationale-cnf_refund'),{target:{value:'采纳财务月报全税费扣减口径'}});
     await user.selectOptions(screen.getByTestId('select-conflict-status-cnf_refund'), 'resolved');
     await user.selectOptions(screen.getByTestId('select-pending-status-pnd_sql_check'), 'RESOLVED');
-    await user.type(screen.getByTestId('input-evidence-rationale'), '已与财务与数仓负责人双签确认');
-    await user.click(screen.getByTestId('btn-save-evidence-revision'));
+    fireEvent.change(screen.getByTestId('input-pending-note-pnd_sql_check'),{target:{value:'SQL 已核验'}});
+    await user.click(screen.getByText('更多依据'));
+    fireEvent.change(screen.getByTestId('input-evidence-rationale'),{target:{value:'已与财务与数仓负责人双签确认'}});
+    await user.click(screen.getByText('保存裁决草稿'));
 
     await waitFor(() => {
       expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 2');
     });
 
     // Check Impact tab shows reverse dependency
-    await user.click(screen.getByTestId('tab-review-impact'));
+    await user.click(screen.getByText('影响范围与下游依赖'));
     expect(screen.getByTestId('review-tab-panel-impact')).toHaveTextContent('semantic_models/refund.semantic_model.yaml');
 
     // Back to Overview and inspect rev 1 read-only historical view
-    await user.click(screen.getByTestId('tab-review-overview'));
+    await user.click(screen.getByText('修订与审批记录'));
     await user.click(screen.getByTestId('btn-inspect-rev-1'));
     await waitFor(() => {
       expect(screen.getByTestId('historical-revision-banner')).toBeInTheDocument();
@@ -434,7 +422,7 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     expect(screen.queryByTestId('btn-distill-approve')).not.toBeInTheDocument();
 
     // Return to rev 2 and approve cleanly
-    await user.click(screen.getByTestId('btn-inspect-rev-2'));
+    await user.click(screen.getByText('修订与审批记录'));await user.click(screen.getByTestId('btn-inspect-rev-2'));
     await waitFor(() => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
     });
@@ -442,24 +430,25 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     const checks=screen.getAllByLabelText(/^已核对 /);
     expect(checks).toHaveLength(3);
     for(const check of checks) await user.click(check);
-    await user.click(screen.getByRole('button',{name:'仅批准，等待提交'}));
+    await user.click(screen.getByTestId('btn-inline-confirm-approve'));
     await waitFor(() => {
       expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
     });
 
     // Mobile back button resets detail drawer while preserving queue filter
     await user.click(screen.getByRole('button', {name:'返回审校列表'}));
-    await user.click(screen.getByRole('button', {name:'筛选'}));
-    await user.selectOptions(screen.getByTestId('select-distill-status-filter'), 'pending_review');
+    await user.click(screen.getByRole('tab',{name:/全部提案/}));await user.click(screen.getByRole('button',{name:'筛选'}));
+    await user.selectOptions(screen.getByLabelText('提案状态'), 'pending_review');
     await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     await waitFor(() => {
       expect(screen.getByTestId('btn-mobile-back-to-list')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-mobile-back-to-list'));
     expect(screen.getByTestId('distill-item-prop_air_multi')).toHaveFocus();
-    expect(screen.queryByTestId('distill-detail-panel')).toBeNull();
+    expect(screen.queryByRole('region',{name:'提案概览'})).toBeNull();
+    expect(screen.getByTestId('distill-detail-panel')).toHaveTextContent('请从左侧队列');
     expect(
-      (screen.getByTestId('select-distill-status-filter') as HTMLSelectElement).value,
+      (screen.getByLabelText('提案状态') as HTMLSelectElement).value,
     ).toBe('pending_review');
 
     // Switching project clears previous project detail cleanly without cross-project detail fetch

@@ -1,7 +1,22 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { DistillationProposalDetail, ProposalFileSnapshot } from '../lib/distillationApi';
+import { SignedProposalCheck } from './SignedProposalCheck';
+import { resolveApproveAction } from '../lib/reviewPresentation';
 import { InlineFinalCheck, type InlineFinalCheckProps, type InlinePreviewState } from './InlineFinalCheck';
+
+it('没有仅证据发布权限时，即使单条核对被挂载也不请求预览', () => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 403 }));
+  try {
+    const resolution = resolveApproveAction({ canAlign: true, canReadBuilds: false, evidenceOnly: true });
+    render(<SignedProposalCheck detail={makeDetail({evidence_only:true})} resolution={resolution} evidenceOnly
+      disclosed={false} comment="" batchOnly={false} submitting={false} close={vi.fn()} confirm={vi.fn()} onFailure={vi.fn()}/>);
+    expect(screen.getByTestId('btn-inline-confirm-approve')).toBeDisabled();
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+  }
+});
 
 const baseFiles: ProposalFileSnapshot[] = [
   { file_path: 'ontology/air.ontology.yaml', layer: 'ontology', operation: 'update', yaml_content: 'display_name: 净售票额', diff_text: '- display_name: 旧净售票额\n+ display_name: 净售票额', content_sha256: '1'.repeat(64), base_commit: 'abc123', structured_doc: {}, template_version: 1 },

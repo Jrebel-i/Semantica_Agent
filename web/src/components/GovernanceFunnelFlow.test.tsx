@@ -1,3 +1,4 @@
+import { openClues } from '../test/reviewFixtures';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { UnsavedChanges } from './UnsavedChanges';
@@ -17,18 +18,22 @@ const inbox = { items: [], page: 1, page_size: 20, total: 0, total_pages: 1, sna
 function start(handle: (path: string, method: string, body: unknown) => Response | Promise<Response> | undefined, current = project, protect = false) {
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
     const path = url.replace('/api/v1/distillation/dw/', '');
+    if(path.startsWith('items?')) return ok({items:[],total:0});
     return handle(path, init.method ?? 'GET', init.body ? JSON.parse(String(init.body)) : undefined) ??
       ok(path.includes('/inbox') || path.startsWith('inbox') ? inbox : path.endsWith('/policy') ? { ...policy, policy_version: 1 } :
         path.endsWith('/domains') ? { items: [] } : null);
   }));
   if (protect) {
     const router = createMemoryRouter([{ path: '/', element: <UnsavedChanges>{ui(current)}</UnsavedChanges> }]);
-    return render(<RouterProvider router={router} />);
+    const view=render(<RouterProvider router={router} />); openClues(); return view;
   }
-  return render(ui(current));
+  const view=render(ui(current)); openClues(); return view;
 }
 afterEach(() => vi.unstubAllGlobals());
-const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }));
+const click = async (name: string) => {
+  if(['治理策略','演进漏斗'].includes(name)) fireEvent.click(screen.getByLabelText('更多工具'));
+  fireEvent.click(await screen.findByRole('button',{name}));
+};
 const change = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
 it.each([undefined,true])('读取外部 MCP 贡献策略并仅保存切换项，原值 %s', async initial => {
@@ -205,19 +210,24 @@ it.each([['PUBLISHED_UNVERIFIED', '已发布待复验', 'VERIFIED_RESOLVED'], ['
     await screen.findByText('首版交付');
     expect(screen.getAllByText(badge).length).toBeGreaterThan(0);
     expect(screen.getByLabelText('发布版本 ID')).toHaveValue('rel1');
+    const readsBeforeVerification=app.caseReads();
     change('复验结论', outcome);
     if (outcome === 'REGRESSED') expect(screen.getByText(/自动重新打开事项并升至 P1/)).toBeVisible();
     change('复验依据', '同题回放');
     const submit = screen.getByRole('button', { name: '提交复验' });
-    fireEvent.click(submit);
-    fireEvent.click(submit);
+    await act(async()=>{
+      fireEvent.click(submit);
+      fireEvent.click(submit);
+    });
     await screen.findByText(/发布版本未覆盖该提案/);
+    expect(app.writes).toHaveLength(1);
     expect(app.reads()).toBe(1);
     expect(screen.getByLabelText('复验依据')).toHaveValue('同题回放');
     change('发布版本 ID', 'rel2');
+    expect(screen.getByLabelText('发布版本 ID')).toHaveValue('rel2');
     fireEvent.click(submit);
     await waitFor(() => expect(app.reads()).toBe(2));
-    await waitFor(() => expect(app.caseReads()).toBeGreaterThan(1));
+    await waitFor(() => expect(app.caseReads()).toBeGreaterThan(readsBeforeVerification));
     expect(app.writes).toEqual(['rel1', 'rel2'].map(release_id => ({ release_id, outcome, basis: '同题回放' })));
     if (outcome === 'REGRESSED') {
       await screen.findByLabelText('处置方式');
@@ -293,7 +303,7 @@ it('归档项目仍可查阅已提交事项历史，禁止写入策略、域、�
   caseFlow('COMMITTED', true);
   fireEvent.click(await screen.findByTestId('distill-item-p'));
   await screen.findByText('首版交付');
-  expect(screen.getByText('已提交')).toBeVisible();
+  expect(screen.getByRole('region',{name:'发布后复验'})).toHaveTextContent('已提交');
   await click('治理策略');
   for (const name of ['保存治理策略', '手动触发', '登记业务域', '提交复验']) {
     expect(await screen.findByRole('button', { name })).toBeDisabled();
@@ -352,6 +362,7 @@ it('不同事项独立保留复验依据，失权后清空全部受限草稿', a
   await screen.findByLabelText('新业务域');
   change('新业务域', '临时域');
   app.rerender(<DistillationReviewPanel project={project} subView="all" canAlign={false} />);
+  openClues();
   await open('p');
   expect(screen.getByLabelText('复验依据')).toHaveValue('');
   await click('治理策略');
@@ -978,7 +989,7 @@ it('同项目切换 currentUserId 时隔离并清空治理与复验草稿', asyn
   await click('治理策略');
   await screen.findByLabelText('每日 LLM 调用预算');
   change('每日 LLM 调用预算', '42');
-  app.rerender(<DistillationReviewPanel project={project} subView="all" currentUserId="bob" canAlign />);
+  app.rerender(<DistillationReviewPanel project={project} subView="all" currentUserId="bob" canAlign />); openClues();
   fireEvent.click(await screen.findByTestId('distill-item-p'));
   await screen.findByText('首版交付');
   expect(screen.getByLabelText('复验依据')).toHaveValue('');

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema.generated';
+import type { ApiResult } from '../lib/apiClient';
 import { getFunnel, getVerifications, useGovernanceRequest, verifyCase, type Unauthorized, type VerifyInput } from '../lib/governanceApi';
 import { RequestFeedback } from './EvolutionGovernancePanel';
 import { StatusBadge } from './ui/StatusBadge';
 
 type Schema = components['schemas'];
-type Props = { projectId: string; onUnauthorized?: Unauthorized; revision?: number };
+type Props = { projectId: string; onUnauthorized?: Unauthorized; onDenied?: (result: ApiResult<unknown>) => void; revision?: number };
 const stages = [
   ['total_turns', '问数轮次'], ['retrieval_hit', '检索命中'], ['clarification_triggered', '澄清触发'],
   ['sql_validated', 'SQL 校验'], ['sql_executed', 'SQL 执行'], ['corrections_submitted', '纠错提交'],
@@ -18,9 +19,9 @@ const field = 'w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p
 export function EvolutionFunnelPanel(props: Props) {
   return <Funnel key={props.projectId} {...props} />;
 }
-function Funnel({ projectId, onUnauthorized, revision }: Props) {
+function Funnel({ projectId, onUnauthorized, onDenied, revision }: Props) {
   const [days, setDays] = useState(30);
-  const request = useGovernanceRequest(signal => getFunnel(projectId, days, signal), onUnauthorized, { revision: `${days}:${revision}` });
+  const request = useGovernanceRequest(signal => getFunnel(projectId, days, signal), onUnauthorized, { revision: `${days}:${revision}`, onDenied });
   const { busy } = request;
   const data = request.ready && request.data?.days === days ? request.data : undefined;
   const budget = data?.daily_budget;
@@ -63,16 +64,16 @@ export type VerificationDraft = VerifyInput & {
 };
 export type VerificationSyncSource = 'direct' | 'confirmed' | 'external_change';
 const sensitive = (text: string) => /\b(?:sk-[a-z0-9_-]+|bearer\s+\S+|eyJ[a-z0-9_-]+)/i.test(text);
-type VerificationProps = Props & { caseId: string; proposalId?: string | null; status: string; readOnly: boolean; currentUserId?: string;
+type VerificationProps = Props & { onDenied?: (result: ApiResult<unknown>) => void; caseId: string; proposalId?: string | null; status: string; readOnly: boolean; currentUserId?: string;
   draft?: VerificationDraft; changeDraft: (value?: VerificationDraft) => void; onVerified: (record: Schema['Verification'], source?: VerificationSyncSource) => void };
 export function CaseVerificationCard(props: VerificationProps) {
   const { projectId, caseId, proposalId, status, readOnly } = props;
   if (!caseId || !['PUBLISHED_UNVERIFIED', 'COMMITTED', 'VERIFIED_RESOLVED'].includes(status)) return null;
   return <Verification key={JSON.stringify([projectId, caseId, proposalId ?? null, status, readOnly])} {...props} />;
 }
-function Verification({ projectId, caseId, proposalId, status, readOnly, currentUserId, onUnauthorized, onVerified, draft, changeDraft }: VerificationProps) {
+function Verification({ projectId, caseId, proposalId, status, readOnly, currentUserId, onUnauthorized, onDenied, onVerified, draft, changeDraft }: VerificationProps) {
   const activeDraft = draft && (draft.proposalId ?? null) === (proposalId ?? null) ? draft : undefined;
-  const request = useGovernanceRequest(signal => getVerifications(projectId, caseId, signal), onUnauthorized, { pending: activeDraft?.pending });
+  const request = useGovernanceRequest(signal => getVerifications(projectId, caseId, signal), onUnauthorized, { pending: activeDraft?.pending, onDenied });
   const { busy, ready, error, uncertain } = request;
   const records = request.data?.items ?? [];
   const form: VerificationDraft = activeDraft ?? { release_id: records[0]?.release_id ?? '', basis: '', outcome: 'VERIFIED_RESOLVED', proposalId: proposalId ?? null };
