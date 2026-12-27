@@ -1,4 +1,8 @@
 import {useEffect,useState} from 'react';
+import {Button} from './ui/Button';
+import {Panel} from './ui/Panel';
+import {StatusBadge} from './ui/StatusBadge';
+import {Toolbar} from './ui/Toolbar';
 import {EvaluationDiagnosticsPanel} from './EvaluationDiagnosticsPanel';
 import type {ApiRequestOptions} from '../lib/apiClient';
 import {modelLabel} from './operationLabels';
@@ -18,11 +22,28 @@ const failures:Record<string,string>={
 const percentage=(value:number|null)=>value===null?'不适用':Number((value*100).toFixed(2))+'%';
 const verdict=(value:boolean|null)=>value==null?'未验证':value?'通过':'未通过';
 
-function Metrics({report}:{report:Report}){
-  return <section className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+function failure(result:Result){
+  return result.status==='completed' && (
+    [result.answer_ok,result.clarification_ok,result.result_ok].includes(false) ||
+    (result.recall_denominator>0 && (result.recall===0 || result.missing_refs.length>0))
+  );
+}
+
+function Metrics({report,title}:{report:Report;title:string}){
+  const mismatches=report.items.filter(failure).length;
+  const unauthorized=report.items.filter(item=>item.status==='unauthorized').length;
+  const pending=report.items.filter(item=>item.status==='pending_confirmation').length;
+  return <Panel title={title} className="space-y-3" badge={<StatusBadge tone="neutral">共 {report.total} 题</StatusBadge>}>
     <p className="font-semibold">运行 {report.run_id} · {report.created_at}</p>
     <p>固定发布 <code>{report.release_id}</code> · {report.backend} · 数据版本 {report.data_version}</p>
-    <p>Agent {report.agent_runner} / 模型 {modelLabel(report.model_id)} · 共 {report.total} 题 · 失败 {report.failed} · 未完成 {report.unfinished} · 未授权 {report.unauthorized}</p>
+    <p>Agent {report.agent_runner} / 模型 {modelLabel(report.model_id)}</p>
+    <div className="flex flex-wrap gap-2 tabular-nums">
+      <StatusBadge tone={report.failed?'danger':'neutral'}>执行失败 {report.failed}</StatusBadge>
+      <StatusBadge tone={mismatches?'amber':'neutral'}>不通过 {mismatches}</StatusBadge>
+      <StatusBadge tone="neutral">未运行 · 未授权 {unauthorized}</StatusBadge>
+      {pending>0 && <StatusBadge tone="info">待本人确认 {pending}</StatusBadge>}
+      <StatusBadge tone={report.unfinished?'info':'neutral'}>未完成 {report.unfinished}</StatusBadge>
+    </div>
     <div className="grid gap-3 sm:grid-cols-3">
       {(['recall','clarification','consistency'] as const).map((key,i)=>{
         const metric=report[key];
@@ -32,7 +53,7 @@ function Metrics({report}:{report:Report}){
         </div>;
       })}
     </div>
-  </section>;
+  </Panel>;
 }
 
 function Outcomes({item,prior}:{item:Result;prior?:Result}){
@@ -42,26 +63,24 @@ function Outcomes({item,prior}:{item:Result;prior?:Result}){
     ['业务回答',item.answer_ok,prior?.answer_ok],
     ['结果一致',item.result_ok,prior?.result_ok],
   ] as const;
-  return <div className="grid gap-2 text-[13px] sm:grid-cols-2">
+  return <div className="grid gap-2 rounded-lg bg-[var(--tint2)] p-3 text-[13px] sm:grid-cols-2">
     {values.map(([label,now,old])=>{
       const direction=old==null || now==null || item.status!=='completed' || prior?.status!=='completed'?'':
         now>old?'提升':now<old?'退步':'持平';
       const show=(v:typeof now)=>typeof v==='number'?percentage(v):verdict(v);
-      return <p key={label}>{label} · {old!==undefined && show(old)+' → '}{show(now)} {direction}</p>;
+      return <p key={label} className={direction==='退步'?'font-medium text-[var(--danger)]':direction==='提升'?'font-medium text-[var(--accent)]':''}>{label} · {old!==undefined && show(old)+' → '}{show(now)} {direction}</p>;
     })}
   </div>;
 }
 
 type Props={report:Report;baseline:Report|null;disabled:boolean;canRun:boolean;confirmable:boolean;
   onUnauthorized?:ApiRequestOptions['onUnauthorized'];review:(item:Result)=>void;retry:(item:Result)=>void};
-const action='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+
 export function EvaluationReport({report,baseline,disabled,canRun,confirmable,review,retry,onUnauthorized}:Props){
   const [serverComparison,setServerComparison]=useState<ComparisonReport | null>(null);
   useEffect(()=>{setServerComparison(null);},[report.project_id,report.run_id,baseline?.run_id]);
-  const failure=(result:Result)=>result.status==='completed' && (
-    [result.answer_ok,result.clarification_ok,result.result_ok].includes(false) ||
-    (result.recall_denominator>0 && (result.recall===0 || result.missing_refs.length>0))
-  );
+  const [exceptionsOnly,setExceptionsOnly]=useState(false);
+  const exceptions=report.items.filter(item=>item.status!=='completed' || failure(item));
   const previous=new Map(baseline?.items.map(item=>[item.case_id,item]));
   const serverItems=serverComparison &&
     serverComparison.baseline_run.run_id===baseline?.run_id &&
@@ -76,11 +95,11 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
   });
   const present=new Set(report.items.map(item=>item.case_id));
   return <>
-    <h3 className="font-semibold">当前报告</h3>
-    <Metrics report={report}/>
+    <div className={baseline?'grid gap-4 xl:grid-cols-2':''}>
+      {baseline && <Metrics title="基准报告" report={baseline}/>}
+      <Metrics title="当前报告" report={report}/>
+    </div>
     {baseline && <>
-      <h3 className="font-semibold">基准报告</h3>
-      <Metrics report={baseline}/>
       <p>已对齐 {aligned.length} 题{serverItems ? '（已按服务端核验）' : ''}</p>
       <p className="text-[var(--muted)]">汇总按各次运行的完整范围展示。逐题仅比较相同题号和修订，顺序为基准 → 当前。</p>
       {baseline.items.filter(item=>!present.has(item.case_id)).map(item=>
@@ -88,8 +107,12 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
     </>}
     <EvaluationDiagnosticsPanel key={report.project_id+'/'+report.run_id} report={report} baseline={baseline}
       onUnauthorized={onUnauthorized} onComparison={setServerComparison}/>
-    <h3 className="font-semibold">逐题结果</h3>
-    {report.items.map(item=>{
+    <Toolbar actions={<Button size="sm" aria-pressed={exceptionsOnly} variant={exceptionsOnly?'primary':'secondary'}
+      onClick={()=>setExceptionsOnly(!exceptionsOnly)}>只看异常与未完成 · {exceptions.length}</Button>}>
+      <h2 className="text-[16px] font-semibold">逐题结果</h2>
+    </Toolbar>
+    {exceptionsOnly && !exceptions.length && <p role="status">没有异常或未完成的题目。</p>}
+    {(exceptionsOnly?exceptions:report.items).map(item=>{
       const old=previous.get(item.case_id);
       const serverStatus=serverItems?.get(item.case_id)?.status;
       const serverDrifted=serverStatus==='case_drifted';
@@ -98,10 +121,9 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
       return <details key={item.case_id} className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
         <summary className="cursor-pointer">
           <strong>{item.question}</strong>
-          <span className="ml-2 text-[var(--accent)]">{statuses[item.status]}</span>
-          {failure(item) &&
-            <span className="ml-2 font-medium text-[var(--danger)]">不通过</span>}
-          {item.status==='queued' && <span className="ml-2">未运行</span>}
+          <StatusBadge className="ml-2" tone={item.status==='failed'?'danger':item.status==='unauthorized'?'neutral':'info'}>{statuses[item.status]}</StatusBadge>
+          {failure(item) && <StatusBadge className="ml-2" tone="amber">不通过</StatusBadge>}
+          {item.status==='queued' && <StatusBadge tone="neutral" className="ml-2">未运行</StatusBadge>}
           <span className="mt-1 block text-xs text-[var(--muted)]">{item.case_id} · 修订 {item.revision}</span>
           {old?.status==='unauthorized' && <span className="mr-2">基准未授权</span>}
           {baseline && !prior && (
@@ -119,9 +141,9 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
         {!!item.missing_choices.length && <p>缺失澄清选项 · <span>{item.missing_choices.join('、')}</span></p>}
         {item.error_code && <p>{failures[item.error_code] ?? '请按运行编号核对失败原因'}</p>}
         {canRun && item.status==='failed' && item.retryable && !item.query_exec_ids.length &&
-          <button className={action} disabled={disabled} onClick={()=>retry(item)}>重试此题</button>}
+          <Button variant="primary" disabled={disabled} onClick={()=>retry(item)}>重试此题</Button>}
         {item.status==='pending_confirmation' && !item.query_exec_ids.length &&
-          (confirmable && item.query?<button className={action} disabled={disabled} onClick={()=>review(item)}>核对双 SQL</button>:
+          (confirmable && item.query?<Button variant="primary" disabled={disabled} onClick={()=>review(item)}>核对双 SQL</Button>:
             <p>未授权。请核对活动项目、问数权限、个人只读凭据与测试数据版本。</p>)}
         {!!item.query_exec_ids.length && <p>执行编号 · {item.query_exec_ids.join('、')}</p>}
       </details>;

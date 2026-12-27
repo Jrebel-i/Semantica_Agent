@@ -150,6 +150,7 @@ it.each(['','metric:net_amt'])('transfers an approved ticket once with optional 
   const user=userEvent.setup();
   render(target?<MemoryRouter>{tickets()}</MemoryRouter>:tickets());
   await user.click(await screen.findByText(ticket.question));
+  expect(screen.queryByRole('button',{name:'转为评测题'})).toBeNull();
   // Verify de-anchored & deduplicated datalist option
   const options=document.querySelectorAll('#ticket-targets-T1 option');
   expect(Array.from(options).map(o=>(o as HTMLOptionElement).value)).toEqual(['metric:net_amt']);
