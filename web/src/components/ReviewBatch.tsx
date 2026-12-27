@@ -4,6 +4,10 @@ import type {ApiRequestOptions} from '../lib/apiClient';
 import type {DistillationProposalDetail as Detail} from '../lib/distillationApi';
 import {detectBlockingGate,type ConflictRecord,type FormEditBuffer,type PendingItemRecord} from './DistillationReviewTabs';
 import type {Binding} from './KnowledgeTopics';
+import { X } from 'lucide-react';
+import { ReviewAuditDetails } from './ReviewAuditDetails';
+import { StatusBadge } from './ui/StatusBadge';
+import { labelOf } from '../lib/reviewLabels';
 import { BatchPreviewDrawer } from './BatchPreviewDrawer';
 import type { FieldDraft } from './TargetedFieldEditor';
 import type { QueueFilter } from './EvolutionInboxQueue';
@@ -52,6 +56,40 @@ type State={
 const Context=createContext<State|null>(null);
 export const field='min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
 export function useReview(){return useContext(Context)!;}
+
+function SelectionList({list,approvable,reasons,pending}:{
+  list:Selected[]; approvable:Selected[]; reasons:Map<string,string>; pending:boolean;
+}) {
+  const {choose}=useReview();
+  const remove=(id:string)=><button type="button" className="wb-icon-btn shrink-0" aria-label={`移出 ${id}`}
+    disabled={pending} onClick={()=>choose(id)}><X size={15} aria-hidden="true" /></button>;
+  const chips=<ul className="flex max-h-40 flex-wrap gap-1.5 overflow-auto">
+    {approvable.map(({detail:d,comment})=><li key={d.proposal_id} className="flex max-w-full items-center gap-2 rounded-full bg-[var(--tint2)] pl-3 text-xs">
+      <span className="max-w-56 truncate" title={`${d.title} (${d.proposal_id})`}>{d.title}</span>
+      <span className="shrink-0 text-[var(--sub)]">第 {d.current_revision} 次修订</span>
+      {!comment.trim() && <span className="shrink-0 text-[11px] text-[var(--muted)]">未填驳回理由</span>}
+      {remove(d.proposal_id)}
+    </li>)}
+  </ul>;
+  return <>
+    {list.map(({detail:d,error})=>{
+      if(!error && !reasons.has(d.proposal_id)) return null;
+      return <div key={d.proposal_id} className={`flex items-center justify-between gap-2 rounded-lg px-3 py-1 text-xs ${error?'bg-[var(--rose)] text-[var(--danger)]':'bg-[var(--warm)] text-[var(--warning)]'}`}>
+        <div>
+          <strong>{d.title} · 第 {d.current_revision} 次修订</strong>
+          {reasons.has(d.proposal_id) && <p>{d.proposal_id} · {reasons.get(d.proposal_id)}，批量批准时跳过。</p>}
+          {error && <p role="alert">{error}。保留原稿，请移出后核对最新修订。</p>}
+        </div>
+        {remove(d.proposal_id)}
+      </div>;
+    })}
+    {approvable.length>3 ? <details>
+      <summary className="cursor-pointer text-xs text-[var(--accent)] open:mb-2">查看可批准的 {approvable.length} 项</summary>
+      {chips}
+    </details> : approvable.length>0 && chips}
+    {list.some(row=>!row.comment.trim()) && <p className="text-xs text-[var(--sub)]">驳回须填写理由，未填写时跳过。</p>}
+  </>;
+}
 
 export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canReadBuilds}:{
   canReadBuilds:boolean;
@@ -122,29 +160,32 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
   if(denied) return <p role="alert">当前无权访问此来源，请检查项目权限。</p>;
   return <Context.Provider value={{sideDrafts,saveSide,selected,choose,drafts,queues,inboxFilters,filters,refreshed,deny}}>
     {result && <p role="status">{result}</p>}
-    {list.length>0 && <section className="mb-3 space-y-2 rounded-xl bg-[var(--tint)] p-3 text-sm [overflow-wrap:anywhere]">
-      <p>跨页已选 {list.length} / 50 项 · 仅处理核对过的保存版本</p>
-      {list.map(({detail:d,error,comment})=><div key={d.proposal_id}>
-        {d.title} · {d.proposal_id} · rev {d.current_revision}
-        {!comment.trim() && <p>驳回须填写理由，未填写时跳过。</p>}
-        {reasons.has(d.proposal_id) && <p>{d.proposal_id} · {reasons.get(d.proposal_id)}，批量批准时跳过。</p>}
-        {error && <p role="alert">{error}。保留原稿，请移出后核对最新修订。</p>}
-        <button className="ml-2 underline" disabled={pending} onClick={()=>choose(d.proposal_id)}>移出 {d.proposal_id}</button>
-      </div>)}
-      <div className="flex flex-wrap gap-2">
-        <button className={field} disabled={pending || !approvable.length} onClick={()=>setAction('approve')}>批量批准</button>
-        <button className={field} disabled={pending || !rejectable.length} onClick={()=>setAction('reject')}>批量驳回</button>
+    {list.length>0 && <section className="mb-3 space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-sm [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p>跨页已选 {list.length} / 50 项 · 仅处理核对过的保存版本</p>
+        <div className="flex flex-wrap gap-2">
+          <button className="wb-btn wb-btn-primary" disabled={pending || !approvable.length} onClick={()=>setAction('approve')}>批量批准</button>
+          <button className="wb-btn wb-btn-danger" disabled={pending || !rejectable.length} onClick={()=>setAction('reject')}>批量驳回</button>
+        </div>
       </div>
+      <SelectionList list={list} approvable={approvable} reasons={reasons} pending={pending} />
     </section>}
     {action && <BatchPreviewDrawer canCommit={canAlign} canPublish={canAlign && canReadBuilds} needsPublish={needsPublish} projectId={projectId} items={items} initialMode={action==='reject'?'none':needsPublish?'approve_publish':'approve_handoff'}
       close={()=>setAction(null)} done={finish} denied={result=>{if(result.httpStatus===401) onUnauthorized?.(result);deny();}}>
       <div className="space-y-3 [overflow-wrap:anywhere]">
         {targets.length<list.length && <p>跳过 {list.length-targets.length} 项，保留勾选以便核对。</p>}
-        {targets.map(({detail:d,comment})=><section key={d.proposal_id}>
-          <h3>{d.title} · {d.proposal_id} · rev {d.current_revision}</h3>
-          <p>意见 · {comment || '未填写'}</p>
-          <p>清单 {d.manifest_sha256} · 证据 {d.evidence_sha256}</p>
-          <details open><summary>完整候选</summary><SavedFiles detail={d}/></details>
+        {targets.map(({detail:d,comment})=><section key={d.proposal_id} className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold">{d.title}</h3>
+            <StatusBadge tone="neutral">第 {d.current_revision} 次修订</StatusBadge>
+          </div>
+          <p className="whitespace-pre-wrap text-[var(--sub)]">意见 · {comment || '未填写'}</p>
+          <ReviewAuditDetails items={[
+            {label:'提案编号',value:d.proposal_id},
+            {label:'清单指纹 (SHA-256)',value:d.manifest_sha256},
+            {label:'证据指纹 (SHA-256)',value:d.evidence_sha256},
+          ]} />
+          <details open><summary className="cursor-pointer font-medium text-[var(--accent)]">完整候选</summary><SavedFiles detail={d}/></details>
         </section>)}
       </div>
     </BatchPreviewDrawer>}
@@ -153,9 +194,11 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
 }
 
 export function SavedFiles({detail}:{detail:Detail}){
-  return detail.files.map(f=><div key={f.file_path}>
-    <p>{detail.impact_summary?.evidence_only ? '原文件（无变更）' : f.operation} · {f.file_path} · 基准 {f.base_commit ?? '未知'}</p>
-    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-[var(--sheet)] p-2">{f.operation==='delete'?f.diff_text:f.yaml_content}</pre>
+  const unchanged=detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only';
+  return detail.files.map(f=><div key={f.file_path} className="mt-2 space-y-1 text-xs [overflow-wrap:anywhere]">
+    <p className="font-mono">{unchanged ? '原文件（无变更）' : labelOf({create:'新增',update:'修订',delete:'删除'},f.operation)} · {f.file_path}</p>
+    <p className="text-[var(--sub)]">基准 {f.base_commit ?? '未知'}</p>
+    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-3 font-mono leading-5">{f.operation==='delete'?f.diff_text:f.yaml_content}</pre>
   </div>);
 }
 
@@ -172,13 +215,13 @@ export function ReviewChoice({detail,dirty,comment,disclosed,read}:{detail:Detai
     else if(row && row.comment!==comment) choose(id,{...row,comment});
   },[dirty,stale,detail.status,choose,id,row,comment]);
   if(detail.status!=='pending_review') return null;
-  return <div className="text-xs">
-    {!layered && <details><summary className="cursor-pointer">核对整份已保存内容（{detail.files.length} 个文件）</summary>
+  return <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+    {!layered && <details className="w-full"><summary className="cursor-pointer text-[var(--accent)]">核对整份已保存内容（{detail.files.length} 个文件）</summary>
       <SavedFiles detail={detail}/>
     </details>}
-    {layered && <button className={field} disabled={dirty} onClick={read}>逐文件核对</button>}
-    <label className="inline-flex items-center gap-2 py-2">
-      <input type="checkbox" checked={!!row} disabled={dirty || (layered && !row) || !detail.evidence_sha256 ||
+    {layered && <button type="button" className="wb-btn wb-btn-border" disabled={dirty} onClick={read}>逐文件核对</button>}
+    <label className="inline-flex items-center gap-2 py-2 text-[var(--sub)] has-[:checked]:text-[var(--accent)]">
+      <input type="checkbox" className="size-4 shrink-0" checked={!!row} disabled={dirty || (layered && !row) || !detail.evidence_sha256 ||
         !detail.manifest_sha256 || (!row && selected.size>=50)}
         onChange={e=>choose(id,e.target.checked && !layered?{detail,comment,disclosed:disclosed && disclosureReady(detail,true)}:undefined)}/>
       已审阅整份修订，加入批量
