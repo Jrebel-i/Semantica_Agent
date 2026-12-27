@@ -22,7 +22,8 @@ export function setFieldEdit(draft: ReviewDraftState, edit: FieldEdit & ({ path:
   const { ref, key, sha, text } = edit;
   const file = draft[path];
   const fieldEdits = { ...file?.fieldEdits, [fieldEditId(ref, key)]: { ref, key, sha, text } };
-  return { ...draft, [path]: { ...file, fieldEdits, baseSha: file?.baseSha ?? sha, mode: 'structured' } };
+  const nextBaseSha = !sha || (file?.baseSha !== undefined && file.baseSha !== sha) ? '' : sha;
+  return { ...draft, [path]: { ...file, fieldEdits, baseSha: nextBaseSha, mode: 'structured' } };
 }
 export function undoFileEdit(draft: ReviewDraftState, filePath: string): ReviewDraftState {
   const next = { ...draft };
@@ -49,12 +50,15 @@ export function setFileSourceEdit(
   baseSha: string,
 ): ReviewDraftState {
   const priorSha = draft[filePath]?.baseSha;
+  const resolvedSha = typeof baseSha === 'string' && baseSha.length > 0 && (priorSha === undefined || priorSha === baseSha)
+    ? baseSha
+    : '';
   return {
     ...draft,
     [filePath]: {
       fieldEdits: {},
       rawContent,
-      baseSha: priorSha !== undefined ? priorSha : baseSha,
+      baseSha: resolvedSha,
       mode: 'source',
     },
   };
