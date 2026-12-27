@@ -140,7 +140,7 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
     </article>)}
     {detail?.evidence_items?.map((e,i)=><p key={i}>{String(e.target_ref ?? '')} · {String(e.excerpt ?? '')}</p>)}
     {!caseId && !detail?.evidence_items?.length && <p>暂无立场或证据摘录</p>}
-    <fieldset disabled={disabled} className="min-w-0">
+    <fieldset disabled={disabled || !!staleDraft} className="min-w-0">
       {data && !data.proposal_id && <CaseForm {...editor} projectId={projectId} data={data} denied={denied} done={done}/>}
       {detail?.status==='pending_review' && (!caseId || data) && <Resolutions {...editor} data={data} detail={detail} resolve={resolve}/>}
     </fieldset>

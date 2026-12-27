@@ -28,6 +28,7 @@ function mappingFields(doc:Doc, binding:Doc, ontologies:Doc[]) {
     .filter(c=>object(object(c.annotations).semantica).ref===binding.concept_ref);
   if(frozen.length && (definitions.length!==1 || typeof definitions[0].concept!=='string')) return;
   const concept=definitions[0]?.concept ?? (typeof binding.concept==='string' ? binding.concept : undefined);
+  const identifyBy=Array.isArray(definitions[0]?.identify_by) ? definitions[0].identify_by : null;
   // Never guess concept name from snake_case ref: without an ontology file in the revision,
   // require global uniqueness of the ordered fields tuple across the entire mapping file.
   if(!concept && bindings.filter(b=>same(b.fields)).length!==1) return;
@@ -35,7 +36,13 @@ function mappingFields(doc:Doc, binding:Doc, ontologies:Doc[]) {
   const matches=records(doc.concept_mappings).filter(cm=>typeof cm.concept==='string' && (!concept || cm.concept===concept))
     .flatMap(cm=>records(cm.object_mappings)).filter(obj=>{
       const refs=records(obj.referent_mappings);
-      if(relPath && refs.length && JSON.stringify(refs.map(r=>r.relationship))!==JSON.stringify(relPath)) return false;
+      if(relPath){
+        if(refs.length){
+          if(JSON.stringify(refs.map(r=>r.relationship))!==JSON.stringify(relPath)) return false;
+        }else if(!identifyBy || identifyBy.length!==1 || JSON.stringify(identifyBy)!==JSON.stringify(relPath)){
+          return false;
+        }
+      }
       return true;
     }).map(obj=>{
       const refs=records(obj.referent_mappings);

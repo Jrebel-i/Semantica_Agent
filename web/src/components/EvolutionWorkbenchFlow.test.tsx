@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { projectFixture } from '../test/projectFixtures';
 import { jsonResponse, okResponse } from '../test/httpFixtures';
@@ -10,6 +11,7 @@ import { targetedFiles } from './TargetedFieldEditor';
 import { filesConfirmed } from './LayeredCandidateReader';
 import type { DistillationProposalDetail } from '../lib/distillationApi';
 import { locateSemanticField } from './SemanticFile';
+import { UnsavedChanges } from './UnsavedChanges';
 
 const project=projectFixture({project_id:'dw',type:'warehouse',name:'航旅'});
 const path='ontology/air.ontology.yaml';
@@ -39,6 +41,15 @@ function start(handler:(url:string,body:unknown)=>Response|Promise<Response>|und
   });
   vi.stubGlobal('fetch',fetch);
   return {...render(ui()),fetch};
+}
+function startGuarded(handler:(url:string,body:unknown)=>Response|Promise<Response>|undefined=()=>undefined){
+  const fetch=vi.fn(async(url:string,init:RequestInit)=>{
+    const route=url.replace('/api/v1/distillation/dw/','');
+    return handler(route,init.body?JSON.parse(String(init.body)):null) ?? ok(route.startsWith('inbox')?inbox([row('a'),row('b')]):proposal(route.split('/').at(-1)));
+  });
+  vi.stubGlobal('fetch',fetch);
+  const router=createMemoryRouter([{path:'/',element:<UnsavedChanges>{ui()}</UnsavedChanges>}]);
+  return {...render(<RouterProvider router={router}/>),fetch};
 }
 const click=(label:string)=>fireEvent.click(screen.getByRole('button',{name:label}));
 async function open(){fireEvent.click(await screen.findByTestId('distill-item-a'));await screen.findByText('定义 a');}
@@ -398,36 +409,134 @@ it('批量提交等待响应时禁止重复点击，无资产或构建权限不�
   await screen.findByText(/本批成功 1 项/);
 });
 
-it('B4: 409 刷新后 generation/revision 变化时展示旧右栏草稿并支持恢复或舍弃释放未保存保护',async()=>{
+it('B4: 409 刷新同步重载详情；仅 revision 变化也能检出旧右栏草稿、禁用覆写、支持恢复或舍弃并释放未保存保护',async()=>{
   resize(1366);
-  let gen=1;
-  start(url=>{
+  let rev=1;
+  let sources=[{source_channel:'correction',source_id:'r'},{source_channel:'correction',source_id:'old_src'}];
+  startGuarded(url=>{
     if(url.includes('page=2')) return jsonResponse({},409);
-    if(url.startsWith('inbox')) return ok({...inbox([{...row('a','c'),generation:gen}]),total_pages:2});
-    if(url==='cases/c') return ok({...row('a','c'),generation:gen,signals:[],claim_groups:[]});
-    if(url==='items/a') return ok({...proposal(),current_revision:gen,revision_sources:[{source_channel:'correction',source_id:'r'}]});
+    if(url.startsWith('inbox')) return ok({...inbox([row('a','c')]),total_pages:2});
+    if(url==='cases/c') return ok({...row('a','c'),signals:[],claim_groups:[]});
+    if(url==='items/a') return ok({...proposal(),current_revision:rev,revision_sources:sources});
   });
   await open();
   fireEvent.change(await screen.findByLabelText('裁决说明'),{target:{value:'旧版裁决说明'}});
   fireEvent.change(screen.getByLabelText(/纠错 r/),{target:{value:'accepted'}});
-  gen=2;
+  fireEvent.change(screen.getByLabelText(/纠错 old_src/),{target:{value:'rejected'}});
+  // 离开保护已激活
+  const guardBefore=new Event('beforeunload',{cancelable:true});
+  window.dispatchEvent(guardBefore);
+  expect(guardBefore.defaultPrevented).toBe(true);
+
+  // 仅 proposal revision 变化（case generation 不变），409 刷新必须重载 items/a 并过滤掉已失效的 old_src
+  rev=2;
+  sources=[{source_channel:'correction',source_id:'r'}];
   click('下一页');
   fireEvent.click(await screen.findByText('刷新列表'));
   await screen.findByText(/已保留旧版右栏草稿/);
+  // B4-2: 旧稿待恢复期间右栏输入与重置按钮均禁用，防止覆盖旧稿
+  expect(await screen.findByLabelText('裁决说明')).toBeDisabled();
+  expect(screen.getByText('重置裁决')).toBeDisabled();
   expect(screen.getByText('核对旧版右栏草稿')).toBeVisible();
   click('恢复到当前版本');
   expect(await screen.findByLabelText('裁决说明')).toHaveValue('旧版裁决说明');
+  expect(screen.getByLabelText('裁决说明')).toBeEnabled();
   expect(screen.getByLabelText(/纠错 r/)).toHaveValue('accepted');
-  gen=3;
+
+  // 再次修订变化后直接核对已恢复草稿中 old_src 已被过滤，再舍弃旧稿验证 beforeunload 释放
+  rev=3;
   click('下一页');
   fireEvent.click(await screen.findByText('刷新列表'));
   await screen.findByText(/已保留旧版右栏草稿/);
+  fireEvent.click(screen.getByText('核对旧版右栏草稿'));
+  const restoredPreview=screen.getByText(/"note": "旧版裁决说明"/);
+  expect(restoredPreview.textContent).toContain('"r": "accepted"');
+  expect(restoredPreview.textContent).not.toContain('old_src');
   click('舍弃旧版右栏草稿');
   await waitFor(()=>expect(screen.queryByText(/已保留旧版右栏草稿/)).toBeNull());
   expect(screen.getByLabelText('裁决说明')).toHaveValue('');
+  const guardAfter=new Event('beforeunload',{cancelable:true});
+  window.dispatchEvent(guardAfter);
+  expect(guardAfter.defaultPrevented).toBe(false);
 });
 
-it('B5: 独立 Mapping 不依赖概念名推断，支持非同名概念唯一定位并拒绝跨概念歧义',()=>{
+it('B4-1: 仅修改主稿时，刷新加载中、详情请求失败与修订变更进入 older 均维持 beforeunload 离开保护，舍弃后释放',async()=>{
+  let mode:'ok'|'pending'|'fail'|'rev2'='ok';
+  let releasePending!:((r:Response)=>void);
+  const checkBeforeUnload=()=>{
+    const ev=new Event('beforeunload',{cancelable:true});
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  startGuarded(url=>{
+    if(url.includes('page=2')) return jsonResponse({},409);
+    if(url.startsWith('inbox')) return ok({...inbox([row('a')]),total_pages:2});
+    if(url==='items/a'){
+      if(mode==='pending') return new Promise<Response>(resolve=>{releasePending=resolve;});
+      if(mode==='fail') return jsonResponse({code:'INTERNAL',message:'加载失败'},500);
+      return ok({...proposal(),current_revision:mode==='rev2'?2:1});
+    }
+  });
+  await open();
+  fireEvent.keyDown(document,{key:'e'});
+  fireEvent.change(screen.getByTestId('textarea-distill-yaml'),{target:{value:'仅修改主稿内容'}});
+  expect(checkBeforeUnload()).toBe(true);
+
+  // 1) 409 刷新触发 loadDetail：请求 pending 期间 detail 已清空，仍须维持离开保护
+  mode='pending';
+  click('下一页');
+  fireEvent.click(await screen.findByText('刷新列表'));
+  await waitFor(()=>expect(screen.queryByTestId('textarea-distill-yaml')).toBeNull());
+  expect(checkBeforeUnload()).toBe(true);
+
+  // 2) 请求失败后仍无 detail，缓存主稿未恢复前仍须维持离开保护
+  await act(async()=>releasePending(jsonResponse({code:'INTERNAL',message:'加载失败'},500)));
+  await screen.findByText(/加载失败/);
+  expect(checkBeforeUnload()).toBe(true);
+
+  // 3) 再次刷新命中 rev=2 进入 older 状态，离开保护保持激活；显式舍弃后释放
+  mode='rev2';
+  click('下一页');
+  fireEvent.click(await screen.findByText('刷新列表'));
+  await screen.findByText(/已保留旧版人工稿/);
+  expect(checkBeforeUnload()).toBe(true);
+  click('舍弃旧版人工稿，使用当前修订');
+  await waitFor(()=>expect(screen.queryByText(/已保留旧版人工稿/)).toBeNull());
+  expect(checkBeforeUnload()).toBe(false);
+});
+
+it('B4-1: 旧修订已加入批量并填写意见时，修订变化进入 older 不预填旧意见，舍弃后彻底释放离开保护',async()=>{
+  let rev=1;
+  const checkBeforeUnload=()=>{
+    const ev=new Event('beforeunload',{cancelable:true});
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  startGuarded(url=>{
+    if(url.includes('page=2')) return jsonResponse({},409);
+    if(url.startsWith('inbox')) return ok({...inbox([row('a')]),total_pages:2});
+    if(url==='items/a') return ok({...proposal(),current_revision:rev});
+  });
+  await open();
+  fireEvent.change(screen.getByTestId('distill-review-comment'),{target:{value:'旧批量意见'}});
+  click('核对并批准');
+  within(screen.getByRole('dialog')).getAllByRole('checkbox').forEach(el=>fireEvent.click(el));
+  click('加入批量预览');
+  expect(checkBeforeUnload()).toBe(true);
+
+  rev=2;
+  click('下一页');
+  fireEvent.click(await screen.findByText('刷新列表'));
+  await screen.findByText(/已保留旧版人工稿/);
+  expect(screen.getByTestId('distill-review-comment')).toHaveValue('');
+  expect(checkBeforeUnload()).toBe(true);
+  click('舍弃旧版人工稿，使用当前修订');
+  await waitFor(()=>expect(screen.queryByText(/已保留旧版人工稿/)).toBeNull());
+  expect(screen.getByTestId('distill-review-comment')).toHaveValue('');
+  expect(checkBeforeUnload()).toBe(false);
+});
+
+it('B5: 独立 Mapping 不依赖概念名推断，校验单字段 relationship_path，拒绝跨概念歧义',()=>{
   const binding={ref:'binding:air__gmv',concept_ref:'concept:air__gmv',fields:['orders.gmv_amt']};
   const other={ref:'binding:air__cnt',concept_ref:'concept:air__cnt',fields:['orders.cnt']};
   const objects=[{expression:'orders.gmv_amt'}];
@@ -445,6 +554,17 @@ it('B5: 独立 Mapping 不依赖概念名推断，支持非同名概念唯一定
   expect(binding.fields).toEqual(['orders.net_gmv']);
   expect(other.fields).toEqual(['orders.cnt']);
 
+  // B5-1: 单字段 expression 携带 relationship_path 但无本体文件时，无法证明 identify_by 匹配 -> 必须拒绝
+  const withPath={ref:'binding:air__gmv',concept_ref:'concept:air__gmv',fields:['orders.net_gmv'],relationship_path:['has_id']};
+  const mappingWithPath={...mapping,nonportable_extensions:[{data:{bindings:[withPath,other]}}]};
+  expect(locateSemanticField(mappingWithPath,withPath.ref,'fields')).toBeUndefined();
+  // 同行本体文件提供匹配的 identify_by 时放行，不匹配时拒绝
+  const matchingOnt={name:'air',ontology:[{concept:'NetOrderRevenue',identify_by:['has_id'],annotations:{semantica:{ref:'concept:air__gmv'}}}]};
+  const mismatchedOnt={name:'air',ontology:[{concept:'NetOrderRevenue',identify_by:['other_id'],annotations:{semantica:{ref:'concept:air__gmv'}}}]};
+  expect(locateSemanticField(mappingWithPath,withPath.ref,'fields',[mismatchedOnt])).toBeUndefined();
+  expect(locateSemanticField(mappingWithPath,withPath.ref,'fields',[matchingOnt])?.apply?.(['orders.gmv2'])).toBe(true);
+
+  // 跨概念共享相同字段且无本体文件时必须拒绝
   const shared={ref:'binding:air__gmv2',concept_ref:'concept:air__gmv',fields:['orders.amt']};
   const shared2={ref:'binding:air__rev',concept_ref:'concept:air__rev',fields:['orders.amt']};
   const ambiguous={

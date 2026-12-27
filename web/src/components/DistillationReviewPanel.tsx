@@ -424,11 +424,12 @@ function ProposalReviewPanel({
       setDetail(res.data);
       syncDraftBuffers(res.data);
       const reviewed=selectedRef.current.get(proposalId);
-      if(reviewed?.disclosed && disclosureReady(res.data,true) && reviewed.detail.current_revision===res.data.current_revision &&
-        reviewed.detail.manifest_sha256===res.data.manifest_sha256 && reviewed.detail.evidence_sha256===res.data.evidence_sha256 &&
+      const sameReviewed=!!reviewed && reviewed.detail.current_revision===res.data.current_revision &&
+        reviewed.detail.manifest_sha256===res.data.manifest_sha256 && reviewed.detail.evidence_sha256===res.data.evidence_sha256;
+      if(sameReviewed && reviewed.disclosed && disclosureReady(res.data,true) &&
         filesConfirmed(res.data,reviewed.confirmed) && JSON.stringify(reviewed.detail.impact_summary?.topic_evidence)===JSON.stringify(res.data.impact_summary?.topic_evidence)) setDisclosed(true);
       const cache=drafts.get(proposalId);
-      setReviewComment(cache?.reviewComment ?? selectedRef.current.get(proposalId)?.comment ?? '');
+      setReviewComment(sameReviewed ? reviewed.comment : '');
       if(!cache) return;
       const old=cache.detail;
       if(old.current_revision!==res.data.current_revision || old.status!==res.data.status ||
@@ -436,6 +437,7 @@ function ProposalReviewPanel({
         setOlder(cache);
         return;
       }
+      setReviewComment(cache.reviewComment);
       setTarget(cache.target);
       setEditMode(cache.editMode);
       setEditedYamls(cache.editedYamls);
@@ -450,10 +452,11 @@ function ProposalReviewPanel({
     [denyReview, fixedId, project.project_id, subView, syncDraftBuffers],
   );
 
-  function refreshQueue() {
+  function refreshQueue(reloadDetail = false) {
     snapshot.current=undefined;
     if(inbox && inboxFilter.page!==1) setInboxFilter({...inboxFilter,page:1});
     else void loadQueue();
+    if(reloadDetail && selectedId) void loadDetail(selectedId);
   }
   useEffect(()=>{snapshot.current=undefined;},[refreshed]);
   useEffect(() => {
@@ -750,7 +753,14 @@ function ProposalReviewPanel({
     else drafts.delete(detail.proposal_id);
   },[detail,selectedId,older,dirty,drafts,target,editedYamls,formBuffers,conflictsDraft,pendingDraft,
     rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode,topicBindings]);
-  useUnsavedChanges(dirty || !!reviewComment || [...drafts.keys()].some(id => id !== selectedId));
+  const currentDetailLoaded = !!detail && detail.proposal_id === selectedId && !older;
+  useUnsavedChanges(
+    dirty ||
+      !!reviewComment ||
+      !!older ||
+      (!!selectedId && !currentDetailLoaded && drafts.has(selectedId)) ||
+      [...drafts.keys()].some(id => id !== selectedId),
+  );
   const assetsRequired=detail ? missingApprovalPermission(detail,!!canAlign) : '';
   const scopedDetail = detail?.project_id === project.project_id && detail.proposal_id===selectedId ? detail : null;
   const scopedInspected =
@@ -869,7 +879,7 @@ function ProposalReviewPanel({
             selectRow();setHistory(!history);setInbox(undefined);setItems([]);snapshot.current=undefined;
           }}>{history?'返回演进工作台':'全部提案与历史'}</button>}
           <button type="button" data-testid="btn-refresh-distill-queue"
-            onClick={refreshQueue} className="wb-btn wb-btn-border">
+            onClick={()=>refreshQueue(true)} className="wb-btn wb-btn-border">
             <RefreshCw size={16} />
             <span>刷新</span>
           </button>
@@ -943,7 +953,7 @@ function ProposalReviewPanel({
           {inbox && !focus && <div className={`min-w-0 min-[721px]:sticky min-[721px]:top-0 min-[721px]:max-h-[calc(100dvh-160px)] min-[721px]:overflow-auto ${selectedId || selectedCase?'max-[720px]:hidden':''}`}>
             {listError && <RequestStateView state={listError}/>}
             <EvolutionInboxQueue buttons={rowButtons.current} data={inbox} filter={inboxFilter} current={row && rowKey(row)} sources={SOURCE_LABELS}
-              warehouse={project.type==='warehouse'} select={selectRow} expired={expired} refresh={refreshQueue} busy={listLoading || submitting}
+              warehouse={project.type==='warehouse'} select={selectRow} expired={expired} refresh={()=>refreshQueue(true)} busy={listLoading || submitting}
               change={(next,paging)=>{if(!paging) snapshot.current=undefined;setInboxFilter(next);}}/>
           </div>}
           {inbox && !selectedId && <div className="min-w-0 space-y-3">
@@ -1177,7 +1187,7 @@ function ProposalReviewPanel({
                       {JSON.stringify({...older,detail:undefined},null,2)}
                     </pre>
                   </details>
-                  <button className={field} onClick={()=>{drafts.delete(detail.proposal_id);setOlder(null);}}>舍弃旧版人工稿，使用当前修订</button>
+                  <button className={field} onClick={()=>{drafts.delete(detail.proposal_id);setOlder(null);setReviewComment('');}}>舍弃旧版人工稿，使用当前修订</button>
                 </div>}
                 {selected.get(detail.proposal_id)?.error && <button className={field} disabled={submitting}
                   onClick={()=>void loadDetail(detail.proposal_id)}>核对最新修订</button>}
@@ -1430,8 +1440,9 @@ function ProposalReviewPanel({
                 saveSide(sideScope,sideVersion,{...staleSide,conclusions});
               }}
               discardStale={()=>saveSide(sideScope)}
-              change={patch=>saveSide(sideScope,sideVersion,{...sideDraft,...patch})} reset={()=>saveSide(sideScope)}
-              projectId={project.project_id} disabled={project.status!=='active' || (!selectedCase && (!writable || dirty || restrictedDraft))}
+              change={patch=>{if(staleSide) return; saveSide(sideScope,sideVersion,{...sideDraft,...patch});}}
+              reset={()=>{if(staleSide) return; saveSide(sideScope);}}
+              projectId={project.project_id} disabled={!!staleSide || project.status!=='active' || (!selectedCase && (!writable || dirty || restrictedDraft))}
               denied={denyReview} done={()=>{saveSide(sideScope);selectRow();refreshQueue();}} resolve={op=>void saveChange(op)}/>
           </div>}
         </div>
