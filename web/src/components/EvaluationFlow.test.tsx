@@ -54,6 +54,33 @@ function setup(handler:(path:string,method:string,body:unknown)=>Response|Promis
 }
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 
+it('selects only enabled rows on this page and clears the batch before running',async()=>{
+  const {user}=setup(()=>reply(page));
+  await user.click(await screen.findByRole('button',{name:'全选本页已启用题'}));
+  expect(screen.getByLabelText('选择 Q1')).toBeChecked();
+  expect(screen.getByText('运行已选 1 题')).toBeEnabled();
+  await user.click(screen.getByText('下一页'));
+  await user.click(await screen.findByText('全选本页已启用题'));
+  await user.click(screen.getByText('运行已选 2 题'));
+  const dialog=within(await screen.findByRole('dialog'));
+  expect(dialog.queryByText(/待审题/)).toBeNull();
+  await user.click(dialog.getByText('取消'));
+  await user.click(screen.getByText('清空选择'));
+  expect(screen.getByLabelText('选择 Q2')).not.toBeChecked();
+});
+
+it('drops a selected revision when a refreshed page shows it is awaiting review',async()=>{
+  const {user}=setup(()=>reply(page));
+  await user.click(await screen.findByLabelText('选择 Q1'));
+  vi.mocked(fetch).mockResolvedValueOnce(reply({...page,current_release_id:'rel-a',items:[
+    {...item,revision:4,status:'pending_review'},
+  ]}));
+  await user.click(screen.getByRole('button',{name:'刷新题库'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('已取消选择');
+  expect(screen.queryByLabelText('选择 Q1')).toBeNull();
+  expect(screen.getByText('运行全部已启用题')).toBeDisabled();
+});
+
 it('does not run a project containing only pending cases',async()=>{
   const requests=vi.fn(()=>reply(report));
   setup(requests,view(),true);
@@ -119,7 +146,7 @@ it('loads my paginated reports and never mixes changed revisions with comparable
     if(path===base+'/run-current') return reply(current);
     return reply({...page,total:21,total_pages:2,...(path.includes('page=2')?{page:2,items:[baseline]}:{items:[current]})});
   });
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByText('下一页'));
   await user.click(await screen.findByLabelText('设为基准 older'));
   await user.click(await screen.findByText('上一页'));
@@ -149,6 +176,8 @@ it('requires explicit review of both SQL statements and only sends the confirmat
   await user.click(await screen.findByText('运行全部已启用题'));
   await user.click(screen.getByText('确认开始评测'));
   await user.click(await screen.findByText(title));
+  expect(screen.getByText('待本人确认 1')).toBeVisible();
+  expect(screen.getByText('未运行 · 未授权 0')).toBeVisible();
   await user.click(screen.getByText('核对双 SQL'));
   const dialog=within(screen.getByRole('dialog'));
   expect(dialog.getByText(query.candidate_sql)).toBeVisible();
@@ -163,6 +192,25 @@ it('requires explicit review of both SQL statements and only sends the confirmat
   expect(writes[1]).toEqual([base+'/run-current/cases/Q1/confirm',{token:query.token}]);
   expect(writes).toHaveLength(2);
 });
+it('filters failed, unauthorized and mismatched cases without marking them all as failed',async()=>{
+  const mixed={...report,total:4,failed:1,unauthorized:1,items:[question,
+    {...question,case_id:'Q2',question:'系统中断',status:'failed'},
+    {...question,case_id:'Q3',question:'无取数权限',status:'unauthorized'},
+    {...question,case_id:'Q4',question:'符合金标',recall:1,missing_refs:[],missing_choices:[],clarification_ok:true},
+  ]};
+  const {user}=setup(path=>reply(path.endsWith('run-current')?mixed:{...page,items:[mixed]}));
+  await user.click(screen.getByRole('tab',{name:'执行历史'}));
+  await user.click(await screen.findByLabelText('查看运行 run-current'));
+  const filter=await screen.findByRole('button',{name:'只看异常与未完成 · 3'});
+  await user.click(filter);
+  expect(screen.queryByText('符合金标')).toBeNull();
+  expect(screen.getByText('执行失败')).toBeVisible();
+  expect(screen.getByText('未运行 · 未授权')).toBeVisible();
+  expect(screen.getByText('不通过')).toBeVisible();
+  await user.click(filter);
+  expect(screen.getByText('符合金标')).toBeVisible();
+});
+
 it('only retries a retryable failure without executions and polls the same run by GET',async()=>{
   const failed={...question,status:'failed',retryable:true,error_code:'EVAL_CONFIRMATION_EXPIRED'};
   const writes:string[]=[];
@@ -194,10 +242,10 @@ it('drops a pending report after switching projects with the same run id',async(
     const own={...report,project_id:'proj_b',release_id:'rel-b'};
     return reply(path.endsWith('/run-current')?own:{...page,items:[path.startsWith(base)?report:own]});
   });
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   rerender(view({...project,project_id:'proj_b'}));
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   expect(await screen.findByText('rel-b')).toBeVisible();
   await act(async()=>finish(reply(report)));
@@ -213,7 +261,7 @@ it.each([
 ] as const)('keeps historical SQL inaccessible without current confirmation rights %#',async(context,ask,bound)=>{
   const {user}=setup(path=>reply(path.endsWith('run-current')?pending:page),view(context,ask,bound));
   if(!ask || context.status==='archived') expect(screen.queryByText('运行全部已启用题')).toBeNull();
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   await user.click(await screen.findByText(title));
   expect(screen.queryByText('核对双 SQL')).toBeNull();
@@ -225,7 +273,7 @@ it('blocks expired confirmation and withdraws the report on loss of access',asyn
   const expired={...pending,items:[{...question,status:'pending_confirmation',query:{...query,expires_at:'2020-01-01T00:00:00Z'}}]};
   let reads=0;
   const {user}=setup(path=>path.endsWith('run-current')?reads++?reply(null,403):reply(expired):reply(page));
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   await user.click(await screen.findByText(title));
   await user.click(screen.getByText('核对双 SQL'));
@@ -257,13 +305,17 @@ it('keeps confirmation locked after an unknown outcome until this run is refresh
     if(path.endsWith('older')) return reply({...report,run_id:'older'});
     return reply({...page,items:[report,{...report,run_id:'older'}],total:2});
   });
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   await user.click(await screen.findByText(title));
   await user.click(screen.getByText('核对双 SQL'));
   await user.click(screen.getByText('确认执行两条 SQL'));
   expect(await screen.findByRole('alert')).toHaveTextContent('操作未确认');
-  await user.click(screen.getByLabelText('设为基准 older'));
+  await user.click(screen.getByText('执行历史'));
+  await user.click(await screen.findByLabelText('设为基准 older'));
+  expect(await screen.findByText('取消基准 · older')).toBeVisible();
+  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText(title));
   expect(screen.getByText('核对双 SQL')).toBeDisabled();
   await user.click(screen.getByText('刷新报告'));
   expect(screen.queryByText('核对双 SQL')).toBeNull();
@@ -284,7 +336,7 @@ it('restores keyboard focus after cancellation and rejects a changed historical 
   expect(requests).toEqual([]);
   screen.getByRole('tab',{name:'题库管理'}).focus();
   await user.keyboard('{ArrowRight}');
-  expect(screen.getByRole('tabpanel')).toHaveAccessibleName('评测报告');
+  expect(screen.getByRole('tabpanel')).toHaveAccessibleName('执行历史');
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   await screen.findByText('Q1 · 修订 3');
   revision=4;
@@ -323,7 +375,7 @@ it('marks citation-only failures in current and baseline results',async()=>{
   const citation={...question,answer_ok:null,clarification_ok:null,recall:0};
   const rows=['first','second'].map(run_id=>({...report,run_id,items:[citation]}));
   const {user}=setup(path=>reply(rows.find(r=>path.endsWith('/'+r.run_id)) ?? {...page,items:rows,total:2}));
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('设为基准 first'));
   await user.click(await screen.findByLabelText('查看运行 second'));
   await user.click(await screen.findByText(title));
@@ -333,7 +385,7 @@ it('marks citation-only failures in current and baseline results',async()=>{
 
 it.each([{release_id:'other'},{agent_runner:'other'},{model_id:'other'},{total:2}])('rejects first detail inconsistent with summary %#',async mismatch=>{
   const {user}=setup(path=>reply(path.endsWith('run-current')?pending:{...page,items:[{...report,...mismatch}]}));
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   for(const label of ['设为基准','查看运行']){
     await user.click(await screen.findByLabelText(label+' run-current'));
     expect(await screen.findByRole('alert')).toHaveTextContent('报告加载失败');
@@ -345,7 +397,7 @@ it.each([{release_id:'other'},{agent_runner:'other'},{model_id:'other'},{total:2
 
 it('rejects a malformed or mismatched run instead of presenting actionable stale SQL',async()=>{
   const {user}=setup(path=>reply(path.endsWith('run-current')?{...pending,release_id:'',total:0}:page));
-  await user.click(screen.getByText('评测报告'));
+  await user.click(screen.getByText('执行历史'));
   await user.click(await screen.findByLabelText('查看运行 run-current'));
   expect(await screen.findByRole('alert')).toHaveTextContent('报告加载失败');
   expect(screen.queryByText('核对双 SQL')).toBeNull();
@@ -394,4 +446,106 @@ it('treats malformed 200 JSON on evaluation start as uncertain and preserves cli
   expect(await screen.findByText('Q1 · 修订 3')).toBeVisible();
   expect(writes).toHaveLength(2);
   expect(writes[0].client_request_id).toBe(writes[1].client_request_id);
+});
+
+it('drops a selected case when it disappears from a filtered approved refresh',async()=>{
+  let q1Approved=true;
+  const {user}=setup(()=>reply(page),view(),false,()=>q1Approved?[item]:[]);
+  await user.selectOptions(await screen.findByLabelText('题目状态'),'approved');
+  await user.click(await screen.findByLabelText('选择 Q1'));
+  expect(screen.getByText('运行已选 1 题')).toBeEnabled();
+  q1Approved=false;
+  await user.click(screen.getByRole('button',{name:'刷新题库'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('已取消选择');
+  expect(screen.queryByText('运行已选 1 题')).toBeNull();
+  expect(screen.getByText('运行全部已启用题')).toBeVisible();
+});
+
+it.each(['pending_review','revised_approved'] as const)('drops an off-page selected case on refresh when %s',async mode=>{
+  const q2={...item,case_id:'Q2',gold:{...gold,question:'退票率分母为零怎么办？'}};
+  let approvedRows=[item,q2];
+  const {user}=setup(()=>reply(page),view(),false,()=>approvedRows);
+  await user.click(await screen.findByLabelText('选择 Q1'));
+  await user.click(screen.getByText('下一页'));
+  await user.click(await screen.findByLabelText('选择 Q2'));
+  expect(screen.getByText('运行已选 2 题')).toBeEnabled();
+  approvedRows=mode==='pending_review'?[q2]:[{...item,revision:4},q2];
+  await user.click(screen.getByRole('button',{name:'刷新题库'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('已取消选择');
+  await waitFor(()=>expect(screen.getByText('运行已选 1 题')).toBeEnabled());
+  await user.click(screen.getByText('运行已选 1 题'));
+  const dialog=within(await screen.findByRole('dialog'));
+  expect(dialog.queryByText(/Q1 · 修订 3/)).toBeNull();
+  expect(dialog.getByText(/Q2 · 修订 3/)).toBeVisible();
+});
+
+it('keeps existing report dual-SQL actions enabled after a case selection staleness notice',async()=>{
+  let q1Approved=true;
+  const {user}=setup(path=>reply(path.endsWith('run-current')?pending:page),view(),false,()=>q1Approved?[item]:[]);
+  await user.click(screen.getByRole('tab',{name:'执行历史'}));
+  await user.click(await screen.findByLabelText('查看运行 run-current'));
+  await user.click(await screen.findByText(title));
+  expect(screen.getByText('核对双 SQL')).toBeEnabled();
+  await user.click(screen.getByRole('tab',{name:'题库管理'}));
+  await user.selectOptions(await screen.findByLabelText('题目状态'),'approved');
+  await user.click(await screen.findByLabelText('选择 Q1'));
+  q1Approved=false;
+  await user.click(screen.getByRole('button',{name:'刷新题库'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('已取消选择');
+  await user.click(screen.getByRole('tab',{name:'评测报告'}));
+  await user.click(await screen.findByText(title));
+  expect(screen.getByText('核对双 SQL')).toBeEnabled();
+});
+
+it('preserves execution history page when returning from a report',async()=>{
+  const older={...report,run_id:'older',release_id:'rel-old'};
+  const pagesRequested:number[]=[];
+  const {user}=setup(path=>{
+    if(path===base+'/older') return reply(older);
+    const match=path.match(/[?&]page=(\d+)/);
+    const p=match?Number(match[1]):1;
+    pagesRequested.push(p);
+    return reply({...page,total:21,total_pages:2,page:p,items:p===2?[older]:[report]});
+  });
+  await user.click(screen.getByRole('tab',{name:'执行历史'}));
+  await user.click(await screen.findByText('下一页'));
+  await user.click(await screen.findByLabelText('查看运行 older'));
+  expect(await screen.findByText('rel-old')).toBeVisible();
+  await user.click(screen.getByText('从历史选择对比基准'));
+  expect(await screen.findByLabelText('查看运行 older')).toBeVisible();
+  expect(pagesRequested).toEqual([1,2,2]);
+});
+
+it('does not abort off-page refresh verification when switching filters before verification settles',async()=>{
+  const q2={...item,case_id:'Q2',gold:{...gold,question:'退票率分母为零怎么办？'}};
+  let resolveVerify!:(r:Response)=>void;
+  const delayedVerify=new Promise<Response>(done=>{resolveVerify=done;});
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>{
+    if(path.endsWith('/me/agent-model-bindings')) return reply({bound:true,runners:[{
+      agent_id:'pi',display_name:'pi',selected_model_ids:['qa'],models:[{model_id:'qa'}]}]});
+    if(path.includes('status=approved')) return delayedVerify;
+    if(path.includes('status=pending_review')){
+      return reply({...page,current_release_id:'rel-a',total:1,total_pages:1,page:1,
+        items:[{...item,case_id:'Q0',status:'pending_review',gold:{...gold,question:'待审题'}}]});
+    }
+    if(path.includes('/cases?')){
+      const second=path.includes('page=2');
+      return reply({...page,current_release_id:'rel-a',total:21,total_pages:2,page:second?2:1,
+        items:second?[q2]:[item,{...item,case_id:'Q0',status:'pending_review',gold:{...gold,question:'待审题'}}]});
+    }
+    return reply(page);
+  }));
+  const user=userEvent.setup();
+  render(view());
+  await user.click(await screen.findByLabelText('选择 Q1'));
+  await user.click(screen.getByText('下一页'));
+  await user.click(screen.getByRole('button',{name:'刷新题库'}));
+  expect(screen.getByText('运行已选 1 题')).toBeDisabled();
+  // Switching filter while verification is in flight must NOT abort verification or re-enable run
+  await user.selectOptions(screen.getByLabelText('题目状态'),'pending_review');
+  await screen.findByText('待审题');
+  expect(screen.getByText('运行已选 1 题')).toBeDisabled();
+  resolveVerify(reply({...page,current_release_id:'rel-a',items:[q2],total:1,total_pages:1}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('已取消选择');
+  expect(screen.queryByText('运行已选 1 题')).toBeNull();
 });
