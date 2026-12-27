@@ -4881,10 +4881,13 @@ export interface components {
             /** Decisions */
             decisions: components["schemas"]["ProposalDecisionRecord"][];
             delivery?: components["schemas"]["RevisionDelivery"] | null;
+            delivery_summary?: components["schemas"]["ProposalDeliverySummary"] | null;
             /** Evidence Items */
             evidence_items?: {
                 [key: string]: unknown;
             }[];
+            /** Evidence Only */
+            evidence_only?: boolean;
             /** Evidence Refs */
             evidence_refs: string[];
             /**
@@ -4912,6 +4915,10 @@ export interface components {
                     [key: string]: unknown;
                 };
             };
+            /** Layer Counts */
+            layer_counts?: {
+                [key: string]: number;
+            };
             /** Linked Draft Id */
             linked_draft_id: string | null;
             /** Manifest Sha256 */
@@ -4930,10 +4937,12 @@ export interface components {
             pending_items?: {
                 [key: string]: unknown;
             }[];
+            personal_verification?: components["schemas"]["PersonalVerificationSummary"] | null;
             /** Project Id */
             project_id: string;
             /** Proposal Id */
             proposal_id: string;
+            proposer_summary?: components["schemas"]["ProposerSummary"] | null;
             /** Rejected At */
             rejected_at: string | null;
             /** Rejected By Username */
@@ -4942,6 +4951,8 @@ export interface components {
             rejected_reason: string | null;
             /** Rejected Revision */
             rejected_revision: number | null;
+            /** Related Cases */
+            related_cases?: components["schemas"]["RelatedCaseSummary"][];
             /** Revision Sources */
             revision_sources?: {
                 [key: string]: unknown;
@@ -4964,6 +4975,8 @@ export interface components {
             }[];
             /** Source */
             source: string;
+            /** Source Kinds */
+            source_kinds?: string[];
             /** Status */
             status: string;
             /** Summary */
@@ -5043,6 +5056,9 @@ export interface components {
             created_by_username: string;
             /** Current Revision */
             current_revision: number;
+            delivery_summary?: components["schemas"]["ProposalDeliverySummary"] | null;
+            /** Evidence Only */
+            evidence_only?: boolean;
             /**
              * Evidence Sha256
              * @default
@@ -5052,6 +5068,10 @@ export interface components {
             file_count: number;
             /** File Paths */
             file_paths: string[];
+            /** Layer Counts */
+            layer_counts?: {
+                [key: string]: number;
+            };
             /** Linked Draft Id */
             linked_draft_id: string | null;
             /** Manifest Sha256 */
@@ -5070,6 +5090,7 @@ export interface components {
             project_id: string;
             /** Proposal Id */
             proposal_id: string;
+            proposer_summary?: components["schemas"]["ProposerSummary"] | null;
             /** Rejected At */
             rejected_at: string | null;
             /** Rejected By Username */
@@ -5080,6 +5101,8 @@ export interface components {
             rejected_revision: number | null;
             /** Source */
             source: string;
+            /** Source Kinds */
+            source_kinds?: string[];
             /** Status */
             status: string;
             /** Summary */
@@ -5162,6 +5185,7 @@ export interface components {
             pending_items: {
                 [key: string]: unknown;
             }[];
+            personal_verification?: components["schemas"]["PersonalVerificationSummary"] | null;
             /** Project Id */
             project_id: string;
             /** Proposal Id */
@@ -7307,6 +7331,24 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** PersonalVerificationSummary */
+        PersonalVerificationSummary: {
+            /**
+             * Completed Count
+             * @default 0
+             */
+            completed_count: number;
+            /**
+             * Remaining Count
+             * @default 0
+             */
+            remaining_count: number;
+            /**
+             * Required Count
+             * @default 0
+             */
+            required_count: number;
+        };
         /** PhysicalRequest */
         PhysicalRequest: {
             /**
@@ -7959,6 +8001,24 @@ export interface components {
             /** Revision */
             revision: number;
         };
+        /** ProposalDeliverySummary */
+        ProposalDeliverySummary: {
+            /** Current Release */
+            current_release?: string | null;
+            /**
+             * Effective
+             * @default false
+             */
+            effective: boolean;
+            /** Eligibility */
+            eligibility?: string | null;
+            /** Stage */
+            stage?: string | null;
+            /** State */
+            state?: string | null;
+            /** Waiting Reason */
+            waiting_reason?: string | null;
+        };
         /**
          * ProposalFileSnapshot
          * @description Validated file entry inside a revision snapshot.
@@ -8026,6 +8086,28 @@ export interface components {
             revision_id: string;
             /** Summary Note */
             summary_note: string;
+        };
+        /** ProposerSummary */
+        ProposerSummary: {
+            /**
+             * Contributor Count
+             * @default 0
+             */
+            contributor_count: number;
+            /** Display Name */
+            display_name?: string | null;
+            /**
+             * Draft Origin
+             * @default ai_generated
+             * @enum {string}
+             */
+            draft_origin: "ai_generated" | "human_authored" | "system_aligned";
+            /**
+             * Origin
+             * @default system
+             * @enum {string}
+             */
+            origin: "feedback" | "migration" | "alignment" | "coldstart" | "manual" | "system";
         };
         /**
          * ProvisionStepState
@@ -8305,6 +8387,30 @@ export interface components {
              * @default
              */
             expert_hint: string;
+        };
+        /** RelatedCaseSummary */
+        RelatedCaseSummary: {
+            /** Case Id */
+            case_id: string;
+            /** Generation */
+            generation: number;
+            /**
+             * Has Conflict
+             * @default false
+             */
+            has_conflict: boolean;
+            /**
+             * Priority
+             * @default P2
+             */
+            priority: string;
+            /** Status */
+            status: string;
+            /**
+             * Title
+             * @default
+             */
+            title: string;
         };
         /** ReleaseSummary */
         ReleaseSummary: {
@@ -13027,7 +13133,7 @@ export interface operations {
                 page?: number;
                 page_size?: number;
                 keyword?: string;
-                layer?: ("ontology" | "mappings" | "semantic" | "scenarios") | null;
+                layer?: ("ontology" | "mappings" | "semantic" | "scenarios" | "knowledge") | null;
                 source?: string | null;
                 status?: string | null;
             };

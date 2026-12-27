@@ -804,7 +804,7 @@ def revision_sources(db, revision, uid, *, verify=False):
                 signal_id=row.signal_id,
             )
         )
-    _mark_personal_sources(db, revision.project_id, result)
+    _mark_personal_sources(db, revision.project_id, result, revision=revision)
     return result
 
 
@@ -1259,17 +1259,38 @@ def _personal_mentions(db, pid, sources):
     ]
 
 
-def _mark_personal_sources(db, pid, sources):
-    kinds = {
-        (channel, m.receipt_id or m.fingerprint): kind
+def _mark_personal_sources(db, pid, sources, *, revision=None):
+    mentions = {
+        (channel, m.receipt_id or m.fingerprint): (m, kind)
         for m, channel, kind in _feedback_mentions(db, pid, sources)
     }
     for source in sources:
         channel = source["source_channel"]
-        kind = kinds.get((channel, source["source_id"]), "")
+        mention, kind = mentions.get((channel, source["source_id"]), (None, ""))
         if kind:
             source["source_kind"] = kind
         source["requires_personal_verification"] = is_personal_claim_feedback(channel, kind)
+        if revision is None:
+            continue
+        source.update(verification_conclusion=None, verification_revision=None)
+        saved = mention.fields.get("draft_verifications") if mention else None
+        if not isinstance(saved, dict):
+            continue
+        prefix = f"{revision.proposal_id}:"
+        key = f"{prefix}{revision.revision}"
+        if key in saved:
+            source.update(
+                verification_conclusion=saved[key], verification_revision=revision.revision
+            )
+        else:
+            source["verification_revision"] = max(
+                (
+                    int(n)
+                    for k in saved
+                    if k.startswith(prefix) and (n := k[len(prefix) :]).isdecimal()
+                ),
+                default=None,
+            )
 
 
 def _has_claim(signal):

@@ -12252,6 +12252,16 @@
               }
             ]
           },
+          "delivery_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalDeliverySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "evidence_items": {
             "items": {
               "additionalProperties": true,
@@ -12259,6 +12269,10 @@
             },
             "title": "Evidence Items",
             "type": "array"
+          },
+          "evidence_only": {
+            "title": "Evidence Only",
+            "type": "boolean"
           },
           "evidence_refs": {
             "items": {
@@ -12311,6 +12325,13 @@
             "title": "Join Reports",
             "type": "object"
           },
+          "layer_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Layer Counts",
+            "type": "object"
+          },
           "linked_draft_id": {
             "anyOf": [
               {
@@ -12344,6 +12365,16 @@
             "title": "Pending Items",
             "type": "array"
           },
+          "personal_verification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalVerificationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
@@ -12351,6 +12382,16 @@
           "proposal_id": {
             "title": "Proposal Id",
             "type": "string"
+          },
+          "proposer_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposerSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "rejected_at": {
             "anyOf": [
@@ -12396,6 +12437,13 @@
             ],
             "title": "Rejected Revision"
           },
+          "related_cases": {
+            "items": {
+              "$ref": "#/components/schemas/RelatedCaseSummary"
+            },
+            "title": "Related Cases",
+            "type": "array"
+          },
           "revision_sources": {
             "items": {
               "additionalProperties": true,
@@ -12437,6 +12485,13 @@
           "source": {
             "title": "Source",
             "type": "string"
+          },
+          "source_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Kinds",
+            "type": "array"
           },
           "status": {
             "title": "Status",
@@ -12728,6 +12783,20 @@
             "title": "Current Revision",
             "type": "integer"
           },
+          "delivery_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalDeliverySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence_only": {
+            "title": "Evidence Only",
+            "type": "boolean"
+          },
           "evidence_sha256": {
             "default": "",
             "title": "Evidence Sha256",
@@ -12743,6 +12812,13 @@
             },
             "title": "File Paths",
             "type": "array"
+          },
+          "layer_counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Layer Counts",
+            "type": "object"
           },
           "linked_draft_id": {
             "anyOf": [
@@ -12776,6 +12852,16 @@
           "proposal_id": {
             "title": "Proposal Id",
             "type": "string"
+          },
+          "proposer_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposerSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "rejected_at": {
             "anyOf": [
@@ -12824,6 +12910,13 @@
           "source": {
             "title": "Source",
             "type": "string"
+          },
+          "source_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Kinds",
+            "type": "array"
           },
           "status": {
             "title": "Status",
@@ -13036,6 +13129,16 @@
             },
             "title": "Pending Items",
             "type": "array"
+          },
+          "personal_verification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalVerificationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "project_id": {
             "title": "Project Id",
@@ -19488,6 +19591,27 @@
         "title": "PersonalSkillsListData",
         "type": "object"
       },
+      "PersonalVerificationSummary": {
+        "properties": {
+          "completed_count": {
+            "default": 0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "remaining_count": {
+            "default": 0,
+            "title": "Remaining Count",
+            "type": "integer"
+          },
+          "required_count": {
+            "default": 0,
+            "title": "Required Count",
+            "type": "integer"
+          }
+        },
+        "title": "PersonalVerificationSummary",
+        "type": "object"
+      },
       "PhysicalRequest": {
         "properties": {
           "dialect": {
@@ -21178,6 +21302,72 @@
         "title": "ProposalDecisionRecord",
         "type": "object"
       },
+      "ProposalDeliverySummary": {
+        "properties": {
+          "current_release": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Release"
+          },
+          "effective": {
+            "default": false,
+            "title": "Effective",
+            "type": "boolean"
+          },
+          "eligibility": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Eligibility"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          },
+          "waiting_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiting Reason"
+          }
+        },
+        "title": "ProposalDeliverySummary",
+        "type": "object"
+      },
       "ProposalFileSnapshot": {
         "description": "Validated file entry inside a revision snapshot.",
         "properties": {
@@ -21351,6 +21541,51 @@
           "created_at"
         ],
         "title": "ProposalRevisionSummary",
+        "type": "object"
+      },
+      "ProposerSummary": {
+        "properties": {
+          "contributor_count": {
+            "default": 0,
+            "title": "Contributor Count",
+            "type": "integer"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "draft_origin": {
+            "default": "ai_generated",
+            "enum": [
+              "ai_generated",
+              "human_authored",
+              "system_aligned"
+            ],
+            "title": "Draft Origin",
+            "type": "string"
+          },
+          "origin": {
+            "default": "system",
+            "enum": [
+              "feedback",
+              "migration",
+              "alignment",
+              "coldstart",
+              "manual",
+              "system"
+            ],
+            "title": "Origin",
+            "type": "string"
+          }
+        },
+        "title": "ProposerSummary",
         "type": "object"
       },
       "ProvisionStepState": {
@@ -22055,6 +22290,44 @@
           "expected_revision"
         ],
         "title": "Regenerate",
+        "type": "object"
+      },
+      "RelatedCaseSummary": {
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "has_conflict": {
+            "default": false,
+            "title": "Has Conflict",
+            "type": "boolean"
+          },
+          "priority": {
+            "default": "P2",
+            "title": "Priority",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "generation",
+          "status"
+        ],
+        "title": "RelatedCaseSummary",
         "type": "object"
       },
       "ReleaseSummary": {
@@ -36900,7 +37173,8 @@
                     "ontology",
                     "mappings",
                     "semantic",
-                    "scenarios"
+                    "scenarios",
+                    "knowledge"
                   ],
                   "type": "string"
                 },
