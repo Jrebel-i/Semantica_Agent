@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activeSessionResponse, jsonResponse, okResponse, systemResponses } from '../test/httpFixtures';
+import { managedWarehouse } from '../test/projectFixtures';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
@@ -26,7 +27,112 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
   });
 
   afterEach(() => {
+    cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it('preserves draft and readonly error on project-scoped governance route when concurrently archived', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw_alpha/governance?tab=projects');
+    let project = managedWarehouse('dw_alpha');
+    let patches = 0;
+    let projectReads = 0;
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/auth/session')) return sessionOk();
+      if (path.endsWith('/projects')) {
+        projectReads++;
+        return okResponse('list', { items: [project], total: 1 });
+      }
+      if (path.endsWith('/projects/dw_alpha') && init?.method === 'PATCH') {
+        patches++;
+        return okResponse('patch', project);
+      }
+      return versionAndReady(path);
+    });
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: '编辑' }));
+    await user.type(screen.getByLabelText('项目名称'), '改');
+    project = { ...project, status: 'archived' };
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+    expect(await screen.findByTestId('edit-project-error')).toHaveTextContent(/已归档.*只读/);
+    expect(screen.getByRole('dialog')).toBeVisible();
+    expect(screen.getByLabelText('项目名称')).toHaveValue('数仓甲改');
+    expect(screen.getByTestId('project-status-dw_alpha')).toHaveTextContent('已归档');
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    expect(patches).toBe(0);
+    // Window focus refreshes session/projects; governance view must keep modal, draft, error and disabled submit
+    const readsBeforeFocus = projectReads;
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(projectReads).toBeGreaterThan(readsBeforeFocus));
+    expect(screen.getByTestId('project-archived-banner')).toBeVisible();
+    expect(screen.getByRole('dialog')).toBeVisible();
+    expect(screen.getByLabelText('项目名称')).toHaveValue('数仓甲改');
+    expect(screen.getByTestId('edit-project-error')).toHaveTextContent(/已归档.*只读/);
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    const readsBeforeClose = projectReads;
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    await user.click(await screen.findByRole('button', { name: '放弃更改' }));
+    await waitFor(() => expect(projectReads).toBeGreaterThan(readsBeforeClose));
+  });
+
+  it('locks submit button when PATCH response is lost and readback does not confirm the update', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/governance');
+    const project = managedWarehouse('dw_alpha');
+    let patches = 0;
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/auth/session')) return sessionOk();
+      if (path.endsWith('/projects')) return okResponse('list', { items: [project], total: 1 });
+      if (path.endsWith('/projects/dw_alpha') && init?.method === 'PATCH') {
+        patches++;
+        throw new TypeError('Network error');
+      }
+      return versionAndReady(path);
+    });
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: '编辑' }));
+    await user.type(screen.getByLabelText('项目名称'), '改');
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+    expect(await screen.findByTestId('edit-project-error')).toHaveTextContent(/未能确认修改/);
+    expect(screen.getByLabelText('项目名称')).toHaveValue('数仓甲改');
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+    expect(patches).toBe(1);
+  });
+
+  it.each(['archived-before', 'archived-response', 'lost-response'] as const)('checks project status when editing: %s', async scenario => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/governance');
+    let project = managedWarehouse('dw_alpha');
+    let patches = 0;
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/auth/session')) return sessionOk();
+      if (path.endsWith('/projects')) return okResponse('list', { items: [project], total: 1 });
+      if (path.endsWith('/projects/dw_alpha') && init?.method === 'PATCH') {
+        patches++;
+        project = { ...project, ...JSON.parse(String(init.body)) };
+        if (scenario === 'lost-response') throw new TypeError('Network error');
+        project.status = 'archived';
+        return okResponse('patch', project);
+      }
+      return versionAndReady(path);
+    });
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: '编辑' }));
+    await user.type(screen.getByLabelText('项目名称'), '改');
+    if (scenario === 'archived-before') project.status = 'archived';
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+    if (scenario === 'lost-response') {
+      expect(await screen.findByTestId('projects-action-banner')).toHaveTextContent('已确认');
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.getByTestId('project-card-dw_alpha')).toHaveTextContent('数仓甲改');
+    } else {
+      expect(await screen.findByTestId('edit-project-error')).toHaveTextContent(/已归档.*只读/);
+      expect(screen.getByTestId('project-status-dw_alpha')).toHaveTextContent('已归档');
+      expect(screen.getByLabelText('项目名称')).toHaveValue('数仓甲改');
+      expect(screen.getByRole('button', { name: '保存修改' })).toBeDisabled();
+      expect(screen.queryByTestId('projects-action-banner')).toBeNull();
+    }
+    expect(patches).toBe(scenario === 'archived-before' ? 0 : 1);
   });
 
   it('creates a PostgreSQL knowledge project', async () => {
@@ -86,6 +192,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     window.history.pushState({}, '', '/governance');
 
     let projectsState: ProjectItem[] = [];
+    let editPayload: unknown;
     let createAttempt = 0;
 
     vi.stubGlobal(
@@ -167,8 +274,9 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
         }
         if (url.includes('/api/v1/projects/dw_alpha') && method === 'PATCH') {
           const body = JSON.parse(String(init?.body || '{}'));
+          if ('name' in body) editPayload = body;
           projectsState = projectsState.map((p) =>
-            p.project_id === 'dw_alpha' ? { ...p, status: body.status } : p,
+            p.project_id === 'dw_alpha' ? { ...p, ...body } : p,
           );
           return Promise.resolve(okResponse('req_patch_ok', projectsState[0], 'updated'));
         }
@@ -209,6 +317,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     expect(screen.getByTestId('create-project-error')).toHaveTextContent('按原 ID 续建');
     expect(submittedBackend).toBe('postgresql');
     await user.keyboard('{Escape}');
+    expect(screen.getAllByRole('dialog').at(-1)).toHaveAccessibleName('放弃未保存的更改？');
     await user.click(await screen.findByText('放弃更改'));
     const failed = screen.getByTestId('project-card-dw_alpha');
     expect(failed).toHaveTextContent(interrupted ? '初始化中' : '初始化失败');
@@ -216,6 +325,8 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     expect(failed).toHaveTextContent(interrupted ? /PostgreSQL.*待开通/ : /PostgreSQL.*开通失败/);
     expect(failed).not.toHaveTextContent(/RuntimeError|pending/);
 
+    expect(screen.getByRole('table', { name: '项目空间' })).toContainElement(failed);
+    expect(screen.queryByRole('button', { name: '编辑' })).toBeNull();
     await user.click(screen.getByTestId('btn-retry-provision-dw_alpha'));
     await waitFor(() => {
       expect(screen.getByTestId('project-status-dw_alpha')).toHaveTextContent('已就绪');
@@ -224,11 +335,18 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     expect(screen.getByTestId('project-card-dw_alpha')).toHaveTextContent(/PostgreSQL.*已开通/);
     expect(screen.getByTestId('projects-action-banner')).toHaveTextContent(/PostgreSQL.*已就绪/);
     expect(screen.getByTestId('projects-panel')).not.toHaveTextContent(/图库|隔离库|集合|RuntimeError/);
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    await user.type(screen.getByLabelText('项目名称'), '改');
+    await user.type(screen.getByLabelText('描述（可选）'), '业务说明');
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+    await waitFor(() => expect(screen.getByTestId('project-card-dw_alpha')).toHaveTextContent('数仓测试甲改'));
+    expect(editPayload).toEqual({ name: '数仓测试甲改', description: '业务说明' });
     await user.click(screen.getByTestId('btn-archive-project-dw_alpha'));
     await waitFor(() => {
       expect(screen.getByTestId('project-status-dw_alpha')).toHaveTextContent('已归档');
     });
 
+    expect(screen.queryByRole('button', { name: '编辑' })).toBeNull();
     await user.click(screen.getByTestId('btn-restore-project-dw_alpha'));
     await waitFor(() => {
       expect(screen.getByTestId('project-status-dw_alpha')).toHaveTextContent('已就绪');

@@ -1,17 +1,12 @@
 import {
   CheckCircle2,
-  Clock,
-  Lock,
   Plus,
   RefreshCw,
   Save,
-  Shield,
-  Trash2,
   UserPlus,
   UserX,
-  Users,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
 import {
@@ -37,7 +32,15 @@ import {
 } from '../lib/credentialsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { isPlatformAdmin, sameGrantProjects, visibleProjects } from '../lib/rbac';
-import { FormActions, FormError, TextField } from './ui/FormControls';
+import { FormError, SelectField, TextField } from './ui/FormControls';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { TableContainer } from './ui/TableContainer';
+import { Toolbar } from './ui/Toolbar';
+import { AccountName, MembersTable, RoleMatrix } from './RbacTables';
 import { AccessibleModal } from './AccessibleModal';
 import { operationFailure } from './operationLabels';
 import { GrantConfirmation, type GrantReview } from './GrantConfirmation';
@@ -77,7 +80,7 @@ export function RbacManagementPanel(props: RbacManagementPanelProps) {
   const {session, projects} = props;
   const admin = isPlatformAdmin(session);
   const scope = visibleProjects(session, projects, 'iam:grant_users').filter(p => p.status === 'active');
-  if (!admin && (!scope.length || !session?.user.permissions.includes('iam:grant_users'))) return <p>暂无可管理的项目。</p>;
+  if (!admin && (!scope.length || !session?.user.permissions.includes('iam:grant_users'))) return <EmptyState title="暂无可管理的项目。" />;
   return <Directory key={JSON.stringify([session?.user.user_id,session?.session_id,admin,scope.map(p=>p.project_id).sort()])}
     {...props} projects={scope}/>;
 }
@@ -516,684 +519,241 @@ function Directory({
     }
     setSaveBanner({kind:'error',text:operationFailure(res)});
   };
+  if (denied) return <Notice tone="danger">{denied}</Notice>;
+  const showAdmissions = adminFlag || approvalUsers.length > 0;
+  const pending = approvalUsers.filter(user => user.status !== 'active');
+  const memberBusy = savingMembers || !!grantBusyUserId;
+  const sections = [
+    ['members', '项目成员'],
+    ...(showAdmissions ? [['admissions', '平台准入']] : []),
+    ['roles', '角色权限'],
+    ...(adminFlag ? [['credentials', '平台凭据']] : []),
+  ];
 
-  if (denied) return <p role="alert">{denied}</p>;
+  function grantEditor(user: IamUserItem) {
+    const id = user.user_id;
+    const draft = getApprovalDraft(user);
+    const selected = new Set(draft.projectIds);
+    const change = (patch: Partial<Pick<GrantReview, 'projectIds' | 'roleId'>>) =>
+      setApprovalDrafts(prev => ({ ...prev, [id]: { ...draft, ...patch } }));
+    const blocked = dirty || memberBusy || (!adminFlag && user.authorized_projects.some(pid => !manageableIds.has(pid))) ||
+      (user.status !== 'active' && !draft.projectIds.length) || !roleIds.has(draft.roleId);
+    const label = user.status === 'disabled' ? '重新批准准入' : user.status === 'active' ? '核对授权' : '批准准入';
+    return <div className="grid gap-4 lg:grid-cols-[minmax(12rem,1fr)_2fr_auto] lg:items-end">
+      <SelectField id={`grant-role-${id}`} label="授予角色" size="medium" data-testid={`select-approve-role-${id}`}
+        value={draft.roleId} onChange={e => change({ roleId: e.target.value })}>
+        {!roleIds.has(draft.roleId) && <option value={draft.roleId} disabled>请选择角色</option>}
+        {roleOptions}
+      </SelectField>
+      <fieldset className="min-w-0">
+        <legend className="mb-1 font-medium">授权项目 · 已选 {selected.size} 个</legend>
+        <div className="flex max-h-40 flex-wrap gap-2 overflow-auto p-1">
+          {!manageableProjects.length && <span className="text-[var(--muted)]">暂无可授权项目</span>}
+          {manageableProjects.map(project => {
+            const pid = project.project_id;
+            const checked = selected.has(pid);
+            return <label key={pid} className={`inline-flex min-h-[32px] cursor-pointer items-center gap-2 rounded-lg border px-2.5 ${checked
+              ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]' : 'border-[var(--control-border)] bg-[var(--sheet)]'}`}>
+              <input type="checkbox" data-testid={`checkbox-approve-project-${id}-${pid}`} checked={checked}
+                onChange={() => change({ projectIds: checked ? draft.projectIds.filter(item => item !== pid) : [...draft.projectIds, pid] })} />
+              <span>{project.name} · <code>{pid}</code></span>
+            </label>;
+          })}
+        </div>
+      </fieldset>
+      <div className="flex flex-wrap justify-end gap-2">
+        {approvalDrafts[id] && <Button variant="ghost" onClick={() => clearApprovalDraft(id)}>重置授权草稿</Button>}
+        <Button variant="primary" disabled={blocked} loading={grantBusyUserId === id} leadingIcon={<CheckCircle2 size={16} />}
+          data-testid={`btn-approve-user-${id}`} onClick={() => setReview({ user, ...draft, revoke: false })}>{label}</Button>
+      </div>
+    </div>;
+  }
+
   return (
-    <div data-testid="rbac-management-panel" className="space-y-5 [overflow-wrap:anywhere] [&_select]:max-w-full [&_div]:min-w-0">
+    <div data-testid="rbac-management-panel" className="min-w-0 space-y-5 text-[13px] [overflow-wrap:anywhere] [&_select]:max-w-full">
       {memberExit.confirmation}
-      {roleExit.confirmation}
-      {review && <GrantConfirmation review={review} busy={!!grantBusyUserId} close={() => setReview(null)} confirm={saveGrant} deny={deny} />}
-      {saveBanner && (
-        <div
-          data-testid="rbac-action-banner"
-          role={saveBanner.kind === 'error' ? 'alert' : 'status'}
-          className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            saveBanner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          {saveBanner.text}
-        </div>
-      )}
-
-      {/* Section 1: Project Members with Optimistic Concurrency */}
-      <section
-        data-testid="project-members-section"
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Users className="h-4 w-4 text-[var(--accent)]" />
-            <div>
-              <h2 className="text-[16px] font-semibold">项目成员</h2>
-              <p className="text-[12px] text-[var(--muted)]">
-                保存或移出成员仅影响所选项目，其他项目角色与平台准入保持不变。
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="rbac-project-select" className="text-[12px] text-[var(--muted)]">
-              目标项目
-            </label>
-            <select
-              id="rbac-project-select"
-              data-testid="rbac-project-select"
-              value={selectedProjectId}
-              disabled={savingMembers || !!grantBusyUserId}
-              onChange={e => { target.current = e.target.value; memberExit.dismiss(); }}
-              className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[13px]"
-            >
-              {manageableProjects.length === 0 ? (
-                <option value="">无获授权管理项目</option>
-              ) : (
-                manageableProjects.map((p) => (
-                  <option key={p.project_id} value={p.project_id}>
-                    {p.project_id} · {p.name}
-                  </option>
-                ))
-              )}
-            </select>
-            {selectedProjectId && (
-              <span
-                data-testid="members-version-badge"
-                className="rounded-full bg-[var(--tint2)] px-2.5 py-1 font-mono text-[11px]"
-              >
-                v{membersVersion}
-              </span>
-            )}
-          </div>
-        </div>
-
-        {conflictBanner && (
-          <div
-            data-testid="members-conflict-banner"
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-900 dark:text-amber-200"
-          >
-            <div>
-              <div className="font-semibold">
-                并发编辑冲突：服务端成员版本已更新
-                {conflictBanner.currentVersion ? `至 v${conflictBanner.currentVersion}` : ''}
-                ，已保留您当前的未保存草稿。
-              </div>
-              {conflictBanner.requestId && (
-                <div className="mt-0.5 font-mono text-[11px]">
-                  request_id: {conflictBanner.requestId}
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              data-testid="btn-reload-latest-members"
-              onClick={() => { target.current = selectedProjectId; memberExit.dismiss(); }}
-              className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink)] hover:bg-[var(--hover)]"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>重新加载最新成员名单</span>
-            </button>
-          </div>
-        )}
-
+      {review && <GrantConfirmation review={review} roles={roles} busy={!!grantBusyUserId} close={() => setReview(null)} confirm={saveGrant} deny={deny} />}
+      <Toolbar actions={<StatusBadge tone="info">{adminFlag ? '平台管理员' : '项目授权管理者'}</StatusBadge>}>
+        <nav aria-label="授权管理分区" className="flex flex-wrap gap-2">
+          {sections.map(([id, label]) => <Button key={id} size="sm" onClick={() => {
+            const section = document.getElementById(`rbac-${id}`);
+            section?.focus({ preventScroll: true });
+            section?.scrollIntoView?.({ block: 'start' });
+          }}>{label}</Button>)}
+        </nav>
+      </Toolbar>
+      {saveBanner && <Notice data-testid="rbac-action-banner" tone={saveBanner.kind === 'error' ? 'danger' : 'success'}>
+        {saveBanner.text}
+      </Notice>}
+      <Panel id="rbac-members" tabIndex={-1} data-testid="project-members-section" className="space-y-4"
+        title="项目成员" badge={<StatusBadge tone="green">单项目授权</StatusBadge>}
+        description="保存或移出成员仅影响所选项目，其他项目角色与平台准入保持不变。"
+        actions={<div className="flex max-w-full flex-wrap items-end gap-2 [&>div]:min-w-0">
+          <SelectField label="目标项目" id="rbac-project-select" data-testid="rbac-project-select" size="medium"
+            value={selectedProjectId} disabled={memberBusy} onChange={e => { target.current = e.target.value; memberExit.dismiss(); }}>
+            {!manageableProjects.length && <option value="">无获授权管理项目</option>}
+            {manageableProjects.map(p => <option key={p.project_id} value={p.project_id}>{p.project_id} · {p.name}</option>)}
+          </SelectField>
+          {selectedProjectId && !membersLoading && !membersError && <StatusBadge tone="neutral" className="mb-2 font-mono"
+            data-testid="members-version-badge">v{membersVersion}</StatusBadge>}
+        </div>}>
+        {conflictBanner && <Notice tone="warning" role="alert" data-testid="members-conflict-banner"
+          title={`并发编辑冲突：服务端成员版本已更新${conflictBanner.currentVersion ? `至 v${conflictBanner.currentVersion}` : ''}，已保留您当前的未保存草稿。`}
+          action={<Button data-testid="btn-reload-latest-members" leadingIcon={<RefreshCw size={16} />}
+            onClick={() => { target.current = selectedProjectId; memberExit.dismiss(); }}>重新加载最新成员名单</Button>}>
+          {conflictBanner.requestId && <code>request_id: {conflictBanner.requestId}</code>}
+        </Notice>}
         {!selectedProjectId ? (
-          <RequestStateView
-            state={{
-              kind: 'empty',
-              title: '暂无可管理的就绪项目',
-              description: '当前账号在任何活跃项目下都没有成员管理权限，或尚未创建活跃项目。',
-            }}
-          />
+          <EmptyState title="暂无可管理的就绪项目" description="当前账号没有活跃项目的成员管理权限，或尚未创建活跃项目。" />
         ) : membersLoading ? (
           <RequestStateView state={{ kind: 'loading', label: '正在加载项目成员…' }} />
         ) : membersError ? (
-          <RequestStateView
-            state={
-              membersError.isForbidden
-                ? {
-                    kind: 'forbidden',
-                    code: membersError.code,
-                    message: membersError.message,
-                    requestId: membersError.requestId,
-                  }
-                : {
-                    kind: 'error',
-                    code: membersError.code,
-                    message: membersError.message,
-                    requestId: membersError.requestId,
-                    onRetry: () => void loadProjectMembers(selectedProjectId),
-                  }
-            }
-          />
+          <RequestStateView state={membersError.isForbidden ? { ...membersError, kind: 'forbidden' }
+            : { ...membersError, kind: 'error', onRetry: () => void loadProjectMembers(selectedProjectId) }} />
         ) : (
-          <fieldset disabled={savingMembers || !!grantBusyUserId} className="min-w-0 space-y-3.5">
-            <div className="grid grid-cols-1 gap-2.5 rounded-xl bg-[var(--rail)]/80 p-3.5 sm:grid-cols-[minmax(0,1fr)_minmax(180px,auto)_auto] sm:items-end">
-              <div>
-                <label htmlFor="add-member-user" className="block text-[12px] font-medium text-[var(--sub)]">
-                  添加成员
-                </label>
-                <select
-                  id="add-member-user"
-                  data-testid="select-add-member-user"
-                  value={addUserId}
-                  onChange={(e) => setAddUserId(e.target.value)}
-                  className="mt-1 h-[36px] w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
-                >
-                  <option value="">选择用户…</option>
-                  {users
-                    .filter(u => u.status === 'active' && !draftMemberIds.has(u.user_id))
-                    .map((u) => (
-                      <option key={u.user_id} value={u.user_id}>
-                        {u.display_name} (@{u.username})
-                      </option>
-                    ))}
-                </select>
-              </div>
-              <div>
-                <label htmlFor="add-member-role" className="block text-[12px] font-medium text-[var(--sub)]">
-                  项目内角色
-                </label>
-                <select
-                  id="add-member-role"
-                  data-testid="select-add-member-role"
-                  value={addRoleId}
-                  onChange={(e) => setAddRoleId(e.target.value)}
-                  className="mt-1 h-[36px] w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
-                >
-                  {roleOptions}
-                </select>
-              </div>
-              <button
-                type="button"
-                data-testid="btn-add-member-draft"
-                onClick={handleAddDraftMember}
-                disabled={!addUserId}
-                className="inline-flex h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-3.5 text-[13px] font-medium text-[var(--ink)] transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
-              >
-                <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>加入草稿</span>
-              </button>
+          <fieldset disabled={memberBusy} className="min-w-0 space-y-4">
+            <div className="grid gap-3 rounded-xl bg-[var(--rail)] p-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] md:items-end">
+              <SelectField id="add-member-user" label="添加成员" size="medium" data-testid="select-add-member-user"
+                value={addUserId} onChange={e => setAddUserId(e.target.value)}>
+                <option value="">选择用户…</option>
+                {users.filter(u => u.status === 'active' && !draftMemberIds.has(u.user_id)).map(u => (
+                  <option key={u.user_id} value={u.user_id}>{u.display_name} (@{u.username})</option>
+                ))}
+              </SelectField>
+              <SelectField id="add-member-role" label="项目内角色" size="medium" data-testid="select-add-member-role"
+                value={addRoleId} onChange={e => setAddRoleId(e.target.value)}>
+                {!roleIds.has(addRoleId) && <option value={addRoleId} disabled>请选择角色</option>}
+                {roleOptions}
+              </SelectField>
+              <Button data-testid="btn-add-member-draft" disabled={!addUserId || !roleIds.has(addRoleId)}
+                onClick={handleAddDraftMember} leadingIcon={<UserPlus size={16} />}>加入草稿</Button>
             </div>
-
             <div data-testid="members-draft-list">
-              {draftMembers.length === 0 ? (
-                <p className="rounded-xl border border-dashed border-[var(--line)] py-6 text-center text-[13px] text-[var(--muted)]">当前项目暂无成员记录。</p>
-              ) : (
-                <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
-                {draftMembers.map((member) => {
-                  const isProtectedHigherRole =
-                    !adminFlag && (member.user_id===session?.user.user_id || !roleIds.has(member.role_id));
-                  return (
-                    <div
-                      key={member.user_id}
-                      data-testid={`member-row-${member.user_id}`}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--tint2)]/50"
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]" aria-hidden="true">
-                          {(member.display_name || member.username)?.[0]}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="truncate text-[13.5px] font-medium text-[var(--ink)]">{member.display_name}</div>
-                          <div className="truncate font-mono text-[11.5px] text-[var(--muted)]">
-                            @{member.username}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        {isProtectedHigherRole ? (
-                          <span
-                            data-testid={`member-protected-${member.user_id}`}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--rail)] px-2.5 py-1 text-[12px] text-[var(--muted)]"
-                          >
-                            <Lock className="h-3 w-3" aria-hidden="true" />
-                            <span>{member.role_id}（不可降权/移除）</span>
-                          </span>
-                        ) : (
-                          <>
-                            <select
-                              aria-label={`${member.display_name} 角色`}
-                              data-testid={`member-role-select-${member.user_id}`}
-                              value={member.role_id}
-                              onChange={(e) => {
-                                const nextRole = e.target.value;
-                                setDraftMembers((prev) =>
-                                  prev.map((row) =>
-                                    row.user_id === member.user_id
-                                      ? { ...row, role_id: nextRole }
-                                      : row,
-                                  ),
-                                );
-                              }}
-                              className="h-[32px] rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
-                            >
-                              {memberOptions}
-                            </select>
-                            <button
-                              type="button"
-                              data-testid={`btn-remove-member-${member.user_id}`}
-                              onClick={() =>
-                                setDraftMembers((prev) =>
-                                  prev.filter((row) => row.user_id !== member.user_id),
-                                )
-                              }
-                              aria-label={`移除 ${member.display_name}`}
-                              className="rounded-lg p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--rose)] hover:text-[var(--danger)]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-                </div>
-              )}
+              <MembersTable members={draftMembers} admin={adminFlag} actorId={session?.user.user_id} roleIds={roleIds} options={memberOptions}
+                change={(id, role) => setDraftMembers(prev => prev.map(m => m.user_id === id ? { ...m, role_id: role } : m))}
+                remove={id => setDraftMembers(prev => prev.filter(m => m.user_id !== id))} />
             </div>
-
-            <div className="flex justify-end">
-              <button
-                type="button"
-                data-testid="btn-save-project-members"
-                disabled={savingMembers || !!conflictBanner || rolesLoading || !!rolesError}
-                onClick={() => void handleSaveMembers()}
-                className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-4 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
-              >
-                <Save className="h-3.5 w-3.5" />
-                <span>{savingMembers ? '保存中…' : '保存成员变更'}</span>
-              </button>
-            </div>
+            <Toolbar actions={<Button variant="primary" data-testid="btn-save-project-members" loading={savingMembers}
+              disabled={!!conflictBanner || rolesLoading || !!rolesError} onClick={() => void handleSaveMembers()} leadingIcon={<Save size={16} />}>
+              {savingMembers ? '保存中…' : '保存成员变更'}
+            </Button>}>
+              <span className="text-[var(--sub)]">{selectedProjectId} · {draftMembers.length} 名成员</span>
+              {dirty && <StatusBadge tone="amber">未保存</StatusBadge>}
+            </Toolbar>
           </fieldset>
         )}
-      </section>
+      </Panel>
 
-      {(adminFlag || approvalUsers.length>0) && <section
-        data-testid="pending-admissions-section"
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-      >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            <Clock className="mt-1 h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-            <div>
-              <h2 className="text-[16px] font-semibold">钉钉准入审批与账号撤权</h2>
-              <p className="mt-0.5 text-[12px] leading-5 text-[var(--muted)]">
-                {adminFlag ? '全局目录' : '可管理项目的待准入用户'} · 钉钉首次登记为普通成员（user），待准入时没有项目访问权。批准后须重新登录。撤销会使旧会话立即失效，重新授权须重选角色和项目并重新登录。
-                {dirty && '请先保存项目成员草稿，再调整平台准入。'}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            disabled={rolesLoading || !!grantBusyUserId}
-            onClick={() => void loadRolesAndUsers()}
-            className="wb-btn wb-btn-border shrink-0"
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>刷新全局目录</span>
-          </button>
-        </div>
+      {rolesError && <Notice tone="danger" action={<Button onClick={() => void loadRolesAndUsers()}>刷新目录</Button>}>{rolesError}</Notice>}
+      {showAdmissions && <Panel id="rbac-admissions" tabIndex={-1} data-testid="pending-admissions-section" className="space-y-4"
+        title="钉钉准入审批与账号撤权" badge={<StatusBadge tone="info">{adminFlag ? '全局授权' : '仅限可管理项目的待准入用户'}</StatusBadge>}
+        description="首次登记的普通成员（user）没有项目访问权。批准后须重新登录。全局授权会替换项目范围和所选项目的角色。"
+        actions={<Button loading={rolesLoading} disabled={!!grantBusyUserId} leadingIcon={<RefreshCw size={16} />}
+          onClick={() => void loadRolesAndUsers()}>{adminFlag ? '刷新全局目录' : '刷新目录'}</Button>}>
+        {dirty && <Notice tone="warning">请先保存项目成员草稿，再调整平台准入。</Notice>}
+        {rolesLoading ? <RequestStateView state={{ kind: 'loading', label: '正在读取准入目录…' }} /> : rolesError ? null : <>
+          <h3 className="text-[14px] font-semibold">{adminFlag ? '待准入与已撤销账号' : '待准入账号'} · {pending.length}</h3>
+          {!pending.length ? <div data-testid="pending-admissions-empty"><EmptyState title="当前没有需要审批的钉钉成员。" /></div> :
+            <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)]">
+              {pending.map(user => <div key={user.user_id} data-testid={`pending-user-row-${user.user_id}`} className="space-y-3 p-4">
+                <Toolbar>
+                  <AccountName account={user} />
+                  <StatusBadge tone={user.status === 'disabled' ? 'danger' : 'amber'}>{user.status === 'disabled' ? '已撤销' : '待准入'}</StatusBadge>
+                  {user.dingtalk_corp_id && <code className="text-[var(--muted)]">corp: {user.dingtalk_corp_id}</code>}
+                  {user.status === 'disabled' && <span className="text-[var(--sub)]">重新授权须重选角色和项目，成员需重新登录。</span>}
+                </Toolbar>
+                {grantEditor(user)}
+              </div>)}
+            </div>}
+          {adminFlag && manageableActiveUsers.length > 0 && <>
+            <h3 className="text-[14px] font-semibold">已准入活跃账号 · {manageableActiveUsers.length}</h3>
+            <TableContainer aria-label="已准入账号目录" stickyHeader className="max-h-[62dvh]">
+              <table aria-label="已准入活跃账号" className="min-w-[680px]">
+                <thead><tr><th scope="col">账号</th><th scope="col">平台角色</th><th scope="col">已授权项目</th>
+                  <th scope="col">全局授权</th><th scope="col" className="border-l border-[var(--line)]">撤权</th></tr></thead>
+                <tbody>{manageableActiveUsers.map(user => {
+                  const editing = user.user_id === editingUser;
+                  return <Fragment key={user.user_id}>
+                    <tr data-testid={`active-user-row-${user.user_id}`}>
+                      <th scope="row"><AccountName account={user} /></th>
+                      <td>{user.role_name}</td><td className="font-mono">{user.authorized_projects.join(', ') || '无'}</td>
+                      <td className="w-px"><Button size="sm" aria-expanded={editing} disabled={!!editingUser && !editing}
+                        onClick={() => { setEditingUser(editing ? '' : user.user_id); clearApprovalDraft(user.user_id); }}>
+                        {editing ? '取消修改' : '修改授权'}
+                      </Button></td>
+                      <td className="w-px border-l border-[var(--line)]"><Button size="sm" variant="danger" disabled={dirty || memberBusy}
+                        data-testid={`btn-revoke-user-${user.user_id}`} leadingIcon={<UserX size={16} />}
+                        onClick={() => setReview({ user, roleId: user.role_id, projectIds: [], revoke: true })}>撤销准入</Button></td>
+                    </tr>
+                    {editing && <tr data-testid={`pending-user-row-${user.user_id}`}><td colSpan={5} className="bg-[var(--tint2)]">
+                      {grantEditor(user)}
+                    </td></tr>}
+                  </Fragment>;
+                })}</tbody>
+              </table>
+            </TableContainer>
+          </>}
+        </>}
+      </Panel>}
 
-        {rolesError && (
-          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--rose)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]">
-            <span>{rolesError}</span>
-            <button type="button" className="font-medium underline" onClick={() => void loadRolesAndUsers()}>刷新目录</button>
-          </div>
-        )}
-        {rolesLoading ? <p role="status" className="text-[13px] text-[var(--muted)]">正在读取全局目录…</p> : rolesError ? null : approvalUsers.length === 0 ? (
-          <div
-            data-testid="pending-admissions-empty"
-            className="rounded-xl border border-dashed border-[var(--line)] px-4 py-5 text-center text-[13px] text-[var(--muted)]"
-          >
-            当前没有需要审批的钉钉成员。
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
-            {approvalUsers.map((u) => {
-              const revoked = u.status === 'disabled';
-              const draft = getApprovalDraft(u);
-              const selected = new Set(draft.projectIds);
-              const change = (patch: Partial<Pick<GrantReview, 'projectIds' | 'roleId'>>) =>
-                setApprovalDrafts(prev => ({ ...prev, [u.user_id]: { ...draft, ...patch } }));
-              const blocked = dirty || !!grantBusyUserId || savingMembers ||
-                (!adminFlag && u.authorized_projects.some(id => !manageableIds.has(id))) ||
-                (u.status !== 'active' && !draft.projectIds.length) || !roleIds.has(draft.roleId);
-              const busy = grantBusyUserId === u.user_id;
-              return (
-                <div
-                  key={u.user_id}
-                  data-testid={`pending-user-row-${u.user_id}`}
-                  className="space-y-3 p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]" aria-hidden="true">
-                        {(u.display_name || u.username)?.[0]}
-                      </span>
-                      <div className="min-w-0">
-                        <span className="font-medium text-[14px]">{u.display_name}</span>
-                        <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
-                          @{u.username}
-                        </span>
-                        {u.dingtalk_corp_id && (
-                          <span className="ml-2 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)]">
-                            corp: {u.dingtalk_corp_id}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <span className={revoked ? 'wb-chip wb-chip-bad' : u.status === 'active' ? 'wb-chip' : 'wb-chip wb-chip-amber'}>
-                      {revoked ? '已撤销' : u.status === 'active' ? '在用' : '待准入'}
-                    </span>
-                  </div>
+      <Panel id="rbac-roles" tabIndex={-1} data-testid="roles-catalog-section" title="角色与九项标准权限矩阵"
+        description={adminFlag ? '可创建自定义角色并调整启用状态。内置 admin 角色受最后管理员保护。' : '当前为项目级授权只读视图，平台角色编辑仅对平台管理员开放。'}
+        actions={adminFlag && <Button data-testid="btn-open-create-role" leadingIcon={<Plus size={16} />}
+          onClick={() => { setRoleModalError(null); setRoleModalOpen(true); }}>新建自定义角色</Button>}>
+        {rolesLoading ? <RequestStateView state={{ kind: 'loading', label: '正在加载角色矩阵…' }} /> : !rolesError &&
+          <RoleMatrix admin={adminFlag} roles={roles} catalog={catalog} toggle={handleToggleRoleEnabled} />}
+      </Panel>
 
-                  {approvalDrafts[u.user_id] && (
-                    <button type="button" className="text-xs font-medium text-[var(--accent)] hover:underline"
-                      onClick={() => clearApprovalDraft(u.user_id)}>重置授权草稿</button>
-                  )}
-                  <div className="flex flex-wrap items-center gap-3">
-                    <label className="inline-flex items-center gap-1.5 text-[12px]">
-                      <span className="text-[var(--muted)]">授予角色</span>
-                      <select
-                        data-testid={`select-approve-role-${u.user_id}`}
-                        value={draft.roleId}
-                        onChange={e => change({ roleId: e.target.value })}
-                        className="h-[32px] rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[12px]"
-                      >
-                        {!draft.roleId && <option value="" disabled>请选择角色</option>}
-                        {roleOptions}
-                      </select>
-                    </label>
+      {adminFlag && <Panel id="rbac-credentials" tabIndex={-1} data-testid="platform-credentials-section" className="space-y-4"
+        title="平台级模型凭据与主密钥轮换" badge={<StatusBadge tone={platformCred?.bound ? 'green' : 'neutral'}>
+          {platformCred ? platformCred.bound ? '已绑定' : '未绑定' : '绑定状态未知'}
+        </StatusBadge>} description="Platform LLM SK 仅供 A 区后台任务与蒸馏使用，个人问数使用个人凭据。">
+        <form onSubmit={handleSavePlatformSk} className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+          <TextField id="platform-sk" label="平台后台 LLM SK" size="medium" type="password" autoComplete="off" mono
+            data-testid="input-platform-sk" value={platformSkInput} onValue={setPlatformSkInput}
+            placeholder={platformCred?.bound ? '已绑定 · 输入新密钥替换' : '输入平台后台 LLM SK'} />
+          <Button type="submit" variant="primary" disabled={credAdminBusy || !platformSkInput.trim()} data-testid="btn-save-platform-sk">
+            {platformCred?.bound ? '替换平台 SK' : '绑定平台 SK'}
+          </Button>
+        </form>
+        <Toolbar className="border-t border-[var(--line)] pt-4" actions={<>
+          <Button data-testid="btn-rotate-keks" disabled={credAdminBusy} onClick={() => void handleRotateKeks()}
+            leadingIcon={<RefreshCw size={16} />}>执行主密钥轮换</Button>
+          {platformCred?.bound && <Button variant="danger" disabled={credAdminBusy} data-testid="btn-unbind-platform-sk"
+            onClick={() => void handleUnbindPlatformSk()}>解绑</Button>}
+        </>}>
+          <span className="text-[var(--sub)]">主密钥轮换按主键顺序重加密并逐条回读验真。</span>
+        </Toolbar>
+        {rotationResult && <Notice data-testid="rotation-run-summary">
+          <code>run_id={rotationResult.run_id} · status={rotationResult.status} · verified={rotationResult.verified_count}/{rotationResult.total_count}</code>
+        </Notice>}
+      </Panel>}
 
-                    <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                      <span className="text-[var(--muted)]">授权项目</span>
-                      {manageableProjects.map((proj) => {
-                        const checked = selected.has(proj.project_id);
-                        return (
-                          <label
-                            key={proj.project_id}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 hover:border-[var(--accent)]"
-                          >
-                            <input
-                              type="checkbox"
-                              data-testid={`checkbox-approve-project-${u.user_id}-${proj.project_id}`}
-                              checked={checked}
-                              onChange={() => change({
-                                projectIds: checked
-                                  ? draft.projectIds.filter(id => id !== proj.project_id)
-                                  : [...draft.projectIds, proj.project_id],
-                              })}
-                            />
-                            <span className="font-mono text-[11.5px]">{proj.project_id}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={blocked}
-                      data-testid={`btn-approve-user-${u.user_id}`}
-                      onClick={() => setReview({user:u,...draft,revoke:false})}
-                      className="ml-auto inline-flex h-[32px] items-center gap-1.5 rounded-[8px] bg-[var(--primary)] px-3 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{busy ? '处理中…' : revoked ? '重新批准准入' : u.status === 'active' ? '核对授权' : '批准准入'}</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {adminFlag && !rolesError && !rolesLoading && manageableActiveUsers.length > 0 && (
-          <div className="space-y-2 border-t border-[var(--line)] pt-4">
-            <div className="text-[12px] font-medium text-[var(--muted)]">已准入活跃账号</div>
-            <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
-              {manageableActiveUsers.map((u) => (
-                <div
-                  key={u.user_id}
-                  data-testid={`active-user-row-${u.user_id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px] transition-colors hover:bg-[var(--tint2)]/50"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]" aria-hidden="true">
-                      {(u.display_name || u.username)?.[0]}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[var(--ink)]">{u.display_name}</span>
-                        <span className="font-mono text-[11.5px] text-[var(--muted)]">@{u.username}</span>
-                      </div>
-                      <div className="text-[12px] text-[var(--muted)]">
-                        {u.role_name} · 项目：{u.authorized_projects.join(', ') || '无'}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={!!editingUser && editingUser!==u.user_id}
-                      onClick={() => {
-                        setEditingUser(editingUser === u.user_id ? '' : u.user_id);
-                        clearApprovalDraft(u.user_id);
-                      }}
-                      className="rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--tint)] disabled:opacity-50"
-                    >
-                      {editingUser === u.user_id ? '取消修改' : '修改授权'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={dirty || !!grantBusyUserId || savingMembers}
-                      data-testid={`btn-revoke-user-${u.user_id}`}
-                      onClick={() => setReview({user:u,roleId:u.role_id,projectIds:[],revoke:true})}
-                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--rose)] disabled:opacity-50"
-                    >
-                      <UserX className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>撤销准入</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </section>}
-
-      {/* Section 3: Platform Role & 9-Permission Catalog */}
-      <section
-        data-testid="roles-catalog-section"
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Shield className="h-4 w-4 text-[var(--accent)]" />
-            <div>
-              <h2 className="text-[16px] font-semibold">角色与九项标准权限矩阵</h2>
-              <p className="text-[12px] text-[var(--muted)]">
-                {adminFlag
-                  ? '平台管理员可创建自定义角色与调整权限，内置 admin 角色受最后管理员保护。'
-                  : '当前为项目级授权只读视图；平台角色编辑仅对平台管理员开放。'}
-              </p>
-            </div>
-          </div>
-
-          {adminFlag && (
-            <button
-              type="button"
-              data-testid="btn-open-create-role"
-              onClick={() => {
-                setRoleModalError(null);
-                setRoleModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>新建自定义角色</span>
-            </button>
-          )}
-        </div>
-
-        {rolesLoading ? (
-          <RequestStateView state={{ kind: 'loading', label: '正在加载角色矩阵…' }} />
-        ) : rolesError ? (
-          <p className="text-[13px] text-red-700 dark:text-red-300">{rolesError}</p>
-        ) : (
-          <div className="grid gap-3 md:grid-cols-2">
-            {roles.map((role) => (
-              <div
-                key={role.role_id}
-                data-testid={`role-card-${role.role_id}`}
-                className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3.5"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-[14px]">{role.name}</span>
-                      <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px]">
-                        {role.role_id}
-                      </span>
-                      {role.role_id === 'admin' && (
-                        <span className="inline-flex items-center gap-1 rounded bg-[var(--tint)] px-1.5 py-0.5 text-[11px] text-[var(--accent)]">
-                          <Lock className="h-3 w-3" />
-                          受保护
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-[12px] text-[var(--muted)]">{role.description}</p>
-                  </div>
-                  {adminFlag && !role.is_builtin && (
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleRoleEnabled(role)}
-                      className="rounded-lg border border-[var(--line)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]"
-                    >
-                      {role.enabled ? '停用' : '启用'}
-                    </button>
-                  )}
-                </div>
-
-                <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {role.permissions.map((perm) => (
-                    <span
-                      key={perm}
-                      className="rounded-md border border-[var(--line)] bg-[var(--sheet)] px-2 py-0.5 font-mono text-[11px]"
-                    >
-                      {perm}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {adminFlag && (
-        <section
-          data-testid="platform-credentials-section"
-          className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-[16px] font-semibold">平台级模型凭据与主密钥轮换</h2>
-              <p className="text-[12px] text-[var(--muted)]">
-                Platform LLM SK 仅供 A 区后台任务与蒸馏使用，不向个人问数回退；轮换时按主键顺序重加密并逐条回读验真。
-              </p>
-            </div>
-            <button
-              type="button"
-              data-testid="btn-rotate-keks"
-              disabled={credAdminBusy}
-              onClick={() => void handleRotateKeks()}
-              className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>执行主密钥轮换</span>
-            </button>
-          </div>
-
-          <form
-            onSubmit={(e) => void handleSavePlatformSk(e)}
-            className="flex flex-wrap items-center gap-2"
-          >
-            <input
-              type="password"
-              autoComplete="off"
-              data-testid="input-platform-sk"
-              value={platformSkInput}
-              onChange={(e) => setPlatformSkInput(e.target.value)}
-              placeholder={
-                platformCred?.bound
-                  ? '已绑定 · 输入新密钥替换'
-                  : '输入平台后台 LLM SK'
-              }
-              className="min-w-[240px] flex-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-            <button
-              type="submit"
-              disabled={credAdminBusy || !platformSkInput.trim()}
-              data-testid="btn-save-platform-sk"
-              className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
-            >
-              {platformCred?.bound ? '替换平台 SK' : '绑定平台 SK'}
-            </button>
-            {platformCred?.bound && (
-              <button
-                type="button"
-                disabled={credAdminBusy}
-                data-testid="btn-unbind-platform-sk"
-                onClick={() => void handleUnbindPlatformSk()}
-                className="rounded-[9px] border border-red-500/35 px-3 py-1.5 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
-              >
-                解绑
-              </button>
-            )}
-          </form>
-
-          {rotationResult && (
-            <div
-              data-testid="rotation-run-summary"
-              className="rounded-xl bg-[var(--rail)] px-3 py-2 font-mono text-[12px] text-[var(--muted)]"
-            >
-              run_id={rotationResult.run_id} · status={rotationResult.status} · verified=
-              {rotationResult.verified_count}/{rotationResult.total_count}
-            </div>
-          )}
-        </section>
-      )}
-
-      <AccessibleModal
-        open={roleModalOpen}
-        title="新建自定义角色"
-        description="从九项标准权限码中选择该角色可持有的权限范围。"
-        onClose={roleExit.dismiss}
-      >
-        <form onSubmit={(e) => void handleCreateRole(e)} className="space-y-3">
+      <AccessibleModal open={roleModalOpen} title="新建自定义角色" maxWidthClass="max-w-2xl"
+        description="从九项标准权限码中选择该角色可持有的权限范围。" onClose={roleExit.dismiss}
+        footer={<>
+          <Button onClick={roleExit.dismiss}>取消</Button>
+          <Button type="submit" form="create-role" variant="primary" data-testid="btn-submit-create-role">创建角色</Button>
+        </>}>
+        <form id="create-role" onSubmit={handleCreateRole} className="space-y-4">
           <FormError message={roleModalError} />
-          <TextField
-            id="create-role-id" label="角色标识" size="large" mono roomy={false}
-            required value={roleIdInput} onValue={setRoleIdInput}
-            placeholder="例如 domain_reviewer"
-          />
-          <TextField
-            id="create-role-name" label="角色名称" size="large" roomy={false}
-            required value={roleNameInput} onValue={setRoleNameInput}
-            placeholder="例如 领域语义审校员"
-          />
-          <div>
-            <span className="block text-[13px] font-medium">权限码集合（九项标准全集）</span>
-            <div className="mt-1.5 grid max-h-52 gap-1.5 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] p-2.5">
-              {catalog.map((item) => {
-                const checked = rolePermsInput.includes(item.code);
-                return (
-                  <label key={item.code} className="flex items-start gap-2 text-[12px]">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => {
-                        setRolePermsInput((prev) =>
-                          prev.includes(item.code)
-                            ? prev.filter((p) => p !== item.code)
-                            : [...prev, item.code],
-                        );
-                      }}
-                      className="mt-0.5"
-                    />
-                    <span>
-                      <span className="font-mono font-semibold">{item.code}</span> · {item.label}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <TextField id="create-role-id" label="角色标识" size="large" mono required value={roleIdInput} onValue={setRoleIdInput} placeholder="例如 domain_reviewer" />
+            <TextField id="create-role-name" label="角色名称" size="large" required value={roleNameInput} onValue={setRoleNameInput} placeholder="例如 领域语义审校员" />
           </div>
-          <FormActions submitId="btn-submit-create-role" onCancel={roleExit.dismiss} padding="pt-2">
-            创建角色
-          </FormActions>
+          <fieldset>
+            <legend className="mb-2 font-medium">权限码集合（九项标准全集）</legend>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {catalog.map(item => <label key={item.code} className="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--line)] p-3 has-[:checked]:bg-[var(--tint)]">
+                <input type="checkbox" checked={rolePermsInput.includes(item.code)} onChange={() => setRolePermsInput(prev =>
+                  prev.includes(item.code) ? prev.filter(code => code !== item.code) : [...prev, item.code])} />
+                <span>{item.label}<code className="block text-[12px] text-[var(--sub)]">{item.code}</code></span>
+              </label>)}
+            </div>
+          </fieldset>
         </form>
       </AccessibleModal>
+      {roleExit.confirmation}
     </div>
   );
 }
