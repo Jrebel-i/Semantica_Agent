@@ -82,6 +82,8 @@ it('keeps rejected scenario YAML in the editor and clears it on project change',
   screen.getByText('预览校验').focus();
   await user.keyboard('{Enter}');
   expect(await screen.findByText(/files\[0\].file_path/)).toHaveTextContent(path);
+  await user.click(screen.getByRole('button', { name: /定位.*files\[0\].file_path/ }));
+  expect(screen.getByLabelText('文件路径 1')).toHaveFocus();
   expect(source).toHaveValue(yaml);
   expect(requests).toMatchObject([{ files: [{ file_path: path, yaml_content: yaml }, {}, {}] }]);
   expect(screen.getByText('保存草稿并送审')).toBeDisabled();
