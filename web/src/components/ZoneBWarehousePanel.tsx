@@ -1,3 +1,11 @@
+import { WorkbenchTabs } from './WorkbenchTabs';
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
+import { Toolbar } from './ui/Toolbar';
+import { EmptyState } from './ui/EmptyState';
+import { SplitPane } from './ui/SplitPane';
+import { TableContainer } from './ui/TableContainer';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -297,7 +305,8 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     else origin.current?.focus();
   }, [showDetail]);
 
-  function switchTab(tab: typeof activeTab) {
+  function switchTab(tab: string) {
+    if (tab !== 'schema' && tab !== 'lineage' && tab !== 'sample') return false;
     // A pending target lookup belongs to the lineage view that requested it.
     invalidateJump();
     restore.current = null;
@@ -318,17 +327,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
   };
 
   if (project.type !== 'warehouse') {
-    return (
-      <section
-        data-testid="knowledge-only-restricted"
-        role="alert"
-        className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-6"
-      >
-        <p className="text-[14px] font-semibold text-amber-900 dark:text-amber-200">
-          纯知识项目不提供数仓目录
-        </p>
-      </section>
-    );
+    return <Notice tone="warning" role="alert" data-testid="knowledge-only-restricted">纯知识项目不提供数仓目录</Notice>;
   }
 
   useEffect(() => {
@@ -353,9 +352,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     return (
       <section className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
         <PageHeader title="粒度管理" subtitle={`${project.name} · 数仓与血缘`} actions={
-          <button
-            type="button"
-            className="wb-btn wb-btn-border"
+          <Button
             disabled={grainWriting}
             onClick={() => {
               if (grainWriting) return;
@@ -365,7 +362,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
             }}
           >
             {grainWriting ? '提交中，请稍候…' : '返回数仓目录'}
-          </button>
+          </Button>
         } />
         <ZoneBGrainPanel
           project={project}
@@ -414,15 +411,16 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
       return next;
     });
     return (
-      <button type="button" aria-expanded={open} onClick={toggle}
-        className={`flex w-full items-center gap-1 rounded-[7px] px-1 py-1.5 text-left ${catalog ? 'text-[13.5px]' : 'text-[13px]'} text-[var(--ink)] transition-colors hover:bg-[var(--tint2)]`}>
+      <Button variant="ghost" size="sm" title={`${catalog ? 'Catalog' : 'Database'} · ${label}`}
+        aria-expanded={open} onClick={toggle}
+        className={`w-full px-1 text-left ${catalog ? 'bg-[var(--tint2)] font-semibold' : ''}`}>
         <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--muted)]">
           <Chevron className="h-3.5 w-3.5" />
         </span>
-        <Icon aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--warning)]" />
-        <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
-        <span className="shrink-0 pl-1 text-[11px] tabular-nums text-[var(--muted)]">{count}</span>
-      </button>
+        <Icon aria-hidden size={16} className="shrink-0 text-[var(--accent)]" />
+        <span className="min-w-0 flex-1 truncate text-[var(--ink)]">{label}</span>
+        <span className="shrink-0 pl-1 text-[12px] tabular-nums text-[var(--muted)]">{count}</span>
+      </Button>
     );
   }
 
@@ -433,21 +431,20 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     >
       <PageHeader
         title="数仓与血缘"
+        badge={<StatusBadge tone="neutral" icon={<Lock size={14} aria-hidden />}>B 区只读快照</StatusBadge>}
         subtitle={`${project.name} · Catalog → Database → Table`}
         actions={
           <div className="flex flex-wrap gap-2">
-            <button ref={grainAllBtnRef} type="button" className="wb-btn wb-btn-border" disabled={treeLoading} onClick={() => openGrain('all')}>
+            <Button ref={grainAllBtnRef} disabled={treeLoading} onClick={() => openGrain('all')}>
               粒度管理
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
               data-testid="btn-refresh-zone-b"
               onClick={() => void loadTree(project.project_id, searchText, policyFilter)}
-              className="wb-btn wb-btn-border"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               <span>刷新目录</span>
-            </button>
+            </Button>
           </div>
         }
       />
@@ -464,12 +461,8 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
           }
         />
       ) : (
-        <div className="grid min-w-0 grid-cols-1 gap-6 min-[721px]:grid-cols-[minmax(272px,32%)_minmax(0,1fr)]">
-          {/* Left Three-Level Catalog Tree */}
-          <div
-            data-testid="zone-b-catalog-tree"
-            className={`min-w-0 space-y-3 min-[721px]:sticky min-[721px]:top-4 min-[721px]:self-start min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ${showDetail ? 'max-[720px]:hidden' : ''}`}
-          >
+        <SplitPane mobileShowDetail={showDetail} className="min-[721px]:max-h-[max(28rem,calc(100dvh-180px))]" master={
+          <Panel title="数据目录" padded={false} data-testid="zone-b-catalog-tree" className="space-y-3 p-3">
             <div className="space-y-2">
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
@@ -484,7 +477,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                     void loadTree(project.project_id, nextQ, policyFilter);
                   }}
                   placeholder="搜索表名、数据库、注释或列名…"
-                  className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] py-1.5 pl-9 pr-3 text-[13px]"
+                  className="w-full wb-field min-h-9 pl-9 pr-3 text-[13px]"
                 />
               </div>
 
@@ -497,7 +490,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                   setPolicyFilter(nextPol);
                   void loadTree(project.project_id, searchText, nextPol);
                 }}
-                className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-[13px]"
+                className="w-full wb-field min-h-9 text-[13px]"
               >
                 <option value="">全部策略 ({treeData?.total_tables ?? 0})</option>
                 <option value="queryable">可查询 ({treeData?.queryable_count ?? 0})</option>
@@ -506,22 +499,17 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
             </div>
 
             <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2 px-1 pt-0.5 text-[12px] text-[var(--muted)]">
+              <Toolbar className="text-[13px] text-[var(--sub)]" actions={catalogs.length > 0 && (
+                <Button size="sm" variant="ghost" onClick={handleToggleAllCatalogs}>
+                  {allCatalogNodesExpanded ? '收起全部' : '展开全部'}
+                </Button>
+              )}>
                 <span>数据表 · {treeData ? treeData.total_tables : '…'}</span>
-                {catalogs.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleToggleAllCatalogs}
-                    className="font-medium text-[var(--accent)] hover:underline"
-                  >
-                    {allCatalogNodesExpanded ? '收起全部' : '展开全部'}
-                  </button>
-                )}
-              </div>
+              </Toolbar>
               {treeData?.batch_id && (
                 <p
                   title={`目录批次 · ${treeData.batch_id}（取样另验生效发布）`}
-                  className="truncate px-1 font-mono text-[11px] text-[var(--muted)]"
+                  className="truncate px-1 font-mono text-[12px] text-[var(--muted)]"
                 >
                   目录批次 · {treeData.batch_id}
                 </p>
@@ -530,7 +518,8 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
 
             <div
               ref={catalogScrollRef}
-              className="max-h-[calc(100dvh-280px)] min-h-[220px] space-y-0.5 overflow-y-auto pr-1"
+              aria-label="数仓目录" role="region" aria-busy={treeLoading}
+              className="max-h-[calc(100dvh-420px)] min-h-[180px] space-y-2 overflow-y-auto p-1"
             >
               {treeLoading ? (
                 <div className="px-2 py-6 text-center text-[13px] text-[var(--muted)]">
@@ -539,9 +528,11 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
               ) : catalogs.length === 0 ? (
                 <div
                   data-testid="zone-b-catalog-empty"
-                  className="rounded-lg border border-dashed border-[var(--line)] p-4 text-[12.5px] leading-relaxed text-[var(--muted)]"
+                  className="rounded-lg border border-dashed border-[var(--line)] p-4 text-[13px] leading-relaxed text-[var(--muted)]"
                 >
-                  暂无已验证的 B 区表快照，请先在「构建与同步 / DTB 定时拉取」触发一次成功同步。
+                  {searchText.trim() || policyFilter
+                    ? <EmptyState title="没有匹配的数据表" description="请调整搜索词或查询策略。" />
+                    : '暂无已验证的 B 区表快照，请先在「构建与同步 / DTB 定时拉取」触发一次成功同步。'}
                 </div>
               ) : (
                 catalogs.map((cat) => {
@@ -565,9 +556,9 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                                       const active = tbl.table_fqn === selectedFqn;
                                       const isLineageOnly = tbl.query_policy !== 'queryable';
                                       return (
-                                        <button
+                                        <Button
+                                          variant="ghost" size="sm"
                                           key={tbl.table_fqn}
-                                          type="button"
                                           data-testid={`zone-b-table-${tbl.table_fqn}`}
                                           aria-label={tbl.table_fqn}
                                           aria-pressed={active}
@@ -592,29 +583,29 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                                               active ? 'text-[var(--accent)]' : 'text-[var(--muted)]'
                                             }`}
                                           />
-                                          <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
+                                          <span className="min-w-0 flex-1 truncate font-mono text-[13px]">
                                             {tbl.table_name}
                                           </span>
                                           {isLineageOnly ? (
-                                            <span className="shrink-0 text-[11px] font-medium text-[var(--warning)]">
+                                            <span className="shrink-0 text-[12px] font-medium text-[var(--warning)]">
                                               仅血缘
                                             </span>
                                           ) : tbl.diff_count > 0 ? (
                                             <span
                                               title={`${tbl.diff_count} 项字段变更`}
-                                              className="shrink-0 text-[11px] font-medium text-[var(--accent)]"
+                                              className="shrink-0 text-[12px] font-medium text-[var(--accent)]"
                                             >
                                               +{tbl.diff_count}
                                             </span>
                                           ) : tbl.unknown_seq_count > 0 ? (
                                             <span
                                               title={`${tbl.unknown_seq_count} 列分区/序号未知`}
-                                              className="shrink-0 text-[11px] font-medium text-[var(--warning)]"
+                                              className="shrink-0 text-[12px] font-medium text-[var(--warning)]"
                                             >
                                               待核
                                             </span>
                                           ) : null}
-                                        </button>
+                                        </Button>
                                       );
                                     })}
                                   </div>
@@ -629,19 +620,17 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                 })
               )}
             </div>
-          </div>
-
-          {/* Right Table Detail Pane */}
+          </Panel>
+        } detail={
           <div
             data-testid="zone-b-table-detail"
             ref={detailPane}
             tabIndex={-1}
-            className={`min-w-0 focus:outline-none [&:focus-visible]:outline-none ${showDetail ? '' : 'max-[720px]:hidden'}`}
+            className="min-w-0 p-1"
           >
             <div className="mb-3 flex flex-wrap items-center gap-2 empty:hidden">
-              <button
-                type="button"
-                className="wb-btn wb-btn-border !min-h-[30px] !px-2.5 !py-1 !text-[12.5px] min-[721px]:hidden"
+              <Button
+                size="sm" className="min-[721px]:hidden"
                 onClick={() => {
                   invalidateJump();
                   resetTrail();
@@ -649,11 +638,9 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                 }}
               >
                 返回目录
-              </button>
+              </Button>
               {steps.length > 0 && batchId && (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--accent)] hover:underline"
+                <Button variant="ghost" size="sm"
                   onClick={() => {
                     const back = steps.at(-1)!;
                     void loadDetail(back.tableFqn, batchId, { column: back.column, back });
@@ -661,17 +648,12 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                 >
                   <ArrowLeft aria-hidden="true" className="h-3.5 w-3.5" />
                   <span>返回上一步血缘</span>
-                </button>
+                </Button>
               )}
             </div>
 
             {jumpError && (
-              <p
-                role="alert"
-                className="mb-3 rounded-[9px] bg-[var(--rose)] px-3.5 py-2 text-[12.5px] text-[var(--danger)]"
-              >
-                {jumpError}
-              </p>
+              <Notice tone="danger" className="mb-3">{jumpError}</Notice>
             )}
 
             {detailLoading ? (
@@ -693,15 +675,13 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
               detailData.table_fqn !== selectedFqn ||
               detailData.project_id !== project.project_id ||
               (batchId && detailData.batch_id !== batchId) ? (
-              <div className="rounded-xl border border-dashed border-[var(--line)] p-6 text-center text-[13px] text-[var(--muted)]">
-                请从左侧目录中选择一张表查看字段结构、上下游血缘与个人取样。
-              </div>
+              <EmptyState title="请选择数据表" description="从目录中选择一张表查看字段结构、上下游血缘与个人取样。" />
             ) : (
               <div className="space-y-4 pb-8 [overflow-wrap:anywhere]">
-                {/* Clean Table Header */}
-                <div className="space-y-2 border-b border-[var(--line)] pb-4">
+                <Panel variant="section" className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] text-[var(--sub)]">批次 <code>{detailData.batch_id}</code></span>
                       {detailData.table_layer && (
                         <StatusBadge tone="neutral">{detailData.table_layer}</StatusBadge>
                       )}
@@ -720,11 +700,10 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                     </div>
 
                     <div className="flex items-center gap-2">
-                      <button
-                        type="button"
+                      <Button
                         data-testid="btn-copy-table-fqn"
                         onClick={() => void handleCopyFqn()}
-                        className="wb-btn wb-btn-border !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+                        size="sm"
                       >
                         {copyStatus === 'copied' ? (
                           <>
@@ -737,7 +716,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                             <span>复制全名</span>
                           </>
                         )}
-                      </button>
+                      </Button>
                       {copyStatus === 'manual' && (
                         <span role="status" className="text-[12px] text-[var(--sub)]">
                           请手动复制所选表名
@@ -746,21 +725,22 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                     </div>
                   </div>
 
-                  <h3
+                  <h2
+                    key={detailData.table_fqn}
                     ref={heading}
                     data-testid="zone-b-detail-fqn"
-                    className="font-mono text-[19px] font-semibold tracking-tight text-[var(--ink)]"
+                    className="font-mono text-[20px] leading-[30px] font-semibold tracking-tight text-[var(--ink)]"
                   >
                     {detailData.table_fqn}
-                  </h3>
+                  </h2>
 
                   <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--sub)]">
                     {detailData.grain_candidates?.length ? (
                       <span>B1 原生粒度（只读不可覆盖） · <code>{detailData.grain_candidates.join(', ')}</code></span>
                     ) : <span>人工粒度状态待核对</span>}
-                    <button ref={grainTableBtnRef} type="button" className="font-medium text-[var(--accent)] hover:underline" onClick={() => openGrain('table')}>
+                    <Button ref={grainTableBtnRef} variant="ghost" size="sm" className="text-[var(--accent)]" onClick={() => openGrain('table')}>
                       查看本表粒度
-                    </button>
+                    </Button>
                   </div>
                   <p className="text-[13px] text-[var(--sub)]">
                     <span>{detailData.table_comment || '暂无表注释'}</span>
@@ -771,14 +751,10 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                       {detailData.output_task_id ? ` · 产出任务 ${detailData.output_task_id}` : ''}
                     </span>
                   </p>
-                </div>
+                </Panel>
 
-                {/* Policy Strip: Prominent amber warning for lineage_only; calm collapsible detail for queryable */}
-                {detailData.query_policy === 'lineage_only' ? (
-                  <div
-                    data-testid="zone-b-policy-banner"
-                    className="rounded-[10px] bg-[var(--warm)] px-3.5 py-2.5 text-[12.5px]"
-                  >
+                {detailData.query_policy !== 'queryable' ? (
+                  <Notice tone="warning" data-testid="zone-b-policy-banner">
                     <div className="font-medium text-[var(--warning)]">
                       仅限查看血缘，不可用于 SQL 选表、维值探测与个人取样
                     </div>
@@ -786,26 +762,26 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                       策略依据：{detailData.policy_reason}
                     </div>
                     {(detailData.policy_evidence ?? []).length > 0 && (
-                      <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
+                      <div className="mt-0.5 font-mono text-[12px] text-[var(--muted)]">
                         证据链：{(detailData.policy_evidence ?? []).join(' · ')}
                       </div>
                     )}
-                  </div>
+                  </Notice>
                 ) : (
                   <details
                     data-testid="zone-b-policy-banner"
-                    className="group rounded-[10px] bg-[var(--tint2)] px-3.5 py-2 text-[12px]"
+                    className="group rounded-xl bg-[var(--tint2)] px-3.5 py-2 text-[12px]"
                   >
                     <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[var(--sub)] [&::-webkit-details-marker]:hidden">
                       <span className="truncate">
-                        可查询表 · 批次 <span className="font-mono">{detailData.batch_id}</span>
+                        可查询表
                       </span>
-                      <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--accent)]">
+                      <span className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-[var(--accent)]">
                         <span>策略与快照详情</span>
                         <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
                       </span>
                     </summary>
-                    <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-[11.5px] text-[var(--muted)]">
+                    <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-[12px] text-[var(--muted)]">
                       <div>策略依据：{detailData.policy_reason}</div>
                       <div className="font-mono">
                         证据链：{(detailData.policy_evidence ?? []).join(' · ') || '—'} · b1_sha=
@@ -815,79 +791,36 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                   </details>
                 )}
 
-                {/* Segmented Tabs */}
-                <div className="wb-segment text-[13px]" role="group" aria-label="数据表视图">
-                  <button
-                    type="button"
-                    aria-pressed={activeTab === 'schema'}
-                    data-testid="tab-zone-b-schema"
-                    onClick={() => switchTab('schema')}
-                    className="wb-segment-btn"
-                  >
-                    字段结构 ({(detailData.columns ?? []).length})
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={activeTab === 'lineage'}
-                    data-testid="tab-zone-b-lineage"
-                    onClick={() => switchTab('lineage')}
-                    className="wb-segment-btn inline-flex items-center gap-1.5"
-                  >
-                    <GitBranch className="h-3.5 w-3.5" />
-                    <span>任务与血缘</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={activeTab === 'sample'}
-                    data-testid="tab-zone-b-sample"
-                    onClick={() => switchTab('sample')}
-                    className="wb-segment-btn"
-                  >
-                    个人取样
-                  </button>
-                </div>
+                <WorkbenchTabs label="数据表视图" testPrefix="tab-zone-b-" active={activeTab} select={switchTab}
+                  tabs={{ schema: `字段结构 (${detailData.columns?.length ?? 0})`, lineage: '任务与血缘', sample: '个人取样' }}>
 
                 {activeTab === 'schema' ? (
                   <div className="space-y-4">
                     {!detailData.columns?.length && (
-                      <p role="status" className="text-[13px] text-[var(--muted)]">
-                        当前快照缺少字段信息，无法追溯字段或取样。
-                      </p>
+                      <Notice tone="warning">当前快照缺少字段信息，无法追溯字段或取样。</Notice>
                     )}
 
-                    {/* Clean Horizontal Schema Table — zero mid-word wrapping */}
-                    <div
-                      tabIndex={0}
-                      role="region"
-                      aria-label="字段结构"
-                      className="overflow-x-auto rounded-[10px] border border-[var(--line)] bg-[var(--sheet)]"
-                    >
-                      <table
-                        data-testid="zone-b-columns-table"
-                        className="w-full border-collapse text-left text-[13px]"
-                      >
-                        <thead className="border-b border-[var(--line)] bg-[var(--rail)] text-[12px] font-medium text-[var(--sub)]">
+                    <TableContainer stickyHeader aria-label="字段结构" className="max-h-[55dvh] scroll-pt-12">
+                      <table data-testid="zone-b-columns-table" aria-label="字段结构">
+                        <thead className="whitespace-nowrap">
                           <tr>
-                            <th className="w-12 whitespace-nowrap px-3 py-2.5 text-center">序号</th>
-                            <th className="whitespace-nowrap px-3 py-2.5">列名</th>
-                            <th className="whitespace-nowrap px-3 py-2.5">类型</th>
-                            <th className="whitespace-nowrap px-3 py-2.5">分区</th>
-                            <th className="min-w-[160px] px-3 py-2.5">字段注释</th>
-                            <th className="whitespace-nowrap px-3 py-2.5 text-right">血缘</th>
+                            <th scope="col" className="w-12 text-center">序号</th>
+                            <th scope="col">列名</th>
+                            <th scope="col">类型</th>
+                            <th scope="col">分区</th>
+                            <th scope="col" className="min-w-[160px]">字段注释</th>
+                            <th scope="col" className="text-right">血缘</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[var(--line)]">
+                        <tbody>
                           {(detailData.columns ?? []).map((col) => (
-                            <tr
-                              key={col.column_name}
-                              className="transition-colors hover:bg-[var(--tint2)]/60"
-                            >
+                            <tr key={col.column_name}>
                               <td className="whitespace-nowrap px-3 py-2.5 text-center font-mono text-[12px] tabular-nums text-[var(--muted)]">
                                 {col.seq_no !== null && col.seq_no !== undefined
                                   ? col.seq_no
                                   : '未知'}
                               </td>
-                              <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[12.5px] font-medium text-[var(--ink)]">
+                              <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[13px] font-medium text-[var(--ink)]">
                                 {col.column_name}
                               </td>
                               <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[12px] text-[var(--sub)]">
@@ -896,12 +829,11 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                               <td className="whitespace-nowrap px-3 py-2.5">
                                 {renderPartitionCell(col.partition_status)}
                               </td>
-                              <td className="px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--sub)]">
+                              <td className="px-3 py-2.5 text-[13px] leading-relaxed text-[var(--sub)]">
                                 {col.comment || '—'}
                               </td>
                               <td className="whitespace-nowrap px-3 py-2 text-right">
-                                <button
-                                  type="button"
+                                <Button
                                   ref={col.column_name === selectedColumn ? trace : undefined}
                                   aria-label={`查上游 · ${col.column_name}`}
                                   data-testid={`btn-trace-col-${col.column_name}`}
@@ -911,27 +843,21 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                                     setSelectedColumn(col.column_name);
                                     setActiveTab('lineage');
                                   }}
-                                  className="inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--tint)]"
+                                  variant="ghost" size="sm" className="text-[var(--accent)]"
                                 >
                                   <GitBranch className="h-3.5 w-3.5 shrink-0" />
                                   <span>查上游</span>
-                                </button>
+                                </Button>
                               </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
-                    </div>
+                    </TableContainer>
 
                     {(detailData.field_diffs ?? []).length > 0 && (
-                      <div
-                        data-testid="zone-b-field-diffs"
-                        className="space-y-1.5 rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] p-3.5 text-[12.5px]"
-                      >
-                        <div className="font-semibold text-[var(--ink)]">
-                          字段变化（相对上一成功批次）
-                        </div>
-                        <div className="space-y-1 font-mono text-[11.5px] text-[var(--sub)]">
+                      <Panel data-testid="zone-b-field-diffs" title="字段变化（相对上一成功批次）">
+                        <div className="space-y-1 font-mono text-[12px] text-[var(--sub)]">
                           {(detailData.field_diffs ?? []).map((d, idx) => (
                             <div key={idx}>
                               [{String(d.diff_kind)}] {String(d.column_name)}: before=
@@ -939,28 +865,24 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                             </div>
                           ))}
                         </div>
-                      </div>
+                      </Panel>
                     )}
 
                     <ZoneBDiagnostics items={detailData.diagnostics} />
 
-                    <div
-                      data-testid="zone-b-cross-candidates"
-                      className="rounded-[10px] bg-[var(--tint2)] px-4 py-3 text-[12.5px]"
-                    >
-                      <span className="font-medium text-[var(--ink)]">跨表候选关联</span>
-                      <span className="ml-2 text-[var(--sub)]">
+                    <Panel variant="subtle" title="跨表候选关联" data-testid="zone-b-cross-candidates">
+                      <p className="text-[13px] text-[var(--sub)]">
                         共 {(detailData.cross_table_candidates ?? []).length} 项候选，需人工核对关联键和粒度（加工血缘与样本交集均不能证明关联键唯一）。
-                      </span>
-                    </div>
+                      </p>
+                    </Panel>
 
-                    <details className="group rounded-[10px] border border-[var(--line)] bg-[var(--sheet)]">
+                    <details className="group rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
                       <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12px] text-[var(--sub)] [&::-webkit-details-marker]:hidden">
                         <span className="inline-flex items-center gap-1.5 font-mono">
                           <FileCode2 className="h-3.5 w-3.5 text-[var(--muted)]" />
                           <span>{detailData.b1_file_path}</span>
                         </span>
-                        <span className="inline-flex items-center gap-2 text-[11.5px]">
+                        <span className="inline-flex items-center gap-2 text-[12px]">
                           <span className="font-mono text-[var(--muted)]">
                             core={detailData.schema_core_hash.slice(0, 10)}…
                           </span>
@@ -972,7 +894,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                       </summary>
                       <pre
                         data-testid="zone-b-b1-yaml"
-                        className="max-h-64 overflow-auto whitespace-pre-wrap border-t border-[var(--line)] bg-[var(--rail)] px-4 py-3 font-mono text-[11.5px] leading-[1.65] text-[var(--ink)]"
+                        className="max-h-64 overflow-auto whitespace-pre-wrap border-t border-[var(--line)] bg-[var(--rail)] px-4 py-3 font-mono text-[12px] leading-[1.65] text-[var(--ink)]"
                       >
                         {detailData.b1_ossie_yaml}
                       </pre>
@@ -1001,15 +923,11 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                 ) : (
                   <div data-testid="zone-b-sample-tab" className="text-[13px]">
                     {detailData.query_policy !== 'queryable' ? (
-                      <p className="rounded-[10px] bg-[var(--warm)] px-4 py-3 text-[var(--warning)]">
-                        当前表策略为 {detailData.query_policy}，禁止个人取样。
-                      </p>
+                      <Notice tone="warning">当前表策略为 {detailData.query_policy}，禁止个人取样。</Notice>
                     ) : !detailData.columns?.length ? (
-                      <p className="text-[var(--muted)]">缺少字段信息，无法取样。</p>
+                      <Notice tone="warning">缺少字段信息，无法取样。</Notice>
                     ) : !canSample || project.status !== 'active' ? (
-                      <p className="rounded-[10px] bg-[var(--tint2)] px-4 py-3 text-[var(--sub)]">
-                        个人取样需要当前项目的知识资产和问数权限。
-                      </p>
+                      <Notice>个人取样需要当前项目的知识资产和问数权限。</Notice>
                     ) : (
                       <ZoneBSamplePanel
                         key={JSON.stringify([project.project_id, detailData.table_fqn, detailData.batch_id])}
@@ -1019,10 +937,11 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                     )}
                   </div>
                 )}
+                </WorkbenchTabs>
               </div>
             )}
           </div>
-        </div>
+        } />
       )}
     </section>
   );

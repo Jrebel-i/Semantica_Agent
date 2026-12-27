@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
 import { sampleZoneBTable, type SampleResult, type ZoneBTableDetailData } from '../lib/warehouseApi';
 
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { TableContainer } from './ui/TableContainer';
+import { Toolbar } from './ui/Toolbar';
+
 const sampleErrors: Record<number, string> = {
   401: '登录已失效，请重新登录。',
   403: '当前身份无权取样，请核对项目和列权限。',
@@ -63,12 +70,11 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
   }
 
   return (
-    <div className="space-y-3.5">
-      <p className="rounded-[9px] bg-[var(--tint2)] px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--sub)]">
-        使用本人数仓凭据，只读当前发布的授权列，最多 20 行。样本仅本人可见，不写入共享快照或索引。
-      </p>
+    <div className="space-y-4">
+      <Panel title="当前登录用户（本人）" badge={<StatusBadge tone="info">仅本人可见</StatusBadge>}
+        description="使用本人数仓凭据，只读当前发布的授权列，最多 20 行。样本不写入共享快照或索引。">
       <fieldset disabled={pending || denied} className="min-w-0 space-y-3">
-        <details className="rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] px-3.5 py-2.5 text-[12.5px]">
+        <details className="rounded-lg bg-[var(--rail)] px-3 py-2 text-[13px]">
           <summary className="cursor-pointer font-medium text-[var(--ink)]">
             选择列 · {columns.length ? `已选 ${columns.length} / 15` : '自动选取最多 15 列'}
           </summary>
@@ -88,10 +94,12 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
             ))}
           </div>
         </details>
-        <div className="flex flex-wrap items-center gap-3 text-[13px]">
+        <Toolbar actions={<Button variant="primary" onClick={sample} loading={pending}>
+          {pending ? '取样中…' : '开始取样'}
+        </Button>}>
           <label className="inline-flex items-center gap-2 text-[var(--sub)]">
             <span>取样行数</span>
-            <select className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px] text-[var(--ink)]"
+            <select className="wb-field min-h-9 w-auto text-[var(--ink)]"
               value={limit} onChange={event => {
                 setLimit(Number(event.target.value));
                 setResult(null);
@@ -100,36 +108,27 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
               {[5, 10, 20].map(n => <option key={n} value={n}>{n}</option>)}
             </select>
           </label>
-          <button type="button" onClick={sample}
-            className="wb-btn wb-btn-primary">
-            {pending ? '取样中…' : '开始取样'}
-          </button>
-        </div>
+        </Toolbar>
       </fieldset>
-      {error && (
-        <p role="alert" className="rounded-[9px] bg-[var(--rose)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
-          {error}
-        </p>
-      )}
+      </Panel>
+      {error && <Notice tone="danger">{error}</Notice>}
       {result && (
-        <>
-          <div className="space-y-0.5 text-[12px]">
+        <Panel variant="section" title="个人取样结果" badge={
+          <StatusBadge tone="neutral" role="status">实际返回 {result.rows.length} 行 · {result.columns.length} 列</StatusBadge>
+        } className="space-y-3">
+          <div className="space-y-1 text-[13px]">
             <p className="break-all text-[var(--sub)]">
               分区筛选 {Object.entries(result.partitions)
                 .map(([key, value]) => `${key}=${value}`).join(' · ') || '无分区'} · 取样时间 {result.sampled_at}
             </p>
-            <p className="break-all font-mono text-[11.5px] text-[var(--muted)]">
-              发布 {result.release_id} · 实际返回 {result.rows.length} 行 · {result.columns.length} 列
+            <p className="break-all font-mono text-[12px] text-[var(--muted)]">
+              发布 {result.release_id}
             </p>
           </div>
-          {!result.rows.length && (
-            <p role="status" className="rounded-[9px] bg-[var(--tint2)] px-3.5 py-2.5 text-[12.5px] text-[var(--muted)]">
-              本次取样未返回数据。
-            </p>
-          )}
-          <div tabIndex={0} role="region" aria-label="滚动查看取样数据" className="max-h-80 overflow-auto rounded-[10px] border border-[var(--line)] bg-[var(--sheet)]">
-            <table aria-label="个人取样结果" className="w-full border-collapse whitespace-pre text-left font-mono text-[12px]">
-              <thead className="sticky top-0 border-b border-[var(--line)] bg-[var(--rail)] text-[var(--sub)]">
+          {!result.rows.length && <Notice>本次取样未返回数据。</Notice>}
+          <TableContainer stickyHeader aria-label="滚动查看取样数据" className="max-h-80">
+            <table aria-label="个人取样结果" className="whitespace-pre font-mono">
+              <thead>
                 <tr>{result.columns.map(column => <th key={column} scope="col" className="px-3 py-2 font-medium">{column}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-[var(--line)]">
@@ -142,8 +141,8 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
                 ))}
               </tbody>
             </table>
-          </div>
-        </>
+          </TableContainer>
+        </Panel>
       )}
     </div>
   );
