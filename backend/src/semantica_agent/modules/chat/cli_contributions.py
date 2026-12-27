@@ -189,6 +189,7 @@ def _withdraw(db, clue, reason):
         case.updated_at = now
         if case.state not in ("CLOSED", "VERIFIED_RESOLVED"):
             case.state = "NEEDS_REVIEW"
+    db.flush()
     for p, r in pairs:
         if p.current_revision == r.revision:
             p.commit_error_code = "SOURCE_REVOKED"
@@ -198,6 +199,15 @@ def _withdraw(db, clue, reason):
                 p.rejected_revision = r.revision
                 p.rejected_at = now
                 p.rejected_reason = "贡献已撤回，请重新核验来源"
+                for linked_case in db.scalars(
+                    select(Case)
+                    .filter_by(project_id=clue.project_id, active_proposal_id=p.proposal_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ):
+                    linked_case.active_proposal_id = None
+                    linked_case.generation += 1
+                    linked_case.updated_at = now
     # Keep immutable revision-source links. Pinned reads and rollback re-evaluate
     # consent for the exact release instead of disabling a replacement definition.
 

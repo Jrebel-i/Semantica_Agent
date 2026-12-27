@@ -9,8 +9,9 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import begin_sqlite_write
 from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.authz import require_permission
-from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
+from semantica_agent.modules.iam.usecases import _utc_now, lock_membership_writes, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.warehouse.publication import lock_project
 
 from . import sanitize
 from .models import Recall, Ticket, Transfer, bind_recall
@@ -28,12 +29,20 @@ def invalid():
     return AppError.invalid("TICKET_NOT_ELIGIBLE", "仅可收录已完成且口径明确的真实问答")
 
 
-def authorize(db, uid, pid, permission, *, write=True):
+def authorize(db, uid, pid, permission, *, write=True, lock_iam=False):
     if write:
         begin_sqlite_write(db)
-    project = db.get(Project, pid, with_for_update=write)
+    if lock_iam:
+        # Match membership writers' order before resolving either permission.
+        lock_membership_writes(db)
+        lock_project(db, pid)
+    project = db.get(
+        Project, pid, with_for_update=write and not lock_iam, populate_existing=write or lock_iam
+    )
     actor = resolve_job_actor(db, user_id=uid, job_id="ticket", project_id=pid)
     require_permission(actor, permission, project_id=pid)
+    if lock_iam:
+        require_permission(actor, "distill:manage", project_id=pid)
     if not project:
         raise missing()
     if project.status != "active" and (write or project.status != "archived"):
@@ -156,12 +165,86 @@ def vote(db, uid, sid, mid, pid, *, settings):
     return row
 
 
-def review(db, uid, pid, key, action):
-    project, actor = authorize(db, uid, pid, "eval:manage")
-    if action == "evolution":
-        require_permission(actor, "distill:manage", project_id=pid)
+def _evolve(db, project, uid, ticket, now, target):
+    from semantica_agent.modules.distillation import feedback
+
+    if not ticket.reviewer_id or not ticket.reviewed_at or ticket.removed_at:
+        raise conflict()
+    pid = project.project_id
+    transfer = db.scalar(select(Transfer).filter_by(ticket_id=ticket.ticket_id, kind="evolution"))
+    if transfer:
+        if transfer.project_id != pid or ticket.evolution_id not in (None, transfer.transfer_id):
+            raise conflict()
+        ticket.evolution_id = transfer.transfer_id
+        if not transfer.feedback_id and transfer.status != "pending":
+            raise conflict()
+    else:
+        if ticket.evolution_id:
+            raise conflict()
+        ticket.evolution_id = "EV-" + uuid4().hex
+        transfer = Transfer(
+            transfer_id=ticket.evolution_id,
+            ticket_id=ticket.ticket_id,
+            project_id=pid,
+            kind="evolution",
+            status="pending",
+            created_by=uid,
+            created_at=now,
+        )
+        db.add(transfer)
+
+    # Reuse the S11 source identity, including transfers already picked up by a legacy scan.
+    source = f"ticket:{ticket.message_id}"
+    matching = (
+        select(feedback.Feedback)
+        .join(feedback.Mention)
+        .where(
+            feedback.Feedback.project_id == pid,
+            feedback.Feedback.channel == "conversation",
+            feedback.Feedback.release_id == ticket.release_id,
+            feedback.Mention.source_ref == source,
+        )
+    )
+    if transfer.feedback_id:
+        if db.scalar(matching.where(feedback.Feedback.item_id == transfer.feedback_id)) is None:
+            raise conflict()
+        return
+    row = db.scalar(matching)
+    if row is None:
+        # A ticket has no free-form reviewer notes. Keep ambiguous targets unassigned.
+        targets = {ref.partition("#")[0] for ref in ticket.references if ":" in ref}
+        if target and target not in targets:
+            raise invalid()
+        if not target and len(targets) == 1:
+            target = next(iter(targets))
+        question = sanitize.question(ticket.question)
+        if question != ticket.question:
+            raise invalid()
+        row, _ = feedback.register(
+            db,
+            project=project,
+            uid=uid,
+            channel="conversation",
+            ref=source,
+            release=ticket.release_id,
+            backend=ticket.backend,
+            question=question,
+            target=target,
+            reason="审定工单经转交后仅供检索，需另行核对业务依据。",
+            missing=[question[:120]],
+            scope_version=source,
+        )
+        row.details = dict(row.details, source_kind="ticket", source_refs=[ticket.ticket_id])
+    transfer.feedback_id = row.item_id
+
+
+def review(db, uid, pid, key, action, *, target=""):
+    project, _ = authorize(db, uid, pid, "eval:manage", lock_iam=action == "evolution")
     row = db.scalar(
-        select(Ticket).where(Ticket.project_id == pid, Ticket.ticket_id == key).with_for_update()
+        select(Ticket)
+        .where(Ticket.project_id == pid, Ticket.ticket_id == key)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not row:
         raise missing()
@@ -203,26 +286,24 @@ def review(db, uid, pid, key, action):
             row.status = "approved"
             row.reviewer_id = uid
             row.reviewed_at = now
-    else:
-        if row.status != "approved":
-            raise conflict()
-        field = {"evaluation": "case_id", "evolution": "evolution_id"}[action]
-        if not getattr(row, field):
-            ref = ("CASE-" if action == "evaluation" else "EV-") + uuid4().hex
-            db.add(
-                Transfer(
-                    transfer_id=ref,
-                    ticket_id=key,
-                    project_id=pid,
-                    kind=action,
-                    status="pending_review" if action == "evaluation" else "pending",
-                    created_by=uid,
-                    created_at=now,
-                )
-            )
-            setattr(row, field, ref)
-            if action == "evaluation":
-                from .cases import promote
+    elif row.status != "approved":
+        raise conflict()
+    elif action == "evolution":
+        _evolve(db, project, uid, row, now, target)
+    elif action == "evaluation" and not row.case_id:
+        from .cases import promote
 
-                promote(db, project, uid, row)
+        row.case_id = "CASE-" + uuid4().hex
+        db.add(
+            Transfer(
+                transfer_id=row.case_id,
+                ticket_id=key,
+                project_id=pid,
+                kind=action,
+                status="pending_review",
+                created_by=uid,
+                created_at=now,
+            )
+        )
+        promote(db, project, uid, row)
     return row

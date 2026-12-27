@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import timedelta
 from uuid import uuid4
 
+from sqlalchemy import case as sql_case
 from sqlalchemy import func, or_, select, update
 
 from semantica_agent.core.errors import AppError
@@ -35,6 +36,7 @@ ROLES = {
     "JOIN_PROOF",
     "HUMAN_CONFIRMATION",
 }
+CLI_CHANNEL = "cli_evolution_clue"
 CLOSED = ("CLOSED", "VERIFIED_RESOLVED")
 
 
@@ -179,6 +181,7 @@ def _admit(
     evidence_role="USAGE_HINT",
     priority="P2",
     item_id=None,
+    mention_key=None,
     batch=None,
 ):
     from ..feedback import checked, digest
@@ -230,6 +233,8 @@ def _admit(
         rejection_key=rejection_key,
         item_id=item_id,
     )
+    if mention_key is not None:
+        payload["mention_key"] = mention_key
     signal = Signal(
         project_id=pid,
         signal_id=uuid4().hex,
@@ -294,8 +299,16 @@ def _admit(
         case.state = "DEFERRED"
         case.disposition = "previously_rejected"
         case.disposition_reason = "同一业务建议已被驳回，请补充新依据"
-    elif case.disposition == "previously_rejected" and not rejected:
+    elif case.disposition in ("previously_rejected", "SOURCE_REVOKED") and not rejected:
         case.disposition = case.disposition_reason = None
+        if case.active_proposal_id:
+            active_status = db.scalar(
+                select(DistillationProposal.status).filter_by(
+                    project_id=pid, proposal_id=case.active_proposal_id
+                )
+            )
+            if active_status == "rejected":
+                case.active_proposal_id = None
         if not case.conflict_flag:
             case.state = "OPEN"
     db.flush()
@@ -309,18 +322,60 @@ def dimensions(fields, details):
     }
 
 
-def admit_mention(db, row, mention, *, batch=None, owners=None):
+def admit_mention(db, row, mention, *, batch=None, owners=None, clues=None):
+    from ..conversations import decode_cli_ref
+
     fields = mention.fields
+    key = mention.receipt_id or mention.fingerprint
+    source = dict(
+        channel=row.channel,
+        source_id=key,
+        source_version=row.content_version or 1,
+        reporter=mention.user_id,
+    )
+    if mention.source_ref.startswith("cli_clue:"):
+        decoded = decode_cli_ref(mention.source_ref)
+        if not decoded or row.channel != "conversation":
+            mention.fields = dict(fields, cli_clue_skipped="true")
+            return None
+        clue_id, version = decoded
+        clue = (
+            clues.get(clue_id)
+            if clues is not None
+            else db.scalar(
+                select(CliEvolutionClue)
+                .filter_by(project_id=row.project_id, clue_id=clue_id)
+                .execution_options(populate_existing=True)
+            )
+        )
+        if (
+            not clue
+            or clue.project_id != row.project_id
+            or clue.release_id != row.release_id
+            or clue.state != "ACTIVE"
+            or clue.revoked_at is not None
+            or clue.consent_version != version
+        ):
+            mention.fields = dict(fields, cli_clue_skipped="true")
+            return None
+        # Withdrawal replaces the entire signal payload. Keep the SQL join key on
+        # the mention as well so a withdrawn signal never re-enters the inbox.
+        mention.fields = dict(fields, cli_clue_id=clue_id)
+        source = dict(
+            channel=CLI_CHANNEL,
+            source_id=clue_id,
+            source_version=str(version),
+            consent_version=version,
+            reporter=clue.user_id,
+            mention_key=key,
+        )
     dims = dimensions(fields, row.details)
     terms = fields.get("missing_concepts") or []
     return _admit(
         db,
         row.project_id,
-        channel=row.channel,
-        source_id=mention.receipt_id or mention.fingerprint,
+        **source,
         item_id=row.item_id,
-        source_version=row.content_version or 1,
-        reporter=mention.user_id,
         expected_definition=fields.get("expected_definition", ""),
         target_ref=fields.get("target_entity_ref"),
         subject=terms[0] if len(terms) == 1 else None,
@@ -366,20 +421,29 @@ def active_operation_job(db, row):
     return None
 
 
+def _mention_signal():
+    from ..feedback import Mention
+
+    cli = Mention.source_ref.startswith("cli_clue:", autoescape=True)
+    key = sql_case(
+        (cli, Mention.fields["cli_clue_id"].as_string()),
+        else_=func.coalesce(Mention.receipt_id, Mention.fingerprint),
+    )
+    return (Signal.source_ref == key) & (~cli | (Signal.channel == CLI_CHANNEL))
+
+
 def _missing(pid):
     from ..feedback import Feedback, Mention
 
     # ask:chat alone cannot bind governance RLS. Mentions form the durable intake queue.
     # Include historical mentions with NULL receipt_id via coalesce(receipt_id, fingerprint).
-    key = func.coalesce(Mention.receipt_id, Mention.fingerprint)
     stmt = (
         select(Feedback, Mention)
         .join(Mention)
         .where(
             Feedback.project_id == pid,
-            ~select(Signal.signal_id)
-            .where(Signal.project_id == pid, Signal.source_ref == key)
-            .exists(),
+            func.coalesce(Mention.fields["cli_clue_skipped"].as_string(), "") != "true",
+            ~select(Signal.signal_id).where(Signal.project_id == pid, _mention_signal()).exists(),
         )
         .order_by(Mention.created_at, Mention.fingerprint)
     )
@@ -417,10 +481,25 @@ def _admit_batch(db, pid, rows):
             )
         ).all()
     )
+    from ..conversations import decode_cli_ref
+
+    ids = {ref[0] for _, mention in rows if (ref := decode_cli_ref(mention.source_ref))}
+    clues = (
+        {
+            clue.clue_id: clue
+            for clue in db.scalars(
+                select(CliEvolutionClue)
+                .where(CliEvolutionClue.project_id == pid, CliEvolutionClue.clue_id.in_(ids))
+                .execution_options(populate_existing=True)
+            )
+        }
+        if ids
+        else {}
+    )
     grouped = defaultdict(list)
     with db.no_autoflush:
         for row, mention in rows:
-            admit_mention(db, row, mention, batch=grouped, owners=owners)
+            admit_mention(db, row, mention, batch=grouped, owners=owners, clues=clues)
     if not grouped:
         return
     db.flush()
@@ -476,6 +555,18 @@ def _admit_batch(db, pid, rows):
             case.state = "DEFERRED"
             case.disposition = "previously_rejected"
             case.disposition_reason = "同一业务建议已被驳回，请补充新依据"
+        elif case.disposition == "SOURCE_REVOKED" and not all(s[-1] for s in signals):
+            case.disposition = case.disposition_reason = None
+            if case.active_proposal_id:
+                active_status = db.scalar(
+                    select(DistillationProposal.status).filter_by(
+                        project_id=pid, proposal_id=case.active_proposal_id
+                    )
+                )
+                if active_status == "rejected":
+                    case.active_proposal_id = None
+            if not case.conflict_flag:
+                case.state = "OPEN"
     db.flush()
     for case in sorted(existing.values(), key=lambda c: c.case_id):
         aggregate(db, case, now)
@@ -535,7 +626,14 @@ def synchronize(db, pid, uid, *, project_locked=False):
             (
                 case
                 for case in cases
-                if case.active_proposal_id and case.active_proposal_id != proposal_id
+                if case.active_proposal_id
+                and case.active_proposal_id != proposal_id
+                and db.scalar(
+                    select(DistillationProposal.status).filter_by(
+                        project_id=pid, proposal_id=case.active_proposal_id
+                    )
+                )
+                != "rejected"
             ),
             None,
         )
@@ -726,39 +824,32 @@ def collect_sources(db, pid, uid, refs, items, *, cutoff=None, allow_inactive=Fa
     cases = []
     if feedback:
         authorize(db, pid, uid)
-        key = func.coalesce(Mention.receipt_id, Mention.fingerprint)
-        missing = (
-            select(Feedback, Mention)
-            .join(Mention)
-            .where(
-                Feedback.project_id == pid,
-                Feedback.item_id.in_(feedback),
-                ~select(Signal.signal_id)
-                .where(Signal.project_id == pid, Signal.source_ref == key)
-                .exists(),
-            )
-            .order_by(Mention.fingerprint)
-        )
+        missing = _missing(pid).where(Feedback.item_id.in_(feedback))
         _admit_batch(db, pid, db.execute(missing).all())
         rows = db.execute(
             select(Signal, Feedback)
-            .join(Mention, key == Signal.source_ref)
+            .join(Mention, _mention_signal())
             .join(Feedback, Feedback.item_id == Mention.item_id)
             .where(
                 Signal.project_id == pid,
                 Feedback.project_id == pid,
                 Feedback.item_id.in_(feedback),
-                Signal.channel == Feedback.channel,
+                (Signal.channel == Feedback.channel)
+                | ((Signal.channel == CLI_CHANNEL) & (Feedback.channel == "conversation")),
                 Mention.created_at <= cutoff if cutoff else True,
             )
         )
         for signal, row in rows:
             payload = json.loads(signal.payload_json or "{}")
             consent = payload.get("consent_version", 1)
+            if signal.channel == CLI_CHANNEL and payload.get("revoked"):
+                raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
             sources[signal.channel, signal.source_ref] = dict(
                 source_channel=signal.channel,
                 source_id=signal.source_ref,
-                source_version=str(row.content_version),
+                source_version=str(
+                    consent if signal.channel == CLI_CHANNEL else row.content_version
+                ),
                 signal_id=signal.signal_id,
                 evidence_role=signal.evidence_role,
                 required=True,
@@ -980,7 +1071,6 @@ def extend_sources(db, pid, proposal_id, sources, *, cases=()):
     from ..feedback import Feedback, Mention, check_scan_sources
 
     by_sig = {s["signal_id"]: s for s in sources if s.get("signal_id")}
-    key = func.coalesce(Mention.receipt_id, Mention.fingerprint)
     case_ids = [c.case_id for c in cases]
     case_signals_subq = (
         select(Link.signal_id).where(Link.project_id == pid, Link.case_id.in_(case_ids))
@@ -995,12 +1085,13 @@ def extend_sources(db, pid, proposal_id, sources, *, cases=()):
         cond = or_(cond, Signal.signal_id.in_(case_signals_subq))
     rows = db.execute(
         select(Signal, Feedback)
-        .join(Mention, key == Signal.source_ref)
+        .join(Mention, _mention_signal())
         .join(Feedback, Mention.item_id == Feedback.item_id)
         .where(
             Signal.project_id == pid,
             Feedback.project_id == pid,
-            Feedback.channel == Signal.channel,
+            (Feedback.channel == Signal.channel)
+            | ((Signal.channel == CLI_CHANNEL) & (Feedback.channel == "conversation")),
             cond,
         )
         .order_by(Signal.signal_id)
@@ -1010,6 +1101,10 @@ def extend_sources(db, pid, proposal_id, sources, *, cases=()):
         if not role_allowed(signal.channel, signal.evidence_role):
             raise AppError.conflict("INVALID_EVIDENCE_ROLE", "新增来源证据角色无效")
         payload = json.loads(signal.payload_json or "{}")
+        if signal.channel == CLI_CHANNEL and payload.get("revoked"):
+            if signal.signal_id in by_sig:
+                raise AppError.conflict("SOURCE_REVOKED", "来源授权已失效，请重新核对")
+            continue
         consent = payload.get("consent_version")
         if payload.get("item_id") != row.item_id or type(consent) is not int or consent <= 0:
             raise AppError.conflict("FEEDBACK_CHANGED", "新增来源元数据不完整")
@@ -1024,15 +1119,16 @@ def extend_sources(db, pid, proposal_id, sources, *, cases=()):
             if row.details.get("prior_proposal_id") not in (None, proposal_id):
                 raise AppError.conflict("FEEDBACK_CHANGED", "新增来源归属已变化")
             row.details = dict(row.details, proposal_id=proposal_id)
+        version = str(consent if signal.channel == CLI_CHANNEL else row.content_version)
         if signal.signal_id in by_sig:
-            by_sig[signal.signal_id]["source_version"] = str(row.content_version)
+            by_sig[signal.signal_id]["source_version"] = version
             by_sig[signal.signal_id]["consent_version"] = consent
         else:
             entry = dict(
                 source_channel=signal.channel,
                 source_id=signal.source_ref,
                 signal_id=signal.signal_id,
-                source_version=str(row.content_version),
+                source_version=version,
                 consent_version=consent,
                 required=True,
                 evidence_role=signal.evidence_role,
