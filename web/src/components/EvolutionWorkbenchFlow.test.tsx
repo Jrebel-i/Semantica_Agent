@@ -297,9 +297,10 @@ it('仅逐条核验需要个人核验的主动补充，排除传统缺口与明�
   render(<DistillationReviewPanel project={project} subView="gaps"/>);
   fireEvent.click(await screen.findByText(item.question));
   fireEvent.click(await screen.findByText('查看候选定义与修订'));
-  const choice=await screen.findByLabelText(/主动补充 supp/);
-  expect(screen.queryByLabelText(/gap|skip/)).toBeNull();
-  fireEvent.change(choice,{target:{value:'partially_accepted'}});
+  const group=await screen.findByTestId('verify-source-supp');
+  expect(screen.queryByTestId('verify-source-gap')).toBeNull();
+  expect(screen.queryByTestId('verify-source-skip')).toBeNull();
+  fireEvent.click(within(group).getByRole('radio',{name:'部分采纳'}));
   click('提交全部个人核验');
   await screen.findByText(/已保存 rev 2/);
   expect(writes).toEqual([expect.objectContaining({resolution_ops:[
@@ -321,10 +322,13 @@ it.each([false,true])('同立场多人、相反立场按冻结信号一次核验
     if(url==='items/a/draft'){writes.push(body);return ok({...proposal(),current_revision:2});}
   });
   await open();
-  fireEvent.change(await screen.findByLabelText(/纠错 r0 · 包含 · 甲建议/),{target:{value:reject?'rejected':'accepted'}});
+  const pick=(id:string,label:string)=>fireEvent.click(within(screen.getByTestId(`verify-source-${id}`)).getByRole('radio',{name:label}));
+  await screen.findByTestId('verify-source-r0');
+  expect(screen.getByTestId('verify-source-r0')).toHaveTextContent(/纠错 #1 · 包含 · 甲建议/);
+  pick('r0',reject?'不采纳':'采纳');
   expect(screen.getByText('提交全部纠错核验')).toBeDisabled();
-  fireEvent.change(screen.getByLabelText(/纠错 r1 · 包含 · 乙建议/),{target:{value:reject?'rejected':'partially_accepted'}});
-  fireEvent.change(screen.getByLabelText(/纠错 r2 · 排除 · 丙建议/),{target:{value:reject?'rejected':'unrelated'}});
+  pick('r1',reject?'不采纳':'部分采纳');
+  pick('r2',reject?'不采纳':'无关');
   expect(writes).toHaveLength(0);
   click('提交全部纠错核验');await screen.findByText(/已保存 rev 2/);
   expect(writes).toEqual([expect.objectContaining({expected_revision:1,resolution_ops:reject?
@@ -343,15 +347,16 @@ it('裁决、核验和无稿处置在切项、断点和过期刷新后恢复，�
   });
   await open();
   const change=async(label:string|RegExp,value:string)=>fireEvent.change(await screen.findByLabelText(label),{target:{value}});
-  await change('裁决说明','保留说明');await change(/纠错 r/,'accepted');
+  await change('裁决说明','保留说明');
+  fireEvent.click(within(await screen.findByTestId('verify-source-r')).getByRole('radio',{name:'采纳'}));
   fireEvent.keyDown(document,{key:'j'});
   await change('处置方式','merge');await change('目标事项','目的地');await change('处置方式','assign_domain_owner');
   await change('负责人','张三');await change('业务域','航旅');await change('处置理由','核实');
   click('下一页');fireEvent.click(await screen.findByText('刷新列表'));
   await waitFor(()=>expect(screen.queryByText('刷新列表')).toBeNull());
-  resize(1120);fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');click('查看立场与证据');
+  resize(1120);fireEvent.keyDown(document,{key:'k'});await screen.findByText('定义 a');fireEvent.click(screen.getByRole('button',{name:/查看立场与证据/}));
   expect(await screen.findByLabelText('裁决说明')).toHaveValue('保留说明');
-  expect(screen.getByLabelText(/纠错 r/)).toHaveValue('accepted');resize(1366);
+  expect(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'})).toBeChecked();resize(1366);
   click('重置裁决');expect(screen.getByLabelText('裁决说明')).toHaveValue('');
   fireEvent.click(screen.getByTestId('distill-item-d'));
   expect(await screen.findByLabelText('负责人')).toHaveValue('张三');expect(screen.getByLabelText('业务域')).toHaveValue('航旅');
@@ -451,8 +456,8 @@ it('B4: 409 刷新同步重载详情；仅 revision 变化也能检出旧右栏�
   });
   await open();
   fireEvent.change(await screen.findByLabelText('裁决说明'),{target:{value:'旧版裁决说明'}});
-  fireEvent.change(screen.getByLabelText(/纠错 r/),{target:{value:'accepted'}});
-  fireEvent.change(screen.getByLabelText(/纠错 old_src/),{target:{value:'rejected'}});
+  fireEvent.click(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'}));
+  fireEvent.click(within(screen.getByTestId('verify-source-old_src')).getByRole('radio',{name:'不采纳'}));
   // 离开保护已激活
   const guardBefore=new Event('beforeunload',{cancelable:true});
   window.dispatchEvent(guardBefore);
@@ -471,7 +476,7 @@ it('B4: 409 刷新同步重载详情；仅 revision 变化也能检出旧右栏�
   click('恢复到当前版本');
   expect(await screen.findByLabelText('裁决说明')).toHaveValue('旧版裁决说明');
   expect(screen.getByLabelText('裁决说明')).toBeEnabled();
-  expect(screen.getByLabelText(/纠错 r/)).toHaveValue('accepted');
+  expect(within(screen.getByTestId('verify-source-r')).getByRole('radio',{name:'采纳'})).toBeChecked();
 
   // 再次修订变化后直接核对已恢复草稿中 old_src 已被过滤，再舍弃旧稿验证 beforeunload 释放
   rev=3;
