@@ -1,3 +1,7 @@
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { StatusBadge } from './ui/StatusBadge';
+import { Toolbar } from './ui/Toolbar';
 import { BookOpen, Layers3 } from 'lucide-react';
 import {EvidenceLocation} from './EvidenceLocation';
 import {QueryCard} from './QueryCard';
@@ -39,17 +43,17 @@ function StreamingText({feed}:{feed:TextFeed}) {
 
 const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archived,showEvidence,round,rows,refresh}:
   {turn:Turn;round:number;rows?:PersonalCorrection[];refresh:()=>void} & QueryAccess) {
-  return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
-    <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-[16px_16px_3px_16px] bg-[var(--tint)] px-4 py-2.5 text-[15px]">{turn.content}</p>
+  return <article className="mx-auto max-w-3xl space-y-4 border-[var(--line)] [&+article]:border-t [&+article]:pt-6 [overflow-wrap:anywhere]">
+    <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-[var(--tint)] px-4 py-3 text-base leading-7">{turn.content}</p>
     {(turn.clarification || isPaused(turn)) && <ClarificationCard turn={turn}/>}
     {!!turn.mounted?.length && <p className="text-[var(--muted)]">本轮已挂载 · {turn.mounted.join('、')}</p>}
-    <div className="flex items-center gap-2 text-[15px]">
-      <span className="grid size-[25px] shrink-0 place-items-center rounded-[7px] bg-[var(--primary)] text-white" aria-hidden="true">
+    <div className="flex items-center gap-2 text-base">
+      <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-[var(--primary)] text-[var(--on-primary)]" aria-hidden="true">
         <Layers3 size={14} strokeWidth={2.4} />
       </span>
       <strong>Semantica</strong>
     </div>
-    <details className="text-xs text-[var(--muted)]">
+    <details className="text-sm text-[var(--muted)]">
       <summary className="inline-flex w-fit cursor-pointer items-center gap-1 rounded-md py-0.5 transition-colors hover:text-[var(--sub)]">
         运行过程 · {turn.tools.size} 次工具调用
       </summary>
@@ -61,25 +65,24 @@ const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archiv
         </div>)}
       </div>
     </details>
-    <p className="whitespace-pre-wrap text-[15px] leading-[1.85]">{live?<StreamingText feed={live}/>:turn.answer}</p>
-    {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
-    {turn.gapReason && <p role="alert" className="break-words font-medium">{turn.gapReason}</p>}
+    <p className="whitespace-pre-wrap text-base leading-7">{live?<StreamingText feed={live}/>:turn.answer}</p>
+    {turn.gapId && <Notice>已登记知识缺口 {turn.gapId}</Notice>}
+    {turn.gapReason && <Notice tone="danger">{turn.gapReason}</Notice>}
     {warehouse && turn.status==='completed' && turn.sql && !turn.is_evaluation && !turn.gapId && !turn.awaitingClarification &&
       <QueryCard archived={archived} messageId={turn.message_id} source={turn.sql} release={turn.release} bound={bound} readOnly={readOnly}/>}
-    {turn.status==='running' && <p role="status">正在生成…</p>}
-    {turn.status==='failed' && <p role="alert">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</p>}
-    {turn.status==='cancelled' && <p role="status">已停止生成</p>}
+    {turn.status==='running' && <StatusBadge role="status" tone="info" dot>正在生成…</StatusBadge>}
+    {turn.status==='failed' && <Notice tone="danger">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</Notice>}
+    {turn.status==='cancelled' && <StatusBadge role="status" tone="neutral">已停止生成</StatusBadge>}
     {(!!turn.citations.length || turn.status==='completed') && (
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 pt-1 text-[13px]">
-        <button type="button" title="查看依据"
-          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)]"
+      <Toolbar>
+        <Button variant="ghost" size="sm" title="查看依据" leadingIcon={<BookOpen size={16} aria-hidden/>}
           onClick={e=>showEvidence(turn.run_id,e.currentTarget)}>
-          <BookOpen size={14} aria-hidden="true"/>查看引用（{turn.citations.length}）
-        </button>
+          查看引用（{turn.citations.length}）
+        </Button>
         {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
         {turn.status==='completed' && !readOnly && <ChatCorrection turn={turn} refresh={refresh}/>}
         {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.sql?.original?.request_type!=='physical_check' && !turn.content.trim().startsWith('独立物理核查') && <ShareMessage messageId={turn.message_id}/>}
-      </div>
+      </Toolbar>
     )}
     {rows && turn.status==='completed' && <ChatCorrectionReceipts rows={rows} turn={turn} round={round} readOnly={readOnly}/>}
   </article>;
@@ -112,7 +115,7 @@ export function EvidenceDrawer({turn,close,refresh}:{turn:Turn;close:()=>void;re
   },[overlay,close]);
   const content = <div className="text-sm leading-6 [overflow-wrap:anywhere]">
       <p className="font-medium">{turn.content}</p>
-      <p className="mt-2"><span className={turn.release ? 'wb-chip' : 'wb-chip wb-chip-gray'}>发布版本 {turn.release ?? '不可用'}</span></p>
+      <p className="mt-2"><StatusBadge tone={turn.release?'green':'neutral'} className="whitespace-normal">发布版本 {turn.release ?? '不可用'}</StatusBadge></p>
       {(!turn.citations.length || turn.hiddenCitations) && <p className="mt-3">部分或全部历史依据不可用，可能已撤回、被隔离或不属于本轮发布。仅显示当前获准的引用。</p>}
       {turn.citations.map(citation=><section key={citation.id} className="mt-4 border-t border-[var(--line)] pt-4">
         {citation.display_name && <h3 className="font-semibold">{citation.display_name}</h3>}
@@ -135,7 +138,7 @@ export function EvidenceDrawer({turn,close,refresh}:{turn:Turn;close:()=>void;re
     : <aside aria-label="本轮引用" className="ask-evidence">
     <div className="sticky top-0 flex h-[63px] items-center justify-between border-b border-[var(--line)] bg-[var(--paper)] px-5">
       <h2 ref={heading} tabIndex={-1} className="font-semibold focus:outline-none [&:focus-visible]:outline-none">本轮引用</h2>
-      <button type="button" className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)]" onClick={close}>关闭依据</button>
+      <Button variant="ghost" size="sm" onClick={close}>关闭依据</Button>
     </div>
     <div className="p-5">{content}</div>
   </aside>;
