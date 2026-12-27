@@ -1,9 +1,13 @@
+import {useEffect,useState} from 'react';
+import {EvaluationDiagnosticsPanel} from './EvaluationDiagnosticsPanel';
+import type {ApiRequestOptions} from '../lib/apiClient';
 import {modelLabel} from './operationLabels';
 import {EvidenceLocation} from './EvidenceLocation';
 import type {components} from '../api/schema.generated';
 
 export type Report=components['schemas']['EvalReport'];
 export type Result=components['schemas']['EvalResult'];
+type ComparisonReport=components['schemas']['ComparisonReport'];
 const statuses={queued:'排队中',running:'评测中',failed:'执行失败',unauthorized:'未运行 · 未授权',pending_confirmation:'待本人确认',
   querying:'查询中',completed:'已完成'};
 const failures:Record<string,string>={
@@ -49,15 +53,27 @@ function Outcomes({item,prior}:{item:Result;prior?:Result}){
 }
 
 type Props={report:Report;baseline:Report|null;disabled:boolean;canRun:boolean;confirmable:boolean;
-  review:(item:Result)=>void;retry:(item:Result)=>void};
+  onUnauthorized?:ApiRequestOptions['onUnauthorized'];review:(item:Result)=>void;retry:(item:Result)=>void};
 const action='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
-export function EvaluationReport({report,baseline,disabled,canRun,confirmable,review,retry}:Props){
+export function EvaluationReport({report,baseline,disabled,canRun,confirmable,review,retry,onUnauthorized}:Props){
+  const [serverComparison,setServerComparison]=useState<ComparisonReport | null>(null);
+  useEffect(()=>{setServerComparison(null);},[report.project_id,report.run_id,baseline?.run_id]);
   const failure=(result:Result)=>result.status==='completed' && (
     [result.answer_ok,result.clarification_ok,result.result_ok].includes(false) ||
     (result.recall_denominator>0 && (result.recall===0 || result.missing_refs.length>0))
   );
   const previous=new Map(baseline?.items.map(item=>[item.case_id,item]));
-  const aligned=report.items.filter(item=>previous.get(item.case_id)?.revision===item.revision);
+  const serverItems=serverComparison &&
+    serverComparison.baseline_run.run_id===baseline?.run_id &&
+    serverComparison.candidate_run.run_id===report.run_id
+    ? new Map(serverComparison.items.map(item=>[item.case_id,item]))
+    : null;
+  const aligned=report.items.filter(item=>{
+    const old=previous.get(item.case_id);
+    if (!old || old.revision!==item.revision || old.status==='unauthorized' || item.status==='unauthorized') return false;
+    const serverStatus=serverItems?.get(item.case_id)?.status;
+    return !serverStatus || !['case_drifted','unauthorized','baseline_only','candidate_only'].includes(serverStatus);
+  });
   const present=new Set(report.items.map(item=>item.case_id));
   return <>
     <h3 className="font-semibold">当前报告</h3>
@@ -65,15 +81,20 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
     {baseline && <>
       <h3 className="font-semibold">基准报告</h3>
       <Metrics report={baseline}/>
-      <p>已对齐 {aligned.length} 题</p>
+      <p>已对齐 {aligned.length} 题{serverItems ? '（已按服务端核验）' : ''}</p>
       <p className="text-[var(--muted)]">汇总按各次运行的完整范围展示。逐题仅比较相同题号和修订，顺序为基准 → 当前。</p>
       {baseline.items.filter(item=>!present.has(item.case_id)).map(item=>
-        <p key={item.case_id}>仅基准 · {item.case_id} · 修订 {item.revision} · {item.question}</p>)}
+        <p key={item.case_id}>仅基准{item.status==='unauthorized'?' · 基准未授权':''} · {item.case_id} · 修订 {item.revision} · {item.question}</p>)}
     </>}
+    <EvaluationDiagnosticsPanel key={report.project_id+'/'+report.run_id} report={report} baseline={baseline}
+      onUnauthorized={onUnauthorized} onComparison={setServerComparison}/>
     <h3 className="font-semibold">逐题结果</h3>
     {report.items.map(item=>{
       const old=previous.get(item.case_id);
-      const prior=old?.revision===item.revision?old:undefined;
+      const serverStatus=serverItems?.get(item.case_id)?.status;
+      const serverDrifted=serverStatus==='case_drifted';
+      const authorized=item.status!=='unauthorized' && old?.status!=='unauthorized' && serverStatus!=='unauthorized';
+      const prior=authorized && old?.revision===item.revision && !serverDrifted ? old : undefined;
       return <details key={item.case_id} className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
         <summary className="cursor-pointer">
           <strong>{item.question}</strong>
@@ -82,7 +103,13 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
             <span className="ml-2 font-medium text-[var(--danger)]">不通过</span>}
           {item.status==='queued' && <span className="ml-2">未运行</span>}
           <span className="mt-1 block text-xs text-[var(--muted)]">{item.case_id} · 修订 {item.revision}</span>
-          {baseline && !prior && <span>{old?'修订变化 · '+old.revision+' → '+item.revision:'新增题'}</span>}
+          {old?.status==='unauthorized' && <span className="mr-2">基准未授权</span>}
+          {baseline && !prior && (
+            !old ? <span>新增题</span>
+            : old.revision!==item.revision ? <span>{'修订变化 · '+old.revision+' → '+item.revision}</span>
+            : serverDrifted ? <span>金标已漂移（服务端核验）</span>
+            : null
+          )}
         </summary>
         <p className="text-xs text-[var(--muted)]">本题分母 · 金标引用 {item.recall_denominator} · 需澄清 {item.clarification_denominator} · 已授权 {item.consistency_denominator}</p>
         <Outcomes item={item} prior={prior}/>
