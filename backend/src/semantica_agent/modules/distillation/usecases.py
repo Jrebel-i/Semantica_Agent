@@ -602,14 +602,20 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
         return {}
 
 
-def _parse_strict_json_dict(raw: str | None) -> dict[str, Any] | None:
+def _parse_event_outcome(raw: str | None) -> dict[str, Any] | None:
     if raw is None or raw == "":
         return {}
     try:
         parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("merged_into", "attempt_job_id"):
+        val = parsed.get(key)
+        if val is not None and (not isinstance(val, str) or not val):
+            return None
+    return parsed
 
 
 def _compute_evidence_sha256(
@@ -2016,7 +2022,7 @@ def _page_delivery(session, pid, actor, rows):
         for key, j in events.items()
         if j.kind == "s07_build" and (payload := _build_payload(j)) is not None
     }
-    outcomes = {key: _parse_strict_json_dict(j.result_json) for key, j in events.items()}
+    outcomes = {key: _parse_event_outcome(j.result_json) for key, j in events.items()}
     targets = {
         key: outcome.get("merged_into")
         or (outcome.get("attempt_job_id") if "base_commit_sha" in payloads[key] else key)
@@ -2092,8 +2098,8 @@ def _page_delivery(session, pid, actor, rows):
             result.waiting("publish_required")
             continue
         build = builds.get(target)
-        result.state = event.state
         if "base_commit_sha" in payload:
+            result.state = event.state
             if target:
                 if (
                     not build
@@ -2107,6 +2113,9 @@ def _page_delivery(session, pid, actor, rows):
                 current and not hidden and event.state == "succeeded" and covered(payload, view)
             )
         else:
+            if outcome.get("merged_into") and not build:
+                result.waiting("recovery_incomplete")
+                continue
             sha = (build and build.c_commit) or commit
             build = latest.get(sha)
             result.state = build.state if build else event.state

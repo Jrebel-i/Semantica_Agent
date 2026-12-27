@@ -500,7 +500,8 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
 
     client = warehouse[0]
     first, second = sources("初版"), sources("修订")
-    commit(client, propose(client, [topic()], bind([first])))
+    first_prop = propose(client, [topic()], bind([first]))
+    commit(client, first_prop)
     build_release(client)
     evidence = approve(client, propose(client, [topic(operation="update")], bind([second])))
 
@@ -542,7 +543,13 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
     assert check(evidence)["effective"]
     with Session(engine) as db:
         original_result = db.get(BackgroundJob, event_id).result_json
-    for broken_result in ("{", "[]", json.dumps({"merged_into": "job_missing_999"})):
+    for broken_result in (
+        "{",
+        "[]",
+        json.dumps({"merged_into": "job_missing_999"}),
+        json.dumps({"merged_into": [1]}),
+        json.dumps({"attempt_job_id": [1]}),
+    ):
         with Session(engine) as db, db.begin():
             db.get(BackgroundJob, event_id).result_json = broken_result
         projection = check(evidence)
@@ -551,6 +558,23 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
     with Session(engine) as db, db.begin():
         db.get(BackgroundJob, event_id).result_json = original_result
     assert check(evidence)["effective"]
+    # Normal published file proposal must also fail closed on dangling/non-string merged_into
+    first_detail = _get(client, f"{REVIEW}/items/{first_prop['proposal_id']}")
+    file_event_id = first_detail["build_job_id"]
+    with Session(engine) as db:
+        orig_file_result = db.get(BackgroundJob, file_event_id).result_json
+    for broken_file_result in (
+        json.dumps({"merged_into": "job_missing_999"}),
+        json.dumps({"merged_into": [1]}),
+    ):
+        with Session(engine) as db, db.begin():
+            db.get(BackgroundJob, file_event_id).result_json = broken_file_result
+        projection = check(first_detail)
+        assert projection["effective"] is False
+        assert projection["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, file_event_id).result_json = orig_file_result
+    assert check(first_detail)["effective"]
     drafts = [draft(client, "proj_dw", n) for n in (91, 92)]
     group = batch(client, "proj_dw", [decision(item) for item in drafts])
     assert check(drafts[0])["waiting_reason"] == "group_sealed"

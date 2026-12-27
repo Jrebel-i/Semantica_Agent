@@ -374,6 +374,10 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         return result.waiting("recovery_incomplete", "refresh")
     if not isinstance(payload, dict) or not isinstance(event_result, dict):
         return result.waiting("recovery_incomplete", "refresh")
+    for field_name in ("merged_into", "attempt_job_id"):
+        field_val = event_result.get(field_name)
+        if field_val is not None and (not isinstance(field_val, str) or not field_val):
+            return result.waiting("recovery_incomplete", "refresh")
     merged = event_result.get("merged_into")
     result.group_id = payload.get("group_id")
     if event_result.get("source_revoked") or (
@@ -425,6 +429,8 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
     built_commit = session.scalar(
         select(Build.c_commit).where(Build.project_id == pid, Build.job_id == target)
     )
+    if merged and built_commit is None:
+        return result.waiting("recovery_incomplete", "refresh")
     latest = session.execute(
         select(Build, BackgroundJob)
         .join(BackgroundJob)
