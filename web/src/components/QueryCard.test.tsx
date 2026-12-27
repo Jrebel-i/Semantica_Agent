@@ -131,6 +131,7 @@ it('invalidates on edit, retains rejected filters, then binds the new release an
   await user.clear(editor);
   await user.type(editor,'SELECT id FROM dw.sales.orders');
   expect(await inspect()).toBeDisabled();
+  expect(screen.getByText(/SQL 已修改，旧确认已失效/)).toBeVisible();
   await user.click(screen.getByText('重新校验'));
   expect(await screen.findByText(/请保留原问题的业务筛选条件/)).toBeVisible();
   expect(editor).toHaveValue('SELECT id FROM dw.sales.orders');
@@ -292,6 +293,18 @@ it('keeps the preview and chart tied to a specific execution and preserves exact
   expect(old.getByText('预览图')).toBeDisabled();
   expect(old.getByText('下载 JSON')).toBeEnabled();
   expect(current.getByText('预览图')).toHaveAttribute('aria-pressed','true');
+});
+
+it('shows the executed SQL independently of the current plan and restores the preview',async()=>{
+  const executed=sql+' LIMIT 3';
+  const user=await open(()=>response({plan,executions:[{...exec,version:'v0',sql:executed,result}]}));
+  const current=within(await screen.findByRole('region',{name:'查询结果 exec_a'}));
+  expect(current.getByRole('region',{name:'滚动查看预览'})).toHaveAttribute('tabindex','0');
+  await user.click(current.getByRole('button',{name:'SQL'}));
+  expect(current.getByText(executed)).toBeVisible();
+  expect(current.queryByRole('table')).toBeNull();
+  await user.click(current.getByRole('button',{name:'数据表'}));
+  expect(current.getByRole('cell',{name:'上海'})).toBeVisible();
 });
 
 const exportPath='/api/v1/chat/queries/';
@@ -747,4 +760,35 @@ it('allows a timed out analysis to refresh and ignores its late reply',async()=>
   await act(async()=>finish(response(waiting)));
   expect(screen.getByText('全量统计 · 123 行')).toBeVisible();
   expect(calls).toBe(2);
+});
+
+it('keeps execution blocked and retains credential guidance after 412 across revalidate success and failure',async()=>{
+  const calls:string[]=[];
+  let revalidations=0;
+  const user=await open(path=>{
+    const action=path.split('?')[0];
+    calls.push(action);
+    if(action==='execute-query') return response(null,412,'DTB_KEY_NOT_BOUND');
+    if(action==='revalidate-sql'){
+      revalidations+=1;
+      if(revalidations===1) return response(plan);
+      return response({checks:{syntax:{passed:false}},errors:['语法不合规']},422,'SQL_VALIDATION_FAILED');
+    }
+    return response({plan,executions:[]});
+  });
+  await user.click(await screen.findByRole('button',{name:'核对取数计划'}));
+  await user.click(screen.getByRole('button',{name:'确认取数'}));
+  expect(await screen.findByText(/请绑定个人只读取数凭据后，再重新打开会话/)).toBeVisible();
+  expect(screen.getByRole('button',{name:'核对取数计划'})).toBeDisabled();
+  await user.click(screen.getByRole('button',{name:'重新校验'}));
+  await waitFor(()=>expect(calls.filter(c=>c==='revalidate-sql')).toHaveLength(1));
+  expect(screen.getByRole('button',{name:'核对取数计划'})).toBeDisabled();
+  expect(screen.getByText(/请绑定个人只读取数凭据后，再重新打开会话/)).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'编辑 SQL'}));
+  await user.click(screen.getByRole('button',{name:'重新校验'}));
+  await waitFor(()=>expect(calls.filter(c=>c==='revalidate-sql')).toHaveLength(2));
+  expect(await screen.findByText(/语法不合规/)).toBeVisible();
+  expect(screen.getByText(/请绑定个人只读取数凭据后，再重新打开会话/)).toBeVisible();
+  expect(screen.getByRole('button',{name:'核对取数计划'})).toBeDisabled();
+  expect(calls.filter(c=>c==='execute-query')).toHaveLength(1);
 });
