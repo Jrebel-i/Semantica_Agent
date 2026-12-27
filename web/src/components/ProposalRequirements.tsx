@@ -6,6 +6,13 @@ import { Notice } from './ui/Notice';
 import { StatusBadge } from './ui/StatusBadge';
 
 type Verdict = typeof VERDICT_OPTIONS[number]['value'];
+const VALID_VERDICTS = new Set<string>(VERDICT_OPTIONS.map(option => option.value));
+
+function asValidVerdict(value?: string | null): Verdict | undefined {
+  const trimmed = value?.trim();
+  return trimmed && VALID_VERDICTS.has(trimmed) ? (trimmed as Verdict) : undefined;
+}
+
 interface PersonalSource {
   source_id: string;
   source_channel?: string;
@@ -51,9 +58,11 @@ const card = 'min-w-0 space-y-2 rounded-xl border border-[var(--line)] bg-[var(-
 function PersonalVerification(props: ProposalRequirementsProps) {
   const group = useId();
   const rows = props.personalSources.map(source => {
-    const saved = source.savedRevision === props.currentRevision ? source.savedVerdict?.trim() : undefined;
-    const draft = Object.hasOwn(props.verdictDrafts, source.source_id) ? props.verdictDrafts[source.source_id] : undefined;
-    return { source, saved, choice: draft ?? saved, changed: !!draft && draft !== saved };
+    const rawSaved = source.savedRevision === props.currentRevision ? source.savedVerdict?.trim() : undefined;
+    const saved = asValidVerdict(rawSaved);
+    const invalidSaved = Boolean(rawSaved && !saved);
+    const draft = Object.hasOwn(props.verdictDrafts, source.source_id) ? asValidVerdict(props.verdictDrafts[source.source_id]) : undefined;
+    return { source, saved, invalidSaved, choice: draft ?? saved, changed: !!draft && draft !== saved };
   });
   const canSave = rows.every(row => row.choice) && rows.some(row => row.changed);
   return <section className="space-y-3">
@@ -62,7 +71,7 @@ function PersonalVerification(props: ProposalRequirementsProps) {
       <span className="text-[var(--accent)]">已保存 {rows.filter(row => row.saved).length} / {rows.length}</span>
     </div>
     {props.staleVerdictNotice && <Notice tone="warning">{props.staleVerdictNotice}</Notice>}
-    {rows.map(({ source, saved, choice, changed }, index) => {
+    {rows.map(({ source, saved, invalidSaved, choice, changed }, index) => {
       const id = source.source_id;
       const kind = labelOf(SOURCE_KIND_LABELS, source.source_kind, labelOf(SOURCE_CHANNEL_LABELS, source.source_channel, '个人来源'));
       const stale = source.savedRevision != null && source.savedRevision !== props.currentRevision;
@@ -71,7 +80,8 @@ function PersonalVerification(props: ProposalRequirementsProps) {
         {source.claim && <ReviewMarkdownView compact text={source.claim} />}
         {source.summary && source.summary !== source.claim && <ReviewMarkdownView compact text={source.summary} />}
         {!source.claim && !source.summary && <small className="text-[var(--sub)]">来源编号 · {id}</small>}
-        {saved && <StatusBadge tone="green">已保存 · {VERDICT_OPTIONS.find(option => option.value === saved)?.label ?? saved}</StatusBadge>}
+        {saved && <StatusBadge tone="green">已保存 · {VERDICT_OPTIONS.find(option => option.value === saved)?.label}</StatusBadge>}
+        {invalidSaved && <p className="text-[var(--warning)]">历史核验结论无效，请重新选择</p>}
         {stale && <p className="text-[var(--warning)]">修订已变更，请重新核验</p>}
         {changed && <StatusBadge tone="amber">待保存</StatusBadge>}
         <div className="grid grid-cols-2 gap-2">
@@ -97,8 +107,14 @@ function ConflictCard({ conflict, index, onChangeConflict, onQuickResolveConflic
 } & Pick<ProposalRequirementsProps, 'onChangeConflict' | 'onQuickResolveConflict'>) {
   const id = conflict.conflict_id ?? `cnf_${index}`;
   const rationale = conflict.resolution_rationale ?? '';
-  return <article className={card} data-testid={`conflict-card-${id}`}>
-    <h4 className="font-medium">{conflict.target_ref || `冲突 ${index + 1}`}</h4>
+  const resolved = conflict.status === 'resolved' && rationale.trim() !== '';
+  return <div className={card} data-testid={`conflict-card-${id}`}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h4 className="font-medium">{conflict.target_ref || `冲突 ${index + 1}`}</h4>
+      <span data-testid={`conflict-status-${id}`}>
+        <StatusBadge tone={resolved ? 'green' : 'danger'}>{resolved ? '已裁决' : '未裁决'}</StatusBadge>
+      </span>
+    </div>
     <div className="grid gap-2 min-[721px]:grid-cols-2">
       {(['side_a', 'side_b'] as const).map(key => {
         const side = conflict[key];
@@ -124,7 +140,7 @@ function ConflictCard({ conflict, index, onChangeConflict, onQuickResolveConflic
       </select>
     </div>
     {conflict.status === 'resolved' && !rationale.trim() && <p className="text-[var(--warning)]">请补充裁决理由</p>}
-  </article>;
+  </div>;
 }
 
 function PendingItem({ item, index, onChangePendingItem }: {
@@ -136,7 +152,8 @@ function PendingItem({ item, index, onChangePendingItem }: {
   const status = item.status ?? 'UNRESOLVED';
   const meta = Object.hasOwn(PENDING_STATUS_META, status) ? PENDING_STATUS_META[status as keyof typeof PENDING_STATUS_META]
     : { label: '状态待确认', hint: '请核对来源后再处理。', tone: 'neutral' as const };
-  return <article className={card} data-testid={`pending-item-${id}`}>
+  const missingNote = item.required !== false && status === 'RESOLVED' && !item.resolution_note?.trim();
+  return <div className={card} data-testid={`pending-item-${id}`}>
     <div className="flex flex-wrap justify-between gap-2">
       <strong>{item.target_ref && `[${item.target_ref}] `}{item.description}</strong>
       <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>
@@ -153,33 +170,58 @@ function PendingItem({ item, index, onChangePendingItem }: {
           <option key={key} value={key}>{value.label}</option>)}
       </select>
     </div>}
-  </article>;
+    {missingNote && <p className="text-[var(--warning)]">请补充核对备注后再保存</p>}
+  </div>;
+}
+
+function isAmbiguityUnresolved(
+  item: ProposalRequirementsProps['ambiguities'][number],
+  clarificationDraft: Record<string, string>,
+  index: number,
+): boolean {
+  const id = item.item_id ?? `amb_${index}`;
+  const selected = clarificationDraft[id] ?? item.selected_candidate ?? '';
+  const candidates = item.candidates ?? [];
+  return !selected || (candidates.length > 0 && !candidates.includes(selected));
 }
 
 export function ProposalRequirements(props: ProposalRequirementsProps) {
-  const { personalSources, conflicts, pendingItems, ambiguities, requiresDisclosure, hasBlockingDraftChanges } = props;
-  const open = conflicts.map((conflict, index) => ({ conflict, index }))
-    .filter(({ conflict }) => conflict.status !== 'resolved' || !conflict.resolution_rationale?.trim());
-  const pending = pendingItems.map((item, index) => ({ item, index }))
-    .filter(({ item }) => item.required !== false && item.status !== 'RESOLVED');
-  if (!personalSources.length && !open.length && !pending.length && !ambiguities.length && !requiresDisclosure) return null;
-  const showSave = hasBlockingDraftChanges && props.onSaveBlockingDraft;
+  const { personalSources, conflicts, pendingItems, ambiguities, clarificationDraft, requiresDisclosure, hasBlockingDraftChanges } = props;
+  const openConflicts = conflicts.map((conflict, index) => ({ conflict, index }))
+    .filter(({ conflict }) => hasBlockingDraftChanges || conflict.status !== 'resolved' || !conflict.resolution_rationale?.trim());
+  const visiblePending = pendingItems.map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.required !== false && (hasBlockingDraftChanges || item.status !== 'RESOLVED' || !item.resolution_note?.trim()));
+  const visibleAmbiguities = ambiguities.map((item, index) => ({ item, index }))
+    .filter(({ item, index }) => hasBlockingDraftChanges || isAmbiguityUnresolved(item, clarificationDraft, index));
+
+  if (!hasBlockingDraftChanges && !personalSources.length && !openConflicts.length && !visiblePending.length && !visibleAmbiguities.length && !requiresDisclosure) {
+    return null;
+  }
+
+  const invalidResolvedConflict = openConflicts.some(({ conflict }) =>
+    conflict.status === 'resolved' && !conflict.resolution_rationale?.trim(),
+  );
+  const invalidResolvedPending = visiblePending.some(({ item }) =>
+    item.required !== false && item.status === 'RESOLVED' && !item.resolution_note?.trim(),
+  );
+  const showSave = Boolean(hasBlockingDraftChanges && props.onSaveBlockingDraft);
+  const saveBlocked = invalidResolvedConflict || invalidResolvedPending;
 
   return <fieldset disabled={props.readOnly || props.busy} aria-label="核验与裁决"
     className="wb-card min-w-0 space-y-4 p-4 text-sm [overflow-wrap:anywhere]">
     {personalSources.length > 0 && <PersonalVerification {...props} />}
-    {open.length > 0 && <section className="space-y-2">
+    {openConflicts.length > 0 && <section data-testid="distill-conflicts-section" className="space-y-2">
       <h3 className="font-semibold">冲突裁决</h3>
-      {open.map(({ conflict, index }) => <ConflictCard key={conflict.conflict_id ?? index} conflict={conflict} index={index}
+      {openConflicts.map(({ conflict, index }) => <ConflictCard key={conflict.conflict_id ?? index} conflict={conflict} index={index}
         onChangeConflict={props.onChangeConflict} onQuickResolveConflict={props.onQuickResolveConflict} />)}
     </section>}
-    {pending.length > 0 && <section className="space-y-2">
+    {visiblePending.length > 0 && <section data-testid="distill-pending-items-section" className="space-y-2">
       <h3 className="font-semibold">待核验必要项</h3>
-      {pending.map(({ item, index }) => <PendingItem key={item.item_id ?? index} item={item} index={index} onChangePendingItem={props.onChangePendingItem} />)}
+      {visiblePending.map(({ item, index }) => <PendingItem key={item.item_id ?? index} item={item} index={index} onChangePendingItem={props.onChangePendingItem} />)}
     </section>}
-    {ambiguities.length > 0 && <section className="space-y-2">
+    {visibleAmbiguities.length > 0 && <section data-testid="distill-ambiguity-box" className="space-y-2">
       <h3 className="font-semibold">对齐歧义澄清</h3>
-      {ambiguities.map((item, index) => {
+      {visibleAmbiguities.map(({ item, index }) => {
         const id = item.item_id ?? `amb_${index}`;
         return <label key={id} className="flex flex-wrap items-center justify-between gap-2">
           {item.old_field || id}
@@ -191,7 +233,10 @@ export function ProposalRequirements(props: ProposalRequirementsProps) {
         </label>;
       })}
     </section>}
-    {showSave && <button type="button" className="wb-btn wb-btn-primary" onClick={props.onSaveBlockingDraft}>保存裁决草稿</button>}
+    {showSave && <div className="flex flex-wrap items-center gap-2">
+      <button type="button" className="wb-btn wb-btn-primary" disabled={saveBlocked} onClick={props.onSaveBlockingDraft}>保存裁决草稿</button>
+      {saveBlocked && <span className="text-xs text-[var(--warning)]">请先补齐已裁决冲突的理由或已解决核验项的备注</span>}
+    </div>}
     {requiresDisclosure && <Notice tone="warning">
       <label className="flex items-center gap-2 font-medium">
         <input type="checkbox" checked={!!props.disclosed} disabled={!props.onChangeDisclosed}

@@ -50,7 +50,6 @@ function DeliveryProgress({ step, disabled }: { step: DeliveryStep; disabled: bo
   return <section className="space-y-2">
     <ol aria-label="发布进度" className="grid grid-cols-4 gap-1 text-center text-xs">
       {stages.map((stage, index) => {
-        // Failure alone does not tell us whether the commit or build succeeded.
         const error = failed && index === 3;
         const color = error ? 'border-[var(--danger)] text-[var(--danger)]'
           : index <= current ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--line)] text-[var(--sub)]';
@@ -84,8 +83,9 @@ function KeyEvidence({ item }: { item: Record<string, unknown> }) {
 export function ProposalHeaderCard(props: ProposalHeaderCardProps) {
   const { rejectedInfo, deliveryStep, keyEvidence, totalEvidenceCount = 0, extraSources = [], busy, isHistorical } = props;
   const risks = props.risks?.filter(risk => risk.trim()) ?? [];
+  const cleanExtraSources = extraSources.map(s => s.trim()).filter(Boolean);
   const disabled = !!busy || !!isHistorical;
-  return <article className="wb-card min-w-0 space-y-3 p-4 text-sm [overflow-wrap:anywhere]">
+  return <section aria-label="提案概览" className="wb-card min-w-0 space-y-3 p-4 text-sm [overflow-wrap:anywhere]">
     {isHistorical && <div data-testid="historical-revision-banner">
       <Notice tone="warning">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -101,9 +101,16 @@ export function ProposalHeaderCard(props: ProposalHeaderCardProps) {
         <h2 className="min-w-0 text-lg font-semibold">{props.title}</h2>
         <StatusBadge tone={props.statusTone}>{props.statusLabel}</StatusBadge>
       </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-[var(--sub)]">
-        <span>来源 · {props.sourceLabel}{extraSources.length > 0 && `（另有 ${extraSources.length} 个来源）`}</span>
-        <span>提出者 · {props.proposerText}</span><span>审批人 · {props.reviewerText}</span>
+      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[13px] text-[var(--sub)]">
+        <span className="inline-flex flex-wrap items-baseline gap-1">
+          <span>来源 · {props.sourceLabel}</span>
+          {cleanExtraSources.length > 0 && <details className="inline">
+            <summary className="cursor-pointer text-[var(--accent)]">（另有 {cleanExtraSources.length} 个来源）</summary>
+            <span className="ml-1 text-[var(--ink)]">{cleanExtraSources.join('、')}</span>
+          </details>}
+        </span>
+        <span>提出者 · {props.proposerText}</span>
+        <span>审批人 · {props.reviewerText}</span>
         <span>{props.revisionText}{props.updatedAtText && ` · 更新于 ${props.updatedAtText}`}</span>
       </div>
       {props.statusHint && <p className="text-[var(--sub)]">{props.statusHint}</p>}
@@ -115,15 +122,15 @@ export function ProposalHeaderCard(props: ProposalHeaderCardProps) {
         onClick={props.onReopenAndEdit}>重开并直接修改</button>
     </Notice>}
     {deliveryStep && <DeliveryProgress step={deliveryStep} disabled={disabled} />}
-    {(props.summaryText?.trim() || keyEvidence) && <section className="space-y-2 rounded-lg border-l-4 border-[var(--accent)] bg-[var(--tint2)] p-3">
+    {(props.summaryText?.trim() || keyEvidence) && <div className="space-y-2 rounded-lg border-l-4 border-[var(--accent)] bg-[var(--tint2)] p-3">
       {props.summaryText?.trim() && <><h3 className="font-semibold">变更原因</h3><ReviewMarkdownView compact text={props.summaryText} /></>}
       {keyEvidence && <><h3 className="font-semibold">关键原始依据</h3><KeyEvidence item={keyEvidence} /></>}
-    </section>}
+    </div>}
     {totalEvidenceCount > 1 && <button type="button" className="wb-btn text-[var(--accent)]"
       disabled={busy || !props.onJumpToMoreEvidence} onClick={props.onJumpToMoreEvidence}>查看全部 {totalEvidenceCount} 条依据</button>}
     {risks.length > 0 && <Notice tone="warning">
       <strong className="text-[var(--warning)]">风险提醒</strong>
       <ul className="list-disc pl-5">{risks.map((risk, index) => <li key={index}>{risk}</li>)}</ul>
     </Notice>}
-  </article>;
+  </section>;
 }

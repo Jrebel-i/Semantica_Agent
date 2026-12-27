@@ -8,8 +8,9 @@ const base = {
   proposerText: '张明', reviewerText: '李华', revisionText: '第 3 版',
 } as const;
 
-it('普通提案只展示标题、主状态和元信息，不创建风险或变更说明空壳', () => {
+it('普通提案只展示标题、主状态和元信息，不创建风险或变更说明空壳，且不占用 article 地标', () => {
   render(<ProposalHeaderCard {...base} risks={[]} updatedAtText="今天 09:00" />);
+  expect(screen.queryByRole('article')).toBeNull();
   expect(screen.getByRole('heading', { name: base.title })).toBeInTheDocument();
   for (const text of ['待审校', '用户纠错', '张明', '李华', '第 3 版', '今天 09:00']) {
     expect(screen.getByText(text, { exact: false })).toBeInTheDocument();
@@ -69,12 +70,14 @@ it('按需显示取数提示、发布版本和提交或补记操作', () => {
   expect(screen.getByRole('status')).toHaveTextContent('仅供解释，不可取数');
 });
 
-it('展示变更原因、关键摘录和全部依据入口，逐条列出实际风险', () => {
+it('展示变更原因、关键摘录、可展开的多来源明细及风险列表', () => {
   const onJumpToMoreEvidence = vi.fn();
   render(<ProposalHeaderCard {...base} summaryText="修正公式" extraSources={['制度', '手工变更']}
     keyEvidence={{ source_type: 'zone_a', excerpt: '**订单制度**', doc_id: '订单文档' }}
     totalEvidenceCount={3} onJumpToMoreEvidence={onJumpToMoreEvidence} risks={['公式变更', '影响下游指标']} />);
   for (const text of ['另有 2 个来源', '修正公式', '知识文档', '订单制度']) expect(screen.getByText(text, { exact: false })).toBeInTheDocument();
+  fireEvent.click(screen.getByText(/另有 2 个来源/));
+  expect(screen.getByText('制度、手工变更')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: '查看全部 3 条依据' }));
   expect(onJumpToMoreEvidence).toHaveBeenCalledOnce();
   expect(within(screen.getByRole('status')).getAllByRole('listitem').map(li => li.textContent)).toEqual(['公式变更', '影响下游指标']);
