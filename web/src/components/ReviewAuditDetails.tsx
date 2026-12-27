@@ -1,3 +1,4 @@
+import { Button } from './ui/Button';
 import { useEffect, useState } from 'react';
 
 interface AuditItem {
@@ -35,9 +36,9 @@ function CopyValue({ label, value }: { label: string; value: string }) {
   }
 
   return (
-    <button type="button" className="wb-btn min-h-7 px-2 py-1 text-xs" onClick={copy} aria-label={`复制${label}`}>
+    <Button size="sm" variant="ghost" className="px-2 text-xs" onClick={copy} aria-label={`复制${label}`}>
       <span aria-live="polite">{feedback || '复制'}</span>
-    </button>
+    </Button>
   );
 }
 

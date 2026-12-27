@@ -1,6 +1,4 @@
-import { useId } from 'react';
 import { labelOf, RISK_FLAG_LABELS, SEMANTIC_CHANGE_LABELS, SEMANTIC_KIND_LABELS } from '../lib/reviewLabels';
-import { BusinessValue } from './EvidenceExcerptCard';
 import { ReviewAuditDetails } from './ReviewAuditDetails';
 import { ReviewMarkdownView } from './ReviewMarkdownView';
 import { object, records } from './semanticBrowser';
@@ -10,8 +8,6 @@ type Row = Record<string, unknown>;
 export interface SemanticChangeCardProps {
   diff: Row;
   fact?: Row;
-  disabled?: boolean;
-  onEdit?: (row: Row) => void;
 }
 
 const checkLabels = {
@@ -51,12 +47,12 @@ function EquivalenceChecks({ checks }: { checks: unknown }) {
   );
 }
 
-function Comparison({ row, topic = false }: { row: Row; topic?: boolean }) {
+function TopicComparison({ row }: { row: Row }) {
   return (
     <div className="grid min-w-0 gap-2 min-[721px]:grid-cols-2">
       {(['before', 'after'] as const).map(side => {
         const before = side === 'before';
-        const value = topic ? row[`${side}_section`] : row[side];
+        const value = row[`${side}_section`];
         const section = object(value);
         const text = typeof value === 'string' ? value : section.text ?? section.markdown;
         return (
@@ -65,12 +61,10 @@ function Comparison({ row, topic = false }: { row: Row; topic?: boolean }) {
             : 'bg-[var(--diff-add-bg)] text-[var(--diff-add-fg)]'}`}>
             <div className="flex items-center gap-2 text-[13px] font-semibold">
               <span className="select-none">{before ? '−' : '+'}</span>
-              {topic ? (before ? '原段落' : '新段落') : (before ? '变更前' : '变更后')}
+              {before ? '原段落' : '新段落'}
             </div>
-            {topic ? <>
-              {Array.isArray(section.heading_path) && <p className="text-xs">{section.heading_path.join(' / ')}</p>}
-              <ReviewMarkdownView compact text={typeof text === 'string' ? text : '—'} />
-            </> : <BusinessValue field={String(row.field)} value={value} />}
+            {Array.isArray(section.heading_path) && <p className="text-xs">{section.heading_path.join(' / ')}</p>}
+            <ReviewMarkdownView compact text={typeof text === 'string' ? text : '—'} />
           </div>
         );
       })}
@@ -90,19 +84,11 @@ function topicAudit(row: Row) {
   });
 }
 
-function matchesAnchor(diff: Row, row: Row) {
-  const anchor = object(row.editor_target);
-  return typeof diff.ref === 'string' && typeof diff.file_path === 'string' && typeof row.field === 'string'
-    && ['ref', 'file_path', 'file_sha256'].every(k => anchor[k] === undefined || anchor[k] === diff[k])
-    && (anchor.field === undefined || anchor.field === row.field);
-}
-
-export function SemanticChangeCard({ diff, fact, disabled, onEdit }: SemanticChangeCardProps) {
-  const editId = useId();
+export function SemanticChangeCard({ diff, fact }: SemanticChangeCardProps) {
   const flags = [...new Set([diff.risk_flags, fact?.risk_flags].flatMap(value => Array.isArray(value) ? value.map(String) : []))];
   const highRisk = flags.length > 0 || diff.risk_level === 'L3' || fact?.risk_level === 'L3';
   return (
-    <article className="wb-card space-y-3 p-4 text-sm [overflow-wrap:anywhere]">
+    <section className="space-y-3 rounded-lg bg-[var(--tint2)] p-3 text-sm [overflow-wrap:anywhere]">
       <header className="flex flex-wrap items-center gap-2">
         <StatusBadge tone="neutral">{labelOf(SEMANTIC_KIND_LABELS, diff.kind, '语义资产')}</StatusBadge>
         <StatusBadge tone={diff.change === 'removed' ? 'danger' : 'green'}>{labelOf(SEMANTIC_CHANGE_LABELS, diff.change, '变更')}</StatusBadge>
@@ -114,26 +100,13 @@ export function SemanticChangeCard({ diff, fact, disabled, onEdit }: SemanticCha
       {diff.equivalence_checks != null && <EquivalenceChecks checks={diff.equivalence_checks} />}
       {records(diff.topic_sections).map((section, i) => (
         <section className="space-y-2" key={i}>
-          <Comparison row={section} topic />
+          <TopicComparison row={section} />
           <ReviewAuditDetails title="段落溯源" subtitle="" items={topicAudit(section)} />
         </section>
       ))}
-      {records(diff.field_diffs).map((row, i) => {
-        const label = String(row.label ?? row.field);
-        return (
-          <section key={i} className="space-y-2 border-t border-[var(--line)] pt-3">
-            <div className="flex items-center justify-between gap-2">
-              <label className="cursor-pointer font-semibold" htmlFor={`${editId}-${i}`}>{label}</label>
-              <button id={`${editId}-${i}`} type="button" className="wb-btn wb-btn-border" aria-label={`编辑 ${label}`}
-                disabled={!onEdit || disabled || !matchesAnchor(diff, row)} onClick={() => onEdit?.(row)}>编辑</button>
-            </div>
-            <Comparison row={row} />
-          </section>
-        );
-      })}
       <ReviewAuditDetails title="文件与引用" subtitle="" items={[
         { label: '文件路径', value: String(diff.file_path ?? '') }, { label: '资产引用', value: String(diff.ref ?? '') },
       ]} />
-    </article>
+    </section>
   );
 }

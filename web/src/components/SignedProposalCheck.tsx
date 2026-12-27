@@ -4,7 +4,7 @@ import type { DistillationProposalDetail } from '../lib/distillationApi';
 import type { ApproveActionResolution } from '../lib/reviewPresentation';
 import { fetchSignedDecisionPreview, isPreviewFresh, isValidSignedRequest, type SignedBatchRequest } from '../lib/reviewPreview';
 import { InlineFinalCheck, type DeliveryModeOption, type InlinePreviewState } from './InlineFinalCheck';
-import { filesConfirmed } from './LayeredCandidateReader';
+import { filesConfirmed } from '../lib/reviewFileChecks';
 
 type Preview = InlinePreviewState & { signedRequest?: SignedBatchRequest | null; fetchedAt?: number; expiresAt?: number | null };
 const expired: Preview = { status: 'expired', blockers: [] };

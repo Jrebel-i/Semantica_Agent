@@ -87,6 +87,7 @@ describe('ProposalChangesView', () => {
   it('默认显示匹配的业务差异，每次只展示当前文件的所选视图', () => {
     render(<ProposalChangesView detail={detail} files={[file, model]} />);
     const card = within(screen.getByRole('region', { name: file.file_path }));
+    expect(card.queryByRole('article')).toBeNull();
     expect(card.getByText('机票订单')).toBeVisible();
     expect(card.getByText('旧定义')).toBeVisible();
     expect(card.queryByText('description: 订单定义')).toBeNull();
@@ -103,12 +104,28 @@ describe('ProposalChangesView', () => {
     expect(screen.getByText('name: air_order')).toBeVisible();
   });
 
+  it('空业务差异明确显示无变化，保留源码核对入口', () => {
+    render(<ProposalChangesView detail={{ ...detail, semantic_diff_status: 'empty', semantic_diffs: [] }} files={[file]} />);
+    expect(screen.getByText('未发现业务语义变化')).toBeVisible();
+    expect(screen.queryByText(/业务差异暂不可用/)).toBeNull();
+    expect(screen.getByText('源码差异')).toBeEnabled();
+  });
+
+  it('风险策略版本在多文件变更中只显示一次，切换到无版本的修订后清除', () => {
+    const versioned = { ...detail, semantic_diff_facts: { risk_policy_version: 2 } };
+    const { rerender } = render(<ProposalChangesView detail={versioned} files={[file, model]} />);
+    expect(screen.getByText('风险策略 2')).toBeVisible();
+    rerender(<ProposalChangesView detail={{ ...detail, current_revision: 2 }} files={[file]} />);
+    expect(screen.queryByText(/风险策略/)).toBeNull();
+  });
+
   it('N2：业务差异不可用且无源码差异时给出非歧义提示，绝不误称无变化', () => {
     const noDiffFile = { ...file, diff_text: '' };
     const { rerender } = render(
       <ProposalChangesView detail={{ ...detail, semantic_diff_status: 'unavailable' }} files={[noDiffFile]} />,
     );
     expect(screen.getByRole('alert')).toHaveTextContent('业务差异暂不可用，请核对源码差异或完整正文');
+    expect(screen.queryByText('未发现业务语义变化')).toBeNull();
     expect(screen.getByText('源码差异暂不可用，请核对完整正文')).toBeVisible();
     expect(screen.getByText('业务差异')).toBeDisabled();
     rerender(<ProposalChangesView detail={detail} files={[]} />);
@@ -129,6 +146,7 @@ describe('ProposalChangesView', () => {
       const [drafts, setDrafts] = useState<Record<string, FileDraftOverlay>>({});
       return <ProposalChangesView detail={detail} files={[file, model]} activeFieldEdit={edit} draftOverlays={drafts}
         onStartFieldEdit={params => { start(params); setEdit({ ...active, ...params }); }}
+        onCancelFieldEdit={() => setEdit(null)}
         onChangeFieldEditText={currentText => edit && setEdit({ ...edit, currentText })}
         onApplyFieldEdit={() => {
           if (!edit) return;
@@ -146,7 +164,13 @@ describe('ProposalChangesView', () => {
     render(<Review />);
     click('编辑 业务描述');
     expect(start).toHaveBeenCalledWith(target);
+    fireEvent.change(screen.getByRole('textbox', { name: '编辑 业务描述' }), { target: { value: '放弃修改' } });
+    click('取消');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByText('我的修改（未保存）')).toBeNull();
+    click('编辑 业务描述');
     const editor = screen.getByRole('textbox', { name: '编辑 业务描述' });
+    expect(editor).toHaveValue('订单定义');
     expect(editor).toHaveFocus();
     expect(screen.getByRole('button', { name: '直接编辑源码' })).toBeEnabled();
     fireEvent.change(editor, { target: { value: '临时定义' } });
@@ -184,7 +208,33 @@ describe('ProposalChangesView', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it.each([undefined, { ...row.editor_target, ref: 'concept:other' }, { ...row.editor_target, file_sha256: 'old' }])(
+  it('变更前后字段值可独立选择，只有编辑按钮启动字段编辑', () => {
+    const start = vi.fn();
+    render(<ProposalChangesView detail={detail} files={[file]} onStartFieldEdit={start} />);
+    for (const text of [row.before, row.after]) {
+      const value = screen.getByText(text);
+      expect(value.closest('button, label, .select-none')).toBeNull();
+      fireEvent.click(value);
+    }
+    expect(start).not.toHaveBeenCalled();
+    click('编辑 业务描述');
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledWith(target);
+  });
+
+  it('结构化字段保留列表、SQL 和适用范围，引用不匹配时禁止编辑', () => {
+    const field = { ...row, before: ['已出票'], after: { sql: 'SUM(pay_amount)', scope: '国内' },
+      editor_target: { ...row.editor_target, ref: 'concept:other' } };
+    const semantic_diffs = [{ ...diff, field_diffs: [field] }];
+    render(<ProposalChangesView detail={{ ...detail, semantic_diffs }} files={[file]} onStartFieldEdit={vi.fn()} />);
+    expect(screen.getByText('已出票').closest('li')).toBeVisible();
+    expect(screen.getByText('SUM(pay_amount)').closest('code')).toBeVisible();
+    expect(screen.getByText('适用范围')).toBeVisible();
+    expect(screen.getByText('国内')).toBeVisible();
+    expect(screen.getByRole('button', { name: '编辑 业务描述' })).toBeDisabled();
+  });
+
+  it.each([undefined, { ...row.editor_target, field: 'name' }, { ...row.editor_target, file_path: file2.file_path }, { ...row.editor_target, file_sha256: 'old' }])(
     '拒绝缺失或不一致的字段锚点 %j', editor_target => {
       const semantic_diffs = [{ ...diff, field_diffs: [{ ...row, editor_target }] }];
       render(<ProposalChangesView detail={{ ...detail, semantic_diffs }} files={[file]} onStartFieldEdit={vi.fn()} />);
@@ -226,11 +276,12 @@ describe('ProposalChangesView', () => {
     expect(screen.getByRole('textbox')).toHaveValue(file.yaml_content);
   });
 
-  it.each(['evidenceOnly', 'delete', 'readOnly'])('%s 保护所有编辑入口，delete 有业务差异时默认展示业务差异但不可编辑', guard => {
+  it.each(['evidenceOnly', 'topLevel', 'delete', 'readOnly'])('%s 保护所有编辑入口，delete 有业务差异时默认展示业务差异但不可编辑', guard => {
     const snapshot = guard === 'delete' ? { ...file, operation: 'delete' } : file;
-    render(<ProposalChangesView detail={detail} files={[snapshot]} evidenceOnly={guard === 'evidenceOnly'} readOnly={guard === 'readOnly'}
+    const proposal = guard === 'topLevel' ? { ...detail, evidence_only: true } : detail;
+    render(<ProposalChangesView detail={proposal} files={[snapshot]} evidenceOnly={guard === 'evidenceOnly'} readOnly={guard === 'readOnly'}
       activeFieldEdit={active} onStartFieldEdit={vi.fn()} onChangeFileSource={vi.fn()} onUndoFileEdit={vi.fn()} />);
-    if (guard === 'evidenceOnly') {
+    if (guard === 'evidenceOnly' || guard === 'topLevel') {
       expect(screen.getByText('仅证据修订 · 文件正文无变更')).toBeVisible();
       expect(within(screen.getByRole('region')).getByText('原文件（无变更）')).toBeVisible();
       expect(screen.getByText(file.yaml_content)).toBeVisible();

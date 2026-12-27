@@ -1,3 +1,5 @@
+import { Button } from './ui/Button';
+import { isVerifiableSource } from '../lib/reviewGates';
 import { useEffect, useId, useRef, useState } from 'react';
 import { CASE_ACTION_LABELS, SOURCE_KIND_LABELS, VERDICT_OPTIONS, labelOf } from '../lib/reviewLabels';
 import { ReviewMarkdownView } from './ReviewMarkdownView';
@@ -8,7 +10,7 @@ import { field, type SideDraft } from './ReviewBatch';
 import { AccessibleModal } from './AccessibleModal';
 import { object } from './semanticBrowser';
 
-const secondary = 'wb-btn wb-btn-border min-w-0 whitespace-normal';
+const secondary = 'min-w-0 whitespace-normal';
 type Editor={draft:SideDraft;change:(patch:Partial<SideDraft>)=>void;reset:()=>void};
 function CaseForm({data,projectId,denied,done,draft,change,reset}:Editor & {data:EvolutionCase;projectId:string;denied:(result:ApiResult<unknown>)=>void;done:()=>void}) {
   const {action,reason,target,owner,domain}=draft;
@@ -48,14 +50,11 @@ function CaseForm({data,projectId,denied,done,draft,change,reset}:Editor & {data
     <textarea className={field} maxLength={512} aria-label="处置理由" placeholder="处置理由" value={reason} onChange={e=>change({reason:e.target.value})}/>
     {error && <p role="alert">{error}</p>}
     <div className="flex flex-wrap gap-2">
-      <button className="wb-btn wb-btn-primary" disabled={busy}>确认处置</button>
-      <button className="wb-btn" type="button" disabled={busy} onClick={reset}>重置处置</button>
+      <Button type="submit" variant="primary" disabled={busy}>确认处置</Button>
+      <Button variant="ghost" type="button" disabled={busy} onClick={reset}>重置处置</Button>
     </div>
   </form>;
 }
-
-export const isVerifiableSource = (s: Record<string, unknown>) =>
-  typeof s.requires_personal_verification === 'boolean' ? s.requires_personal_verification : s.source_channel === 'correction';
 
 const excerptLabels: Record<string, string> = {
   name: '名称', name_cn: '中文名称', display_name: '显示名称', title: '标题', description: '业务说明',
@@ -111,17 +110,17 @@ function Resolutions({detail,resolve,data,draft,change,reset,sources}:Editor & {
     {detail.conflicts?.filter(c=>c.conflict_id && c.status!=='resolved').map(c=><div className="grid gap-1 rounded-lg bg-[var(--paper)] p-2" key={String(c.conflict_id)}>
       {(['side_a','side_b'] as const).map(side=>{
         const claim=String(object(c[side]).claim ?? '');
-        return <button key={side} className={secondary} onClick={()=>resolve({op:'resolve_conflict',conflict_id:String(c.conflict_id),chosen_side:side,resolution_rationale:rationale(claim || side)})}>
-          {claim.includes('排除')?'采用排除口径':'采用'+(side==='side_a'?'甲':'乙')+'方'} · {claim}</button>;
+        return <Button key={side} className={secondary} onClick={()=>resolve({op:'resolve_conflict',conflict_id:String(c.conflict_id),chosen_side:side,resolution_rationale:rationale(claim || side)})}>
+          {claim.includes('排除')?'采用排除口径':'采用'+(side==='side_a'?'甲':'乙')+'方'} · {claim}</Button>;
       })}
     </div>)}
     <div className="flex flex-wrap gap-1">
-      <button className="wb-btn px-2 text-[var(--accent)]" onClick={()=>record('拆分适用范围')}>记录拆分建议</button>
-      <button className="wb-btn px-2 text-[var(--accent)]" onClick={()=>record('继续补证')}>记录补证要求</button>
+      <Button variant="ghost" className="px-2 text-[var(--accent)]" onClick={()=>record('拆分适用范围')}>记录拆分建议</Button>
+      <Button variant="ghost" className="px-2 text-[var(--accent)]" onClick={()=>record('继续补证')}>记录补证要求</Button>
     </div>
     {detail.pending_items?.filter(p=>p.item_id && !['QUARANTINED','RESOLVED'].includes(String(p.status)) && !('depends_on_metrics' in p) && !/join:|JOIN|关联证明/i.test(`${p.target_ref} ${p.description}`)).map(p=>
-      <button key={String(p.item_id)} className={secondary} disabled={!note.trim()} onClick={()=>resolve({op:'resolve_pending',item_id:String(p.item_id),resolution_note:note.trim()})}>核实 · {String(p.description)}</button>)}
-    {detail.ambiguous_candidates?.map(p=>Array.isArray(p.candidates) && p.candidates.map(id=><button key={`${p.item_id}:${id}`} className={secondary} onClick={()=>resolve({op:'select_candidate',item_id:String(p.item_id),candidate_id:String(id)})}>选择 {String(id)}</button>))}
+      <Button key={String(p.item_id)} className={secondary} disabled={!note.trim()} onClick={()=>resolve({op:'resolve_pending',item_id:String(p.item_id),resolution_note:note.trim()})}>核实 · {String(p.description)}</Button>)}
+    {detail.ambiguous_candidates?.map(p=>Array.isArray(p.candidates) && p.candidates.map(id=><Button key={`${p.item_id}:${id}`} className={secondary} onClick={()=>resolve({op:'select_candidate',item_id:String(p.item_id),candidate_id:String(id)})}>选择 {String(id)}</Button>))}
     </fieldset>
     {staged && <small>请先提交全部{verification}或重置裁决。</small>}
     {[...sources].map(([id, s], index) => {
@@ -146,8 +145,8 @@ function Resolutions({detail,resolve,data,draft,change,reset,sources}:Editor & {
       </fieldset>;
     })}
     <div className="flex flex-wrap gap-1">
-      {!!ids.length && <button className="wb-btn wb-btn-primary grow" disabled={!complete} onClick={verify}>提交全部{verification}</button>}
-      <button className="wb-btn" onClick={reset}>重置裁决</button>
+      {!!ids.length && <Button className="grow" variant="primary" disabled={!complete} onClick={verify}>提交全部{verification}</Button>}
+      <Button variant="ghost" onClick={reset}>重置裁决</Button>
     </div>
   </div>;
 }
@@ -197,8 +196,8 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
         <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(staleDraft,null,2)}</pre>
       </details>
       <div className="flex flex-wrap gap-2">
-        {restoreStale && <button type="button" className={secondary} onClick={restoreStale}>恢复到当前版本</button>}
-        {discardStale && <button type="button" className="wb-btn wb-btn-danger" onClick={discardStale}>舍弃旧版右栏草稿</button>}
+        {restoreStale && <Button type="button" className={secondary} onClick={restoreStale}>恢复到当前版本</Button>}
+        {discardStale && <Button type="button" variant="danger" onClick={discardStale}>舍弃旧版右栏草稿</Button>}
       </div>
     </div>}
     {data?.claim_groups.map((group,i)=><section key={i} className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
@@ -221,8 +220,8 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
     </fieldset>
   </section>;
   if(!narrow || !row?.proposal_id && row?.case_id) return content;
-  return <><button className="wb-btn wb-btn-border" onClick={()=>setOpen(true)}>查看立场与证据
+  return <><Button onClick={()=>setOpen(true)}>查看立场与证据
     {sources.size > 0 && <StatusBadge tone="green">核验 {verified} / {sources.size}</StatusBadge>}
-  </button>
+  </Button>
     <AccessibleModal open={open} title="事项依据" maxWidthClass="ml-auto max-w-md" onClose={()=>setOpen(false)}>{content}</AccessibleModal></>;
 }

@@ -1,3 +1,4 @@
+import { Button } from './ui/Button';
 import { useEffect, useRef, useState } from 'react';
 import { type ApiResult, apiRequest, RequestGenerationGuard } from '../lib/apiClient';
 import type { components } from '../api/schema.generated';
@@ -63,15 +64,15 @@ export function ReviewJoin({ detail, name, proof, refresh, onDenied }: {
     <JoinEvidence proof={proof} />
     {detail.status === 'approved' && refresh && typeof proof.report_sha256 === 'string' && (
       <details>
-        <summary className="cursor-pointer text-amber-800 dark:text-amber-200">撤销关联证明</summary>
+        <summary className="cursor-pointer text-[var(--warning)]">撤销关联证明</summary>
         <p>全部发布中的关联及依赖指标将立即停用。恢复需重新核验、审批并发布新证明。</p>
         <form onSubmit={event => {
           event.preventDefault();
           void revoke(String(new FormData(event.currentTarget).get('reason') ?? '').trim());
         }}>
-          <input className="my-2 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2"
+          <input className="wb-field my-2 min-h-9"
             required pattern=".*\S.*" maxLength={400} name="reason" aria-label="撤销原因" placeholder="请填入撤销原因" />
-          <button disabled={loading} className="rounded-lg border border-[var(--line)] p-2">确认撤销此证明</button>
+          <Button type="submit" variant="danger" loading={loading}>确认撤销此证明</Button>
         </form>
         {message && <p role="alert">{message}</p>}
       </details>

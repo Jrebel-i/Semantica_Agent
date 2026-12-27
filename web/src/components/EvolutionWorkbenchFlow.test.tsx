@@ -6,10 +6,10 @@ import { projectFixture } from '../test/projectFixtures';
 import { jsonResponse, okResponse } from '../test/httpFixtures';
 import type { BatchRequest, InboxRow } from '../lib/distillationApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
-import { DeliveryV2Badge, waitingLabels } from './DeliveryV2Badge';
 import { BatchPreviewDrawer } from './BatchPreviewDrawer';
-import { targetedFiles } from './TargetedFieldEditor';
-import { filesConfirmed } from './LayeredCandidateReader';
+import { buildPatchFilesPayload, createEmptyDraft, setFieldEdit } from '../lib/reviewDraft';
+import { waitingLabels } from '../lib/reviewLabels';
+import { filesConfirmed } from '../lib/reviewFileChecks';
 import type { DistillationProposalDetail } from '../lib/distillationApi';
 import { locateSemanticField } from './SemanticFile';
 import { UnsavedChanges } from './UnsavedChanges';
@@ -234,17 +234,31 @@ it('切处理范围使用契约 view，筛选时重置分页快照',async()=>{
   await waitFor(()=>expect(screen.getByTestId('distill-item-a')).toBeEnabled());
 });
 
-it('30 种等待原因独立于发布覆盖与取数资格，提交组需要对账时仅提交该组',async()=>{
-  expect(new Set(Object.values(waitingLabels)).size).toBe(30);
-  const reconcile=vi.fn();
-  const view=render(<></>);
-  for(const reason of Object.keys(waitingLabels) as Array<keyof typeof waitingLabels>){
-    view.rerender(<DeliveryV2Badge delivery={{effective:true,eligibility:'blocked',evidence_only:false,waiting_reason:reason,group_id:'g'}} reconcile={reconcile} disabled={false}/>);
-    expect(screen.getByText(waitingLabels[reason])).toBeVisible();
-    expect(screen.getByText('发布覆盖 · 已覆盖')).toBeVisible();expect(screen.getByText('取数资格 · 已阻塞')).toBeVisible();
-    if(reason==='group_needs_reconcile') click('人工对账');else expect(screen.queryByText('人工对账')).toBeNull();
-  }
-  expect(reconcile).toHaveBeenCalledWith('g');
+it.each(Object.entries(waitingLabels))('已生效且取数受限时独立展示等待原因 %s', async (waiting_reason, label) => {
+  start(url => {
+    if (url === 'items/a') return ok({ ...proposal(), status: 'approved',
+      delivery: { effective: true, eligibility: 'blocked', current_release: 'r12', group_id: 'g', waiting_reason } });
+  });
+  await open();
+  const header = within(await screen.findByRole('region', { name: '提案概览' }));
+  expect(header.getByLabelText('发布进度').querySelector('[aria-current="step"]')).toHaveTextContent('已生效');
+  expect(header.getByText(/取数资格受限/)).toBeVisible();
+  expect(header.getByText(label)).toBeVisible();
+  const reconcile = header.queryByRole('button', { name: '核验 Git 并恢复补记' });
+  if (waiting_reason === 'group_needs_reconcile') expect(reconcile).toBeEnabled();
+  else expect(reconcile).toBeNull();
+});
+
+it('已生效的提案仍可受取数限制，无需对账时不显示补记操作', async () => {
+  start(url => {
+    if (url === 'items/a') return ok({ ...proposal(), status: 'approved',
+      delivery: { effective: true, eligibility: 'blocked', current_release: 'r12', group_id: 'g' } });
+  });
+  await open();
+  const header = within(await screen.findByRole('region', { name: '提案概览' }));
+  expect(header.getByRole('list', { name: '发布进度' }).querySelector('[aria-current="step"]')).toHaveTextContent('已生效');
+  expect(header.getByText(/取数资格受限/)).toBeVisible();
+  expect(header.queryByText('核验 Git 并恢复补记')).toBeNull();
 });
 
 it.each(['断网','服务异常','缺失快照'])('首次%s后重试仍走事项列表',async failure=>{
@@ -373,14 +387,21 @@ it.each([1,2])('映射的 %i 个有序字段只更新唯一匹配项及复合键
   const detail=proposal() as unknown as DistillationProposalDetail;
   const mappingPath='mappings/air_order.mapping.yaml';
   detail.files[0]={...detail.files[0],layer:'mapping',file_path:mappingPath,structured_doc:mapping};
-  const draft={ref:binding.ref,path:mappingPath,key:'fields',text:JSON.stringify(next),sha:'sha1'};
-  objects.push(objectMapping(fields));expect(locate()).toBeUndefined();
-  expect(targetedFiles(detail,draft)).toBeUndefined();objects.pop();
-  objects.pop();expect(locate()).toBeUndefined();expect(targetedFiles(detail,draft)).toBeUndefined();objects.push(objectMapping(fields));
-  const saved=targetedFiles(detail,draft);
+  const draft = setFieldEdit(createEmptyDraft(), {
+    ref: binding.ref, path: mappingPath, key: 'fields', text: JSON.stringify(next), sha: 'sha1',
+  });
+  objects.push(objectMapping(fields));
+  expect(locate()).toBeUndefined();
+  expect(buildPatchFilesPayload(detail, draft).ok).toBe(false);
+  objects.pop();
+  objects.pop();
+  expect(locate()).toBeUndefined();
+  expect(buildPatchFilesPayload(detail, draft).ok).toBe(false);
+  objects.push(objectMapping(fields));
+  const saved = buildPatchFilesPayload(detail, draft);
   expect(binding.fields).toEqual(fields);
   expect(locate()?.apply?.(next)).toBe(true);
-  expect(saved?.[0].structured_doc).toEqual(mapping);
+  expect(saved.ok && saved.files[0].structured_doc).toEqual(mapping);
   expect(objects).toEqual([{expression:'orders.other'},objectMapping(next)]);
   expect(sibling.fields).toEqual(['orders.other']);expect(binding.fields).toEqual(next);
   expect(binding.composite_keys).toEqual(count===1?[]:['id','kind']);

@@ -1,3 +1,5 @@
+import { Notice } from './ui/Notice';
+import { Button } from './ui/Button';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { previewBatchDecision, submitBatchDecision, type BatchRequest, type BatchPreviewResult } from '../lib/distillationApi';
 import type { ApiResult } from '../lib/apiClient';
@@ -81,10 +83,10 @@ export function BatchPreviewDrawer({projectId,items,initialMode,close,done,denie
   }
   return <AccessibleModal open title="批量预览" maxWidthClass="ml-auto max-w-xl" onClose={()=>{if(!busy) close();}}>
     <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
-      <label>交付方式 <select disabled={busy} className="wb-btn wb-btn-border" value={mode} onChange={e=>{setPreview(undefined);setMode(e.target.value as Mode);}}>
+      <label>交付方式 <select disabled={busy} className="wb-field mt-1 min-h-9" value={mode} onChange={e=>{setPreview(undefined);setMode(e.target.value as Mode);}}>
         {Object.entries(modes).map(([id,label])=><option key={id} value={id} disabled={!allowed(id)}>{label}</option>)}
       </select></label>
-      {error && <p role="alert">{error} <button disabled={busy} onClick={()=>retry(n=>n+1)}>重新预览</button></p>}
+      {error && <Notice tone="danger" action={<Button size="sm" disabled={busy} onClick={()=>retry(n=>n+1)}>重新预览</Button>}>{error}</Notice>}
       {!preview && !error && <p role="status">正在核对所选修订…</p>}
       {preview && <>
         <h3>可合并提交组 · {preview.mergeable_groups.length}</h3>
@@ -95,7 +97,7 @@ export function BatchPreviewDrawer({projectId,items,initialMode,close,done,denie
         </section>)}
         {children}
         {!ready && <p>请返回处理披露、阻塞或冲突后重新预览。</p>}
-        <button className="wb-btn wb-btn-primary" disabled={!ready || busy} ref={confirm} onClick={()=>void submit()}>确认{modes[mode]} {items.length} 项</button>
+        <Button variant="primary" disabled={!ready || busy} ref={confirm} onClick={()=>void submit()}>确认{modes[mode]} {items.length} 项</Button>
       </>}
     </div>
   </AccessibleModal>;

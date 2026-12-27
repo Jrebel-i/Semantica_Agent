@@ -1,10 +1,11 @@
+import { Button } from './ui/Button';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { patchDistillationDraft, type DistillationProposalDetail } from '../lib/distillationApi';
 import { fetchScenarioEditor } from '../lib/semanticsApi';
 import { fetchZoneCFiles, previewRevision, type BatchChange, type BatchPreview } from '../lib/semanticsApi';
-import { button, field } from './ScenarioForm';
+import { field } from './ScenarioForm';
 
 export function ScenarioImpact({ impact }: {impact?: Record<string, unknown>}) {
   const affected = impact?.affected_entities;
@@ -53,7 +54,7 @@ export function ScenarioDelivery({detail, refresh}: {detail:Pick<DistillationPro
     </>}
     {kinds.has('pending_metric') && <p>待绑定指标发布后仅供检索和解释，不能取数。</p>}
     {!!detail.impact_summary?.promotions && <p>指标转正须通过依赖和物理资格核验，发布后生效。</p>}
-    <button className={button} onClick={refresh}>刷新交付状态</button>
+    <Button onClick={refresh}>刷新交付状态</Button>
   </section>;
 }
 
@@ -91,8 +92,8 @@ export function AssignOntology({detail,refresh,onDenied,busy}:{detail:Assignment
       <label>归属本体<select className={field} value={path} onChange={e=>setPath(e.target.value)}>
         <option value="">请选择本体</option>{paths.map(p=><option key={p}>{p}</option>)}
       </select></label>
-      <button className={button} disabled={!path} onClick={()=>void request(true)}>沿用原标识送审</button>
-    </> : <button className={button} onClick={()=>void request(false)}>选择归属本体</button>)}
+      <Button disabled={!path} onClick={()=>void request(true)}>沿用原标识送审</Button>
+    </> : <Button onClick={()=>void request(false)}>选择归属本体</Button>)}
     {error && <p role="alert">{error}</p>}
   </fieldset>;
 }
@@ -175,7 +176,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied, extra: con
     <legend>联合修改场景与目标</legend>
     <div className="flex flex-wrap gap-2">
       <input className={field} aria-label="关联文件路径" placeholder="semantic_models/air_order.semantic_model.yaml" value={path} onChange={e=>setPath(e.target.value)} />
-      <button className={button} disabled={!path.trim()} onClick={()=>void add()}>加入现有文件</button>
+      <Button disabled={!path.trim()} onClick={()=>void add()}>加入现有文件</Button>
     </div>
     {extra.map(f=><div key={f.file_path}>
       <label className="break-all">{f.file_path}
@@ -184,14 +185,14 @@ export function JointRevision({detail, edits, busy, submit, onDenied, extra: con
           setPreview(undefined);
         }} />
       </label>
-      <button className={button} onClick={()=>{setExtra(extra.filter(row=>row!==f));setPreview(undefined);}}>移出修订</button>
+      <Button onClick={()=>{setExtra(extra.filter(row=>row!==f));setPreview(undefined);}}>移出修订</Button>
     </div>)}
     {error && <p role="alert">{error}</p>}
-    <button className={button} disabled={!!path.trim()} onClick={()=>void check()}>预览整份修订</button>
+    <Button disabled={!!path.trim()} onClick={()=>void check()}>预览整份修订</Button>
     {data && <RevisionPreview data={data} />}
-    {data?.valid && <button className={button} onClick={()=>{
+    {data?.valid && <Button onClick={()=>{
       setPreview(undefined);
       submit(files,data.manifest_sha256);
-    }}>联合送审</button>}
+    }}>联合送审</Button>}
   </fieldset>;
 }

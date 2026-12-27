@@ -1,3 +1,5 @@
+import { Panel } from './ui/Panel';
+import { Button } from './ui/Button';
 import { EvidenceExcerptCard } from './EvidenceExcerptCard';
 import { ReviewMarkdownView } from './ReviewMarkdownView';
 import { Notice } from './ui/Notice';
@@ -7,6 +9,7 @@ interface DeliveryStep {
   stage: 'approved' | 'committed' | 'building' | 'effective' | 'failed';
   releaseVersion?: string | null;
   summaryText: string;
+  waitingLabel?: string;
   eligibilityNotice?: string;
   needsReconcile?: boolean;
   onReconcile?: () => void;
@@ -47,7 +50,7 @@ const labels = ['已批准', '已提交', '构建发布', '已生效'];
 function DeliveryProgress({ step, disabled }: { step: DeliveryStep; disabled: boolean }) {
   const failed = step.stage === 'failed';
   const current = stages.findIndex(stage => stage === step.stage);
-  return <section className="space-y-2">
+  return <section className="space-y-3 border-t border-[var(--line-soft)] pt-4">
     <ol aria-label="发布进度" className="grid grid-cols-4 gap-1 text-center text-xs">
       {stages.map((stage, index) => {
         const error = failed && index === 3;
@@ -59,14 +62,18 @@ function DeliveryProgress({ step, disabled }: { step: DeliveryStep; disabled: bo
         </li>;
       })}
     </ol>
-    <p className={failed ? 'text-[var(--danger)]' : ''}>{step.summaryText}
-      {step.releaseVersion && <span> · 发布版本 {step.releaseVersion}</span>}
-    </p>
+    <div className="flex flex-wrap items-center gap-2">
+      {step.summaryText !== step.waitingLabel && step.summaryText !== step.releaseVersion && (
+        <span className={failed ? 'text-[var(--danger)]' : ''}>{step.summaryText}</span>
+      )}
+      {step.releaseVersion && <span>发布版本 {step.releaseVersion}</span>}
+      {step.waitingLabel && <StatusBadge tone={failed ? 'danger' : 'amber'}>{step.waitingLabel}</StatusBadge>}
+    </div>
     {step.eligibilityNotice?.trim() && <Notice>{step.eligibilityNotice}</Notice>}
-    {step.needsReconcile && <button type="button" className="wb-btn wb-btn-border" disabled={disabled || !step.onReconcile}
-      onClick={step.onReconcile}>核验 Git 并恢复补记</button>}
-    {step.canCommit && <button type="button" className="wb-btn wb-btn-primary" disabled={disabled || !step.onCommit}
-      onClick={step.onCommit}>提交到 Git</button>}
+    {step.needsReconcile && <Button disabled={disabled || !step.onReconcile}
+      onClick={step.onReconcile}>核验 Git 并恢复补记</Button>}
+    {step.canCommit && <Button variant="primary" disabled={disabled || !step.onCommit}
+      onClick={step.onCommit}>提交到 Git</Button>}
   </section>;
 }
 
@@ -85,24 +92,25 @@ export function ProposalHeaderCard(props: ProposalHeaderCardProps) {
   const risks = props.risks?.filter(risk => risk.trim()) ?? [];
   const cleanExtraSources = extraSources.map(s => s.trim()).filter(Boolean);
   const disabled = !!busy || !!isHistorical;
-  return <section aria-label="提案概览" className="wb-card min-w-0 space-y-3 p-4 text-sm [overflow-wrap:anywhere]">
+  return <Panel aria-label="提案概览" className="space-y-4 text-sm [overflow-wrap:anywhere]">
     {isHistorical && <div data-testid="historical-revision-banner">
       <Notice tone="warning">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <strong>正在查看历史修订{props.inspectedRevision != null && ` · 第 ${props.inspectedRevision} 版`}
             {props.currentRevision != null && `，当前为第 ${props.currentRevision} 版`}（只读）</strong>
-          <button type="button" data-testid="btn-return-current-revision" className="wb-btn wb-btn-border"
-            disabled={busy || !props.onReturnToCurrent} onClick={props.onReturnToCurrent}>返回当前修订</button>
+          <Button data-testid="btn-return-current-revision"
+            disabled={busy || !props.onReturnToCurrent} onClick={props.onReturnToCurrent}>返回当前修订</Button>
         </div>
       </Notice>
     </div>}
-    <header className="space-y-1.5">
-      <div className="flex items-start justify-between gap-3">
-        <h2 className="min-w-0 text-lg font-semibold">{props.title}</h2>
-        <StatusBadge tone={props.statusTone}>{props.statusLabel}</StatusBadge>
+    <header className="space-y-2">
+      <div className="flex flex-wrap items-start gap-2">
+        <h2 className="min-w-0 flex-[1_1_14rem] text-lg font-semibold leading-snug text-[var(--ink)]">{props.title}</h2>
+        <StatusBadge dot tone={props.statusTone}>{props.statusLabel}</StatusBadge>
       </div>
       <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[13px] text-[var(--sub)]">
-        <span className="inline-flex flex-wrap items-baseline gap-1">
+        <span className="font-medium tabular-nums text-[var(--ink)]">{props.revisionText}{props.updatedAtText && ` · 更新于 ${props.updatedAtText}`}</span>
+        <span className="inline-flex min-w-0 flex-wrap items-baseline gap-1">
           <span>来源 · {props.sourceLabel}</span>
           {cleanExtraSources.length > 0 && <details className="inline">
             <summary className="cursor-pointer text-[var(--accent)]">（另有 {cleanExtraSources.length} 个来源）</summary>
@@ -111,26 +119,25 @@ export function ProposalHeaderCard(props: ProposalHeaderCardProps) {
         </span>
         <span>提出者 · {props.proposerText}</span>
         <span>审批人 · {props.reviewerText}</span>
-        <span>{props.revisionText}{props.updatedAtText && ` · 更新于 ${props.updatedAtText}`}</span>
       </div>
       {props.statusHint && <p className="text-[var(--sub)]">{props.statusHint}</p>}
     </header>
     {rejectedInfo && <Notice tone="danger">
       <strong className="text-[var(--danger)]">驳回人 · {rejectedInfo.reviewer}{rejectedInfo.at && ` · ${rejectedInfo.at}`}</strong>
       <p className="whitespace-pre-wrap">驳回理由 · {rejectedInfo.reason?.trim() || '未填写'}</p>
-      <button type="button" className="wb-btn wb-btn-primary mt-2" disabled={disabled || !props.canReopen || !props.onReopenAndEdit}
-        onClick={props.onReopenAndEdit}>重开并直接修改</button>
+      <Button variant="primary" className="mt-2" disabled={disabled || !props.canReopen || !props.onReopenAndEdit}
+        onClick={props.onReopenAndEdit}>重开并直接修改</Button>
     </Notice>}
     {deliveryStep && <DeliveryProgress step={deliveryStep} disabled={disabled} />}
     {(props.summaryText?.trim() || keyEvidence) && <div className="space-y-2 rounded-lg border-l-4 border-[var(--accent)] bg-[var(--tint2)] p-3">
       {props.summaryText?.trim() && <><h3 className="font-semibold">变更原因</h3><ReviewMarkdownView compact text={props.summaryText} /></>}
       {keyEvidence && <><h3 className="font-semibold">关键原始依据</h3><KeyEvidence item={keyEvidence} /></>}
     </div>}
-    {totalEvidenceCount > 1 && <button type="button" className="wb-btn text-[var(--accent)]"
-      disabled={busy || !props.onJumpToMoreEvidence} onClick={props.onJumpToMoreEvidence}>查看全部 {totalEvidenceCount} 条依据</button>}
+    {totalEvidenceCount > 1 && <Button variant="ghost" className="text-[var(--accent)]"
+      disabled={busy || !props.onJumpToMoreEvidence} onClick={props.onJumpToMoreEvidence}>查看全部 {totalEvidenceCount} 条依据</Button>}
     {risks.length > 0 && <Notice tone="warning">
       <strong className="text-[var(--warning)]">风险提醒</strong>
       <ul className="list-disc pl-5">{risks.map((risk, index) => <li key={index}>{risk}</li>)}</ul>
     </Notice>}
-  </section>;
+  </Panel>;
 }

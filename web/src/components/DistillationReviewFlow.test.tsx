@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { jsonResponse, okResponse } from '../test/httpFixtures';
 import type { DistillationProposalDetail } from '../lib/distillationApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
-import { EvidenceConflictsTab, getStructuredPrimaryFields } from './DistillationReviewTabs';
 
 const WAREHOUSE_PROJECT = projectFixture({
   project_id: 'proj_dw', name: '数仓项目甲', type: 'warehouse',
@@ -310,8 +309,6 @@ describe('DistillationReviewFlow', () => {
 
       expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
 
-      // Switch to Evidence tab to clarify ambiguous field, then Files tab Form mode -> save rev 2
-
       await user.selectOptions(screen.getByTestId('clarify-select-amb_amt'), 'orders.net_amt');
 
       const displayInput=openSource('ontology/align.ontology.yaml');
@@ -350,17 +347,7 @@ describe('DistillationReviewFlow', () => {
     15000,
   );
 
-  it('保留隔离来源并禁用状态编辑', () => {
-    render(<EvidenceConflictsTab evidenceRefs={[]} evidenceItems={[]} conflicts={[]} ambiguities={[]}
-      pendingItems={[{item_id:'qrn_1',status:'QUARANTINED',description:'一条来源',required:false}]}
-      clarificationDraft={{}} rationaleDraft="" nextRevision={2} submitting={false} readOnly={false}
-      onChangeClarification={vi.fn()} onChangeConflict={vi.fn()} onChangePendingItem={vi.fn()}
-      onChangeRationale={vi.fn()} onSaveEvidenceRevision={vi.fn()} />);
-    expect(screen.getByText('已隔离')).toBeVisible();
-    expect(screen.queryByTestId('select-pending-status-qrn_1')).toBeNull();
-  });
-
-  it('disables returning to the list while a review submission is in flight', async () => {
+  it('只读隔离来源不阻断批准，提交期间禁止返回列表', async () => {
     const user = userEvent.setup();
     let resolveApprove!: (res: Response) => void;
     const pendingApprove = new Promise<Response>((resolve) => { resolveApprove = resolve; });
@@ -402,7 +389,7 @@ describe('DistillationReviewFlow', () => {
       evidence_refs: [],
       field_pairs: [],
       conflicts: [],
-      pending_items: [],
+      pending_items: [{ item_id: 'qrn_1', status: 'QUARANTINED', target_ref: 'concept:shop__amt', description: '一条来源', required: false }],
       ambiguities: [],
       clarifications: {},
       impact_summary: { evidence_only: false, direct_entities: [], impacted_metrics: [], impacted_mappings: [], impacted_scenarios: [] },
@@ -423,6 +410,17 @@ describe('DistillationReviewFlow', () => {
     await user.click(await screen.findByTestId('distill-item-prop_delay'));
     const backBtn = await screen.findByTestId('btn-mobile-back-to-list');
     expect(backBtn).toBeEnabled();
+    await user.click(await screen.findByText('更多依据'));
+    const isolated = within(screen.getByRole('list', { name: '隔离来源' }));
+    expect(isolated.getByText('concept:shop__amt')).toBeVisible();
+    expect(isolated.getByText('一条来源')).toBeVisible();
+    expect(isolated.getByText('已隔离')).toBeVisible();
+    expect(isolated.queryByRole('combobox')).toBeNull();
+    expect(isolated.queryByRole('textbox')).toBeNull();
+    expect(isolated.queryByRole('button')).toBeNull();
+    expect(screen.queryByTestId('select-pending-status-qrn_1')).toBeNull();
+    expect(screen.queryByRole('group', { name: '核验与裁决' })).toBeNull();
+    expect(screen.getByTestId('btn-distill-approve')).toBeEnabled();
     await user.click(await screen.findByTestId('btn-distill-approve'));
     await user.click(screen.getByLabelText(/^已核对 ontology/));
     await user.click(screen.getByTestId('btn-inline-confirm-approve'));
@@ -433,41 +431,6 @@ describe('DistillationReviewFlow', () => {
     resolveApprove(decisionResponse('prop_delay'));
     await waitFor(() => expect(screen.getByTestId('detail-status')).toHaveTextContent('approved'));
     expect(backBtn).toBeEnabled();
-  });
-
-  it.each([
-    ['empty datasets', { datasets: [] }, '', '', false],
-    [
-      'second dataset metric',
-      {
-        datasets: [
-          { name: 'dims', metrics: [] },
-          { name: 'orders', metrics: [{ display_name: '成交额', description: '按实付汇总' }] },
-        ],
-      },
-      '成交额',
-      '按实付汇总',
-      true,
-    ],
-    [
-      'ontology concept',
-      ontology('订单金额'),
-      '订单金额',
-      '对齐字段',
-      true,
-    ],
-    [
-      'root metric',
-      { datasets: [{ name: 'dims' }], metrics: [{ display_name: '利润率', description: '派生指标' }] },
-      '利润率',
-      '派生指标',
-      true,
-    ],
-  ])('getStructuredPrimaryFields handles %s', (_label, doc, displayName, description, editable) => {
-    const fields = getStructuredPrimaryFields(doc as Record<string, unknown>);
-    expect(fields.displayName).toBe(displayName);
-    expect(fields.description).toBe(description);
-    expect(Boolean(fields.labels)).toBe(editable);
   });
 });
 

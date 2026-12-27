@@ -222,13 +222,13 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     vi.unstubAllGlobals();
   });
 
-  it('supports inline review, multi-file draft preservation, conflict/pending resolution, rev 1 inspect, and 409 reload', async () => {
-    let revision = 1;
-    let conflictStatus: 'open' | 'resolved' = 'open';
-    let conflictRationale = '';
-    let pendingStatus: 'UNRESOLVED' | 'RESOLVED' = 'UNRESOLVED';
-    let rationale = '';
-    let simulateStaleConflict = false;
+  async function openReview(initialRevision: 1 | 2) {
+    let revision: number = initialRevision;
+    let conflictStatus: 'open' | 'resolved' = initialRevision === 1 ? 'open' : 'resolved';
+    let conflictRationale = initialRevision === 1 ? '' : '采纳财务月报全税费扣减口径';
+    let pendingStatus: 'UNRESOLVED' | 'RESOLVED' = initialRevision === 1 ? 'UNRESOLVED' : 'RESOLVED';
+    let rationale = initialRevision === 1 ? '' : '已与财务与数仓负责人双签确认';
+    let simulateStaleConflict = initialRevision === 1;
 
     let approved=false;
     const currentDetail = () =>
@@ -367,24 +367,28 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     );
 
     await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
-    await screen.findByRole('region',{name:'提案概览'});
+    const overview = await screen.findByRole('region', { name: '提案概览' });
+    return { user, overview, rerender, fetchMock };
+  }
+
+  it('多文件切换和 409 重载保留草稿，裁决冲突及核验项后可审阅新修订', async () => {
+    const { user, overview } = await openReview(1);
     expect(screen.getAllByLabelText('文件视图')).toHaveLength(3);
     expect(screen.getByTestId('distill-blocking-badge-prop_air_multi')).toHaveTextContent('2 项阻塞');
 
     // Client-side blocker prevents approve with open conflict & unresolved pending item
     expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
-    expect(screen.getByRole('region',{name:'提案概览'})).toHaveTextContent('证据冲突');
+    expect(overview).toHaveTextContent('证据冲突');
 
     const yamlEditor=openSource('mappings/air_order.mapping.yaml');
     fireEvent.change(yamlEditor,{target:{value:(yamlEditor as HTMLTextAreaElement).value+'\n# local unsaved map edit'}});
-    await user.click(screen.getAllByText('完整正文')[0]);
-    await user.click(screen.getAllByText('源码差异')[0]);
+    fireEvent.click(screen.getAllByText('完整正文')[0]);
+    fireEvent.click(screen.getAllByText('源码差异')[0]);
     expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).toContain(
       '# local unsaved map edit',
     );
 
     // 409 REVISION_CONFLICT preserves draft buffer & shows reload button
-    simulateStaleConflict = true;
     await user.click(screen.getByTestId('btn-distill-save-draft'));
     await waitFor(() => {
       expect(screen.getByTestId('btn-reload-latest-revision')).toBeInTheDocument();
@@ -393,15 +397,15 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       '# local unsaved map edit',
     );
 
-    // Resolve conflict + pending item on Evidence tab and save evidence-only rev 2
-    await user.click(screen.getByTestId('btn-reload-latest-revision'));
+    // Reload the current revision before saving the inline conflict and pending item decisions.
+    fireEvent.click(screen.getByTestId('btn-reload-latest-revision'));
     await screen.findByTestId('input-conflict-rationale-cnf_refund');
     expect((openSource('mappings/air_order.mapping.yaml') as HTMLTextAreaElement).value).toContain('# local unsaved map edit');
     fireEvent.change(screen.getByTestId('input-conflict-rationale-cnf_refund'),{target:{value:'采纳财务月报全税费扣减口径'}});
     await user.selectOptions(screen.getByTestId('select-conflict-status-cnf_refund'), 'resolved');
     await user.selectOptions(screen.getByTestId('select-pending-status-pnd_sql_check'), 'RESOLVED');
     fireEvent.change(screen.getByTestId('input-pending-note-pnd_sql_check'),{target:{value:'SQL 已核验'}});
-    await user.click(screen.getByText('更多依据'));
+    fireEvent.click(screen.getByText('更多依据'));
     fireEvent.change(screen.getByTestId('input-evidence-rationale'),{target:{value:'已与财务与数仓负责人双签确认'}});
     await user.click(screen.getByText('保存裁决草稿'));
 
@@ -409,35 +413,48 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 2');
     });
 
-    // Check Impact tab shows reverse dependency
-    await user.click(screen.getByText('影响范围与下游依赖'));
+    fireEvent.click(screen.getByText('影响范围与下游依赖'));
     expect(screen.getByTestId('review-tab-panel-impact')).toHaveTextContent('semantic_models/refund.semantic_model.yaml');
+    expect(screen.getByTestId('btn-distill-approve')).toBeEnabled();
+  });
 
-    // Back to Overview and inspect rev 1 read-only historical view
-    await user.click(screen.getByText('修订与审批记录'));
-    await user.click(screen.getByTestId('btn-inspect-rev-1'));
+  it('历史修订只读，返回当前版逐文件核对后批准，返回队列恢复焦点和筛选', async () => {
+    const { user } = await openReview(2);
+    fireEvent.click(screen.getByText('修订与审批记录'));
+    fireEvent.click(screen.getByTestId('btn-inspect-rev-1'));
     await waitFor(() => {
       expect(screen.getByTestId('historical-revision-banner')).toBeInTheDocument();
     });
     expect(screen.queryByTestId('btn-distill-approve')).not.toBeInTheDocument();
 
     // Return to rev 2 and approve cleanly
-    await user.click(screen.getByText('修订与审批记录'));await user.click(screen.getByTestId('btn-inspect-rev-2'));
+    fireEvent.click(screen.getByText('修订与审批记录'));
+    fireEvent.click(screen.getByTestId('btn-inspect-rev-2'));
     await waitFor(() => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-distill-approve'));
     const checks=screen.getAllByLabelText(/^已核对 /);
     expect(checks).toHaveLength(3);
-    for(const check of checks) await user.click(check);
-    await user.click(screen.getByTestId('btn-inline-confirm-approve'));
+    const confirm = screen.getByTestId('btn-inline-confirm-approve');
+    for (const check of checks) {
+      expect(confirm).toBeDisabled();
+      expect(check).toBeEnabled();
+      fireEvent.click(check);
+      expect(check).toBeChecked();
+    }
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await user.click(confirm);
     await waitFor(() => {
       expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
     });
 
     // Mobile back button resets detail drawer while preserving queue filter
-    await user.click(screen.getByRole('button', {name:'返回审校列表'}));
-    await user.click(screen.getByRole('tab',{name:/全部提案/}));await user.click(screen.getByRole('button',{name:'筛选'}));
+    const back = screen.getByTestId('btn-mobile-back-to-list');
+    expect(back).toHaveAccessibleName('返回审校列表');
+    await user.click(back);
+    fireEvent.click(screen.getByRole('tab', { name: /全部提案/ }));
+    fireEvent.click(screen.getByText('筛选'));
     await user.selectOptions(screen.getByLabelText('提案状态'), 'pending_review');
     await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     await waitFor(() => {
@@ -450,12 +467,19 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     expect(
       (screen.getByLabelText('提案状态') as HTMLSelectElement).value,
     ).toBe('pending_review');
+  });
 
-    // Switching project clears previous project detail cleanly without cross-project detail fetch
+  it('在提案详情打开时切项目，清空旧详情且不向新项目请求旧提案', async () => {
+    const { overview, rerender, fetchMock } = await openReview(1);
+    expect(overview).toBeVisible();
+    expect(overview).toHaveTextContent('跨层净售票额多文件修订');
+    expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 1');
     rerender(<DistillationReviewPanel project={KNOWLEDGE_PROJECT} subView="all" />);
-    await waitFor(() => {
-      expect(screen.queryByText('prop_air_multi')).not.toBeInTheDocument();
-    });
+    await screen.findByText('暂无待审提案');
+    expect(screen.queryByRole('region', { name: '提案概览' })).toBeNull();
+    expect(screen.queryByTestId('detail-current-revision')).toBeNull();
+    expect(screen.queryByText('跨层净售票额多文件修订')).toBeNull();
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/v1/distillation/proj_kb/items?'))).toBe(true);
     const calledCrossProjectDetail = fetchMock.mock.calls.some(([input]) =>
       String(input).includes('/api/v1/distillation/proj_kb/items/prop_air_multi'),
     );

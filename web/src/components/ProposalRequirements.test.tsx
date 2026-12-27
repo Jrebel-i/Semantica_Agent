@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { ConflictRecord, PendingItemRecord } from './DistillationReviewTabs';
+import type { ConflictRecord, PendingItemRecord } from '../lib/reviewGates';
 import { ProposalRequirements } from './ProposalRequirements';
 
 afterEach(cleanup);
