@@ -14,6 +14,88 @@ const link = 'text-left font-medium text-[var(--accent)] hover:underline';
 const code =
   'max-h-[60vh] overflow-auto rounded-[10px] border border-[var(--line)] bg-[var(--rail)] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[var(--ink)]';
 export const filename = (path: string) => path.split('/').at(-1);
+type Doc=Record<string,unknown>;
+function mappingFields(doc:Doc, binding:Doc, ontologies:Doc[]) {
+  const fields=binding.fields;
+  if(!Array.isArray(fields) || !fields.length || typeof binding.concept_ref!=='string') return;
+  const bindings=records(object(records(doc.nonportable_extensions)[0]?.data).bindings);
+  const same=(value:unknown)=>JSON.stringify(value)===JSON.stringify(fields);
+  const siblings=bindings.filter(b=>b.concept_ref===binding.concept_ref);
+  if(siblings.filter(b=>same(b.fields)).length!==1) return;
+  const ontology=object(doc.ontology_ref).name;
+  const frozen=ontologies.filter(o=>o.name===ontology);
+  const definitions=frozen.flatMap(o=>records(o.ontology))
+    .filter(c=>object(object(c.annotations).semantica).ref===binding.concept_ref);
+  if(frozen.length && (definitions.length!==1 || typeof definitions[0].concept!=='string')) return;
+  const concept=definitions[0]?.concept ?? (typeof binding.concept==='string' ? binding.concept : undefined);
+  // Never guess concept name from snake_case ref: without an ontology file in the revision,
+  // require global uniqueness of the ordered fields tuple across the entire mapping file.
+  if(!concept && bindings.filter(b=>same(b.fields)).length!==1) return;
+  const relPath=Array.isArray(binding.relationship_path) && binding.relationship_path.length ? binding.relationship_path : null;
+  const matches=records(doc.concept_mappings).filter(cm=>typeof cm.concept==='string' && (!concept || cm.concept===concept))
+    .flatMap(cm=>records(cm.object_mappings)).filter(obj=>{
+      const refs=records(obj.referent_mappings);
+      if(relPath && refs.length && JSON.stringify(refs.map(r=>r.relationship))!==JSON.stringify(relPath)) return false;
+      return true;
+    }).map(obj=>{
+      const refs=records(obj.referent_mappings);
+      return refs.length ? refs : [obj];
+    });
+  const targets=matches.filter(entries=>same(entries.map(e=>e.expression)));
+  if(targets.length!==1) return;
+  return {owner:binding,key:'fields',apply:(value:unknown)=>{
+    if(!Array.isArray(value) || value.length!==fields.length || new Set(value).size!==value.length ||
+      !value.every(v=>typeof v==='string' && /^[^.]+\.[^.]+$/.test(v) && v.split('.')[0]===value[0].split('.')[0])) return false;
+    const peerCollision=siblings.some(b=>b!==binding && JSON.stringify(b.fields)===JSON.stringify(value));
+    if(peerCollision) return false;
+    if(!concept && bindings.some(b=>b!==binding && JSON.stringify(b.fields)===JSON.stringify(value))) return false;
+    targets[0].forEach((entry,i)=>{entry.expression=value[i];});
+    binding.fields=value;
+    if(value.length>1 || (Array.isArray(binding.composite_keys) && binding.composite_keys.length))
+      binding.composite_keys=value.map(v=>v.split('.')[1]);
+    return true;
+  }};
+}
+
+// Look up the entity inside a private copy of the frozen file. Never fall back to the first entry.
+export function locateSemanticField(doc: Doc, ref: string, field: string, ontologies:Doc[]=[]):
+  {owner:Doc;key:string;apply?:(value:unknown)=>boolean} | undefined {
+  if (!ref || !field || ['__proto__','constructor','prototype','annotations','nonportable_extensions'].includes(field)) return;
+  const ontology=object(doc.ontology_ref).name;
+  const model=object(doc.semantic_model_ref).name;
+  if(ontology && model && ref===`mapping:${ontology}.${model}` && ['name','ontology_ref','semantic_model_ref'].includes(field) && Object.hasOwn(doc,field))
+    return {owner:doc,key:field};
+  const entries = sections(doc).flatMap(group => group.rows.map(row => {
+    const name = row.value.name;
+    const inferred = group.label === '数据集' ? `dataset:${doc.name}.${name}` :
+      group.label === '字段' ? `field:${doc.name}.${row.owner}.${name}` : '';
+    return { ...row, ref: row.ref || inferred };
+  })).filter(row => row.ref === ref);
+  if (entries.length !== 1) return;
+  const entry = entries[0].value;
+  if(field==='fields' && ref.startsWith('binding:')) return mappingFields(doc,entry,ontologies);
+  const candidates = [entry, object(object(entry.annotations).semantica),
+    ...records(entry.nonportable_extensions).filter(ext => ext.vendor_name === 'SEMANTICA').map(ext => object(ext.data))];
+  if (field === 'column' && ref.startsWith('field:') && typeof object(entry.expression).sql === 'string')
+    return { owner: object(entry.expression), key: 'sql' };
+  if (field === 'nonportable_dialects' && ref.startsWith('field:') && Object.hasOwn(object(entry.expression),field))
+    return {owner:object(entry.expression),key:field};
+  if (field === 'join_keys' && ref.startsWith('join:') && Array.isArray(entry.from_columns) && Array.isArray(entry.to_columns)) {
+    const from=entry.from_columns;
+    const to=entry.to_columns;
+    if (from.length!==to.length) return;
+    return {owner:{join_keys:from.map((source,i)=>({from:source,to:to[i]}))} as Record<string,unknown>,key:field,
+      apply:(value:unknown)=>{
+        if(!Array.isArray(value) || !value.length || !value.every(pair=>typeof pair?.from==='string' && typeof pair?.to==='string')) return false;
+        entry.from_columns=value.map(pair=>pair.from);
+        entry.to_columns=value.map(pair=>pair.to);
+        return true;
+      }};
+  }
+  const owners = candidates.filter(value => Object.hasOwn(value, field));
+  if (owners.length === 1) return { owner: owners[0], key: field };
+}
+
 export function title(file: ZoneCFileDetail) {
   const doc = file.structured_doc;
   return String(doc?.display_name || doc?.name || filename(file.file_path));

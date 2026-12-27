@@ -1,4 +1,4 @@
-import {render,screen,within,waitFor} from '@testing-library/react';
+import {fireEvent,render,screen,within,waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import type {components} from '../api/schema.generated';
@@ -17,7 +17,17 @@ function reply(data:unknown,status=200){
   return new Response(JSON.stringify({code:status===200?'OK':'ERROR',data,message:'test',request_id:'r'}),{status});
 }
 async function start(handler:(path:string,body:unknown)=>Response|Promise<Response>,channel='review',props={}){
-  vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>handler(path.startsWith(root)?path.slice(root.length):path,init?.body?JSON.parse(String(init.body)):null)));
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>{
+    if(path.startsWith(root+'inbox')) return reply(null,404);
+    const body=init?.body?JSON.parse(String(init.body)):null;
+    if(path===root+'batch-decision/preview'){
+      const rows=(body as components['schemas']['BatchRequest']).items.map(item=>({proposal_id:item.proposal_id,
+        revision:item.expected_revision,manifest_sha256:item.expected_manifest_sha256,evidence_sha256:item.expected_evidence_sha256}));
+      return reply({preview_digest:'signature',expires_at:Math.ceil(Date.now()/1000)+300,mergeable_groups:body.delivery_mode==='none'?[]:[{members:rows}],
+        reject_items:body.delivery_mode==='none'?rows:[],standalone_evidence_only:[],requires_disclosure:[],blocked_items:[],conflict_items:[]});
+    }
+    return handler(path.startsWith(root)?path.slice(root.length):path,body);
+  }));
   const view=(subView:string)=><DistillationReviewPanel project={project} subView={subView} canRetryFeedback {...props}/>;
   const app=render(view(channel));
   const user=userEvent.setup();
@@ -26,6 +36,15 @@ async function start(handler:(path:string,body:unknown)=>Response|Promise<Respon
     await user.click(first);
   }
   return {user,visit:(subView:string)=>app.rerender(view(subView))};
+}
+async function checkFiles(user:ReturnType<typeof userEvent.setup>){
+  const approve=await screen.findByTestId('btn-distill-approve');
+  await user.click(approve.hasAttribute('disabled')?screen.getByText('逐文件核对'):approve);
+  for(const check of within(screen.getByRole('dialog')).getAllByRole('checkbox')) await user.click(check);
+}
+async function joinBatch(user:ReturnType<typeof userEvent.setup>){
+  await checkFiles(user);
+  await user.click(screen.getByText('加入批量预览'));
 }
 afterEach(()=>{vi.unstubAllGlobals();});
 
@@ -66,7 +85,7 @@ it('只变更证据时沿用原提交，排队不等于已生效',async()=>{
 it('手工修订有阻塞时禁止批准，单条和批量驳回都需要理由',async()=>{
   const row={...proposal('manual'),blocking_count:1};
   const {user}=await start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
-  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
   expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
   expect(screen.getByText('批量驳回')).toBeDisabled();
@@ -103,23 +122,23 @@ it('batch approves reviewed snapshots across pages, retaining the conflicting re
     }
     return reply(proposal(path.slice(6)));
   });
-  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   await user.click(screen.getByRole('button',{name:'返回审校列表'}));
   await user.click(screen.getByText('下一页'));
   await user.click(await screen.findByTestId('distill-item-b'));
   await user.type(await screen.findByTestId('distill-review-comment'),'已核对字段');
-  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   await user.click(screen.getByText('批量批准'));
   const dialog=within(screen.getByRole('dialog'));
   expect(dialog.getByText('name: a1')).toBeVisible();
   expect(dialog.getByText('name: b1')).toBeVisible();
   expect(writes).toEqual([]);
-  await user.click(dialog.getByText('确认批准 2 项'));
+  await user.click(dialog.getByText('确认批准并移交 2 项'));
   expect(await screen.findByText(/REVISION_CONFLICT/)).toBeVisible();
   expect(screen.getByTestId('distill-review-comment')).toHaveValue('已核对字段');
   expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
   expect(screen.getByText('批量批准')).toBeDisabled();
-  expect(writes).toEqual([{protocol_version:1,items:['a','b'].map(id=>({proposal_id:id,action:'approve',expected_revision:1,
+  expect(writes).toEqual([{protocol_version:2,delivery_mode:'approve_handoff',preview_digest:'signature',idempotency_key:expect.any(String),items:['a','b'].map(id=>({proposal_id:id,action:'approve',expected_revision:1,
     expected_manifest_sha256:id+'manifest1',expected_evidence_sha256:id+'anchors1',comment:id==='a'?'':'已核对字段'}))}]);
 });
 it('restores unsaved edits and filters across channel changes and blocks stale approval',async()=>{
@@ -135,7 +154,7 @@ it('restores unsaved edits and filters across channel changes and blocks stale a
   await user.click(screen.getByRole('button',{name:'筛选'}));
   await user.selectOptions(screen.getByLabelText('提案层级'),'ontology');
   await user.type(screen.getByLabelText('提案关键词'),'订单{Enter}');
-  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   await user.click(screen.getByTestId('tab-review-files'));
   await user.type(screen.getByTestId('textarea-distill-yaml'),' changed');
   expect(screen.queryByText('批量批准')).toBeNull();
@@ -251,7 +270,7 @@ it.each(['review-head','merged-head'])('clears failed delivery on refresh after 
 it('opens a gap under the question and keeps the same draft through wide and compact views',async()=>{
   const gap={channel:'gaps',item_id:'g1',proposal_id:'a',question:'如何计算订单',status:'RESOLVED',trigger_count:2,elapsed_ms:0};
   const {user,visit}=await start(path=>{
-    if(path==='items/a') return reply(proposal('a','gaps'));
+    if(path==='items/a') return reply({...proposal('a','correction'),revision_sources:[{source_channel:'gaps',source_id:'g1'}]});
     if(path==='gaps/items/g1') return reply(gap);
     return reply({items:[gap],total:1});
   },'gaps');
@@ -265,6 +284,12 @@ it('opens a gap under the question and keeps the same draft through wide and com
   expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 amended');
   await user.click(screen.getByText('返回问题详情'));
   expect(screen.getByText('宽屏编辑')).toHaveFocus();
+  await user.click(screen.getByText('收起候选定义与修订'));
+  expect(screen.getByTestId('textarea-distill-yaml')).not.toBeVisible();
+  fireEvent.keyDown(document,{key:'s',ctrlKey:true});
+  expect(vi.mocked(fetch).mock.calls.filter(([,init])=>init?.method==='PATCH')).toHaveLength(0);
+  await user.click(screen.getByText('查看候选定义与修订'));
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 amended');
   visit('all');
   visit('gaps');
   await screen.findByRole('button',{name:/如何计算订单/});
@@ -296,7 +321,7 @@ it('limits automated alignment approval and scans to assets managers',async()=>{
   expect(await screen.findByTestId('btn-distill-approve')).toBeDisabled();
   expect(screen.queryByText('扫描对齐目标')).toBeNull();
   expect(paths.some(p=>p.startsWith('alignment'))).toBe(false);
-  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   expect(screen.getByText('批量批准')).toBeDisabled();
 });
 it('keeps local YAML and feedback when regeneration fails and disables acceptance while dirty',async()=>{
@@ -321,7 +346,8 @@ it('returns focus to the same row and ignores a late decision for a previous pro
     if(path.endsWith('decide')) return wait;
     return reply(proposal(path.slice(6)));
   });
-  await user.click(await screen.findByTestId('btn-distill-approve'));
+  await checkFiles(user);
+  await user.click(screen.getByText('仅批准，等待提交'));
   expect(screen.getByRole('button',{name:'返回审校列表'})).toBeDisabled();
   visit('conversation');
   visit('review');
@@ -350,12 +376,12 @@ it('prevents approval when a required check is unresolved but allows a reasoned 
     return reply(item);
   });
   await user.type(await screen.findByTestId('distill-review-comment'),'待核对');
-  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   expect(screen.getByText('批量批准')).toBeDisabled();
   await user.click(screen.getByText('批量驳回'));
-  await user.click(screen.getByText('确认驳回 1 项'));
+  await user.click(screen.getByText('确认仅驳回，不交付 1 项'));
   expect(await screen.findByText(/本批成功 1 项/)).toBeVisible();
-  expect(writes).toEqual([{protocol_version:1,items:[expect.objectContaining({action:'reject',proposal_id:'a',comment:'待核对'})]}]);
+  expect(writes).toEqual([{protocol_version:2,delivery_mode:'none',preview_digest:'signature',idempotency_key:expect.any(String),items:[expect.objectContaining({action:'reject',proposal_id:'a',comment:'待核对'})]}]);
 });
 it('approves eligible rows without sending or clearing blocked selections',async()=>{
   const writes:unknown[]=[];
@@ -368,21 +394,21 @@ it('approves eligible rows without sending or clearing blocked selections',async
     }
     return reply(rows.find(row=>path==='items/'+row.proposal_id));
   });
-  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   await user.click(screen.getByRole('button',{name:'返回审校列表'}));
   await user.click(screen.getByTestId('distill-item-b'));
   await screen.findByRole('heading',{name:'定义 b'});
-  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   expect(screen.getByText('批量批准')).toBeEnabled();
   await user.click(screen.getByText('批量批准'));
   const modal=within(screen.getByRole('dialog'));
   expect(modal.getByText(/跳过 1 项/)).toBeVisible();
   expect(modal.queryByText('name: b1')).toBeNull();
-  await user.click(modal.getByText('确认批准 1 项'));
+  await user.click(modal.getByText('确认批准并移交 1 项'));
   expect(await screen.findByText(/本批成功 1 项，待核对 1 项/)).toBeVisible();
   expect(screen.getByText(/b · 存在未决事项/)).toBeVisible();
   expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
-  expect(writes).toEqual([{protocol_version:1,items:[expect.objectContaining({proposal_id:'a'})]}]);
+  expect(writes).toEqual([{protocol_version:2,delivery_mode:'approve_handoff',preview_digest:'signature',idempotency_key:expect.any(String),items:[expect.objectContaining({proposal_id:'a'})]}]);
 });
 it('saves edited YAML and evidence together when saving from evidence',async()=>{
   const writes:unknown[]=[];
@@ -408,7 +434,7 @@ it('saves edited YAML and evidence together when saving from evidence',async()=>
 it('requires a nonblank alignment reason for individual and batch rejection',async()=>{
   const item=proposal('a','b_zone_alignment');
   const {user}=await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
-  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   const comment=screen.getByTestId('distill-review-comment');
   await user.type(comment,'   ');
   expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
@@ -475,7 +501,7 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
 it('跨篇依据未完成时，单条和批量批准均不可用',async()=>{
   const item={...proposal('a','migration'),synthesis_blocked:true};
   const {user}=await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
-  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await joinBatch(user);
   expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
   expect(screen.getByText('批量批准')).toBeDisabled();
 });

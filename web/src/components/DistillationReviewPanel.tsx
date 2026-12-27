@@ -1,3 +1,9 @@
+import { EvolutionInboxQueue, rowKey, type QueueFilter } from './EvolutionInboxQueue';
+import { ClaimGroupsBar } from './ClaimGroupsBar';
+import { LayeredCandidateReader, fileKey, requiresFileReview, filesConfirmed } from './LayeredCandidateReader';
+import { DeliveryV2Badge } from './DeliveryV2Badge';
+import { TargetedFieldEditor, targetedFiles, type FieldDraft } from './TargetedFieldEditor';
+import { BatchPreviewDrawer } from './BatchPreviewDrawer';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
@@ -6,9 +12,9 @@ import { useUnsavedChanges } from './UnsavedChanges';
 import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
 import {AlignmentReview} from './AlignmentReview';
 import {ReviewRegenerate} from './ReviewRegenerate';
-import {ReviewWorkspace,ReviewChoice,missingApprovalPermission,useReview,field,type Draft} from './ReviewBatch';
+import {ReviewWorkspace,ReviewChoice,emptySide,disclosureReady,missingApprovalPermission,useReview,field,type Draft} from './ReviewBatch';
 import {FeedbackPanel} from './FeedbackPanel';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -27,6 +33,7 @@ import {
   createDistillationProposal,
   decideDistillationItem,
   getDistillationItem,
+  getEvolutionInbox, reconcileCommitGroup, type InboxPage, type InboxRow, type ResolutionOp,
   getDistillationRevision,
   listDistillationItems,
   patchDistillationDraft,
@@ -91,9 +98,9 @@ function defaultSourceForSubView(subView: string | null): string {
 }
 
 export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
-  return <ReviewWorkspace key={[props.project.project_id,props.project.status,props.canRetryFeedback,props.canAlign].join(':')}
-    canAlign={!!props.canAlign} projectId={props.project.project_id} onUnauthorized={props.onUnauthorized}>
-    <Channel key={props.subView} {...props}/>
+  return <ReviewWorkspace key={[props.project.project_id,props.project.status,props.project.type,props.canRetryFeedback,props.canAlign,props.canReadBuilds].join(':')}
+    canReadBuilds={!!props.canReadBuilds} canAlign={!!props.canAlign} projectId={props.project.project_id} onUnauthorized={props.onUnauthorized}>
+    <Channel key={`${props.subView}:${window.location.search}`} {...props}/>
   </ReviewWorkspace>;
 }
 
@@ -115,6 +122,7 @@ function Channel(props:DistillationReviewPanelProps){
 
 function ProposalReviewPanel({
   fixedId,
+  canReadBuilds,
   canRetryFeedback,
   platformAdmin,
   canAlign,
@@ -123,17 +131,32 @@ function ProposalReviewPanel({
   subView,
   onUnauthorized,
 }: DistillationReviewPanelProps & { fixedId?: string; onDenied?: () => void }) {
-  const {refreshed,selected,choose,drafts,queues,deny}=useReview();
+  const {refreshed,selected,choose,drafts,queues,inboxFilters,deny,sideDrafts,saveSide}=useReview();
+  const panel=useRef<HTMLElement>(null);
+  const rowButtons=useRef(new Map<string,HTMLButtonElement>());
   const key=subView || 'all';
-  const cached=queues.get(key);
+  const deepId = key==='all' && window.location.pathname==='/p/'+encodeURIComponent(project.project_id)+'/distillation/all'
+    ? new URLSearchParams(window.location.search).get('proposal') : null;
+  const cached=deepId ? undefined : queues.get(key);
+  const [history,setHistory]=useState(false);
+  const [inbox,setInbox]=useState<InboxPage>();
+  const [inboxFilter,setInboxFilter]=useState<QueueFilter>(()=>deepId ? {} : inboxFilters.get(key) ?? {});
+  const [expired,setExpired]=useState(false);
+  const [focus,setFocus]=useState(false);
+  const [currentRow,setCurrentRow]=useState<InboxRow>();
+  const [target,setTarget]=useState<FieldDraft>();
+  const [reader,setReader]=useState(false);
+  const [publishing,setPublishing]=useState<string[] | false>(false);
+  const inboxAvailable=useRef(false);
+  const legacy=useRef(false);
+  const snapshot=useRef<string | undefined>(undefined);
   const restoredId = useRef(cached?.id);
   const [older,setOlder]=useState<Draft|null>(null);
   const selectedRef=useRef(selected);
   selectedRef.current=selected;
   const [page,setPage]=useState(cached?.page ?? 1);
   const [total,setTotal]=useState(0);
-  const initialSearch=cached?.search ?? (subView==='all' && window.location.pathname==='/p/'+encodeURIComponent(project.project_id)+'/distillation/all'
-    ? new URLSearchParams(window.location.search).get('proposal') ?? '' : '');
+  const initialSearch=cached?.search ?? '';
   const [keyword,setKeyword]=useState(initialSearch);
   const [search,setSearch]=useState(initialSearch);
   const [layer,setLayer]=useState(cached?.layer ?? '');
@@ -146,7 +169,7 @@ function ProposalReviewPanel({
   const [listError, setListError] = useState<ErrorBannerState | null>(null);
 
   const [selection, setSelection] = useState<{ projectId: string; proposalId: string } | null>(
-    null,
+    deepId ? {projectId:project.project_id,proposalId:deepId} : null,
   );
   const selectedId = fixedId ?? (selection?.projectId === project.project_id ? selection.proposalId : null);
   const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(false);
@@ -158,7 +181,7 @@ function ProposalReviewPanel({
   },[mobileShowDetail]);
   useEffect(()=>{
     if(!mobileShowDetail && returning.current && !listLoading){
-      rowButton.current?.focus();
+      (rowButtons.current.get(returning.current) ?? rowButton.current)?.focus();
       returning.current = null;
     }
   },[mobileShowDetail, selectedId, listLoading]);
@@ -215,10 +238,16 @@ function ProposalReviewPanel({
     };
   }, []);
 
-  useEffect(() => {
-    patchGuardRef.current.abort();
+  // Invalidate both in-flight reads and writes before a new selection can paint, including A → B → A.
+  useLayoutEffect(() => {
     setSubmitting(false);
-  }, [project.project_id, selectedId]);
+    const patch=patchGuardRef.current;
+    return ()=>patch.abort();
+  }, [project.project_id, selectedId, detail?.current_revision]);
+  useLayoutEffect(()=>{
+    const read=detailGuardRef.current;
+    return ()=>read.abort();
+  },[project.project_id,selectedId]);
 
   const denyReview = useCallback((result: ApiResult<unknown>) => {
     patchGuardRef.current.abort();
@@ -252,6 +281,9 @@ function ProposalReviewPanel({
   }, [onUnauthorized, onDenied,drafts,deny]);
 
   const syncDraftBuffers = useCallback((loaded: DistillationProposalDetail) => {
+    setTarget(undefined);
+    setReader(false);
+    setPublishing(false);
     setOlder(null);
     setTopicBindings([]);
     setDisclosed(false);
@@ -287,6 +319,38 @@ function ProposalReviewPanel({
       const activeQuery = queryRef.current;
       setListLoading(true);
       setListError(null);
+      if (!legacy.current && !history) {
+        const {preset, ...filters}=inboxFilter;
+        const result=await getEvolutionInbox(project.project_id,{
+          ...filters, page_size:20, page:snapshot.current ? filters.page ?? 1 : 1, snapshot_id:snapshot.current,
+        },signal);
+        if(signal.aborted || !queueGuardRef.current.isCurrent(generation)) return;
+        if([401,403].includes(result.httpStatus)) return denyReview(result);
+        if(result.httpStatus===409){
+          setExpired(true);setListLoading(false);
+          if(!snapshot.current) setListError(toErrorState(result));
+          return;
+        }
+        if(result.ok && typeof result.data?.snapshot_id==='string' && result.data.snapshot_id.trim() && Array.isArray(result.data.items)){
+          const data=result.data;
+          inboxAvailable.current=true;
+          snapshot.current=data.snapshot_id;
+          const rows=[...new Map(data.items.filter(row=>row.case_id || row.proposal_id).map(row=>[rowKey(row),row])).values()];
+          setInbox({...data,items:rows});
+          setExpired(false);
+          setListLoading(false);
+          inboxFilters.set(key,{...inboxFilter,page:1});
+          const prior=restoredId.current;
+          restoredId.current=undefined;
+          if(prior && rows.some(row=>row.proposal_id===prior)) setSelection(current=>current ?? {projectId:project.project_id,proposalId:prior});
+          setCurrentRow(current=>current && (rows.find(row=>rowKey(row)===rowKey(current) && row.proposal_id===current.proposal_id) ?? current));
+          return;
+        }
+        if(inboxAvailable.current || result.ok || ![404,405,501].includes(result.httpStatus)){
+          setListError(result.ok?{kind:'error',message:'事项列表缺少有效快照，请重试。'}:toErrorState(result));setListLoading(false);return;
+        }
+        legacy.current=true;
+      }
       const res = await listDistillationItems(
         project.project_id,
         {
@@ -321,13 +385,14 @@ function ProposalReviewPanel({
       const prior = restoredId.current;
       restoredId.current = undefined;
       setSelection(current => {
+        if(current?.proposalId===deepId) return current;
         const id = current?.proposalId ?? prior;
         return id && nextItems.some(item => item.proposal_id === id)
           ? { projectId: project.project_id, proposalId: id }
           : null;
       });
     },
-    [denyReview, fixedId, project.project_id, sourceFilter, statusFilter, layer,page,search],
+    [denyReview, fixedId, project.project_id, sourceFilter, statusFilter, layer,page,search,inboxFilter,deepId,key,inboxFilters,history],
   );
 
   const loadDetail = useCallback(
@@ -349,14 +414,19 @@ function ProposalReviewPanel({
         setActionError(toErrorState(res));
         return;
       }
+      const channel=subView==='alignment'?'b_zone_alignment':subView;
       if (res.data.proposal_id !== proposalId || res.data.project_id !== project.project_id ||
-          (fixedId && res.data.source !== (subView==='alignment'?'b_zone_alignment':subView))) {
+          (fixedId && res.data.source !== channel && !res.data.revision_sources?.some(s=>s.source_channel===channel))) {
         setDetail(null);
         setActionError(toErrorState({...res, code:'PROPOSAL_MISMATCH', message:'关联提案与当前来源不符'}));
         return;
       }
       setDetail(res.data);
       syncDraftBuffers(res.data);
+      const reviewed=selectedRef.current.get(proposalId);
+      if(reviewed?.disclosed && disclosureReady(res.data,true) && reviewed.detail.current_revision===res.data.current_revision &&
+        reviewed.detail.manifest_sha256===res.data.manifest_sha256 && reviewed.detail.evidence_sha256===res.data.evidence_sha256 &&
+        filesConfirmed(res.data,reviewed.confirmed) && JSON.stringify(reviewed.detail.impact_summary?.topic_evidence)===JSON.stringify(res.data.impact_summary?.topic_evidence)) setDisclosed(true);
       const cache=drafts.get(proposalId);
       setReviewComment(cache?.reviewComment ?? selectedRef.current.get(proposalId)?.comment ?? '');
       if(!cache) return;
@@ -366,6 +436,7 @@ function ProposalReviewPanel({
         setOlder(cache);
         return;
       }
+      setTarget(cache.target);
       setEditMode(cache.editMode);
       setEditedYamls(cache.editedYamls);
       setFormBuffers(cache.formBuffers);
@@ -379,11 +450,18 @@ function ProposalReviewPanel({
     [denyReview, fixedId, project.project_id, subView, syncDraftBuffers],
   );
 
+  function refreshQueue() {
+    snapshot.current=undefined;
+    if(inbox && inboxFilter.page!==1) setInboxFilter({...inboxFilter,page:1});
+    else void loadQueue();
+  }
+  useEffect(()=>{snapshot.current=undefined;},[refreshed]);
   useEffect(() => {
     void loadQueue();
   }, [loadQueue,refreshed]);
 
   useEffect(() => {
+    setReader(false);setPublishing(false);
     if (selectedId) {
       setActiveTab('overview');
       void loadDetail(selectedId);
@@ -430,11 +508,17 @@ function ProposalReviewPanel({
   function acceptRevision(
     signal: AbortSignal,
     res: ApiResult<DistillationProposalDetail>,
-    conflict?: 'draft' | 'decision',
+    conflict?: 'draft' | 'decision' | 'create',
   ): res is ApiResult<DistillationProposalDetail> & { data: DistillationProposalDetail } {
     if (signal.aborted) return false;
     setSubmitting(false);
-    if (res.ok && res.data) return true;
+    if (res.ok && res.data) {
+      const row=res.data;
+      if(row.project_id===project.project_id && (conflict==='create' || (detail && row.proposal_id===selectedId &&
+        row.current_revision===detail.current_revision+(conflict==='decision'?0:1)))) return true;
+      setActionError({kind:'error',code:'REVISION_CONFLICT',message:'返回的项目、提案或修订与预期不符。',requestId:null});
+      return false;
+    }
     if (res.httpStatus === 401 || res.httpStatus === 403) {
       denyReview(res);
     } else {
@@ -448,7 +532,7 @@ function ProposalReviewPanel({
   }
 
   const submitPatchDraft = async (includeFileEdits: boolean, joint?:BatchChange[], digest?:string) => {
-    if (!detail || !canAlign && (detail.impact_summary?.evidence_only || topicBindings.length || joint ||
+    if (!detail || target || sideDirty || !canAlign && (detail.impact_summary?.evidence_only || topicBindings.length || joint ||
       (includeFileEdits && detail.source==='manual'))) return;
     beginReviewAction();
     setConflictStale(false);
@@ -501,13 +585,13 @@ function ProposalReviewPanel({
     setDetail(res.data);
     syncDraftBuffers(res.data);
     setActionNotice(`已保存 rev ${res.data.current_revision}（未执行任何 Git 写入）。`);
-    await loadQueue();
+    refreshQueue();
   };
 
-  const handleDecide = async (action: 'approve' | 'reject') => {
-    if (!detail || (action==='reject' && !reviewComment.trim())) return;
+  const handleDecide = async (action: 'approve' | 'reject', confirmed?:string[]) => {
+    if (!detail || sideDirty || (action==='reject' && !reviewComment.trim())) return;
     if (action === 'approve') {
-      if (missingApprovalPermission(detail,!!canAlign)) return;
+      if (approvalBlocked || !filesConfirmed(detail,confirmed)) return;
       const gate = detectBlockingGate(detail);
       if (gate.blocked) {
         setActionError({
@@ -541,11 +625,11 @@ function ProposalReviewPanel({
           : `已批准修订 ${res.data.current_revision}，待提交至 Git。`
         : `已在 rev ${res.data.current_revision} 记录驳回并保留全部证据与差异。`,
     );
-    await loadQueue();
+    refreshQueue();
   };
 
   const handleCommit = async (action: 'commit' | 'reconcile') => {
-    if (!detail) return;
+    if (!detail || detail.delivery?.group_id) return;
     beginReviewAction();
     const { signal } = patchGuardRef.current.next();
     const revision = { proposal_id: detail.proposal_id, revision: detail.current_revision };
@@ -568,7 +652,8 @@ function ProposalReviewPanel({
     const latest = await getDistillationItem(project.project_id, detail.proposal_id, signal);
     if (signal.aborted) return;
     if ([401, 403].includes(latest.httpStatus)) return denyReview(latest);
-    if (latest.ok && latest.data) setDetail(latest.data);
+    if (latest.ok && latest.data?.project_id===project.project_id && latest.data.proposal_id===detail.proposal_id &&
+      latest.data.current_revision===detail.current_revision) setDetail(latest.data);
     if (data) {
       const sha = data.commit_sha ?? '';
       setActionNotice(action === 'reconcile'
@@ -577,7 +662,7 @@ function ProposalReviewPanel({
           ? `命中幂等提交记录：Git commit ${sha}`
           : `已原子提交至 Git (${sha})。${data.build_job_id ? '已登记构建任务 ' + data.build_job_id : '构建状态待核对。'}`);
     }
-    if (data || action === 'commit') await loadQueue();
+    if (data || action === 'commit') refreshQueue();
   };
 
   const handleReopen = async () => {
@@ -598,7 +683,7 @@ function ProposalReviewPanel({
     syncDraftBuffers(res.data);
     setReviewComment('');
     setActionNotice(`已重开为 rev ${res.data.current_revision}（保留历史审校结论）。`);
-    await loadQueue();
+    refreshQueue();
   };
 
   const handleCreateProposal = async () => {
@@ -636,7 +721,8 @@ function ProposalReviewPanel({
       field_pairs: fieldPairs,
       decision_rationale: '',
     },signal);
-    if (!acceptRevision(signal, res)) return;
+    if (!acceptRevision(signal, res,'create')) return;
+    setCurrentRow(undefined);
     setCreateOpen(false);
     setNewTitle('');
     setPendingMetric({ref:'',display_name:'',business_formula:'',pending_reason:'',dependencies:'',evidence:''});
@@ -647,7 +733,7 @@ function ProposalReviewPanel({
     setMobileShowDetail(true);
     setActiveTab('overview');
     setActionNotice(`已登记审校提案 ${res.data.proposal_id}。`);
-    await loadQueue();
+    refreshQueue();
   };
 
   const fileDirty=!!detail && detail.files.some(f=>{
@@ -655,20 +741,20 @@ function ProposalReviewPanel({
     const form=formBuffers[f.file_path];
     return f.yaml_content!==editedYamls[f.file_path] || original.displayName!==form?.displayName || original.description!==form?.description;
   });
-  const dirty=!!detail && (topicBindings.length>0 || !!summaryNote || fileDirty || rationaleDraft!==(detail.decision_rationale ?? '') ||
+  const dirty=!!detail && (!!target || topicBindings.length>0 || !!summaryNote || fileDirty || rationaleDraft!==(detail.decision_rationale ?? '') ||
     JSON.stringify([conflictsDraft,pendingDraft,clarificationDraft])!==JSON.stringify([detail.conflicts ?? [],detail.pending_items ?? [],detail.clarifications ?? {}]));
   useEffect(()=>{
     if(!detail || detail.proposal_id!==selectedId || older) return;
-    if(dirty || reviewComment) drafts.set(detail.proposal_id,{detail,editedYamls,formBuffers,conflictsDraft,pendingDraft,
+    if(dirty || reviewComment) drafts.set(detail.proposal_id,{detail,target,editedYamls,formBuffers,conflictsDraft,pendingDraft,
       rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode,topicBindings});
     else drafts.delete(detail.proposal_id);
-  },[detail,selectedId,older,dirty,drafts,editedYamls,formBuffers,conflictsDraft,pendingDraft,
+  },[detail,selectedId,older,dirty,drafts,target,editedYamls,formBuffers,conflictsDraft,pendingDraft,
     rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode,topicBindings]);
   useUnsavedChanges(dirty || !!reviewComment || [...drafts.keys()].some(id => id !== selectedId));
   const assetsRequired=detail ? missingApprovalPermission(detail,!!canAlign) : '';
-  const scopedDetail = detail?.project_id === project.project_id ? detail : null;
+  const scopedDetail = detail?.project_id === project.project_id && detail.proposal_id===selectedId ? detail : null;
   const scopedInspected =
-    inspectedRevision?.project_id === project.project_id ? inspectedRevision : null;
+    scopedDetail && inspectedRevision?.proposal_id===selectedId && inspectedRevision.project_id === project.project_id ? inspectedRevision : null;
   const activeView = scopedInspected ?? scopedDetail;
   const isHistoricalView = scopedInspected !== null;
   const evidenceOnly = !!activeView?.impact_summary?.evidence_only || (!scopedInspected && scopedDetail?.commit_status==='evidence_only');
@@ -676,6 +762,98 @@ function ProposalReviewPanel({
   const hasTopic = activeView?.files.some(f=>f.layer==='knowledge');
   const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
 
+  const layered=!!scopedDetail && requiresFileReview(scopedDetail);
+  const showSemantics=!!inbox || !!scopedDetail?.semantic_diff_status || !!scopedDetail?.revision_sources?.some(s=>s.source_channel==='correction');
+  const row=currentRow ?? inbox?.items.find(item=>selectedId && item.proposal_id===selectedId);
+  const selectedCase=!!row?.case_id && !row.proposal_id;
+  const writable=!!scopedDetail && !older && !conflictStale && !isHistoricalView && !submitting && project.status==='active' && scopedDetail.status==='pending_review';
+  const sideScope=JSON.stringify([project.project_id,row?.case_id ?? null,selectedId ?? null]);
+  const sideVersion=JSON.stringify([row?.generation ?? null,scopedDetail?.current_revision ?? null]);
+  const sideKey=JSON.stringify([sideScope,sideVersion]);
+  const storedSide=sideDrafts.get(sideScope);
+  const staleSide=storedSide && storedSide.version!==sideVersion ? storedSide.draft : undefined;
+  const sideDraft=storedSide && storedSide.version===sideVersion ? storedSide.draft : emptySide;
+  const sideDirty=!!storedSide;
+  const approvalBlocked=!writable || dirty || sideDirty || !!assetsRequired || !scopedDetail || !disclosureReady(scopedDetail,disclosed) ||
+    !scopedDetail?.manifest_sha256 || !scopedDetail.evidence_sha256 || detectBlockingGate(scopedDetail).blocked;
+  function selectRow(item?:InboxRow) {
+    if(!item && row) returning.current=rowKey(row);
+    setCurrentRow(item);
+    setSelection(item?.proposal_id?{projectId:project.project_id,proposalId:item.proposal_id}:null);
+    setMobileShowDetail(!!item);
+    if(!item) setFocus(false);
+  }
+  async function saveChange(op?:ResolutionOp | ResolutionOp[]){
+    if(!scopedDetail || !writable || (op ? dirty : sideDirty || !target || restrictedDraft || evidenceOnly)) return;
+    const {signal}=patchGuardRef.current.next();
+    beginReviewAction();
+    const id=scopedDetail.proposal_id;
+    let files;
+    if(!op && target){
+      const live=await getDistillationItem(project.project_id,id,signal);
+      if(signal.aborted) return;
+      if([401,403].includes(live.httpStatus)) return denyReview(live);
+      if(live.ok && live.data?.proposal_id===id && live.data.project_id===project.project_id &&
+        live.data.current_revision===scopedDetail.current_revision && live.data.manifest_sha256===scopedDetail.manifest_sha256 &&
+        live.data.evidence_sha256===scopedDetail.evidence_sha256) files=targetedFiles(live.data,target);
+      if(!files){
+        setSubmitting(false);setConflictStale(true);
+        setActionError({kind:'error',code:'FIELD_STALE',message:'文件摘要、修订或目标字段无法核对，请刷新。',requestId:live.requestId});return;
+      }
+    }
+    const result=await patchDistillationDraft(project.project_id,id,{
+      expected_revision:scopedDetail.current_revision,summary_note:op?'逐项裁决':`修改 ${target?.ref} · ${target?.key}`,
+      ...(op?{resolution_ops:Array.isArray(op)?op:[op]}:{files}),
+    },signal);
+    if(!acceptRevision(signal,result,'draft')) return;
+    if(op) saveSide(sideScope);
+    choose(id);setDetail(result.data);syncDraftBuffers(result.data);setActionNotice(`已保存 rev ${result.data.current_revision}`);refreshQueue();
+  }
+  async function reconcileGroup(group:string){
+    if(!scopedDetail || submitting || project.status!=='active' || group!==scopedDetail.delivery?.group_id) return;
+    beginReviewAction();
+    const {signal}=patchGuardRef.current.next();
+    const result=await reconcileCommitGroup(project.project_id,group,signal);
+    if(signal.aborted) return;
+    if([401,403].includes(result.httpStatus)) return denyReview(result);
+    setSubmitting(false);
+    if(!result.ok || !result.data) return setActionError(toErrorState(result));
+    refreshQueue();void loadDetail(scopedDetail.proposal_id);
+  }
+  function saveCurrent(){
+    if(!writable || !dirty || (restrictedDraft && (fileDirty || evidenceOnly))) return;
+    if(target) void saveChange();
+    else void submitPatchDraft(fileDirty);
+  }
+  useLayoutEffect(()=>{
+    function shortcut(e:KeyboardEvent){
+      const root=panel.current;
+      if(!root || root.closest('[hidden],[inert],[aria-hidden="true"]') || root.checkVisibility?.({visibilityProperty:true})===false) return;
+      if(e.defaultPrevented || e.repeat || e.isComposing || e.keyCode===229 || e.altKey || e.metaKey || e.shiftKey || submitting ||
+        (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])'))) return;
+      const modal=Array.from(document.querySelectorAll('[role="dialog"]')).at(-1);
+      if(modal){
+        if(root.contains(modal) && e.ctrlKey && e.key==='Enter'){
+          const confirm=modal.querySelector<HTMLButtonElement>('[data-review-confirm]');
+          if(confirm && !confirm.disabled){e.preventDefault();confirm.click();}
+        }
+        return;
+      }
+      const k=e.key.toLowerCase();
+      if(e.ctrlKey){if(k==='s' && writable){e.preventDefault();saveCurrent();}return;}
+      if(inbox && (k==='j'||k==='k') && !listLoading && !expired){
+        const index=row?inbox.items.findIndex(item=>rowKey(item)===rowKey(row)):-1;
+        const next=inbox.items[index<0?(k==='j'?0:inbox.items.length-1):index+(k==='j'?1:-1)];
+        if(next) selectRow(next);
+      }
+      if(!scopedDetail || isHistoricalView) return;
+      if(k==='e') setActiveTab('files');
+      if(k==='d') setActiveTab('overview');
+      if(k==='v' && layered && writable && !dirty && !sideDirty) setReader(true);
+    }
+    document.addEventListener('keydown',shortcut);
+    return ()=>document.removeEventListener('keydown',shortcut);
+  });
   const pendingCount = listLoading || listError ? 0 : items.filter(item => item.status === 'pending_review').length;
   function filterStatus(status: string) {
     setPage(1);
@@ -684,11 +862,14 @@ function ProposalReviewPanel({
     setMobileShowDetail(false);
   }
   const header = (
-    <PageHeader title="知识审校"
+    <PageHeader title={inbox?'演进工作台':'知识审校'}
       badge={pendingCount > 0 && <StatusBadge tone="amber">{total > items.length ? '本页 ' : ''}{pendingCount} 条待审校</StatusBadge>}
       actions={<>
+          {(inbox || history) && <button type="button" disabled={submitting} className="wb-btn wb-btn-border" onClick={()=>{
+            selectRow();setHistory(!history);setInbox(undefined);setItems([]);snapshot.current=undefined;
+          }}>{history?'返回演进工作台':'全部提案与历史'}</button>}
           <button type="button" data-testid="btn-refresh-distill-queue"
-            onClick={() => void loadQueue()} className="wb-btn wb-btn-border">
+            onClick={refreshQueue} className="wb-btn wb-btn-border">
             <RefreshCw size={16} />
             <span>刷新</span>
           </button>
@@ -705,7 +886,7 @@ function ProposalReviewPanel({
       </>} />
   );
   const workspace = <>
-      {!fixedId && showFilters && (
+      {!fixedId && !inbox && showFilters && (
       <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--rail)]/55 px-3.5 py-2.5 text-[13px]">
         <label className="flex items-center gap-1.5">
           <span className="text-[var(--muted)]">渠道</span>
@@ -749,7 +930,7 @@ function ProposalReviewPanel({
       </div>
 
       )}
-      {listError ? (
+      {listError && !inbox && !selectedId ? (
         <RequestStateView
           state={
             listError.kind === 'error'
@@ -758,8 +939,17 @@ function ProposalReviewPanel({
           }
         />
       ) : (
-        <div className="min-w-0 [overflow-wrap:anywhere]">
-          {!fixedId && !selectedId && <div
+        <div className={inbox ? `grid min-w-0 items-start gap-5 [overflow-wrap:anywhere] ${focus?'min-[1121px]:grid-cols-[minmax(0,1fr)_246px]':'min-[721px]:grid-cols-[220px_minmax(0,1fr)] min-[1121px]:grid-cols-[230px_minmax(0,1fr)_246px]'}`:'min-w-0 [overflow-wrap:anywhere]'}>
+          {inbox && !focus && <div className={`min-w-0 min-[721px]:sticky min-[721px]:top-0 min-[721px]:max-h-[calc(100dvh-160px)] min-[721px]:overflow-auto ${selectedId || selectedCase?'max-[720px]:hidden':''}`}>
+            {listError && <RequestStateView state={listError}/>}
+            <EvolutionInboxQueue buttons={rowButtons.current} data={inbox} filter={inboxFilter} current={row && rowKey(row)} sources={SOURCE_LABELS}
+              warehouse={project.type==='warehouse'} select={selectRow} expired={expired} refresh={refreshQueue} busy={listLoading || submitting}
+              change={(next,paging)=>{if(!paging) snapshot.current=undefined;setInboxFilter(next);}}/>
+          </div>}
+          {inbox && !selectedId && <div className="min-w-0 space-y-3">
+            {selectedCase ? <><button className="wb-btn wb-btn-border" onClick={()=>selectRow()}>返回事项列表</button><h3>{row?.title}</h3><p>此事项暂无提案，可直接处置。</p></> : <p>选择事项查看业务差异与证据。</p>}
+          </div>}
+          {!inbox && !fixedId && !selectedId && <div
             className="min-w-0 space-y-2"
             data-testid="distill-queue-list"
           >
@@ -844,22 +1034,21 @@ function ProposalReviewPanel({
                   onClick={() => {
                     if (submitting) return;
                     returning.current = selectedId;
-                    setSelection(null);
-                    setMobileShowDetail(false);
+                    selectRow();
                   }}
                   className="-ml-1.5 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-medium text-[var(--sub)] transition-colors enabled:hover:bg-[var(--hover)] enabled:hover:text-[var(--accent)] disabled:opacity-50"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>返回审校列表</span>
                 </button>
-                <button
+                {inbox ? <button className="wb-btn wb-btn-border max-[720px]:hidden" onClick={()=>setFocus(!focus)}>{focus?'展开队列':'专注模式'}</button> : <button
                   type="button"
                   aria-expanded={showFilters}
                   onClick={() => setShowFilters(!showFilters)}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12.5px] transition-colors ${filtersActive ? 'bg-[var(--tint)] font-medium text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--ink)]'}`}
                 >
                   <SlidersHorizontal size={14} aria-hidden="true" />筛选
-                </button>
+                </button>}
               </div>
             )}
 
@@ -937,6 +1126,30 @@ function ProposalReviewPanel({
                   </div>
                 </div>
 
+                {!isHistoricalView && detail.delivery?.eligibility && <DeliveryV2Badge delivery={detail.delivery} disabled={submitting || project.status!=='active' || !canAlign} reconcile={id=>void reconcileGroup(id)}/>}
+                {!isHistoricalView && activeTab==='overview' && showSemantics && <TargetedFieldEditor detail={detail} draft={target} change={setTarget}
+                  save={()=>void saveChange()} busy={submitting} disabled={!writable || sideDirty || restrictedDraft || evidenceOnly || (dirty && !target)}/>}
+                {!isHistoricalView && reader && <LayeredCandidateReader key={JSON.stringify([detail.proposal_id,detail.current_revision,detail.files.map(fileKey)])}
+                  detail={detail} close={()=>setReader(false)} disabled={approvalBlocked} canPublish={!!canAlign && !!canReadBuilds}
+                  allowBatch={!sideDirty && (selected.size<50 || selected.has(detail.proposal_id))}
+                  handoff={keys=>{setReader(false);void handleDecide('approve',keys);}}
+                  confirm={(publish,keys)=>{
+                    if(!writable || dirty || sideDirty || !filesConfirmed(detail,keys) || (publish && approvalBlocked)) return;
+                    if(!publish){
+                      if(selected.size>=50 && !selected.has(detail.proposal_id)) return;
+                      choose(detail.proposal_id,{detail,comment:reviewComment,confirmed:keys,disclosed:!!hasTopic && disclosed && !topicRows.some(r=>r.needs_rebind)});
+                    }
+                    setReader(false);setPublishing(publish && keys);
+                  }}/>}
+                {publishing && filesConfirmed(detail,publishing) && !approvalBlocked && <BatchPreviewDrawer canCommit={!!canAlign} canPublish={!!canAlign && !!canReadBuilds} needsPublish={evidenceOnly} projectId={project.project_id} initialMode="approve_publish"
+                  items={[{action:'approve',proposal_id:detail.proposal_id,expected_revision:detail.current_revision,expected_manifest_sha256:detail.manifest_sha256,
+                    expected_evidence_sha256:detail.evidence_sha256,comment:reviewComment.trim(),...(hasTopic?{disclosure:'confirmed' as const}:{})}]}
+                  denied={denyReview} close={()=>setPublishing(false)} done={result=>{
+                    setPublishing(false);
+                    const outcome=result.items.find(r=>r.proposal_id===detail.proposal_id);
+                    if(!outcome?.ok) return setActionError({kind:'error',code:outcome?.code ?? 'UNCONFIRMED',message:outcome?.message ?? '结果未确认',requestId:null});
+                    choose(detail.proposal_id);drafts.delete(detail.proposal_id);refreshQueue();void loadDetail(detail.proposal_id);
+                  }}/>}
                 {detail.source==='b_zone_alignment' && <div className="grid gap-3 text-xs lg:grid-cols-2">
                   <div><h4 className="font-semibold">B 区证据</h4>
                     {activeView.evidence_items?.filter(item=>item.source_type==='zone_b').map((item,i)=>
@@ -949,7 +1162,7 @@ function ProposalReviewPanel({
                   </div>
                 </div>}
                 {!isHistoricalView && !!detail.impact_summary?.unassigned_metric && <AssignOntology
-                  key={detail.proposal_id+detail.current_revision} detail={detail} busy={dirty || submitting || !!older}
+                  key={detail.proposal_id+detail.current_revision} detail={detail} busy={dirty || sideDirty || submitting || !!older}
                   onDenied={denyReview} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 <EvidenceChanges impact={activeView.impact_summary ?? {}} />
                 {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
@@ -971,27 +1184,28 @@ function ProposalReviewPanel({
                 {assetsRequired && <p>{assetsRequired}</p>}
                 {restrictedDraft && <p>文件仅供核对。修改手工文件或仅证据修订需要知识资产权限。</p>}
                 {!isHistoricalView && project.status==='active' && !older &&
-                  <ReviewChoice detail={detail} dirty={dirty || conflictStale} comment={reviewComment}/>}
+                  <ReviewChoice detail={detail} disclosed={disclosed} read={()=>setReader(true)} dirty={dirty || sideDirty || conflictStale} comment={reviewComment}/>}
+                {target && activeTab!=='overview' && <button className={field} onClick={()=>setActiveTab('overview')}>返回目标字段编辑，保存或取消后再修改其他内容</button>}
                 {dirty && !older && !isHistoricalView && <button className={field} disabled={submitting}
                   onClick={()=>syncDraftBuffers(detail)}>撤销未保存修改</button>}
                 {!isHistoricalView && detail.status==='pending_review' && project.status==='active' &&
                   <ReviewRegenerate platformAdmin={platformAdmin} key={detail.proposal_id+':'+detail.current_revision} detail={detail}
                     canGenerate={!!canRetryFeedback} canMigrate={!!canRetryFeedback && !!canAlign &&
-                      (detail.source!=='b_zone_alignment' || project.type==='warehouse')} blocked={restrictedDraft || dirty || !!older} busy={submitting}
+                      (detail.source!=='b_zone_alignment' || project.type==='warehouse')} blocked={restrictedDraft || dirty || sideDirty || !!older} busy={submitting}
                     onDenied={denyReview} onBusy={setSubmitting} onSave={row=>{
                       choose(row.proposal_id);
                       setDetail(row);
                       syncDraftBuffers(row);
                       setActionNotice('已保存待审修订 rev '+row.current_revision+'，请重新核对。');
-                      void loadQueue();
+                      refreshQueue();
                     }}/>}
                 {hasTopic && <>
                   <TopicReview key={[project.project_id,detail.proposal_id,activeView.evidence_sha256].join('/')}
                     project={project.project_id} proposal={detail.proposal_id} revision={scopedInspected?.revision ?? detail.current_revision}
-                    files={activeView.files} rows={topicRows} bindings={topicBindings} change={setTopicBindings}
-                    disabled={!canAlign || project.status!=='active' || isHistoricalView || submitting || detail.status!=='pending_review' || !!older || fileDirty} />
+                    files={activeView.files} rows={topicRows} bindings={topicBindings} change={bindings=>{setDisclosed(false);choose(detail.proposal_id);setTopicBindings(bindings);}}
+                    disabled={sideDirty || !!target || !canAlign || project.status!=='active' || isHistoricalView || submitting || detail.status!=='pending_review' || !!older || fileDirty} />
                   {canAlign && !!topicBindings.length && !isHistoricalView && <button className={field} disabled={submitting || fileDirty} onClick={()=>void submitPatchDraft(false)}>保存专题依据并重新审校</button>}
-                  {!isHistoricalView && detail.status==='pending_review' && <label className="block text-sm"><input type="checkbox" checked={disclosed} disabled={dirty || submitting} onChange={e=>setDisclosed(e.target.checked)} /> 已核对标题、正文、示例、摘要和引用，确认可向项目知识读者披露。无法脱敏请驳回。</label>}
+                  {!isHistoricalView && detail.status==='pending_review' && <label className="block text-sm"><input type="checkbox" checked={disclosed} disabled={dirty || submitting} onChange={e=>{setDisclosed(e.target.checked);if(!e.target.checked) choose(detail.proposal_id);}} /> 已核对标题、正文、示例、摘要和引用，确认可向项目知识读者披露。无法脱敏请驳回。</label>}
                 </>}
                 {activeTab==='evidence' && fileDirty && !isHistoricalView &&
                   <p role="status">保存证据时将同时保存本次文件修改，生成一份完整修订。</p>}
@@ -1092,9 +1306,9 @@ function ProposalReviewPanel({
                     onSaveDraft={() => void submitPatchDraft(true)}
                     nextRevision={detail.current_revision + 1}
                     submitting={submitting}
-                    readOnly={restrictedDraft || evidenceOnly || isHistoricalView || !!older || project.status!=='active'}
+                    readOnly={sideDirty || !!target || restrictedDraft || evidenceOnly || isHistoricalView || !!older || project.status!=='active'}
                   />
-                  {canAlign && !evidenceOnly && !isHistoricalView && !older && project.status==='active' && detail.source==='manual' && editMode==='yaml' &&
+                  {!sideDirty && !target && canAlign && !evidenceOnly && !isHistoricalView && !older && project.status==='active' && detail.source==='manual' && editMode==='yaml' &&
                     <JointRevision key={detail.project_id+':'+detail.proposal_id+':'+detail.current_revision} detail={detail}
                       onDenied={denyReview} edits={editedYamls} busy={submitting} submit={(files,digest)=>void submitPatchDraft(true,files,digest)} />}
                   </>
@@ -1145,7 +1359,7 @@ function ProposalReviewPanel({
                     onSaveEvidenceRevision={() => void submitPatchDraft(fileDirty)}
                     nextRevision={detail.current_revision + 1}
                     submitting={submitting}
-                    readOnly={(evidenceOnly && !canAlign) || detail.commit_status==='evidence_only' || isHistoricalView || !!older || project.status!=='active'}
+                    readOnly={sideDirty || !!target || (evidenceOnly && !canAlign) || detail.commit_status==='evidence_only' || isHistoricalView || !!older || project.status!=='active'}
                   />
                 ) : (
                   <ImpactHistoryTab detail={detail} activeView={activeView} />
@@ -1153,7 +1367,7 @@ function ProposalReviewPanel({
                 </div>
 
                 {!isHistoricalView && project.status==='active' && detail.commit_status !== 'evidence_only' && (
-                  <div className="space-y-2 border-t border-[var(--line)] pt-3">
+                  <div className="space-y-2 border-t border-[var(--line)] pt-3 max-[720px]:sticky max-[720px]:bottom-0 max-[720px]:bg-[var(--paper)] max-[720px]:pb-[max(12px,env(safe-area-inset-bottom))]">
                     <div className="flex flex-wrap items-center gap-2">
                       <input
                         maxLength={2000}
@@ -1168,17 +1382,17 @@ function ProposalReviewPanel({
                         <>
                           <button
                             type="button"
-                            disabled={submitting || dirty || !!older || (hasTopic && (!disclosed || topicRows.some(r=>r.needs_rebind))) || !!assetsRequired || conflictStale || detectBlockingGate(detail).blocked || (!evidenceOnly && !detail.files.length)}
+                            disabled={approvalBlocked || (!evidenceOnly && !detail.files.length)}
                             data-testid="btn-distill-approve"
-                            onClick={() => void handleDecide('approve')}
+                            onClick={() => layered ? setReader(true) : void handleDecide('approve')}
                             className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            <span>批准当前修订</span>
+                            <span>{layered?'核对并批准':'批准当前修订'}</span>
                           </button>
                           <button
                             type="button"
-                            disabled={submitting || dirty || !!older || conflictStale ||
+                            disabled={submitting || dirty || sideDirty || !!older || conflictStale ||
                               !reviewComment.trim()}
                             data-testid="btn-distill-reject"
                             onClick={() => void handleDecide('reject')}
@@ -1206,13 +1420,27 @@ function ProposalReviewPanel({
               </div>
             )}
           </div>}
+          {(selectedCase || (showSemantics && scopedDetail && !isHistoricalView)) && <div className={inbox && !selectedCase?'min-w-0 max-[1120px]:-order-1 max-[1120px]:col-span-full max-[1120px]:justify-self-end':'min-w-0'}>
+            <ClaimGroupsBar key={sideKey} row={row} detail={scopedDetail} draft={sideDraft}
+              staleDraft={staleSide}
+              restoreStale={()=>{
+                if(!staleSide) return;
+                const valid=new Set(scopedDetail?.revision_sources?.filter(s=>s.source_channel==='correction' && s.source_id).map(s=>String(s.source_id)) ?? []);
+                const conclusions=Object.fromEntries(Object.entries(staleSide.conclusions).filter(([id])=>valid.has(id)));
+                saveSide(sideScope,sideVersion,{...staleSide,conclusions});
+              }}
+              discardStale={()=>saveSide(sideScope)}
+              change={patch=>saveSide(sideScope,sideVersion,{...sideDraft,...patch})} reset={()=>saveSide(sideScope)}
+              projectId={project.project_id} disabled={project.status!=='active' || (!selectedCase && (!writable || dirty || restrictedDraft))}
+              denied={denyReview} done={()=>{saveSide(sideScope);selectRow();refreshQueue();}} resolve={op=>void saveChange(op)}/>
+          </div>}
         </div>
       )}
 
     </>;
   return (
-    <section data-testid="distillation-review-panel" className="min-w-0 space-y-4">
-      {fixedId || selectedId ? workspace : <>
+    <section ref={panel} data-testid="distillation-review-panel" className="min-w-0 space-y-4">
+      {inbox ? <>{header}{workspace}</> : fixedId || selectedId ? workspace : <>
         {header}
         <WorkbenchTabs label="提案状态" tabs={{ '': '全部提案', ...STATUS_LABELS }} active={statusFilter} disabled={submitting} select={filterStatus}
           aside={<button type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}
