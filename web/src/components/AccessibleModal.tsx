@@ -1,10 +1,13 @@
+import { IconButton } from './ui/IconButton';
 import { X } from 'lucide-react';
 import { useLayoutEffect, useId, useRef, type ReactNode } from 'react';
 import { getFocusableElements, trapTabFocus } from '../lib/focus';
 
 const stack: HTMLElement[] = [];
 
-interface AccessibleModalProps {
+export interface AccessibleModalProps {
+  footer?: ReactNode;
+  tone?: 'default' | 'danger';
   open: boolean;
   title: string;
   description?: string;
@@ -21,6 +24,8 @@ export function AccessibleModal({
   onClose,
   children,
   maxWidthClass = 'max-w-lg',
+  footer,
+  tone = 'default',
   testId,
 }: AccessibleModalProps) {
   const titleId = useId();
@@ -72,9 +77,9 @@ export function AccessibleModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5">
       <div
-        className="fixed inset-0 bg-[#141d18]/35 backdrop-blur-[2px]"
+        className="fixed inset-0 bg-black/40 backdrop-blur-[3px]"
         aria-hidden="true"
         onMouseDown={event => event.preventDefault()}
         onClick={() => onCloseRef.current()}
@@ -84,29 +89,24 @@ export function AccessibleModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={description ? `${titleId}-description` : undefined}
         tabIndex={-1}
         data-testid={testId}
-        className={`relative z-10 flex max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-[17px] border border-[var(--line)] bg-[var(--sheet)] text-[var(--ink)] shadow-xl`}
+        className={`relative z-10 flex max-h-[94dvh] sm:max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink)] shadow-surface-lg`}
       >
-        <div className="sticky top-0 z-10 flex shrink-0 items-start justify-between gap-3 border-b border-[var(--line)] bg-[var(--sheet)] px-5 pb-3 pt-5">
+        <div className={`flex shrink-0 items-center justify-between gap-3 border-b border-[var(--line)] px-4 py-3 sm:px-5 ${tone === 'danger' ? 'bg-[var(--rose)] text-[var(--danger)]' : ''}`}>
           <div className="min-w-0">
             <h2 id={titleId} className="text-[18px] font-semibold">
               {title}
             </h2>
             {description && (
-              <p className="mt-0.5 text-[13px] text-[var(--muted)]">{description}</p>
+              <p id={`${titleId}-description`} className="mt-1 text-[13px] text-[var(--sub)]">{description}</p>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => onCloseRef.current()}
-            className="shrink-0 rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"
-            aria-label="关闭弹窗"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <IconButton label="关闭弹窗" onClick={() => onCloseRef.current()}><X size={18} /></IconButton>
         </div>
-        <div className="min-h-0 overflow-y-auto px-5 pb-5 pt-4">{children}</div>
+        <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5">{children}</div>
+        {footer && <div className="flex max-h-[35dvh] shrink-0 flex-wrap items-center justify-end gap-2 overflow-auto border-t border-[var(--line)] bg-[var(--tint2)] px-4 py-3 sm:px-5">{footer}</div>}
       </div>
     </div>
   );

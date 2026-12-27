@@ -8,6 +8,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { hasAnyPermission } from '../lib/rbac';
 import { buildWorkbenchPath } from '../lib/routes';
 import { canOpen } from '../lib/workbenchNavigation';
+import { StatusBadge } from './ui/StatusBadge';
 import { AccessibleModal } from './AccessibleModal';
 import { CliActionHost, type CliAction } from './CliActionHost';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
@@ -102,14 +103,16 @@ export function WorkbenchTasks({ project, session, close }: Props) {
     <AccessibleModal open title="我的待办" onClose={close}>
       {state ? <RequestStateView state={state} /> : rows.map(row =>
         <Link className="workbench-nav justify-between" key={row.path} to={row.path} onClick={close}>
-          {row.label}<strong>{row.count}</strong>
+          {row.label}<StatusBadge tone="amber">{row.count}</StatusBadge>
         </Link>)}
       {cli && cliError && <RequestStateView state={cliError} />}
-      {cli && cliLoading && !state && <p role="status">正在读取 CLI 待办…</p>}
+      {cli && cliLoading && !state && <p role="status" className="px-2 py-3 text-[13px] text-[var(--muted)]">正在读取 CLI 待办…</p>}
       {/* Keep on-demand rows mounted across refresh so the modal can restore focus. */}
-      {counts && visible.map(kind => <button className="workbench-nav justify-between" key={kind} aria-haspopup="dialog"
+      {counts && visible.map(kind => <button className="workbench-nav justify-between border-b border-[var(--line-soft)]" key={kind} aria-haspopup="dialog"
         onClick={event => { event.currentTarget.focus(); setAction(kind); }}>
-        {labels[kind]}<strong>{cliLoading ? '同步中' : cliError ? '未知' : counts[kind]}</strong>
+        {labels[kind]}<StatusBadge tone={cliLoading || cliError || !counts[kind] ? 'neutral' : 'green'}>
+          {cliLoading ? '同步中' : cliError ? '未知' : counts[kind]}
+        </StatusBadge>
       </button>)}
       {!state && !rows.length && (!cli || (counts && !cliLoading && !cliError && !pending)) &&
         <RequestStateView state={{ kind: 'empty', title: '暂无待办', description: '当前权限范围内没有待处理事项。' }} />}

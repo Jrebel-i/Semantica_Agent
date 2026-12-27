@@ -1,5 +1,8 @@
 import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Inbox, Loader2, Lock, ShieldAlert } from 'lucide-react';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { AlertTriangle, Inbox, Loader2, Lock, ShieldAlert } from 'lucide-react';
 import type { ApiResult } from '../lib/apiClient';
 
 type Feedback = {
@@ -38,20 +41,16 @@ export function usePanelFeedback() {
 
 export function ActionBanner({ banner, testId, icon }: { banner: Banner | null; testId: string; icon?: boolean }) {
   if (!banner) return null;
-  const error = banner.kind === 'error';
-  const colors = error ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-    : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]';
-  return <div data-testid={testId} role={error ? 'alert' : 'status'}
-    className={(icon ? 'flex items-center gap-2 ' : '') + 'rounded-xl border px-3.5 py-2.5 text-[13px] ' + colors}>
-    {icon ? <><CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--accent)]" /><span>{banner.text}</span></> : banner.text}
-  </div>;
+  return <Notice tone={banner.kind === 'error' ? 'danger' : 'success'} icon={!!icon} data-testid={testId}>
+    {banner.text}
+  </Notice>;
 }
 
 export type SubmissionError = Pick<ApiResult<unknown>, 'code' | 'message' | 'requestId' | 'fieldErrors'>;
 
 export function SubmissionErrorView({ error, testId }: { error: SubmissionError; testId: string }) {
   return (
-    <div role="alert" data-testid={testId} className="rounded-xl border border-red-600/35 bg-red-500/10 p-3 text-[13px]">
+    <div role="alert" data-testid={testId} className="wb-note wb-note-bad text-[13px]">
       <div className="font-semibold">提交未通过（{error.code}）</div>
       <p className="mt-0.5 text-[var(--muted)]">{error.message}</p>
       {error.fieldErrors.length > 0 && (
@@ -84,19 +83,29 @@ export function RequestStateView({ state }: { state: RequestViewState }) {
   const alert = ['unauthorized', 'forbidden', 'error', 'not-ready'].includes(state.kind);
   const action = state.kind === 'filtered-empty' ? state.onClear : state.kind === 'unauthorized'
     ? state.onReauth : state.onRetry;
-  const button = 'mt-3 rounded-lg border border-[var(--line)] px-3 py-1.5 text-[var(--accent)] hover:bg-[var(--hover)]';
+  const heading = <>{loading ? state.label ?? title : empty ? state.title : title}{state.code && `（${state.code}）`}</>;
+  const description = <>
+    {!loading && <p>{empty ? state.description : state.message || hint}</p>}
+    {state.requestId && <div className="mt-1 font-mono text-[12px]">request_id: {state.requestId}</div>}
+  </>;
+  const actions = (action || state.onBack) && <>
+    {action && <Button size="sm" onClick={action}>
+      {state.kind === 'filtered-empty' ? '清除筛选' : state.kind === 'unauthorized' ? '清除过期态并重试' : '重试'}
+    </Button>}
+    {state.onBack && <Button size="sm" onClick={state.onBack}>返回</Button>}
+  </>;
+  if (empty || state.kind === 'filtered-empty') return <div role="status" data-testid={`state-${state.kind}`}>
+    <EmptyState icon={<Icon size={22} />} title={heading} description={description} action={actions} />
+  </div>;
+  const tone = loading ? '' : state.kind === 'error' || state.kind === 'forbidden' ? 'wb-note-bad' : 'wb-note-amber';
   return <div role={alert ? 'alert' : 'status'} data-testid={`state-${state.kind}`}
-    className="flex items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-5 text-sm">
-    <Icon size={18} className={`mt-0.5 shrink-0 ${loading ? 'animate-spin' : ''}`}
-      color={state.kind === 'error' ? 'var(--danger)' : alert ? 'var(--warning)' : 'var(--accent)'} />
-    <div className="min-w-0">
-      <strong>{loading ? state.label ?? title : empty ? state.title : title}{state.code && `（${state.code}）`}</strong>
-      {!loading && <p className="mt-1 text-[var(--muted)]">{empty ? state.description : state.message || hint}</p>}
-      {state.requestId && <div className="mt-1 font-mono text-xs">request_id: {state.requestId}</div>}
-      {action && <button type="button" className={button} onClick={action}>
-        {state.kind === 'filtered-empty' ? '清除筛选' : state.kind === 'unauthorized' ? '清除过期态并重试' : '重试'}
-      </button>}
-      {state.onBack && <button type="button" className={button} onClick={state.onBack}>返回</button>}
+    className={`wb-note ${tone} flex items-start gap-3 text-sm`}>
+    <Icon aria-hidden size={18} className={`mt-0.5 shrink-0 ${loading ? 'animate-spin text-[var(--accent)]' : ''}`} />
+    <div className="min-w-0 flex-1">
+      <strong>{heading}</strong>
+      {loading && <div aria-hidden className="mt-2 h-1.5 w-2/3 max-w-xs animate-pulse rounded-full bg-[var(--line)]" />}
+      <div className="text-[var(--sub)]">{description}</div>
+      {actions && <div className="mt-3 flex flex-wrap gap-2">{actions}</div>}
     </div>
   </div>;
 }

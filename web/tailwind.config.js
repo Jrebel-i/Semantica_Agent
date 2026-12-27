@@ -24,14 +24,10 @@ export default {
           'monospace',
         ],
       },
-      colors: {
-        pine: {
-          50: '#f1f5ee',
-          100: '#e6efe5',
-          600: '#255740',
-          700: '#24533f',
-          800: '#193f30',
-        },
+      boxShadow: {
+        'surface-sm': 'var(--shadow-sm)',
+        'surface-md': 'var(--shadow-md)',
+        'surface-lg': 'var(--shadow-lg)',
       },
     },
   },

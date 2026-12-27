@@ -55,6 +55,16 @@ describe('AccessibleModal', () => {
     }
   });
 
+  it('includes the danger footer in the focus loop and associates the description', async () => {
+    const user = userEvent.setup();
+    render(<AccessibleModal open title="确认删除" description="此操作无法撤销" tone="danger" onClose={() => {}}
+      footer={<button data-initial-focus>取消</button>}><input aria-label="确认名称" /></AccessibleModal>);
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription('此操作无法撤销');
+    expect(screen.getByText('取消')).toHaveFocus();
+    await user.tab();
+    expect(screen.getByLabelText('关闭弹窗')).toHaveFocus();
+  });
+
   it('closes only the top dialog and skips hidden and disabled controls', async () => {
     function Nested() {
       const [inner, setInner] = useState(false);
