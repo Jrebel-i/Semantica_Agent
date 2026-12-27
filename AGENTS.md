@@ -16,7 +16,7 @@
 
 模块 spec 保存在仓库 `docs/specs/`，开发任务、进度和验收记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` 操作。见 `docs/agents/issue-tracker.md`。
 
-已确认的方案见 [ADR 0001](docs/adr/0001-modular-monolith.md) 和 [ADR 0002](docs/adr/0002-pg-hybrid-retrieval.md)。设计任务见[模块 spec 总览](docs/specs/README.md)。开发前按[接口归属表](docs/specs/contracts.md)找到负责模块，核对对应任务与[业务链路验收](docs/specs/acceptance.md)。文档中的建议项不代表已经批准或完成验收。
+已确认的方案见 [ADR 0001](docs/adr/0001-modular-monolith.md) 和 [ADR 0002](docs/adr/0002-pg-hybrid-retrieval.md)。外部知识贡献按 [ADR 0003](docs/adr/0003-mcp-knowledge-contributions.md) 核对 SA 显式委托、项目开关、人工审校和本人回执。设计任务见[模块 spec 总览](docs/specs/README.md)。开发前按[接口归属表](docs/specs/contracts.md)找到负责模块，核对对应任务与[业务链路验收](docs/specs/acceptance.md)。文档中的建议项不代表已经批准或完成验收。
 
 ### Triage labels
 
@@ -54,7 +54,7 @@
 - **接入与交互层**：Web 工作台（React / TypeScript / Tailwind）+ 本地 CLI 接入适配
 - **API 网关与 IAM 层**：FastAPI REST & SSE 网关，钉钉 SSO + 管理员密码双轨认证，RBAC 9 项权限码，AES-GCM 双轨凭据保险箱
 - **K8s 会话隔离运行时层**：Session Sandbox Manager，Pod 生命周期管理，沙箱结果文件区 `/workspace/results/`
-- **项目级 MCP 服务层**：Streamable HTTP（JSON-RPC 2.0），路径 `/mcp/{project_id}` 强绑定项目，10 个标准 MCP 工具
+- **项目级 MCP 服务层**：Streamable HTTP（JSON-RPC 2.0），路径 `/mcp/{project_id}` 强绑定项目，在线 `TurnSession` 保持原 10 项工具，外部 `McpSession` 按授权最多 13 项。原 10 项名称、入参与行为保持兼容
 - **知识构建与蒸馏层**：Celery + Redis 异步任务，GitPython，A/B/C 三区互斥双轨构建流水线
 - **底层存储与可观测底座**：PostgreSQL 混合检索、LiteLLM、Langfuse v3。检索只用 PostgreSQL + pgvector，支持同库发布回滚
 

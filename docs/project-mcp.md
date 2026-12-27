@@ -27,7 +27,7 @@
 
 1. 通过 POST 发送下文的 `initialize`。保存响应头 `Mcp-Session-Id`。自下一次请求起发送该头及 `MCP-Protocol-Version`，版本值取返回的 `result.protocolVersion`。支持 [2025-11-25 会话协议](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 及 2025-06-18、2025-03-26。CLI 入口拒绝携带浏览器 Origin 的请求。单次 POST 最多 64 KiB。
 2. 发送初始化通知，成功返回 202。通过 `tools/list` 核对工具列表。以下各行均为独立请求。A 区示例使用本次检索同一项的 `file_path` 和 `anchor`。
-3. 用 `tools/call` 调用 `search_knowledge`。第一次成功检索固定发布和存储后端。A 区用已发布的真实路径与版本化章节标识回读，行号从 1 开始且包含首尾。C 区传 `zone=C`，将命中或已登记引用的 `source_path` 原样传入 `path`。空路径、根目录和未在本会话获准的目标不可读。没有可核实路径的旧发布需要重新构建。检索结果有数量上限，未命中不能证明知识缺失。A 在线召回关闭时只可按先前已授权的锚点复核。
+3. 查本人反馈进度时可直接调用 `get_feedback_status`（若已开放）。查证或提交建议时，用 `tools/call` 调用 `search_knowledge`。第一次成功检索固定发布和存储后端。A 区用已发布的真实路径与版本化章节标识回读，行号从 1 开始且包含首尾。C 区传 `zone=C`，将命中或已登记引用的 `source_path` 原样传入 `path`。空路径、根目录和未在本会话获准的目标不可读。没有可核实路径的旧发布需要重新构建。检索结果有数量上限，未命中不能证明知识缺失。A 在线召回关闭时只可按先前已授权的锚点复核。
 4. 完成操作并取回需要的文件后，对同一地址发送 DELETE，成功返回 204。切换项目或发布需重新初始化。撤销 SA 或项目权限后，即使保留会话标识也无法继续访问。404 表示原会话不可用。GET 返回 405。
 
 ```jsonl
@@ -60,7 +60,7 @@ YAML 只返回一条资产的获准字段。同一路径只有一个获准目标
 
 ## 工具范围与部署
 
-十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样，#64 开放本人确认后的 `execute_query`。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
+基础十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样，#64 开放本人确认后的 `execute_query`。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
 
 先应用 0033 迁移，再按[权限脚本](../deploy/postgres/search-grants.sql)配置 PostgreSQL 运行和维护角色。会话表只保存会话标识摘要、主体与项目、协商版本、发布、已返回引用与累计精读用量，不保存密钥与文档正文。维护任务在回收前检查活跃 SA 的会话。关闭会话会删除相应记录。
 
@@ -118,9 +118,20 @@ YAML 只返回一条资产的获准字段。同一路径只有一个获准目标
 
 本人登录工作台，进入同一项目处理 CLI 澄清。在终端原会话重发同一问法和选项，核对返回的选择和修订。挂起期间禁止 SQL 校验。改选后旧校验失效，应按所选口径重写并重新校验。已登记缺口时停止生成 SQL。更换用户、项目、已撤销身份或失效会话均不能沿用原选择。
 
+## 通过外部 MCP 提交建议和查进度
+
+[ADR 0003](adr/0003-mcp-knowledge-contributions.md) 规定在线 `TurnSession` 保持 10 项，外部 `McpSession` 完整授权时为 13 项。扩展按部署版本和 `tools/list` 核对。主动提交需要当前项目的 `ask:chat`，还需本人签发 SA 时勾选 `allow_knowledge_contributions`，维护者在项目治理中开启 `allow_mcp_knowledge_contributions`。两项默认 `false`，旧 SA 不自动获得贡献权限。缺少授权时请核对这两项设置。
+
+1. 先 `search_knowledge` 查相关术语。若已发布定义有误，用 `submit_knowledge_correction`，把当前检索实际返回的 `concept:` 或 `metric:` 标识原样填入 `target_entity_ref`。有歧义先澄清。
+2. 若要增加知识，用 `submit_knowledge_supplement`。查重须覆盖 C 区，成功零命中也可提交。填写 `concept_name` 和 `contribution_kind`（`concept`、`business_rule`、`metric` 或 `mapping`）。映射须提供 `candidate_b_tables`，纯知识项目禁止映射及候选表。
+3. 两种建议都要填写 `reason` 和 `expected_definition`。提交前展示脱敏内容和适用范围，说明可能使用项目调查预算，取得用户明确确认。收到成功回执后保留个人编号 `receipt_id` 和事项编号 `item_id`。预算耗尽但已有回执时无需重报。两种建议都须逐条人工审校，登记后仍按已发布口径问数。
+4. 会话可以继续。新登记（含并入已有事项）使未执行的 SQL 计划失效，即使已确认也须重验并重新确认。原会话同一检索上下文重放相同请求返回原回执。重放、失败和查进度不改变计划。
+
+`get_feedback_status` 只读查询当前项目本人通过 MCP 提交的反馈。新会话也无需首搜。优先单传 `receipt_id`，也可传 `item_id` 查看该事项下本人各次提交，空参数默认查最近 10 条。项目关闭主动贡献后，仍有有效授权的本人可继续查询。`topic_updated` 表示相关知识有更新，`adopted_effective` 才表示本人意见获采纳并已生效。
+
 ## 登记缺口后新建会话
 
-核实项目证据后仍缺定义、计算规则或物理映射，或用户明确指出口径可能有误时，先展示脱敏问题、争议点和检索范围，告知将作为待核实线索提交。经用户确认后调用 `report_knowledge_gap`，将回执中的缺口编号告知用户。单次空命中先换词或调整区域，检索故障、权限不足或已有定义但不可取数时不直接登记。
+核实项目证据后仍缺定义、计算规则或物理映射，或旧客户端未提供结构化纠错且用户明确指出口径可能有误时，先展示脱敏问题、争议点和检索范围，告知将作为待核实线索提交。经用户确认后调用 `report_knowledge_gap`，将回执中的缺口编号告知用户。单次空命中先换词或调整区域，检索故障、权限不足或已有定义但不可取数时不直接登记。
 
 上报成功后停止本轮 SQL 编写、校验和执行。后续独立问题请新建 MCP 会话，重新 `initialize`、发送初始化通知并首搜。在原会话换关键词不会清除缺口状态。
 
@@ -140,7 +151,7 @@ CSV 会在公式样式文本前加单引号。精确分析请使用保留原始�
 
 ## 首搜与 Web 轮次
 
-十项工具的签名在 Web 与 CLI 两种入口保持一致。每个 MCP 会话都先调用 `search_knowledge`。调用失败或新开会话后直接使用后续工具会收到 `SEARCH_REQUIRED`。空命中允许继续查证，不能代替可执行的口径依据。无效参数、未知工具和纯知识项目禁用项仍按各自原因拒绝。
+原十项工具的签名在 Web 与 CLI 两种入口保持一致。除外部 `get_feedback_status` 外，业务操作先调用 `search_knowledge`。未成功首搜就调用依赖检索的工具会收到 `SEARCH_REQUIRED`。空命中允许继续查证，不能代替可执行的口径依据。无效参数、未知工具和纯知识项目禁用项仍按各自原因拒绝。
 
 Web 运行器可在同一项目路径附带 `X-Semantica-Run-Id` 和本轮 MCP 专用短期 Bearer 授权。服务端逐次核对原登录态、活动轮次、项目、权限、授权用途、有效期、发布与后端。独立的会话标识不能与 CLI 互换。暂停澄清、轮次结束或授权轮换后，原授权失效。浏览器与模型不接收这些授权。默认工作台仍由服务端编排首搜、澄清、SQL 卡片及本人确认。
 
