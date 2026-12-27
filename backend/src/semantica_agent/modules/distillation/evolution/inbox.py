@@ -21,10 +21,12 @@ from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import _as_utc
 
+from ..evolution_models import EvolutionVerificationRun as Run
 from ..feedback import checked
 from ..feedback_router import authorized
 from ..models import DistillationProposal as Proposal
 from . import clustering as c
+from .verification import _published
 
 router = APIRouter()
 MAX_TOKEN = 24576
@@ -36,7 +38,7 @@ class InboxRow(BaseModel):
     proposal_id: str | None
     priority: Literal["P0", "P1", "P2", "P3"]
     next_action: Literal[
-        "wait_system", "wait_owner", "resolve_conflict", "review_proposal", "triage"
+        "wait_system", "wait_owner", "resolve_conflict", "review_proposal", "triage", "none"
     ]
     requires_action: bool
     source_channels: list[str]
@@ -126,15 +128,21 @@ class CaseAction(BaseModel):
         return self
 
 
-def _row(case, channels, proposal, uid):
+def _row(case, channels, proposal, uid, published):
     conflict = bool(case and case.conflict_flag)
     state = case.state if case else proposal.status
     if proposal and proposal.status == "approved" and not conflict:
-        state = "APPROVED"
+        if not case:
+            state = "APPROVED"
+        if state in ("APPROVED", "COMMITTED") and proposal.proposal_id in published:
+            state = "PUBLISHED_UNVERIFIED"
+    resolved = state == "VERIFIED_RESOLVED"
     waiting = state in ("INVESTIGATING", "APPROVED", "COMMITTED", "PUBLISHED_UNVERIFIED")
     others = state == "DEFERRED" or bool(case and case.owner_user_id and case.owner_user_id != uid)
     action = (
-        "wait_system"
+        "none"
+        if resolved
+        else "wait_system"
         if waiting
         else "wait_owner"
         if others
@@ -156,7 +164,7 @@ def _row(case, channels, proposal, uid):
         proposal_id=proposal.proposal_id if proposal else None,
         priority=case.priority if case else "P2",
         next_action=action,
-        requires_action=not (waiting or others),
+        requires_action=not (resolved or waiting or others),
         source_channels=sorted(channels),
         signal_count=case.signal_count if case else 0,
         unique_reporters=case.distinct_user_count if case else 0,
@@ -185,14 +193,25 @@ def _snapshot(db, pid, uid):
         )
     }
     rows = []
+    linked_proposal_ids = set()
+    published = _published(db, pid) if proposals else set()
     for case in db.scalars(
-        select(c.Case).filter_by(project_id=pid).where(c.Case.state.not_in(c.CLOSED))
+        select(c.Case).filter_by(project_id=pid).where(c.Case.state != "CLOSED")
     ):
-        proposal = proposals.pop(case.active_proposal_id, None)
+        proposal = proposals.get(case.active_proposal_id)
         if proposal:
+            linked_proposal_ids.add(case.active_proposal_id)
             labels[case.case_id].add(proposal.source)
-        rows.append(_row(case, labels[case.case_id], proposal, uid))
-    rows.extend(_row(None, [p.source], p, uid) for p in proposals.values())
+        rows.append(_row(case, labels[case.case_id], proposal, uid, published))
+    # A regressed case releases its proposal so a new draft can be created.
+    linked_proposal_ids.update(
+        db.scalars(select(Run.proposal_id).filter_by(project_id=pid, status="REGRESSED"))
+    )
+    rows.extend(
+        _row(None, [p.source], p, uid, published)
+        for key, p in proposals.items()
+        if key not in linked_proposal_ids
+    )
     return sorted(
         rows,
         key=lambda row: (
@@ -289,13 +308,16 @@ def inbox(
         else:
             cutoff = time()
             rows = _snapshot(db, project_id, uid)
+            outstanding = [r for r in rows if r["status"] != "VERIFIED_RESOLVED"]
             matches = [r for r in rows if _matches(r, selected, view)]
             payload = dict(
                 binding=binding,
                 cutoff_ts=cutoff,
                 exp=cutoff + 300,
-                outstanding_total=len(rows),
-                by_source=dict(Counter(label for row in rows for label in row["source_channels"])),
+                outstanding_total=len(outstanding),
+                by_source=dict(
+                    Counter(label for row in outstanding for label in row["source_channels"])
+                ),
                 rows=[InboxRow(**r).model_dump(mode="json") for r in matches[:500]],
             )
             while True:
@@ -353,7 +375,10 @@ def detail(request: Request, project_id: str, case_id: str) -> ApiEnvelope[CaseD
         proposal = db.scalar(
             select(Proposal).filter_by(project_id=project_id, proposal_id=case.active_proposal_id)
         )
-        row = _row(case, {s.channel for s in signals}, proposal, actor.user.user_id)
+        published = (
+            _published(db, project_id, proposal_id=case.active_proposal_id) if proposal else set()
+        )
+        row = _row(case, {s.channel for s in signals}, proposal, actor.user.user_id, published)
         row.update(
             domain_key=case.domain_key,
             owner_user_id=case.owner_user_id,

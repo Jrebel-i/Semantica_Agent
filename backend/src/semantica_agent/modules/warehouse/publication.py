@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, defer
 
 from semantica_agent.core.errors import AppError
@@ -282,3 +283,13 @@ def enqueue_verified(
             ),
         )
     )
+    # The import already holds Project (#20). Do not enter the manual IAM (#10) path.
+    from ..distillation.evolution.verification import enqueue_import_alignment
+
+    session.flush()
+    try:
+        with session.begin_nested():
+            enqueue_import_alignment(session, batch)
+    except (AppError, SQLAlchemyError, ValueError, KeyError):
+        # Optional admission must never roll back the imported batch or S07 event.
+        return

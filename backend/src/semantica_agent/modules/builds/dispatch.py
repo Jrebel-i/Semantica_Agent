@@ -33,6 +33,7 @@ def dispatch(engine: Engine, settings: Settings):
                 "distillation.regenerate",
                 "zone_a.migrate",
                 "zone_c_commit",
+                "evolution.auto_alignment",
             )
         ),
     )
