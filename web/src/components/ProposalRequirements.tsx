@@ -1,6 +1,7 @@
+import { Button } from './ui/Button';
 import { useId } from 'react';
 import { labelOf, PENDING_STATUS_META, SOURCE_CHANNEL_LABELS, SOURCE_KIND_LABELS, VERDICT_OPTIONS } from '../lib/reviewLabels';
-import type { ConflictRecord, PendingItemRecord } from './DistillationReviewTabs';
+import type { ConflictRecord, PendingItemRecord } from '../lib/reviewGates';
 import { ReviewMarkdownView } from './ReviewMarkdownView';
 import { Notice } from './ui/Notice';
 import { StatusBadge } from './ui/StatusBadge';
@@ -53,7 +54,7 @@ export interface ProposalRequirementsProps {
   staleVerdictNotice?: string;
 }
 
-const field = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[13px]';
+const field = 'wb-field min-h-9 w-auto min-w-0 max-w-full py-1.5';
 const card = 'min-w-0 space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3';
 
 function PersonalVerification(props: ProposalRequirementsProps) {
@@ -96,8 +97,8 @@ function PersonalVerification(props: ProposalRequirementsProps) {
     <textarea className={`${field} w-full`} aria-label="核验说明" placeholder="核验说明（选填）" rows={2}
       value={props.verdictNote} onChange={event => props.onChangeVerdictNote(event.target.value)} />
     <div className="flex flex-wrap gap-2">
-      <button type="button" className="wb-btn wb-btn-primary" disabled={!canSave} onClick={props.onSaveVerdicts}>保存核验结果</button>
-      <button type="button" className="wb-btn wb-btn-border" onClick={props.onResetVerdicts}>重置核验</button>
+      <Button variant="primary" disabled={!canSave} onClick={props.onSaveVerdicts}>保存核验结果</Button>
+      <Button onClick={props.onResetVerdicts}>重置核验</Button>
     </div>
   </section>;
 }
@@ -126,8 +127,8 @@ function ConflictCard({ conflict, index, onChangeConflict, onQuickResolveConflic
           <ReviewMarkdownView compact text={side?.claim || '未提供口径'} />
           <p className="grow text-xs text-[var(--sub)]">适用范围 · {side?.scope || conflict.scope || '未注明'}
             {' '}有效期 · {side?.effective_window || conflict.effective_window || '未注明'}</p>
-          {onQuickResolveConflict && <button type="button" className="wb-btn wb-btn-border" disabled={!side?.claim?.trim()}
-            onClick={() => onQuickResolveConflict(id, key, rationale.trim() || side?.claim || '')}>采用{label} 口径</button>}
+          {onQuickResolveConflict && <Button disabled={!side?.claim?.trim()}
+            onClick={() => onQuickResolveConflict(id, key, rationale.trim() || side?.claim || '')}>采用{label} 口径</Button>}
         </div>;
       })}
     </div>
@@ -209,7 +210,7 @@ export function ProposalRequirements(props: ProposalRequirementsProps) {
   const saveBlocked = invalidResolvedConflict || invalidResolvedPending;
 
   return <fieldset disabled={props.readOnly || props.busy} aria-label="核验与裁决"
-    className="wb-card min-w-0 space-y-4 p-4 text-sm [overflow-wrap:anywhere]">
+    className="wb-card min-w-0 space-y-4 border-l-4 border-l-[var(--warning)] p-4 text-sm [overflow-wrap:anywhere] sm:p-5">
     {personalSources.length > 0 && <fieldset className="min-w-0" disabled={props.verdictsDisabled}><PersonalVerification {...props} /></fieldset>}
     {openConflicts.length > 0 && <section data-testid="distill-conflicts-section" className="space-y-2">
       <h3 className="font-semibold">冲突裁决</h3>
@@ -235,7 +236,7 @@ export function ProposalRequirements(props: ProposalRequirementsProps) {
       })}
     </section>}
     {showSave && <div className="flex flex-wrap items-center gap-2">
-      <button type="button" className="wb-btn wb-btn-primary" disabled={saveBlocked} onClick={props.onSaveBlockingDraft}>保存裁决草稿</button>
+      <Button variant="primary" disabled={saveBlocked} onClick={props.onSaveBlockingDraft}>保存裁决草稿</Button>
       {saveBlocked && <span className="text-xs text-[var(--warning)]">请先补齐已裁决冲突的理由或已解决核验项的备注</span>}
     </div>}
     {requiresDisclosure && <Notice tone="warning">

@@ -1,4 +1,10 @@
-import { formatShortTime, SOURCE_CHANNEL_LABELS, VERDICT_OPTIONS } from '../lib/reviewLabels';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { TextField } from './ui/FormControls';
+import { IconButton } from './ui/IconButton';
+import { Notice } from './ui/Notice';
+import { Toolbar } from './ui/Toolbar';
+import { formatShortTime, labelOf, SOURCE_CHANNEL_LABELS, VERDICT_OPTIONS, waitingLabels } from '../lib/reviewLabels';
 import {
   resolvePrimaryStatus,
   resolveSourcePresentation,
@@ -30,8 +36,8 @@ import { SignedProposalCheck } from './SignedProposalCheck';
 import { EvidenceExcerptCard } from './EvidenceExcerptCard';
 import { ReviewAuditDetails } from './ReviewAuditDetails';
 import { EvolutionInboxQueue, rowKey, type QueueFilter } from './EvolutionInboxQueue';
-import { ClaimGroupsBar, isVerifiableSource } from './ClaimGroupsBar';
-import { filesConfirmed } from './LayeredCandidateReader';
+import { ClaimGroupsBar } from './ClaimGroupsBar';
+import { filesConfirmed, isEvidenceOnly } from '../lib/reviewFileChecks';
 import { CaseVerificationCard, EvolutionFunnelPanel, type VerificationDraft } from './EvolutionFunnelPanel';
 import { EvolutionGovernancePanel } from './EvolutionGovernancePanel';
 import { PromotionPlannerPanel } from './PromotionPlannerPanel';
@@ -42,8 +48,8 @@ import { AlignmentReview } from './AlignmentReview';
 import { ReviewRegenerate } from './ReviewRegenerate';
 import { ReviewWorkspace, emptySide, disclosureReady, missingApprovalPermission, useReview, field, type Draft } from './ReviewBatch';
 import { FeedbackPanel } from './FeedbackPanel';
-import { useCallback, useEffect, useMemo, useLayoutEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, Plus, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, ArrowLeft, Ellipsis, FileSearch, Plus, RefreshCw } from 'lucide-react';
 import type { components } from '../api/schema.generated';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import {
@@ -72,15 +78,15 @@ import ontologyTemplate from './adp/ontology/air.ontology.yaml?raw';
 import { AssignOntology, JointRevision, ScenarioDelivery } from './ScenarioReview';
 import { commitApprovedRevision, reconcileZoneCCommit, type BatchChange } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
+import { FrozenEvidence, QuarantinedSources } from './ReviewEvidence';
+import { DecisionHistory, ReviewImpact } from './ReviewImpact';
 import {
-  FrozenEvidence,
-  DecisionHistory,
-  ImpactHistoryTab,
+  isVerifiableSource,
   detectBlockingGate,
   remainingVerifications,
   type ConflictRecord,
   type PendingItemRecord,
-} from './DistillationReviewTabs';
+} from '../lib/reviewGates';
 import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
 
 type ProjectItem = components['schemas']['ProjectItem'];
@@ -175,6 +181,7 @@ function ProposalReviewPanel({
 }: DistillationReviewPanelProps & { fixedId?: string; onDenied?: () => void }) {
   const { refreshed, selected, choose, drafts, saveDraft, queues, inboxFilters, deny, sideDrafts, saveSide } = useReview();
   const panel = useRef<HTMLElement>(null);
+  const titleId = useId();
   const rowButtons = useRef(new Map<string, HTMLButtonElement>());
   const key = subView || 'all';
   const deepId =
@@ -1112,9 +1119,9 @@ function ProposalReviewPanel({
       : null;
   const activeView = scopedInspected ?? scopedDetail;
   const isHistoricalView = scopedInspected !== null;
-  const evidenceOnly =
-    !!activeView?.impact_summary?.evidence_only ||
-    (!scopedInspected && (scopedDetail?.evidence_only || scopedDetail?.commit_status === 'evidence_only'));
+  const evidenceOnly = scopedInspected
+    ? !!scopedInspected.impact_summary?.evidence_only
+    : !!scopedDetail && isEvidenceOnly(scopedDetail);
   const restrictedDraft = !canAlign && (detail?.source === 'manual' || evidenceOnly);
   const hasTopic = activeView?.files.some((f) => f.layer === 'knowledge');
   const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
@@ -1338,6 +1345,7 @@ function ProposalReviewPanel({
   });
   const source = resolveSourcePresentation(scopedDetail ?? {});
   const delivery = scopedDetail?.delivery;
+  const waitingReason = (delivery ?? scopedDetail?.delivery_summary)?.waiting_reason;
   const group = delivery?.group_id;
   const needsReconcile = group
     ? delivery?.waiting_reason === 'group_needs_reconcile' ||
@@ -1347,7 +1355,7 @@ function ProposalReviewPanel({
   const canReopen = reopenableStatus && !isHistoricalView && project.status === 'active' && !older && !dirty && !sideDirty && !conflictStale && !submitting;
   const revision = scopedInspected?.revision ?? scopedDetail?.current_revision;
   const accordion =
-    'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-sm [&>summary]:cursor-pointer [&>summary]:font-medium';
+    'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] px-4 py-3 text-sm [&>summary]:cursor-pointer [&>summary]:font-medium [&>summary]:marker:text-[var(--accent)]';
   const metrics = scopedInspected ? scopedInspected.impact_summary?.affected_metrics : scopedDetail?.affected_metrics;
   const verificationStatus = (value: string) => ['PUBLISHED_UNVERIFIED', 'COMMITTED', 'VERIFIED_RESOLVED'].includes(value);
   const verifiable = row?.case_id && verificationStatus(row.status) ? row : related.find((item) => verificationStatus(item.status));
@@ -1405,41 +1413,30 @@ function ProposalReviewPanel({
     <RequestStateView state={listError.kind === 'error' ? { ...listError, onRetry: () => refreshQueue() } : listError} />
   );
   return (
-    <section ref={panel} data-testid="distillation-review-panel" className="min-w-0 space-y-4">
+    <section ref={panel} data-testid="distillation-review-panel" className="w-full min-w-0 space-y-5">
       {!fixedId && (
         <>
-          <header className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <button className="wb-btn wb-btn-border max-[720px]:hidden" onClick={() => setFocus(!focus)}>
-                {focus ? '展开队列' : '专注模式'}
-              </button>
-              <h2 className="text-lg font-semibold">知识审校</h2>
-              {!!pendingTotal && <StatusBadge tone="amber">{pendingTotal} 条待审批</StatusBadge>}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
+          <Toolbar actions={<>
+              <Button
                 data-testid="btn-refresh-distill-queue"
                 disabled={submitting}
                 onClick={() => refreshQueue(true)}
-                className="wb-btn wb-btn-border"
               >
                 <RefreshCw size={16} />
                 <span>刷新</span>
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
                 disabled={submitting || project.status !== 'active' || (!canAlign && project.type === 'knowledge_only')}
                 data-testid="btn-open-new-proposal"
                 onClick={() => {
                   setActionError(null);
                   setCreateOpen(true);
                 }}
-                className="wb-btn wb-btn-primary disabled:opacity-50"
+                variant="primary"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>新建提案</span>
-              </button>
+              </Button>
               <div
                 className="relative"
                 onKeyDown={(event) => {
@@ -1449,14 +1446,14 @@ function ProposalReviewPanel({
                   if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false);
                 }}
               >
-                <button type="button" className="wb-btn wb-btn-border" aria-expanded={menu} aria-label="更多工具" onClick={() => setMenu(!menu)}>
-                  ···
-                </button>
+                <IconButton variant="border" aria-expanded={menu} label="更多工具" onClick={() => setMenu(!menu)}>
+                  <Ellipsis size={18} aria-hidden />
+                </IconButton>
                 {menu && (
                   <div className="absolute right-0 z-20 grid w-52 gap-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-2 shadow-lg">
                     {(['治理策略', '演进漏斗'] as const).map((name) => (
-                      <button
-                        className="wb-btn"
+                      <Button
+                        variant="ghost"
                         key={name}
                         aria-expanded={tool === name}
                         onClick={() => {
@@ -1466,10 +1463,10 @@ function ProposalReviewPanel({
                         }}
                       >
                         {name}
-                      </button>
+                      </Button>
                     ))}
-                    <button
-                      className="wb-btn"
+                    <Button
+                      variant="ghost"
                       aria-pressed={batchMode}
                       onClick={() => {
                         setBatchMode(!batchMode);
@@ -1477,10 +1474,10 @@ function ProposalReviewPanel({
                       }}
                     >
                       批量审校模式
-                    </button>
+                    </Button>
                     {pending && (
-                      <button
-                        className="wb-btn"
+                      <Button
+                        variant="ghost"
                         aria-expanded={assist}
                         onClick={() => {
                           setAssist(!assist);
@@ -1489,13 +1486,18 @@ function ProposalReviewPanel({
                         }}
                       >
                         AI 重生成 / 恢复初稿
-                      </button>
+                      </Button>
                     )}
                   </div>
                 )}
               </div>
-            </div>
-          </header>
+          </>}>
+            <h2 className="text-xl font-semibold">知识审校</h2>
+            {!!pendingTotal && <StatusBadge tone="amber">{pendingTotal} 条待审批</StatusBadge>}
+            <Button size="sm" variant="ghost" aria-pressed={focus} className="max-[720px]:hidden" onClick={() => setFocus(!focus)}>
+              {focus ? '展开队列' : '专注模式'}
+            </Button>
+          </Toolbar>
           {governanceOpened && (
             <div hidden={tool !== '治理策略'}>
               <EvolutionGovernancePanel project={project} canAlign={!!canAlign} onUnauthorized={onUnauthorized} onDenied={denyReview} />
@@ -1504,7 +1506,7 @@ function ProposalReviewPanel({
           {tool === '演进漏斗' && (
             <EvolutionFunnelPanel projectId={project.project_id} revision={funnelRevision} onUnauthorized={onUnauthorized} onDenied={denyReview} />
           )}
-          {batchMode && !selected.size && <p className="wb-note text-sm">批量审校模式 · 逐文件核对后可加入批量审校。</p>}
+          {batchMode && !selected.size && <Notice>批量审校模式 · 逐文件核对后可加入批量审校。</Notice>}
         </>
       )}
       {verificationNotice && <p role="status">{verificationNotice}</p>}
@@ -1514,11 +1516,11 @@ function ProposalReviewPanel({
         </p>
       )}
       <div
-        className={`grid min-w-0 items-start gap-4 [overflow-wrap:anywhere] ${focus || fixedId ? 'grid-cols-1' : 'min-[721px]:grid-cols-[minmax(248px,28%)_minmax(0,1fr)]'}`}
+        className={`grid min-w-0 items-start gap-4 xl:gap-6 [overflow-wrap:anywhere] ${focus || fixedId ? 'grid-cols-1' : 'min-[721px]:grid-cols-[clamp(254px,28%,380px)_minmax(0,1fr)]'}`}
       >
         {!fixedId && (
           <div
-            className={`min-w-0 min-[721px]:sticky min-[721px]:top-0 min-[721px]:max-h-[calc(100dvh-160px)] min-[721px]:overflow-auto ${focus ? 'min-[721px]:hidden' : ''} ${mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
+            className={`min-w-0 min-[721px]:sticky min-[721px]:top-0 min-[721px]:max-h-[calc(100dvh-160px)] min-[721px]:overflow-auto min-[721px]:overscroll-contain min-[721px]:p-1 ${focus ? 'min-[721px]:hidden' : ''} ${mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
           >
             <ReviewProposalQueue
               activeTab={tab}
@@ -1604,15 +1606,15 @@ function ProposalReviewPanel({
           data-testid={selectedCase ? 'distill-case-panel' : 'distill-detail-panel'}
         >
           {!fixedId && (selectedId || selectedCase) && (
-            <button
-              className={`wb-btn wb-btn-border ${selectedCase ? '' : 'min-[721px]:hidden'}`}
+            <Button
+              className={`${selectedCase ? '' : 'min-[721px]:hidden'}`}
               data-testid="btn-mobile-back-to-list"
               disabled={submitting}
               onClick={() => (row ? selectRow() : selectProposal())}
             >
               <ArrowLeft size={15} />
               返回审校列表
-            </button>
+            </Button>
           )}
           {selectedCase ? (
             <>
@@ -1649,16 +1651,16 @@ function ProposalReviewPanel({
               />
             </>
           ) : !selectedId ? (
-            <p className="wb-empty">请从左侧队列选择提案或线索。</p>
+            <EmptyState icon={<FileSearch size={22} />} title="请从左侧队列选择提案或线索。" />
           ) : (
             <>
               {actionNotice && (
                 <div data-testid="distill-action-notice" role="status" className="wb-note flex flex-wrap items-center justify-between gap-2">
                   {actionNotice}
                   {nextPending && (
-                    <button className="wb-btn wb-btn-border" disabled={submitting} onClick={() => selectProposal(nextPending.proposal_id)}>
+                    <Button disabled={submitting} onClick={() => selectProposal(nextPending.proposal_id)}>
                       下一条待审批
-                    </button>
+                    </Button>
                   )}
                 </div>
               )}
@@ -1675,14 +1677,13 @@ function ProposalReviewPanel({
                     </span>
                   </div>
                   {conflictStale && detail && detail.project_id === project.project_id && (
-                    <button
-                      type="button"
+                    <Button
                       data-testid="btn-reload-latest-revision"
                       onClick={() => void loadDetail(detail.proposal_id)}
-                      className="wb-btn wb-btn-border whitespace-normal"
+                      className="whitespace-normal"
                     >
                       重载最新修订并核对本地输入
-                    </button>
+                    </Button>
                   )}
                 </div>
               )}
@@ -1692,11 +1693,11 @@ function ProposalReviewPanel({
                   正在读取修订明细与冻结证据…
                 </div>
               ) : !detail || detail.project_id !== project.project_id || !activeView ? (
-                <button type="button" className="wb-btn wb-btn-border" onClick={() => void loadDetail(selectedId)}>
+                <Button onClick={() => void loadDetail(selectedId)}>
                   {fixedId ? '重新加载关联提案' : '重新加载提案'}
-                </button>
+                </Button>
               ) : (
-                <div className="min-w-0 space-y-4" key={JSON.stringify([selectedId, revision])}>
+                <div className="min-w-0 space-y-4 [&_:focus]:scroll-mb-48 sm:[&_:focus]:scroll-mb-32" key={JSON.stringify([selectedId, revision])}>
                   {!isHistoricalView && detail.status !== 'pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
                   {older && (
                     <div role="alert" className="wb-note wb-note-amber space-y-2 text-sm">
@@ -1707,8 +1708,8 @@ function ProposalReviewPanel({
                           {JSON.stringify({ ...older, detail: undefined }, null, 2)}
                         </pre>
                       </details>
-                      <button
-                        className="wb-btn wb-btn-danger whitespace-normal"
+                      <Button
+                        variant="danger" className="whitespace-normal"
                         onClick={() => {
                           saveDraft(detail.proposal_id);
                           setOlder(null);
@@ -1716,22 +1717,22 @@ function ProposalReviewPanel({
                         }}
                       >
                         舍弃旧版人工稿，使用当前修订
-                      </button>
+                      </Button>
                     </div>
                   )}
                   {selected.get(detail.proposal_id)?.error && (
-                    <button className="wb-btn wb-btn-border" disabled={submitting} onClick={() => void loadDetail(detail.proposal_id)}>
+                    <Button disabled={submitting} onClick={() => void loadDetail(detail.proposal_id)}>
                       核对最新修订
-                    </button>
+                    </Button>
                   )}
                   {assetsRequired && <p className="text-sm text-[var(--warning)]">{assetsRequired}</p>}
                   {restrictedDraft && <p className="text-sm text-[var(--sub)]">文件仅供核对。修改手工文件或仅证据修订需要知识资产权限。</p>}
                   {!isHistoricalView && detail.commit_status === 'conflict' && (
                     <div data-testid="commit-conflict-banner" className="wb-note wb-note-bad">
                       {detail.commit_error_code ?? 'BASE_COMMIT_STALE'} · {detail.commit_error_message ?? '基线已变化，请核对差异后重新审校。'}
-                      <button className="wb-btn wb-btn-border" data-testid="btn-rebase-preserve-draft" onClick={() => jump(changes.current)}>
+                      <Button data-testid="btn-rebase-preserve-draft" onClick={() => jump(changes.current)}>
                         保留人工草稿，核对变更
-                      </button>
+                      </Button>
                     </div>
                   )}
                   <ProposalHeaderCard
@@ -1773,6 +1774,7 @@ function ProposalReviewPanel({
                                   : (status.step ?? 'approved'),
                             releaseVersion: delivery?.current_release ?? detail.delivery_summary?.current_release,
                             summaryText: status.hint || delivery?.failure || status.label,
+                            waitingLabel: waitingReason ? labelOf(waitingLabels, waitingReason, '等待原因未知') : undefined,
                             eligibilityNotice: status.eligibilityNotice,
                             needsReconcile,
                             onReconcile:
@@ -1893,9 +1895,9 @@ function ProposalReviewPanel({
                         }
                       />
                       {canAlign && !!topicBindings.length && !isHistoricalView && (
-                        <button className="wb-btn wb-btn-border" disabled={!canSaveDraft || fileDirty} onClick={() => void submitPatchDraft(false)}>
+                        <Button disabled={!canSaveDraft || fileDirty} onClick={() => void submitPatchDraft(false)}>
                           保存专题依据并重新审校
-                        </button>
+                        </Button>
                       )}
                     </>
                   )}
@@ -1906,8 +1908,8 @@ function ProposalReviewPanel({
                         <summary>核对旧版核验草稿</summary>
                         <pre>{JSON.stringify(staleSide, null, 2)}</pre>
                       </details>
-                      <button
-                        className="wb-btn"
+                      <Button
+                        variant="ghost"
                         onClick={() => {
                           const conclusions = Object.fromEntries(
                             Object.entries(staleSide.conclusions).filter(([id]) => personalSources.some((source) => source.source_id === id))
@@ -1916,10 +1918,10 @@ function ProposalReviewPanel({
                         }}
                       >
                         恢复到当前版本
-                      </button>
-                      <button className="wb-btn" onClick={() => saveSide(sideScope)}>
+                      </Button>
+                      <Button variant="ghost" onClick={() => saveSide(sideScope)}>
                         舍弃旧版核验草稿
-                      </button>
+                      </Button>
                     </div>
                   )}
                   <ProposalRequirements
@@ -2024,6 +2026,7 @@ function ProposalReviewPanel({
                               ...scopedInspected,
                               semantic_diffs: scopedInspected.semantic_diffs,
                               semantic_diff_facts: scopedInspected.semantic_diff_facts,
+                              evidence_only: evidenceOnly,
                               commit_status: null,
                             }
                           : detail
@@ -2103,6 +2106,7 @@ function ProposalReviewPanel({
                     onToggle={(event) => setMoreEvidence(event.currentTarget.open)}
                   >
                     <summary>更多依据</summary>
+                    <QuarantinedSources items={activeView.pending_items} />
                     {activeView.evidence_items?.map((item, index) => (
                       <FrozenEvidence key={index} item={item} testId={`evidence-anchor-${item.evidence_id ?? index}`} />
                     ))}
@@ -2123,14 +2127,13 @@ function ProposalReviewPanel({
                   <details className={accordion}>
                     <summary>影响范围与下游依赖</summary>
                     {Array.isArray(metrics) && !!metrics.length && <p>受影响指标 · {metrics.map(String).join('、')}</p>}
-                    <ImpactHistoryTab detail={detail} activeView={activeView} impactOnly />
+                    <ReviewImpact activeView={activeView} />
                   </details>
                   <details className={accordion}>
                     <summary>修订与审批记录</summary>
                     {detail.revisions.map((item) => (
-                      <button
+                      <Button
                         key={item.revision}
-                        className="wb-btn wb-btn-border"
                         disabled={submitting}
                         data-testid={`btn-inspect-rev-${item.revision}`}
                         onClick={() =>
@@ -2138,7 +2141,7 @@ function ProposalReviewPanel({
                         }
                       >
                         第 {item.revision} 次修订 · {item.summary_note}
-                      </button>
+                      </Button>
                     ))}
                     <DecisionHistory detail={detail} />
                   </details>
@@ -2201,21 +2204,21 @@ function ProposalReviewPanel({
                         : []),
                     ]}
                   />
-                  {!isHistoricalView && project.status === 'active' && (
-                    <div className="wb-decision-bar sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-2 bg-[var(--paper)] p-3">
+                  {!isHistoricalView && project.status === 'active' && (dirty || pending || reopenableStatus) && (
+                    <div role="group" aria-label="审校操作" className="wb-decision-bar z-10 justify-end rounded-t-xl border-x border-[var(--line)] bg-[var(--surface-raised)] px-3 shadow-surface-lg sm:px-4">
                       {dirty ? (
                         <>
                           <input
                             aria-label="修订说明"
                             placeholder="修订说明（选填）"
                             data-testid="input-distill-summary-note"
-                            className={`${field} flex-1`}
                             value={summaryNote}
+                            className="wb-field min-h-9 min-w-0 flex-[1_1_14rem]"
                             disabled={submitting}
                             onChange={(event) => setSummaryNote(event.target.value)}
                           />
-                          <button
-                            className="wb-btn"
+                          <Button
+                            variant="ghost"
                             disabled={submitting}
                             onClick={() => {
                               syncDraftBuffers(detail);
@@ -2223,37 +2226,35 @@ function ProposalReviewPanel({
                             }}
                           >
                             撤销全部修改
-                          </button>
+                          </Button>
                           {jointDirty && <span role="status">请在「联合修改其他关联文件」中预览整份修订并联合送审。</span>}
-                          <button
-                            className="wb-btn wb-btn-border"
+                          <Button
                             data-testid="btn-distill-save-draft"
                             disabled={!canSaveDraft}
                             onClick={() => void submitPatchDraft(fileDirty)}
                           >
                             仅保存草稿
-                          </button>
-                          <button
-                            className="wb-btn wb-btn-primary"
+                          </Button>
+                          <Button
+                            variant="primary"
                             disabled={!canSaveDraft}
                             onClick={() => void submitPatchDraft(fileDirty, undefined, undefined, true)}
                           >
                             保存并进入核对
-                          </button>
+                          </Button>
                         </>
                       ) : pending ? (
                         <>
                           {batchVisible && (
-                            <button
-                              className="wb-btn wb-btn-border"
+                            <Button
                               disabled={!canBatch || submitting}
                               onClick={() => (reviewed ? choose(selectedId) : openCheck(!canApprove))}
                             >
                               {reviewed ? '移出批量' : '逐文件核对'}
-                            </button>
+                            </Button>
                           )}
-                          <button
-                            className="wb-btn"
+                          <Button
+                            variant="ghost"
                             disabled={!writable || sideDirty}
                             aria-expanded={rejecting}
                             onClick={() => {
@@ -2263,12 +2264,12 @@ function ProposalReviewPanel({
                             }}
                           >
                             {rejecting ? '取消驳回' : '驳回'}
-                          </button>
+                          </Button>
                           {rejecting && (
                             <>
                               <input
                                 autoFocus
-                                className={`${field} flex-1`}
+                                className="wb-field min-h-9 min-w-0 flex-[1_1_14rem]"
                                 aria-label="驳回理由"
                                 placeholder="请填写驳回理由"
                                 data-testid="distill-review-comment"
@@ -2276,19 +2277,18 @@ function ProposalReviewPanel({
                                 value={reviewComment}
                                 onChange={(event) => setReviewComment(event.target.value)}
                               />
-                              <button
-                                className="wb-btn wb-btn-danger"
+                              <Button
+                                variant="danger"
                                 disabled={!writable || sideDirty || !reviewComment.trim()}
                                 data-testid="btn-distill-reject"
                                 onClick={reject}
                               >
                                 确认驳回
-                              </button>
+                              </Button>
                             </>
                           )}
                           {!restrictedDraft && !evidenceOnly && (
-                            <button
-                              className="wb-btn wb-btn-border"
+                            <Button
                               disabled={!writable || sideDirty}
                               onClick={() => {
                                 setChecking(false);
@@ -2296,22 +2296,22 @@ function ProposalReviewPanel({
                               }}
                             >
                               不同意，直接修改
-                            </button>
+                            </Button>
                           )}
-                          <button
-                            className="wb-btn wb-btn-primary"
+                          <Button
+                            variant="primary"
                             disabled={!canApprove}
                             data-testid="btn-distill-approve"
                             onClick={() => openCheck()}
                           >
                             核对并{approveResolution.primaryLabel ?? '批准'}
-                          </button>
+                          </Button>
                         </>
                       ) : (
                         reopenableStatus && (
-                          <button className="wb-btn wb-btn-border" disabled={!canReopen} data-testid="btn-distill-reopen" onClick={handleReopen}>
+                          <Button disabled={!canReopen} data-testid="btn-distill-reopen" onClick={handleReopen}>
                             {detail.status === 'rejected' ? '重开并修改' : '重开修订'}
-                          </button>
+                          </Button>
                         )
                       )}
                     </div>
@@ -2360,16 +2360,8 @@ function ProposalReviewPanel({
               </label>
             )}
           </div>
-          <label className="block">
-            <span className="text-[var(--muted)]">提案标题</span>
-            <input
-              data-testid="create-proposal-title"
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="例如：补充区域概念或对齐 B 区字段变更"
-              className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
-            />
-          </label>
+          <TextField id={titleId} label="提案标题" size="medium" data-testid="create-proposal-title"
+            value={newTitle} onValue={setNewTitle} placeholder="例如：补充区域概念或对齐 B 区字段变更" />
           {newSource === 'unassigned' ? (
             <>
               <p>仅保存审校提案。待归属本体并获批发布后，指标才可检索和解释。</p>
@@ -2439,18 +2431,17 @@ function ProposalReviewPanel({
             </>
           )}
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setCreateOpen(false)} className="rounded-lg border border-[var(--line)] px-3 py-1.5">
+            <Button onClick={() => setCreateOpen(false)}>
               取消
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
               disabled={submitting}
               data-testid="btn-submit-create-proposal"
               onClick={() => void handleCreateProposal()}
-              className="rounded-lg bg-[var(--primary)] px-3 py-1.5 font-medium text-white disabled:opacity-50"
+              variant="primary"
             >
               提交提案
-            </button>
+            </Button>
           </div>
         </div>
       </AccessibleModal>

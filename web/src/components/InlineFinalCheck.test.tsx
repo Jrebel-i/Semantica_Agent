@@ -147,6 +147,16 @@ describe('InlineFinalCheck', () => {
     expect(screen.getByText(baseFiles[0].content_sha256)).toBeVisible();
   });
 
+  it('定位下一未核对文件只移动焦点，连续定位也不确认文件', () => {
+    const { props } = setup({ checkedFileKeys: new Set([keys[0]]) });
+    const locate = screen.getByRole('button', { name: '定位下一未核对' });
+    fireEvent.click(locate);
+    fireEvent.click(locate);
+    expect(screen.getAllByRole('checkbox')[1]).toHaveFocus();
+    expect(props.onToggleFile).not.toHaveBeenCalled();
+    expect(confirmBtn()).toBeDisabled();
+  });
+
   it('逐文件按路径和指纹核对，全部完成才允许批准或加入批量审校（含单文件提案）', () => {
     const { props, update } = setup({ checkedFileKeys: new Set(), allowBatch: true, onAddToBatch: vi.fn() });
     const batch = screen.getByRole('button', { name: '加入批量审校' });

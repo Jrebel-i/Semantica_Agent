@@ -1,3 +1,4 @@
+import { Button } from './ui/Button';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ApiResult } from '../lib/apiClient';
 import type { components } from '../api/schema.generated';
@@ -52,7 +53,7 @@ export function PublishedRevision({projectId,proposal,revision,onDenied}:{
     setCatalog({...current,evidence_manifest:entries});
   }
   return <section className="space-y-2 text-xs">
-    <button className={control} onClick={()=>void check()}>核对当前发布与获批修订</button>
+    <Button onClick={()=>void check()}>核对当前发布与获批修订</Button>
     {message && <p role="status">{message}</p>}
     {catalog && <EvidenceList catalog={catalog}/>}
   </section>;
@@ -130,11 +131,11 @@ export function ReplaceEvidence({ projectId, release, row, base }: { projectId: 
             <input className={control} required value={span[key]} type={n < 2 ? 'text' : 'number'} min={key === 'end_line' ? span.start_line : 1}
               onChange={e => setSpans(spans.map((s, j) => i === j ? { ...s, [key]: n < 2 ? e.target.value : Number(e.target.value) } : s))} />
           </label>)}
-          {spans.length > 1 && <button type="button" className={control} onClick={() => setSpans(spans.filter((_, j) => j !== i))}>移除来源</button>}
+          {spans.length > 1 && <Button onClick={() => setSpans(spans.filter((_, j) => j !== i))}>移除来源</Button>}
         </div>)}
-        <button type="button" className={control} onClick={() => setSpans([...spans, blank()])}>添加来源</button>
-        {stale && <button type="button" className={control} onClick={() => void refresh()}>刷新审批基准</button>}
-        <button disabled={stale} className="ml-2 rounded-lg bg-[var(--primary)] p-2 text-white disabled:opacity-50">仅送审证据</button>
+        <Button onClick={() => setSpans([...spans, blank()])}>添加来源</Button>
+        {stale && <Button onClick={() => void refresh()}>刷新审批基准</Button>}
+        <Button type="submit" variant="primary" disabled={stale} className="ml-2">仅送审证据</Button>
       </fieldset>
       <p role="status">{message}</p>
     </form>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { waitingLabels } from '../components/DeliveryV2Badge';
+import { waitingLabels } from './reviewLabels';
 import {
   formatProposerText, formatReviewerText, getLayerSummary, groupFilesByLayer, resolveApproveAction,
   resolvePrimaryStatus, resolveSourcePresentation, summarizeBusinessRisks,
@@ -52,6 +52,7 @@ describe('单一主状态', () => {
   it('穷尽交付组件中的 30 种原因', () => {
     const reasons = cases.flatMap(([, , values]) => [...values]);
     expect(reasons).toHaveLength(30);
+    expect(new Set(Object.values(waitingLabels)).size).toBe(30);
     expect(reasons.sort()).toEqual(Object.keys(waitingLabels).sort());
   });
   for (const [label, tone, reasons] of cases) {

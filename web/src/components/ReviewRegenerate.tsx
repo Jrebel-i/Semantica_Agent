@@ -1,3 +1,4 @@
+import { Button } from './ui/Button';
 import {MigrationReview} from './MigrationReview';
 import {KnowledgeMigration} from './KnowledgeMigration';
 import {useEffect,useRef,useState} from 'react';
@@ -76,13 +77,13 @@ export function ReviewRegenerate({detail:d,platformAdmin,canGenerate,canMigrate,
     <div className="flex flex-wrap items-center gap-2">
       {canLink && <KnowledgeMigration onAccessLost={onDenied} platformAdmin={platformAdmin} projectId={d.project_id} proposal={d} disabled={busy || pending || blocked}
         onReview={()=>void generate()}/>}
-      {canRead && <button className={field} disabled={busy || pending} onClick={()=>void generate()}>刷新预览</button>}
+      {canRead && <Button disabled={busy || pending} onClick={()=>void generate()}>刷新预览</Button>}
       {eligible && !synthesis && <>
         <input className={field+' flex-1'} value={hint} aria-label="重生成提示" placeholder="重生成提示（选填）"
           maxLength={400} disabled={busy || pending} onChange={e=>setHint(e.target.value)}/>
-        <button className={field} disabled={busy || pending || preview?.status==='queued'} onClick={()=>void generate(true)}>重生成预览</button>
+        <Button disabled={busy || pending || preview?.status==='queued'} onClick={()=>void generate(true)}>重生成预览</Button>
       </>}
-      <button className={field} disabled={busy || pending || blocked} onClick={()=>setReset(true)}>恢复初稿</button>
+      <Button disabled={busy || pending || blocked} onClick={()=>setReset(true)}>恢复初稿</Button>
     </div>
     {canMigrate && (canLink || d.source==='migration') && <MigrationReview access={{projectId:d.project_id,onDenied}} proposal={d.proposal_id} revision={expected_revision}/>}
     {error && <p role="alert">{error}</p>}
@@ -105,14 +106,14 @@ export function ReviewRegenerate({detail:d,platformAdmin,canGenerate,canMigrate,
           <p>冲突 {(draft.conflicts ?? d.conflicts)?.length ?? 0} · 待核实 {(draft.pending_items ?? d.pending_items)?.length ?? 0}</p>
         </section>
       </div>
-      <button className={field} disabled={blocked || busy || pending || !preview?.preview_id ||
+      <Button disabled={blocked || busy || pending || !preview?.preview_id ||
         draft.expected_revision!==expected_revision || !draft.files?.length}
-        onClick={()=>void save(preview?.preview_id)}>采纳为新修订</button>
+        onClick={()=>void save(preview?.preview_id)}>采纳为新修订</Button>
       <p>采纳会替换已保存内容，保留历史并重新审校。</p>
     </div>}
     <AccessibleModal open={reset} onClose={()=>setReset(false)} title="恢复初稿">
       <p>将用最初的提案替换当前 rev {expected_revision}，生成待审修订并保留历史。</p>
-      <button className={field} disabled={blocked || busy} onClick={()=>void save()}>确认恢复为新修订</button>
+      <Button disabled={blocked || busy} onClick={()=>void save()}>确认恢复为新修订</Button>
     </AccessibleModal>
   </div>;
 }

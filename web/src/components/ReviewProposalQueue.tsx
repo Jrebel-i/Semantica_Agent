@@ -1,6 +1,9 @@
 import { useEffect, useId, useState, type ReactNode } from 'react';
 import { Search, X } from 'lucide-react';
 import { formatShortTime, labelOf, PROPOSAL_STATUS_LABELS, SOURCE_CHANNEL_LABELS } from '../lib/reviewLabels';
+import { Button } from './ui/Button';
+import { IconButton } from './ui/IconButton';
+import { PageControls } from './ui/PageControls';
 import { EmptyState } from './ui/EmptyState';
 import { StatusBadge } from './ui/StatusBadge';
 import type { DistillationProposalSummary } from '../lib/distillationApi';
@@ -136,12 +139,12 @@ function ProposalList(props: ReviewProposalQueueProps) {
       <div className={`${field} flex flex-1 items-center gap-1 py-0 pr-0`}>
         <input className="min-w-0 flex-1 bg-transparent py-2" aria-label="提案关键词" placeholder="搜索提案"
           maxLength={200} disabled={disabled} value={keyword} onChange={event => setKeyword(event.target.value)} />
-        {(keyword || filters.keyword) && <button type="button" disabled={disabled} className="wb-icon-btn"
-          aria-label="清空搜索" onClick={() => search('')}><X size={14} /></button>}
-        <button type="submit" disabled={disabled} className="wb-icon-btn" aria-label="搜索提案"><Search size={16} /></button>
+        {(keyword || filters.keyword) && <IconButton size="sm" disabled={disabled}
+          label="清空搜索" onClick={() => search('')}><X size={14} /></IconButton>}
+        <IconButton size="sm" type="submit" disabled={disabled} label="搜索提案"><Search size={16} /></IconButton>
       </div>
-      <button type="button" disabled={disabled} className="wb-btn wb-btn-border px-2" aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}>筛选{count > 0 && <span className="wb-chip px-1.5">{count}</span>}</button>
+      <Button disabled={disabled} className="shrink-0 px-2" aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>筛选{count > 0 && <StatusBadge tone="info">{count}</StatusBadge>}</Button>
     </form>
     {expanded && <fieldset disabled={disabled} className="grid min-w-0 grid-cols-2 gap-1.5">
       <select className={field} aria-label="提案来源" value={filters.source}
@@ -162,7 +165,7 @@ function ProposalList(props: ReviewProposalQueueProps) {
         <option value="">全部状态</option>
         {Object.entries(statuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>}
-      <button type="button" className="wb-btn text-xs text-[var(--accent)]" onClick={reset}>重置筛选</button>
+      <Button variant="ghost" size="sm" className="text-[var(--accent)]" onClick={reset}>重置筛选</Button>
     </fieldset>}
     {error}
     {loading ? <p role="status" className="wb-empty">正在加载提案…</p> : items.length ? items.map(item => {
@@ -175,7 +178,7 @@ function ProposalList(props: ReviewProposalQueueProps) {
           if (node) props.itemButtonRefs?.set(id, node);
           else props.itemButtonRefs?.delete(id);
         }}
-        className="block w-full space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 text-left hover:bg-[var(--tint2)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)]">
+        className="block w-full space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 text-left hover:border-[var(--control-border)] hover:bg-[var(--tint2)] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:ring-1 aria-pressed:ring-inset aria-pressed:ring-[var(--accent)]">
         <span className="flex items-start justify-between gap-2">
           <span className="min-w-0 font-semibold">{item.title}</span>
           <span data-testid={`distill-status-${id}`}><StatusBadge tone={view.statusTone}>{view.statusLabel}</StatusBadge></span>
@@ -196,13 +199,8 @@ function ProposalList(props: ReviewProposalQueueProps) {
         </span>
       </button>;
     }) : !error && <EmptyState title={filtered ? '暂无匹配的提案' : activeTab === 'pending' ? '暂无待审提案' : '暂无提案'}
-      action={filtered && <button type="button" className="wb-btn wb-btn-border" disabled={disabled} onClick={reset}>清空筛选</button>} />}
-    {(total > pageSize || page > 1) && <div className="flex items-center justify-between text-xs text-[var(--sub)]">
-      <button type="button" className="wb-btn wb-btn-border" disabled={disabled || loading || page <= 1}
-        onClick={() => onPageChange(page - 1)}>上一页</button>
-      第 {page} 页 · 共 {total} 项
-      <button type="button" className="wb-btn wb-btn-border" disabled={disabled || loading || page * pageSize >= total}
-        onClick={() => onPageChange(page + 1)}>下一页</button>
-    </div>}
+      action={filtered && <Button disabled={disabled} onClick={reset}>清空筛选</Button>} />}
+    <PageControls prefix="distill" page={page} total={total} totalPages={Math.max(page, Math.ceil(total / pageSize))}
+      busy={disabled || loading} setPage={update => onPageChange(update(page))} />
   </>;
 }
