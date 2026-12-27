@@ -413,6 +413,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       expect(screen.getByTestId('select-folder-air/archive')).toBeInTheDocument();
     });
     expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
+    expect(await screen.findByText('air/archive/spec.md')).toBeVisible();
     await user.clear(screen.getByTestId('zone-a-search-input'));
     await waitFor(() => {
       expect(screen.queryByTestId('select-folder-air/archive')).not.toBeInTheDocument();
@@ -696,6 +697,12 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     expect(mdArticle.querySelector('h1')).toHaveTextContent('口径变体：美元GMV');
     expect(mdArticle.querySelector('code')).toHaveTextContent('fp_cbf69831');
     expect(screen.getByTestId('btn-view-markdown')).toHaveAttribute('aria-pressed', 'true');
+    screen.getByTestId('tab-doc-original').focus();
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByTestId('tab-doc-candidates')).toHaveFocus();
+    expect(screen.getByTestId('zone-a-candidates-panel')).toBeVisible();
+    await user.keyboard('{Home}');
+    expect(screen.getByTestId('tab-doc-original')).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByText(/后台只用平台凭据/)).not.toBeInTheDocument();
     expect(screen.queryByText(/8a6cf67d6a1156c2/)).not.toBeInTheDocument();
 

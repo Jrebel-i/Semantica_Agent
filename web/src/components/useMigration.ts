@@ -10,8 +10,6 @@ export type Access={
   onUnauthorized?:ApiRequestOptions['onUnauthorized'];
   onDenied:(result:ApiResult<unknown>)=>void;
 };
-export const field='min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px] hover:bg-[var(--hover)] disabled:opacity-50';
-export const primary='rounded-lg bg-[#24533f] px-3 py-2 text-[13px] font-medium text-white disabled:opacity-50';
 
 export function migrationIssue(code:string){
   if(code==='A_SNAPSHOT_MISMATCH') return '导入清单不匹配，请刷新原文与版本。';

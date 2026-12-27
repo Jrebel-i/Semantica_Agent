@@ -1,6 +1,11 @@
+import { EmptyState } from './ui/EmptyState';
+import { PageHeader } from './ui/PageHeader';
+import { StatusBadge } from './ui/StatusBadge';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 import {useEffect,useRef,useState} from 'react';
 import {ModelRecord} from './MigrationModels';
-import {field,useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
+import {useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
 import {MigrationRun} from './MigrationRun';
 
 import {Pager,phase} from './MigrationProgress';
@@ -24,7 +29,7 @@ export function MigrationTasks({access,initial,back,selectBaseline}:Props){
     }else back();
   }
   return <>
-    <button ref={top} className={field} onClick={goBack}>{run?'返回概念列表':task?'返回迁移任务':'返回范围选择'}</button>
+    <Button ref={top} onClick={goBack}>{run?'返回概念列表':task?'返回迁移任务':'返回范围选择'}</Button>
     {run?<MigrationRun key={run} id={run} access={access} onChange={setRun}/>:
       task?<Concepts access={access} task={task} page={runsPage} restore={restore} change={setRunsPage} open={setRun}/>:
       <History access={access} page={tasksPage} restore={restore} change={setTasksPage}
@@ -33,46 +38,47 @@ export function MigrationTasks({access,initial,back,selectBaseline}:Props){
 }
 
 type ListProps={access:Access;page:number;restore:string;change:(page:number)=>void;open:(id:string)=>void};
-const row='block w-full rounded-lg border border-[var(--line)] p-3 text-left hover:bg-[var(--tint)]';
+const row='w-full min-w-0 flex-col items-start whitespace-normal p-3 text-left [overflow-wrap:anywhere]';
 const modes:Record<string,string>={full:'全量',incremental:'增量',selected:'指定范围'};
 function History({access,page,restore,change,open,selectBaseline}:ListProps & Pick<Props,'selectBaseline'>){
   const {data,busy,error,refresh}=useMigrationPage<Schema['MigrationTaskSummary']>(access,'tasks?page='+page+'&page_size=10');
   return <>
-    <div className="flex items-center justify-between"><h3>迁移任务</h3>
-      <button className={field} disabled={busy} onClick={refresh}>刷新任务</button>
-    </div>
-    {busy && <p role="status">正在读取任务…</p>}
-    {error && <p role="alert">{error}</p>}
-    {data && !data.items.length && <p>暂无迁移任务。</p>}
-    {data?.items.map(t=><div key={t.task_id} className="space-y-1">
-      <button autoFocus={t.task_id===restore} className={row} onClick={()=>open(t.task_id)}>
-        <strong>{modes[t.mode] ?? t.mode} · 已归并 {t.merged}/{t.total} · 待核对 {t.blocked}</strong>
-        <p className="text-xs text-[var(--muted)]">{new Date(t.created_at).toLocaleString()} · 发布 {t.release_id} · 任务 {t.task_id}</p>
-      </button>
+    <PageHeader as="h2" compact title="迁移任务" actions={
+      <Button size="sm" disabled={busy} onClick={refresh}>刷新任务</Button>
+    }/>
+    {busy && <Notice>正在读取任务…</Notice>}
+    {error && <Notice tone="danger">{error}</Notice>}
+    {data && !data.items.length && <EmptyState title="暂无迁移任务。" description="返回范围选择，预览要迁移的文档和取证范围。"/>}
+    {data?.items.map(t=><div key={t.task_id} className="flex flex-wrap items-center gap-2">
+      <Button autoFocus={t.task_id===restore} className={`${row} flex-1 basis-64`} onClick={()=>open(t.task_id)}>
+        <span className="flex flex-wrap items-center gap-2">
+          <strong>{modes[t.mode] ?? t.mode} · 已归并 {t.merged}/{t.total}</strong>
+          <StatusBadge tone={t.blocked ? 'amber' : 'neutral'}>待核对 {t.blocked}</StatusBadge>
+        </span>
+        <span className="text-xs text-[var(--muted)]">{new Date(t.created_at).toLocaleString()} · 发布 {t.release_id} · 任务 {t.task_id}</span>
+      </Button>
       {selectBaseline && t.mode!=='selected' && t.total>0 && t.merged===t.total &&
-        <button className={field} onClick={()=>selectBaseline(t.task_id)}>用作增量基准</button>}
+        <Button onClick={()=>selectBaseline(t.task_id)}>用作增量基准</Button>}
     </div>)}
     <Pager page={page} pages={data?.total_pages ?? 0} change={change}/>
   </>;
 }
 function Concepts({access,task,page,restore,change,open}:ListProps & {task:string}){
   const {data,busy,error,refresh,conflict}=useMigrationPage<Run>(access,'tasks/'+encodeURIComponent(task)+'?page='+page+'&page_size=10');
-  if(data?.items.some(r=>r.project_id!==access.projectId || r.task_id!==task)) return <p role="alert">任务归属不一致，请重新核对。</p>;
+  if(data?.items.some(r=>r.project_id!==access.projectId || r.task_id!==task)) return <Notice tone="danger">任务归属不一致，请重新核对。</Notice>;
   return <>
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3>任务 {task} · {data?.total ?? '…'} 个概念</h3>
-      <button className={field} disabled={busy} onClick={refresh}>刷新进度</button>
-    </div>
+    <PageHeader as="h2" compact title="任务进度" subtitle={`任务 ${task} · ${data?.total ?? '…'} 个概念`}
+      actions={<Button size="sm" disabled={busy} onClick={refresh}>刷新进度</Button>}/>
     <ModelRecord/>
-    {busy && <p role="status">正在读取概念…</p>}
-    {error && <p role="alert">{error}</p>}
+    {busy && <Notice>正在读取概念…</Notice>}
+    {error && <Notice tone="danger">{error}</Notice>}
     {conflict && <ExpiredRuns task={task} access={access} open={open}/>}
-    {data?.items.map(r=><button key={r.synthesis_run_id} autoFocus={r.synthesis_run_id===restore}
+    {data?.items.map(r=><Button key={r.synthesis_run_id} autoFocus={r.synthesis_run_id===restore}
       className={row} onClick={()=>open(r.synthesis_run_id)}>
       <strong>{r.target} · {phase(r)}</strong>
-      <p>已归并 {r.coverage.merged}/{r.coverage.denominator} · 未读 {r.coverage.by_status.PENDING ?? 0} · 冲突 {r.coverage.by_status.CONFLICTED ?? 0}</p>
-      {r.blocker && <p>{r.blocker}</p>}
-    </button>)}
+      <span>已归并 {r.coverage.merged}/{r.coverage.denominator} · 未读 {r.coverage.by_status.PENDING ?? 0} · 冲突 {r.coverage.by_status.CONFLICTED ?? 0}</span>
+      {r.blocker && <span className="rounded-md bg-[var(--warm)] px-2 py-1 text-[var(--warning)]">{r.blocker}</span>}
+    </Button>)}
     <Pager page={page} pages={data?.total_pages ?? 0} change={change}/>
   </>;
 }
@@ -92,16 +98,16 @@ function ExpiredRuns({access,task,open}:Pick<ListProps,'access'|'open'> & {task:
     void send<Schema['TaskReferences']>('tasks/'+encodeURIComponent(task)+'/references').then(setReferences);
   },[task]);
   return <div className="space-y-3">
-    <p>冻结版本已过期，无法读取原执行详情。请核对执行编号。</p>
-    {error && <p role="alert">{error}</p>}
+    <Notice tone="warning">冻结版本已过期，无法读取原执行详情。请核对执行编号。</Notice>
+    {error && <Notice tone="danger">{error}</Notice>}
     {references?.items.map(ref=><div key={ref.synthesis_run_id} className="flex flex-wrap items-center gap-2">
       执行 {ref.synthesis_run_id}
       {ref.available_actions?.includes('reanalyze') ? confirmation?.id===ref.synthesis_run_id ? <>
         <p>将使用最新发布创建新执行，可能重新计费。原人工稿会保留。</p>
-        <button className={field} disabled={busy} onClick={()=>void recover(ref)}>确认用最新版重新分析</button>
-        <button className={field} disabled={busy} onClick={()=>setConfirmation(undefined)}>返回</button>
-      </> : <button className={field} disabled={busy || !!confirmation}
-        onClick={()=>setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()})}>用最新版重新分析</button>
+        <Button disabled={busy} onClick={()=>void recover(ref)}>确认用最新版重新分析</Button>
+        <Button disabled={busy} onClick={()=>setConfirmation(undefined)}>返回</Button>
+      </> : <Button disabled={busy || !!confirmation}
+        onClick={()=>setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()})}>用最新版重新分析</Button>
         : <span>当前无可用恢复操作</span>}
     </div>)}
   </div>;

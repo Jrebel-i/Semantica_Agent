@@ -4,7 +4,6 @@ import {
   areAllFoldersExpanded,
   collectAllFolderPaths,
   collectAncestorPaths,
-  collectFolderPathSet,
   countFolderNodes,
   defaultExpandedFolders,
   directFolderCount,
@@ -16,6 +15,10 @@ import {
   documentSelection,
   shouldShowRootPager,
 } from './zoneATree';
+
+function collectFolderPathSet(nodes: ZoneAFolderNode[]) {
+  return new Set(Array.from(foldersInOrder(nodes), node => node.path));
+}
 
 function folder(
   path: string,
