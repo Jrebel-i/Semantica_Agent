@@ -1,3 +1,4 @@
+import { listWarehouseBuilds, startColdstartBuild } from '../lib/promotionApi';
 import { useDraftDismissal } from './useDraftDismissal';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
@@ -104,7 +105,11 @@ interface Props {
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }
 
-export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthorized }: Props) {
+export function BuildPanel(props: Props) {
+  return <ProjectBuildPanel key={props.project.project_id} {...props} />;
+}
+
+function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthorized }: Props) {
   const [history, setHistory] = useState<BuildPage | null>(null);
   const [problem, setProblem] = useState<RequestViewState | null>(null);
   const [checking, setChecking] = useState(false);
@@ -125,6 +130,7 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   const guard = useRef(new RequestGenerationGuard());
   const [request, setRequest] = useState({ page: 1 });
   const warehouse = project.type === 'warehouse';
+  const canColdstart = warehouse && project.status === 'active';
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
 
@@ -158,7 +164,8 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   useEffect(() => {
     const requests = guard.current;
     const { generation, signal } = requests.next();
-    void listBuilds(project.project_id, request.page, signal).then(result => {
+    const load = warehouse ? listWarehouseBuilds : listBuilds;
+    void load(project.project_id, request.page, signal).then(result => {
       if (!requests.isCurrent(generation)) return;
       setChecking(false);
       if (!result.ok || !result.data) {
@@ -193,7 +200,7 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
       window.clearTimeout(poll.current);
       requests.abort();
     };
-  }, [project.project_id, request]);
+  }, [project.project_id, request, warehouse]);
 
   useEffect(() => {
     if (focusId && target.current) {
@@ -237,6 +244,30 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
       setNotice(`回滚目标 ${releaseId} · 待回读生效版本`);
     }
     setPreview(null);
+    setChecking(true);
+    setRequest({ page: 1 });
+  }
+
+  async function coldstart() {
+    if (!canColdstart || locked || !history || history.current) return;
+    setSubmitting(true);
+    setNotice('正在提交 R0 冷启动构建…');
+    setRollbackError('');
+    const { generation, signal } = guard.current.next();
+    const result = await startColdstartBuild(project.project_id, signal);
+    if (!guard.current.isCurrent(generation)) return;
+    setSubmitting(false);
+    if (accessDenied(result)) return;
+    if (result.ok && result.data?.job_id) {
+      setNotice(`R0 冷启动构建已受理 · ${result.data.job_id}，请核对发布状态。`);
+      setFocusId(result.data.job_id);
+    } else if (result.httpStatus === 409) {
+      const trace = result.requestId ? ` (request_id: ${result.requestId})` : '';
+      setNotice(`R0 发布冲突（409）· ${rollbackErrors[result.code] ?? result.message} 请核对构建记录。${trace}`);
+    } else {
+      const trace = result.requestId ? ` (request_id: ${result.requestId})` : '';
+      setNotice(`未能确认 R0 提交结果 · ${result.message || result.code}，请核对构建记录。${trace}`);
+    }
     setChecking(true);
     setRequest({ page: 1 });
   }
@@ -295,15 +326,18 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
                 setRequest({ page: 1 });
               }} />
           )}
-          <button className={secondary} disabled={submitting} onClick={() => setRequest({ page: history.page })}>
+          <button className={secondary} disabled={submitting} onClick={() => { setChecking(true); setRequest({ page: history.page }); }}>
             <RefreshCw size={14} aria-hidden="true" />刷新构建记录
           </button>
+          {canColdstart && <button type="button" className={secondary} disabled={locked || !!history.current}
+            onClick={event => { if (event.detail <= 1) void coldstart(); }}>R0 纯 B 区冷启动发布</button>}
           <button className={secondary} disabled={locked} onClick={() => openConfirmation('full')}>全量构建</button>
           <button className={primary} disabled={locked || !history.current}
             onClick={() => openConfirmation('incremental')}>增量构建</button>
         </>
       } />
       <p className="text-[var(--muted)]">仅证据修订可沿用同一提交。请按发布号核对生效内容，候选失败不会替换原发布。</p>
+      {canColdstart && <p className="text-[var(--sub)]">仅限首次发布。A、C 区为空时，可用 R0 仅发布已确认的 B1/B2/B3 与粒度，跳过空 C 区校验。发布成功后即可使用历史 SQL 发现与冷启动。</p>}
       {history.active_job_id && <p>构建中 · {history.active_job_id} · 候选校验通过后切换</p>}
       {!rollbackCheck.current && <AssetImpacts items={history.impacts} verified={history.impacts_verified} />}
       {rollbackError && <p role="alert">{rollbackError}</p>}
