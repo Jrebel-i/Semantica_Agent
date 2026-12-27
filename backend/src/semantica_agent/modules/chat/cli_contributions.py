@@ -13,7 +13,6 @@ from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import reply, resolve_project_scope
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.models import Build
 from semantica_agent.modules.distillation.evolution_models import CliEvolutionClue as Clue
 from semantica_agent.modules.distillation.evolution_models import EvolutionCase as Case
 from semantica_agent.modules.distillation.evolution_models import EvolutionCaseSignal as Link
@@ -105,19 +104,15 @@ def _links(db, clue):
             .order_by(Proposal.proposal_id)
         )
     )
-    from semantica_agent.modules.builds.views import approval_refs
+    from semantica_agent.modules.builds.policy import iter_published_summaries
 
     stage = "clustered" if cases or signals else "captured"
     linked = {(p.proposal_id, r.revision) for p, r in pairs}
     if linked:
-        history = db.scalars(
-            select(Build.manifest)
-            .where(
-                Build.project_id == pid, Build.release_id.is_not(None), Build.stage == "published"
-            )
-            .order_by(Build.job_id)
-        )
-        if any(linked.intersection(approval_refs(json.loads(manifest))) for manifest in history):
+        if any(
+            summary.approval_keys is not None and linked.intersection(summary.approval_keys)
+            for _, summary in iter_published_summaries(db, pid)
+        ):
             return "published", signals, cases, pairs
     for p, r in pairs:
         if p.committed_revision == r.revision or db.scalar(

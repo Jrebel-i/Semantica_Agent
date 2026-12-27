@@ -15,7 +15,7 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.events import covered
 from semantica_agent.modules.builds.models import Build
-from semantica_agent.modules.builds.policy import verified_manifest
+from semantica_agent.modules.builds.policy import iter_published_summaries
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _utc_now, lock_membership_writes, resolve_job_actor
@@ -528,24 +528,18 @@ def _published(db, pid, *, since=None, release_id=None, proposal_id=None):
             continue
     if not events:
         return set()
-    builds = (
-        select(Build.manifest, Build.published_digest, Build.c_commit, Job.updated_at)
-        .join(Job, (Job.project_id == pid) & (Job.job_id == Build.job_id))
-        .where(Build.project_id == pid, Build.stage == "published", Build.release_id.is_not(None))
-        .order_by(Job.updated_at)
+    c_commits = (
+        {event["commit_sha"] for event in events.values()}
+        if release_id is None and all("commit_sha" in event for event in events.values())
+        else None
     )
-    if release_id is not None:
-        builds = builds.where(Build.release_id == release_id)
-    elif all("commit_sha" in event for event in events.values()):
-        # Evidence overlays can survive later commits. Only file events are SHA-bound.
-        builds = builds.where(
-            Build.c_commit.in_({event["commit_sha"] for event in events.values()})
-        )
     delivered = set()
     # Consume each proposal at its first delivery, before applying the reporting window.
-    for build in db.execute(builds.execution_options(yield_per=8)):
+    for build, summary in iter_published_summaries(
+        db, pid, release_id=release_id, c_commits=c_commits, order_by_job_updated=True
+    ):
         try:
-            view = verified_manifest(build)
+            view = summary.delivery
             if view.get("project_id") != pid or view.get("c_commit") != build.c_commit:
                 continue
             ids = set(view.get("evidence_coverage", {}))

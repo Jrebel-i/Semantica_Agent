@@ -1,13 +1,18 @@
 """Gate comparable releases and fence physical paths independently of the current pointer."""
 
+import copy
 import hashlib
 import json
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.iam.usecases import _format_utc
+from semantica_agent.modules.jobs.models import BackgroundJob as Job
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.promotions import dependencies_match, pending_history
 from semantica_agent.modules.warehouse.models import DtbPullBatch
@@ -30,6 +35,172 @@ def _verify(row):
 
 def verified_manifest(row) -> dict:
     return json.loads(_verify(row).manifest)
+
+
+_DELIVERY_KEYS = (
+    "project_id",
+    "c_commit",
+    "group_id",
+    "executor_id",
+    "commit_review",
+    "commit_reviews",
+    "evidence_coverage",
+    "reviews",
+    "c_file_sha256",
+    "b_version",
+    "manifest_sha256",
+    "scope_hash",
+)
+_SUMMARY_CACHE_MAX = 512
+_CACHE_LOCK = threading.Lock()
+_PARSE_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class BuildSummary:
+    delivery: dict
+    approval_keys: frozenset[tuple[str, int]] | None
+
+
+_SUMMARY_CACHE: OrderedDict[tuple[str, str, str], BuildSummary] = OrderedDict()
+
+
+def clear_manifest_summary_cache() -> None:
+    with _CACHE_LOCK:
+        _SUMMARY_CACHE.clear()
+
+
+def _extract_summary(view: dict) -> BuildSummary:
+    from .views import approval_refs
+
+    delivery = {k: view[k] for k in _DELIVERY_KEYS if k in view}
+    try:
+        keys: frozenset[tuple[str, int]] | None = frozenset(approval_refs(view).keys())
+    except (AttributeError, KeyError, TypeError, ValueError):
+        keys = None
+    return BuildSummary(delivery=delivery, approval_keys=keys)
+
+
+def _snapshot_summary(entry: BuildSummary) -> BuildSummary:
+    return BuildSummary(
+        delivery=copy.deepcopy(entry.delivery),
+        approval_keys=entry.approval_keys,
+    )
+
+
+def _cache_get(key: tuple[str, str, str]) -> BuildSummary | None:
+    with _CACHE_LOCK:
+        entry = _SUMMARY_CACHE.get(key)
+        if entry is not None:
+            _SUMMARY_CACHE.move_to_end(key)
+            return _snapshot_summary(entry)
+        return None
+
+
+def _cache_put(key: tuple[str, str, str], value: BuildSummary) -> None:
+    with _CACHE_LOCK:
+        _SUMMARY_CACHE[key] = _snapshot_summary(value)
+        _SUMMARY_CACHE.move_to_end(key)
+        while len(_SUMMARY_CACHE) > _SUMMARY_CACHE_MAX:
+            _SUMMARY_CACHE.popitem(last=False)
+
+
+def _load_summary_locked(
+    db: Session, pid: str, job_id: str, expected_actual: str | None
+) -> BuildSummary | None:
+    """Load, verify, and cache one build manifest while holding _PARSE_LOCK."""
+    if expected_actual is not None:
+        cached = _cache_get((pid, job_id, expected_actual))
+        if cached is not None:
+            return cached
+    raw_row = None
+    view = None
+    try:
+        raw_row = db.execute(
+            select(Build.manifest, Build.published_digest).where(
+                Build.project_id == pid, Build.job_id == job_id
+            )
+        ).first()
+        if not raw_row or not raw_row.manifest or not raw_row.published_digest:
+            return None
+        actual = digest(raw_row.manifest)
+        if actual != raw_row.published_digest or (
+            expected_actual is not None and actual != expected_actual
+        ):
+            return None
+        cache_key = (pid, job_id, actual)
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            return cached
+        view = json.loads(raw_row.manifest)
+        if not isinstance(view, dict):
+            return None
+        summary = _extract_summary(view)
+    except (AppError, TypeError, ValueError):
+        return None
+    finally:
+        raw_row = None
+        view = None
+    _cache_put(cache_key, summary)
+    return _snapshot_summary(summary)
+
+
+def iter_published_summaries(
+    db: Session,
+    pid: str,
+    *,
+    release_id: str | None = None,
+    c_commits: set[str] | None = None,
+    order_by_job_updated: bool = False,
+):
+    """Yield verified slim summaries for published builds without retaining large manifests.
+
+    On PostgreSQL, digest verification runs in SQL over the live manifest bytes so warm calls
+    transfer zero manifest payloads; cold misses are serialized one row at a time to bound RSS,
+    and _PARSE_LOCK is always released before yielding to consumers.
+    """
+    pg = db.get_bind().dialect.name == "postgresql"
+    cols = [Build.job_id, Build.published_digest, Build.c_commit]
+    if order_by_job_updated:
+        cols.append(Job.updated_at)
+    if pg:
+        cols.append(
+            func.encode(func.sha256(func.convert_to(Build.manifest, "UTF8")), "hex").label(
+                "actual_digest"
+            )
+        )
+    stmt = select(*cols).where(
+        Build.project_id == pid,
+        Build.stage == "published",
+        Build.release_id.is_not(None),
+    )
+    if order_by_job_updated:
+        stmt = stmt.join(Job, (Job.project_id == pid) & (Job.job_id == Build.job_id)).order_by(
+            Job.updated_at
+        )
+    else:
+        stmt = stmt.order_by(Build.job_id)
+    if release_id is not None:
+        stmt = stmt.where(Build.release_id == release_id)
+    elif c_commits is not None:
+        stmt = stmt.where(Build.c_commit.in_(c_commits))
+
+    for row in list(db.execute(stmt)):
+        expected = row.published_digest
+        if not expected:
+            continue
+        expected_actual: str | None = None
+        summary: BuildSummary | None = None
+        if pg:
+            expected_actual = row.actual_digest
+            if not expected_actual or expected_actual != expected:
+                continue
+            summary = _cache_get((pid, row.job_id, expected_actual))
+        if summary is None:
+            with _PARSE_LOCK:
+                summary = _load_summary_locked(db, pid, row.job_id, expected_actual)
+        if summary is not None:
+            yield row, summary
 
 
 def published_row(session: Session, pid: str, version: str, *columns):

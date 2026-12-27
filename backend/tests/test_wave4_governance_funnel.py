@@ -1277,3 +1277,98 @@ def test_e2e05_static_drift_cap_and_revocation(pg_warehouse):
         assert db.scalar(select(ProjectDailyBudget)) is None
         actions = list(db.scalars(select(EvolutionGovernanceAudit.action)))
         assert actions.count("alignment.completed") == 1 and actions.count("alignment.failed") == 2
+
+
+def test_published_summary_cache_skips_manifest_reload_and_detects_tampering(pg_warehouse):
+    """Warm summary cache avoids reloading full manifests while still catching DB tampering."""
+    from sqlalchemy import text
+
+    from semantica_agent.modules.builds.policy import (
+        _PARSE_LOCK,
+        clear_manifest_summary_cache,
+        iter_published_summaries,
+    )
+    from semantica_agent.modules.builds.policy import digest as manifest_digest
+
+    client, _, factory, _ = pg_warehouse
+    pid = "proj_dw"
+    prepare_warehouse(pg_warehouse)
+    rid = build_release(client)
+    assert rid
+    engine = client.app.state.engine
+
+    clear_manifest_summary_cache()
+    manifest_fetches: list[str] = []
+
+    def track(conn, cursor, statement, *args):
+        if "knowledge_builds.manifest" in statement and "sha256(" not in statement:
+            manifest_fetches.append(statement)
+
+    event.listen(engine, "before_cursor_execute", track)
+    try:
+        # Cold iteration must never hold _PARSE_LOCK while yielded to consumers.
+        with factory() as db:
+            gen = iter_published_summaries(db, pid, order_by_job_updated=True)
+            first_row, first_summary = next(gen)
+            assert _PARSE_LOCK.acquire(blocking=False)
+            _PARSE_LOCK.release()
+            cold = [(first_row, first_summary), *gen]
+        assert len(cold) >= 1
+        assert len(manifest_fetches) == len(cold)
+        for _, summary in cold:
+            assert "graph" not in summary.delivery
+            assert "chunks" not in summary.delivery
+            assert "mentions" not in summary.delivery
+            assert summary.delivery["project_id"] == pid
+
+        # Mutating a returned summary must not pollute subsequent cached reads.
+        cold[0][1].delivery["scope_hash"] = "mutated_locally"
+
+        # Warm hit: PG verifies sha256(manifest) in SQL and downloads zero raw manifest rows.
+        manifest_fetches.clear()
+        with factory() as db:
+            gen = iter_published_summaries(db, pid, order_by_job_updated=True)
+            warm_row, warm_summary = next(gen)
+            assert _PARSE_LOCK.acquire(blocking=False)
+            _PARSE_LOCK.release()
+            warm = [(warm_row, warm_summary), *gen]
+        assert len(warm) == len(cold)
+        assert warm[0][1].delivery.get("scope_hash") != "mutated_locally"
+        assert manifest_fetches == []
+
+        # Tampering manifest in DB without updating published_digest must fail closed immediately.
+        target_job = cold[0][0].job_id
+        with factory.begin() as db:
+            orig_manifest = db.execute(
+                text("SELECT manifest FROM knowledge_builds WHERE job_id = :jid"),
+                {"jid": target_job},
+            ).scalar_one()
+            db.execute(
+                text("UPDATE knowledge_builds SET manifest = manifest || ' ' WHERE job_id = :jid"),
+                {"jid": target_job},
+            )
+        with factory() as db:
+            after_tamper = list(iter_published_summaries(db, pid, order_by_job_updated=True))
+        assert all(row.job_id != target_job for row, _ in after_tamper)
+        assert manifest_fetches == []
+
+        # Updating both manifest business content and digest refreshes the cached summary.
+        parsed = json.loads(orig_manifest)
+        parsed["scope_hash"] = "refreshed_scope_hash_v2"
+        updated_manifest = json.dumps(parsed, ensure_ascii=False)
+        with factory.begin() as db:
+            db.execute(
+                text(
+                    "UPDATE knowledge_builds SET manifest = :m, published_digest = :d "
+                    "WHERE job_id = :jid"
+                ),
+                {"m": updated_manifest, "d": manifest_digest(updated_manifest), "jid": target_job},
+            )
+        with factory() as db:
+            refreshed = list(iter_published_summaries(db, pid, order_by_job_updated=True))
+        matched = [s for row, s in refreshed if row.job_id == target_job]
+        assert len(matched) == 1
+        assert matched[0].delivery["scope_hash"] == "refreshed_scope_hash_v2"
+        assert len(manifest_fetches) == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", track)
