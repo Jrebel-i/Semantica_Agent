@@ -79,7 +79,11 @@ it.each([[1, 0], [0, 1], [1, 1]])('guides modeling with %i B1 and %i D2 proofs',
   expect(summary).toHaveTextContent(`B1 原始粒度 ${raw} 张`);
   expect(summary).toHaveTextContent(`D2 已确认 ${confirmed} 张`);
   expect(screen.getByText(/1 · 确定主题/)).toHaveClass('bg-[var(--tint)]');
+  const progress = screen.getByRole('progressbar', { name: '冷启动步骤' });
+  expect(progress).toHaveAttribute('value', '1');
   click('下一步');
+  expect(progress).toHaveAttribute('value', '2');
+  expect(screen.getByRole('button', { current: 'step' })).toHaveTextContent('采集 SQL 线索');
   click(/暂无历史 SQL/);
   expect(screen.getByText(/暂无历史 SQL/)).toHaveClass('bg-[var(--tint)]');
   expect(screen.getByText('新建/查看首个业务本体')).toHaveAttribute('href', '/p/proj_dw/knowledge/semantics?tab=ontology');
