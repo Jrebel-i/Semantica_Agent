@@ -89,7 +89,7 @@ export function WorkbenchView(props: Props) {
       <PageHeader title={def.label} />
       <RequestStateView state={{ kind: 'forbidden', code: 'WORKBENCH_VIEW_UNAVAILABLE', message: '当前项目状态或授权不允许打开此页面。' }} />
       {returnTarget && <Link className="text-[13px] text-[var(--accent)] underline" to={returnTarget.path}>返回问数空间</Link>}
-    </section> : <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, activeProject?.status])} {...props} />}
+    </section> : <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, view === 'governance' ? null : activeProject?.status])} {...props} />}
   </div>;
 }
 
