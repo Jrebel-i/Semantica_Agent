@@ -238,7 +238,7 @@ class HttpInvestigator:
         prepared_headers = _safe_protocol_headers(extra_headers)
         prepared_headers.update(
             {"Content-Type": "application/json", "X-Request-ID": self.attempt.job_id}
-            if self.attempt
+            if self.attempt and self.attempt.job_id
             else {"Content-Type": "application/json"}
         )
         if protocol == "anthropic_messages":
@@ -360,7 +360,11 @@ class HttpInvestigator:
                     headers={
                         "Authorization": "Bearer " + api_key,
                         "Content-Type": "application/json",
-                        **({"X-Request-ID": self.attempt.job_id} if self.attempt else {}),
+                        **(
+                            {"X-Request-ID": self.attempt.job_id}
+                            if self.attempt and self.attempt.job_id
+                            else {}
+                        ),
                     },
                 )
                 with conn.getresponse() as response:
@@ -907,14 +911,29 @@ def investigate(
             answer = _ask(client, config, budget, data, attempt, project_calls)
             if not isinstance(answer, dict):
                 raise ValueError
+            if set(answer) - {"search", "definition", "citations", "mapping"}:
+                raise ValueError
+            if "mapping" in answer and "B" not in zones:
+                raise ValueError
             if "search" in answer:
-                if set(answer) != {"search"} or not 1 <= len(answer["search"]) <= 12:
-                    raise ValueError
-                for q in answer["search"]:
-                    if set(q) != {"zone", "query"}:
+                raw_search = answer["search"]
+                if raw_search is None or raw_search == []:
+                    answer = {k: v for k, v in answer.items() if k != "search"}
+                else:
+                    if (
+                        not isinstance(raw_search, list)
+                        or not 1 <= len(raw_search) <= 12
+                        or answer.get("definition", "") != ""
+                        or answer.get("citations", []) != []
+                        or answer.get("mapping") not in (None, {})
+                    ):
                         raise ValueError
-                    queue.append((q["zone"], q["query"], 0))
-            elif not queue:
+                    for q in raw_search:
+                        if not isinstance(q, dict) or set(q) != {"zone", "query"}:
+                            raise ValueError
+                        queue.append((q["zone"], q["query"], 0))
+                    continue
+            if not queue:
                 if _platform(engine, settings) != config:
                     raise ValueError
                 budget.left()

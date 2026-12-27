@@ -572,3 +572,89 @@ def test_retry_rechecks_management_before_second_round(worker, monkeypatch):
     result = worker.run(job_id="retry", require_management=True)
     assert result.status == "SOURCE_UNAVAILABLE"
     assert len(worker.requests) == 1 and len(worker.reads) == 2
+
+
+def test_search_accepts_empty_stub_fields_and_rejects_contradictions(worker):
+    replies = iter(
+        [
+            dict(definition="", citations=[], search=[dict(zone="A", query="退款")]),
+            dict(definition=CLAIM, citations=[1], search=[]),
+        ]
+    )
+    worker.complete = lambda **kw: next(replies)
+    result = worker.run()
+    assert result.status == "RESOLVED" and result.proposal is not None
+
+    # search: None with a valid final answer is also normalized cleanly.
+    worker.complete = lambda **kw: dict(definition=CLAIM, citations=[1], search=None)
+    assert worker.run().status == "RESOLVED"
+
+    # Contradictory non-empty fields, unknown keys, or knowledge_only mapping must fail closed.
+    for bad in (
+        dict(definition=CLAIM, citations=[], search=[dict(zone="A", query="退款")]),
+        dict(definition="", citations=[1], search=[dict(zone="A", query="退款")]),
+        dict(search=[dict(zone="A", query="退款")], approved=True),
+        dict(search=[dict(zone="A", query="退款")], mapping=None),
+        dict(search=[dict(zone="A", query="退款")], mapping={}),
+        dict(search=[], mapping=None),
+    ):
+        worker.complete = lambda reply=bad, **kw: reply
+        assert worker.run().status == "SOURCE_UNAVAILABLE"
+
+    # Warehouse projects also reject non-empty mapping alongside search.
+    worker.frozen["project_type"] = "warehouse"
+    worker.frozen["b_snapshot_ref"] = "b1"
+    worker.complete = lambda **kw: dict(
+        search=[dict(zone="A", query="退款")], mapping=dict(source=1, column="x")
+    )
+    assert worker.run().status == "SOURCE_UNAVAILABLE"
+
+
+def test_http_investigator_request_id_header_matches_job_id(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from semantica_agent.modules.distillation import investigation, synthesis
+
+    gateway = MagicMock()
+    response = gateway.return_value.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(
+        dict(
+            usage=dict(prompt_tokens=10, completion_tokens=5),
+            choices=[
+                dict(
+                    finish_reason="stop",
+                    message=dict(content='{"definition":"","citations":[]}'),
+                )
+            ],
+        )
+    ).encode()
+    monkeypatch.setattr(investigation.http.client, "HTTPSConnection", gateway)
+    req_bytes = b'{"max_tokens": 100}'
+
+    # When attempt.job_id is None, X-Request-ID must be omitted (never sent as None).
+    no_id_attempt = synthesis.Attempt(None, None)
+    client = investigation.HttpInvestigator(no_id_attempt)
+    with no_id_attempt.model(1, len(req_bytes), 100, 5):
+        ans = client.complete(
+            base_url="https://llm.example/v1",
+            model="m",
+            api_key="k",
+            request=req_bytes,
+            timeout=5,
+        )
+    assert ans == {"definition": "", "citations": []}
+    assert "X-Request-ID" not in gateway.return_value.request.call_args.kwargs["headers"]
+
+    # When attempt.job_id is set, X-Request-ID is forwarded unchanged.
+    id_attempt = synthesis.Attempt("job_req_1", None)
+    client_with_id = investigation.HttpInvestigator(id_attempt)
+    with id_attempt.model(1, len(req_bytes), 100, 5):
+        client_with_id.complete(
+            base_url="https://llm.example/v1",
+            model="m",
+            api_key="k",
+            request=req_bytes,
+            timeout=5,
+        )
+    assert gateway.return_value.request.call_args.kwargs["headers"]["X-Request-ID"] == "job_req_1"
