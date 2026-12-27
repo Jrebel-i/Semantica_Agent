@@ -540,6 +540,17 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
         db.get(BackgroundJob, event_id).payload_json = original
     run(client)
     assert check(evidence)["effective"]
+    with Session(engine) as db:
+        original_result = db.get(BackgroundJob, event_id).result_json
+    for broken_result in ("{", "[]", json.dumps({"merged_into": "job_missing_999"})):
+        with Session(engine) as db, db.begin():
+            db.get(BackgroundJob, event_id).result_json = broken_result
+        projection = check(evidence)
+        assert projection["effective"] is False
+        assert projection["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, event_id).result_json = original_result
+    assert check(evidence)["effective"]
     drafts = [draft(client, "proj_dw", n) for n in (91, 92)]
     group = batch(client, "proj_dw", [decision(item) for item in drafts])
     assert check(drafts[0])["waiting_reason"] == "group_sealed"

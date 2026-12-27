@@ -602,6 +602,16 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
         return {}
 
 
+def _parse_strict_json_dict(raw: str | None) -> dict[str, Any] | None:
+    if raw is None or raw == "":
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 def _compute_evidence_sha256(
     *,
     impact_summary: dict,
@@ -2006,12 +2016,12 @@ def _page_delivery(session, pid, actor, rows):
         for key, j in events.items()
         if j.kind == "s07_build" and (payload := _build_payload(j)) is not None
     }
-    outcomes = {key: _parse_json_dict(j.result_json) for key, j in events.items()}
+    outcomes = {key: _parse_strict_json_dict(j.result_json) for key, j in events.items()}
     targets = {
         key: outcome.get("merged_into")
         or (outcome.get("attempt_job_id") if "base_commit_sha" in payloads[key] else key)
         for key, outcome in outcomes.items()
-        if key in payloads
+        if key in payloads and outcome is not None
     }
     builds, latest = _page_builds(session, pid, inputs, targets, payloads)
     release = current.release_id if current else None
@@ -2063,7 +2073,12 @@ def _page_delivery(session, pid, actor, rows):
             if state and state != "COMMITTED":
                 result.waiting("group_" + state.lower())
             continue
-        if not event or not commit or not _valid_build_payload(event, payloads.get(eid), p, rev):
+        if (
+            not event
+            or not commit
+            or outcomes.get(eid) is None
+            or not _valid_build_payload(event, payloads.get(eid), p, rev)
+        ):
             result.waiting("recovery_incomplete")
             continue
         payload, outcome, target = payloads[eid], outcomes[eid], targets[eid]

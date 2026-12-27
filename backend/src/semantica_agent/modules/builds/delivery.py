@@ -367,8 +367,13 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         return result.waiting("recovery_incomplete", "refresh")
     source = event
     build = None
-    payload = json.loads(event.payload_json)
-    event_result = json.loads(event.result_json or "{}")
+    try:
+        payload = json.loads(event.payload_json)
+        event_result = json.loads(event.result_json or "{}")
+    except (TypeError, ValueError):
+        return result.waiting("recovery_incomplete", "refresh")
+    if not isinstance(payload, dict) or not isinstance(event_result, dict):
+        return result.waiting("recovery_incomplete", "refresh")
     merged = event_result.get("merged_into")
     result.group_id = payload.get("group_id")
     if event_result.get("source_revoked") or (
@@ -384,7 +389,7 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
         result.evidence_only = True
         from .events import covered
 
-        target = merged or json.loads(event.result_json or "{}").get("attempt_job_id")
+        target = merged or event_result.get("attempt_job_id")
         result.job_id = event_id
         result.state = event.state
         result.failure = event.error_code
@@ -403,14 +408,15 @@ def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, se
             result.stage = build.stage
             result.build_commit = build.c_commit
             result.published_release = build.release_id
+        if target and result.job_id != target:
+            result.effective = False
+            return result.waiting("recovery_incomplete", "refresh")
         result.effective = bool(
             current
             and not hidden_topic
             and event.state == "succeeded"
             and covered(payload, json.loads(current.manifest))
         )
-        if target and result.job_id != target:
-            return result.waiting("recovery_incomplete", "refresh")
         if result.effective and result.eligibility == "unknown" and can_be_eligible:
             result.eligibility = "eligible"
         return _progress(session, pid, result, source, payload, build)
