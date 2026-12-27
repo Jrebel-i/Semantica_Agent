@@ -291,7 +291,7 @@ def digest(*parts):
 
 
 def project_lock(db, pid, uid, permission, *additional):
-    project = db.get(Project, pid, with_for_update=True)
+    project = db.get(Project, pid, with_for_update=True, populate_existing=True)
     if not project or project.status != "active":
         raise invalid()
     actor = resolve_job_actor(db, user_id=uid, job_id="feedback", project_id=pid)
@@ -340,6 +340,10 @@ def register(
     tables=(),
     scope_version=None,
     original_question=None,
+    domain_key=None,
+    scope_context=None,
+    effective_from=None,
+    effective_to=None,
 ):
     pid = project.project_id
     build = db.scalar(
@@ -360,6 +364,18 @@ def register(
         searched_scope=[checked(value) for value in searched],
         candidate_b_tables=sorted({checked(table, 160, identifier="fqn") for table in tables}),
     )
+    if domain_key:
+        fields["domain_key"] = checked(domain_key, 128)
+    if scope_context:
+        fields["scope"] = (
+            checked(scope_context, 256)
+            if isinstance(scope_context, str)
+            else {checked(str(k), 64): checked(str(v), 256) for k, v in scope_context.items()}
+        )
+    if effective_from:
+        fields["effective_from"] = checked(effective_from, 32)
+    if effective_to:
+        fields["effective_to"] = checked(effective_to, 32)
     if tables:
         from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 
@@ -424,7 +440,7 @@ def register(
     if mention:
         row = db.get(Feedback, mention.item_id)
         if not mention.receipt_id:
-            mention.receipt_id = uuid4().hex
+            mention.receipt_id = mention.fingerprint
         return row, FeedbackReceipt(
             item_id=row.item_id,
             channel=channel,
@@ -432,7 +448,21 @@ def register(
             receipt_id=mention.receipt_id,
             auto_draft_triggered=False,
         )
-    row = db.scalar(select(Feedback).where(Feedback.scope_key == scope).with_for_update())
+    from semantica_agent.modules.jobs.models import BackgroundJob
+
+    from .evolution import clustering
+    from .evolution_models import ProjectDailyBudget
+    from .evolution_policy import _available, _daily_limit
+
+    actor = resolve_job_actor(db, user_id=uid, job_id="feedback", project_id=pid)
+    govern = clustering.can_manage(actor, pid)
+    budget_ok = True
+    if govern:
+        # All registration callers hold Project. Bind and read policy before Feedback.
+        clustering.authorize(db, pid, uid)
+        limit, day = _daily_limit(db, pid, lock_policy=False)
+        budget_ok = _available(db.get(ProjectDailyBudget, (pid, day)), limit, False) > 0
+    row = db.scalar(clustering.locked(select(Feedback).where(Feedback.scope_key == scope)))
     now = _utc_now()
     created = row is None
     triggered = False
@@ -467,10 +497,7 @@ def register(
                 elapsed_ms=0,
             ),
         )
-        enqueue(db, row, uid)
-        triggered = True
-        db.add(row)
-        db.flush()
+        changed = True
     else:
         row.trigger_count += 1
         updated = dict(row.details)
@@ -492,33 +519,76 @@ def register(
         if changed:
             row.content_version += 1
         if changed and row.status != "open":
-            # Keep old revisions readable but fence them from approval after evidence changes.
+            # Keep old revisions readable and retain prior_proposal_id so worker/PATCH can
+            # re-link the existing active proposal instead of creating an orphan duplicate.
+            prior_pid = updated.get("proposal_id") or updated.get("prior_proposal_id")
             updated.update(
-                proposal_id=None, expert_hint="", remaining=["收到新增反馈，正在重新核对。"]
+                proposal_id=None,
+                prior_proposal_id=prior_pid,
+                expert_hint="",
+                remaining=["收到新增反馈，正在重新核对。"],
             )
+        row.details = updated
+    mention = Mention(
+        receipt_id=uuid4().hex,
+        registration_kind="created" if created else "merged",
+        personal_disposition="undecided",
+        fingerprint=fingerprint,
+        item_id=row.item_id,
+        user_id=uid,
+        source_ref=ref,
+        fields=fields,
+        created_at=now,
+    )
+    case = clustering.admit_mention(db, row, mention) if govern else None
+    rejected = case and case.disposition == "previously_rejected"
+    shared_job = clustering.active_operation_job(db, row) if created and not rejected else None
+    if shared_job:
+        row.job_id = shared_job
+        row.status = "open"
+        row.details = dict(row.details, remaining=["同一业务建议正在核对，已合并至现有事项。"])
+    elif changed and row.status != "open":
+        if budget_ok and not rejected:
             enqueue(db, row, uid)
             triggered = True
-        row.details = updated
+        else:
+            # Feedback has a mandatory job FK. Record a terminal admission failure,
+            # never a dispatchable job or outbox event.
+            row.status = "UNRESOLVED" if rejected else "BUDGET_EXHAUSTED"
+            row.details = dict(
+                row.details,
+                remaining=[case.disposition_reason if rejected else "项目今日调查额度已用尽。"],
+            )
+            if created:
+                row.job_id = "job_" + uuid4().hex
+                db.add(
+                    BackgroundJob(
+                        job_id=row.job_id,
+                        project_id=pid,
+                        kind=KIND,
+                        dedupe_key=row.item_id,
+                        state="failed",
+                        user_id=uid,
+                        input_version="1",
+                        payload_json=json.dumps({"item_id": row.item_id}),
+                        error_code="PREVIOUSLY_REJECTED" if rejected else row.status,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.flush()
+    if created:
+        db.add(row)
+        db.flush()
+    mention.auto_draft_triggered = triggered
     receipt = FeedbackReceipt(
         item_id=row.item_id,
         channel=channel,
-        receipt_id=uuid4().hex,
-        registration_kind="created" if created else "merged",
+        receipt_id=mention.receipt_id,
+        registration_kind=mention.registration_kind,
         auto_draft_triggered=triggered,
     )
-    db.add(
-        Mention(
-            receipt_id=receipt.receipt_id,
-            registration_kind=receipt.registration_kind,
-            auto_draft_triggered=triggered,
-            fingerprint=fingerprint,
-            item_id=row.item_id,
-            user_id=uid,
-            source_ref=ref,
-            fields=fields,
-            created_at=now,
-        )
-    )
+    db.add(mention)
     db.flush()
     return row, receipt
 

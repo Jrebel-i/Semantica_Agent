@@ -29,10 +29,12 @@ from semantica_agent.modules.distillation.usecases import (
 )
 from semantica_agent.modules.iam.dependencies import require_actor
 
+from .evolution.inbox import router as inbox_router
 from .metric_impact import ImpactDecision, decide_impact
 from .topic_evidence import TopicComparison
 
 router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillation"])
+router.include_router(inbox_router)
 
 
 @router.post("/items/{proposal_id}/metric-impact")

@@ -2,6 +2,7 @@
 
 import http.client
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
@@ -13,6 +14,7 @@ from semantica_agent.modules.jobs.usecases import JobExecutionOutcome, complete_
 from semantica_agent.modules.projects.models import Project
 
 from . import investigation
+from .evolution import clustering
 from .feedback import (
     Feedback,
     check_scan_sources,
@@ -20,6 +22,7 @@ from .feedback import (
     invalid,
     redact_contacts,
 )
+from .models import DistillationProposal
 from .usecases import (
     _maybe_auto_approve_in_session,
     _register_draft,
@@ -74,7 +77,7 @@ def _check_access(db, job, row):
     return actor
 
 
-def _draft(db, project, job, row, result):
+def _draft(db, project, job, row, result, shared):
     if not project or project.status != "active":
         raise invalid()
     actor = _check_access(db, job, row)
@@ -91,6 +94,38 @@ def _draft(db, project, job, row, result):
         p.required and p.status != "RESOLVED" for p in draft.pending_items
     ):
         raise invalid()
+    refs = list(dict.fromkeys([*draft.evidence_refs, *(r.item_id for r in shared)]))
+    draft = draft.model_copy(update={"evidence_refs": refs})
+    # Under Project, the public feedback binding also serializes chat-only workers.
+    for candidate_row in (row, *shared):
+        prior_pid = candidate_row.details.get("prior_proposal_id")
+        if prior_pid:
+            existing_prop = db.get(DistillationProposal, prior_pid)
+            if (
+                existing_prop
+                and existing_prop.project_id == job.project_id
+                and existing_prop.status in ("pending_review", "approved")
+            ):
+                return existing_prop.proposal_id
+    target = row.details.get("target_entity_ref")
+    candidates = (
+        select(Feedback, DistillationProposal)
+        .join(
+            DistillationProposal,
+            Feedback.details["proposal_id"].as_string() == DistillationProposal.proposal_id,
+        )
+        .where(
+            Feedback.project_id == job.project_id,
+            DistillationProposal.project_id == job.project_id,
+            DistillationProposal.status.in_(["pending_review", "approved"]),
+            Feedback.details["target_entity_ref"].as_string() == target,
+        )
+        .order_by(DistillationProposal.created_at)
+    )
+    if target:
+        for prior, proposal in db.execute(candidates):
+            if clustering.dimensions({}, prior.details) == clustering.dimensions({}, row.details):
+                return proposal.proposal_id
     return _register_draft(db, project, actor, draft, job.job_id, _utc_now()).proposal_id
 
 
@@ -136,7 +171,16 @@ def execute_feedback(engine, settings, job):
             except AppError:
                 preload_ok = False
         project = db.get(Project, job.project_id, with_for_update=True, populate_existing=True)
-        row = db.get(Feedback, key, with_for_update=True, populate_existing=True)
+        shared = list(
+            db.scalars(
+                clustering.locked(
+                    select(Feedback)
+                    .where(Feedback.project_id == job.project_id, Feedback.job_id == job.job_id)
+                    .order_by(Feedback.item_id)
+                )
+            )
+        )
+        row = next((r for r in shared if r.item_id == key), None)
         if (
             not row
             or row.project_id != job.project_id
@@ -173,14 +217,30 @@ def execute_feedback(engine, settings, job):
         elif result.proposal:
             try:
                 with db.begin_nested():
-                    created_proposal_id = _draft(db, project, job, row, result)
+                    created_proposal_id = _draft(db, project, job, row, result, shared)
                     details["proposal_id"] = created_proposal_id
             except (AppError, ValueError):
                 row.status = "SOURCE_UNAVAILABLE"
                 details["remaining"] = ["证据基准或候选校验未通过，请复核。"]
         row.details = details
+        for sibling in shared:
+            if sibling is row:
+                continue
+            sibling.status = row.status
+            sibling.details = dict(
+                sibling.details,
+                proposal_id=created_proposal_id,
+                remaining=details["remaining"],
+                evidence_refs=details["evidence_refs"],
+                attempts=details["attempts"],
+            )
         db.flush()
-        if result.status == "RESOLVED" and created_proposal_id and preload_ok:
+        if (
+            result.status == "RESOLVED"
+            and created_proposal_id
+            and preload_ok
+            and row.channel != "correction"
+        ):
             actor = resolve_job_actor(
                 db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
             )
