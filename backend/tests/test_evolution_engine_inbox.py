@@ -168,6 +168,173 @@ def test_resolution_never_invents_unassigned_files(worker):
     assert "unassigned" in result.proposal.pending_items[0].description
 
 
+def test_inbox_proposal_title_safety_and_length(manual_revision):
+    import base64
+    import zlib
+
+    client, _, draft = manual_revision
+    url = ITEMS.removesuffix("/items") + "/inbox"
+    for title, expected in [
+        ("  修订\n  出票方航司  ", "修订 出票方航司"),
+        ("航" * 96, "航" * 96),
+        ("航" * 97, "航" * 95 + "…"),
+        ("航" * 97 + " token=example", "待审提案"),
+        ("a" * 16 + "\n" + "b" * 16, "待审提案"),
+        ("[已脱敏]", "待审提案"),
+    ]:
+        with Session(client.app.state.engine) as db, db.begin():
+            db.get(inbox.Proposal, draft["proposal_id"]).title = title
+        page = data(client.get(url))
+        rows = page["items"]
+        row = next(r for r in rows if r["proposal_id"] == draft["proposal_id"])
+        assert row["title"] == expected
+        # Snapshot token must never carry business titles or secrets.
+        tok = page["snapshot_id"]
+        raw = base64.b64decode(tok + "=" * (-len(tok) % 4), altchars=b"-_", validate=True)
+        decoded = zlib.decompress(raw[32:]).decode()
+        assert "出票方航司" not in decoded and "token=example" not in decoded
+
+
+def test_inbox_title_fallback_chain_target_cap_and_page_capacity(chat):
+    import base64
+    import zlib
+
+    from semantica_agent.modules.iam.usecases import _utc_now
+    from semantica_agent.modules.projects.models import Project
+
+    client, _, path = setup(chat)
+    engine = client.app.state.engine
+    pid = "kb_gamma"
+    mid = events(client.post(path + "/messages", json=BODY))[0]["message_id"]
+    url = path + "/corrections"
+    payload = dict(message_id=mid, reason="核对口径", expected_definition="排除退票")
+    data(client.post(url, json=payload))
+    data(client.post(url, json=dict(payload, expected_definition="包含退票")))
+    now = _utc_now()
+    with Session(engine) as db, db.begin():
+        signals = list(
+            db.scalars(
+                select(clustering.Signal).order_by(
+                    clustering.Signal.created_at, clustering.Signal.signal_id
+                )
+            )
+        )
+        assert len(signals) == 2
+        # Tie-break equal created_at deterministically by signal_id, skipping redacted summary.
+        signals[0].created_at = signals[1].created_at = now
+        signals[0].redacted_summary = "a" * 16 + "\n" + "b" * 16
+    page = data(client.get(ROOT + "/inbox"))
+    (row,) = page["items"]
+    case_detail = data(client.get(ROOT + "/cases/" + row["case_id"]))
+    assert row["title"] == case_detail["title"] == "包含退票"
+    assert "[已脱敏]" not in row["title"]
+    tok = page["snapshot_id"]
+    raw = base64.b64decode(tok + "=" * (-len(tok) % 4), altchars=b"-_", validate=True)
+    decoded = zlib.decompress(raw[32:]).decode()
+    assert "包含退票" not in decoded and "排除退票" not in decoded
+
+    # All summaries unsafe + long target_ref (>96 chars) -> title capped <=96, target_ref intact.
+    long_ref = "metric:air__" + "x" * 108
+    assert len(long_ref) == 120
+    with Session(engine) as db, db.begin():
+        case_obj = db.get(clustering.Case, row["case_id"])
+        case_obj.target_ref = long_ref
+        for s in db.scalars(select(clustering.Signal)):
+            s.redacted_summary = "   "
+        owner = db.get(Project, pid).created_by
+        # Rejected proposal attached to non-closed case must not diverge /inbox vs /cases/{id}.
+        rejected = inbox.Proposal(
+            proposal_id="prop_rej_1",
+            project_id=pid,
+            source="manual",
+            status="rejected",
+            current_revision=1,
+            title="已驳回提案标题",
+            summary="",
+            evidence_fingerprint="fp_rej_1",
+            created_by_user_id=owner,
+            created_by_username="admin",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(rejected)
+        db.flush()
+        case_obj.active_proposal_id = "prop_rej_1"
+    page2 = data(client.get(ROOT + "/inbox"))
+    (row2,) = page2["items"]
+    detail2 = data(client.get(ROOT + "/cases/" + row["case_id"]))
+    assert row2["target_ref"] == long_ref
+    assert row2["title"] == detail2["title"] == long_ref[:95] + "…"
+    assert len(row2["title"]) == 96
+
+    # Unsafe active proposal title must fall back to safe signal summary before target_ref.
+    with Session(engine) as db, db.begin():
+        signals = list(
+            db.scalars(
+                select(clustering.Signal).order_by(
+                    clustering.Signal.created_at, clustering.Signal.signal_id
+                )
+            )
+        )
+        signals[1].redacted_summary = "按出票时间统计"
+        unsafe_prop = inbox.Proposal(
+            proposal_id="prop_unsafe_title",
+            project_id=pid,
+            source="correction",
+            status="pending_review",
+            current_revision=1,
+            title="token=should_fallback_to_summary",
+            summary="",
+            evidence_fingerprint="fp_unsafe_1",
+            created_by_user_id=owner,
+            created_by_username="admin",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(unsafe_prop)
+        db.flush()
+        db.get(clustering.Case, row["case_id"]).active_proposal_id = "prop_unsafe_title"
+    page3 = data(client.get(ROOT + "/inbox"))
+    (row3,) = page3["items"]
+    detail3 = data(client.get(ROOT + "/cases/" + row["case_id"]))
+    assert row3["title"] == detail3["title"] == "按出票时间统计"
+
+    # 100 unique 96-char Chinese proposal titles with page_size=100 must stay far under MAX_TOKEN.
+    with Session(engine) as db, db.begin():
+        owner = db.get(Project, pid).created_by
+        for idx in range(100):
+            base_char = chr(0x4E00 + idx)
+            unique_title = f"指标口径修订{idx:03d}" + base_char * 87
+            assert len(unique_title) == 96
+            db.add(
+                inbox.Proposal(
+                    proposal_id=f"prop_cap_{idx:03d}",
+                    project_id=pid,
+                    source="manual",
+                    status="pending_review",
+                    current_revision=1,
+                    title=unique_title,
+                    summary="",
+                    evidence_fingerprint=f"fp_cap_{idx:03d}",
+                    created_by_user_id=owner,
+                    created_by_username="admin",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    full_page = client.get(ROOT + "/inbox", params=dict(source="manual", page_size=100))
+    assert full_page.status_code == 200
+    full_data = data(full_page)
+    assert len(full_data["items"]) == 100
+    assert len(full_data["snapshot_id"]) < 4096
+    assert any(r["title"].startswith("指标口径修订099") for r in full_data["items"])
+    full_tok = full_data["snapshot_id"]
+    full_raw = base64.b64decode(
+        full_tok + "=" * (-len(full_tok) % 4), altchars=b"-_", validate=True
+    )
+    assert "指标口径修订" not in zlib.decompress(full_raw[32:]).decode()
+
+
 def test_personal_inbox_snapshot_and_generation(chat, monkeypatch):
     client, _, path = setup(chat)
     mid = events(client.post(path + "/messages", json=BODY))[0]["message_id"]
@@ -185,9 +352,12 @@ def test_personal_inbox_snapshot_and_generation(chat, monkeypatch):
     monkeypatch.setattr(inbox, "time", lambda: clock[0])
     page = data(client.get(ROOT + "/inbox"))
     (row,) = page["items"]
-    assert row["has_conflict"] and row["unique_reporters"] == 1 and "退票" not in str(page)
+    assert row["has_conflict"] and row["unique_reporters"] == 1
+    assert row["proposal_id"] is None and "包含退票" not in str(page)
     case = ROOT + "/cases/" + row["case_id"]
-    assert len(data(client.get(case))["claim_groups"]) == 2
+    detail = data(client.get(case))
+    assert row["title"] == detail["title"] == "排除退票"
+    assert len(detail["claim_groups"]) == 2
     action = dict(
         action="close_duplicate", expected_generation=row["generation"], reason="已有同类事项"
     )
@@ -415,7 +585,10 @@ def test_e2e_opposing_receipts_only_selected_claim_becomes_effective(chat, monke
     assert {s["source_channel"] for s in initial["revision_sources"]} == {"zone_a", "correction"}
     detail = data(client.get(ROOT + "/cases/" + key))
     assert len(detail["claim_groups"]) == 2 and detail["signal_count"] == 4
-    assert data(client.get(ROOT + "/inbox"))["outstanding_total"] == 1
+    page = data(client.get(ROOT + "/inbox"))
+    assert page["outstanding_total"] == 1
+    (row,) = page["items"]
+    assert row["title"] == detail["title"] == "新订单口径"
     approved = data(
         client.post(
             proposal + "/decide",
