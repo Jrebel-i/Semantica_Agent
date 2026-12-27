@@ -8,7 +8,7 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 ## [ADR 0002](../adr/0002-pg-hybrid-retrieval.md) 兼容计划
 
-十项公共 MCP 工具名称和输入结构保持不变，输出例外见 S17.8 至 S17.10。开启新上下文时解析当前发布，后续按固定发布与实时授权判断。
+原十项公共 MCP 工具名称、输入结构和行为保持兼容，既有输出调整见 S17.8 至 S17.10。按 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)，在线 `TurnSession` 保持 10 项，外部 `McpSession` 按授权最多 13 项。Web 按轮、外部首次成功检索时固定发布，逐次复核授权。本人回执查询无需首搜或绑定新发布。
 
 | 入口 | 归属与升级约束 |
 | --- | --- |
@@ -59,7 +59,7 @@ S17.5 的证据事件与固定发布回读见下文。
 - `business_metric` 由 S10 在本轮原问题、同版可见证据和本人澄清结果中确定。目标必须包含指标，维度、切片、表名、可读路径或 SQL 本身均不足以取得执行资格。显示名与同义词匹配、同名分组统一按 `casefold()` 比较，候选显示保留原文。Web 和 CLI 有同名歧义时须先澄清。
 - `can_generate_sql=false` 表示本轮不可取数。已发布待绑定指标按原授权精读业务公式，只有业务冲突或必要例外未落实的禁用指标只展示同版获准的定义和引用，不恢复原始映射读取权。执行限制用 `execution_notice` 传递，在对话正文及 MCP 提示中展示。能解释的请求不因取数限制登记知识缺口。
 - Web 问答的 `physical_check` 仅接受有 `ask:chat` 权限的本人在数仓工作台另发完整问题 `独立物理核查 catalog.schema.table 列名,列名`。仅限该表和列集合，列包含筛选与分区列，输出不得另起别名。沿用三重校验、同版映射与个人凭据。编辑原业务 SQL 无法更换目的。确认页和结果显示「仅核对物理数据，未核验业务口径」。物理 CSV 和 XLSX 首行为此提示，JSON 为 `{notice, rows}`，业务导出保持原格式。
-- MCP 保持十项工具及输入不变。`validate_sql` 的 `valid` 仅表示检查结果，另返回 `request_type`、`target_refs` 和 `errors`。无本人目的依据时返回 `unknown` 和 `reason`，不含 `plan_summary`。SA 搜索不能代替本人声明。CLI 本人可在工作台解决服务端签发的业务歧义，按选定指标重验，再确认版本。`execute_query` 成功回执包含 `request_type` 和 `target_refs`，物理核查另有 `notice`。
+- 原十项 MCP 工具及输入保持不变。`validate_sql` 的 `valid` 仅表示检查结果，另返回 `request_type`、`target_refs` 和 `errors`。无本人目的依据时返回 `unknown` 和 `reason`，不含 `plan_summary`。SA 搜索不能代替本人声明。CLI 本人可在工作台解决服务端签发的业务歧义，按选定指标重验，再确认版本。`execute_query` 成功回执包含 `request_type` 和 `target_refs`，物理核查另有 `notice`。
 - S17.10 CLI 在 `knowledge_and_query` 范围内提交可核查的未知目的 SQL 时，`validate_sql` 另返回 `physical_request_id`。仅请求存在时才有澄清入口。已知业务口径、歧义、待绑定和禁用请求不能通过改搜表名改选。新会话与客户端参数均不授予目的或执行权限。
 - `GET /chat/physical-requests?project_id=…` 返回 `items[]`，含 `request_id`、`project_id`、`sa_id`、`sa_name`、`release_id`、规范化 `sql`、`sql_sha256`、`dialect`、`scope[]`（`table` 与 `columns[]`）及 `expires_at`（Unix 秒）。无可执行版本，独立于 `/chat/plans`。本人以 `{sha256: sql_sha256}` POST 至 `/chat/physical-requests/{request_id}/{action}?project_id=…`。`cancel` 消耗请求并返回空数据。`declare` 锁内复查登录、成员授权、SA、请求和发布，重验三重护栏、映射和关联，不允许输出改名。成功返回带原 `physical_request_id` 且 `confirmed=false` 的 `CliPlan`，不提交 DTB。过期、被替换或已处理的请求返回 409，重新读取两份列表恢复状态。
 - CLI 的 `physical_check` 使用 `plan_summary.physical_scope` 数组列出各表和全部引用列，Web 问答沿用单表对象。原登录会话核对实际 SQL、表列、方言与版本，以 `{version, sha256}` 单独确认计划。仅原 MCP 会话可用原始或规范化 SQL 与同一方言执行，重试返回同一执行号。请求、发布及回滚标记、用户、登录态、SA、MCP 会话、检索轮次、SQL 摘要、方言和范围绑定在一起。重验、变更、撤权或到期后须重新声明并确认，计划不延长请求的 15 分钟期限。
@@ -186,6 +186,13 @@ S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具�
 | `validate_sql` | S09 | S09-A3 / S09-A4 |
 | `execute_query` | S09 | S09-A3 / S09-A4 |
 | `report_knowledge_gap` | S11 | S11-A3 / S11-A4 |
+| `submit_knowledge_correction` | S08 核对本轮已返回的概念或指标，S11 登记 `correction/mcp_correction` | S08-A5 / S11-A5 |
+| `submit_knowledge_supplement` | S08 核对防重检索，S11 登记 `gaps/mcp_supplement` 和 `contribution_kind` | S08-A5 / S11-A5 |
+| `get_feedback_status` | S11 只读查询当前项目本人 MCP 回执，优先 `receipt_id`，兼容 `item_id` | S08-A5 / S11-A5 |
+
+后三项仅供外部会话。S02 核对当前 `ask:chat` 和项目授权。S03 的 SA 签发与列表使用布尔能力 `allow_knowledge_contributions`，由本人签发时勾选。S11 的项目演化策略由维护者在治理配置中独立开启 `allow_mcp_knowledge_contributions`。两项默认 `false`，旧 SA 不提权。两项提交同时要求这两个开关，项目关闭后有效授权仍可读本人回执。
+
+S08 与 S09 在新登记成功时使未执行计划失效，保留会话。S11 对两种新贡献强制 `manual_all`，向 S18 提供 `source_kind`、补充类型、建议业务域、范围、有效期和冻结来源的 `requires_personal_verification`。传统 `gaps/mcp_gap` 保留原上报和终止行为，不强制逐条核验。
 
 S10 负责按轮次持久化、推送和恢复下列 12 种事件。S08 关联工具调用，S09 产生校验明细，S11 提供缺口编号。验收见 S10-A1 至 S10-A4。
 
@@ -376,7 +383,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 上表保留 §2.8 的通道设计基线。#32 已合入的[队列路由](../../backend/src/semantica_agent/modules/distillation/router.py)在 `/distillation/{project_id}` 下提供 `GET /items`、`POST /proposals`、`GET /items/{proposal_id}` 及同一提案的 `PATCH /draft`、`POST /decide`、`POST /reopen`。按 `source` 区分来源。通道适配复用同一授权与修订用例。客户端以当前 OpenAPI 为准，基线计数不代表已实现的路由数。
 
-`SEMANTICA_DISTILLATION_REQUIRE_MANUAL_APPROVAL` 映射到 `distillation_require_manual_approval`，默认值为 `false`。关闭人工审批要求时，完整校验通过的生成提案会在同一事务中进入 `approved`、`zone_c_commit` outbox 和 `ZoneCCommitRun`。专题按策略确认披露并记录自动审批审计语句。阻断、冲突、歧义、只审阻断、待归属指标、纯证据、手工、重开或编辑提案仍保持 `pending_review`。设置为 `true` 时保留完整人工审校流程。
+`SEMANTICA_DISTILLATION_REQUIRE_MANUAL_APPROVAL` 映射到 `distillation_require_manual_approval`，默认值为 `false`。关闭人工审批要求时，完整校验通过的生成提案会在同一事务中进入 `approved`、`zone_c_commit` outbox 和 `ZoneCCommitRun`。专题按策略确认披露并记录自动审批审计语句。阻断、冲突、歧义、只审阻断、待归属指标、纯证据、手工、重开、编辑提案，以及冻结来源包含 `mcp_correction` 或 `mcp_supplement` 的外部主动贡献（含共享提案与后续修订）仍强制保持 `pending_review`（`manual_all`）。设置为 `true` 时保留完整人工审校流程。
 
 [跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)由 S04 提供原文锚点，S11 维护不可变修订与裁决，S06 做整批校验和 Git 写入，S07 固定发布内的依赖，S08 按发布检索。#77、#62 同步核对保存和批准的并发字段、证据与冲突详情、前端类型和错误响应。内部工具与提及索引不改变 §3 的 MCP 输入输出。
 

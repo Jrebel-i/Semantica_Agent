@@ -78,6 +78,7 @@
 - [ ] 在 `PersonalSettingsPanel` 中按[六个标签](../../init/Semantica-S18-Prototype.html#settings)分区。`PersonalModelsPanel` 支持同步和按 Agent 恢复默认。模型同步失败保留上次结果。`PersonalEnvVarsPanel` 只展示名称和可见状态。
 - [ ] `PersonalSkillsPanel` 复用 `POST /me/skills/upload`。分别提供单文件、目录和 ZIP 入口，目录提交相对路径。浏览器不支持目录时提示使用 ZIP。预览、改名、覆盖、启停、删除按服务端结果更新。失败保留旧版和已挂载轮次。
 - [ ] `PersonalMcpSaPanel` 展示项目 MCP 地址、配置模板、连接验证和本人账号。签发与吊销走 `/me/service-accounts`。新密钥只显示一次，模板保留变量占位符。`CliClarifications`、`CliPhysicalRequest` 与 `CliPlans` 区分业务澄清、独立物理声明与计划确认，回到原 MCP 会话执行。
+- [ ] 按 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)，本人签发 SA 时单独勾选「允许知识贡献」`allow_knowledge_contributions`，默认 `false`，旧 SA 显示未授权。列表展示实际能力，提示主动提交可能消耗项目调查预算。接入说明区分在线 10 项与外部最多 13 项，列出项目开关和本人授权各自的状态。
 
 ### S18.4 语义资产与统一模型契约
 
@@ -112,6 +113,8 @@
 - [ ] 在 `/distillation/{project_id}` 下先调用 `POST /synthesis-tasks/preview`，按返回的基准、目标、证据范围和预算确认，再用 `preview_digest` 与 `idempotency_key` 发起任务。选择或基准变化重新预览。控制动作按运行详情的 `available_actions` 渲染，保留不确定批次、暂停、继续、取消和重新分析。
 - [ ] `MigrationEvidence`、`DistillationReviewPanel`、`DistillationReviewTabs`、`ReviewBatch` 和 `ReviewRegenerate` 共享提案与修订号。未读依据逐条核实或记录允许的排除理由。来源撤回、冲突、专题披露、指标影响和仅证据修订分别覆盖。重开已批准提案生成新修订。
 - [ ] `FeedbackPanel`、`FeedbackScan`、`AlignmentReview` 保留各自来源和授权。缺口、用户纠错、自主演化、冷启动及 B-C 对齐进入同一审校界面。直接编辑也需批准。不要为新菜单新增蒸馏渠道。
+- [ ] `FeedbackPanel` 在纠错页标识 `mcp_correction`，在缺口页区分 `mcp_gap` 与 `mcp_supplement`。按 `source_kind` 展示来源，按 `contribution_kind` 展示概念、业务规则、指标或映射。列明建议业务域、适用范围、有效期、证据状态、调查额度和人工审校要求。证据或归属不足时展示阻塞项及维护者核对入口。
+- [ ] `DistillationReviewPanel` 按冻结来源的 `requires_personal_verification` 逐条展示采纳、部分采纳和驳回。外部纠错与主动补充均为 `manual_all`，普通缺口沿用原流程。同一事项的不同意见分别显示核验结论，区分批准、实际发布、回滚与被替代。
 
 **模型配置**　平台管理员通过 `GET/PUT /admin/platform-sk` 读取和更新 `default_distill_model`、`default_verify_model`。仅改模型时保留现有凭据，校验配置版本。核对模型为空会沿用生成模型。[单篇路径](../../backend/src/semantica_agent/modules/documents/usecases.py)在生成模型留空时回退到 `qwen-plus`。[跨篇合成](../../backend/src/semantica_agent/modules/distillation/semantic_batches.py)依赖[平台模型与预算](../../backend/src/semantica_agent/modules/distillation/investigation.py)，不承诺同样的回退。配置缺失时显示具体阻塞与管理员处理入口。后台只用平台凭据。
 
@@ -123,6 +126,7 @@
 
 ### S18.7 工单、评测与平台治理
 
+- [ ] 维护者在项目治理的演化策略中独立开启 `allow_mcp_knowledge_contributions`，默认 `false`，与 CLI 演化线索授权分开。关闭后停止新的主动纠错和补充，提示有权用户仍可查询本人历史回执。保存后回读项目状态，切项目不沿用上一项目的设置。
 - [ ] `TicketPanel`、`CasePanel`、`EvaluationPanel` 及报告组件保留工单审定、题库批量导入、答案或引用金标、SQL 比对、评测确认与历史报告。记录被测 Agent、模型、发布和题目版本。区分失败、未运行与不通过。
 - [ ] `RbacManagementPanel` 区分钉钉首次登记的 `user/pending`、在用和已撤销。平台管理员用 `GET /iam/users` 的全局目录查看 `disabled` 账号，`POST /iam/dingtalk-grants` 保存前确认会被替换的项目及角色。重授后重新登录。单项目角色维护不得覆盖其他项目。
 - [ ] `ProjectsPanel`、`PlatformAdminPanel`、`AgentRunnersModelsSection`、`PlatformModelBudgets` 保留项目创建及恢复、运行器验证、能力探测与平台配置。事件、任务恢复、审计与导出沿用现有权限及真实状态。平台级配置必须明确作用范围。

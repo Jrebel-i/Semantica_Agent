@@ -121,8 +121,8 @@
 | `POST` | `/api/v1/me/skills/upload` | `personal:workspace` | `multipart/form-data` 上传单文件 `SKILL.md`、多文件目录或 `.zip` 技能包。入参：`files[]`, `conflict_strategy: "error" \| "overwrite" \| "rename"`, `custom_name?` |
 | `PATCH` | `/api/v1/me/skills/{skill_id}` | `personal:workspace` | 编辑个人 Skill 的 `SKILL.md` 内容、描述或切换 `enabled` 挂载开关 |
 | `DELETE` | `/api/v1/me/skills/{skill_id}` | `personal:workspace` | 删除指定个人 Skill |
-| `GET` | `/api/v1/me/service-accounts` | `personal:workspace` | 分页查看本人签发的项目级 MCP Service Account 列表 |
-| `POST` | `/api/v1/me/service-accounts` | `personal:workspace` | 自助签发绑定项目的 MCP SA。入参：`{ project_id, name_suffix, scope, expires_days }`；**仅创建响应一次性返回明文 `client_secret`** |
+| `GET` | `/api/v1/me/service-accounts` | `personal:workspace` | 分页查看本人签发的项目级 MCP Service Account 列表（含 `allow_knowledge_contributions` 布尔能力标识） |
+| `POST` | `/api/v1/me/service-accounts` | `personal:workspace` | 自助签发绑定项目的 MCP SA。入参：`{ project_id, name_suffix, scope, expires_days, allow_knowledge_contributions? }`（`allow_knowledge_contributions` 为可选严格布尔值，默认 `false`，已有旧 SA 不自动提权）；**仅创建响应一次性返回明文 `client_secret`** |
 | `DELETE` | `/api/v1/me/service-accounts/{sa_id}` | `personal:workspace` | 吊销指定 MCP SA 凭据 |
 
 ### 2.4 智能问数对话、澄清挂起、SQL 微调与全量文件导出 (`/api/v1/chat`)
@@ -272,7 +272,7 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 
 ## 3. MCP Server 工具集完整契约清单 (`/mcp/{project_id}`)
 
-Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓知识检索、血缘追踪、口径澄清、SQL 语法/元数据/分区三重校验、安全只读取数与缺口上报能力封装为标准 **MCP (Model Context Protocol) Streamable HTTP 服务**。在线 K8s 会话沙箱与本地终端（如 `claude mcp add --transport http`）连接完全相同的 MCP 契约。
+Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓知识检索、血缘追踪、口径澄清、SQL 语法/元数据/分区三重校验、安全只读取数与缺口上报能力封装为标准 **MCP (Model Context Protocol) Streamable HTTP 服务**。在线 `TurnSession` 与外部 `McpSession` 共用工具 1–10，名称、入参和行为保持兼容。按 [ADR 0003](../docs/adr/0003-mcp-knowledge-contributions.md)，外部完整目录扩展到 13 项。`tools/list` 按授权展示，`tools/call` 逐次独立判权。在线调用工具 11–13 返回 `TOOL_UNAVAILABLE`。
 
 ### 3.1 MCP 工具全景与项目类型可用性矩阵
 
@@ -288,6 +288,11 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 | 8 | `validate_sql` | `sqlglot` 语法 + 三段表字段 + 分区过滤三重校验 | 支持（`Doris` / `Presto`） | 禁用 | 只读幂等 |
 | 9 | `execute_query` | 执行已校验只读 SQL 并将全量结果落盘至工作区文件 | 支持（需用户确认 + 个人 `DTB Dev Key`） | 禁用 | 只读取数（记入合规台账） |
 | 10 | `report_knowledge_gap` | 证据不足时拒绝盲猜并自动上报知识缺口 | 支持（入通道 ④ 待审队列） | 支持（入通道 ④ 待审队列） | 写入待审缺口记录 |
+| 11 | `submit_knowledge_correction` | 纠正已发布概念或指标 | 支持 | 禁传候选表 | 登记至 `correction`，人工审校 |
+| 12 | `submit_knowledge_supplement` | 主动补充知识 | 支持 | 禁止映射和候选表 | 登记至 `gaps`，人工审校 |
+| 13 | `get_feedback_status` | 查询本人 MCP 回执 | 支持 | 支持 | 纯只读，无需首搜 |
+
+扩展项要求有效的本人项目 SA、当前项目授权和 `ask:chat`。工具 11、12 另须用户签发 SA 时勾选 `allow_knowledge_contributions`，且维护者在项目治理中开启演化策略 `allow_mcp_knowledge_contributions`。两项均为布尔值，默认 `false`，旧 SA 无新增写权限。任一关闭时隐藏并拒绝两项提交，不影响工具 10。工具 13 仅要求有效项目 SA 与当前 `ask:chat` 权限（不要求勾选 `allow_knowledge_contributions`），因此旧 SA 与项目关闭主动贡献后仍可查询本人历史缺口与反馈回执。
 
 ### 3.2 各 MCP 工具 JSON Schema 详细契约
 
@@ -643,3 +648,420 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
   "user_facing_notice": "已登记至知识缺口队列 GAP-25，待知识维护者审校补全 C 区 YAML 后即可生效。"
 }
 ```
+
+#### 工具 11：`submit_knowledge_correction`
+
+```json
+{
+  "name": "submit_knowledge_correction",
+  "description": "提交对当前检索所返回的已发布概念或指标的结构化纠错建议。调用前须向用户展示脱敏后的纠错目标、原因和期望定义并取得明确确认。建议须经人工审校，不会立即修改知识或授予取数资格。成功登记后当前会话可以继续使用，已有查询计划可能需要重新校验。",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "target_entity_ref",
+      "reason",
+      "expected_definition"
+    ],
+    "properties": {
+      "target_entity_ref": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 160,
+        "pattern": "^(concept|metric):[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
+        "description": "本次知识检索实际返回的稳定资产标识。"
+      },
+      "reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 400,
+        "description": "当前已发布定义存在的问题及其业务影响。"
+      },
+      "expected_definition": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "description": "用户期望的业务定义、公式或规则。仅作为待核实主张。"
+      },
+      "question": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "domain_key": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "scope_context": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "description": "业务适用范围、统计对象、排除条件等。"
+      },
+      "effective_from": {
+        "type": "string",
+        "format": "date",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+      },
+      "effective_to": {
+        "type": "string",
+        "format": "date",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+      },
+      "candidate_b_tables": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){2}$"
+        }
+      }
+    }
+  }
+}
+```
+
+先调用 `search_knowledge`。服务端只接受当前检索上下文实际返回的 `target_entity_ref`，复核固定发布、当前可见性及澄清选择。首版限 `concept:` 和 `metric:`，历史轮次命中或仅在发布清单中存在均不足以登记。按 `channel=correction`、`source_kind=mcp_correction` 受理。
+
+#### 工具 12：`submit_knowledge_supplement`
+
+```json
+{
+  "name": "submit_knowledge_supplement",
+  "description": "主动提交新业务术语、规则、指标口径或物理映射建议。请先检索相关知识，确认建议内容并取得用户明确同意。允许检索无匹配结果。所有建议均为待核实来源，必须经过人工审校，不会立即生效。",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "concept_name",
+      "contribution_kind",
+      "reason",
+      "expected_definition"
+    ],
+    "properties": {
+      "concept_name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "description": "希望补充的术语、业务规则或指标名称。"
+      },
+      "contribution_kind": {
+        "type": "string",
+        "enum": [
+          "concept",
+          "business_rule",
+          "metric",
+          "mapping"
+        ]
+      },
+      "reason": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 400,
+        "description": "补充该知识的业务背景和必要性。"
+      },
+      "expected_definition": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "description": "建议新增的业务定义、公式、规则或映射说明。"
+      },
+      "question": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "domain_key": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "scope_context": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "effective_from": {
+        "type": "string",
+        "format": "date",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+      },
+      "effective_to": {
+        "type": "string",
+        "format": "date",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+      },
+      "candidate_b_tables": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 12,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){2}$"
+        }
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "contribution_kind": {
+              "const": "mapping"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "candidate_b_tables"
+          ]
+        }
+      }
+    ]
+  }
+}
+```
+
+先调用 `search_knowledge` 查重，由服务端记录实际覆盖 C 区的检索范围。有效检索零命中可提交，故障、未授权或无有效发布不能充当零命中。修改已命中资产的定义优先用工具 11。按 `channel=gaps`、`source_kind=mcp_supplement` 受理，`concept_name` 记入缺失概念，保留 `contribution_kind`。
+
+##### 两项提交工具的共同校验与输出
+
+提交前向用户展示脱敏后的目标或名称、原因、期望定义及适用条件，说明用途并取得明确确认。拒绝未知参数，规范化文本后检查非空和长度，按真实日历校验日期及起止顺序。`domain_key` 仅为待核实建议。仅数仓项目可提供候选表，逐表核对固定发布的 B 区快照，`mapping` 必须提供候选表。用户、项目、发布、来源和审批要求均由服务端确定。
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "item_id",
+    "receipt_id",
+    "channel",
+    "source_kind",
+    "registration_kind",
+    "status",
+    "auto_draft_triggered",
+    "requires_manual_review",
+    "release_id",
+    "query_plan_invalidated",
+    "user_facing_notice"
+  ],
+  "properties": {
+    "item_id": {
+      "type": "string",
+      "pattern": "^(COR|GAP)-[0-9a-f]{32}$"
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "channel": {
+      "enum": ["correction", "gaps"]
+    },
+    "source_kind": {
+      "enum": ["mcp_correction", "mcp_supplement"]
+    },
+    "registration_kind": {
+      "enum": ["created", "merged", "replayed"]
+    },
+    "status": {
+      "enum": [
+        "open",
+        "RESOLVED",
+        "UNRESOLVED",
+        "CONFLICTED",
+        "BUDGET_EXHAUSTED",
+        "SOURCE_UNAVAILABLE"
+      ]
+    },
+    "auto_draft_triggered": {
+      "type": "boolean"
+    },
+    "requires_manual_review": {
+      "const": true
+    },
+    "release_id": {
+      "type": "string"
+    },
+    "query_plan_invalidated": {
+      "type": "boolean"
+    },
+    "user_facing_notice": {
+      "type": "string"
+    }
+  }
+}
+```
+
+- `created` 新建事项，`merged` 将新意见并入已有事项。两者均保留会话和当前检索上下文，使本会话未执行的 SQL 计划失效，包括已确认计划。`query_plan_invalidated` 表明本次是否使计划失效。继续取数须重新校验并由本人确认。
+- 同会话、同检索上下文、相同规范化请求返回 `replayed` 和原回执，不重复派发任务。重放、失败和状态查询均不改变计划。工具 10 仍按原逻辑终止本轮业务并支持原请求重放。
+- `auto_draft_triggered` 只表示本次新触发调查。已受理但调查预算不足时仍返回成功回执和 `BUDGET_EXHAUSTED`。两种来源均强制 `manual_all`，逐条核验个人采纳。登记不保证成稿，不改变当前发布或取数资格。
+
+#### 工具 13：`get_feedback_status`
+
+```json
+{
+  "name": "get_feedback_status",
+  "description": "只读查询本人在当前项目通过 MCP 提交的反馈进度。可按个人回执编号查询单条，按事项编号查询本人相关回执，或列出最近提交。无需先执行知识检索。不会返回其他用户的意见、内部调查内容或管理审校信息。",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "receipt_id": {
+        "type": "string",
+        "pattern": "^([0-9a-f]{32}|[0-9a-f]{64})$"
+      },
+      "item_id": {
+        "type": "string",
+        "pattern": "^(COR|GAP)-[0-9a-f]{32}$"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 10
+      }
+    },
+    "allOf": [
+      {
+        "not": {
+          "required": ["receipt_id", "item_id"]
+        }
+      },
+      {
+        "not": {
+          "required": ["receipt_id", "limit"]
+        }
+      }
+    ]
+  }
+}
+```
+
+在首搜检查前处理，无需绑定新发布。优先以 `receipt_id` 查本人单条（兼容历史 64 位回执），不得同时传 `item_id` 或 `limit`。以 `item_id` 查该事项下本人回执，无编号查本人最近反馈。列表默认 10 条、最多 50 条，按 `created_at DESC, fingerprint DESC` 排序。指定编号无可见记录统一返回 `FEEDBACK_NOT_FOUND`，无编号时允许空列表。
+
+##### 本人回执输出
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items", "has_more"],
+  "properties": {
+    "has_more": {
+      "type": "boolean"
+    },
+    "items": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "receipt_id",
+          "item_id",
+          "channel",
+          "source_kind",
+          "target_entity_ref",
+          "investigation_status",
+          "proposal_created",
+          "status",
+          "adoption",
+          "adopted_release_id",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "receipt_id": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "channel": {
+            "enum": ["correction", "gaps"]
+          },
+          "source_kind": {
+            "enum": [
+              "mcp_gap",
+              "mcp_correction",
+              "mcp_supplement"
+            ]
+          },
+          "target_entity_ref": {
+            "type": ["string", "null"]
+          },
+          "investigation_status": {
+            "enum": [
+              "open",
+              "RESOLVED",
+              "UNRESOLVED",
+              "CONFLICTED",
+              "BUDGET_EXHAUSTED",
+              "SOURCE_UNAVAILABLE"
+            ]
+          },
+          "proposal_created": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "submitted",
+              "in_review",
+              "adopted_effective",
+              "topic_updated",
+              "not_adopted",
+              "rolled_back",
+              "superseded"
+            ]
+          },
+          "adoption": {
+            "enum": [
+              "undecided",
+              "accepted",
+              "partially_accepted",
+              "rejected",
+              "unrelated"
+            ]
+          },
+          "adopted_release_id": {
+            "type": ["string", "null"]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+仅返回当前项目本人可核实的外部 MCP 反馈，含可识别的历史 `mcp_gap`。禁止披露其他人的意见、内部来源标识、证据原文、调查过程、任务和审校详情。查询不回填发布快照，不写反馈、提案或任务，不改变检索上下文和 SQL 计划。已登记缺口的有效会话仍可查回执。`topic_updated` 只表示关联知识更新，只有本人获采纳的修订实际生效才返回 `adopted_effective`。
+
+##### 外部扩展工具的业务错误
+
+沿用 MCP 工具结果信封，结构化结果与脱敏文本一致。业务失败设置 `result.isError`。
+
+| 错误码 | 含义 |
+| --- | --- |
+| `TOOL_UNAVAILABLE` | 当前会话身份不支持该工具 |
+| `MCP_CONTRIBUTIONS_DISABLED` | SA 或项目未开启主动贡献 |
+| `SEARCH_REQUIRED` | 提交前缺少有效检索 |
+| `MCP_SESSION_CHANGED` | 检索上下文已变化，须重新核对 |
+| `FEEDBACK_TARGET_NOT_VERIFIED` | 无法核对本轮纠错目标 |
+| `FEEDBACK_TARGET_UNSUPPORTED` | 资产类型不支持纠错 |
+| `CLARIFICATION_REQUIRED` | 需先澄清业务目标 |
+| `PROJECT_NO_WAREHOUSE_ZONE` | 纯知识项目不支持物理映射或候选表 |
+| `INVALID_TOOL_ARGUMENTS` | 参数未通过校验 |
+| `FEEDBACK_RATE_LIMITED` | 请求或登记超限，未受理 |
+| `FEEDBACK_NOT_FOUND` | 指定编号没有可访问的本人回执 |
