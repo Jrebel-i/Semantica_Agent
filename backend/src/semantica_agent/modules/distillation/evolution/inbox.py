@@ -128,7 +128,37 @@ class CaseAction(BaseModel):
         return self
 
 
-def _row(case, channels, proposal, uid, published):
+def _truncate_title(text: str) -> str:
+    return text[:95] + "…" if len(text) > 96 else text
+
+
+def _safe_title(candidate):
+    if not candidate:
+        return None
+    cleaned = safe(candidate)
+    if not cleaned or cleaned == "[已脱敏]":
+        return None
+    collapsed = " ".join(cleaned.split())
+    if not collapsed or collapsed == "[已脱敏]":
+        return None
+    return _truncate_title(collapsed)
+
+
+def _placeholder_title(target, *, has_proposal: bool) -> str:
+    if target:
+        return _truncate_title(target)
+    return "待审提案" if has_proposal else "待归属事项"
+
+
+def _inbox_title(proposal_title, summary, target, *, has_proposal: bool) -> str:
+    for candidate in (proposal_title, summary):
+        title = _safe_title(candidate)
+        if title:
+            return title
+    return _placeholder_title(target, has_proposal=has_proposal)
+
+
+def _row(case, channels, proposal, uid, published, *, summary=None, hydrate_title=False):
     conflict = bool(case and case.conflict_flag)
     state = case.state if case else proposal.status
     if proposal and proposal.status == "approved" and not conflict:
@@ -171,7 +201,18 @@ def _row(case, channels, proposal, uid, published):
         has_conflict=conflict,
         status=state,
         target_ref=target,
-        title=target or ("待审提案" if proposal else "待归属事项"),
+        title=(
+            _inbox_title(
+                proposal.title
+                if proposal and proposal.status in ("pending_review", "approved")
+                else None,
+                summary,
+                target,
+                has_proposal=bool(proposal and proposal.status in ("pending_review", "approved")),
+            )
+            if hydrate_title
+            else _placeholder_title(target, has_proposal=bool(proposal))
+        ),
         updated_at=max(_as_utc(o.updated_at) for o in (case, proposal) if o),
     )
 
@@ -269,14 +310,63 @@ def _matches(row, selected, view):
 
 
 def _page(db, pid, entries):
-    # Membership and sanitized summary are frozen. Deleted or foreign rows invalidate the page.
-    for model, field in ((c.Case, "case_id"), (Proposal, "proposal_id")):
-        ids = {row[field] for row in entries if row[field]}
-        if ids:
-            key = getattr(model, field)
-            if set(db.scalars(select(key).where(model.project_id == pid, key.in_(ids)))) != ids:
-                raise expired()
-    return entries
+    # Membership is frozen in the snapshot token; deleted or foreign rows invalidate the page.
+    # Titles are hydrated per page so business text never inflates or leaks through snapshot_id.
+    case_ids = {row["case_id"] for row in entries if row["case_id"]}
+    proposal_ids = {row["proposal_id"] for row in entries if row["proposal_id"]}
+    if case_ids:
+        existing_cases = set(
+            db.scalars(
+                select(c.Case.case_id).where(c.Case.project_id == pid, c.Case.case_id.in_(case_ids))
+            )
+        )
+        if existing_cases != case_ids:
+            raise expired()
+    proposal_titles = {}
+    if proposal_ids:
+        found = list(
+            db.execute(
+                select(Proposal.proposal_id, Proposal.title).where(
+                    Proposal.project_id == pid, Proposal.proposal_id.in_(proposal_ids)
+                )
+            )
+        )
+        if len(found) != len(proposal_ids):
+            raise expired()
+        proposal_titles = dict(found)
+    need_summary_cases = {
+        row["case_id"]
+        for row in entries
+        if row["case_id"] and not _safe_title(proposal_titles.get(row["proposal_id"]))
+    }
+    summaries = {}
+    if need_summary_cases:
+        for key, summary in db.execute(
+            select(c.Link.case_id, c.Signal.redacted_summary)
+            .join(c.Signal)
+            .where(
+                c.Link.project_id == pid,
+                c.Signal.project_id == pid,
+                c.Link.case_id.in_(need_summary_cases),
+            )
+            .order_by(c.Signal.created_at, c.Signal.signal_id)
+        ):
+            if key not in summaries:
+                cleaned = _safe_title(summary)
+                if cleaned:
+                    summaries[key] = cleaned
+    return [
+        {
+            **row,
+            "title": _inbox_title(
+                proposal_titles.get(row["proposal_id"]) if row["proposal_id"] else None,
+                summaries.get(row["case_id"]) if row["case_id"] else None,
+                row["target_ref"],
+                has_proposal=bool(row["proposal_id"]),
+            ),
+        }
+        for row in entries
+    ]
 
 
 @router.get("/inbox")
@@ -378,7 +468,18 @@ def detail(request: Request, project_id: str, case_id: str) -> ApiEnvelope[CaseD
         published = (
             _published(db, project_id, proposal_id=case.active_proposal_id) if proposal else set()
         )
-        row = _row(case, {s.channel for s in signals}, proposal, actor.user.user_id, published)
+        summary = next(
+            (cleaned for s in signals if (cleaned := _safe_title(s.redacted_summary))), None
+        )
+        row = _row(
+            case,
+            {s.channel for s in signals},
+            proposal,
+            actor.user.user_id,
+            published,
+            summary=summary,
+            hydrate_title=True,
+        )
         row.update(
             domain_key=case.domain_key,
             owner_user_id=case.owner_user_id,
