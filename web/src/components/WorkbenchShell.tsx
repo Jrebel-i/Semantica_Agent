@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, BookOpen, ChevronDown, ChevronRight, ClipboardCheck, DatabaseZap, Layers3, LogOut,
+  Activity, Bell, BookOpen, Check, ChevronDown, ChevronRight, ClipboardCheck, DatabaseZap, Layers3, LogOut,
   MessageSquare, Moon, Network, PanelLeft, PanelLeftClose, PanelLeftOpen, Plus, ScanSearch,
   Search, Settings2, ShieldCheck, Sun, WandSparkles, X,
 } from 'lucide-react';
@@ -18,6 +18,10 @@ import { ShareMessage } from './ChatShares';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
 import { WorkbenchTasks } from './WorkbenchTasks';
+import { governanceTab } from './WorkbenchView';
+import { Button } from './ui/Button';
+import { IconButton } from './ui/IconButton';
+import { StatusBadge } from './ui/StatusBadge';
 
 interface WorkbenchShellProps {
   route: ParsedWorkbenchRoute;
@@ -37,42 +41,91 @@ const icons = { knowledge: Network, builds: DatabaseZap, retrieval: ScanSearch, 
   evaluation: ClipboardCheck, governance: ShieldCheck, ask: MessageSquare, tickets: ClipboardCheck, settings: Settings2 };
 const projectType = (p: ProjectItem) => p.type === 'warehouse' ? '数仓' : '纯知识';
 
+const projectStates = {
+  active: ['正常', 'green', 'bg-[var(--success)]'], archived: ['已归档', 'amber', 'bg-[var(--warning)]'],
+  init_failed: ['初始化失败', 'danger', 'bg-[var(--danger)]'], provisioning: ['初始化中', 'info', 'bg-[var(--info)]'],
+  initializing: ['初始化中', 'info', 'bg-[var(--info)]'],
+} as const;
+
+function readSidebar(key: string, allowed: string[], current?: string) {
+  const openGroups = new Set<string>(current ? [current] : []);
+  try {
+    const stored = JSON.parse(localStorage.getItem(key) ?? 'null');
+    if (Array.isArray(stored?.groups)) {
+      for (const id of allowed) if (stored.groups.includes(id)) openGroups.add(id);
+    }
+    return { key, openGroups, expanded: stored?.expanded !== false, collapsed: stored?.collapsed === true };
+  } catch {
+    return { key, openGroups, expanded: true, collapsed: false };
+  }
+}
+
+function useSidebar(key: string, allowed: string[], current?: string) {
+  const [prefs, setPrefs] = useState(() => readSidebar(key, allowed, current));
+  if (prefs.key !== key) setPrefs(readSidebar(key, allowed, current));
+  useEffect(() => {
+    if (!current) return;
+    setPrefs(prev => prev.openGroups.has(current) ? prev : { ...prev, openGroups: new Set(prev.openGroups).add(current) });
+  }, [key, current]);
+  useEffect(() => {
+    const { key, collapsed, expanded, openGroups } = prefs;
+    try {
+      localStorage.setItem(key, JSON.stringify({ collapsed, expanded, groups: [...openGroups] }));
+    } catch { /* Preferences remain available in memory. */ }
+  }, [prefs]);
+  function toggleGroup(id: string) {
+    const openGroups = new Set(prefs.openGroups);
+    if (openGroups.has(id)) openGroups.delete(id);
+    else openGroups.add(id);
+    setPrefs({ ...prefs, openGroups });
+  }
+  return { ...prefs, toggleGroup, toggleExpanded: () => setPrefs({ ...prefs, expanded: !prefs.expanded }),
+    toggleCollapsed: () => setPrefs({ ...prefs, collapsed: !prefs.collapsed }) };
+}
+
 export function WorkbenchShell({ route, session, projects, activeProject, clientBuild, versionState,
   readinessState, isRefreshingStatus, onRefreshStatus, onLogout, children }: WorkbenchShellProps) {
   const { theme, setTheme } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
-  const [collapsed, setCollapsed] = useState(false);
+  const unresolved = !!route.projectId && !activeProject;
+  const nav = navigation(unresolved ? null : session, activeProject);
+  const currentGroup = nav.groups.find(group => group.items.some(item => item.view === route.view));
+  const { collapsed, expanded, openGroups, toggleGroup, toggleExpanded, toggleCollapsed } = useSidebar(
+    `semantica_sidebar:${JSON.stringify([session.user.user_id, activeProject?.project_id ?? null])}`,
+    nav.sidebarGroups.map(group => group.items[0].view), currentGroup?.items[0].view);
+  const [projectFilter, setProjectFilter] = useState('');
+  const projectState = activeProject && projectStates[activeProject.status];
   const desktopToggle = useRef<HTMLButtonElement>(null);
   const moveFocus = useRef(false);
   function toggleSidebar() {
     moveFocus.current = true;
-    setCollapsed(value => !value);
+    toggleCollapsed();
   }
   useLayoutEffect(() => {
     if (moveFocus.current) desktopToggle.current?.focus();
     moveFocus.current = false;
   }, [collapsed]);
   const [drawer, setDrawer] = useState(false);
-  const [expanded, setExpanded] = useState(true);
   const [dialog, setDialog] = useState<'search' | 'tasks' | 'projects' | 'status' | null>(null);
   const [query, setQuery] = useState('');
   const trigger = useRef<HTMLButtonElement>(null);
   const closeDrawer = useRef<HTMLButtonElement>(null);
   const chat = useChatSessions();
-  const unresolved = !!route.projectId && !activeProject;
-  const nav = navigation(unresolved ? null : session, activeProject);
   const settings = unresolved ? navigation(session, null).settings : nav.settings;
   const user = session.user;
   const display = user.display_name || user.username;
   const view = getViewDefinition(route.view);
-  const currentGroup = nav.groups.find(group => group.items.some(item => item.view === route.view));
-  const [openGroup, setOpenGroup] = useState(currentGroup?.label);
+  const page = route.view === 'governance' && currentGroup ? governanceTab(session, location.search).label
+    : view.subViews?.find(item => item.id === route.subView)?.label ?? view.label;
   const canList = Boolean(nav.ask && chat.shareId === null && !route.isUnknownPath);
   const canReturn = nav.ask || (!activeProject && canAccessView(session, 'ask', null));
   const sessions = canList && !chat.runs.blocked && !chat.historyError ? chat.history?.items ?? [] : [];
   const sessionName = chat.shareId !== null ? '只读分享' : canList && !chat.runs.blocked && chat.current ? chat.current.title : '问数空间';
-  const crumb = route.view === 'ask' ? sessionName : currentGroup?.label ?? view.label;
+  const crumb = route.view === 'ask' ? sessionName : currentGroup && currentGroup.label !== page ? `${currentGroup.label} / ${page}` : page;
+  const projectTerm = projects.length >= 5 ? projectFilter.trim().toLowerCase() : '';
+  const filteredProjects = dialog === 'projects' ? projects.filter(p => !projectTerm ||
+    p.name.toLowerCase().includes(projectTerm) || p.project_id.toLowerCase().includes(projectTerm)) : [];
   const api = versionState?.data;
   const ready = readinessState?.data;
   const comparison = compareBuildIdentity(clientBuild, api ?? null);
@@ -90,7 +143,6 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   }) : [];
   const conversations = dialog === 'search' ? sessions.filter(item => matches(item.title)) : [];
 
-  useEffect(() => setOpenGroup(currentGroup?.label), [currentGroup?.label]);
   useLayoutEffect(() => {
     if (!drawer) return;
     const button = trigger.current;
@@ -132,8 +184,9 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     return <Link key={item.path} className="workbench-nav" to={item.path} onClick={leaveNav}
       aria-current={selected ? 'page' : undefined}>{item.label}</Link>;
   }
+  const avatar = <span className="grid size-[34px] shrink-0 place-items-center rounded-full bg-[var(--tint)] font-semibold text-[var(--accent)]">{display?.[0]}</span>;
   const account = <>
-    <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] font-semibold text-[var(--accent)]">{display?.[0]}</span>
+    {avatar}
     <span className="min-w-0 flex-1"><strong className="block truncate text-[var(--ink)]">{display}</strong>
       <small className="block truncate">{user.role_name || user.role_id}</small></span>
     {settings && <Settings2 size={16} className="shrink-0 text-[var(--muted)]" aria-hidden="true" />}
@@ -143,30 +196,30 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
       <div className="flex h-[63px] shrink-0 items-center justify-between px-4">
         <Link className="flex items-center gap-2 text-[20px] font-bold tracking-[-0.8px]" to={nav.ask?.path ?? '/'} onClick={leaveNav}>
           <span className="wb-brand-mark" aria-hidden="true"><Layers3 size={18} strokeWidth={2.5} /></span><span>Semantica</span></Link>
-        {mobile ? <button ref={closeDrawer} aria-label="关闭导航抽屉" onClick={() => setDrawer(false)}><X size={18} /></button>
-          : <button ref={desktopToggle} aria-label="收起侧栏" onClick={toggleSidebar}><PanelLeftClose size={18} /></button>}
+        {mobile ? <IconButton ref={closeDrawer} label="关闭导航抽屉" onClick={() => setDrawer(false)}><X size={18} /></IconButton>
+          : <IconButton size="sm" ref={desktopToggle} label="收起侧栏" onClick={toggleSidebar}><PanelLeftClose size={18} /></IconButton>}
       </div>
       {nav.ask && activeProject?.status === 'active' && <Link to={nav.ask.path}
-        className="mx-3 mb-2 flex items-center justify-center gap-2 rounded-lg bg-[var(--primary)] py-2.5 text-sm font-medium text-white hover:bg-[var(--primary-hover)]"
+        className="wb-btn wb-btn-primary mx-3 mb-2 min-h-[40px] text-[14px]"
         state={{ chatSelection: null }} onClick={leaveNav}><Plus size={17} />新建问数</Link>}
       <nav aria-label="主导航" className="min-h-0 flex-1 overflow-y-auto px-3 pb-5">
-        <button className="workbench-nav" onClick={search} aria-keyshortcuts="Control+k Meta+k">
+        <button className="workbench-nav workbench-search" onClick={search} aria-keyshortcuts="Control+k Meta+k">
           <Search size={16} />搜索<kbd className="ml-auto text-xs">Ctrl K</kbd></button>
         {canReturn && route.view !== 'ask' && <Link to={nav.ask?.path ?? '/'} onClick={leaveNav} className="workbench-nav">
           <MessageSquare size={16} />返回问数</Link>}
         {nav.sidebarGroups.length > 0 && <>
-          <button className="mt-4 flex w-full items-center justify-between px-2.5 py-2 text-xs text-[var(--muted)]"
-            onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>项目工作台
+          <button className="mt-3 flex w-full items-center justify-between border-t border-[var(--line)] px-2.5 pb-2 pt-4 text-[12px] font-semibold tracking-wide text-[var(--muted)]"
+            onClick={toggleExpanded} aria-expanded={expanded}>项目工作台
             {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</button>
           {expanded && nav.sidebarGroups.map(group => {
             const first = group.items[0];
             const Icon = icons[first.view];
-            const open = group.label === openGroup;
+            const open = openGroups.has(first.view);
             if (group.label === first.label && group.items.length === 1) return <Link key={first.path}
               to={first.path} className="workbench-nav" onClick={leaveNav} aria-current={currentGroup === group ? 'page' : undefined}>
               <Icon size={16} />{group.label}</Link>;
             return <div key={group.label}>
-              <button className="workbench-nav" aria-expanded={open} onClick={() => setOpenGroup(open ? undefined : group.label)}>
+              <button className="workbench-nav font-medium" aria-expanded={open} onClick={() => toggleGroup(first.view)}>
                 <Icon size={16} />{group.label}{open ? <ChevronDown size={14} className="ml-auto" /> : <ChevronRight size={14} className="ml-auto" />}
               </button>
               {open && <div className="ml-4 border-l border-[var(--line)] pl-2">{group.items.map(item=>renderLink(item,true))}</div>}
@@ -177,7 +230,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           <SessionHistory open={openConversation} />
         </div>}
       </nav>
-      <footer className="flex shrink-0 items-center gap-1 border-t border-[var(--line)] p-3">
+      <footer className="mx-2 mb-2 flex shrink-0 items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-1 shadow-surface-sm">
         <span className="sr-only">{user.auth_method === 'password' ? '账号密码登录' : '钉钉登录'}</span>
         {settings ? <Link className="workbench-nav min-w-0 flex-1 px-1" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={leaveNav}>{account}</Link>
           : <div className="workbench-nav min-w-0 flex-1 px-1">{account}</div>}
@@ -189,7 +242,13 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   }
 
   return <div className="flex h-dvh w-full">
-    {!collapsed && <aside data-testid="desktop-sidebar" className="workbench-rail workbench-desktop shrink-0 border-r border-[var(--line)]">{sidebar(false)}</aside>}
+    {collapsed ? <aside data-testid="desktop-sidebar-collapsed" className="workbench-desktop flex w-[56px] shrink-0 flex-col items-center gap-3 border-r border-[var(--line)] bg-[var(--rail)] py-3">
+      <IconButton ref={desktopToggle} label="展开侧栏" onClick={toggleSidebar}><PanelLeftOpen size={18} /></IconButton>
+      {nav.ask && activeProject?.status === 'active' && <Link to={nav.ask.path} state={{ chatSelection: null }}
+        className="wb-btn wb-btn-primary size-[36px] p-0" aria-label="新建问数" title="新建问数"><Plus size={18} /></Link>}
+      <IconButton label="搜索" title="搜索 Ctrl K" aria-keyshortcuts="Control+k Meta+k" onClick={search}><Search size={18} /></IconButton>
+      <div className="mt-auto">{settings ? <Link className="block rounded-full" aria-label="个人设置" title="打开个人设置" to={settings.path}>{avatar}</Link> : avatar}</div>
+    </aside> : <aside data-testid="desktop-sidebar" className="workbench-rail workbench-desktop shrink-0 border-r border-[var(--line)]">{sidebar(false)}</aside>}
     {drawer && <div className="fixed inset-0 z-40 bg-black/40" onClick={e => { if (e.target === e.currentTarget) setDrawer(false); }}>
       <aside role="dialog" aria-label="工作台导航" aria-modal="true" data-testid="mobile-nav-drawer"
         className="h-full w-[260px] max-w-[85vw]" onKeyDown={e => { if (e.key === 'Tab') trapTabFocus(e.currentTarget, e); }}>
@@ -199,28 +258,32 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     <div className="flex min-w-0 flex-1 flex-col">
       <header className="workbench-top flex shrink-0 items-center border-b border-[var(--line)]">
         <button className="workbench-mobile" ref={trigger} aria-label="打开导航抽屉" onClick={() => setDrawer(true)}><PanelLeft size={18} /></button>
-        {collapsed && <button ref={desktopToggle} className="workbench-desktop" aria-label="展开侧栏" onClick={toggleSidebar}><PanelLeftOpen size={18} /></button>}
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <button className="flex min-w-0 max-w-full items-center gap-2 font-semibold" style={{ flexShrink: 1 }}
-            data-testid="header-project-context" aria-haspopup="dialog" title={activeProject?.name ?? route.projectId ?? '选择项目'} onClick={() => setDialog('projects')}>
-            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent)]" />
+          <button className="workbench-project flex min-w-0 max-w-full items-center gap-2 font-semibold"
+            data-testid="header-project-context" aria-haspopup="dialog" title={activeProject?.name ?? route.projectId ?? '选择项目'}
+            onClick={() => { setProjectFilter(''); setDialog('projects'); }}>
+            {projectState && <span className={`size-2 shrink-0 rounded-full ${projectState[2]}`} title={projectState[0]}><span className="sr-only">{projectState[0]}</span></span>}
             <span className="truncate">{activeProject?.name ?? route.projectId ?? '选择项目'}</span>
             {activeProject && <small className="shrink-0 text-[var(--muted)]">{projectType(activeProject)}<span className="sr-only"> · {activeProject.project_id}</span></small>}
             <ChevronDown className="shrink-0" size={15} />
           </button>
           <span className="workbench-crumb truncate text-sm text-[var(--muted)]" data-testid="header-session-pill">/　{crumb}</span>
         </div>
-        {route.view === 'ask' && canList && chat.current && chat.runs.turns.length > 0 && <button aria-label="查看依据" aria-pressed={!!chat.evidence} onClick={event=>{
+        {route.view === 'ask' && canList && chat.current && <div className="flex shrink-0 items-center border-r border-[var(--line)] pr-1 sm:pr-3">
+        {chat.runs.turns.length > 0 && <button aria-label="查看依据" aria-pressed={!!chat.evidence} onClick={event=>{
           if (chat.evidence) chat.closeEvidence(event.currentTarget);
           else chat.setEvidence({runId:chat.runs.turns[chat.runs.turns.length-1].run_id, trigger:event.currentTarget});
         }}><BookOpen size={17} /></button>}
-        {route.view === 'ask' && canList && chat.current && <ShareMessage key={chat.current.session_id} />}
+        <ShareMessage key={chat.current.session_id} />
+        </div>}
+        <div className="flex shrink-0 items-center sm:gap-1">
         <button data-testid="btn-version-status" aria-label="查看版本与就绪状态" onClick={() => setDialog('status')}><Activity size={17} /></button>
         <button aria-label={theme === 'light' ? '深色' : '浅色'} aria-pressed={theme === 'dark'} title={theme === 'light' ? '切换深色模式' : '切换浅色模式'}
           onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
           {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
         </button>
         <button aria-label="我的待办" aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} /></button>
+        </div>
       </header>
       {(outage || comparison.status === 'mismatch') && <div role="status" data-testid="system-alert-banner"
         className="flex items-center justify-between gap-2 bg-[var(--tint2)] px-4 py-2 text-sm text-[var(--warning)]">
@@ -232,15 +295,25 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     </div>
     <AccessibleModal open={dialog === 'projects'} title="切换项目" onClose={close}>
       <div data-testid="project-switcher-menu">
-        {dialog === 'projects' && projects.map(p => <button className="workbench-nav" key={p.project_id} data-testid={`project-option-${p.project_id}`}
-          aria-current={activeProject?.project_id === p.project_id ? 'page' : undefined} onClick={() => switchTo(p)}>
-          <span className="min-w-0 flex-1">{p.name} · {p.project_id}</span><small>{projectType(p)}</small>
-        </button>)}
+        {projects.length >= 5 && <input type="search" data-initial-focus className="wb-field mb-3 py-2"
+          aria-label="筛选项目" placeholder="搜索项目名称或项目 ID" value={projectFilter} onChange={event => setProjectFilter(event.target.value)} />}
+        {filteredProjects.map(p => {
+          const selected = activeProject?.project_id === p.project_id;
+          const status = projectStates[p.status];
+          return <button className="workbench-nav" key={p.project_id} data-testid={`project-option-${p.project_id}`}
+            aria-current={selected ? 'page' : undefined} onClick={() => switchTo(p)}>
+            <span className="min-w-0 flex-1">{p.name}<span className="block font-mono text-[12px] text-[var(--muted)]">{p.project_id}</span></span>
+            <StatusBadge tone="neutral">{projectType(p)}</StatusBadge>
+            {status && <StatusBadge dot tone={status[1]}>{status[0]}</StatusBadge>}
+            {selected && <Check size={16} aria-hidden className="shrink-0" />}
+          </button>;
+        })}
+        {!!projects.length && !filteredProjects.length && <RequestStateView state={{ kind: 'filtered-empty', onClear: () => setProjectFilter('') }} />}
         {!projects.length && <p>暂无可选项目，请联系管理员分配权限。</p>}
       </div>
     </AccessibleModal>
     <AccessibleModal open={dialog === 'search'} title="搜索" onClose={close}>
-      <input data-initial-focus type="search" className="mb-2 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-3"
+      <input data-initial-focus type="search" className="wb-field mb-2 p-3"
         aria-label="搜索入口和近期对话" placeholder="搜索入口和近期对话" value={query} onChange={e => setQuery(e.target.value)} />
       {results.map(item=>renderLink(item))}
       {conversations.map(row => <button className="workbench-nav" key={row.session_id} disabled={chat.pending}
@@ -252,7 +325,8 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     </AccessibleModal> : <WorkbenchTasks key={JSON.stringify([session.session_id, user.user_id, activeProject?.project_id,
       activeProject?.status, activeProject?.type, !!nav.ask, session.credential_status?.dtb_dev_key_bound])}
       session={session} project={activeProject} close={close} />)}
-    <AccessibleModal open={dialog === 'status'} title="工作台版本与就绪核验" onClose={close} testId="version-status-dialog">
+    <AccessibleModal open={dialog === 'status'} title="工作台版本与就绪核验" onClose={close} testId="version-status-dialog"
+      footer={<Button variant="primary" onClick={onRefreshStatus} loading={isRefreshingStatus}>刷新核验</Button>}>
       <dl className="grid grid-cols-2 gap-3 text-sm">
         <dt>后端构建标识</dt><dd>{api?.build_id ?? '未知'}</dd>
         <dt>浏览器构建标识</dt><dd>{clientBuild?.build_id ?? '未注入'}</dd>
@@ -262,7 +336,6 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
         <dt>数据库就绪</dt><dd>{ready?.ready ? '依赖就绪' : ready?.detail ?? readinessState?.message ?? '未知'}</dd>
         <dt>request_id</dt><dd>{versionState?.requestId} {readinessState?.requestId}</dd>
       </dl>
-      <button className="mt-4 rounded-lg bg-[var(--primary)] px-4 py-2 text-white" onClick={onRefreshStatus} disabled={isRefreshingStatus}>刷新核验</button>
     </AccessibleModal>
   </div>;
 }

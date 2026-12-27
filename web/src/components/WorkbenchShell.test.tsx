@@ -87,6 +87,38 @@ describe('WorkbenchShell & App integration', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(false);
   });
 
+  it('remembers independent groups and compact shortcuts per project and filters locally', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/p0');
+    const { data } = await defaultSessionResponse().json();
+    const projects = Array.from({ length: 5 }, (_, i) => ({ project_id: `p${i}`, name: `项目${i}`, type: 'warehouse', status: 'active' }));
+    data.user.permissions = ['ask:chat', 'knowledge:assets', 'distill:manage', 'personal:workspace'];
+    data.authorized_projects = projects.map(p => ({ ...p, effective_permissions: data.user.permissions }));
+    vi.stubGlobal('fetch', async (url: string) => okResponse('nav', url.endsWith('/auth/session') ? data
+      : url.endsWith('/projects') ? { items: projects } : { items: [], ready: true }));
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: '知识资产' }));
+    await user.click(screen.getByRole('button', { name: '知识审校' }));
+    expect(screen.getByRole('link', { name: '语义资产' })).toBeVisible();
+    await user.click(screen.getByLabelText('收起侧栏'));
+    const rail = within(screen.getByTestId('desktop-sidebar-collapsed'));
+    expect(rail.getByLabelText('展开侧栏')).toHaveFocus();
+    expect(rail.getByRole('link', { name: '个人设置' })).toBeVisible();
+    await user.click(screen.getByTestId('header-project-context'));
+    const filter = screen.getByRole('searchbox');
+    expect(filter).toHaveFocus();
+    await user.type(filter, 'P1');
+    expect(screen.queryByTestId('project-option-p0')).toBeNull();
+    await user.click(screen.getByTestId('project-option-p1'));
+    await waitFor(() => expect(screen.getByTestId('header-project-context')).toHaveTextContent('项目1'));
+    expect(screen.getByRole('button', { name: '知识资产' })).toHaveAttribute('aria-expanded', 'false');
+    await user.click(screen.getByTestId('header-project-context'));
+    await user.click(screen.getByTestId('project-option-p0'));
+    await user.click(await screen.findByLabelText('展开侧栏'));
+    expect(screen.getByRole('link', { name: '语义资产' })).toBeVisible();
+    expect(screen.getByRole('link', { name: '演进工作台' })).toBeVisible();
+  });
+
   it('filters search and tasks by project and confirms draft loss', async () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/p/dw?question=secret&page=2');
