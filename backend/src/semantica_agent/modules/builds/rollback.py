@@ -126,15 +126,18 @@ def rollback(
         )
         locked_project = project_for(session, pid, live, write=True)
         _available(session, pid)
-        if current_id(session, pid) != expected or baseline(session, pid, target) != after:
+        # Reopen the exact sealed view under #20. Consent may have been revoked
+        # during index verification even when the release digest is unchanged.
+        locked_target = baseline(session, pid, target)
+        if current_id(session, pid) != expected or locked_target != after:
             _changed()
-        if after["b_version"]:
-            check_scope(session, settings, pid, after)
+        if locked_target["b_version"]:
+            check_scope(session, settings, pid, locked_target)
         blocked = _runtime_blocks(
             session,
             settings,
             locked_project,
-            after,
+            locked_target,
             actor_user_id=live.user.user_id,
             permission="builds:manage",
         )

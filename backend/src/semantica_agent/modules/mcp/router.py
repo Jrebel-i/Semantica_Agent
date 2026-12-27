@@ -369,6 +369,10 @@ def call_tool(request, session, context, actor, rid, params, tool):
 
         try:
             # Capture the caller's pre-lock turn before waiting on Project/McpSession.
+            if not web:
+                from . import feedback_context, rate_limit
+
+                rate_limit.gateway(request.app.state, context.user_id)
             original_revision = context.revision
             original_turn = (context.decision or {}).get("turn_id")
             args_digest = hashlib.sha256(
@@ -425,13 +429,29 @@ def call_tool(request, session, context, actor, rid, params, tool):
                     context.release_id,
                     permission="ask:chat",
                 )
-            data = gap(session, context, args)
+            if web:
+                data = gap(session, context, args)
+            elif (context.decision or {}).get("gap_id"):
+                if context.decision.get("gap_request_digest") != args_digest:
+                    return tool_result(rid, "请新建 MCP 会话继续后续问题", True)
+                data = feedback_context.receipt_data(
+                    context.decision["gap_id"],
+                    context.decision.get("confirmed_draft", False),
+                    context.decision.get("gap_status", "open"),
+                )
+            else:
+                data = feedback_context.report(session, context, args)
             if web:
                 turn.finish_gap(session, run, data)
             elif not (context.decision or {}).get("gap_id"):
                 invalidate_cli(session, context)
                 context.decision = {
+                    "gap_status": data["status"],
                     "gap_id": data["gap_id"],
+                    # Replaying a confirmed choice returns its original receipt.
+                    "confirmed_draft": bool(
+                        context.active_clarification and data["auto_draft_triggered"]
+                    ),
                     "gap_from_turn": original_turn,
                     "gap_from_revision": original_revision,
                     "gap_request_digest": args_digest,

@@ -633,7 +633,9 @@ def _semantics(
             affected = sorted((_walk(edges, [key]) - {key}) & nodes.keys())
             if affected:
                 view.setdefault("grain_proofs", {})[name] = dict(
-                    asdict(proof), table_fqn=name, schema_core_hash=nodes[key]["schema_core_hash"],
+                    asdict(proof),
+                    table_fqn=name,
+                    schema_core_hash=nodes[key]["schema_core_hash"],
                     affected_refs=affected,
                 )
 
@@ -699,9 +701,26 @@ def compile_sources(
             ):
                 _warehouse(session, settings, project.project_id, view, nodes)
         _semantics(
-            session, settings, project, view, files, nodes, allow_stale, actor_user_id,
+            session,
+            settings,
+            project,
+            view,
+            files,
+            nodes,
+            allow_stale,
+            actor_user_id,
             grain_permission,
         )
+        if "commit_review" not in view and project.git_head:
+            from .events import project_group
+
+            project_group(
+                session,
+                project.project_id,
+                view,
+                actor_user_id=actor_user_id,
+                permission=grain_permission,
+            )
         for node in nodes.values():
             node["reverse_refs"] = []
         for ref in sorted(nodes):

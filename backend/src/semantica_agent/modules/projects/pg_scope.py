@@ -237,6 +237,84 @@ def authorize_evolution_scope(
             db.execute(text("SELECT set_config('semantica.evolution_scope','authorized',true)"))
 
 
+def _runtime_evolution_binding(db, pid):
+    project = db.get(Project, pid)
+    if not project or project.status != "active":
+        raise AppError.conflict("PROJECT_NOT_READY", "项目不可用")
+    if db.get_bind().dialect.name == "postgresql":
+        preflight(db, _RUNTIME)
+        _preflight_evolution(db)
+        _bind_project(db, pid)
+        _verify(db, project)
+        db.execute(text("SELECT set_config('semantica.evolution_scope','authorized',true)"))
+    return project
+
+
+@contextmanager
+def evolution_read_scope(db, *, project_id, actor_user_id, permission):
+    """Use a rollback-only savepoint so even successful checks cannot retain write GUCs."""
+    if permission not in (*get_args(SearchPermission), "distill:manage") or not actor_user_id:
+        raise _failure()
+    with db.no_autoflush:
+        actor = resolve_job_actor(
+            db, user_id=actor_user_id, job_id="evolution_read", project_id=project_id
+        )
+        require_permission(actor, permission, project_id=project_id)
+        savepoint = (
+            db.connection().begin_nested() if db.get_bind().dialect.name == "postgresql" else None
+        )
+        try:
+            yield _runtime_evolution_binding(db, project_id)
+        finally:
+            if savepoint is not None:
+                savepoint.rollback()
+
+
+def authorize_commit_group_hold_check(db, *, project_id, actor_user_id):
+    return evolution_read_scope(
+        db, project_id=project_id, actor_user_id=actor_user_id, permission="knowledge:assets"
+    )
+
+
+@contextmanager
+def authorize_cli_clue_owner_scope(db, *, project_id, actor_user_id):
+    """Bound owner transaction. Callers filter every receipt by both project and owner."""
+    actor = resolve_job_actor(
+        db, user_id=actor_user_id, job_id="cli_contribution", project_id=project_id
+    )
+    require_permission(actor, "ask:chat", project_id=project_id)
+    if db.get_bind().dialect.name != "postgresql":
+        yield _runtime_evolution_binding(db, project_id)
+        return
+    with db.begin_nested():
+        previous = db.scalar(text("SELECT current_setting('semantica.evolution_scope', true)"))
+        yield _runtime_evolution_binding(db, project_id)
+        db.flush()
+        db.execute(
+            text("SELECT set_config('semantica.evolution_scope',:prior,true)"),
+            {"prior": previous or ""},
+        )
+
+
+def authorize_commit_cleanup(db, *, project_id, job_id, group_id):
+    """Only a persisted commit job can authorize cleanup after its executor loses access."""
+    job = db.scalar(
+        select(BackgroundJob).filter_by(
+            project_id=project_id,
+            job_id=job_id,
+            kind="zone_c_commit",
+            dedupe_key="zone_c_commit:group:" + group_id,
+        )
+    )
+    if (
+        not job
+        or json.loads(job.payload_json).get("group_id") != group_id
+        or job.state == "succeeded"
+    ):
+        raise _failure("提交组任务归属无效")
+    return _runtime_evolution_binding(db, project_id)
+
+
 def authorize_job_budget_scope(
     db: Session,
     *,
