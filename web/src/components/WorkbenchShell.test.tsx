@@ -113,6 +113,10 @@ describe('WorkbenchShell & App integration', () => {
     render(<App />);
     expect((await screen.findByText('今天想了解什么？')).parentElement).toHaveTextContent('向甲项目提问');
     expect(location.search).toBe('?page=2');
+    await user.click(screen.getByRole('button', {name:'知识审校'}));
+    expect(screen.getByRole('link',{name:'演进工作台'})).toHaveAttribute('href','/p/dw/distillation/all');
+    expect(screen.getByRole('link',{name:'冷启动向导'})).toHaveAttribute('href','/p/dw/distillation/coldstart');
+    expect(screen.queryByRole('link',{name:'用户纠错'})).toBeNull();
     await user.click(screen.getByRole('button', { name: '项目工作台' }));
     expect(screen.getByText('近期对话')).toBeVisible();
     screen.getByLabelText('收起侧栏').focus();
@@ -121,6 +125,13 @@ describe('WorkbenchShell & App integration', () => {
     await user.keyboard('{Control>}k{/Control}');
     const search = screen.getByRole('searchbox');
     expect(search).toHaveFocus();
+    for(const name of ['全部提案','自主演化','冷启动发现','用户纠错','知识缺口','B-C 语义对齐'])
+      expect(screen.getByRole('link',{name})).toBeVisible();
+    for(const [alias,sub] of [['演进工作台','all'],['冷启动向导','coldstart']]) {
+      await user.type(search,alias);
+      expect(within(screen.getByRole('dialog')).getByRole('link',{name:alias})).toHaveAttribute('href','/p/dw/distillation/'+sub);
+      await user.clear(search);
+    }
     await user.type(search, '数仓');
     expect(screen.getByText('数仓与血缘')).toBeVisible();
     await user.keyboard('{Escape}');

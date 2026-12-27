@@ -129,7 +129,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     const detail = makeProposalDetail({status:'approved',commitStatus:'committed',committedSha:'new_sha'});
     const item={...detail,impact_summary:{changed_keys:[{kind:'scenario',ref:'scenario:air__adp'}]},files:[{...detail.files[0],file_path:'ontology/air.ontology.yaml',layer:'ontology'}],
       delivery:{job_id:'retry_2',state:'failed',failure:'INDEX_FAILED',current_commit:'prior',current_release:'active_1'}};
-    vi.stubGlobal('fetch', async (url:string)=>makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[item]}:item}));
+    vi.stubGlobal('fetch', async (url:string)=>url.includes('/inbox')?makeJsonResponse({},404):makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[item]}:item}));
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
     await userEvent.click(await screen.findByTestId('distill-item-prop_git_1'));
     expect(await screen.findByText(/INDEX_FAILED/)).toBeVisible();
@@ -143,6 +143,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     const path = 'ontology/adp.ontology.yaml';
     let submitted:Record<string,unknown>|undefined;
     vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{
+      if(url.includes('/inbox')) return makeJsonResponse({},404);
       const body=init.body ? JSON.parse(String(init.body)) : null;
       if (url.includes('/zone-c/files?')) return makeJsonResponse({code:'OK',data:{
         selected_file:{project_id:detail.project_id,file_path:path,yaml_content:'原稿'},
@@ -185,6 +186,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
       files_summary: [{ file_path: path, diff_text: '审校差异' }],
     } });
     const fetchMock = vi.fn(async (url: string) => {
+      if(url.includes('/inbox')) return makeJsonResponse({},404);
       if (url.endsWith('/validate-batch')) return preview();
       if (url.includes('/zone-c/files?')) return makeJsonResponse({ code: 'OK', data: {
         selected_file: { project_id: detail.project_id, file_path: path, yaml_content: '关联原文' },
@@ -240,7 +242,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     let resolve!: (res: Response) => void;
     fetchMock.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
     await user.click(screen.getByText('联合送审'));
-    fetchMock.mockResolvedValue(makeJsonResponse({ code: 'OK', data: { items: [] } }));
+    fetchMock.mockImplementation(async url => url.includes('/inbox') ? makeJsonResponse({},404) : makeJsonResponse({ code: 'OK', data: { items: [] } }));
     view.rerender(<DistillationReviewPanel canAlign project={{ ...WAREHOUSE_PROJECT, project_id: 'other' }} subView="all" onUnauthorized={onUnauthorized} />);
     await screen.findByTestId('distill-queue-empty');
     setStoredAccessToken('later-session');
@@ -434,6 +436,8 @@ describe('DistillationGitCommitFlow (#36)', () => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-distill-approve'));
+    await user.click(screen.getByLabelText('已核对 ontology/air.ontology.yaml'));
+    await user.click(screen.getByRole('button',{name:'仅批准，等待提交'}));
     await waitFor(() => {
       expect(screen.getByTestId('btn-commit-approved-revision')).toBeInTheDocument();
     });

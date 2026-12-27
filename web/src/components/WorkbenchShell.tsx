@@ -82,8 +82,12 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const search = () => { setQuery(''); setDialog('search'); };
   const term = query.trim().toLowerCase();
   const matches = (label: string) => label.toLowerCase().includes(term);
-  const results = dialog === 'search' ? nav.all.filter(item =>
-    matches(item.label) || nav.groups.some(group => group.items.includes(item) && matches(group.label))) : [];
+  const aliases=nav.sidebarGroups.flatMap(group=>group.items).filter(item=>item.view==='distillation');
+  const results = dialog === 'search' ? nav.all.flatMap(item => {
+    const alias=aliases.find(link=>link.path===item.path);
+    if(term && alias && matches(alias.label)) return [alias];
+    return matches(item.label) || nav.groups.some(group=>matches(group.label) && group.items.some(link=>link.path===item.path)) ? [item] : [];
+  }) : [];
   const conversations = dialog === 'search' ? sessions.filter(item => matches(item.title)) : [];
 
   useEffect(() => setOpenGroup(currentGroup?.label), [currentGroup?.label]);
@@ -120,11 +124,11 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     navigate(next?.path ?? buildWorkbenchPath({ projectId: project.project_id, view: 'ask' }));
   }
 
-  function renderLink(item: Destination) {
+  function renderLink(item: Destination, sidebar=false) {
     const isProjectsTab = new URLSearchParams(location.search).get('tab') === 'projects';
     const selected = item.view === route.view && (item.view === 'governance'
       ? item.path.endsWith('?tab=projects') === isProjectsTab
-      : item.subView === route.subView || (item.subView === 'semantics' && route.subView === 'mapping'));
+      : item.subView === route.subView || (item.view === 'distillation' && item.subView === 'all' && sidebar && route.subView !== 'coldstart') || (item.subView === 'semantics' && route.subView === 'mapping'));
     return <Link key={item.path} className="workbench-nav" to={item.path} onClick={leaveNav}
       aria-current={selected ? 'page' : undefined}>{item.label}</Link>;
   }
@@ -150,11 +154,11 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           <Search size={16} />搜索<kbd className="ml-auto text-xs">Ctrl K</kbd></button>
         {canReturn && route.view !== 'ask' && <Link to={nav.ask?.path ?? '/'} onClick={leaveNav} className="workbench-nav">
           <MessageSquare size={16} />返回问数</Link>}
-        {nav.groups.length > 0 && <>
+        {nav.sidebarGroups.length > 0 && <>
           <button className="mt-4 flex w-full items-center justify-between px-2.5 py-2 text-xs text-[var(--muted)]"
             onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>项目工作台
             {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</button>
-          {expanded && nav.groups.map(group => {
+          {expanded && nav.sidebarGroups.map(group => {
             const first = group.items[0];
             const Icon = icons[first.view];
             const open = group.label === openGroup;
@@ -165,7 +169,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
               <button className="workbench-nav" aria-expanded={open} onClick={() => setOpenGroup(open ? undefined : group.label)}>
                 <Icon size={16} />{group.label}{open ? <ChevronDown size={14} className="ml-auto" /> : <ChevronRight size={14} className="ml-auto" />}
               </button>
-              {open && <div className="ml-4 border-l border-[var(--line)] pl-2">{group.items.map(renderLink)}</div>}
+              {open && <div className="ml-4 border-l border-[var(--line)] pl-2">{group.items.map(item=>renderLink(item,true))}</div>}
             </div>;
           })}
         </>}
@@ -238,7 +242,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     <AccessibleModal open={dialog === 'search'} title="搜索" onClose={close}>
       <input data-initial-focus type="search" className="mb-2 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-3"
         aria-label="搜索入口和近期对话" placeholder="搜索入口和近期对话" value={query} onChange={e => setQuery(e.target.value)} />
-      {results.map(renderLink)}
+      {results.map(item=>renderLink(item))}
       {conversations.map(row => <button className="workbench-nav" key={row.session_id} disabled={chat.pending}
         onClick={() => openConversation(row.session_id)}>{row.title}</button>)}
       {!results.length && !conversations.length && <RequestStateView state={{ kind: 'filtered-empty', onClear: () => setQuery('') }} />}

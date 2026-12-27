@@ -439,6 +439,10 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-distill-approve'));
+    const checks=screen.getAllByLabelText(/^已核对 /);
+    expect(checks).toHaveLength(3);
+    for(const check of checks) await user.click(check);
+    await user.click(screen.getByRole('button',{name:'仅批准，等待提交'}));
     await waitFor(() => {
       expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
     });
@@ -490,6 +494,7 @@ describe('JOIN review permissions', () => {
     const reload = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if(url.includes('/inbox')) return makeJsonResponse({},404);
       if (url.endsWith('/revoke-join')) denied = true;
       else if (denied) reload();
       if (denied) return makeJsonResponse({

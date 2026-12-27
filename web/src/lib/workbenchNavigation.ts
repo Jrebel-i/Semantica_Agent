@@ -41,5 +41,10 @@ export function navigation(session: SessionData | null, project: ProjectItem | n
   ].filter(group => group.items.length);
   const ask = destinations('ask');
   const settings = destinations('settings');
-  return { groups, ask: ask[0], settings: settings[0], all: [...ask, ...groups.flatMap(group => group.items), ...settings] };
+  const sidebarGroups = groups.map(group => group.items[0].view !== 'distillation' ? group : {
+    ...group,
+    items: group.items.filter(item => item.subView === 'all' || item.subView === 'coldstart')
+      .map(item => ({ ...item, label: item.subView === 'all' ? '演进工作台' : '冷启动向导' })),
+  });
+  return { groups, sidebarGroups, ask: ask[0], settings: settings[0], all: [...ask, ...groups.flatMap(group => group.items), ...settings] };
 }
