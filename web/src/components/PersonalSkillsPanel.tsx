@@ -18,7 +18,11 @@ import {
   type SkillFileEntryModel,
   type SkillUploadPreviewData,
 } from '../lib/workspaceApi';
-import { FormActions, FormError, TextField } from './ui/FormControls';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { FormActions, FormError, TextareaField, TextField } from './ui/FormControls';
 import { useChatSessions } from './ChatSessions';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { PersonalDeleteDialog, PersonalItemActions } from './PersonalDeleteDialog';
@@ -55,6 +59,8 @@ description: 自定义问数分析辅助技能。
 
 在生成口径说明前先列出关键业务假设。
 `;
+
+const fileInputClass = 'mt-2 block w-full text-[12px] file:cursor-pointer file:rounded-lg file:border-0 file:bg-[var(--tint)] file:p-2 file:text-[var(--accent)]';
 
 export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkillsPanelProps) {
   const [skills, setSkills] = useState<PersonalSkillItem[]>([]);
@@ -331,15 +337,8 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               {description}
             </div>
           ) : description}
-          <div>
-            <label htmlFor={`${id}-content`} className="block text-[12px] font-medium">SKILL.md 正文</label>
-            <textarea
-              id={`${id}-content`} data-testid={`textarea-${id}-content`}
-              rows={creating ? 8 : 9} required value={creating ? createContent : editContent}
-              onChange={e => setContent(e.target.value)}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
-            />
-          </div>
+          <TextareaField id={`${id}-content`} data-testid={`textarea-${id}-content`} label="SKILL.md 正文"
+            mono roomy rows={creating ? 8 : 9} required value={creating ? createContent : editContent} onValue={setContent} />
           <FormActions submitId={`btn-submit-${kind}-skill`} onCancel={cancel} pending={submitting}>
             {creating ? (submitting ? '创建中…' : '创建技能') : (submitting ? '保存中…' : '保存修改')}
           </FormActions>
@@ -359,19 +358,10 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
     : null;
 
   return (
-    <section data-testid="personal-skills-section" className="space-y-4">
-      {/* Header Toolbar */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-[17px] font-semibold">个人 Skill 技能包管理</h2>
-          <p className="mt-1 text-[13px] text-[var(--muted)]">
-            个人技能按登录账号严格隔离，仅当前用户可见与挂载；启停状态在下次问数或新建会话轮次时固定生效。
-          </p>
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <button
-            type="button"
+    <Panel variant="section" data-testid="personal-skills-section" className="space-y-4" title="个人技能"
+      description="只有你可以查看和选用。启停和版本变更从下一轮问数开始生效。"
+      actions={<>
+          <Button leadingIcon={<Plus size={16} />}
             data-testid="btn-open-create-skill"
             onClick={() => {
               setCreateName('');
@@ -380,14 +370,8 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               setCreateError(null);
               setCreateOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>新建技能</span>
-          </button>
-
-          <button
-            type="button"
+          >新建技能</Button>
+          <Button variant="primary" leadingIcon={<Upload size={16} />}
             data-testid="btn-open-upload-skill"
             onClick={() => {
               setPickedFiles([]);
@@ -396,13 +380,8 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               setConflictActive(false);
               setUploadOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span>导入 SKILL.md、目录或 ZIP</span>
-          </button>
-        </div>
-      </div>
+          >导入 SKILL.md、目录或 ZIP</Button>
+      </>}>
 
       <ActionBanner banner={banner} testId="skills-action-banner" icon />
 
@@ -419,7 +398,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
           }}
         />
       ) : (
-        <div data-testid="skills-list" className="space-y-3">
+        <Panel padded={false} data-testid="skills-list" className="divide-y divide-[var(--line)]">
           {skills.map((skill) => {
             const pinned = draft.skills?.find(item => item.skill_id === skill.skill_id);
             const selected = pinned?.version === skill.version;
@@ -427,65 +406,43 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
             <div
               key={skill.skill_id}
               data-testid={`skill-card-${skill.name}`}
-              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+              className="flex flex-wrap items-center justify-between gap-3 p-4"
             >
-              <div className="min-w-0 flex-1 space-y-1">
+              <div className="min-w-0 flex-auto basis-60 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-[14px] font-semibold">{skill.name}</span>
-                  <span className="rounded bg-[var(--rail)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)]">
-                    v{skill.version} · {skill.source_type} · {skill.file_count} 文件
-                  </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                      skill.enabled
-                        ? 'bg-[var(--tint)] text-[var(--accent)]'
-                        : 'bg-[var(--rail)] text-[var(--muted)]'
-                    }`}
-                  >
-                    {skill.enabled ? '已启用' : '已停用'}
-                  </span>
+                  <StatusBadge tone={skill.enabled ? 'green' : 'neutral'} dot>{skill.enabled ? '已启用' : '已停用'}</StatusBadge>
+                  <span className="text-[12px] text-[var(--muted)]">v{skill.version} · {skill.source_type} · {skill.file_count} 文件</span>
                 </div>
                 <p className="text-[13px] text-[var(--muted)]">{skill.description}</p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {writable && skill.enabled && current?.lifecycle !== 'archived' && <button type="button" aria-pressed={selected}
+                {writable && skill.enabled && current?.lifecycle !== 'archived' && <Button size="sm" aria-pressed={selected}
                   disabled={!pinned && (draft.skills?.length ?? 0) >= 5}
-                  className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs aria-pressed:bg-[var(--tint)] disabled:opacity-50"
+                  className="aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
                   onClick={() => {
                     const other = (draft.skills ?? []).filter(item => item.skill_id !== skill.skill_id);
                     setDraft({...draft, skills: selected ? other : [...other, {skill_id: skill.skill_id, version: skill.version}]});
                   }}>
                   {selected ? `本轮已选 v${skill.version}` : pinned ? `从 v${pinned.version} 切换至 v${skill.version}` : `本轮选用 v${skill.version}`}
-                </button>}
-                <button
-                  type="button"
+                </Button>}
+                <Button size="sm" variant="ghost"
                   aria-pressed={skill.enabled}
                   data-testid={`toggle-skill-${skill.name}`}
                   onClick={() => void handleToggleEnabled(skill)}
-                  className={`rounded-[9px] border px-3 py-1.5 text-[12px] font-medium ${
-                    skill.enabled
-                      ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                      : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)]'
-                  }`}
                 >
                   {skill.enabled ? '停用' : '启用'}
-                </button>
-
-                <button
-                  type="button"
+                </Button>
+                <Button size="sm" leadingIcon={<Eye size={15} />}
                   data-testid={`btn-preview-skill-${skill.name}`}
                   onClick={() => {
                     setPreviewSkill(skill);
                     setSelectedPreviewPath('SKILL.md');
                   }}
-                  className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
-                >
-                  <Eye className="h-3.5 w-3.5" />
-                  <span>预览目录</span>
-                </button>
+                >预览目录</Button>
 
-                <PersonalItemActions
+                <PersonalItemActions name={skill.name}
                   id={`skill-${skill.name}`}
                   edit={() => {
                     setEditTarget(skill);
@@ -498,7 +455,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               </div>
             </div>
           );})}
-        </div>
+        </Panel>
       )}
 
       {renderSkillEditor('create')}
@@ -514,11 +471,9 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       >
         {previewSkill && (
           <div data-testid="skill-preview-modal" className="grid gap-3 sm:grid-cols-12">
-            <div className="space-y-1 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-2.5 sm:col-span-5">
+            <div className="max-h-72 min-w-0 space-y-1 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] p-2.5 sm:col-span-5">
               {previewSkill.files.map((f) => (
-                <button
-                  key={f.path}
-                  type="button"
+                <Button variant="ghost" size="sm" key={f.path} title={f.path} aria-pressed={activePreviewFile?.path === f.path}
                   data-testid={`preview-file-${f.path}`}
                   onClick={() => setSelectedPreviewPath(f.path)}
                   className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left font-mono text-[12px] ${
@@ -528,14 +483,14 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                   }`}
                 >
                   <span className="truncate">{f.path}</span>
-                  <span className="shrink-0 text-[10px] text-[var(--muted)]">
+                  <span className="shrink-0 text-[12px] text-[var(--muted)]">
                     {f.size_bytes}B
                   </span>
-                </button>
+                </Button>
               ))}
             </div>
-            <div className="sm:col-span-7">
-              <pre
+            <div className="min-w-0 sm:col-span-7">
+              <pre tabIndex={0}
                 data-testid="skill-preview-content"
                 className="max-h-72 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
               >
@@ -545,13 +500,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               </pre>
             </div>
             <div className="flex justify-end sm:col-span-12">
-              <button
-                type="button"
-                onClick={() => setPreviewSkill(null)}
-                className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-              >
-                关闭
-              </button>
+              <Button onClick={() => setPreviewSkill(null)}>关闭</Button>
             </div>
           </div>
         )}
@@ -561,38 +510,38 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       <AccessibleModal
         open={uploadOpen}
         maxWidthClass="max-w-3xl"
-        title="上传 Skill 文件、目录或 ZIP 压缩包"
-        description="上传前先解析预览目录树与安全校验；异常路径、符号链接、超限体积或失败的覆盖操作均不会影响旧版。"
+        title="导入个人技能"
+        description="任选一种来源。系统会先检查文件路径和大小，确认导入后才保存。"
         onClose={cancelUpload}
       >
         <div data-testid="skill-upload-modal" className="space-y-3.5">
-          <fieldset disabled={submitting || !!pendingImport} className="grid min-w-0 gap-3 text-sm sm:grid-cols-3">
+          <fieldset disabled={submitting || !!pendingImport}
+            className="grid min-w-0 gap-3 text-sm sm:grid-cols-3 [&>label]:rounded-xl [&>label]:border [&>label]:border-[var(--line)] [&>label]:p-3">
+            <legend className="mb-2 font-semibold">1 · 选择文件、目录或 ZIP</legend>
             <label className="min-w-0">单个 SKILL.md
-              <input type="file" accept=".md" className="block w-full" onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'single')} />
+              <input type="file" accept=".md" className={fileInputClass} onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'single')} />
             </label>
             {directorySupported ? <label className="min-w-0">技能目录
-              <input type="file" multiple {...{webkitdirectory: ''}} className="block w-full"
+              <input type="file" multiple {...{webkitdirectory: ''}} className={fileInputClass}
                 onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'directory')} />
             </label> : <p>浏览器不支持目录上传，请将目录压缩为 ZIP 后导入。</p>}
             <label className="min-w-0">ZIP 压缩包
-              <input type="file" accept=".zip" data-testid="input-skill-upload-files" className="block w-full"
+              <input type="file" accept=".zip" data-testid="input-skill-upload-files" className={fileInputClass}
                 onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'zip')} />
             </label>
           </fieldset>
 
-          {pendingImport && <div role="status" className="space-y-2 rounded-lg bg-[var(--tint)] p-3 text-sm">
+          {submitting && !uploadPreview && <Notice>正在检查技能包…</Notice>}
+          {pendingImport && <Notice tone="warning" className="space-y-2">
             <p>「{pendingImport.name}」导入结果未确认，可能已写入。请核对技能列表，避免重复提交。</p>
-            <button type="button" disabled={submitting} className="underline" onClick={() => void reconcileImport(pendingImport)}>
+            <Button size="sm" loading={submitting} onClick={() => void reconcileImport(pendingImport)}>
               {submitting ? '正在核对…' : '重新核对技能列表'}
-            </button>
-          </div>}
+            </Button>
+          </Notice>}
           <FormError message={uploadError} testId="skill-upload-error" strong />
 
           {uploadPreview && (
-            <div
-              data-testid="skill-upload-preview"
-              className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3"
-            >
+            <Panel variant="subtle" title="2 · 检查技能名称和文件" data-testid="skill-upload-preview" className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <span className="inline-flex items-center gap-1.5 font-mono font-semibold">
                   <FolderArchive className="h-4 w-4 text-[var(--accent)]" />
@@ -601,7 +550,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                     文件 · {uploadPreview.total_size_bytes} bytes)
                   </span>
                 </span>
-                <span className="font-mono text-[11px] text-[var(--muted)]">
+                <span className="font-mono text-[12px] text-[var(--muted)]">
                   sha256: {uploadPreview.content_sha256.slice(0, 12)}
                 </span>
               </div>
@@ -609,11 +558,10 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
               <div className="grid gap-2 sm:grid-cols-12">
                 <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg bg-[var(--paper)] p-2 sm:col-span-5">
                   {uploadPreview.files.map((f) => (
-                    <button
-                      key={f.path}
-                      type="button"
+                    <Button variant="ghost" size="sm" key={f.path}
                       onClick={() => setUploadPreviewPath(f.path)}
-                      className={`flex w-full items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-[11px] ${
+                      aria-pressed={activeUploadPreviewFile?.path === f.path} title={f.path}
+                      className={`flex w-full items-center justify-start gap-1.5 rounded px-2 py-1 text-left font-mono text-[13px] ${
                         activeUploadPreviewFile?.path === f.path
                           ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
                           : 'hover:bg-[var(--hover)]'
@@ -621,25 +569,21 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                     >
                       <FileCode2 className="h-3 w-3 shrink-0" />
                       <span className="truncate">{f.path}</span>
-                    </button>
+                    </Button>
                   ))}
                 </div>
-                <pre className="max-h-44 overflow-auto rounded-lg bg-[var(--paper)] p-2.5 font-mono text-[11px] sm:col-span-7">
+                <pre tabIndex={0} className="max-h-52 overflow-auto rounded-lg bg-[var(--paper)] p-3 font-mono text-[13px] sm:col-span-7">
                   {activeUploadPreviewFile?.is_text
                     ? (activeUploadPreviewFile.preview_text ?? '')
                     : '[非文本文件]'}
                 </pre>
               </div>
-            </div>
+            </Panel>
           )}
-
+          {uploadPreview && !pendingImport && <h3 className="text-sm font-semibold">3 · {conflictActive ? '处理重名并确认导入' : '确认导入并启用'}</h3>}
           {conflictActive && uploadPreview && (
-            <div
-              data-testid="skill-conflict-box"
-              role="alert"
-              className="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[12px]"
-            >
-              <div className="flex items-start gap-2 font-semibold text-amber-950 dark:text-amber-200">
+            <Notice tone="warning" icon={false} data-testid="skill-conflict-box" role="alert">
+              <div className="mb-3 flex items-start gap-2 font-semibold">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>
                   检测到同名技能「{uploadPreview.name}」（当前线上为 v
@@ -647,67 +591,40 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  aria-label="改名后的技能名称"
-                  data-testid="input-skill-rename"
-                  disabled={submitting || !!pendingImport}
-                  value={renameInput}
-                  onChange={(e) => setRenameInput(e.target.value)}
-                  className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 font-mono text-[12px]"
-                />
-                <button
-                  type="button"
+                <TextField id="skill-rename" label="改名后的技能名称" size="medium" mono data-testid="input-skill-rename"
+                  disabled={submitting || !!pendingImport} value={renameInput} onValue={setRenameInput} />
+                <Button variant="primary"
                   data-testid="btn-conflict-rename"
                   disabled={submitting || !!pendingImport || !renameInput.trim() || renameInput.trim() === uploadPreview.name}
                   onClick={() => void submitUpload('rename')}
-                  className="rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white"
-                >
-                  改名导入（保留旧版）
-                </button>
-                <button
-                  type="button"
+                >改名导入（保留旧版）</Button>
+                <Button variant="danger"
                   data-testid="btn-conflict-overwrite"
                   disabled={submitting || !!pendingImport}
                   onClick={() => setConfirmOverwrite(true)}
-                  className="rounded-[9px] border border-red-500/40 bg-red-600 px-3 py-1 text-[12px] font-medium text-white"
-                >
-                  确认覆盖原技能
-                </button>
+                >确认覆盖原技能</Button>
               </div>
-            </div>
+            </Notice>
           )}
 
           <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={submitting}
-              data-testid="btn-cancel-upload-skill"
-              onClick={cancelUpload}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
-            >
-              取消
-            </button>
+            <Button disabled={submitting} data-testid="btn-cancel-upload-skill" onClick={cancelUpload}>取消</Button>
             {!conflictActive && (
-              <button
-                type="button"
+              <Button variant="primary" loading={submitting && !!uploadPreview}
                 disabled={submitting || !!pendingImport || !uploadPreview}
                 data-testid="btn-submit-upload-skill"
                 onClick={() => void submitUpload('error')}
-                className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white disabled:opacity-50"
-              >
-                {submitting ? '导入中…' : '确认导入'}
-              </button>
+              >{submitting && uploadPreview ? '导入中…' : '确认导入'}</Button>
             )}
           </div>
         </div>
       </AccessibleModal>
 
-      <AccessibleModal open={confirmOverwrite} title={`覆盖技能「${uploadPreview?.name}」？`}
+      <AccessibleModal tone="danger" open={confirmOverwrite} title={`覆盖技能「${uploadPreview?.name}」？`}
         description="此操作将替换整个技能目录并启用新版。已挂载的历史轮次保持原版本。" onClose={() => setConfirmOverwrite(false)}>
         <div className="flex justify-end gap-3 text-sm">
-          <button data-initial-focus onClick={() => setConfirmOverwrite(false)}>取消</button>
-          <button className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white" onClick={() => void submitUpload('overwrite')}>确认覆盖</button>
+          <Button data-initial-focus onClick={() => setConfirmOverwrite(false)}>取消</Button>
+          <Button variant="danger" onClick={() => void submitUpload('overwrite')}>确认覆盖</Button>
         </div>
       </AccessibleModal>
 
@@ -721,6 +638,6 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
         影响说明：已启动的历史会话按轮次固定当时版本，新会话与下次构建将不再加载「
         <span className="font-mono font-semibold">{deleteTarget?.name}</span>」。
       </PersonalDeleteDialog>
-    </section>
+    </Panel>
   );
 }

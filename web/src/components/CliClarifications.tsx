@@ -4,7 +4,33 @@ import {type Clarification, isClarification} from '../lib/chatRun';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
 
-const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 enabled:hover:bg-[var(--hover)] disabled:opacity-50';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+
+export function ClarificationCard({ item, busy, choose, onConfirmed }: {
+  item: Clarification;
+  busy: boolean;
+  choose: (key: string) => void;
+  onConfirmed?: (node: HTMLParagraphElement) => void;
+}) {
+  const selected = item.options.find(option => option.key === item.selected_option_key);
+  return <Panel title={item.question} className="space-y-3" description="仅确认业务口径，不授权执行。">
+    {selected && <Notice tone="success">
+      <p tabIndex={-1} ref={node => { if (node) onConfirmed?.(node); }}>已确认 · {selected.title}</p>
+      <p>可直接改选其他口径。改选后，旧的 SQL 校验将失效。</p>
+    </Notice>}
+    {item.options.map(option => <Button key={option.key} disabled={busy || selected === option}
+      aria-pressed={selected === option} onClick={() => choose(option.key)}
+      className="block w-full whitespace-normal p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:disabled:opacity-100">
+      <strong>{option.title}</strong> {option.badge && <StatusBadge tone="info">{option.badge}</StatusBadge>}
+      <span className="block text-[var(--sub)]">{option.description}</span>
+      <code className="text-[var(--muted)]">{option.evidence_ref}</code>
+    </Button>)}
+  </Panel>;
+}
 
 export function CliClarifications({projectId,openSignal,hideTrigger,onClosed}:{projectId:string;openSignal?:number;hideTrigger?:boolean;onClosed?:()=>void}){
   const {onUnauthorized}=useChatSessions();
@@ -65,33 +91,19 @@ export function CliClarifications({projectId,openSignal,hideTrigger,onClosed}:{p
   },[openSignal]);
 
   return <>
-    {!hideTrigger && <button className={control} onClick={()=>void refresh()}>处理 CLI 澄清</button>}
+    {!hideTrigger && <Button onClick={()=>void refresh()}>处理 CLI 澄清</Button>}
     <AccessibleModal open={open} title="CLI 业务澄清" description="仅确认当前项目的业务口径，不授权执行。确认后请返回原 MCP 会话继续。" onClose={close}>
       <div className="space-y-4 [overflow-wrap:anywhere]">
-        {busy && <p role="status">正在同步口径…</p>}
-        {problem && <><p role="alert">{problem}</p><button className={control} onClick={()=>void refresh()}>重新加载</button></>}
-        {!busy && !problem && !items.length && <p>暂无待处理的 CLI 澄清。</p>}
-        {items.map(item=>{
-          const selected=item.options.find(option=>option.key===item.selected_option_key);
-          return <section key={item.clarification_id} className="space-y-2">
-            <h3 className="font-semibold">{item.question}</h3>
-            {selected && <p role="status" tabIndex={-1} ref={node=>{
-              if(node && confirmed.current===item.clarification_id){
-                confirmed.current=null;
-                node.focus();
-              }
-            }}>已确认 · {selected.title}</p>}
-            {selected && <p className="text-[var(--muted)]">可直接改选其他口径。改选后，旧的 SQL 校验将失效。</p>}
-            {item.options.map(option=>
-              <button className={control+' block w-full text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:disabled:opacity-100'}
-                key={option.key} aria-pressed={selected===option} disabled={busy || selected===option}
-                onClick={()=>void refresh({item,key:option.key})}>
-                <strong>{option.title}</strong> {option.badge}
-                <span className="block">{option.description}</span>
-                <code className="text-[var(--muted)]">{option.evidence_ref}</code>
-              </button>)}
-          </section>;
-        })}
+        {busy && <Notice>正在同步口径…</Notice>}
+        {problem && <Notice tone="danger" action={<Button onClick={()=>void refresh()}>重新加载</Button>}>{problem}</Notice>}
+        {!busy && !problem && !items.length && <EmptyState title="暂无待处理的 CLI 澄清。" />}
+        {items.map(item => <ClarificationCard key={item.clarification_id} item={item} busy={busy}
+          choose={key => void refresh({ item, key })} onConfirmed={node => {
+            if (confirmed.current === item.clarification_id) {
+              confirmed.current = null;
+              node.focus();
+            }
+          }} />)}
       </div>
     </AccessibleModal>
   </>;

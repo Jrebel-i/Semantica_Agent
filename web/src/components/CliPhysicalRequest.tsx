@@ -1,3 +1,6 @@
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
 import type {components} from '../api/schema.generated';
 
 type Scope = components['schemas']['PhysicalScope'];
@@ -35,21 +38,19 @@ type Props = {
 
 export function CliPhysicalRequest({card, now, busy, decide}: Props) {
   const expired = card.expires_at * 1000 <= now;
-  return <section className="space-y-2 rounded-xl border border-[var(--line)] p-3">
-    <h3 className="font-semibold">第一步 · 独立物理核查目的声明</h3>
+  return <Panel className="space-y-3" title="第一步 · 独立物理核查目的声明">
     <p>请求 <code>{card.request_id}</code></p>
     <p>{card.sa_name} · {card.sa_id} · {card.dialect}</p>
     <p>发布 {card.release_id} · {new Date(card.expires_at * 1000).toLocaleString()} 到期</p>
     <PhysicalColumns scope={card.scope}/>
-    <pre className="whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3">{card.sql}</pre>
-    {expired ? <p role="status">请求已过期，请在原 CLI 会话重新校验。</p> : <>
-      <p>声明目的只会重新校验 SQL。核对生成的计划并另行确认后，原会话才能取数。</p>
+    <pre className="whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{card.sql}</pre>
+    {expired ? <Notice tone="warning">请求已过期，请在原 CLI 会话重新校验。</Notice> : <>
+      <Notice>声明目的只会重新校验 SQL。核对生成的计划并另行确认后，原会话才能取数。</Notice>
       <div className="flex flex-wrap gap-2">
-        <button disabled={busy} className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50"
-          onClick={() => decide('declare')}>独立物理核查（未核验业务口径）</button>
-        <button disabled={busy} className="rounded-lg border border-[var(--line)] px-3 py-2 disabled:opacity-50"
-          onClick={() => decide('cancel')}>取消请求</button>
+        <Button disabled={busy} variant="primary" className="whitespace-normal"
+          onClick={() => decide('declare')}>独立物理核查（未核验业务口径）</Button>
+        <Button disabled={busy} onClick={() => decide('cancel')}>取消请求</Button>
       </div>
     </>}
-  </section>;
+  </Panel>;
 }

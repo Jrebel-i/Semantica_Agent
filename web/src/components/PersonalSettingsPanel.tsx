@@ -1,4 +1,10 @@
 import { ArrowLeft, Check } from 'lucide-react';
+import { WorkbenchTabs } from './WorkbenchTabs';
+import { Button } from './ui/Button';
+import { SelectField, TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { PageHeader } from './ui/PageHeader';
+import { Panel } from './ui/Panel';
 import { StatusBadge } from './ui/StatusBadge';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -24,8 +30,7 @@ const tabs = [
   ['skills', '个人技能'], ['env_vars', '环境变量'], ['mcp_sa', '本地接入'],
 ] as const;
 type Section = typeof tabs[number][0];
-const control = 'max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-sm hover:bg-[var(--tint)] disabled:opacity-50';
-const primary = 'rounded-lg bg-[var(--primary)] px-4 py-2 text-sm font-medium text-white disabled:opacity-50';
+const labelsByTab = Object.fromEntries(tabs);
 
 interface Props {
   models: PersonalModels;
@@ -46,44 +51,29 @@ export function PersonalSettingsPanel(props: Props) {
     state?.section === 'credentials' ? 'credentials' : typeof initialAgent === 'string' ? 'models' : state?.skills ? 'skills' : 'account',
   );
   const pageDirty = usePageDirty();
-  function switchSection(next: Section, moveFocus = false) {
+  function switchSection(next: Section) {
     if (section === next) return;
-    if (pageDirty() && !window.confirm('切换栏目将放弃未保存的更改，继续吗？')) return;
+    if (pageDirty() && !window.confirm('切换栏目将放弃未保存的更改，继续吗？')) return false;
     setSection(next);
-    if (moveFocus) document.getElementById(`settings-${next}`)?.focus();
   }
   function returnToAsk() {
     navigate(buildWorkbenchPath({ projectId, view: 'ask' }));
   }
   const back = <><ArrowLeft size={16} aria-hidden="true" />返回问数</>;
-  return <div data-testid="personal-settings-panel" className="mx-auto min-w-0 space-y-5 text-[var(--ink)] [overflow-wrap:anywhere]">
-    <h1 className="text-[26px] font-semibold tracking-tight">个人设置</h1>
+  return <div data-testid="personal-settings-panel" className="mx-auto w-full min-w-0 max-w-[900px] space-y-5 text-[14px] text-[var(--ink)] [overflow-wrap:anywhere]">
+    <PageHeader title={<span className="text-[26px] leading-9">个人设置</span>} actions={
+      <Button variant="ghost" className="max-[720px]:hidden" data-testid="btn-settings-return-desktop" onClick={returnToAsk}>{back}</Button>
+    } />
     <div data-testid="settings-mobile-bar" className="flex items-center justify-between gap-2 min-[721px]:hidden">
-      <button data-testid="btn-settings-return-workbench" onClick={returnToAsk} className={control + ' flex items-center gap-1'}>{back}</button>
-      <select aria-label="切换设置页面" data-testid="settings-mobile-select" className={control}
+      <Button data-testid="btn-settings-return-workbench" onClick={returnToAsk}>{back}</Button>
+      <select aria-label="切换设置页面" data-testid="settings-mobile-select" className="wb-field min-w-0 max-w-44"
         value={section} onChange={e => switchSection(e.target.value as Section)}>
         {tabs.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select>
     </div>
-    <div className="hidden items-center justify-between gap-3 border-b border-[var(--line)] min-[721px]:flex">
-      <div role="tablist" aria-label="个人设置栏目" className="flex min-w-0 gap-6 overflow-x-auto whitespace-nowrap max-[720px]:hidden">
-        {tabs.map(([id, label], index) => <button key={id} id={`settings-${id}`} role="tab"
-          data-testid={`settings-tab-${id}`} aria-controls="personal-section" aria-selected={section === id}
-          tabIndex={section === id ? 0 : -1} onClick={() => switchSection(id, false)}
-          className="border-b-[2.5px] border-transparent px-0.5 py-2.5 text-[14px] text-[var(--muted)] outline-offset-[-3px] transition-colors hover:text-[var(--ink)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)]"
-          onKeyDown={event => {
-            const count = tabs.length;
-            const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count,
-              Home: 0, End: count - 1 }[event.key];
-            if (next === undefined) return;
-            event.preventDefault();
-            switchSection(tabs[next][0], true);
-          }}>{label}</button>)}
-      </div>
-      <button data-testid="btn-settings-return-desktop" onClick={returnToAsk}
-        className="hidden shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-sm text-[var(--sub)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] min-[721px]:flex">{back}</button>
-    </div>
-    <div id="personal-section" role="tabpanel" aria-labelledby={`settings-${section}`} tabIndex={0}>
+    <div className="space-y-5 max-[720px]:[&>div:first-child]:hidden">
+      <WorkbenchTabs label="个人设置栏目" tabs={labelsByTab} testPrefix="settings-tab-"
+        active={section} select={id => switchSection(id as Section)}>
       {section === 'account' && session && <Account session={session} onLogout={props.onLogout} />}
       {section === 'credentials' && <Credentials {...props} />}
       {section === 'models' && <PersonalModelsPanel models={models} initialAgent={initialAgent} onBind={() => switchSection('credentials')} />}
@@ -93,6 +83,7 @@ export function PersonalSettingsPanel(props: Props) {
         }) : undefined} />}
       {section === 'env_vars' && <PersonalEnvVarsPanel onUnauthorized={onUnauthorized} />}
       {section === 'mcp_sa' && <PersonalMcpSaPanel {...{ session, projectId, onUnauthorized }} />}
+      </WorkbenchTabs>
     </div>
   </div>;
 }
@@ -102,17 +93,16 @@ function Account({ session, onLogout }: { session: SessionData; onLogout: Props[
   const { user } = session;
   const name = user.display_name || user.username;
   return <>
-    <section data-testid="settings-identity-card" className="flex flex-wrap items-center gap-4 border-b border-[var(--line)] py-6">
-      <span className="grid size-14 place-items-center rounded-full bg-[var(--primary)] text-xl text-white">{name?.[0]}</span>
-      <div className="min-w-0 flex-1">
+    <Panel data-testid="settings-identity-card" className="flex flex-wrap items-center gap-4">
+      <span aria-hidden className="grid size-14 place-items-center rounded-full bg-[var(--tint)] text-xl font-semibold text-[var(--accent)]">{name?.[0]}</span>
+      <div className="min-w-0 flex-auto basis-48">
         <h2 className="text-xl font-semibold">{name}</h2>
         <p className="text-sm text-[var(--muted)]">@{user.username} · {user.role_name} · {user.auth_method === 'password' ? '本地账号登录' : '钉钉登录'}</p>
         <p className="mt-1 text-sm text-[var(--muted)]">获准项目 · {session.authorized_projects?.map(p => p.name).join('、') || '暂无'}</p>
       </div>
-      {onLogout && <button className={control} onClick={onLogout}>退出当前会话</button>}
-    </section>
-    <section data-testid="settings-appearance-section" className="space-y-3 py-6">
-      <h2 className="text-lg font-semibold">工作台外观</h2>
+      {onLogout && <Button onClick={onLogout}>退出当前会话</Button>}
+    </Panel>
+    <Panel data-testid="settings-appearance-section" title="工作台外观" description="选择后立即应用，并保存在当前浏览器。">
       <div role="group" aria-label="显示模式" className="appearance flex gap-[18px] max-[720px]:gap-2.5">
         {(['light', 'dark'] as const).map(mode => <button key={mode} onClick={() => setTheme(mode)}
           className="min-w-0 w-[180px] rounded-[11px] border border-[var(--line)] p-1.5 pb-px text-sm aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)]"
@@ -127,7 +117,7 @@ function Account({ session, onLogout }: { session: SessionData; onLogout: Props[
           </span>
         </button>)}
       </div>
-    </section>
+    </Panel>
   </>;
 }
 
@@ -200,54 +190,51 @@ function Credentials({ activeProject, models, onRefreshSession, onUnauthorized }
     if (llm) void models.reload();
     await Promise.all([load(), onRefreshSession?.()]);
   }
-  return <section data-testid="settings-credentials-section" className="space-y-4 text-sm">
-    <h2 className="text-lg font-semibold">个人凭据</h2>
-    <p className="text-[var(--muted)]">个人问数模型凭据仅用于本人问答和模型同步。平台统一配置迁移与核对模型，不使用个人密钥。</p>
-    {notice && <p role="status" data-testid="settings-action-banner" className="rounded-lg bg-[var(--tint)] p-3">{notice}</p>}
-    {failure ? <p role="alert">{failure} <button className={control} onClick={() => void load()}>重试</button></p> :
+  return <Panel data-testid="settings-credentials-section" className="space-y-4 text-sm" title="个人凭据"
+    description="个人问数模型凭据仅用于本人问答和模型同步。平台统一配置迁移与核对模型，不使用个人密钥。">
+    {notice && <Notice tone="success" data-testid="settings-action-banner">{notice}</Notice>}
+    {failure ? <Notice tone="danger" action={<Button onClick={() => void load()}>重试</Button>}>{failure}</Notice> :
       !data ? <p role="status">正在核对凭据绑定状态…</p> : (['litellm', 'dtb'] as const).map(id => {
         const suffix = id === 'litellm' ? 'litellm-sk' : 'dtb-dev-key';
-        return <div key={id} data-testid={`cred-row-${id}`} className="flex flex-wrap items-center gap-3 border-b border-[var(--line)] py-4">
-          <div className="min-w-40 flex-1">
+        return <div key={id} data-testid={`cred-row-${id}`} className="flex flex-wrap items-center gap-3 border-t border-[var(--line)] pt-4">
+          <div className="min-w-0 flex-auto basis-64">
             <h3 className="font-semibold">{labels[id]}</h3>
             <p className="mt-1 text-[var(--muted)]">{id === 'litellm' ? '使用本人获批的模型网关。' : activeProject?.type === 'knowledge_only' ? '当前为纯知识项目，无需取数凭据。' : '仅按本人权限取样和执行只读查询。'}</p>
           </div>
           <span data-testid={`status-${suffix}`}>
             <StatusBadge tone={bound[id] ? 'green' : 'amber'}>{bound[id] ? '已绑定' : '未绑定'}</StatusBadge>
           </span>
-          <button data-testid={`btn-manage-${suffix}`} className={bound[id] ? control : primary}
-            onClick={() => { setKind(id); setGateway(initial); setNotice(''); }}>{bound[id] ? '管理' : '绑定'}</button>
+          <Button data-testid={`btn-manage-${suffix}`} variant={bound[id] ? 'secondary' : 'primary'}
+            onClick={() => { setKind(id); setGateway(initial); setNotice(''); }}>{bound[id] ? '管理' : '绑定'}</Button>
         </div>;
       })}
     <AccessibleModal open={!!kind} title={kind ? labels[kind] : ''}
       onClose={requestClose}>
       {kind && <form className="space-y-4" onSubmit={(event: FormEvent) => { event.preventDefault(); void submit(false); }}>
-        {llm && <label className="block">批准的模型网关地址
-          <select className={control + ' mt-1 block w-full'} value={gateway} onChange={e => setGateway(e.target.value)}>
+        {llm && <SelectField id="credential-gateway" size="medium" label="批准的模型网关地址" disabled={busy}
+          value={gateway} onChange={e => setGateway(e.target.value)}>
             {!gateways.includes(initial) && <option value={initial} disabled>{gateways.length ? '原网关不可用，请重新选择' : '暂无获批网关'}</option>}
             {gateways.map(url => <option key={url} value={url}>{url}{url === currentUrl ? '（当前）' : ''}</option>)}
-          </select>
-        </label>}
-        <label className="block">{bound[kind] ? '新的密钥值（替换后原值失效）' : '密钥值'}
-          <input data-testid="input-credential-secret" data-initial-focus className={control + ' mt-1 block w-full'} type="password"
-            autoComplete="new-password" disabled={busy} value={secret} onChange={e => setSecret(e.target.value)} />
-        </label>
-        {error && <p role="alert">{error}</p>}
-        <div className="flex flex-wrap justify-end gap-2">
-          {bound[kind] && <button type="button" className={control + ' mr-auto'} disabled={busy} data-testid="btn-open-unbind-confirm" onClick={() => setConfirm(true)}>解绑凭据</button>}
-          <button type="button" data-testid="btn-cancel-credential-modal" className={control} disabled={busy} onClick={requestClose}>取消</button>
-          <button className={primary} disabled={busy} data-testid="btn-submit-credential-secret">{bound[kind] ? '替换凭据' : '绑定凭据'}</button>
+        </SelectField>}
+        <TextField id="credential-secret" size="medium" label={bound[kind] ? '新的密钥值（替换后原值失效）' : '密钥值'}
+          data-testid="input-credential-secret" data-initial-focus type="password" autoComplete="new-password"
+          disabled={busy} value={secret} onValue={setSecret} hint="已保存的密钥不会再次显示。" />
+        {error && <Notice tone="danger">{error}</Notice>}
+        <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--line)] pt-4">
+          {bound[kind] && <Button variant="ghost" className="mr-auto text-[var(--danger)]" disabled={busy} data-testid="btn-open-unbind-confirm" onClick={() => setConfirm(true)}>解绑凭据</Button>}
+          <Button data-testid="btn-cancel-credential-modal" disabled={busy} onClick={requestClose}>取消</Button>
+          <Button variant="primary" type="submit" loading={busy && !confirm} disabled={busy} data-testid="btn-submit-credential-secret">{bound[kind] ? '替换凭据' : '绑定凭据'}</Button>
         </div>
       </form>}
     </AccessibleModal>
-    <AccessibleModal open={confirm} title={llm ? '确认解绑对话模型凭据？' : '确认解绑数仓取数凭据？'} onClose={() => !busy && setConfirm(false)}>
+    <AccessibleModal tone="danger" open={confirm} title={llm ? '确认解绑对话模型凭据？' : '确认解绑数仓取数凭据？'} onClose={() => !busy && setConfirm(false)}>
       <div data-testid="unbind-confirm-modal">
         <p>{llm ? '解绑后暂停在线问答和模型同步（412），重新绑定后可恢复。' : '解绑后无法取样或执行查询，仍可生成、复制和校验 SQL。'}</p>
         <div className="mt-4 flex justify-end gap-2">
-          <button className={control} data-initial-focus data-testid="btn-cancel-unbind" disabled={busy} onClick={() => setConfirm(false)}>取消</button>
-          <button className={primary} data-testid="btn-confirm-unbind" disabled={busy} onClick={() => void submit(true)}>确认解绑</button>
+          <Button data-initial-focus data-testid="btn-cancel-unbind" disabled={busy} onClick={() => setConfirm(false)}>取消</Button>
+          <Button variant="danger" data-testid="btn-confirm-unbind" loading={busy} onClick={() => void submit(true)}>确认解绑</Button>
         </div>
       </div>
     </AccessibleModal>
-  </section>;
+  </Panel>;
 }
