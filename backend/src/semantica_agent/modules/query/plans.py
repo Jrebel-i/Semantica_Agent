@@ -273,13 +273,24 @@ def evaluate(state, plan, sql, dialect, context=None):
     return result
 
 
-def invalidate_cli(db, ctx):
+def invalidate_cli(db, ctx, *, pending_only=False):
+    """Return the reusable slot by default, or whether a pending plan was invalidated."""
     plan = db.get(QueryPlan, digest("mcp:" + ctx.session_hash), with_for_update=True)
+    if pending_only:
+        from .execution import Execution
+
+        if not plan or not (plan.validation or plan.cli_request):
+            return False
+        version = (plan.validation or {}).get("version")
+        if version and db.scalar(
+            select(Execution.query_exec_id).filter_by(slot=plan.slot, version=version)
+        ):
+            return False
     if plan:
         plan.validation = None
         plan.cli_request = None
         plan.revision += 1
-    return plan
+    return True if pending_only else plan
 
 
 def _cli_refs(db, ctx):

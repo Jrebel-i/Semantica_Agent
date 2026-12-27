@@ -27,7 +27,9 @@ async def connect(http, url):
 
 async def inspect_release(session, config):
     tools = (await session.list_tools()).tools
-    assert len(tools) == 10
+    assert len(tools) == 11 and tools[-1].name == "get_feedback_status"
+    receipt = await session.call_tool("get_feedback_status", {})
+    assert not receipt.isError and "items" in receipt.structuredContent
     assert {tool.name: tool.inputSchema for tool in tools} == config["schemas"]
     assert all(tool.outputSchema is None for tool in tools)
     result = await session.call_tool("search_knowledge", {"query": "初版"})
@@ -152,6 +154,9 @@ async def warehouse_session(http, origin, config):
             assert not reply.isError
             return reply.structuredContent
 
+        tools = (await session.list_tools()).tools
+        assert len(tools) == 13
+        assert {tool.name: tool.inputSchema for tool in tools} == config["schemas"]
         sales = config["sales"]
 
         async def choose(stage, query, sql):
@@ -184,10 +189,10 @@ async def warehouse_session(http, origin, config):
 
         dimension = await choose("dimension", "承运人", config["dimension_sql"])
         checked = await invoke("validate_sql", **dimension)
-        # A role alone cannot establish a metric's mandatory date filter.
-        assert not checked["valid"] and checked["request_type"] == "unknown"
+        # A dimension projection can pass static validation without an executable purpose.
+        assert checked["valid"] and checked["request_type"] == "unknown"
         assert checked["checks"]["partition_filter"]["passed"]
-        assert "维度未绑定" in checked["errors"][0]
+        assert checked["errors"] == [] and checked["target_refs"] == []
         assert "plan_summary" not in checked
         assert (await session.call_tool("execute_query", dimension)).isError
         args = await choose("metric", "按承运人统计净销售额", config["sql"])
@@ -210,6 +215,17 @@ async def warehouse_session(http, origin, config):
         output = await invoke("execute_query", **args)
         assert output["status"] == "succeeded" and output["total_rows"] == 24
         assert len(output["preview_rows"]) == 20
+        # A contribution invalidates pending plans only. Preserve completed results and retries.
+        receipt = await invoke(
+            "submit_knowledge_supplement",
+            concept_name="承运人别名",
+            contribution_kind="concept",
+            reason="需要统一别名口径",
+            expected_definition="按已审定承运人名称归并",
+        )
+        assert receipt["registration_kind"] == "created" and not receipt["query_plan_invalidated"]
+        status = await invoke("get_feedback_status", receipt_id=receipt["receipt_id"])
+        assert status["items"][0]["item_id"] == receipt["item_id"]
         assert await invoke("execute_query", **args) == output
         fetch_files(config, sid, output, origin)
         print("revoke", flush=True)

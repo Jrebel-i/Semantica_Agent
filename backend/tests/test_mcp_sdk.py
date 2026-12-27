@@ -22,7 +22,7 @@ import uvicorn
 from test_build_incremental import execute, submit
 from test_document_snapshots import confirm, publish_version, stage
 from test_document_snapshots import kb as kb
-from test_project_mcp import ACCOUNTS, account, tool_schemas
+from test_project_mcp import ACCOUNTS, account, default_cli_schemas, tool_schemas
 from test_retrieval import search
 from test_zone_b_publication import warehouse as warehouse
 
@@ -155,7 +155,7 @@ def sdk_process(client, tmp_path, config):
 @pytest.mark.skipif(os.getenv("SEMANTICA_TEST_MCP_SDK") != "1", reason="opt-in offline MCP SDK")
 def test_python_sdk_project_session(kb, tmp_path):
     client, settings = kb
-    schemas = tool_schemas()
+    schemas = default_cli_schemas()
     records = expected_evidence(client, settings)
     calls = []
 
@@ -191,14 +191,20 @@ def test_python_sdk_warehouse_session(warehouse, tmp_path, monkeypatch):
     from test_query_mapping import NET, PERIOD, SALES
     from test_query_sample import KEY, setup
 
+    from semantica_agent.modules.distillation.evolution_models import ProjectEvolutionPolicy
     from semantica_agent.modules.query import worker
     from semantica_agent.modules.warehouse.gateway import PollQueryResult, SubmitQueryResult
 
-    client, gateway, _, _ = warehouse
+    client, gateway, factory, _ = warehouse
     view, key, samples, _ = setup(warehouse)
     data(client.put(KEY, json=dict(dev_key=key)))
-    token, sa = account(client, "sdk", "proj_dw", scope="knowledge_and_query")
+    with factory.begin() as db:
+        db.merge(
+            ProjectEvolutionPolicy(project_id="proj_dw", allow_mcp_knowledge_contributions=True)
+        )
+    token, sa = account(client, "sdk", "proj_dw", scope="knowledge_and_query", contributions=True)
     config = dict(
+        schemas=tool_schemas(),
         auth=token["Authorization"],
         sales=SALES,
         dimension_sql=f"SELECT plating_carrier FROM {SALES} WHERE {PERIOD}",

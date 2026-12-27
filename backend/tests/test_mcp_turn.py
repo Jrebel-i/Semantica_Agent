@@ -30,6 +30,14 @@ def test_online_grant_bound_to_live_turn_release_and_session(chat):
         web = initialize(client, h, URL)
         saved["web"] = web
         saved["tools"] = rpc(client, web, "tools/list", url=URL).json()["result"]
+        saved["extensions"] = [
+            call(client, web, name, url=URL)
+            for name in (
+                "submit_knowledge_correction",
+                "submit_knowledge_supplement",
+                "get_feedback_status",
+            )
+        ]
         saved["cross"] = rpc(
             client, {**web, "Mcp-Session-Id": cli["Mcp-Session-Id"]}, "ping", url=URL
         ).status_code
@@ -60,7 +68,9 @@ def test_online_grant_bound_to_live_turn_release_and_session(chat):
     pi.stream = probe
     reply = client.post(path + "/messages", json=BODY)
     assert "web" in saved
-    assert saved["tools"] == tools and len(tools["tools"]) == 10
+    assert len(tools["tools"]) == 11 and tools["tools"][-1]["name"] == "get_feedback_status"
+    assert saved["tools"]["tools"] == tools["tools"][:10]
+    assert all(r["isError"] and "TOOL_UNAVAILABLE" in str(r) for r in saved["extensions"])
     assert saved["cross"] == 404 and saved["model"] == saved["other"] == 401
     assert "SEARCH_REQUIRED" in str(saved["gate"])
     assert saved["result"]["structuredContent"] == expected["structuredContent"]

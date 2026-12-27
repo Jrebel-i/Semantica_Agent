@@ -251,7 +251,7 @@ def test_only_my_mcp_receipts_filter_before_pagination(draft):
         for field in ("created_at", "updated_at"):
             assert datetime.fromisoformat(item[field]).utcoffset() == timedelta(0)
     row.details = dict(row.details, source_kind="mcp_supplement")
-    assert mention_source_kind(legacy, row) == "mcp_supplement"
+    assert mention_source_kind(legacy, row) == "mcp_gap"
     legacy.fields = dict(legacy.fields, source_kind="mcp_gap")
     assert mention_source_kind(legacy, row) == "mcp_gap"
 

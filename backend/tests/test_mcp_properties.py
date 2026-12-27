@@ -23,6 +23,8 @@ from semantica_agent.modules.mcp import evidence, router
 def test_cancelled_turn_never_returns_late_tool_errors(chat, monkeypatch):
     # #10. Park every tool after admission. Release their error paths only after stop commits.
     client, pi, path = setup(chat)
+    # Also race direct calls to the three tools hidden from online turns.
+    assert len(router.BASE_TOOLS) == 10 and len(router.TOOLS) == 13
     admitted = Barrier(len(router.TOOLS) + 1, timeout=20)
     ready, release = Event(), Event()
     original = router.call_tool

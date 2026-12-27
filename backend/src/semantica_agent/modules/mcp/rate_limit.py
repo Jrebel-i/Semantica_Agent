@@ -1,4 +1,4 @@
-"""CLI gap admission. Project locking serializes durable source and target quotas."""
+"""Shared MCP feedback admission under the project lock."""
 
 import re
 from collections import deque
@@ -21,7 +21,8 @@ WINDOW = 60
 _lock = Lock()
 
 
-def gateway(state, uid):
+def gateway(state, uid, *, contribution=False):
+    code = "FEEDBACK_RATE_LIMITED" if contribution else "GAP_RATE_LIMITED"
     with _lock:
         now = monotonic()
         windows = getattr(state, "gap_windows", None)
@@ -31,12 +32,12 @@ def gateway(state, uid):
             for key in [k for k, q in windows.items() if q[-1] <= now - WINDOW]:
                 del windows[key]
             if uid not in windows and len(windows) >= 4096:
-                raise AppError(status_code=429, code="GAP_RATE_LIMITED", message="请稍后重试")
+                raise AppError(status_code=429, code=code, message="请稍后重试")
         hits = windows.setdefault(uid, deque())
         while hits and hits[0] <= now - WINDOW:
             hits.popleft()
         if len(hits) >= GATEWAY_LIMIT:
-            raise AppError(status_code=429, code="GAP_RATE_LIMITED", message="请稍后重试")
+            raise AppError(status_code=429, code=code, message="请稍后重试")
         hits.append(now)
 
 
@@ -50,27 +51,36 @@ def _topic(question, concepts):
     )
 
 
-def admit(db, ctx, target, args):
+def admit(db, ctx, target, args, *, contribution=False):
+    from semantica_agent.modules.distillation.feedback_receipts import _mcp_sources
+
     since = _utc_now() - timedelta(seconds=WINDOW)
     pid = ctx.project_id
     recent = (
         select(Mention)
         .join(Feedback)
-        .where(Feedback.project_id == pid, Feedback.channel == "gaps", Mention.created_at > since)
+        .where(
+            Feedback.project_id == pid,
+            Feedback.channel.in_(("gaps", "correction")),
+            Mention.created_at > since,
+        )
     )
     if (
         db.scalar(
-            recent.where(Mention.user_id == ctx.user_id).with_only_columns(
+            recent.where(Mention.user_id == ctx.user_id, _mcp_sources()).with_only_columns(
                 func.count(Mention.fingerprint)
             )
         )
         >= SOURCE_LIMIT
     ):
-        raise AppError(status_code=429, code="GAP_SOURCE_QUOTA", message="本项目登记过于频繁")
-    if target:
+        # Only register() knows the normalized replay fingerprint. Reject new
+        # writes before commit, but let an existing receipt through at capacity.
+        return "FEEDBACK_RATE_LIMITED" if contribution else "GAP_SOURCE_QUOTA"
+    if target and not contribution:
         topic = _topic(args["user_question"], args["missing_concepts"])
         prior = db.scalars(
             recent.where(
+                Feedback.channel == "gaps",
                 Mention.auto_draft_triggered.is_(True),
                 Feedback.release_id == ctx.release_id,
                 Feedback.details["target_entity_ref"].as_string() == target,
@@ -86,6 +96,10 @@ def admit(db, ctx, target, args):
 
 
 def defer(db, row, receipt, reason):
+    if receipt.registration_kind == "replayed":
+        return
+    if reason in {"GAP_SOURCE_QUOTA", "FEEDBACK_RATE_LIMITED"}:
+        raise AppError(status_code=429, code=reason, message="本项目登记过于频繁")
     # Feedback has a mandatory job FK. Fence the newly registered outbox before
     # root commit so neither the fast path nor a periodic scan can dispatch it.
     if reason and receipt.auto_draft_triggered:
