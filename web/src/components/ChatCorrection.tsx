@@ -1,6 +1,6 @@
 import {Flag} from 'lucide-react';
 import type {components} from '../api/schema.generated';
-import {useLayoutEffect, useRef, useState} from 'react';
+import {useId, useLayoutEffect, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {RequestGenerationGuard} from '../lib/apiClient';
 import {registerCorrection} from '../lib/evolutionChatApi';
@@ -9,7 +9,10 @@ import {EvidenceLocation} from './EvidenceLocation';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
 
-const control = 'mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 text-[14px]';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { SelectField, TextareaField } from './ui/FormControls';
 type Receipt = components['schemas']['FeedbackReceipt'];
 const flagIcon=<Flag size={14} aria-hidden="true"/>;
 
@@ -23,6 +26,7 @@ export function ChatCorrection({turn,refresh}:{turn:Turn;refresh:()=>void}) {
 
 export function useChatCorrection(turn:Turn,refresh?:()=>void) {
   const {current,pending,onUnauthorized,runs} = useChatSessions();
+  const formId = useId();
   const [open,setOpen] = useState(false);
   const [lockedRef,setLockedRef] = useState<string>();
   const [selection,setTarget] = useState('');
@@ -48,7 +52,7 @@ export function useChatCorrection(turn:Turn,refresh?:()=>void) {
   function trigger(ref?:string) {
     if (!eligible) return null;
     return <>
-      <button type="button" className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] disabled:opacity-50" disabled={pending}
+      <Button size="sm" variant="ghost" leadingIcon={flagIcon} disabled={pending}
         onClick={()=>{
           if (ref!==lockedRef) {
             setReason('');
@@ -58,14 +62,18 @@ export function useChatCorrection(turn:Turn,refresh?:()=>void) {
           }
           setLockedRef(ref);
           setOpen(true);
-        }}>{flagIcon}{ref?'纠正这条定义':'就地提纠错'}</button>
-      {receipt && ref===lockedRef && <p role="status" className="w-full text-xs text-[var(--accent)]">
+        }}>{ref?'纠正这条定义':'就地提纠错'}</Button>
+      {receipt && ref===lockedRef && <Notice tone="success" className="w-full">
         {registration[receipt.registration_kind] ?? '已登记纠错'} {receipt.receipt_id ?? receipt.item_id} · {receipt.auto_draft_triggered?'已触发初稿生成':'未触发新的初稿生成'}
-      </p>}
+      </Notice>}
     </>;
   }
-  const dialog = eligible && open && createPortal(<AccessibleModal open title="对本轮回答提纠错" maxWidthClass="ml-auto max-w-lg" onClose={()=>{if (!writing.current) setOpen(false);}}>
-      <form className="space-y-4" onSubmit={async event=>{
+  const dialog = eligible && open && createPortal(<AccessibleModal open title="对本轮回答提纠错" maxWidthClass="ml-auto max-w-lg" onClose={()=>{if (!writing.current) setOpen(false);}}
+    footer={<>
+      <Button disabled={sending} onClick={()=>setOpen(false)}>取消</Button>
+      <Button form={formId} type="submit" variant="primary" loading={sending} disabled={!ready}>{sending?'正在提交…':'提交纠错'}</Button>
+    </>}>
+      <form id={formId} className="space-y-4" onSubmit={async event=>{
         event.preventDefault();
         if (!ready || writing.current) return;
         writing.current=true;
@@ -92,37 +100,31 @@ export function useChatCorrection(turn:Turn,refresh?:()=>void) {
         setExpected('');
         setTarget('');
       }}>
-        <p className="font-medium">{turn.content}</p>
-        <p>发布版本 {turn.release} · 仅提交纠错说明供人工审校。请勿填写结果行、附件内容或凭据。</p>
+        <Panel variant="subtle" className="space-y-2 [overflow-wrap:anywhere]">
+          <p className="font-medium">{turn.content}</p>
+          <p className="text-sm leading-6 text-[var(--sub)]">发布版本 {turn.release} · 仅提交纠错说明供人工审校。请勿填写结果行、附件内容或凭据。</p>
+        </Panel>
         <fieldset disabled={sending} className="min-w-0 space-y-3">
-          {!!refs.length && <label className="block">纠错目标
-            <select aria-label="纠错目标" disabled={!!lockedRef} className={control} value={target} onChange={event=>setTarget(event.target.value)}>
+          {!!refs.length && <div>
+            <SelectField id={`${formId}-target`} size="medium" label="纠错目标" disabled={!!lockedRef} value={target} onChange={event=>setTarget(event.target.value)}>
               <option value="">整条回答</option>
               {refs.map(ref=><option key={ref}>{ref}</option>)}
-            </select>
+            </SelectField>
             {turn.citations.filter(c=>c.zone==='C' && c.ref===target).map(c=><span className="block" key={c.id}><EvidenceLocation item={c}/></span>)}
-          </label>}
-          <div className="flex flex-wrap gap-2">
+          </div>}
+          <div className="flex flex-wrap gap-2" role="group" aria-label="常见纠错原因">
             {reasons.map(text=>{
               const next = reason.trim() ? `${reason}、${text}` : text;
-              return <button key={text} type="button" disabled={next.length>400}
-                className="rounded-full bg-[var(--tint)] px-3 py-1.5 text-xs text-[var(--accent)] disabled:opacity-50"
-                onClick={()=>setReason(next)}>{text}</button>;
+              return <Button key={text} size="sm" variant="ghost" disabled={next.length>400}
+                className="rounded-full bg-[var(--tint2)] text-[var(--accent)]"
+                onClick={()=>setReason(next)}>{text}</Button>;
             })}
           </div>
-          <label className="block">纠错原因
-            <textarea rows={3} value={reason} maxLength={400} required className={control}
-              placeholder="说明哪里有误，最多 400 字" onChange={e=>setReason(e.target.value)}/>
-          </label>
-          <label className="block">期望定义
-            <textarea rows={4} value={expected} maxLength={512} required className={control}
-              placeholder="填写建议口径，最多 512 字" onChange={e=>setExpected(e.target.value)}/>
-          </label>
-          <p className="text-xs text-[var(--muted)]">请先脱敏。原因 {reason.length}/400 字 · 期望定义 {expected.length}/512 字，可分行填写。</p>
-          {error && <p role="alert">{error}</p>}
-          <button disabled={!ready} className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50">
-            {sending?'正在提交…':'提交纠错'}
-          </button>
+          <TextareaField id={`${formId}-reason`} label="纠错原因" rows={3} value={reason} onValue={setReason}
+            size="large" maxLength={400} required placeholder="说明哪里有误，最多 400 字" hint={`${reason.length}/400 字`}/>
+          <TextareaField id={`${formId}-expected`} label="期望定义" rows={4} value={expected} onValue={setExpected}
+            size="large" maxLength={512} required placeholder="填写建议口径，最多 512 字" hint={`请先脱敏。${expected.length}/512 字，可分行填写。`}/>
+          {error && <Notice tone="danger">{error}</Notice>}
         </fieldset>
       </form>
     </AccessibleModal>,document.body);

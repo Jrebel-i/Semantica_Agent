@@ -11,14 +11,19 @@ type Item = Schema['ChatSessionItem'];
 type Share = Schema['ShareItem'];
 type Preview = Schema['SharePreview'];
 type Round = {message_id:string; release?:string; number:number};
-const control = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
+import {Button} from './ui/Button';
+import {Panel} from './ui/Panel';
+import {Notice} from './ui/Notice';
+import {SelectField} from './ui/FormControls';
+import {StatusBadge} from './ui/StatusBadge';
+import {Toolbar} from './ui/Toolbar';
 
 export function SummaryText({summary}:{summary:Schema['SharedSummary']}) {
-  return <div className="space-y-2 rounded-xl bg-[var(--tint)] p-4 [overflow-wrap:anywhere]">
+  return <Panel variant="subtle" className="space-y-3 text-base leading-7 [overflow-wrap:anywhere]">
     <p className="whitespace-pre-wrap font-semibold">{summary.question_summary}</p>
-    <p className="whitespace-pre-wrap leading-6">{summary.answer_summary}</p>
-    <p className="text-[var(--muted)]">发布版本 {summary.release_id}</p>
-  </div>;
+    <p className="whitespace-pre-wrap border-t border-[var(--line)] pt-3">{summary.answer_summary}</p>
+    <StatusBadge tone="neutral" className="whitespace-normal">发布版本 {summary.release_id}</StatusBadge>
+  </Panel>;
 }
 
 function validShares(row:Item) {
@@ -294,50 +299,57 @@ export function ShareDialog({target,turns,messageId,close}:Props) {
     setNotice('');
     setProblem('');
   }
-  return <AccessibleModal open title={manage?'管理链接':'分享对话'} onClose={()=>{
+  return <AccessibleModal open maxWidthClass="max-w-2xl" title={manage?'管理链接':'分享对话'}
+    footer={manage ? !manageOnly && !denied && <Button ref={compose} disabled={busy || !!unconfirmed} onClick={()=>switchView(false)}>分享其他轮次</Button> :
+      (preview || links.length>0) && <>
+        {!!links.length && <Button disabled={busy} onClick={()=>switchView(true)}>管理链接</Button>}
+        {preview && <Button variant="primary" disabled={busy} onClick={()=>void create()}>生成并复制链接</Button>}
+      </>}
+    onClose={()=>{
     if (busy) return;
     close();
     if (changed.current) retry();
   }}>
     <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
-      <p>{projectName ?? pid} · {target.title}</p>
-      {notice && <p role="status">{notice}</p>}
-      {problem && <p role="alert">{problem} {!denied && <button className="underline" onClick={()=>{
+      <p className="font-medium text-[var(--sub)]">{projectName ?? pid} · {target.title}</p>
+      {notice && <Notice tone={notice==='分享链接已复制' || notice==='分享链接已撤销' ? 'success' : 'warning'}>{notice}</Notice>}
+      {problem && <Notice tone="danger">{problem} {!denied && <Button size="sm" onClick={()=>{
         if (previewFailed && round && !unverifiedShares.current.has(sid)) {
           setRevision(n=>n+1);
           return;
         }
         switchView(manageOnly);setRounds(null);setReload(n=>n+1);
-      }}>重新读取</button>}</p>}
+      }}>重新读取</Button>}</Notice>}
       {manage ? <div className="space-y-3" ref={list}>
-        {links.map(share=><section key={share.share_id} className="space-y-2 rounded-xl border border-[var(--line)] p-3">
+        {links.map(share=><Panel key={share.share_id} className="space-y-3">
           <SummaryText summary={share}/>
           <p>{new Date(share.expires_at).toLocaleString()} 到期</p>
-          {unconfirmed!==share.share_id && <input className={control+' w-full'} readOnly aria-label="分享链接" value={address(share)} onClick={e=>e.currentTarget.select()}/>}
-          <button data-share-copy disabled={busy || unconfirmed===share.share_id} className={control} onClick={()=>void copy(share)}>复制分享链接</button>
-          {unconfirmed===share.share_id ?
-            <button disabled={busy} className={control+' ml-2'} onClick={()=>void checkLinks(share)}>重新核对链接</button> :
-            <button disabled={busy || !!unconfirmed} className={control+' ml-2'} onClick={()=>setConfirm(share)}>撤销分享</button>}
-        </section>)}
+          {unconfirmed!==share.share_id && <input className="wb-field min-h-10" readOnly aria-label="分享链接" value={address(share)} onClick={e=>e.currentTarget.select()}/>}
+          <Toolbar actions={unconfirmed===share.share_id ?
+            <Button disabled={busy} onClick={()=>void checkLinks(share)}>重新核对链接</Button> :
+            <Button variant="danger" disabled={busy || !!unconfirmed} onClick={()=>setConfirm(share)}>撤销分享</Button>}>
+            <Button data-share-copy disabled={busy || unconfirmed===share.share_id} onClick={()=>void copy(share)}>复制分享链接</Button>
+          </Toolbar>
+        </Panel>)}
         {!links.length && !problem && <p ref={empty} tabIndex={-1}>{rounds?'暂无有效链接。':'正在读取链接…'}</p>}
-        {!manageOnly && !denied && <button ref={compose} disabled={busy || !!unconfirmed} className={control} onClick={()=>switchView(false)}>分享其他轮次</button>}
-        <AccessibleModal open={!!confirm} title="撤销分享？" onClose={()=>{if (!revoking) setConfirm(null);}}>
+        <AccessibleModal open={!!confirm} title="撤销分享？" tone="danger" onClose={()=>{if (!revoking) setConfirm(null);}}
+          footer={<>
+            <Button data-initial-focus disabled={revoking} onClick={()=>setConfirm(null)}>取消</Button>
+            <Button variant="danger" loading={revoking} onClick={()=>confirm && void revoke(confirm)}>确认撤销</Button>
+          </>}>
           <p>链接将立即失效，已克隆的独立会话不受影响。</p>
-          <button className={control+' mt-3'} disabled={revoking} onClick={()=>confirm && void revoke(confirm)}>确认撤销</button>
         </AccessibleModal>
       </div> : <>
-        {rounds && rounds.length>1 && <select aria-label="选择分享轮次" disabled={busy} className={control} value={mid} onChange={e=>{
+        {rounds && rounds.length>1 && <SelectField id="share-round" size="medium" label="选择分享轮次" disabled={busy} value={mid} onChange={e=>{
           autoSelect.current=false;switchView(false);setMid(e.target.value);
-        }}>{rounds.map(r=><option key={r.message_id} value={r.message_id}>第 {r.number} 轮</option>)}</select>}
+        }}>{rounds.map(r=><option key={r.message_id} value={r.message_id}>第 {r.number} 轮</option>)}</SelectField>}
         {preview ? <>
           <SummaryText summary={preview}/>
-          <p>仅限有问数权限的项目成员登录查看。不含原文、SQL、查询结果、附件、工具轨迹、凭据和后续对话。</p>
-          <label>分享有效期 <select aria-label="分享有效期" disabled={busy} className={control} value={days} onChange={e=>setDays(Number(e.target.value) as 1|7|30)}>
+          <Notice role="note">仅限有问数权限的项目成员登录查看。不含原文、SQL、查询结果、附件、工具轨迹、凭据和后续对话。</Notice>
+          <SelectField id="share-expiry" size="medium" label="分享有效期" disabled={busy} value={days} onChange={e=>setDays(Number(e.target.value) as 1|7|30)}>
             {[1,7,30].map(value=><option key={value} value={value}>{value} 天</option>)}
-          </select></label>
-          <button className="ml-2 rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50" disabled={busy} onClick={()=>void create()}>生成并复制链接</button>
+          </SelectField>
         </> : !problem && <p role="status">{rounds && !round?'暂无可分享的已完成问答。':'正在读取分享预览…'}</p>}
-        {!!links.length && <button disabled={busy} className={control} onClick={()=>switchView(true)}>管理链接</button>}
       </>}
     </div>
   </AccessibleModal>;

@@ -7,7 +7,11 @@ import { buildWorkbenchPath } from '../lib/routes';
 import { ModelFeedback } from './PersonalModelsPanel';
 import { resolvePersonalModel, type PersonalModels } from './usePersonalModels';
 
-const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5 disabled:opacity-60';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { StatusBadge } from './ui/StatusBadge';
+import { SelectField } from './ui/FormControls';
+import { useId, type ComponentProps } from 'react';
 
 export function useAskDraft(models: PersonalModels, canConfigure: boolean) {
   const {draft, setDraft, attachments, onUnauthorized, runs} = useChatSessions();
@@ -64,8 +68,8 @@ export function SkillControls({composer, projectId}: DraftProps) {
     if (target && document.activeElement === target) focused.current = key;
   }, [key, skills, pending, attachments.busy, runs.busy]);
   return <>
-      <details>
-        <summary className="cursor-pointer">本轮个人技能 · 已选 {selected.length}/5</summary>
+      <details className="rounded-xl border border-[var(--line)] p-3">
+        <summary className="cursor-pointer font-medium text-[var(--accent)]">本轮个人技能 · 已选 {selected.length}/5</summary>
         {skills.map(({skill_id,name,version})=>{
           const pinned = selected.find(s => s.skill_id === skill_id);
           const checked = pinned?.version === version;
@@ -81,14 +85,43 @@ export function SkillControls({composer, projectId}: DraftProps) {
         })}
         <Link className="mt-2 block underline" state={{skills:true}} to={buildWorkbenchPath({projectId,view:'settings'})}>导入个人技能</Link>
       </details>
-      {skillError && <p role="status">无法载入个人技能。</p>}
-      {staleSkills && <p role="alert">原选技能已变更或不可用。
-        <button className={control} onClick={()=>setDraft({...draft,skills:[]})}>清空技能选择</button>
-      </p>}
+      {skillError && <Notice tone="warning">无法载入个人技能。</Notice>}
+      {staleSkills && <Notice tone="danger">原选技能已变更或不可用。
+        <Button size="sm" onClick={()=>setDraft({...draft,skills:[]})}>清空技能选择</Button>
+      </Notice>}
       {(staleSkills || skillError || composer.incompatibleSkills || (selected.length > 0 && !model)) && <div className="space-y-2">
-        {composer.incompatibleSkills && <p role="alert">本轮技能需要完整的 UTF-8 文本，合计不超过 256 KiB。请取消勾选或重新导入。</p>}
+        {composer.incompatibleSkills && <Notice tone="danger">本轮技能需要完整的 UTF-8 文本，合计不超过 256 KiB。请取消勾选或重新导入。</Notice>}
         <Link className="underline" state={{skills:true}} to={buildWorkbenchPath({projectId,view:'settings'})}>管理个人技能与版本</Link>
       </div>}
+  </>;
+}
+
+function ModelChoice({compact, label, ...props}: Omit<ComponentProps<'select'>,'size'> & {compact:boolean; label:string}) {
+  const id = useId();
+  return compact ? <select aria-label={label} title={label} {...props}/> :
+    <SelectField id={id} size="medium" label={label} {...props}/>;
+}
+
+export function ModelChoices({composer, disabled, compact=false}: Pick<DraftProps,'composer'> & {disabled:boolean; compact?:boolean}) {
+  const {draft,setDraft,runner,runners,options,model,levels,level,staleLevel} = composer;
+  return <>
+    <ModelChoice compact={compact} label={compact?'问数运行器':'Agent'} disabled={disabled} value={runner?.agent_id ?? ''}
+      onChange={e=>setDraft({...draft, agent:e.target.value, model:undefined, level:undefined})}>
+      {!runner && <option value="">运行器已停用，请重选</option>}
+      {runners.map(item=><option key={item.agent_id} value={item.agent_id}>{item.display_name}</option>)}
+    </ModelChoice>
+    <ModelChoice compact={compact} label={compact?'问数模型':'模型'} disabled={disabled || !options.length} value={model?.model_id ?? ''}
+      onChange={e=>setDraft({...draft, model:e.target.value, level:undefined})}>
+      {!model && <option value="">{draft.model ? '模型已不可用，请重选' : '未选模型'}</option>}
+      {options.map(({model_id})=><option key={model_id} value={model_id}>{model_id}</option>)}
+    </ModelChoice>
+    <ModelChoice compact={compact} label={compact?'思考档位':'思考强度'} disabled={disabled || !levels.length} value={level ?? ''}
+      onChange={e=>setDraft({...draft,level:e.target.value})}>
+      {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
+      {!staleLevel && !levels.length && <option value="">不可调整思考档位</option>}
+      {levels.map(value=><option key={value}>{value}</option>)}
+    </ModelChoice>
+    {staleLevel && !levels.length && <Button size="sm" disabled={disabled} onClick={()=>setDraft({...draft,level:undefined})}>改用标准推理</Button>}
   </>;
 }
 
@@ -109,11 +142,11 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
   onOpenSettings?: () => void;
   settingsIndicator?: boolean;
 }) {
-  const {draft, setDraft, runners, runner, options, model, levels, level, staleLevel, blockedImage} = composer;
+  const {draft, setDraft, runners, runner, options, model, blockedImage} = composer;
   const {attachments} = useChatSessions();
   return <>
       <textarea ref={inputRef} disabled={disabled} aria-label="问数草稿" placeholder="输入你想了解的问题…" rows={2} value={draft.text}
-        className="block w-full resize-none border-0 bg-transparent text-[15px] leading-relaxed outline-none"
+        className="block w-full resize-none border-0 bg-transparent text-base leading-7 placeholder:text-[var(--muted)]"
         onKeyDown={event => {
           if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
           event.preventDefault();
@@ -121,10 +154,10 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
         }}
         onChange={event => setDraft({...draft, text:event.target.value})} />
       <DraftAttachments disabled={disabled} />
-      <div className="composeBar mt-2 flex items-end gap-1.5 text-[var(--sub)]">
+      <div className="composeBar mt-2 flex flex-wrap items-center gap-2 text-[var(--sub)]">
         <div className="flex shrink-0 items-center">
           {(['添加附件','添加图片'] as const).map((label,i)=>(
-            <label key={label} title={label} className="wb-icon-btn cursor-pointer focus-within:ring has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50">
+            <label key={label} title={label} className="wb-icon-btn size-9 cursor-pointer focus-within:ring-2 focus-within:ring-[var(--focus-ring)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50">
               {i ? <Image size={17}/> : <Paperclip size={17}/>}
               <input aria-label={label} className="sr-only" type="file" accept={i?'.png':'.txt,.csv,.md'}
                 disabled={!canUpload || attachments.unknown || (i===1 && !model?.vision_supported)}
@@ -135,58 +168,35 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
                 }}/>
             </label>
           ))}
-          <button ref={settingsBtnRef} type="button" aria-haspopup="dialog" aria-expanded={settingsOpen} aria-label="问数设置" title="问数设置"
-            className="wb-icon-btn gap-1 px-2" onClick={onOpenSettings}>
+          <Button ref={settingsBtnRef} variant="ghost" size="sm" aria-haspopup="dialog" aria-expanded={settingsOpen} aria-label="问数设置" title="问数设置"
+            className="gap-1 px-2" onClick={onOpenSettings}>
             <SlidersHorizontal size={16} aria-hidden="true"/><span className="hidden sm:inline">问数设置</span>
             {settingsIndicator && <span aria-label="有待处理的问数设置" className="size-1.5 rounded-full bg-[var(--warning)]"/>}
-          </button>
+          </Button>
         </div>
-        <div className="ml-auto flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1">
-          {models.pool?.bound === true && runners.length ? (
-            <>
-              <select aria-label="问数运行器" disabled={disabled} className="font-medium text-[var(--accent)]" value={runner?.agent_id ?? ''}
-                onChange={(event) => setDraft({ ...draft, agent: event.target.value, model: undefined, level: undefined })}>
-                {!runner && <option value="">运行器已停用，请重选</option>}
-                {runners.map((item) => <option key={item.agent_id} value={item.agent_id}>{item.display_name}</option>)}
-              </select>
-              <select aria-label="问数模型" disabled={disabled || !options.length} value={model?.model_id ?? ''}
-                onChange={(event) => setDraft({ ...draft, model: event.target.value, level: undefined })}>
-                {!model && <option value="">{draft.model ? '模型已不可用，请重选' : '未选模型'}</option>}
-                {options.map(({ model_id }) => <option key={model_id} value={model_id}>{model_id}</option>)}
-              </select>
-              <select aria-label="思考档位" disabled={disabled || !levels.length} value={level ?? ''}
-                onChange={(event) => setDraft({ ...draft, level: event.target.value })}>
-                {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
-                {!staleLevel && !levels.length && <option value="">不可调整思考档位</option>}
-                {levels.map((value) => <option key={value} value={value}>{value}</option>)}
-              </select>
-              {staleLevel && !levels.length && (
-                <button type="button" disabled={disabled} className={control} onClick={() => setDraft({ ...draft, level: undefined })}>
-                  改用标准推理
-                </button>
-              )}
-            </>
-          ) : null}
+        <div className="flex min-w-0 flex-auto flex-wrap items-center gap-1 sm:justify-end [&_select]:min-h-9 [&_select]:cursor-pointer [&_select]:border [&_select]:!border-[var(--control-border)] [&_select]:!bg-[var(--tint2)] [&_select]:!px-2 [&_select]:text-[var(--accent)] [&_select:disabled]:cursor-not-allowed [&_select:disabled]:text-[var(--muted)]">
+          {models.pool?.bound === true && runners.length > 0 && <ModelChoices compact composer={composer} disabled={disabled}/>}
           {models.pool?.bound === true && runners.length === 0 && <span className="min-w-0 truncate text-xs">暂无可用运行器，请联系管理员。</span>}
           {!bound && <span className="hidden min-w-0 truncate text-xs text-[var(--muted)] sm:inline" title="绑定个人密钥后可选模型">绑定个人密钥后可选模型</span>}
+          {composer.selected.length > 0 && !composer.staleSkills && !composer.incompatibleSkills && <StatusBadge tone="green" dot>已选 {composer.selected.length} 项技能</StatusBadge>}
           {children}
         </div>
         {sendAction}
       </div>
       {showFeedback && <ModelFeedback models={models} />}
       {runner && !model && options.length > 0 && (
-        <p role="status">原模型已不可用，请重新选择问数模型。</p>
+        <Notice tone="warning">原模型已不可用，请重新选择问数模型。</Notice>
       )}
       {runner && !model && !options.length && (
-        <p role="status" className="break-all">
+        <Notice tone="warning" className="break-all">
           {runner.display_name}{runner.mode === 'empty' ? ' 已清空选择' : ' 没有可用模型'}，无法发送。请在模型偏好中选择模型或恢复默认。
-        </p>
+        </Notice>
       )}
-      {blockedImage && <div role="alert">当前模型不支持图片，请移除图片或更换模型后再发送。
-        {runner && options.some(option => option.vision_supported) ? <button type="button" className={control}
-          onClick={() => setDraft({...draft, model: options.find(option => option.vision_supported)?.model_id, level: undefined})}>切换到支持图片的模型</button> :
+      {blockedImage && <Notice tone="danger">当前模型不支持图片，请移除图片或更换模型后再发送。
+        {runner && options.some(option => option.vision_supported) ? <Button size="sm"
+          onClick={() => setDraft({...draft, model: options.find(option => option.vision_supported)?.model_id, level: undefined})}>切换到支持图片的模型</Button> :
           <Link className="underline" state={{modelAgent:runner?.agent_id ?? ''}} to={buildWorkbenchPath({projectId,view:'settings'})}>选择支持图片的模型</Link>}
-      </div>}
+      </Notice>}
   </>;
 }
 
@@ -196,13 +206,13 @@ function DraftAttachments({disabled = false}: {disabled?: boolean}) {
   return <div className="mt-2 space-y-2">
       {current && attachments.items.map(file=><div key={file.attachment_id} className="flex flex-wrap items-center gap-2">
         <span className="break-all">{file.filename}</span>
-        <span>{file.size_bytes} B · 待发送</span>
-        <button type="button" className={control} disabled={disabled || attachments.unknown}
+        <StatusBadge tone="info">{file.size_bytes} B · 待发送</StatusBadge>
+        <Button variant="danger" size="sm" className="max-w-full whitespace-normal break-all" disabled={disabled || attachments.unknown}
           onClick={()=>void attachments.remove(current.session_id,file.attachment_id)}>
           {file.media_type==='image/png'?'移除图片':'移除 '+file.filename}
-        </button>
+        </Button>
       </div>)}
-      {attachments.error && <p role="alert">{attachments.error}</p>}
-      {current && attachments.unknown && <button type="button" className={control} onClick={()=>attachments.load(current.session_id)}>重新加载附件</button>}
+      {attachments.error && <Notice tone="danger">{attachments.error}</Notice>}
+      {current && attachments.unknown && <Button size="sm" onClick={()=>attachments.load(current.session_id)}>重新加载附件</Button>}
   </div>;
 }

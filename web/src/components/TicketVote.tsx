@@ -1,3 +1,6 @@
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { StatusBadge } from './ui/StatusBadge';
 import {ThumbsUp} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
@@ -26,10 +29,10 @@ function Vote({turn}:{turn:Turn}) {
     return ()=>requests.abort();
   },[]);
   const ticket=turn.ticket ?? receipt;
-  if(ticket) return <span role="status" className="wb-chip">已点赞 · {ticket.ticket_id} · {labels[ticket.status]}</span>;
+  if(ticket) return <StatusBadge role="status" tone={ticket.status==='removed'?'neutral':'green'} className="whitespace-normal">已点赞 · {ticket.ticket_id} · {labels[ticket.status]}</StatusBadge>;
   if(turn.is_evaluation || (turn.awaitingClarification && !turn.resolved_clarification?.trim()) || turn.gapId || !current || current.lifecycle!=='active') return null;
   return <>
-    <button type="button" className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] disabled:opacity-50" disabled={pending || saving} onClick={async()=>{
+    <Button variant="ghost" size="sm" leadingIcon={voteIcon} loading={saving} disabled={pending} onClick={async()=>{
       setSaving(true);
       setError('');
       const {signal}=guard.current.next();
@@ -46,7 +49,7 @@ function Vote({turn}:{turn:Turn}) {
         return setError('未能确认工单收录，请稍后重试。');
       }
       setReceipt(res.data);
-    }}>{voteIcon}{saving?'正在收录…':'点赞收录工单'}</button>
-    {error && <p role="alert" className="w-full text-xs text-[var(--danger)]">{error}{requestId && ' request_id: '+requestId}</p>}
+    }}>{saving?'正在收录…':'点赞收录工单'}</Button>
+    {error && <Notice tone="danger" className="w-full">{error}{requestId && ' request_id: '+requestId}</Notice>}
   </>;
 }

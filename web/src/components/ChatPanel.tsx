@@ -11,11 +11,17 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { canAccessView } from '../lib/rbac';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
-import { AskModelControls, SkillControls, useAskDraft } from './AskModelControls';
+import { AskModelControls, ModelChoices, SkillControls, useAskDraft } from './AskModelControls';
 import { useChatSessions } from './ChatSessions';
 import type { PersonalModels } from './usePersonalModels';
 
-const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
+import { ChatSessionDialog } from './ChatSessionDialog';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { Toolbar } from './ui/Toolbar';
+import { StatusBadge } from './ui/StatusBadge';
+import { SelectField, TextField } from './ui/FormControls';
 
 type ChatPanelProps = {
   project: ProjectItem;
@@ -26,7 +32,7 @@ type ChatPanelProps = {
 export function ChatPanel(props:ChatPanelProps) {
   const {shareId} = useChatSessions();
   if (shareId===null) return <PrivateChat {...props}/>;
-  if (!shareId) return <p role="alert">分享链接无效。</p>;
+  if (!shareId) return <Notice tone="danger">分享链接无效。</Notice>;
   return <SharedConversation id={shareId} project={props.project} models={props.models}/>;
 }
 
@@ -50,7 +56,6 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const [cliClarifySignal, setCliClarifySignal] = useState(0);
   const [cliPlansSignal, setCliPlansSignal] = useState(0);
   const location = useLocation();
-  const [name, setName] = useState('');
   const lastId = useRef(current?.session_id);
   useEffect(() => {
     if (location.state?.focusSkill) setSettingsOpen(true);
@@ -78,10 +83,10 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const disabled = readOnly || pending || runs.busy || !canConfigure;
   const canSave = bound && canConfigure && ready && !pending && !readOnly && !runs.busy && !chat.writeCheck;
   const writeFeedback = <>
-    {error && <p role="alert">{error}</p>}
-    {chat.writeCheck && <button type="button" className={control} onClick={chat.verifyWrite}>
+    {error && <Notice tone="danger">{error}</Notice>}
+    {chat.writeCheck && <Button onClick={chat.verifyWrite}>
       {chat.writeCheck.verified ? '已核实，允许重新提交' : '重新回读会话'}
-    </button>}
+    </Button>}
   </>;
 
   const question = draft.text.trim();
@@ -90,7 +95,8 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     previous.content===question && previous.agent_runner===runner?.agent_id && previous.model_id===model?.model_id &&
     previous.thinking_level===level && previous.dialect===(warehouse?dialect:undefined) &&
     JSON.stringify(previous.attachments ?? [])===JSON.stringify(attachments.items.map(file=>file.attachment_id));
-  const tooLong = Array.from(question).length>512;
+  const length = Array.from(question).length;
+  const tooLong = length>512;
   const canSend = canSave && !!question && !tooLong && !composer.staleSkills && !attachments.unknown;
   async function save(send=false,file?:File) {
     if (send && !canSend) return;
@@ -138,58 +144,38 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const isWelcome = !readOnly && (!current || (!runs.turns.length && !runs.busy && !current.shared_summary));
 
   return <div className="ask-layout">
-    <section data-testid="ask-credential-readiness" className="ask-canvas min-w-0 text-[13px] [overflow-wrap:anywhere]">
+    <section data-testid="ask-credential-readiness" className="ask-canvas mx-auto w-full min-w-0 max-w-4xl text-sm [overflow-wrap:anywhere]">
     <h2 ref={title} tabIndex={-1} className="sr-only">{current?.title ?? '新会话'}</h2>
-    <div className="ask-thread space-y-4">
-    {current && <div className="ask-session flex items-center gap-3 text-xs text-[var(--sub)]">
-      <p className="flex-1 truncate">
-        {[savedRunner?.display_name, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
-      </p>
-      {project.status === 'active' && <>
-        <button className={control} disabled={pending || runs.busy || readOnly} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
-        <button className={control} disabled={pending || runs.busy || !!chat.writeCheck} onClick={()=>{
+    <div className="ask-thread space-y-6">
+    {current && <Toolbar className="border-b border-[var(--line)] pb-2 text-sm text-[var(--muted)]"
+      actions={project.status==='active' && <>
+        <Button size="sm" variant="ghost" disabled={pending || runs.busy || readOnly} onClick={()=>setDialog('rename')}>改名</Button>
+        <Button size="sm" variant="ghost" disabled={pending || runs.busy || !!chat.writeCheck} onClick={()=>{
           setNotice('');
           void chat.change({lifecycle:readOnly?'active':'archived'});
-        }}>{readOnly?'恢复会话':'归档'}</button>
-        <button className={control+' text-red-700 dark:text-red-300'} disabled={pending || runs.busy} onClick={()=>setDialog('delete')}>删除</button>
-        <AccessibleModal open={dialog!==null} title={dialog==='rename'?'会话改名':'永久删除会话？'}
-          onClose={()=>{if (!pending) setDialog(null);}}>
-          <form className="space-y-4" onSubmit={async event=>{
-            event.preventDefault();
-            if (pending) return;
-            const success = dialog==='rename' ? await chat.change({title:name.trim()}) : await chat.remove();
-            if (success) setDialog(null);
-          }}>
-            {dialog==='rename' ?
-              <input className={control+' w-full'} value={name} maxLength={128} aria-label="新名称"
-                onChange={event=>setName(event.target.value)}/> :
-              <p className="break-all">将永久删除“{current.title}”及其未发送草稿，已分享的链接也将失效。此操作无法撤销。</p>}
-            {writeFeedback}
-            <div className="flex flex-wrap justify-end gap-2">
-              <button type="button" disabled={pending} className={control} onClick={()=>setDialog(null)}>取消</button>
-              <button className={control} disabled={pending || !!chat.writeCheck || (dialog==='rename' && !name.trim())}>
-                {dialog==='rename'?'保存名称':'确认永久删除'}
-              </button>
-            </div>
-          </form>
-        </AccessibleModal>
-      </>}
-    </div>}
-    {readOnly && <p>已归档，只能查看历史配置。</p>}
+        }}>{readOnly?'恢复会话':'归档'}</Button>
+        <Button size="sm" variant="danger" disabled={pending || runs.busy} onClick={()=>setDialog('delete')}>删除</Button>
+        {dialog && <ChatSessionDialog action={dialog} title={current.title} pending={pending} blocked={!!chat.writeCheck}
+          close={()=>setDialog(null)} feedback={writeFeedback}
+          submit={async name=>!!(dialog==='rename' ? await chat.change({title:name}) : await chat.remove())}/>}
+      </>}>
+      <p className="min-w-0 truncate">{[savedRunner?.display_name, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}</p>
+    </Toolbar>}
+    {readOnly && <Notice>已归档，只能查看历史配置。</Notice>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
     <ChatTranscript key={current?.session_id} receipts={receipts} showEvidence={showEvidence} archived={project.status!=='active'} turns={runs.turns} live={runs.live} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
-    {current && runs.active && <button type="button" className={control}
-      disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>
+    {current && runs.active && <Button loading={runs.stopping}
+      disabled={chat.pending} onClick={()=>void runs.stop(current.session_id)}>
       {runs.stopping?'正在停止…':'停止生成'}
-    </button>}
-    {runs.problem && <p role="alert">{runs.problem}</p>}
-    {receipts.error && <p className="text-xs text-[var(--muted)]">{receipts.error} <button type="button" className="underline" onClick={receipts.refresh}>重试加载回执</button></p>}
+    </Button>}
+    {runs.problem && <Notice tone="danger">{runs.problem}</Notice>}
+    {receipts.error && <Notice tone="warning" action={<Button size="sm" onClick={receipts.refresh}>重试加载回执</Button>}>{receipts.error}</Notice>}
     {draft.source && <div ref={threadEnd}/>}
     </div>
     <div className={isWelcome ? 'ask-home' : 'ask-dock'}>
       {isWelcome && <Welcome project={project} />}
-      <div className="wb-composer min-w-0 bg-[var(--sheet)] p-4" onChange={()=>setNotice('')}>
+      <div className="wb-composer min-w-0 space-y-2 border-[var(--control-border)] bg-[var(--sheet)] p-3 focus-within:ring-2 focus-within:ring-[var(--focus-ring)] sm:p-4" onChange={()=>setNotice('')}>
         {draft.source && <p className="mb-2 w-fit rounded-lg bg-[var(--tint)] px-2 py-1 text-xs text-[var(--accent)]">
           来自第 {draft.source.round} 轮 · 原 {draft.source.release ?? '版本未知'}
         </p>}
@@ -197,22 +183,22 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
           upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} disabled={disabled} settingsOpen={settingsOpen}
           onOpenSettings={()=>setSettingsOpen(true)} settingsIndicator={composer.selected.length > 0 || composer.staleSkills || composer.incompatibleSkills || !!retrySkills}
           sendAction={
-            <button type="button" disabled={!canSend} aria-label={sendLabel} title={sendLabel} onClick={()=>void save(true)}
-              className="flex size-9 shrink-0 items-center justify-center rounded-full bg-[var(--primary)] text-[0px] text-white transition-colors enabled:hover:bg-[var(--primary-hover)]">
-              <ArrowUp size={19} aria-hidden="true"/>{sendLabel}
-            </button>
+            <Button variant="primary" size="lg" disabled={!canSend} aria-label={sendLabel} title={sendLabel} onClick={()=>void save(true)}
+              className="ml-auto max-w-full shrink-0 whitespace-normal rounded-full" leadingIcon={<ArrowUp size={18} aria-hidden/>}>
+              {sendLabel}
+            </Button>
           }>
           {warehouse && <select disabled={disabled} aria-label="问数方言" value={dialect}
             onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
             <option>Doris</option><option>Presto</option>
           </select>}
         </AskModelControls>
-        {tooLong && <p role="alert">问题最多 512 个字符。</p>}
+        {tooLong ? <Notice tone="danger">问题最多 512 个字符。</Notice> : length>=450 && <p className="text-right tabular-nums text-[var(--muted)]">{length} / 512</p>}
       </div>
-      {!readOnly && (!canConfigure ? <p>请联系管理员开通个人工作空间权限。</p> : !bound &&
-        <p role="status" className="ask-credential-notice">尚未绑定个人模型密钥，暂无法发送问题。
+      {!readOnly && (!canConfigure ? <Notice tone="warning" className="mt-2">请联系管理员开通个人工作空间权限。</Notice> : !bound &&
+        <Notice tone="warning" className="mt-2">尚未绑定个人模型密钥，暂无法发送问题。
           <Link className="ml-2 underline" state={{section:'credentials'}} to={settings}>前往绑定个人凭据</Link>
-        </p>)}
+        </Notice>)}
       {isWelcome && <PromptExamples project={project} disabled={disabled} onPrompt={text=>{
         setNotice('');
         setDraft({...draft,text});
@@ -220,61 +206,72 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       }}/>}
       {chat.pending && <p role="status">正在处理会话…</p>}
       {attachments.busy && <p role="status">正在处理附件…</p>}
-      {!dialog && writeFeedback}
-      {!error && notice && <p role="status">{notice}</p>}
-      {settingsOpen && <AccessibleModal open={settingsOpen} title="问数设置" onClose={()=>setSettingsOpen(false)}>
-        <div className="space-y-4" onChange={()=>setNotice('')}>
-          {!current && <label className="block">会话名称
-            <input className={control+' mt-1 w-full'} disabled={readOnly || pending || runs.busy}
-              aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
-              value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})}/>
-          </label>}
+      {!dialog && !settingsOpen && writeFeedback}
+      {!settingsOpen && !error && notice && <Notice tone="success">{notice}</Notice>}
+      {settingsOpen && <AccessibleModal open title="问数设置" maxWidthClass="max-w-2xl" onClose={()=>setSettingsOpen(false)}
+        footer={<>
+          <Button variant="ghost" onClick={()=>setSettingsOpen(false)}>返回问数</Button>
+          <Button variant="primary" data-testid="btn-ask-send" disabled={!canSave} onClick={()=>void save()}>
+            {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
+          </Button>
+        </>}>
+        <div className="space-y-5" onChange={()=>setNotice('')}>
+          {!current && <TextField id="ask-title" label="会话名称" size="large" disabled={readOnly || pending || runs.busy}
+            placeholder="会话名称（选填）" maxLength={128} value={draft.title ?? ''} onValue={title=>setDraft({...draft,title})}/>}
+          <Panel variant="subtle" title="会话模型" badge={<StatusBadge tone={bound?'green':'amber'} dot>{bound?'模型密钥已绑定':'待绑定模型密钥'}</StatusBadge>}>
+            {models.pool?.bound && composer.runners.length>0 && <div className="grid gap-3 sm:grid-cols-3">
+              <ModelChoices composer={composer} disabled={disabled}/>
+            </div>}
+            {canConfigure && <div className="mt-3 flex flex-wrap gap-4 text-[var(--accent)] underline">
+              <Link to={settings}>个人设置</Link>
+              <Link to={settings} state={{modelAgent:runner?.agent_id ?? ''}}>模型偏好</Link>
+            </div>}
+          </Panel>
           <fieldset disabled={disabled} className="min-w-0 space-y-3">
             {canConfigure && <SkillControls composer={composer} projectId={projectId}/>}
+            {warehouse && <SelectField id="ask-dialect" label="取数方言" size="medium" value={dialect}
+              onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
+              <option>Doris</option><option>Presto</option>
+            </SelectField>}
             {warehouse && <details>
               <summary className="cursor-pointer">另起独立物理核查</summary>
               <p className="my-2 font-medium">仅核对物理数据，未核验业务口径</p>
               <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列。</p>
-              <button type="button" className={control} disabled={!!question || !!retrySkills}
-                onClick={()=>{setDraft({...draft,text:'独立物理核查 '}); setSettingsOpen(false); requestAnimationFrame(()=>inputRef.current?.focus());}}>填写物理表列</button>
+              <Button disabled={!!question || !!retrySkills}
+                onClick={()=>{setDraft({...draft,text:'独立物理核查 '}); setSettingsOpen(false); requestAnimationFrame(()=>inputRef.current?.focus());}}>填写物理表列</Button>
             </details>}
-            {current && !!retrySkills && <button type="button" className={control} onClick={()=>{
+            {current && !!retrySkills && <Button onClick={()=>{
               runs.forget(current.session_id);
               setDraft({...draft,skills:[]});
-            }}>放弃重试</button>}
-            <button type="button" data-testid="btn-ask-send" disabled={!canSave} onClick={()=>void save()} className={control}>
-              {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
-            </button>
+            }}>放弃重试</Button>}
           </fieldset>
-          {canConfigure && <div className="flex flex-wrap gap-x-4 gap-y-1">
-            <Link to={settings}>个人设置</Link>
-            <Link to={settings} state={{modelAgent:runner?.agent_id ?? ''}}>模型偏好</Link>
-          </div>}
-          {warehouse && <div className="flex flex-wrap gap-x-4 gap-y-1">
-            <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>
-            <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
-          </div>}
-          {project.status==='active' && <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className={control} onClick={()=>{setSettingsOpen(false); setCliClarifySignal(n=>n+1);}}>处理 CLI 澄清</button>
-            {warehouse && <button type="button" className={control} onClick={()=>{setSettingsOpen(false); setCliPlansSignal(n=>n+1);}}>确认 CLI 取数</button>}
+          {warehouse && <Toolbar>
+            <Button size="sm" data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</Button>
+            <Button size="sm" data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</Button>
+          </Toolbar>}
+          {writeFeedback}
+          {!error && notice && <Notice tone="success">{notice}</Notice>}
+          {project.status==='active' && <Toolbar className="border-t border-[var(--line)] pt-4">
+            <Button size="sm" onClick={()=>{setSettingsOpen(false); setCliClarifySignal(n=>n+1);}}>处理 CLI 澄清</Button>
+            {warehouse && <Button size="sm" onClick={()=>{setSettingsOpen(false); setCliPlansSignal(n=>n+1);}}>确认 CLI 取数</Button>}
             {warehouse && <span className="text-xs text-[var(--muted)]">CLI / MCP 协作 · 确认后请返回原 MCP 会话执行</span>}
-          </div>}
-          <p className="text-xs text-[var(--muted)]">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
+          </Toolbar>}
+          <p className="text-sm text-[var(--muted)]">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
         </div>
       </AccessibleModal>}
       {project.status==='active' && <>
         <CliClarifications key={projectId} projectId={projectId} openSignal={cliClarifySignal} hideTrigger onClosed={()=>requestAnimationFrame(()=>settingsBtnRef.current?.focus())}/>
         {warehouse && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound} openSignal={cliPlansSignal} hideTrigger/>}
       </>}
-      {!settingsOpen && (composer.staleSkills || composer.incompatibleSkills || composer.skillError) && <div className="ask-skill-alert space-y-1" role="status">
+      {!settingsOpen && (composer.staleSkills || composer.incompatibleSkills || composer.skillError) && <Notice className="mt-2" tone="warning">
         {composer.skillError && <p>无法载入个人技能。</p>}
-        {composer.staleSkills && <p role="alert">原选技能已变更或不可用，请打开问数设置处理。 <button className={control} onClick={()=>setDraft({...draft,skills:[]})}>清空技能选择</button></p>}
+        {composer.staleSkills && <p role="alert">原选技能已变更或不可用，请打开问数设置处理。 <Button size="sm" onClick={()=>setDraft({...draft,skills:[]})}>清空技能选择</Button></p>}
         {composer.incompatibleSkills && <p role="alert">本轮技能需要完整的 UTF-8 文本，合计不超过 256 KiB，请打开问数设置处理。</p>}
-      </div>}
-      {!settingsOpen && current && !!retrySkills && <button type="button" className={control+' mt-2'} onClick={()=>{
+      </Notice>}
+      {!settingsOpen && current && !!retrySkills && <Button className="mt-2" onClick={()=>{
         runs.forget(current.session_id);
         setDraft({...draft,skills:[]});
-      }}>放弃重试</button>}
+      }}>放弃重试</Button>}
 
     </div>
   </section>
@@ -302,8 +299,8 @@ function Welcome({ project }: { project: ProjectItem }) {
       {[55,72,155,260,276].map((x,i) => <path key={x} transform={`translate(${x} 89) scale(${i % 2 ? 1 : .7})`}
         d="M-2 0Q2-14 0-28Q5-12 2 0ZM0-27Q-10-35-16-23Q-8-28 0-27Q-11-25-9-15Q-5-23 0-27Q8-22 10-16Q12-25 0-27Q7-31 16-25Q9-37 0-27Q0-40 10-40Q0-42 0-27Q-5-40-12-36Q-4-33 0-27" />)}
     </svg>
-    <h1 className="text-[clamp(24px,5vw,32px)] font-semibold tracking-tight">今天想了解什么？</h1>
-    <p className="mt-2 line-clamp-2 text-[14px] text-[var(--muted)]" title={project.name}>向<span className="inline-block max-w-[45%] truncate align-bottom">{project.name}</span>提问，{project.type === 'warehouse' ? '查数据、看口径，或了解一张表。' : '查找政策和业务知识，了解答案的依据。'}</p>
+    <h1 className="text-2xl font-bold leading-tight tracking-tight sm:text-3xl">今天想了解什么？</h1>
+    <p className="mt-2 text-base leading-7 text-[var(--sub)]" title={project.name}>向<span className="mx-1 font-semibold text-[var(--accent)]">{project.name}</span>提问，{project.type === 'warehouse' ? '查数据、看口径，或了解一张表。' : '查找政策和业务知识，了解答案的依据。'}</p>
   </div>;
 }
 
@@ -315,9 +312,9 @@ function PromptExamples({ project, disabled, onPrompt }: { project: ProjectItem;
   ] as const;
   return <div className="mt-5 grid gap-3 text-left sm:grid-cols-3">
     {cards.map(([label,prompt,Icon])=><button type="button" aria-label={label} key={label} disabled={disabled}
-      className="ask-example" onClick={()=>onPrompt(prompt)}>
-      <span className="flex items-center gap-2 font-medium text-[var(--accent)]"><Icon size={17}/>{label}</span>
-      <span className="mt-2 block text-[13px] leading-6 text-[var(--sub)]">{prompt}</span>
+      className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left transition duration-150 enabled:hover:border-[var(--accent)] enabled:hover:bg-[var(--tint2)] motion-safe:enabled:hover:-translate-y-0.5" onClick={()=>onPrompt(prompt)}>
+      <span className="flex items-center gap-2 text-base font-semibold text-[var(--accent)]"><Icon size={18}/>{label}</span>
+      <span className="mt-2 block text-sm leading-6 text-[var(--sub)]">{prompt}</span>
     </button>)}
   </div>;
 }
