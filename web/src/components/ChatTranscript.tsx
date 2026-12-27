@@ -3,7 +3,9 @@ import {EvidenceLocation} from './EvidenceLocation';
 import {QueryCard} from './QueryCard';
 import {ClarificationCard} from './ClarificationCard';
 import {TicketVote} from './TicketVote';
-import {ChatCorrection} from './ChatCorrection';
+import {ChatCorrection, useChatCorrection} from './ChatCorrection';
+import {ChatCorrectionReceipts, type useCorrectionReceipts} from './ChatCorrectionReceipts';
+import type {PersonalCorrection} from '../lib/evolutionChatApi';
 import {ShareMessage} from './ChatShares';
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { TextFeed } from './useChatRuns';
@@ -19,8 +21,10 @@ const failures = new Map([
 ]);
 
 type QueryAccess={live?:TextFeed; showEvidence:(id:string,trigger:HTMLButtonElement)=>void; warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
-export function ChatTranscript({turns,live,...access}: {turns: Turn[]} & QueryAccess) {
-  return turns.map(turn=><ChatTurn key={turn.run_id} turn={turn} live={live?.latest.run_id===turn.run_id?live:undefined} {...access} />);
+export function ChatTranscript({turns,live,receipts,...access}: {turns: Turn[];receipts:ReturnType<typeof useCorrectionReceipts>} & QueryAccess) {
+  return turns.map((turn,index)=><ChatTurn key={turn.run_id} turn={turn} round={index+1}
+    rows={receipts.byMessage.get(turn.message_id)} refresh={receipts.refresh}
+    live={live?.latest.run_id===turn.run_id?live:undefined} {...access} />);
 }
 
 function StreamingText({feed}:{feed:TextFeed}) {
@@ -33,7 +37,8 @@ function StreamingText({feed}:{feed:TextFeed}) {
   return answer;
 }
 
-const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archived,showEvidence}: {turn:Turn} & QueryAccess) {
+const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archived,showEvidence,round,rows,refresh}:
+  {turn:Turn;round:number;rows?:PersonalCorrection[];refresh:()=>void} & QueryAccess) {
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-[16px_16px_3px_16px] bg-[var(--tint)] px-4 py-2.5 text-[15px]">{turn.content}</p>
     {(turn.clarification || isPaused(turn)) && <ClarificationCard turn={turn}/>}
@@ -72,20 +77,25 @@ const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archiv
           <BookOpen size={14} aria-hidden="true"/>查看引用（{turn.citations.length}）
         </button>
         {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
-        {turn.status==='completed' && !archived && <ChatCorrection turn={turn}/>}
+        {turn.status==='completed' && !readOnly && <ChatCorrection turn={turn} refresh={refresh}/>}
         {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.sql?.original?.request_type!=='physical_check' && !turn.content.trim().startsWith('独立物理核查') && <ShareMessage messageId={turn.message_id}/>}
       </div>
     )}
+    {rows && turn.status==='completed' && <ChatCorrectionReceipts rows={rows} turn={turn} round={round} readOnly={readOnly}/>}
   </article>;
 });
 
-export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
+export function EvidenceDrawer({turn,close,refresh}:{turn:Turn;close:()=>void;refresh?:()=>void}) {
+  const correction = useChatCorrection(turn,refresh);
   const [overlay,setOverlay] = useState(()=>window.innerWidth<=1120);
   useEffect(()=>{
+    // Keep the lower modal mounted while the correction owns keyboard focus.
+    if (correction.open) return;
     const resize = ()=>setOverlay(window.innerWidth<=1120);
+    resize();
     window.addEventListener('resize',resize);
     return ()=>window.removeEventListener('resize',resize);
-  },[]);
+  },[correction.open]);
   const heading = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(()=>{
     if (!overlay) heading.current?.focus({preventScroll:true});
@@ -104,7 +114,7 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
       <p className="font-medium">{turn.content}</p>
       <p className="mt-2"><span className={turn.release ? 'wb-chip' : 'wb-chip wb-chip-gray'}>发布版本 {turn.release ?? '不可用'}</span></p>
       {(!turn.citations.length || turn.hiddenCitations) && <p className="mt-3">部分或全部历史依据不可用，可能已撤回、被隔离或不属于本轮发布。仅显示当前获准的引用。</p>}
-      {turn.citations.map((citation,i)=><section key={i} className="mt-4 border-t border-[var(--line)] pt-4">
+      {turn.citations.map(citation=><section key={citation.id} className="mt-4 border-t border-[var(--line)] pt-4">
         {citation.display_name && <h3 className="font-semibold">{citation.display_name}</h3>}
         <p className="text-[var(--accent)]">{citation.zone} 区 · <code>{citation.ref}</code></p>
         {typeof citation.doc_id==='string' && <p>文档 {citation.doc_id}</p>}
@@ -112,6 +122,7 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
         {citation.zone==='C' ? <EvidenceLocation item={citation}/> :
           citation.anchor && <p className="text-[var(--muted)]">{citation.anchor}</p>}
         <blockquote className="my-3 whitespace-pre-wrap border-l-[3px] border-[var(--accent)] pl-3 leading-[1.9] text-[var(--sub)]">{citation.excerpt}</blockquote>
+        {citation.zone==='C' && correction.trigger(citation.ref)}
         {typeof citation.detail==='string' && citation.detail.trim() && <details className="mt-2">
           <summary tabIndex={0} className="cursor-pointer text-[var(--accent)]">
             {citation.zone==='A'?'查看原文详情':citation.source_path?.endsWith('.md')?'查看专题详情':'查看实体详情'}
@@ -120,12 +131,13 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
         </details>}
       </section>)}
     </div>;
-  if (overlay) return <AccessibleModal open title="本轮引用" onClose={close} maxWidthClass="ask-evidence-overlay">{content}</AccessibleModal>;
-  return <aside aria-label="本轮引用" className="ask-evidence">
+  const drawer = overlay ? <AccessibleModal open title="本轮引用" onClose={close} maxWidthClass="ask-evidence-overlay">{content}</AccessibleModal>
+    : <aside aria-label="本轮引用" className="ask-evidence">
     <div className="sticky top-0 flex h-[63px] items-center justify-between border-b border-[var(--line)] bg-[var(--paper)] px-5">
       <h2 ref={heading} tabIndex={-1} className="font-semibold focus:outline-none [&:focus-visible]:outline-none">本轮引用</h2>
       <button type="button" className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)]" onClick={close}>关闭依据</button>
     </div>
     <div className="p-5">{content}</div>
   </aside>;
+  return <>{drawer}{correction.dialog}</>;
 }

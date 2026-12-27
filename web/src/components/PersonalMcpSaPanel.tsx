@@ -19,6 +19,7 @@ import {
   type ServiceAccountItem,
   type ServiceAccountListData,
 } from '../lib/workspaceApi';
+import { CliContributionsPanel } from './CliContributionsPanel';
 import { AccessibleModal } from './AccessibleModal';
 import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
@@ -774,6 +775,8 @@ function ServiceAccounts({
       </section>}
 
       {accounts}
+      {session?.user.status==='active' && (session.user.permissions.includes('personal:workspace') || session.user.permissions.includes('admin:platform')) &&
+        <CliContributionsPanel session={session} projectId={projectId} onUnauthorized={onUnauthorized}/>}
       <AccessibleModal open={!!verifyTarget} title="验证服务账号" onClose={closeVerify}>
         {verifyTarget && <form className="space-y-3 text-sm" onSubmit={e => { e.preventDefault(); void verify(verifyTarget, token); }}>
           <p>{verifyTarget.client_id} · {accountProjectName(verifyTarget)} · {verifyTarget.scope_label}</p>

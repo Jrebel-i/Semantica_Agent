@@ -6,6 +6,7 @@ import {useAttachments} from './useAttachments';
 import {useChatRuns} from './useChatRuns';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
+import type { Turn } from '../lib/chatRun';
 import { chatShareId } from '../lib/routes';
 import { apiRequest, RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
 
@@ -38,6 +39,10 @@ type WriteCheck = {
 };
 
 type EvidenceState = {runId:string; trigger:HTMLButtonElement|null};
+
+export function isPhysicalCheckTurn(turn: Turn) {
+  return turn.sql?.original?.request_type === 'physical_check' || turn.content.trim().startsWith('独立物理核查');
+}
 
 function useSessions({projectId, projectName, writable, scope, listEnabled, activeEnabled, onUnauthorized, shareId}: Props) {
   const location = useLocation();
@@ -100,7 +105,7 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
   const draft: Draft = drafts[id] ?? { text: '', agent: current?.agent_runner, model: current?.model_id,
     level: current?.thinking_level ?? undefined, dialect: current?.dialect ?? undefined };
   function setDraft(value: Draft, sessionId=id) {
-    setDrafts(prev => ({ ...prev, [sessionId]: value }));
+    setDrafts(prev => ({ ...prev, [sessionId]: value.text ? value : {...value,source:undefined} }));
   }
 
   useLayoutEffect(() => {
@@ -288,7 +293,27 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
     setPending(false);
   }
 
-  async function request(method: 'POST'|'GET'|'PATCH'|'DELETE', sessionId: string, body?: Create | Change) {
+  function askAgain(turn:Turn, round:number, separate:boolean) {
+    if (!current || !projectId || pending || runs.busy || attachments.busy || writeCheck || !writable) return;
+    if (isPhysicalCheckTurn(turn)) return;
+    const source = {round,release:turn.release};
+    if (separate) {
+      const {agent_runner,model_id,thinking_level,dialect} = current;
+      void request('POST','',{project_id:projectId,title:'新会话',agent_runner,model_id,thinking_level,dialect},
+        {text:turn.content,source});
+      return;
+    }
+    if (attachments.unknown) return;
+    if (draft.text.trim() && !window.confirm('已有未发送的草稿。确认用原问题替换草稿吗？取消可保留草稿。')) return;
+    const excludedFiles = Array.from(new Set([
+      ...draft.excludedFiles ?? [], ...attachments.items.map(file=>file.attachment_id),
+    ]));
+    runs.forget(id);
+    attachments.clear();
+    setDraft({...draft,text:turn.content,skills:[],source,excludedFiles});
+  }
+
+  async function request(method: 'POST'|'GET'|'PATCH'|'DELETE', sessionId: string, body?: Create | Change, prefill?: Draft) {
     if (!projectId || !wasActive.current || deleted.current.has(sessionId) || (rowTarget===sessionId && method!=='GET') || runningWrite.current || (method !== 'GET' && writeCheck)) return false;
     reading.current = method==='GET'?sessionId:null;
     if (method !== 'GET') runningWrite.current = { method, sessionId, requestId: null, verified: false };
@@ -332,7 +357,7 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
       setDrafts(prev=>{
         const savedDraft = prev[row.session_id];
         if (savedDraft?.text.trim()!==acknowledged.content) return prev;
-        return {...prev,[row.session_id]:{...savedDraft,text:''}};
+        return {...prev,[row.session_id]:{...savedDraft,text:'',source:undefined}};
       });
     }
     savedConfigs.current[row.session_id] = {
@@ -343,10 +368,10 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
     if (method === 'POST' || (body && 'configuration' in body)) {
       setDrafts(prev => {
         const next = { ...prev };
-        const { text, skills } = prev[id] ?? draft;
-        if (method === 'POST') delete next[''];
+        const { text, skills, source, excludedFiles } = prefill ?? prev[id] ?? draft;
+        if (method === 'POST' && !prefill) delete next[''];
         next[row.session_id] = {
-          text, skills, agent: row.agent_runner, model: row.model_id,
+          text, skills, source, excludedFiles, agent: row.agent_runner, model: row.model_id,
           level: row.thinking_level ?? undefined, dialect: row.dialect ?? undefined,
         };
         return next;
@@ -426,10 +451,13 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
     setCurrent(prev=>prev?.session_id===sessionId && prev.project_id===projectId ? {...prev,shares} : prev);
   }
 
-  return { projectName,writable, rowError,rowPending,rowTarget,syncShares,unverifiedShares,
+  // Reopening a session reloads staged server files. Keep excludedFiles independent of draft.source.
+  const excluded = draft.excludedFiles;
+  const visibleFiles = excluded?.length ? attachments.items.filter(file=>!excluded.includes(file.attachment_id)) : attachments.items;
+  return { projectName,writable, askAgain, rowError,rowPending,rowTarget,syncShares,unverifiedShares,
     changeFor:(sessionId:string,body:Change)=>mutateFor(sessionId,body),
     removeFor:(sessionId:string)=>mutateFor(sessionId),
-    shareId, remember, attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
+    shareId, remember, attachments:{...attachments,items:visibleFiles}, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
     evidence, setEvidence, closeEvidence,
     retry: () => {setRowError('');setRevision(n => n+1);}, writeCheck,
     verifyWrite: () => {
@@ -445,6 +473,8 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
 }
 
 interface Draft {
+  source?: {round:number;release?:string};
+  excludedFiles?: string[];
   text: string;
   skills?: {skill_id:string;version:number}[];
   title?: string;
