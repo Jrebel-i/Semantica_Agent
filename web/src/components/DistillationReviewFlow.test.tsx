@@ -27,6 +27,7 @@ describe('DistillationReviewFlow', () => {
         yaml_content:'name: original',content_sha256:'abc',structured_doc:{},diff_text:'定义'}]};
     const writes:string[]=[];
     vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+      if(url.includes('/inbox')) return jsonResponse({},404);
       if(init.method!=='GET') writes.push(url);
       return okResponse('r', url.includes('items?')?{items:[detail],total:1}:detail, 'ok');
     });
@@ -69,8 +70,9 @@ describe('DistillationReviewFlow', () => {
     const user = userEvent.setup();
     const queries: Array<[string | null, string | null]> = [];
     vi.stubGlobal('fetch', async (url: string) => {
+      if(url.includes('/inbox')) return jsonResponse({},404);
       const sp = new URL(url, location.origin).searchParams;
-      queries.push([sp.get('status'), sp.get('page')]);
+      if(url.includes('/items?')) queries.push([sp.get('status'), sp.get('page')]);
       return okResponse('r', {items:[],total:40}, 'ok');
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
@@ -97,9 +99,10 @@ describe('DistillationReviewFlow', () => {
     const detail = {proposal_id:'flow',project_id:'proj_dw',source:'manual',status:'pending_review',current_revision:1,title:'结算专题',summary:'核对流程',
       manifest_sha256:'abc',evidence_sha256:'def',base_commits:{[path]:null},file_count:1,file_paths:[path],affected_metrics:[],unresolved_ambiguities_count:0,
       evidence_refs:[],field_pairs:[],ambiguous_candidates:[],clarifications:{},revisions:[],decisions:[],impact_summary:{topic_evidence:[row]},
-      files:[{file_path:path,operation:'create',layer:'knowledge',yaml_content:'# 结算\n\n核对付款。',structured_doc:{ref},diff_text:'+核对付款。'}]};
+      files:[{file_path:path,content_sha256:'topic-sha',operation:'create',layer:'knowledge',yaml_content:'# 结算\n\n核对付款。',structured_doc:{ref},diff_text:'+核对付款。'}]};
     let approval: unknown;
     vi.stubGlobal('fetch', async (url:string,init:RequestInit) => {
+      if(url.includes('/inbox')) return jsonResponse({},404);
       const ok = (data:unknown)=>okResponse('topic', data);
       if (url.endsWith('/revisions/1/topic-sources')) return ok([{...row,source_evidence_refs:[{excerpt:'原文仅审校可见'}]}]);
       if (url.endsWith('/decide')) approval=JSON.parse(String(init.body));
@@ -112,8 +115,19 @@ describe('DistillationReviewFlow', () => {
     expect(screen.queryByText('原文仅审校可见')).toBeNull();
     await user.click(screen.getByText('按当前权限对照原文'));
     expect(await screen.findByText('原文仅审校可见')).toBeVisible();
-    await user.click(screen.getByLabelText(/确认可向项目知识读者披露/));
+    const disclose=screen.getByLabelText(/确认可向项目知识读者披露/);
+    await user.click(disclose);
     await user.click(screen.getByTestId('btn-distill-approve'));
+    await user.click(screen.getByLabelText('已核对 '+path));
+    await user.click(screen.getByText('加入批量预览'));
+    expect(screen.getByText('批量批准')).toBeEnabled();
+    await user.click(disclose);
+    expect(screen.queryByText('批量批准')).toBeNull();
+    expect(approval).toBeUndefined();
+    await user.click(disclose);
+    await user.click(screen.getByTestId('btn-distill-approve'));
+    await user.click(screen.getByLabelText('已核对 '+path));
+    await user.click(screen.getByText('仅批准，等待提交'));
     expect(approval).toMatchObject({action:'approve',disclosure:'confirmed',expected_revision:1});
   });
 
@@ -135,6 +149,7 @@ describe('DistillationReviewFlow', () => {
         title: 'B区字段对齐审查',
         summary: 'orders.amt 变更对齐',
         linked_draft_id: null,
+        evidence_sha256: 'evidence',
         manifest_sha256: `manifest_rev_${currentRevision}_${'a'.repeat(48)}`,
         base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
         file_count: 1,
@@ -308,6 +323,8 @@ describe('DistillationReviewFlow', () => {
 
       // Approve now succeeds without Git writes
       await user.click(screen.getByTestId('btn-distill-approve'));
+      await user.click(screen.getByLabelText(/^已核对 ontology/));
+      await user.click(screen.getByText('仅批准，等待提交'));
       await waitFor(() => {
         expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
       });
@@ -353,6 +370,7 @@ describe('DistillationReviewFlow', () => {
       title: '延迟审批提案',
       summary: '验证提交期间禁止返回列表',
       current_revision: 1,
+      evidence_sha256: 'evidence',
       manifest_sha256: 'a'.repeat(64),
       base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
       file_count: 1,
@@ -367,6 +385,7 @@ describe('DistillationReviewFlow', () => {
         file_path: 'ontology/align.ontology.yaml',
         layer: 'ontology',
         operation: 'update',
+        content_sha256: 'file-sha',
         yaml_content: 'name: original',
         structured_doc: ontology('订单金额'),
       }],
@@ -387,6 +406,7 @@ describe('DistillationReviewFlow', () => {
     let status = 'pending_review';
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if(url.includes('/inbox')) return jsonResponse({},404);
       if (url.includes('/items/prop_delay/decide') && init?.method === 'POST') return pendingApprove;
       if (url.includes('/items/prop_delay')) {
         return okResponse('r', { ...baseDetail, status }, 'ok');
@@ -399,6 +419,8 @@ describe('DistillationReviewFlow', () => {
     const backBtn = await screen.findByTestId('btn-mobile-back-to-list');
     expect(backBtn).toBeEnabled();
     await user.click(await screen.findByTestId('btn-distill-approve'));
+    await user.click(screen.getByLabelText(/^已核对 ontology/));
+    await user.click(screen.getByText('仅批准，等待提交'));
     expect(backBtn).toBeDisabled();
     await user.click(backBtn);
     expect(screen.getByTestId('distill-detail-panel')).toBeVisible();

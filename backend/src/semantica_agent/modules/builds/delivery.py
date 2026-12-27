@@ -1,17 +1,65 @@
 """Read-only S07 progress for a single S11 revision. Never expose build payloads."""
 
 import json
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from semantica_agent.config import get_settings
+from semantica_agent.core.errors import AppError
+from semantica_agent.modules.distillation.evolution_models import ZoneCCommitGroup as Group
+from semantica_agent.modules.distillation.evolution_models import ZoneCCommitGroupMember as Member
+from semantica_agent.modules.distillation.models import DistillationProposal as Proposal
+from semantica_agent.modules.iam.authz import get_project_effective_permissions, require_permission
+from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.projects.pg_scope import evolution_read_scope
+from semantica_agent.modules.semantics.models import ZoneCCommitRun
 
-from .impacts import active_blocks
-from .models import Build, CurrentRelease
+from .models import Build, CurrentRelease, Rollback
+from .views import _runtime_blocks
+
+WaitingReason = Literal[
+    "commit_reconcile_required",
+    "commit_failed",
+    "dispatch_pending",
+    "commit_queued",
+    "recovery_incomplete",
+    "build_failed",
+    "release_rolled_back",
+    "release_superseded",
+    "build_running",
+    "build_queued",
+    "event_superseded",
+    "initial_full_build_required",
+    "build_queue_locked",
+    "build_permission_missing",
+    "group_open",
+    "group_sealed",
+    "group_committing",
+    "group_aborted",
+    "group_needs_reconcile",
+    "publish_required",
+    "approval_required",
+    "handoff_required",
+    "evidence_pending",
+    "evidence_superseded",
+    "source_revoked",
+    "source_stale",
+    "grain_proof_invalid",
+    "join_report_invalid",
+    "build_policy_blocked",
+    "build_input_changed",
+]
 
 
 class RevisionDelivery(BaseModel):
+    eligibility: Literal["eligible", "blocked", "unknown", "not_applicable"] = "unknown"
+    blocking_reasons: list[str] = Field(default_factory=list)
+    group_id: str | None = None
+    evidence_only: bool = False
     effective: bool = False
     current_release: str | None = None
     current_commit: str | None = None
@@ -21,9 +69,234 @@ class RevisionDelivery(BaseModel):
     failure: str | None = None
     build_commit: str | None = None
     published_release: str | None = None
+    waiting_reason: WaitingReason | None = None
+    available_actions: list[str] = Field(default_factory=list)
+
+    def waiting(self, reason, *actions):
+        self.waiting_reason = reason
+        self.available_actions = list(actions)
+        return self
 
 
-def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
+def _commit_progress(session, pid, result, job):
+    if job and job.kind == "zone_c_commit":
+        result.group_id = json.loads(job.payload_json).get("group_id")
+        if result.group_id:
+            return result.waiting(
+                {
+                    "needs_reconcile": "group_needs_reconcile",
+                    "failed": "group_aborted",
+                    "running": "group_committing",
+                }.get(job.state, "group_sealed"),
+                "refresh",
+            )
+        if job.state == "needs_reconcile":
+            return result.waiting("commit_reconcile_required", "reconcile_commit")
+        if job.state == "failed":
+            return result.waiting("commit_failed", "review_commit")
+        if job.state == "pending_dispatch":
+            return result.waiting("dispatch_pending", "refresh")
+        if job.state in ("queued", "running"):
+            return result.waiting("commit_queued", "refresh")
+        return result.waiting("recovery_incomplete", "refresh")
+    # An unreconciled HEAD blocks the whole project. Never attribute another
+    # revision's ordinary queue or failure to a proposal without a job ID.
+    if session.scalar(
+        select(ZoneCCommitRun.commit_run_id)
+        .filter_by(project_id=pid, status="needs_reconcile")
+        .limit(1)
+    ):
+        return result.waiting("commit_reconcile_required")
+    return result
+
+
+def _progress(session, pid, result, source, payload, build):
+    from .usecases import active_job
+
+    if result.effective:
+        return result
+    if result.state == "failed":
+        return result.waiting("build_failed", "view_build")
+    if result.state == "needs_reconcile":
+        return result.waiting("recovery_incomplete", "view_build")
+    if (
+        build
+        and build.release_id
+        and session.scalar(
+            select(Rollback.rollback_id)
+            .filter_by(project_id=pid, previous=build.release_id, target=result.current_release)
+            .limit(1)
+        )
+    ):
+        return result.waiting("release_rolled_back", "view_release")
+    if (
+        build
+        and build.stage == "published"
+        and result.state == "succeeded"
+        and build.release_id
+        and result.current_release
+        and build.release_id != result.current_release
+    ):
+        return result.waiting("release_superseded", "view_release")
+    if result.state == "running":
+        return result.waiting("build_running", "view_build")
+    if result.state == "queued":
+        return result.waiting("build_queued", "view_build")
+    if result.state != "pending_dispatch":
+        return result.waiting("recovery_incomplete", "refresh")
+    if build is None:
+        from .events import actionable
+
+        if "commit_sha" in payload and payload["commit_sha"] != session.get(Project, pid).git_head:
+            return result.waiting("event_superseded")
+        if not result.current_release:
+            return result.waiting("initial_full_build_required", "start_full_build")
+        try:
+            candidates = actionable(session, pid)
+        except AppError:
+            return result.waiting("recovery_incomplete", "refresh")
+        if not any(row.job_id == source.job_id for row in candidates):
+            return result.waiting("recovery_incomplete", "refresh")
+        if active_job(session, pid):
+            return result.waiting("build_queue_locked", "view_build")
+        permissions = ["builds:manage"]
+        if "base_commit_sha" in payload:
+            permissions.extend(("distill:manage", "knowledge:assets"))
+        try:
+            actor = resolve_job_actor(
+                session, user_id=source.user_id, job_id=source.job_id, project_id=pid
+            )
+            for permission in permissions:
+                require_permission(actor, permission, project_id=pid)
+        except AppError as exc:
+            if exc.status_code in (401, 403):
+                return result.waiting("build_permission_missing", "request_build_permission")
+            raise
+    return result.waiting("dispatch_pending", "refresh")
+
+
+_ACTION_PERMISSION = {
+    "start_full_build": "builds:manage",
+    "view_build": "builds:manage",
+    "view_release": "builds:manage",
+    "reconcile_commit": "knowledge:assets",
+    "review_commit": "distill:manage",
+    "request_build_permission": "distill:manage",
+    "refresh": "distill:manage",
+}
+
+
+def _group_progress(session, pid, result, viewer, proposal_id, revision):
+    if not viewer:
+        return
+    if proposal_id is None:
+        # Legacy S11 detail passes only the event id. In a single-detail session
+        # use the attached proposal, never an arbitrary project-wide latest row.
+        candidates = [
+            p
+            for p in session.identity_map.values()
+            if isinstance(p, Proposal)
+            and p.project_id == pid
+            and not p.build_job_id
+            and not p.commit_job_id
+        ]
+        if len(candidates) != 1:
+            return
+        proposal_id = candidates[0].proposal_id
+        revision = candidates[0].current_revision
+    proposal = session.get(Proposal, proposal_id)
+    if not proposal or proposal.project_id != pid:
+        return
+    if proposal.status == "approved" and proposal.commit_status == "approved":
+        result.waiting("handoff_required", "review_commit")
+        return
+    permissions = get_project_effective_permissions(viewer, pid)
+    if not {"admin:platform", "distill:manage", "knowledge:assets"}.intersection(permissions):
+        return
+    permission = (
+        "distill:manage"
+        if {"distill:manage", "admin:platform"}.intersection(permissions)
+        else "knowledge:assets"
+    )
+    with evolution_read_scope(
+        session, project_id=pid, actor_user_id=viewer.user.user_id, permission=permission
+    ):
+        group = session.execute(
+            select(Group.group_id, Group.state, Group.error_code)
+            .where(
+                Group.project_id == pid,
+                Member.project_id == pid,
+                Member.group_id == Group.group_id,
+                Member.proposal_id == proposal_id,
+                Member.revision == (revision or proposal.current_revision),
+            )
+            .order_by(Member.added_at.desc(), Group.group_id.desc())
+            .limit(1)
+        ).first()
+    if group and group.state != "COMMITTED":
+        result.group_id = group.group_id
+        result.failure = group.error_code
+        result.waiting("group_" + group.state.lower(), "refresh")
+
+
+def revision_delivery(
+    session,
+    pid,
+    event_id,
+    commit,
+    *,
+    b_version,
+    affected,
+    viewer=None,
+    proposal_id=None,
+    revision=None,
+    settings=None,
+):
+    result = _delivery(
+        session,
+        pid,
+        event_id,
+        commit,
+        b_version=b_version,
+        affected=affected,
+        viewer=viewer,
+        settings=settings,
+    )
+    if not event_id:
+        _group_progress(session, pid, result, viewer, proposal_id, revision)
+    permissions = get_project_effective_permissions(viewer, pid) if viewer else []
+    if (
+        result.group_id
+        and result.state is None
+        and viewer
+        and {"admin:platform", "distill:manage", "knowledge:assets"}.intersection(permissions)
+    ):
+        with evolution_read_scope(
+            session,
+            project_id=pid,
+            actor_user_id=viewer.user.user_id,
+            permission="distill:manage"
+            if {"admin:platform", "distill:manage"}.intersection(permissions)
+            else "knowledge:assets",
+        ):
+            group = session.execute(
+                select(Group.state, Group.error_code).filter_by(
+                    project_id=pid, group_id=result.group_id, commit_job_id=event_id
+                )
+            ).first()
+        if group and group.state != "COMMITTED":
+            result.failure = group.error_code
+            result.waiting("group_" + group.state.lower(), "refresh")
+    if "admin:platform" not in permissions:
+        result.available_actions = [
+            action
+            for action in result.available_actions
+            if _ACTION_PERMISSION[action] in permissions
+        ]
+    return result
+
+
+def _delivery(session, pid, event_id, commit, *, b_version, affected, viewer, settings):
     current = session.scalar(
         select(Build)
         .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
@@ -33,14 +306,82 @@ def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
         current_release=current.release_id if current else None,
         current_commit=current.c_commit if current else None,
     )
-    if not event_id or not commit:
-        return result
-    event = session.get(BackgroundJob, event_id)
-    if not event or event.project_id != pid or event.kind != "s07_build":
-        return result
+    can_be_eligible = False
+    hidden_topic = False
+    if current and affected:
+        view = json.loads(current.manifest)
+        if settings is None:
+            settings = get_settings()
+            root = session.get_bind().get_execution_options().get("zone_a_root")
+            if root:
+                settings = settings.model_copy(update={"zone_a_snapshot_root": root})
+        perms = get_project_effective_permissions(viewer, pid) if viewer else []
+        permission = (
+            "distill:manage"
+            if {"distill:manage", "admin:platform"}.intersection(perms)
+            else ("knowledge:assets" if "knowledge:assets" in perms else "ask:chat")
+        )
+        blocks = _runtime_blocks(
+            session,
+            settings,
+            session.get(Project, pid),
+            view,
+            actor_user_id=viewer.user.user_id if viewer else None,
+            permission=permission,
+        )
+        hidden_topic = any(ref in view.get("topics", {}) and ref in blocks for ref in affected)
+        reasons = {
+            reason
+            for ref in affected
+            for source in (blocks, view.get("quarantine", {}))
+            for reason in source.get(ref, [])
+        }
+        if b_version and current.b_version != b_version:
+            reasons.add("B 区快照已变化")
+        result.blocking_reasons = sorted(reasons)
+        if result.blocking_reasons:
+            result.eligibility = "blocked"
+        else:
+            nodes = {n["id"]: n for n in view.get("graph", []) if n.get("zone") == "C"}
+            present = [nodes[ref] for ref in affected if ref in nodes]
+            if len(present) == len(affected):
+                physical = set(view.get("evidence", {}))
+                if all(node.get("sql_eligible") is False for node in present):
+                    result.eligibility = (
+                        "blocked" if any(ref in physical for ref in affected) else "not_applicable"
+                    )
+                elif any(
+                    ref in physical and nodes[ref].get("sql_eligible") is False for ref in affected
+                ):
+                    result.eligibility = "blocked"
+                elif any(node.get("sql_eligible") is True for node in present):
+                    can_be_eligible = True
+    elif not affected:
+        result.eligibility = "not_applicable"
+    event = session.get(BackgroundJob, event_id) if event_id else None
+    if event_id and (not event or event.project_id != pid):
+        return result.waiting("recovery_incomplete", "refresh")
+    if not event or event.kind == "zone_c_commit":
+        return _commit_progress(session, pid, result, event)
+    if not commit or event.kind != "s07_build":
+        return result.waiting("recovery_incomplete", "refresh")
+    source = event
+    build = None
     payload = json.loads(event.payload_json)
-    merged = json.loads(event.result_json or "{}").get("merged_into")
+    event_result = json.loads(event.result_json or "{}")
+    merged = event_result.get("merged_into")
+    result.group_id = payload.get("group_id")
+    if event_result.get("source_revoked") or (
+        event.state == "failed" and event.error_code == "SOURCE_REVOKED"
+    ):
+        result.job_id = event_id
+        result.state = event.state
+        result.failure = event.error_code or "SOURCE_REVOKED"
+        return result.waiting("source_revoked")
+    if event_result.get("manual_publish") and (not current or current.c_commit != commit):
+        return result.waiting("publish_required", "start_full_build")
     if "base_commit_sha" in payload:
+        result.evidence_only = True
         from .events import covered
 
         target = merged or json.loads(event.result_json or "{}").get("attempt_job_id")
@@ -54,6 +395,8 @@ def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
             and covered(payload, json.loads(build.manifest))
         ):
             attempt = session.get(BackgroundJob, target)
+            if not attempt or attempt.project_id != pid or attempt.kind != "s07_build":
+                return result.waiting("recovery_incomplete", "refresh")
             result.job_id = target
             result.state = attempt.state
             result.failure = attempt.error_code
@@ -62,10 +405,15 @@ def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
             result.published_release = build.release_id
         result.effective = bool(
             current
+            and not hidden_topic
             and event.state == "succeeded"
             and covered(payload, json.loads(current.manifest))
         )
-        return result
+        if target and result.job_id != target:
+            return result.waiting("recovery_incomplete", "refresh")
+        if result.effective and result.eligibility == "unknown" and can_be_eligible:
+            result.eligibility = "eligible"
+        return _progress(session, pid, result, source, payload, build)
     # A coalesced build can include later revisions. Its retries use the actual Git head.
     target = merged or event_id
     built_commit = session.scalar(
@@ -91,11 +439,18 @@ def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
             and event.state == "succeeded"
             and build.c_commit == (built_commit or commit)
             and (not b_version or build.b_version == b_version)
-            and not (set(affected) & active_blocks(session, json.loads(current.manifest)).keys())
         )
+        if result.group_id:
+            from .events import covered
+
+            result.effective = bool(current and covered(payload, json.loads(current.manifest)))
+        if hidden_topic:
+            result.effective = False
+        if result.effective and result.eligibility == "unknown" and can_be_eligible:
+            result.eligibility = "eligible"
         result.stage = build.stage
         result.build_commit = build.c_commit
     result.job_id = event.job_id
     result.state = event.state
     result.failure = event.error_code if event.state == "failed" else None
-    return result
+    return _progress(session, pid, result, source, payload, build)

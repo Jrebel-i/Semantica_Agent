@@ -122,6 +122,112 @@ export async function fetchZoneBLineageGraph(
   );
 }
 
+export type GrainAction = components['schemas']['GrainAction'];
+export type GrainState = 'UNCONFIRMED' | 'CONFIRMED' | 'REVOKED' | 'INVALID';
+export type GrainQuery = {
+  database?: string;
+  table_name?: string;
+  state?: GrainState;
+  page: number;
+  page_size: number;
+};
+
+// Both response schemas are generic dictionaries in the generated contract.
+export interface GrainResult {
+  table_fqn: string;
+  state?: GrainState;
+  declaration_id?: string;
+  version?: number;
+  grain_digest?: string;
+  error_code?: string;
+}
+export interface GrainDeclarationItem extends GrainResult {
+  state: GrainState;
+  database_name: string;
+  table_name: string;
+  batch_id: string;
+  scope_hash: string;
+  schema_core_hash: string;
+  raw_grain_candidates: string[];
+  inferred_grain_candidates: string[][];
+  columns: string[];
+}
+export interface GrainPage {
+  items: GrainDeclarationItem[];
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+}
+
+const VALID_GRAIN_STATES = new Set<string>(['UNCONFIRMED', 'CONFIRMED', 'REVOKED', 'INVALID']);
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'string';
+}
+
+function isOptionalNumber(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === 'number' && Number.isFinite(value));
+}
+
+export function isValidGrainResult(raw: unknown): raw is GrainResult {
+  if (!raw || typeof raw !== 'object') return false;
+  const item = raw as Record<string, unknown>;
+  return (
+    typeof item.table_fqn === 'string' &&
+    (item.state === undefined || item.state === null || (typeof item.state === 'string' && VALID_GRAIN_STATES.has(item.state))) &&
+    isOptionalString(item.declaration_id) &&
+    isOptionalNumber(item.version) &&
+    isOptionalString(item.grain_digest) &&
+    isOptionalString(item.error_code)
+  );
+}
+
+export function isValidGrainDeclarationItem(raw: unknown): raw is GrainDeclarationItem {
+  if (!isValidGrainResult(raw)) return false;
+  const item = raw as unknown as Record<string, unknown>;
+  return (
+    typeof item.batch_id === 'string' &&
+    typeof item.scope_hash === 'string' &&
+    typeof item.schema_core_hash === 'string' &&
+    typeof item.state === 'string' &&
+    VALID_GRAIN_STATES.has(item.state) &&
+    Array.isArray(item.raw_grain_candidates) &&
+    item.raw_grain_candidates.every(col => typeof col === 'string') &&
+    Array.isArray(item.inferred_grain_candidates) &&
+    item.inferred_grain_candidates.every(
+      group => Array.isArray(group) && group.every(col => typeof col === 'string'),
+    ) &&
+    Array.isArray(item.columns) &&
+    item.columns.every(col => typeof col === 'string')
+  );
+}
+
+export function isValidGrainPage(raw: unknown): raw is GrainPage {
+  if (!raw || typeof raw !== 'object') return false;
+  const page = raw as Record<string, unknown>;
+  return (
+    Array.isArray(page.items) &&
+    page.items.every(isValidGrainDeclarationItem) &&
+    typeof page.page === 'number' &&
+    typeof page.page_size === 'number' &&
+    typeof page.total === 'number' &&
+    typeof page.total_pages === 'number'
+  );
+}
+
+function grainPath(projectId: string) {
+  return `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/grain-declarations`;
+}
+
+export function fetchGrainDeclarations(projectId: string, query: GrainQuery, signal: AbortSignal) {
+  return apiGet<GrainPage>(grainPath(projectId) + querySuffix(query), signal);
+}
+
+export function writeGrainDeclarations(projectId: string, body: GrainAction, signal: AbortSignal) {
+  return apiRequest<{ items: GrainResult[] }>(grainPath(projectId), { method: 'POST', body, signal });
+}
+
 export type SampleResult = components['schemas']['SampleResult'];
 
 export function sampleZoneBTable(

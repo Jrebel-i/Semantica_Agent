@@ -15,8 +15,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-# Only canonical, fixed-point text is eligible. Leading zeros may denote identifiers.
+# Without a numeric declaration an exponent may be part of a business identifier.
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,75})(?:\.[0-9]{1,76})?")
+_SCIENTIFIC = re.compile(_NUMBER.pattern + r"[eE]([+-]?[0-9]{1,3})")
+_NUMERIC_TYPES = {b"DECIMAL", b"NUMERIC", b"FLOAT", b"DOUBLE", b"REAL"}
+
 # A strict subset of _NUMBER with at most 18 whole and 16 fractional digits.
 _FIXED_34_16 = r"\A-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,16})?\z"
 
@@ -47,7 +50,26 @@ def _sum_limit(kind):
         return Decimal(10) ** (precision - kind.scale)
 
 
-def _totals(array, count):
+def _number(value, declared_numeric):
+    if type(value) in (Decimal, int):
+        return Decimal(value)
+    if type(value) is float:
+        value = str(value)
+    if not isinstance(value, str):
+        return None
+    if _NUMBER.fullmatch(value):
+        return Decimal(value)
+    match = declared_numeric and _SCIENTIFIC.fullmatch(value)
+    if not match or abs(int(match[1])) > 76:
+        return None
+    number = Decimal(value)
+    # Bound both sides of the decimal point before formatting or accumulating.
+    if number.adjusted() >= 76 or number.as_tuple().exponent < -76:
+        return None
+    return number
+
+
+def _totals(array, count, declared_numeric=False):
     if limit := _sum_limit(array.type):
         bounds = pc.min_max(array).as_py()
         low, high = Decimal(bounds["min"]), Decimal(bounds["max"])
@@ -68,11 +90,9 @@ def _totals(array, count):
     for i, value in enumerate(array.to_pylist()):
         if value is None:
             continue
-        if type(value) not in (Decimal, int) and not (
-            isinstance(value, str) and _NUMBER.fullmatch(value)
-        ):
+        number = _number(value, declared_numeric)
+        if number is None:
             return None
-        number = Decimal(value)
         numbers.append(number)
         total += number * counts[i] if counts else number
     return min(numbers), max(numbers), total
@@ -81,6 +101,7 @@ def _totals(array, count):
 @dataclass
 class _Column:
     name: str
+    declared_numeric: bool
     count: int = 0
     total: Decimal = Decimal(0)
     low: Decimal | None = None
@@ -92,7 +113,7 @@ class _Column:
         self.count += count
         if not self.numeric or not count:
             return
-        stats = _totals(array, count)
+        stats = _totals(array, count, self.declared_numeric)
         if stats is None:
             self.numeric = False
             return
@@ -123,7 +144,7 @@ class _Column:
         return result
 
 
-def _summarize(file, expected):
+def _summarize(file, expected, numeric_text):
     with pq.ParquetFile(file) as data, localcontext(prec=192):
         schema = data.schema_arrow
         names = schema.names
@@ -131,7 +152,18 @@ def _summarize(file, expected):
         _require(sum(map(len, names)) < 1024 * 1024)
         _require(all(n and n.strip() == n and n.isprintable() for n in names))
         _require(len({n.casefold() for n in names}) == len(names))
-        columns = [_Column(name) for name in names]
+        declared = set(numeric_text)
+        _require(len(declared) == len(numeric_text))
+        _require(declared <= {field.name for field in schema if pa.types.is_string(field.type)})
+        columns = [
+            _Column(
+                field.name,
+                field.name in declared
+                or pa.types.is_floating(field.type)
+                or (field.metadata or {}).get(b"column_type", b"").upper() in _NUMERIC_TYPES,
+            )
+            for field in schema
+        ]
         rows = 0
         batch_size = 2048
         if all(_sum_limit(f.type) for f in schema):
@@ -151,8 +183,9 @@ def _require(condition):
 
 
 def _header(stream):
-    line = stream.readline(1025)
-    _require(len(line) <= 1024 and line.endswith(b"\n"))
+    # The optional S09 declaration can contain many column names. Bound it like the output.
+    line = stream.readline((1 << 20) + 1)
+    _require(len(line) <= 1 << 20 and line.endswith(b"\n"))
 
     def unique(items):
         data = dict(items)
@@ -160,7 +193,13 @@ def _header(stream):
         return data
 
     header = json.loads(line, object_pairs_hook=unique)
-    _require(isinstance(header, dict) and set(header) == {"query_exec_id", "sha256", "total_rows"})
+    _require(
+        isinstance(header, dict)
+        and set(header) - {"numeric_text"} == {"query_exec_id", "sha256", "total_rows"}
+    )
+    if "numeric_text" in header:
+        names = header["numeric_text"]
+        _require(isinstance(names, list) and names and all(isinstance(n, str) for n in names))
     _require(re.fullmatch("[0-9a-f]{32}", header["query_exec_id"]))
     _require(re.fullmatch("[0-9a-f]{64}", header["sha256"]))
     _require(type(header["total_rows"]) is int and header["total_rows"] >= 0)
@@ -185,7 +224,7 @@ def _receive(stream, directory, header):
             file.seek(0)
             _require(hashlib.file_digest(file, "sha256").hexdigest() == header["sha256"])
             file.seek(0)
-            columns = _summarize(file, header["total_rows"])
+            columns = _summarize(file, header["total_rows"], header.pop("numeric_text", ()))
         result = dict(header, columns=columns)
         _require(len(_line(result)) < 1024 * 1024)
         os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)

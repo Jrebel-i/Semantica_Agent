@@ -7,10 +7,10 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.orm import Session, defer
 
@@ -74,6 +74,8 @@ from semantica_agent.modules.semantics.validator import require_writable_zone_c_
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 from . import approved_evidence
+from .evolution import clustering
+from .evolution.resolution import FROZEN_KEYS, freeze_diff, revision_diff
 from .topic_evidence import TopicBinding, freeze_topics, verify_topics
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
@@ -201,9 +203,53 @@ class CreateProposalRequest(BaseModel):
     decision_rationale: str = ""
 
 
+Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class _Operation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ResolvePending(_Operation):
+    op: Literal["resolve_pending"]
+    item_id: Note
+    resolution_note: Note
+
+
+class ResolveConflict(_Operation):
+    op: Literal["resolve_conflict"]
+    conflict_id: Note
+    chosen_side: Literal["side_a", "side_b", "a", "b"]
+    resolution_rationale: Note
+
+
+class SelectCandidate(_Operation):
+    op: Literal["select_candidate"]
+    item_id: Note
+    candidate_id: Note
+
+
+class VerifyCorrection(_Operation):
+    op: Literal["verify_correction"]
+    conclusion: Literal["accepted", "partially_accepted", "rejected", "unrelated"]
+    source_refs: list[Note] = Field(min_length=1, max_length=100)
+
+
+class RecordRationale(_Operation):
+    op: Literal["record_rationale"]
+    rationale: Note
+
+
+ResolutionOp = Annotated[
+    ResolvePending | ResolveConflict | SelectCandidate | VerifyCorrection | RecordRationale,
+    Field(discriminator="op"),
+]
+
+
 class PatchDraftRequest(BaseModel):
     """Save an edited draft revision (files and/or evidence/conflicts/rationale)."""
 
+    model_config = ConfigDict(extra="forbid")
     expected_revision: int = Field(ge=1)
     preview_id: str | None = Field(default=None, min_length=1, max_length=64)
     preview_manifest_sha256: str | None = Field(default=None, max_length=64)
@@ -220,6 +266,60 @@ class PatchDraftRequest(BaseModel):
     clarifications: dict[str, str] | None = None
     field_pairs: list[FieldPairInput] | None = None
     decision_rationale: str | None = None
+    resolution_ops: list[ResolutionOp] | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def exclusive(self):
+        if self.resolution_ops is not None and self.model_fields_set - {
+            "expected_revision",
+            "resolution_ops",
+            "summary_note",
+        }:
+            raise ValueError("逐项裁决与整组覆盖互斥")
+        return self
+
+
+def _resolve_ops(payload, rev, pending, conflicts, sources):
+    def invalid():
+        return AppError.conflict("REVIEW_REQUIREMENT_CHANGED", "请核对修订、来源与必需证明")
+
+    by_id = {item["item_id"]: item for item in pending}
+    by_conflict = {item["conflict_id"]: item for item in conflicts}
+    verified = {s["source_id"] for s in sources if s["source_channel"] == "correction"}
+    decisions = {}
+    rationale = rev.decision_rationale or ""
+    for op in payload.resolution_ops:
+        if isinstance(op, ResolvePending):
+            item = by_id.get(op.item_id)
+            if (
+                not item
+                or item["status"] == "QUARANTINED"
+                or "depends_on_metrics" in item
+                or item["target_ref"].startswith("join:")
+                or re.search(r"JOIN|关联证明", item["description"], re.I)
+            ):
+                raise invalid()
+            item.update(status="RESOLVED", resolution_note=op.resolution_note)
+        elif isinstance(op, ResolveConflict):
+            conflict = by_conflict.get(op.conflict_id)
+            if not conflict:
+                raise invalid()
+            side = "side_a" if op.chosen_side in ("side_a", "a") else "side_b"
+            conflict.update(
+                status="resolved", chosen_side=side, resolution_rationale=op.resolution_rationale
+            )
+        elif isinstance(op, SelectCandidate):
+            payload.clarifications = {**(payload.clarifications or {}), op.item_id: op.candidate_id}
+        elif isinstance(op, VerifyCorrection):
+            if not set(op.source_refs) <= verified or decisions.keys() & set(op.source_refs):
+                raise invalid()
+            decisions.update(dict.fromkeys(op.source_refs, op.conclusion))
+        else:
+            rationale = op.rationale
+    if decisions:
+        rationale += "\n纠错核验 " + json.dumps(decisions, sort_keys=True)
+    payload.decision_rationale = rationale.strip()
+    return decisions
 
 
 class DecideProposalRequest(BaseModel):
@@ -291,6 +391,11 @@ class ProposalRevisionSummary(BaseModel):
 
 
 class DistillationRevisionDetail(BaseModel):
+    semantic_diff_status: Literal["ready", "empty", "unavailable"] = "unavailable"
+    source: str = ""
+    semantic_diffs: list[dict] = Field(default_factory=list)
+    semantic_diff_facts: dict = Field(default_factory=dict)
+    revision_sources: list[dict] = Field(default_factory=list)
     """Full immutable read-only view of a specific historical or current revision."""
 
     proposal_id: str
@@ -370,6 +475,10 @@ class DistillationProposalSummary(BaseModel):
 
 
 class DistillationProposalDetail(DistillationProposalSummary):
+    semantic_diff_status: Literal["ready", "empty", "unavailable"] = "unavailable"
+    semantic_diffs: list[dict] = Field(default_factory=list)
+    semantic_diff_facts: dict = Field(default_factory=dict)
+    revision_sources: list[dict] = Field(default_factory=list)
     synthesis_blocked: bool = False
     """Full inspection view for S11 human review workbench."""
 
@@ -437,7 +546,9 @@ def _compute_evidence_sha256(
     payload = {
         **(
             {"review": impact_summary, "base": base_c_commit}
-            if "review_dependencies" in impact_summary or impact_summary.get("review_only_blocker")
+            if "review_digest_version" in impact_summary
+            or "review_dependencies" in impact_summary
+            or impact_summary.get("review_only_blocker")
             else {}
         ),
         "a_snapshot_ref": a_snapshot_ref,
@@ -509,7 +620,8 @@ def verify_review_evidence(rev: DistillationRevision) -> dict:
     try:
         impact = json.loads(rev.impact_summary_json)
         if isinstance(impact, dict) and _revision_digest(rev, impact) == rev.evidence_sha256:
-            return impact
+            # Only the overlay fields recur in S06's live dependency comparison.
+            return {k: v for k, v in impact.items() if k not in FROZEN_KEYS}
     except (ValueError, TypeError, AttributeError):
         pass
     raise AppError.conflict(
@@ -843,8 +955,17 @@ def _review_fields(rev, proposal, *, strict_impact=False, card=False):
 
 
 def _review_detail_fields(rev, proposal, fields):
+    corrupt_files = False
+    if rev.files_json and rev.files_json != "[]":
+        try:
+            parsed = json.loads(rev.files_json)
+            if not isinstance(parsed, list):
+                corrupt_files = True
+        except Exception:
+            corrupt_files = True
     return dict(
         fields,
+        **revision_diff(fields["files"], fields["impact_summary"], corrupt_files=corrupt_files),
         files=[ProposalFileSnapshot(**f) for f in fields["files"] if isinstance(f, dict)],
         field_pairs=_revision_field_pairs(rev, proposal),
         decision_rationale=rev.decision_rationale or "",
@@ -907,6 +1028,9 @@ def _build_proposal_detail(
     session: Session,
     proposal: DistillationProposal,
     latest: DistillationRevision | None = None,
+    *,
+    viewer: SessionData | None = None,
+    grain_permission: str = "distill:manage",
 ) -> DistillationProposalDetail:
     # Writers read their flushed revision and history before releasing the proposal lock.
     # Otherwise the next writer can append a newer revision or decision to this response.
@@ -950,6 +1074,8 @@ def _build_proposal_detail(
             _require_project(session, proposal.project_id),
             raw_files,
             latest.b_snapshot_ref,
+            actor_user_id=viewer.user.user_id if viewer else None,
+            grain_permission=grain_permission,
         )
     from semantica_agent.modules.semantics.batch_validator import needs_b_snapshot
 
@@ -975,10 +1101,13 @@ def _build_proposal_detail(
         delivery=revision_delivery(
             session,
             proposal.project_id,
-            proposal.build_job_id,
+            proposal.build_job_id or proposal.commit_job_id,
             latest.base_c_commit
             if proposal.commit_status == "evidence_only"
             else proposal.committed_sha,
+            viewer=viewer,
+            proposal_id=proposal.proposal_id,
+            revision=latest.revision,
             b_version=latest.b_snapshot_ref
             if generated
             or needs_b_snapshot(impact)
@@ -986,19 +1115,22 @@ def _build_proposal_detail(
             else None,
             affected=impact.get("affected_entities", []) + impact.get("affected_metrics", []),
         ),
+        revision_sources=clustering.revision_sources(session, latest, viewer.user.user_id)
+        if viewer and clustering.can_manage(viewer, proposal.project_id)
+        else [],
         **_review_detail_fields(latest, proposal, fields),
         revisions=[_history_record(ProposalRevisionSummary, row) for row in revisions],
         decisions=[_history_record(ProposalDecisionRecord, row) for row in decisions],
     )
 
 
-def _new_revision(proposal, actor, ts, files, bases, manifest, frozen, note):
+def _new_revision(proposal, actor, ts, files, bases, manifest, frozen, note, *, revision=None):
     """Freeze one revision using the same manifest version and file encoding in every editor."""
     return DistillationRevision(
         revision_id=f"drev_{uuid4().hex[:12]}",
         proposal_id=proposal.proposal_id,
         project_id=proposal.project_id,
-        revision=proposal.current_revision,
+        revision=proposal.current_revision if revision is None else revision,
         manifest_sha256=manifest,
         manifest_version=manifest_version(files),
         base_commits_json=json.dumps(bases, sort_keys=True),
@@ -1085,6 +1217,7 @@ def register_manual_zone_c_draft_proposal(
     if file_path.endswith(".md"):
         freeze_topics(session, project.project_id, [file_entry], impact_summary, [], 1)
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
+    freeze_diff(session, project.project_id, [file_entry], impact_summary)
     frozen = _freeze_evidence(
         ctx,
         impact_summary=impact_summary,
@@ -1251,9 +1384,10 @@ def get_distillation_item(
 ) -> DistillationProposalDetail:
     """Return full proposal details including diffs, frozen snapshots, and review history."""
     require_permission(actor, "distill:manage", project_id=project_id)
+    clustering.sync_before_review(engine, project_id, actor)
     with impact_snapshot(engine) as session:
         proposal, latest = _proposal_revision(session, project_id, proposal_id)
-        return _build_proposal_detail(session, proposal, latest)
+        return _build_proposal_detail(session, proposal, latest, viewer=actor)
 
 
 def get_distillation_revision(
@@ -1266,6 +1400,7 @@ def get_distillation_revision(
 ) -> DistillationRevisionDetail:
     """Read an immutable historical or current revision with its exact frozen evidence."""
     require_permission(actor, "distill:manage", project_id=project_id)
+    clustering.sync_before_review(engine, project_id, actor)
     with database_session(engine) as session:
         proposal, rev = _proposal_revision(session, project_id, proposal_id, revision)
         if rev is None:
@@ -1278,6 +1413,8 @@ def get_distillation_revision(
             rev,
             proposal_id=proposal_id,
             project_id=project_id,
+            source=proposal.source,
+            revision_sources=clustering.revision_sources(session, rev, actor.user.user_id),
             **_review_detail_fields(rev, proposal, _review_fields(rev, proposal)),
         )
 
@@ -1306,6 +1443,7 @@ def _create_frozen_proposal_record(
     decision_rationale: str,
     summary_note: str = "Initial proposal revision",
     previous: DistillationProposal | None = None,
+    grain_permission: str = "distill:manage",
 ) -> DistillationProposalDetail:
     if (
         project.project_type == "warehouse"
@@ -1316,6 +1454,7 @@ def _create_frozen_proposal_record(
             session, project, prepared_files
         )
     ctx = _resolve_frozen_project_context(session, project)
+    freeze_diff(session, project.project_id, prepared_files, impact_summary)
     frozen = _freeze_evidence(
         ctx,
         impact_summary=impact_summary,
@@ -1350,6 +1489,17 @@ def _create_frozen_proposal_record(
             f"'{rejected_dup.proposal_id}'; reopen it instead of creating a duplicate",
         )
 
+    cases, sources = [], []
+    if clustering.can_manage(actor, project.project_id):
+        cases, sources = clustering.collect_sources(
+            session, project.project_id, actor.user.user_id, evidence_refs, evidence_items
+        )
+        if any(
+            case.active_proposal_id
+            and (not previous or previous.proposal_id != case.active_proposal_id)
+            for case in cases
+        ):
+            raise AppError.conflict("CASE_PROPOSAL_ACTIVE", "事项已有活动提案，请在原提案上补证")
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
     proposal_id = previous.proposal_id if previous else f"prop_{uuid4().hex[:12]}"
     proposal = previous or DistillationProposal(
@@ -1383,6 +1533,21 @@ def _create_frozen_proposal_record(
     session.add(proposal)
     session.flush()
     session.add(revision)
+    if sources:
+        session.flush()
+        for case in cases:
+            case.active_proposal_id = proposal_id
+            case.state = "CONFLICTED" if case.conflict_flag else "NEEDS_REVIEW"
+            case.updated_at = ts
+            case.generation += 1
+        clustering.freeze_revision_sources(
+            session,
+            project_id=project.project_id,
+            actor_user_id=actor.user.user_id,
+            proposal_id=proposal_id,
+            revision=revision.revision,
+            sources=sources,
+        )
     _record_audit(
         session,
         actor,
@@ -1393,7 +1558,9 @@ def _create_frozen_proposal_record(
         reason_code=f"{proposal_id}:{source}",
     )
     session.flush()
-    return _build_proposal_detail(session, proposal, revision)
+    return _build_proposal_detail(
+        session, proposal, revision, viewer=actor, grain_permission=grain_permission
+    )
 
 
 def create_distillation_proposal(
@@ -1408,12 +1575,15 @@ def create_distillation_proposal(
     """Create a multi-file review proposal with frozen snapshots and evidence."""
     permission = "knowledge:assets" if payload.source == "manual" else "distill:manage"
     grants = require_permission(actor, permission, project_id=project_id)
+    clustering.sync_before_review(engine, project_id, actor)
     ts = _utc_now(now)
     with create_session_factory(engine).begin() as session:
         if payload.unassigned_metric:
             require_permission(actor, "distill:manage", project_id=project_id)
             if engine.dialect.name == "sqlite":
                 session.execute(text("BEGIN IMMEDIATE"))
+        actor = lock_revision_actor(session, project_id, actor, permission)
+        clustering.ensure_current(session, project_id, actor)
         if payload.evidence_base_sha256 and not payload.evidence_release_id:
             raise approved_evidence.stale()
         project = _require_zone_c_project(session, project_id, require_writable=True)
@@ -1427,7 +1597,9 @@ def create_distillation_proposal(
         if payload.topic_bindings:
             require_permission(actor, "distill:manage", project_id=project_id)
             require_permission(actor, "knowledge:assets", project_id=project_id)
-        result = _register_draft(session, project, actor, payload, request_id, ts)
+        result = _register_draft(
+            session, project, actor, payload, request_id, ts, grain_permission=permission
+        )
         if (
             not {"admin:platform", "distill:manage"}.intersection(grants)
             and "topic_evidence" in result.impact_summary
@@ -1502,13 +1674,13 @@ def _unassigned(session, project, actor, payload, request_id, ts):
             raise AppError.conflict("METRIC_REF_CONFLICT", "拟用标识已有不同口径，请人工复核")
         if json.loads(rev.files_json) or proposal.status == "approved":
             # A file-backed or approved revision is frozen. Never replace it with a fileless draft.
-            return _build_proposal_detail(session, proposal, rev)
+            return _build_proposal_detail(session, proposal, rev, viewer=actor)
         old_refs = json.loads(rev.evidence_refs_json)
         old_items = json.loads(rev.evidence_items_json)
     refs = list(dict.fromkeys(old_refs + payload.evidence_refs))
     items = _merge_unassigned_items(ref, old_items, payload.evidence_items)
     if proposal is not None and refs == old_refs and items == old_items:
-        return _build_proposal_detail(session, proposal, rev)
+        return _build_proposal_detail(session, proposal, rev, viewer=actor)
     return _create_frozen_proposal_record(
         session,
         project=project,
@@ -1630,8 +1802,37 @@ def _expansion_requirements(impact):
         yield dict(item.model_dump(), depends_on_metrics=candidate["depends_on_metrics"])
 
 
-def _register_draft(session, project, actor, payload, request_id, ts):
+def _register_draft(
+    session, project, actor, payload, request_id, ts, *, grain_permission: str = "distill:manage"
+):
     """Register a validated draft in the caller's existing transaction."""
+    if (
+        not payload.files
+        and payload.source in EVIDENCE_REQUIRED_SOURCES
+        and any(p.description.startswith("unassigned:") for p in payload.pending_items)
+    ):
+        return _create_frozen_proposal_record(
+            session,
+            project=project,
+            actor=actor,
+            request_id=request_id,
+            ts=ts,
+            source=payload.source,
+            title=payload.title,
+            summary=payload.summary,
+            prepared_files=[],
+            base_commits={},
+            manifest_sha256=manifest_digest([]),
+            impact_summary={"review_only_blocker": True, "changed_keys": []},
+            evidence_refs=payload.evidence_refs,
+            evidence_items=[e.model_dump() for e in payload.evidence_items],
+            pending_items=[p.model_dump() for p in payload.pending_items],
+            conflicts=[c.model_dump() for c in payload.conflicts],
+            field_pairs=[],
+            ambiguities=[],
+            clarifications={},
+            decision_rationale="",
+        )
     if payload.source == "b_zone_alignment" and project.project_type == "knowledge_only":
         raise AppError.invalid(
             "PROJECT_NO_WAREHOUSE_ZONE",
@@ -1679,7 +1880,9 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         payload.topic_bindings,
     )
     if duplicate:
-        return _build_proposal_detail(session, duplicate)
+        return _build_proposal_detail(
+            session, duplicate, viewer=actor, grain_permission=grain_permission
+        )
     if payload.evidence_release_id and not impact_summary.get("evidence_only"):
         raise approved_evidence.stale()
     _check_active_metric_conflicts(session, project.project_id, impact_summary)
@@ -1715,6 +1918,7 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         ambiguities=ambiguities,
         clarifications=clarifications,
         decision_rationale=payload.decision_rationale,
+        grain_permission=grain_permission,
     )
 
 
@@ -1867,9 +2071,35 @@ def patch_distillation_draft(
     """Save edited files or frozen evidence/conflicts, bumping revision & invalidating approval."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
+    clustering.sync_before_review(engine, project_id, actor)
     with database_session(engine) as session, session.begin():
+        from .synthesis_locks import prepare
+
+        prep_docs = set()
+        if payload.evidence_refs or payload.evidence_items or payload.conflicts:
+            prep_docs = {
+                doc
+                for doc, _ in _zone_a_anchors(
+                    payload.evidence_refs or [],
+                    [item.model_dump() for item in (payload.evidence_items or [])],
+                    [cf.model_dump() for cf in (payload.conflicts or [])],
+                )
+            }
+        prepare(
+            session,
+            project_id,
+            {proposal_id},
+            preview=bool(payload.preview_id),
+            documents=prep_docs,
+        )
+        actor = lock_revision_actor(session, project_id, actor, "distill:manage")
+        clustering.ensure_current(session, project_id, actor)
         project = _require_zone_c_project(session, project_id, require_writable=True)
-        proposal = _require_proposal(session, project_id, proposal_id)
+        cases = clustering.proposal_cases(session, project_id, proposal_id, actor)
+        proposal = _require_proposal(session, project_id, proposal_id, lock=True)
+        from semantica_agent.modules.semantics.commit_groups import reject_held
+
+        reject_held(session, project_id, proposal_id, actor, permission="distill:manage")
         _expect_revision(proposal, payload.expected_revision)
         current_rev = _current_revision(session, proposal)
         current_impact = verify_review_evidence(current_rev)
@@ -1904,9 +2134,6 @@ def patch_distillation_draft(
                 if payload.model_fields_set - {"preview_id", "expected_revision"}:
                     raise AppError.invalid("INVALID_PREVIEW", "采纳时不能另附改动")
                 require_permission(actor, "ask:chat", project_id=project_id)
-                from .synthesis_locks import prepare
-
-                prepare(session, project_id, {proposal_id}, preview=True)
                 payload = validate_preview(
                     session,
                     project,
@@ -1941,6 +2168,27 @@ def patch_distillation_draft(
                 "semantica", {"schema_version": 1}
             ).setdefault("pending_metrics", []).append(unassigned)
             payload.files = [FileChangeInput(file_path=path, structured_doc=doc)]
+        if (
+            current_impact.get("review_only_blocker")
+            and payload.files
+            and not originals
+            and any(
+                p.get("description", "").startswith("unassigned:")
+                for p in _json_objects(current_rev.pending_items_json)
+            )
+        ):
+            require_permission(actor, "knowledge:assets", project_id=project_id)
+            domains = {c.domain_key for c in cases if c.owner_user_id and c.domain_key}
+            paths = set(
+                session.scalars(
+                    select(clustering.DomainAssignment.ontology_file_path)
+                    .filter_by(project_id=project_id)
+                    .where(clustering.DomainAssignment.domain_key.in_(domains))
+                )
+            )
+            if not paths or any(f.file_path not in paths for f in payload.files):
+                raise AppError.conflict("DOMAIN_REQUIRED", "请先指定业务域负责人并使用所属本体")
+            current_impact.pop("review_only_blocker")
         if current_impact.get("review_only_blocker"):
             if payload.files is not None:
                 raise AppError.conflict(
@@ -2034,6 +2282,54 @@ def patch_distillation_draft(
             else old_conflicts
         )
         from .batch import preserve_requirements
+        from .regeneration_sources import verified_inputs
+
+        verify_zone_a = not (preview_id or payload.evidence_items is not None)
+        if cases:
+            base_sources = clustering.revision_sources(
+                session, current_rev, actor.user.user_id, verify=True
+            )
+            extended = clustering.extend_sources(
+                session, project_id, proposal_id, base_sources, cases=cases
+            )
+            sources, _ = verified_inputs(
+                session,
+                proposal,
+                current_rev,
+                actor.user.user_id,
+                require_current=False,
+                sources=extended,
+                verify_zone_a=verify_zone_a,
+            )
+        else:
+            sources, _ = verified_inputs(
+                session,
+                proposal,
+                current_rev,
+                actor.user.user_id,
+                require_current=False,
+                verify_zone_a=verify_zone_a,
+            )
+        if payload.evidence_items is not None:
+            sources = clustering.replace_anchors(sources, old_items, ev_items)
+        decisions = {}
+        if payload.resolution_ops:
+            check_origin(session, project, proposal, actor, sources=sources)
+            _require_fresh_zone_a_evidence(
+                session, project_id, current_rev, old_refs, old_items, old_conflicts
+            )
+            decisions = _resolve_ops(payload, current_rev, pending_items, conflicts, sources)
+            if project.project_type == "warehouse":
+                from semantica_agent.modules.semantics.join_proofs import require_join_reports
+
+                require_join_reports(
+                    session,
+                    project,
+                    prepared_files,
+                    current_rev.b_snapshot_ref,
+                    actor_user_id=actor.user.user_id,
+                    grain_permission="distill:manage",
+                )
 
         # Only the server writes depends_on_metrics. Preserve prior obligations
         # for the revision check, then replace them with this tree's findings.
@@ -2069,19 +2365,9 @@ def patch_distillation_draft(
         )
 
         # Validate independent edits concurrently. Claim only the state that was reviewed.
-        from .synthesis_locks import prepare
-
-        if not preview_id and proposal.source != "manual":
-            prepare(
-                session,
-                project_id,
-                {proposal_id},
-                documents={doc for doc, _ in _zone_a_anchors(ev_refs, ev_items, conflicts)},
-            )
         before = (project.git_head, proposal.status, proposal.committed_at)
-        actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         session.refresh(project)
-        session.refresh(proposal, with_for_update=True)
+        session.refresh(proposal)
         if (
             (proposal.source == "manual" and payload.files is not None)
             or payload.topic_bindings
@@ -2124,19 +2410,6 @@ def patch_distillation_draft(
             and not impact_summary.get("evidence_only")
         ):
             raise approved_evidence.stale()
-        if preview_id:
-            require_permission(actor, "ask:chat", project_id=project_id)
-            if payload != validate_preview(
-                session,
-                project,
-                proposal,
-                current_rev,
-                preview_id,
-                user_id=actor.user.user_id,
-                settings=settings,
-                adopt=True,
-            ):
-                raise AppError.conflict("INVALID_PREVIEW", "预览来源已变化")
         _require_reconciled(engine, project, proposal, zone_c_git_root)
         ctx = _resolve_frozen_project_context(session, project)
         # Editing a rationale or re-sending the same anchors must not refresh their snapshot.
@@ -2148,6 +2421,7 @@ def patch_distillation_draft(
             and anchors == _zone_a_anchors(old_refs, old_items, old_conflicts)
         ):
             ctx["a_snapshot_ref"] = current_rev.a_snapshot_ref
+        freeze_diff(session, project_id, prepared_files, impact_summary)
         frozen = _freeze_evidence(
             ctx,
             impact_summary=impact_summary,
@@ -2161,13 +2435,62 @@ def patch_distillation_draft(
             decision_rationale=rationale,
         )
 
+        from types import SimpleNamespace
+
+        prior = SimpleNamespace(
+            project_id=project_id,
+            proposal_id=proposal_id,
+            source=proposal.source,
+            current_revision=proposal.current_revision,
+        )
+        had_commit = bool(proposal.commit_job_id)
         refresh_run = None
-        if not synthesis:
-            refresh_run = advance_review(session, proposal, proposal.current_revision)
         next_revision = proposal.current_revision + 1
         affected_metrics = list(impact_summary.get("affected_metrics") or [])
 
-        # Claim the revision before inserting it. Another editor can finish during validation.
+        note = payload.summary_note.strip() or f"Draft edited at rev {next_revision}"
+        new_rev = _new_revision(
+            proposal,
+            actor,
+            ts,
+            prepared_files,
+            base_commits,
+            manifest_sha256,
+            frozen,
+            note,
+            revision=next_revision,
+        )
+        session.add(new_rev)
+        if sources:
+            session.flush()
+            clustering.freeze_revision_sources(
+                session,
+                project_id=project_id,
+                actor_user_id=actor.user.user_id,
+                proposal_id=proposal_id,
+                revision=next_revision,
+                sources=sources,
+            )
+            if decisions:
+                clustering.stage_verification(session, new_rev, decisions, sources)
+        session.flush()
+        if preview_id:
+            # Lock #120 SynthesisRun strictly after #100 Proposal and #110 Revision while
+            # proposal.current_revision still matches expected_revision for preview lookup.
+            require_permission(actor, "ask:chat", project_id=project_id)
+            if payload != validate_preview(
+                session,
+                project,
+                proposal,
+                current_rev,
+                preview_id,
+                user_id=actor.user.user_id,
+                settings=settings,
+                adopt=True,
+            ):
+                raise AppError.conflict("INVALID_PREVIEW", "预览来源已变化")
+
+        # Claim the revision only after revision persistence & preview adoption succeed.
         claimed = session.execute(
             update(DistillationProposal)
             .where(
@@ -2183,9 +2506,9 @@ def patch_distillation_draft(
                 f"Revision {payload.expected_revision} was superseded while saving",
             )
 
-        if proposal.commit_job_id:
-            _supersede_commit(session, project_id, proposal_id, payload.expected_revision, ts)
+        clustering.snapshot_adopted_releases(session, proposal, current_rev, actor.user.user_id)
         _reset_for_review(proposal)
+        proposal.current_revision = next_revision
         if payload.title is not None:
             proposal.title = payload.title.strip()
         if payload.summary is not None:
@@ -2203,12 +2526,11 @@ def patch_distillation_draft(
             evidence_sha256=frozen["evidence_sha256"],
         )
         proposal.updated_at = ts
-
-        note = payload.summary_note.strip() or f"Draft edited at rev {next_revision}"
-        new_rev = _new_revision(
-            proposal, actor, ts, prepared_files, base_commits, manifest_sha256, frozen, note
-        )
-        session.add(new_rev)
+        clustering.reset_cases(cases, ts)
+        if not synthesis:
+            refresh_run = advance_review(session, prior, payload.expected_revision)
+        if had_commit:
+            _supersede_commit(session, project_id, proposal_id, payload.expected_revision, ts)
         _rebase_review(session, refresh_run, settings, actor)
 
         if proposal.linked_draft_id:
@@ -2244,12 +2566,61 @@ def patch_distillation_draft(
             reason_code=f"{project_id}:{proposal_id}:rev{next_revision}",
         )
         session.flush()
-        return _build_proposal_detail(session, proposal, new_rev)
+        return _build_proposal_detail(session, proposal, new_rev, viewer=actor)
 
 
-def check_origin(session, project, proposal, actor):
+def check_origin(session, project, proposal, actor, *, sources=None):
     project_id = project.project_id
     proposal_id = proposal.proposal_id
+    if proposal.source in {"conversation", "coldstart"}:
+        from .feedback import PREFIXES, Feedback
+
+        initial_refs = session.scalar(
+            select(DistillationRevision.evidence_refs_json).where(
+                DistillationRevision.proposal_id == proposal_id,
+                DistillationRevision.revision == 1,
+            )
+        )
+        primary = [
+            ref
+            for ref in _parse_json_list(initial_refs)
+            if isinstance(ref, str) and ref.startswith(PREFIXES[proposal.source])
+        ]
+        if not primary or any(
+            not (origin := session.get(Feedback, ref))
+            or origin.channel != proposal.source
+            or origin.project_id != project_id
+            for ref in primary
+        ):
+            raise AppError.conflict("FEEDBACK_CHANGED", "无法确认扫描来源，请重新核对")
+    if clustering.can_manage(actor, project_id):
+        from .regeneration_sources import verified_inputs
+
+        frozen, inputs = verified_inputs(
+            session,
+            proposal,
+            _current_revision(session, proposal),
+            actor.user.user_id,
+            require_current=False,
+            sources=sources,
+        )
+        if frozen and inputs and proposal.source != "b_zone_alignment":
+            from semantica_agent.modules.builds.usecases import current_id
+
+            from .feedback import check_scan_sources
+            from .synthesis_preview import current_runs
+
+            runs = current_runs(session, proposal, lock=False)
+            refreshed = bool(
+                runs
+                and all(
+                    r.previous_id and r.frozen.get("release_id") == current_id(session, project_id)
+                    for r in runs
+                )
+            )
+            for item in inputs:
+                check_scan_sources(session, item, require_current=not refreshed)
+            return
     if proposal.source == "b_zone_alignment":
         from .alignment import check_alignment
 
@@ -2265,13 +2636,16 @@ def check_origin(session, project, proposal, actor):
         )
         refs = _parse_json_list(initial_refs)
         if proposal.source in {"conversation", "coldstart"}:
-            if (
-                len(refs) != 1
-                or not isinstance(refs[0], str)
-                or not refs[0].startswith(PREFIXES[proposal.source])
-                or not (origin := session.get(Feedback, refs[0]))
+            primary = [
+                ref
+                for ref in refs
+                if isinstance(ref, str) and ref.startswith(PREFIXES[proposal.source])
+            ]
+            if not primary or any(
+                not (origin := session.get(Feedback, ref))
                 or origin.channel != proposal.source
                 or origin.project_id != project_id
+                for ref in primary
             ):
                 raise AppError.conflict("FEEDBACK_CHANGED", "无法确认扫描来源，请重新核对")
         from semantica_agent.modules.builds.usecases import current_id
@@ -2289,11 +2663,11 @@ def check_origin(session, project, proposal, actor):
         for ref in refs:
             if isinstance(ref, str) and ref.startswith(tuple(PREFIXES.values())):
                 source = session.get(Feedback, ref)
+                if source and source.project_id != project_id:
+                    raise AppError.conflict("FEEDBACK_CHANGED", "无法确认反馈归属")
                 if source:
                     check_scan_sources(session, source, require_current=not reanalyzed)
-                if source and (
-                    source.project_id != project_id or source.details["proposal_id"] != proposal_id
-                ):
+                if source and source.details["proposal_id"] != proposal_id:
                     raise AppError.conflict("FEEDBACK_CHANGED", "已收到新反馈，请审阅最新候选")
 
 
@@ -2343,8 +2717,24 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
     from semantica_agent.modules.semantics.join_proofs import require_join_reports
     from semantica_agent.modules.semantics.ledger import require_promotions
 
-    require_promotions(session, project, raw_files, current_rev.b_snapshot_ref, reviewed)
-    require_join_reports(session, project, raw_files, current_rev.b_snapshot_ref)
+    require_promotions(
+        session,
+        project,
+        raw_files,
+        current_rev.b_snapshot_ref,
+        reviewed,
+        revision=current_rev,
+        actor_user_id=actor.user.user_id,
+        grain_permission="distill:manage",
+    )
+    require_join_reports(
+        session,
+        project,
+        raw_files,
+        current_rev.b_snapshot_ref,
+        actor_user_id=actor.user.user_id,
+        grain_permission="distill:manage",
+    )
 
 
 def _review_decision(proposal, rev, actor, ts, action, comment) -> DistillationDecision:
@@ -2379,7 +2769,11 @@ def _decide_in_session(
     auto_policy=False,
 ) -> tuple[DistillationProposal, DistillationRevision]:
     project_id = project.project_id
+    cases = clustering.proposal_cases(session, project_id, proposal_id, actor)
     proposal = _require_proposal(session, project_id, proposal_id, lock=True)
+    from semantica_agent.modules.semantics.commit_groups import reject_held
+
+    reject_held(session, project_id, proposal_id, actor, permission="distill:manage")
     _expect_revision(proposal, payload.expected_revision)
     if proposal.status != "pending_review":
         raise AppError.conflict(
@@ -2423,13 +2817,13 @@ def _decide_in_session(
             check_origin(session, project, proposal, actor)
             raise
         raw_files, recorded_base_commits = reviewed_files(current_rev)
+        require_reviewed(session, proposal, actor.user.user_id, settings)
         if reviewed.get("review_only_blocker") or (
             not raw_files and not reviewed.get("evidence_only")
         ):
             raise AppError.conflict(
                 "DISTILL_REVIEW_ONLY_BLOCKED", "只审阻断提案不含可执行文件，禁止直接批准或提交"
             )
-        require_reviewed(session, proposal, actor.user.user_id, settings)
         if any(f["file_path"].endswith(".md") for f in raw_files):
             if not auto_policy and payload.disclosure != "confirmed":
                 raise AppError.conflict(
@@ -2494,6 +2888,16 @@ def _decide_in_session(
         proposal.approved_by_username = actor.user.username
         proposal.approved_at = ts
 
+    clustering.apply_decision(
+        session,
+        proposal,
+        current_rev,
+        cases,
+        actor.user.user_id,
+        payload.action == "approve",
+        payload.comment,
+        ts,
+    )
     if payload.action == "approve" and reviewed.get("evidence_only"):
         if not payload.expected_evidence_sha256:
             raise approved_evidence.stale()
@@ -2529,6 +2933,9 @@ def _decide_in_session(
                     updated_at=ts,
                 )
             )
+            from semantica_agent.modules.jobs.dispatch import register
+
+            register(session, job_id, project_id, "zone_c_commit")
         else:
             job_id = existing_job.job_id
 
@@ -2703,6 +3110,32 @@ def _maybe_auto_approve_in_session(
         raw_files, _ = reviewed_files(current_rev)
     except AppError:
         return False
+    if proposal.source != "migration":
+        from . import evolution_policy
+
+        try:
+            # L0 is only a candidate. The policy verifies the frozen source, dependencies
+            # and the actual before/after description before it can authorize this edit.
+            with session.begin_nested():
+                allowed, mode = evolution_policy.resolve_effective_approval_mode(
+                    session,
+                    settings,
+                    project.project_id,
+                    proposal_source=proposal.source,
+                    has_topic_disclosure=bool(reviewed.get("topic_evidence")),
+                    is_user_correction_claim=(
+                        proposal.source == "correction"
+                        or bool(reviewed.get("is_user_correction_claim"))
+                    ),
+                    is_evidence_only=bool(reviewed.get("evidence_only")),
+                    risk_level=reviewed.get("risk_level"),
+                    revision_id=current_rev.revision_id,
+                    actor_user_id=actor.user.user_id,
+                )
+                if allowed is not True or mode != "tiered_auto":
+                    return False
+        except Exception:
+            return False
     if (
         not raw_files
         or reviewed.get("review_only_blocker")
@@ -2786,6 +3219,7 @@ def decide_distillation_item(
 ) -> DistillationProposalDetail:
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
+    clustering.sync_before_review(engine, project_id, actor)
     with database_session(engine) as session, session.begin():
         from .synthesis_locks import prepare
 
@@ -2793,6 +3227,7 @@ def decide_distillation_item(
             prepare(session, project_id, {proposal_id})
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        clustering.ensure_current(session, project_id, actor)
         proposal, current_rev = _decide_in_session(
             session,
             project=project,
@@ -2805,7 +3240,7 @@ def decide_distillation_item(
             auto_policy=False,
         )
         session.flush()
-        return _build_proposal_detail(session, proposal, current_rev)
+        return _build_proposal_detail(session, proposal, current_rev, viewer=actor)
 
 
 def reopen_distillation_item(
@@ -2823,13 +3258,19 @@ def reopen_distillation_item(
     """Reopen an approved/rejected proposal as revision + 1 in pending_review, keeping history."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
+    clustering.sync_before_review(engine, project_id, actor)
     with database_session(engine) as session, session.begin():
         from .synthesis_locks import prepare
 
         prepare(session, project_id, {proposal_id})
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
+        clustering.ensure_current(session, project_id, actor)
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        cases = clustering.proposal_cases(session, project_id, proposal_id, actor)
         proposal = _require_proposal(session, project_id, proposal_id, lock=True)
+        from semantica_agent.modules.semantics.commit_groups import reject_held
+
+        reject_held(session, project_id, proposal_id, actor, permission="distill:manage")
         _require_reconciled(engine, project, proposal, zone_c_git_root)
         if payload.expected_revision is not None:
             _expect_revision(proposal, payload.expected_revision)
@@ -2844,16 +3285,24 @@ def reopen_distillation_item(
         raw_files, _ = reviewed_files(current_rev)
         check_origin(session, project, proposal, actor)
         _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files)
+        from types import SimpleNamespace
+
         from .synthesis_preview import advance_review
 
-        refresh_run = advance_review(session, proposal, proposal.current_revision)
+        prior = SimpleNamespace(
+            project_id=project_id,
+            proposal_id=proposal_id,
+            source=proposal.source,
+            current_revision=proposal.current_revision,
+        )
+        clustering.snapshot_adopted_releases(session, proposal, current_rev, actor.user.user_id)
+        clustering.reset_cases(cases, ts)
         prior_rev_num = proposal.current_revision
         next_revision = prior_rev_num + 1
         proposal.current_revision = next_revision
         _reset_for_review(proposal)
         proposal.updated_at = ts
 
-        _supersede_commit(session, project_id, proposal_id, prior_rev_num, ts)
         new_rev = DistillationRevision(
             revision_id=f"drev_{uuid4().hex[:12]}",
             proposal_id=proposal_id,
@@ -2882,6 +3331,11 @@ def reopen_distillation_item(
             edited_by_username=actor.user.username,
             created_at=ts,
         )
+        reviewed = json.loads(current_rev.impact_summary_json)
+        if "semantic_diff_facts" not in reviewed:
+            freeze_diff(session, project_id, raw_files, reviewed)
+        new_rev.impact_summary_json = json.dumps(reviewed, ensure_ascii=False)
+        new_rev.evidence_sha256 = _revision_digest(new_rev, reviewed)
         if reviewed.get("topic_evidence"):
             for row in reviewed["topic_evidence"]:
                 row["review_revision"] = next_revision
@@ -2890,8 +3344,22 @@ def reopen_distillation_item(
         decision = _review_decision(
             proposal, current_rev, actor, ts, "reopen", payload.comment.strip()
         )
+        sources = clustering.revision_sources(session, current_rev, actor.user.user_id, verify=True)
         session.add(new_rev)
+        if sources:
+            session.flush()
+            clustering.freeze_revision_sources(
+                session,
+                project_id=project_id,
+                actor_user_id=actor.user.user_id,
+                proposal_id=proposal_id,
+                revision=next_revision,
+                sources=sources,
+            )
         session.add(decision)
+        session.flush()
+        refresh_run = advance_review(session, prior, prior_rev_num)
+        _supersede_commit(session, project_id, proposal_id, prior_rev_num, ts)
         _rebase_review(session, refresh_run, settings, actor)
 
         if proposal.linked_draft_id:
@@ -2911,7 +3379,7 @@ def reopen_distillation_item(
             reason_code=f"{project_id}:{proposal_id}:rev{next_revision}",
         )
         session.flush()
-        return _build_proposal_detail(session, proposal, new_rev)
+        return _build_proposal_detail(session, proposal, new_rev, viewer=actor)
 
 
 class RevokeJoinRequest(BaseModel):

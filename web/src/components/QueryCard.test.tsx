@@ -11,7 +11,7 @@ const project={project_id:'proj_dw',name:'数仓甲',type:'warehouse',default_di
 const item={session_id:'s1',title:'核查销售',project_id:'proj_dw',model_id:'a',agent_runner:'pi',dialect:'Presto',lifecycle:'active'};
 const sql="SELECT id FROM dw.sales.orders WHERE dt = '2025-01-01' AND os = 'Android'";
 const pass={passed:true};
-const summary={version:'v1',sha256:'a'.repeat(64),release_id:'rel1',dialect:'Presto',
+const summary={version:'v1',sha256:'8d58d6e7fbfb44967af46929e84debf3f44134182ddf45f7e966a813ecf6c361',release_id:'rel1',dialect:'Presto',
   mapping_commit:'c123',batch:'b456',expires_at:Math.floor(Date.now()/1000)+800,
   request_type:'business_metric',target_names:['销售额'],target_refs:['metric:销售'],dependency_digest:'b'.repeat(64),
   selected_refs:['metric:销售'],refs:['dataset:订单'],preview_limit:20,row_limit:null,

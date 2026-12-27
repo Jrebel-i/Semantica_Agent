@@ -26,7 +26,7 @@ def embedding_config(params: dict, versions: dict[str, int]) -> dict:
     extra = {key: params[key] for key in REVISIONS if key in params}
     extra.setdefault("preprocessing_version", "utf8-v1")
     extra.update(
-        tokenizer_version="mixed-v2",
+        tokenizer_version="mixed-v3",
         card_version="card-v1",
     )
     if "dictionary_version" in extra:

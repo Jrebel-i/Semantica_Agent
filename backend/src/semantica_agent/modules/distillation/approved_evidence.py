@@ -485,7 +485,13 @@ def release_files(db, project, actor, payload):
     ]
 
 
-def enqueue(db, proposal, rev, now):
+def require_publish_mode(delivery_mode):
+    if delivery_mode != "approve_publish":
+        raise AppError.conflict("EVIDENCE_ONLY_REQUIRES_PUBLISH_MODE", "纯证据仅支持批准并发布")
+
+
+def enqueue(db, proposal, rev, now, *, delivery_mode="approve_publish"):
+    require_publish_mode(delivery_mode)
     from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 
     job = submit_job_in_session(
@@ -512,6 +518,7 @@ def enqueue(db, proposal, rev, now):
 
 
 def check_base(project, actor, rev, impact):
-    require_permission(actor, "knowledge:assets", project_id=project.project_id)
+    for permission in ("distill:manage", "knowledge:assets", "builds:manage"):
+        require_permission(actor, permission, project_id=project.project_id)
     if project.git_head != rev.base_c_commit or impact["changed_keys"]:
         raise stale()

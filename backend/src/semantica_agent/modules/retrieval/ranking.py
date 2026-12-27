@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from datetime import UTC, datetime
 from functools import lru_cache
+from itertools import islice, zip_longest
 from sys import float_info
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,17 +24,22 @@ from semantica_agent.modules.operations.usecases import (
 from semantica_agent.modules.projects.models import Project
 
 from .catalog import catalog, supplements
-from .postgres import CHANNEL_LIMIT, candidates
+from .postgres import CHANNEL_LIMIT, candidates, contains_term, dimension_terms, exact_terms
 from .schemas import DebugResults, SearchHit
 
 _ORDER = {"C": 0, "A": 1, "B": 2}
 _RRF_K = 60
 
 
+_LOCAL_TOKEN = re.compile(r"(?<![a-z0-9_.+-])[+-]?[a-z0-9_]+(?:[.+-][a-z0-9_]+)*|[一-鿿]+")
+
+
 def tokens(text):
-    for word in re.findall(r"[a-z0-9_]+|[一-鿿]+", text.casefold()):
+    for word in _LOCAL_TOKEN.findall(text.casefold()):
         if len(word) > 1 and word[0] >= "一":
             yield from (word[i : i + 2] for i in range(len(word) - 1))
+        elif "." in word and word[0] not in "+-" and "-" not in word and "+" not in word:
+            yield from (part for part in word.split(".") if part)
         else:
             yield word
 
@@ -80,12 +86,12 @@ def bm25(query, units):
     return scores
 
 
-def exact(q, units):
+def exact(terms, units):
     return {
         ref: 1.0
         for ref, u in units.items()
-        if q
-        in {
+        if terms
+        & {
             ref.casefold(),
             u.title.casefold(),
             ref.removeprefix("table:").casefold(),
@@ -100,7 +106,7 @@ def _dependencies(project_id, release_id, nodes):
     return {
         ref: (
             (ref.casefold(), title.casefold()),
-            " ".join((ref, title, *aliases)).casefold(),
+            tuple(label.casefold() for label in (ref, title, *aliases)),
             links,
         )
         for ref, title, aliases, links in nodes
@@ -111,10 +117,10 @@ def graph(q, units, release):
     nodes = tuple((ref, u.title, u.aliases, u.links) for ref, u in units.items() if u.zone == "C")
     edges = _dependencies(release.project_id, release.release_id, nodes)
     scores = {}
-    for ref, (keys, label, _) in edges.items():
+    for ref, (keys, labels, _) in edges.items():
         if q in keys:
             scores[ref] = 1.0
-        elif q in label:
+        elif any(contains_term(q, label) for label in labels):
             scores[ref] = 0.8
     for ref in list(scores):
         for linked in edges[ref][2]:
@@ -193,6 +199,46 @@ def search(
         ) from exc
 
 
+def _ranked_buckets(scores, units):
+    buckets = {zone: [] for zone in _ORDER}
+    for ref in scores:
+        buckets[units[ref].zone].append(ref)
+    for bucket in buckets.values():
+        bucket.sort(key=lambda ref: (-scores[ref], ref))
+    return buckets.values()
+
+
+def _round_robin(buckets):
+    for row in zip_longest(*buckets):
+        yield from (item for item in row if item is not None)
+
+
+def _reranked(batch, values):
+    # Work on copies so a malformed response can never partially update the page.
+    buckets = {zone: [] for zone in _ORDER}
+    for hit, value in zip(batch, values, strict=True):
+        buckets[hit.zone].append(hit.model_copy(update={"rerank_score": value}))
+    for bucket in buckets.values():
+        bucket.sort(key=lambda h: (-h.rerank_score, h.ref))
+    # A table snippet covers only part of its schema. Fuse dense rerank positions
+    # with the full-index signals, then put each zone back in its original slots.
+    tables = buckets["B"]
+    position, last = 0, None
+    for hit in tables:
+        if hit.rerank_score != last:
+            position += 1
+            last = hit.rerank_score
+        hit.score += 1 / (_RRF_K + position)
+    tables.sort(key=lambda h: (-h.score, h.ref))
+    result = list(_round_robin(buckets.values()))
+    # Promote the winning zone head within round one. Every larger prefix still
+    # includes that head, and subsequent rounds keep the fixed C/A/B quotas.
+    count = sum(bool(bucket) for bucket in buckets.values())
+    winner = max(range(count), key=lambda i: result[i].rerank_score)
+    result.insert(0, result.pop(winner))
+    return result
+
+
 def rank(engine, settings, release, request, *, user_id=None, permission="retrieval:debug"):
     zones = set(request.zones)
     a_recall_enabled = release.a_recall_enabled and release.manifest.get("a_policy", {}).get(
@@ -212,6 +258,9 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
         )
     units = catalog(release.manifest, zones, candidates=channels)
     by_channel = {}
+    local_terms = set()
+    if not is_pg and ("exact" in selected or "dim_values" in selected):
+        local_terms = exact_terms(q, release.manifest.get("dictionary", ()))
     for kind in selected:
         if kind == "c_graph":
             results = graph(q, units, release)
@@ -220,20 +269,23 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             if kind in {"exact", "lexical"}:
                 # Quarantined paths have no index rows. Only their explanation is visible.
                 blocked = {ref: u for ref, u in units.items() if u.reasons}
-                if kind == "exact":
-                    results.update(exact(q, blocked))
-                elif explanations := bm25(q, blocked):
+                if kind == "exact" and blocked:
+                    results.update(
+                        exact(exact_terms(q, release.manifest.get("dictionary", ())), blocked)
+                    )
+                elif kind == "lexical" and (explanations := bm25(q, blocked)):
                     by_channel["explanation_bm25"] = explanations
         elif kind == "exact":
-            results = exact(q, units)
+            results = exact(local_terms, units)
         elif kind == "lexical":
             results = bm25(q, units)
         elif kind == "dim_values":
+            dimensions = dimension_terms(q, local_terms)
             results = {
                 ref: 1.0
                 for ref, u in units.items()
-                if (u.kind == "concept" and any(q in a.casefold() for a in u.aliases))
-                or (u.eligible and u.kind == "binding" and q in u.aliases)
+                if (u.kind == "concept" or (u.eligible and u.kind == "binding"))
+                and any(a.casefold() in dimensions for a in u.aliases)
             }
         else:
             try:
@@ -244,9 +296,10 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 ) from exc
         by_channel[kind] = results
     for channel, results in by_channel.items():
-        for i, ref in enumerate(sorted(results, key=lambda k: (-results[k], k))[:CHANNEL_LIMIT], 1):
-            scores.setdefault(ref, {})[channel] = results[ref]
-            ranks.setdefault(ref, {})[channel] = i
+        for bucket in _ranked_buckets(results, units):
+            for i, ref in enumerate(bucket[:CHANNEL_LIMIT], 1):
+                scores.setdefault(ref, {})[channel] = results[ref]
+                ranks.setdefault(ref, {})[channel] = i
     more = {}
     if "A" in zones and scores:
         more = supplements(release.manifest, units, set(scores), datetime.now(UTC).date(), q)
@@ -261,7 +314,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
     else:
         # Reranking only permutes the first batch. Later rows cannot affect this page.
         limit = max(request.top_k, CHANNEL_LIMIT if request.rerank_enabled else 0)
-        selected_refs = sorted(fused, key=lambda r: (_ORDER[units[r].zone], -fused[r], r))[:limit]
+        selected_refs = list(islice(_round_robin(_ranked_buckets(fused, units)), limit))
     hits = []
     terms = set(tokens(q))
     for ref in selected_refs:
@@ -292,9 +345,6 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             )
         )
 
-    def order(hit):
-        return (_ORDER[hit.zone], -(hit.rerank_score or 0), -hit.score, hit.ref)
-
     degraded = []
     if hits and request.rerank_enabled and not request.evidence_ref:
         try:
@@ -306,23 +356,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 request.query,
                 [h.title + " " + h.snippet for h in batch],
             )
-            for h, value in zip(batch, values, strict=True):
-                h.rerank_score = value
-            # Table snippets describe only a subset of the schema. Treat their
-            # reranker as another ranked list, preserving full-index signals.
-            ordered = sorted(batch, key=order)
-            position = 0
-            last = None
-            for hit in ordered:
-                if hit.zone == "B":
-                    if hit.rerank_score != last:
-                        position += 1
-                        last = hit.rerank_score
-                    hit.score += 1 / (_RRF_K + position)
-            hits[: len(batch)] = sorted(
-                ordered,
-                key=lambda h: (_ORDER["B"], -h.score, h.ref) if h.zone == "B" else order(h),
-            )
+            hits[: len(batch)] = _reranked(batch, values)
         except (AppError, ValueError, KeyError, OSError, TypeError):
             degraded.append("重排不可用，已保留初排")
     return DebugResults(
@@ -330,6 +364,6 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
         storage_backend=release.storage_backend,
         channels=list(by_channel),
         release_id=release.release_id,
-        hits=hits[: request.top_k],
+        hits=sorted(hits[: request.top_k], key=lambda h: _ORDER[h.zone]),
         degraded=degraded,
     )

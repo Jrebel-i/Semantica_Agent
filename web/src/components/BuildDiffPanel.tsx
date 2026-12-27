@@ -85,6 +85,7 @@ function Tables({ report }: { report: BuildDiff }) {
 interface Props {
   projectId: string;
   canAlign: boolean;
+  warehouse?: boolean;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }
 
@@ -94,7 +95,8 @@ export function BuildDiffPanel(props: Props) {
   return <Comparison key={jobId} {...props} jobId={jobId} />;
 }
 
-function Comparison({ projectId, jobId, canAlign, onUnauthorized }: Props & { jobId: string }) {
+function Comparison({ projectId, jobId, canAlign, warehouse, onUnauthorized }: Props & { jobId: string }) {
+  const isWarehouse = !!warehouse;
   const [query, setQuery] = useState({ jobId, risk: '', cursors: [0] });
   const [page, setPage] = useState<BuildPage | null>(null);
   const [state, setState] = useState<RequestViewState>({ kind: 'loading' });
@@ -107,7 +109,7 @@ function Comparison({ projectId, jobId, canAlign, onUnauthorized }: Props & { jo
     const { generation, signal } = requests.next();
     setPage(null);
     setState({ kind: 'loading', label: '正在读取快照差异…' });
-    void readBuildDiff(projectId, query.jobId, query.risk, query.cursors.at(-1)!, signal).then(result => {
+    void readBuildDiff(projectId, query.jobId, query.risk, query.cursors.at(-1)!, signal, isWarehouse ? 2 : undefined).then(result => {
       if (!requests.isCurrent(generation)) return;
       if (result.ok && result.data) {
         if (query.jobId && result.data.report && result.data.report.job_id !== query.jobId) {
@@ -125,7 +127,7 @@ function Comparison({ projectId, jobId, canAlign, onUnauthorized }: Props & { jo
       });
     });
     return () => requests.abort();
-  }, [projectId, query]);
+  }, [projectId, query, isWarehouse]);
 
   if (!page) return <div className="space-y-4"><PageHeader title="快照差异" /><RequestStateView state={state} /></div>;
   const report = page.report;

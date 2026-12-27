@@ -392,6 +392,7 @@ class NativePlan:
         self.topics = {}
         self.physical = set()
         self.draft_concepts = defaultdict(list)
+        self.draft_docs = {}
         self.augmented = set()
         self._concept_targets = {}
         self.names = defaultdict(list)
@@ -668,6 +669,7 @@ class NativePlan:
 
     def include_draft(self, path, doc):
         # Index uncommitted draft concepts only; drafts are never proof of a published definition.
+        self.draft_docs[path] = doc
         committed = {
             c["annotations"]["semantica"]["ref"]
             for c in self.before.get(path, {}).get("ontology", [])
@@ -871,9 +873,29 @@ class NativePlan:
         if not owner:
             name = _domain(domain)
             path = f"ontology/{name}.ontology.yaml"
-            owner = self.docs[path] = self.owners[path] = dict(
-                version="0.3.0.dev0", name=name, description=domain, ontology=[]
-            )
+            if path in self.draft_docs:
+                owner = self.docs[path] = self.owners[path] = deepcopy(self.draft_docs[path])
+                self.augmented.add(path)
+            else:
+                owner = self.docs[path] = self.owners[path] = dict(
+                    version="0.3.0.dev0", name=name, description=domain, ontology=[]
+                )
+        elif path in self.draft_docs and path not in self.augmented:
+            base = self.before.get(path)
+            original = self.draft_docs[path]
+            if base is None:
+                raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
+            committed = {c["annotations"]["semantica"]["ref"] for c in base.get("ontology", [])}
+            stripped = deepcopy(original)
+            stripped["ontology"] = [
+                c
+                for c in stripped.get("ontology", [])
+                if c["annotations"]["semantica"]["ref"] in committed
+            ]
+            if stripped != base or self.docs[path] != base:
+                raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
+            owner = self.docs[path] = self.owners[path] = deepcopy(original)
+            self.augmented.add(path)
         target_names = {r.target.casefold(), _public_name(r).casefold()}
         if not any(c["annotations"]["semantica"]["ref"] == concept_ref for c in owner["ontology"]):
             same_target = []

@@ -1,6 +1,8 @@
 import { PageControls } from './ui/PageControls';
 import { AlertTriangle, CheckCircle2, Copy, KeyRound, Plus, ShieldOff, Terminal } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { buildMcpTemplates, buildProjectAgentsMd, isSupportedMcpOrigin, mcpEndpoint, safeProjectName } from '../lib/mcpTemplates';
+import { listProjects, type SqlDialect } from '../lib/projectsApi';
 import { firstProjectValues } from '../lib/rbac';
 import { isValidProjectId } from '../lib/routes';
 import { FormError, SelectField, TextField } from './ui/FormControls';
@@ -13,9 +15,11 @@ import {
   revokePersonalServiceAccount,
   verifyPersonalServiceAccount,
   type CreateServiceAccountData,
+  type IssuableProjectOption,
   type ServiceAccountItem,
   type ServiceAccountListData,
 } from '../lib/workspaceApi';
+import { CliContributionsPanel } from './CliContributionsPanel';
 import { AccessibleModal } from './AccessibleModal';
 import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
@@ -29,14 +33,143 @@ interface PersonalMcpSaPanelProps {
 
 const EXPIRY_DAY_OPTIONS = [30, 90, 180, 365] as const;
 
-function endpoint(project: string) {
-  return `${window.location.origin}/mcp/${encodeURIComponent(project)}`;
+const verificationErrors = new Map([
+  ['MCP_SA_INVALID','密钥无效，请核对本人服务账号。'],
+  ['MCP_SA_REVOKED','服务账号已吊销，请重新签发。'],
+  ['MCP_SA_EXPIRED','服务账号已过期，请重新签发。'],
+  ['MCP_SA_PROJECT_MISMATCH','项目不匹配，请使用目标项目的密钥。'],
+  ['MCP_SA_PROJECT_INACTIVE','项目已归档或不可用。'],
+  ['MCP_SA_OWNER_INACTIVE','账号所属用户已停用或不可用。'],
+  ['MCP_SA_PERMISSION_DOWNGRADED','本人项目权限已变更，请核对授权。'],
+  ['MCP_SA_SCOPE_INSUFFICIENT','账号权限范围不足，请核对签发范围。'],
+  ['CREDENTIAL_DTB_KEY_MISSING','请先绑定个人 DTB Dev Key。'],
+  ['NETWORK_ERROR','网络连接失败，请重试。'],
+]);
+
+function accountProjectName(account: ServiceAccountItem) {
+  return safeProjectName(account.project_name ?? '',account.project_id);
 }
 
-function template(project: string) {
-  return JSON.stringify({ mcpServers: { semantica: {
-    type: 'http', url: endpoint(project), headers: { Authorization: 'Bearer ${SEMANTICA_MCP_TOKEN}' },
-  } } }, null, 2);
+const secondary = 'rounded-lg border border-[var(--line)] px-3 py-1.5 text-[13px] hover:bg-[var(--hover)]';
+const step = 'border-t border-[var(--line)] pt-4 text-[15px] font-semibold text-[var(--ink)]';
+const codeBlock = 'max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3 font-mono text-xs leading-relaxed [overflow-wrap:anywhere]';
+
+type Checks = { account: ServiceAccountItem; identity: boolean; project: boolean; scope: boolean; expiresAt: number };
+
+type OnboardingProject = IssuableProjectOption & { defaultDialect?: SqlDialect };
+
+function ProjectRules({project}: {project: OnboardingProject}) {
+  const [dialect, setDialect] = useState<SqlDialect | null>(project.defaultDialect ?? null);
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [preview, setPreview] = useState(false);
+  const [message, setMessage] = useState('');
+  const {project_id, project_type, name} = project;
+  useEffect(() => {
+    if (project_type !== 'warehouse' || project.defaultDialect) return;
+    const controller = new AbortController();
+    void listProjects(controller.signal).then(result => {
+      if (controller.signal.aborted || result.aborted) return;
+      const row = result.ok && result.data?.items?.find(p => p.project_id === project_id &&
+        p.type === project_type && p.status === 'active');
+      if (row && (row.default_dialect === 'Doris' || row.default_dialect === 'Presto')) setDialect(row.default_dialect);
+      else setError(true);
+    });
+    return () => controller.abort();
+  }, [project_id, project_type, project.defaultDialect, attempt]);
+
+  if (!name?.trim()) return <p role="alert">项目名称缺失，无法生成规则。</p>;
+  if (error) return <p role="alert">无法核对项目默认方言。 <button className={secondary} onClick={() => {
+    setError(false); setAttempt(n => n + 1);
+  }}>重试</button></p>;
+  if (project_type === 'warehouse' && !dialect) return <p role="status">正在核对项目默认方言…</p>;
+  const rules = buildProjectAgentsMd({project_id, project_type, name, default_sql_dialect:dialect}, location.origin);
+  function download() {
+    try {
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([rules], {type:'text/markdown;charset=utf-8'}));
+      try {
+        link.download = 'AGENTS.md';
+        link.href = url;
+        link.click();
+        setMessage('已请求下载，请检查浏览器下载记录。');
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+    } catch { setMessage('下载失败，请复制项目规则。'); }
+  }
+  return <>
+    <p>{name} · {dialect ?? '纯知识项目'}。工作区已有 AGENTS.md 时请合并规则，勿覆盖原文件。</p>
+    <div className="flex flex-wrap gap-2">
+      <button className={secondary} aria-expanded={preview} onClick={() => setPreview(!preview)}>{preview ? '收起预览' : '预览'}</button>
+      <button className={secondary} onClick={async () => setMessage(await copyToClipboard(rules) ? '已复制项目规则。' : '复制失败，请展开预览手动复制。')}>复制 AGENTS.md</button>
+      <button className={secondary} onClick={download}>下载 AGENTS.md</button>
+    </div>
+    {message && <p role="status">{message}</p>}
+    {preview && <pre tabIndex={0} data-testid="agents-preview" className={codeBlock}>{rules}</pre>}
+  </>;
+}
+
+function Onboarding({project, checks}: {project: OnboardingProject; checks: Checks | null}) {
+  const templates = useMemo(() => buildMcpTemplates(project.project_id, location.origin, project.project_type),
+    [project.project_id, project.project_type]);
+  const [index, setIndex] = useState(0);
+  const current = templates[index];
+  const script = templates[templates.length - 1].config;
+  const [message, setMessage] = useState('');
+  const [scriptMessage, setScriptMessage] = useState('');
+  const generation = useRef(0);
+  async function copy(text: string) {
+    const request = ++generation.current;
+    const ok = await copyToClipboard(text);
+    if (request === generation.current) setMessage(ok ? '已复制，仅含变量占位符。' : '复制失败，请手动复制。');
+  }
+  function select(next: number) {
+    generation.current++;
+    setMessage('');
+    setIndex(next);
+  }
+  const status = (passed?: boolean) => !checks ? '待验证' : passed ? '通过' : '未确认';
+  return <div className="min-w-0 space-y-3 text-[13px] leading-relaxed text-[var(--sub)] [overflow-wrap:anywhere]">
+    {import.meta.env.DEV && <p>开发环境请确认当前站点已代理 /mcp 路径。默认 Vite 开发服务不转发该路径，工作台验证通过后仍需在同源部署环境自检。</p>}
+    <h3 className={step}>步骤 2 · 选择客户端并复制配置</h3>
+    <p>用本机凭据管理器注入 <code>SEMANTICA_MCP_TOKEN</code>，只填令牌，勿加 Bearer 前缀。确认客户端能展开变量，勿把密钥写入仓库、命令历史或对话。</p>
+    <div role="tablist" aria-label="MCP 客户端" className="flex overflow-x-auto border-b border-[var(--line)]">
+      {templates.map(({name}, i) => <button key={name} role="tab" id={`mcp-tab-${i}`} aria-controls="mcp-config" aria-selected={i === index}
+        tabIndex={i === index ? 0 : -1} onClick={() => select(i)} onKeyDown={event => {
+          const n = templates.length;
+          const next = ({ArrowLeft:(i+n-1)%n, ArrowRight:(i+1)%n, Home:0, End:n-1} as Record<string,number>)[event.key];
+          if (next === undefined) return;
+          event.preventDefault();
+          select(next);
+          document.getElementById(`mcp-tab-${next}`)?.focus();
+        }} className={`shrink-0 border-b-2 px-3 py-2 ${i === index ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]' : 'border-transparent'}`}>{name}</button>)}
+    </div>
+    <div role="tabpanel" id="mcp-config" aria-labelledby={`mcp-tab-${index}`} className="min-w-0 space-y-2">
+      <p>{current.hint}</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span>{current.title}</span>
+        <button className={secondary} data-testid="btn-copy-cli-template" onClick={() => void copy(current.config)}>复制模板</button>
+      </div>
+      <pre className={codeBlock} tabIndex={0}><code data-testid="mcp-cli-command-template">{current.config}</code></pre>
+      {current.command && <><button className={secondary} onClick={() => void copy(current.command)}>复制 Claude Code 命令</button>
+        <pre className={codeBlock}>{current.command}</pre></>}
+      {message && <p role="status">{message}</p>}
+    </div>
+    <h3 className={step}>步骤 3 · 获取项目专属 AGENTS.md</h3>
+    <ProjectRules project={project} />
+    <h3 className={step}>步骤 4 · 分层连接自检</h3>
+    <h4 className="font-semibold">第一层 · 工作台验证账号</h4>
+    <p>在下方本人账号列表选择本项目的「验证账号」，核对密钥、账号有效期和授权。通过后还需在本机测试连接。</p>
+    <div role="status" data-testid="sa-checks" className="flex flex-wrap gap-3 rounded-lg bg-[var(--tint2)] p-3">
+      {checks && <code>{checks.account.client_id}</code>}
+      <span>账号{status(checks?.identity)}</span><span>项目{status(checks?.project)}</span><span>范围{status(checks?.scope)}</span>
+    </div>
+    <h4 className="font-semibold">第二层 · 本机客户端</h4>
+    <p>服务端拒绝带 Origin 的请求，浏览器不可直连 MCP。用 Bash、curl 和 jq 在本机检查协议协商、10 项工具、首搜及 DELETE。首搜无结果表示连接成功，可换词再查。连接失败请检查地址和网络，鉴权失败请检查项目、SA 范围及有效期。</p>
+    <button className={secondary} onClick={async () => setScriptMessage(await copyToClipboard(script) ? '已复制本机自检脚本。' : '复制失败，请在通用 HTTP 标签手动复制。')}>复制本机自检脚本</button>
+    {scriptMessage && <p role="status">{scriptMessage}</p>}
+  </div>;
 }
 
 function active(item: ServiceAccountItem) {
@@ -66,6 +199,7 @@ function ServiceAccounts({
   projectId,
   onUnauthorized,
 }: PersonalMcpSaPanelProps) {
+  const supportedOrigin = isSupportedMcpOrigin(location.origin);
   const [data, setData] = useState<ServiceAccountListData | null>(null);
   const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
@@ -96,6 +230,7 @@ function ServiceAccounts({
   const [revokeTarget, setRevokeTarget] = useState<ServiceAccountItem | null>(null);
 
   const [verifyTarget, setVerifyTarget] = useState<ServiceAccountItem | null>(null);
+  const [checks, setChecks] = useState<Checks | null>(null);
   const [token, setToken] = useState('');
   const [copyMessage, setCopyMessage] = useState('');
   const guardRef = useRef(new RequestGenerationGuard());
@@ -110,7 +245,7 @@ function ServiceAccounts({
   }, []);
 
   async function verify(account: ServiceAccountItem, secret: string) {
-    if (!active(account) || !secret.trim() || submitting || !canUse(account)) return;
+    if (!supportedOrigin || !active(account) || !secret.trim() || submitting || !canUse(account)) return;
     const {signal} = verification.current.next();
     setSubmitting(true);
     const result = await verifyPersonalServiceAccount(account, secret.trim(), signal);
@@ -118,12 +253,24 @@ function ServiceAccounts({
     closeVerify();
     if (result.aborted) return;
     const receipt = result.data;
-    const valid = result.ok && receipt?.sa_id === account.sa_id && receipt.project_id === account.project_id &&
-      receipt.owner_user_id === session?.user.user_id && receipt.client_id === account.client_id && receipt.scope === account.scope &&
-      Date.parse(receipt.expires_at_utc) > Date.now() && active(account);
-    setBanner(valid ? {kind:'ok', text:`${account.client_id} 已通过项目权限验证。请在客户端连接并调用 tools/list。`}
-      : {kind:'error', text:`验证失败，请核对项目、密钥、权限和有效期。请求号 ${result.requestId ?? '未知'}`});
-    if (!valid) void loadServiceAccounts();
+    const identity = result.ok && !!receipt && receipt.sa_id === account.sa_id && receipt.owner_user_id === session?.user.user_id &&
+      receipt.client_id === account.client_id && Date.parse(receipt.expires_at_utc) > Date.now() && active(account);
+    const project = identity && receipt.project_id === account.project_id;
+    const scope = project && receipt.scope === account.scope;
+    const expiresAt = Math.min(Date.parse(account.expires_at_utc), Date.parse(receipt?.expires_at_utc ?? ''));
+    if (scope) {
+      setSelectedTemplateProjectId(account.project_id);
+      setChecks({account, identity, project, scope, expiresAt});
+      setBanner({kind:'ok', text:`${account.client_id} 已通过项目权限验证。请在客户端连接并调用 tools/list。`});
+      return;
+    }
+    if (account.project_id === activeTemplateProject?.project_id) {
+      setChecks({account, identity, project, scope, expiresAt});
+    }
+    const reason = verificationErrors.get(result.code) ?? '请核对项目、密钥、权限和有效期。';
+    const safeCode = result.code && /^[A-Z0-9_]{2,64}$/.test(result.code) ? `（${result.code}）` : '';
+    setBanner({kind:'error', text:`${account.client_id} 验证失败${safeCode}，${reason} 请求号 ${result.requestId ?? '未知'}`});
+    void loadServiceAccounts();
   }
 
   const loadServiceAccounts = useCallback(async () => {
@@ -176,14 +323,18 @@ function ServiceAccounts({
       const grant = grants ? grants.get(project.project_id)
         : session.authorized_projects?.find(p => p.project_id === project.project_id);
       const permissions = grant?.effective_permissions;
-      if (!isValidProjectId(project.project_id) || grant?.status !== 'active' ||
+      if (!isValidProjectId(project.project_id) || grant?.status !== 'active' || grant.type !== project.project_type ||
+          !['warehouse', 'knowledge_only'].includes(project.project_type) ||
           !Array.isArray(permissions) || !permissions.includes('ask:chat')) return [];
       const scopes = project.scopes?.filter(scope => Array.isArray(scope.required_permissions) &&
         scope.required_permissions.every(p => permissions.includes(p)) &&
         (scope.code !== 'knowledge_and_query' || (grant.type === 'warehouse' && project.project_type === 'warehouse')))
         .map(scope => scope.code === 'knowledge_and_query' && !session.credential_status?.dtb_dev_key_bound
           ? { ...scope, disabled_reason: '请先绑定个人 DTB Dev Key' } : scope);
-      return scopes?.length ? [{ ...project, scopes }] : [];
+      const dialect = grant.default_dialect;
+      const defaultDialect: SqlDialect | undefined = project.project_type === 'warehouse' &&
+        (dialect === 'Doris' || dialect === 'Presto') ? dialect : undefined;
+      return scopes?.length ? [{ ...project, name:safeProjectName(project.name ?? '',project.project_id), scopes, defaultDialect }] : [];
     });
   }, [data, session]);
   const canUse = useCallback((account: ServiceAccountItem) => {
@@ -231,6 +382,44 @@ function ServiceAccounts({
       null,
     [issuableProjects, selectedTemplateProjectId],
   );
+
+  useLayoutEffect(() => {
+    if (!checks) return;
+    const {account, scope, expiresAt} = checks;
+    if (account.project_id !== activeTemplateProject?.project_id || !canUse(account)) {
+      setChecks(null);
+      setBanner(current => current?.kind === 'ok' ? null : current);
+      return;
+    }
+    // A failed verification remains diagnostic even when the refresh confirms revocation.
+    if (!scope) return;
+    const row = items.find(item => item.sa_id === account.sa_id && item.project_id === account.project_id);
+    if (!row || row.status === 'revoked' || row.revoked_at_utc || row.scope !== account.scope) {
+      setChecks(null);
+      setBanner(current => current?.kind === 'ok' ? null : current);
+      return;
+    }
+    const deadline = Math.min(expiresAt, Date.parse(row.expires_at_utc));
+    let timer: number | undefined;
+    function recheck() {
+      window.clearTimeout(timer);
+      const remaining = deadline - Date.now();
+      if (row?.status !== 'active' || !(remaining > 0)) {
+        setChecks(null);
+        setBanner(current => current?.kind === 'error' ? current : {kind:'error', text:`${account.client_id} 验证已过期，请核对有效期并重新验证。`});
+        return;
+      }
+      timer = window.setTimeout(recheck, Math.min(remaining, 2_147_483_647));
+    }
+    recheck();
+    window.addEventListener('focus',recheck);
+    document.addEventListener('visibilitychange',recheck);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus',recheck);
+      document.removeEventListener('visibilitychange',recheck);
+    };
+  }, [checks, activeTemplateProject, canUse, items, setBanner]);
 
   const selectedIssueProject = useMemo(
     () =>
@@ -289,7 +478,7 @@ function ServiceAccounts({
 
   const handleSubmitIssue = async (event: FormEvent) => {
     event.preventDefault();
-    if (issuing || !EXPIRY_DAY_OPTIONS.some(days => days === expiresDays)) return;
+    if (!supportedOrigin || issuing || !EXPIRY_DAY_OPTIONS.some(days => days === expiresDays)) return;
     if (!selectedIssueProject) {
       setIssueError('当前没有可签发服务账号的授权项目。');
       return;
@@ -328,6 +517,7 @@ function ServiceAccounts({
       return;
     }
 
+    setChecks(null);
     setSelectedTemplateProjectId(issued.project_id);
     setCopyMessage('');
     setIssueOpen(false);
@@ -362,6 +552,7 @@ function ServiceAccounts({
       return;
     }
 
+    setChecks(null);
     setData(prev => prev && ({ ...prev, items: prev.items?.map(row =>
       row.sa_id === revokeTarget.sa_id ? {...row, status:'revoked' as const} : row) }));
     const revokedClientId = revokeTarget.client_id;
@@ -379,14 +570,13 @@ function ServiceAccounts({
   };
 
   const previewClientId = `sa_${selectedIssueProject?.project_id ?? '<project>'}_${session?.user.username ?? '<user>'}_${nameSuffix.trim() || '<suffix>'}`;
-  const cliCommandTemplate = activeTemplateProject ? template(activeTemplateProject.project_id) : '';
-  const cliEndpointPath = activeTemplateProject ? endpoint(activeTemplateProject.project_id) : '';
+  const cliEndpointPath = supportedOrigin && activeTemplateProject ? mcpEndpoint(activeTemplateProject.project_id,location.origin) : '地址不可用';
 
-  const accounts = <>
+  const issueHeader = <>
       {/* Header & Action */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-[17px] font-semibold">本地接入（项目 MCP 服务账号）</h2>
+          <h2 className="text-[17px] font-semibold">步骤 1 · 选择项目与签发本人 SA</h2>
           <p className="mt-1 text-[13px] text-[var(--muted)]">
             默认仅列出本人签发的服务账号。权限严格受限于本人在目标项目上的有效角色，关闭一次性弹窗或刷新后不再保留明文密钥。
           </p>
@@ -395,7 +585,7 @@ function ServiceAccounts({
         <button
           type="button"
           data-testid="btn-open-issue-sa"
-          disabled={loading || !!loadError || issuableProjects.length === 0}
+          disabled={!supportedOrigin || loading || !!loadError || issuableProjects.length === 0}
           onClick={openIssueModal}
           className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
@@ -404,6 +594,9 @@ function ServiceAccounts({
         </button>
       </div>
 
+  </>;
+  const accounts = <>
+      <h3 className={step}>本人服务账号 · 全部项目</h3>
       <ActionBanner banner={banner} testId="mcp-sa-action-banner" />
 
       {/* Search & Status Filter */}
@@ -492,7 +685,7 @@ function ServiceAccounts({
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
                       <span>
-                        项目：{item.project_name}（<span className="font-mono">{item.project_id}</span>）
+                        项目：{accountProjectName(item)}（<span className="font-mono">{item.project_id}</span>）
                       </span>
                       <span>范围：{item.scope_label}</span>
                     </div>
@@ -513,7 +706,7 @@ function ServiceAccounts({
                   <div className="flex shrink-0 items-center gap-2">
                     {usable && canUse(item) && <button
                       className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs" data-testid={`btn-verify-sa-${item.sa_id}`}
-                      onClick={() => { setVerifyTarget(item); setBanner(null); }}>验证账号</button>}
+                      disabled={!supportedOrigin} onClick={() => setVerifyTarget(item)}>验证账号</button>}
                     {usable && (
                       <button
                         type="button"
@@ -539,6 +732,7 @@ function ServiceAccounts({
 
   return (
     <div data-testid="personal-mcp-sa-panel" className="flex min-w-0 flex-col gap-5">
+      {issueHeader}
       {!loading && data && !activeTemplateProject && <p role="status">暂无可接入的授权项目，请核对项目状态和问数权限。</p>}
       {activeTemplateProject && <section
         data-testid="mcp-cli-template-card"
@@ -556,7 +750,7 @@ function ServiceAccounts({
               aria-label="选择命令模板项目"
               data-testid="select-cli-template-project"
               value={activeTemplateProject?.project_id ?? ''}
-              onChange={(e) => setSelectedTemplateProjectId(e.target.value)}
+              onChange={(e) => { setSelectedTemplateProjectId(e.target.value); setBanner(null); }}
               className="h-[34px] max-w-full rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
             >
               {issuableProjects.map((proj) => (
@@ -568,43 +762,24 @@ function ServiceAccounts({
           )}
         </div>
 
-        <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--rail)]">
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-2">
-            <span className="font-mono text-[11.5px] text-[var(--muted)]">mcp.json 配置模板</span>
-            <button
-              type="button"
-              data-testid="btn-copy-cli-template"
-              onClick={() => {
-                void copyToClipboard(cliCommandTemplate).then(ok => {
-                  setBanner(ok ? {kind:'ok', text:'已复制配置模板，仅含变量占位符。'} : {kind:'error', text:'复制失败，请手动复制模板。'});
-                });
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] font-medium text-[var(--sub)] transition-colors hover:bg-[var(--sheet)] hover:text-[var(--accent)]"
-            >
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>复制模板</span>
-            </button>
+        {supportedOrigin ? <Onboarding key={JSON.stringify([activeTemplateProject.project_id, activeTemplateProject.project_type, activeTemplateProject.name, activeTemplateProject.defaultDialect])}
+          project={activeTemplateProject} checks={checks} /> : <>
+          <p role="alert">当前地址不安全。请使用 HTTPS 打开工作台。HTTP 仅支持 127.0.0.1 或 [::1]，不支持 localhost。签发、验证和导出已停用。</p>
+          <div className="flex flex-wrap gap-2 opacity-60">
+            <button disabled className={secondary} data-testid="btn-copy-cli-template">复制模板</button>
+            <button disabled className={secondary}>复制 AGENTS.md</button>
+            <button disabled className={secondary}>下载 AGENTS.md</button>
+            <button disabled className={secondary}>复制本机自检脚本</button>
           </div>
-          <pre className="overflow-x-auto p-3.5 font-mono text-[12px] leading-relaxed text-[var(--ink)]">
-            <code data-testid="mcp-cli-command-template" className="break-all whitespace-pre-wrap">
-              {cliCommandTemplate}
-            </code>
-          </pre>
-        </div>
-
-        <div className="rounded-xl bg-[var(--tint2)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--sub)]">
-          <h4 className="mb-1 font-medium text-[var(--ink)]">验证连接</h4>
-          <ol className="list-decimal space-y-1 pl-5 [overflow-wrap:anywhere]">
-            <li>在支持变量替换的客户端设置 <code className="rounded bg-[var(--sheet)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--ink)]">SEMANTICA_MCP_TOKEN</code>。</li>
-            <li>验证账号后连接该地址，依次调用 initialize、notifications/initialized 和 tools/list 检查连接。</li>
-          </ol>
-        </div>
+        </>}
       </section>}
 
       {accounts}
+      {session?.user.status==='active' && (session.user.permissions.includes('personal:workspace') || session.user.permissions.includes('admin:platform')) &&
+        <CliContributionsPanel session={session} projectId={projectId} onUnauthorized={onUnauthorized}/>}
       <AccessibleModal open={!!verifyTarget} title="验证服务账号" onClose={closeVerify}>
         {verifyTarget && <form className="space-y-3 text-sm" onSubmit={e => { e.preventDefault(); void verify(verifyTarget, token); }}>
-          <p>{verifyTarget.client_id} · {verifyTarget.project_name} · {verifyTarget.scope_label}</p>
+          <p>{verifyTarget.client_id} · {accountProjectName(verifyTarget)} · {verifyTarget.scope_label}</p>
           <label className="block">服务账号密钥
             <input className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2" type="password" data-initial-focus
               autoComplete="off" disabled={submitting} value={token} onChange={e => {
@@ -706,7 +881,7 @@ function ServiceAccounts({
             </div>
             <div>
               有效期：{expiresDays} 天 · 接入端点：
-              <span className="font-mono">{selectedIssueProject ? endpoint(selectedIssueProject.project_id) : '-'}</span>
+              <span className="font-mono">{supportedOrigin && selectedIssueProject ? mcpEndpoint(selectedIssueProject.project_id,location.origin) : '-'}</span>
             </div>
           </div>
 
@@ -754,7 +929,7 @@ function ServiceAccounts({
                 账号：<span className="font-mono text-[var(--ink)]">{oneTimeSecretData.service_account.client_id}</span>
               </div>
               <div>
-                项目：{oneTimeSecretData.service_account.project_name}（
+                项目：{accountProjectName(oneTimeSecretData.service_account)}（
                 <span className="font-mono">{oneTimeSecretData.service_account.project_id}</span>） ·
                 范围：{oneTimeSecretData.service_account.scope_label}
               </div>
@@ -789,7 +964,7 @@ function ServiceAccounts({
               <div className="text-[12px] font-medium">Streamable HTTP 配置（仅含占位符）</div>
               <pre className="overflow-x-auto font-mono text-[11px] text-[var(--muted)]">
                 <code data-testid="sa-one-time-cli-template" className="break-all whitespace-pre-wrap">
-                  {template(oneTimeSecretData.service_account.project_id)}
+                  {supportedOrigin && selectedIssueProject && buildMcpTemplates(selectedIssueProject.project_id, location.origin, selectedIssueProject.project_type)[0].config}
                 </code>
               </pre>
             </div>
@@ -823,7 +998,7 @@ function ServiceAccounts({
               <div className="font-semibold">即将吊销的账号明细</div>
               <div className="break-all font-mono text-[12px]">{revokeTarget.client_id}</div>
               <div className="text-[12px]">
-                项目：{revokeTarget.project_name}（{revokeTarget.project_id}） · 范围：
+                项目：{accountProjectName(revokeTarget)}（{revokeTarget.project_id}） · 范围：
                 {revokeTarget.scope_label}
               </div>
               <div className="text-[12px]">原到期时间：{revokeTarget.expires_at_utc}</div>

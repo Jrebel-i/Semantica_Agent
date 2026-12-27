@@ -2,13 +2,16 @@
 
 import secrets
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_agent_runners_and_probes import _seed_user
 from test_chat_runs import BODY, events, setup
 from test_chat_sessions import API, data
 from test_chat_sessions import chat as chat
+from test_native_knowledge_topics import sources as sources
 from test_personal_model_pool import SYNC
+from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.chat.shares import ChatShare
@@ -57,6 +60,86 @@ def prepare(chat):
 def publish(client, path, share):
     created = data(client.patch(path, json={"share": share}))
     return BASE + created["shares"][0]["share_id"]
+
+
+def test_preview_accepts_native_business_refs_only(chat):
+    client, path, share = prepare(chat)
+    mid = share["message_id"]
+    for kind in ("metric", "scenario", "knowledge", "rule", "pending_metric", "field", "unknown"):
+        evidence(client, mid, ref=f"{kind}:sales__orders")
+        response = client.post(
+            path + "/share-preview?project_id=kb_gamma", json=dict(message_id=mid)
+        )
+        # Structured scenario:/metric: are shareable; free-form knowledge:/rule: and
+        # unallowed prefixes fail closed per S10.
+        if kind in ("knowledge", "rule", "pending_metric", "field", "unknown"):
+            assert response.status_code == 422 and response.json()["code"] == "CHAT_SHARE_UNSAFE"
+        else:
+            preview = data(response)
+            assert preview["answer_summary"] == ANSWER
+            assert set(preview) == {
+                "question_summary",
+                "answer_summary",
+                "release_id",
+                "preview_digest",
+            }
+
+
+def test_previous_share_policy_requires_a_new_preview(chat, monkeypatch):
+    from semantica_agent.modules.chat import share_preview
+
+    with monkeypatch.context() as patch:
+        patch.setattr(share_preview, "_POLICY", "chat-share-v1")
+        client, path, share = prepare(chat)
+    response = client.patch(path, json={"share": share})
+    assert response.status_code == 409 and response.json()["code"] == "CHAT_SHARE_PREVIEW_STALE"
+    with Session(client.app.state.engine) as db:
+        assert db.scalar(select(ChatShare)) is None
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_published_topic_alone_blocks_while_healthy_metric_turn_shares_metric_only(
+    warehouse, sources, mixed
+):
+    from native_adp_helpers import build_release, native_files
+    from native_adp_helpers import prepare as prepare_warehouse
+    from native_query_helpers import chat_path
+    from test_native_knowledge_topics import (
+        GMV,
+        PARA,
+        REF,
+        bind,
+        commit,
+        files,
+        propose,
+        shared,
+        topic,
+    )
+
+    def stream(request):
+        yield {"type": "ready"}
+        yield {"type": "search"}
+        yield {"type": "text", "text": "已核对。"}
+        yield {"type": "completed"}
+
+    client = warehouse[0]
+    prepare_warehouse(warehouse)
+    span = sources("结算流程")
+    assets = files(shared()) if mixed else native_files()
+    doc = topic(f"# 订单结算\n\n## 异常处理\n\n{PARA}\n")
+    commit(client, propose(client, [*assets, doc], bind([span])))
+    build_release(client)
+    path = chat_path(client)
+    client.app.state.chat_sandbox.stream = stream
+    body = dict(BODY, content=GMV if mixed else REF, dialect="Doris")
+    frames = events(client.post(path + "/messages", json=body))
+    message = dict(message_id=frames[0]["message_id"])
+    response = client.post(path + "/share-preview", json=message)
+    if mixed:
+        preview = data(response)
+        assert PARA not in str(preview) and "订单结算" not in str(preview)
+    else:
+        assert response.status_code == 422 and response.json()["code"] == "CHAT_SHARE_UNSAFE"
 
 
 def test_share_is_fixed_and_rechecks_access(chat):

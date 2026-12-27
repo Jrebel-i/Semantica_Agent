@@ -46,6 +46,8 @@ def _describe(view, tables, names):
     rows = []
     for name in names:
         table = tables[name]
+        raw = table["grain_candidates"]
+        proof = view.get("grain_proofs", {}).get(name)
         columns = []
         for c in table["columns"]:
             column = {key: c[key] for key in ("name", "data_type", "comment")}
@@ -57,7 +59,9 @@ def _describe(view, tables, names):
             dict(
                 table_fqn=name,
                 comment=table["table_comment"],
-                grain=table["grain_candidates"],
+                raw_grain_candidates=raw,
+                grain=raw or (proof["columns"] if proof else []),
+                grain_source="verified_b1" if raw else ("verified_declaration" if proof else None),
                 partition_columns=[
                     dict(name=c, required=True, format=None) for c in table["partition_columns"]
                 ],

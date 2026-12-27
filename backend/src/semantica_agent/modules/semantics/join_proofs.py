@@ -141,7 +141,7 @@ def report_for(session, expected, digest):
     return report.model_dump()
 
 
-def review_reports(session, project, files, batch_id):
+def review_reports(session, project, files, batch_id, *, actor_user_id, grain_permission):
     """Validate the actual proposed bytes, before both S11 approval and Git commit."""
     from .baselines import current_files, load_documents
     from .ledger import analyze
@@ -163,7 +163,8 @@ def review_reports(session, project, files, batch_id):
         return {}
     docs = load_documents(current_files(session, project.project_id).values())
     items = analyze(
-        session, project, docs | changed, batch_id, include_yaml=False, reviewing=targets
+        session, project, docs | changed, batch_id, include_yaml=False, reviewing=targets,
+        actor_user_id=actor_user_id, grain_permission=grain_permission,
     )
     reports = {}
     for ref in sorted(targets):
@@ -175,8 +176,11 @@ def review_reports(session, project, files, batch_id):
     return reports
 
 
-def require_join_reports(session, project, files, batch_id):
-    for ref, report in review_reports(session, project, files, batch_id).items():
+def require_join_reports(session, project, files, batch_id, *, actor_user_id, grain_permission):
+    for ref, report in review_reports(
+        session, project, files, batch_id,
+        actor_user_id=actor_user_id, grain_permission=grain_permission,
+    ).items():
         if report.get("error"):
             raise AppError.conflict("JOIN_REPORT_INVALID", f"{ref} · {report['error']}")
 

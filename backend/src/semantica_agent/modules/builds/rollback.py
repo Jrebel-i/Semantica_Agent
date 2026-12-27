@@ -84,7 +84,14 @@ def rollback(
         require_native_release(project, after)
         if after["b_version"]:
             check_scope(session, settings, pid, after)
-        blocked = _runtime_blocks(session, settings, project, after)
+        blocked = _runtime_blocks(
+            session,
+            settings,
+            project,
+            after,
+            actor_user_id=actor.user.user_id,
+            permission="builds:manage",
+        )
         old, new = _dependencies(before), _dependencies(after)
         latest = latest_success(session, pid) if after["b_version"] else None
         preview = RollbackPreview(
@@ -117,12 +124,24 @@ def rollback(
         live = resolve_job_actor(
             session, user_id=actor.user.user_id, job_id=request_id, project_id=pid
         )
-        project_for(session, pid, live, write=True)
+        locked_project = project_for(session, pid, live, write=True)
         _available(session, pid)
-        if current_id(session, pid) != expected or baseline(session, pid, target) != after:
+        # Reopen the exact sealed view under #20. Consent may have been revoked
+        # during index verification even when the release digest is unchanged.
+        locked_target = baseline(session, pid, target)
+        if current_id(session, pid) != expected or locked_target != after:
             _changed()
-        if after["b_version"]:
-            check_scope(session, settings, pid, after)
+        if locked_target["b_version"]:
+            check_scope(session, settings, pid, locked_target)
+        blocked = _runtime_blocks(
+            session,
+            settings,
+            locked_project,
+            locked_target,
+            actor_user_id=live.user.user_id,
+            permission="builds:manage",
+        )
+        preview.disabled = sorted(after["quarantine"].keys() | blocked.keys())
         from .pg_retention import pin_release
 
         pin_release(session, actor.user.user_id, pid, target)

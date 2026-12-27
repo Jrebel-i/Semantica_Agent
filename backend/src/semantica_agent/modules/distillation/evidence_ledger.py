@@ -441,19 +441,36 @@ def attach_discovery(db, gathered, *, user_id, task_id, frozen, target, source, 
 
 def require_reviewed(db, proposal, user_id, settings=None):
     """Both individual and batch decisions pass through this fence."""
-    from .evidence_sources import reauthorize
+    from semantica_agent.modules.iam.usecases import resolve_job_actor
 
+    from .evidence_sources import reauthorize
+    from .evolution import clustering
+    from .models import DistillationRevision
+    from .regeneration_sources import verified_inputs
+
+    actor = resolve_job_actor(db, user_id=user_id, job_id="review", project_id=proposal.project_id)
+    channels = {proposal.source}
+    if clustering.can_manage(actor, proposal.project_id):
+        rev = db.scalar(
+            select(DistillationRevision).filter_by(
+                project_id=proposal.project_id,
+                proposal_id=proposal.proposal_id,
+                revision=proposal.current_revision,
+            )
+        )
+        sources, _ = verified_inputs(db, proposal, rev, user_id, require_current=False)
+        channels.update(source["source_channel"] for source in sources)
     runs = reviewed_runs(db, proposal, lock=True)
     for run in runs:
         reauthorize(db, user_id=user_id, settings=settings, frozen=run.frozen)
-        if proposal.source not in ("migration", "manual"):
+        if channels & {"b_zone_alignment", "conversation", "coldstart", "correction", "gaps"}:
             from .regeneration_sources import verify_link
 
             verify_link(db, proposal, run.frozen, user_id, refreshed=bool(run.previous_id))
     if runs and proposal.source != "manual":
         from .synthesis_draft import check_routes
 
-        check_routes(db, proposal, runs)
+        check_routes(db, proposal, runs, actor_user_id=user_id)
 
 
 def reviewed_runs(db, proposal, *, lock=False):

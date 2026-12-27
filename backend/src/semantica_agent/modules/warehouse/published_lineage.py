@@ -57,14 +57,28 @@ def _bundle(session, view, entry):
             ZoneBTableSnapshot.table_fqn == entry["table_fqn"],
         )
     )
-    if not row or not entry["lineage_collected"]:
+    return verify_bundle(row, entry)
+
+
+def verify_bundle(row, entry):
+    """Bind all three snapshot layers to a verified manifest entry."""
+    if (
+        not row
+        or not row.lineage_collected
+        or not entry["lineage_collected"]
+        or row.table_fqn != entry["table_fqn"]
+        or row.b1_sha256 != entry["b1_sha256"]
+    ):
         raise ValueError
     for name, raw in (
         ("b1", row.b1_ossie_yaml),
         ("b2", row.b2_lineage_json),
         ("b3", row.b3_etl_sql),
     ):
-        if hashlib.sha256(raw.encode()).hexdigest() != entry[name + "_sha256"]:
+        if (
+            not isinstance(raw, str)
+            or hashlib.sha256(raw.encode()).hexdigest() != entry[name + "_sha256"]
+        ):
             raise ValueError
     schema = load_strict_yaml(row.b1_ossie_yaml)
     columns = {c["name"] for c in schema["columns"]}

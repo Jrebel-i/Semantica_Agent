@@ -211,7 +211,10 @@ class PinnedZoneBCatalog(_Pinned):
         )
 
     @classmethod
-    def from_session(cls, db: Session, project_id: str, b_snapshot_ref: str) -> Self:
+    def from_session(
+        cls, db: Session, project_id: str, b_snapshot_ref: str, *,
+        actor_user_id: str | None = None, grain_permission: str = "distill:manage",
+    ) -> Self:
         """Load only the requested imported batch and project, with no writes."""
         with db.no_autoflush:
             batch_row = db.execute(
@@ -282,6 +285,7 @@ class PinnedZoneBCatalog(_Pinned):
                     ZoneBTableSnapshot.table_fqn,
                     ZoneBTableSnapshot.columns_json,
                     ZoneBTableSnapshot.partition_columns_json,
+                    ZoneBTableSnapshot.schema_core_hash,
                     ZoneBTableSnapshot.grain_candidates_json,
                     ZoneBTableSnapshot.query_policy,
                     ZoneBTableSnapshot.project_id,
@@ -292,9 +296,30 @@ class PinnedZoneBCatalog(_Pinned):
                     ZoneBTableSnapshot.batch_id == b_snapshot_ref,
                 )
                 .order_by(ZoneBTableSnapshot.table_fqn)
-            ).mappings()
+            ).mappings().all()
+            from ..warehouse.grain import load_grain_declarations, resolve_grain_proof
+
+            missing = [r["table_fqn"] for r in rows if r["query_policy"] == "queryable"
+                       and json.loads(r["grain_candidates_json"]) == []]
+            declarations = load_grain_declarations(
+                db, project_id, b_snapshot_ref, batch_scope_hash, missing,
+                actor_user_id=actor_user_id, permission=grain_permission,
+            )
+            effective = []
+            for row in rows:
+                raw = json.loads(row["grain_candidates_json"])
+                if raw == [] and row["query_policy"] == "queryable":
+                    proof = resolve_grain_proof(
+                        db, project_id=project_id, batch_id=b_snapshot_ref,
+                        scope_hash=batch_scope_hash, schema_core_hash=row["schema_core_hash"],
+                        table_fqn=row["table_fqn"], raw_grain_candidates=raw,
+                        declarations=declarations,
+                    )
+                    if proof:
+                        row = dict(row, grain_candidates=proof.columns)
+                effective.append(row)
             return cls.from_tables(
-                rows,
+                effective,
                 b_snapshot_ref=b_snapshot_ref,
                 snapshot_status=snapshot_status,
                 project_id=project_id,

@@ -203,9 +203,10 @@ def dispatch(request, raw, actor):
             if model is TurnSession
             else (McpSession.sa_id == actor.sa_id,)
         )
+        session_hash = hashlib.sha256(sid.encode()).hexdigest()
         context = session.scalar(
             select(model).where(
-                model.session_hash == hashlib.sha256(sid.encode()).hexdigest(),
+                model.session_hash == session_hash,
                 *identity,
                 model.project_id == actor.project_id,
                 model.user_id == actor.owner_user_id,
@@ -367,13 +368,30 @@ def call_tool(request, session, context, actor, rid, params, tool):
         from semantica_agent.modules.query.plans import invalidate_cli
 
         try:
-            # Replays do not mutate search state. Keep the session live through registration.
+            # Capture the caller's pre-lock turn before waiting on Project/McpSession.
+            if not web:
+                from . import feedback_context, rate_limit
+
+                rate_limit.gateway(request.app.state, context.user_id)
+            original_revision = context.revision
+            original_turn = (context.decision or {}).get("turn_id")
+            args_digest = hashlib.sha256(
+                json.dumps(args, sort_keys=True, ensure_ascii=False).encode()
+            ).hexdigest()
             if web:
                 run = turn.check(session, request, context)
                 from semantica_agent.modules.query.plans import QueryPlan, web_slot
 
                 if session.get(QueryPlan, web_slot(run.session_id, run.message_id)):
                     return tool_result(rid, "QUERY_ALREADY_VALIDATED", True)
+            else:
+                from semantica_agent.modules.projects.models import Project
+
+                project = session.get(
+                    Project, context.project_id, with_for_update=True, populate_existing=True
+                )
+                if not project or project.status != "active":
+                    return tool_result(rid, "MCP_SESSION_CHANGED", True)
             model = type(context)
             active = session.scalar(
                 select(model)
@@ -387,6 +405,20 @@ def call_tool(request, session, context, actor, rid, params, tool):
             )
             if not active:
                 return tool_result(rid, "MCP_SESSION_CHANGED", True)
+            if not web:
+                live_decision = active.decision or {}
+                same_turn = (
+                    active.revision == original_revision
+                    and live_decision.get("turn_id") == original_turn
+                )
+                same_gap_replay = bool(
+                    live_decision.get("gap_id")
+                    and live_decision.get("gap_from_revision") == original_revision
+                    and live_decision.get("gap_from_turn") == original_turn
+                    and live_decision.get("gap_request_digest") == args_digest
+                )
+                if not (same_turn or same_gap_replay):
+                    return tool_result(rid, "MCP_SESSION_CHANGED", True)
             if context.release_id:
                 if context.backend != "postgresql":
                     return tool_result(rid, "MCP_SESSION_CHANGED", True)
@@ -397,12 +429,33 @@ def call_tool(request, session, context, actor, rid, params, tool):
                     context.release_id,
                     permission="ask:chat",
                 )
-            data = gap(session, context, args)
+            if web:
+                data = gap(session, context, args)
+            elif (context.decision or {}).get("gap_id"):
+                if context.decision.get("gap_request_digest") != args_digest:
+                    return tool_result(rid, "请新建 MCP 会话继续后续问题", True)
+                data = feedback_context.receipt_data(
+                    context.decision["gap_id"],
+                    context.decision.get("confirmed_draft", False),
+                    context.decision.get("gap_status", "open"),
+                )
+            else:
+                data = feedback_context.report(session, context, args)
             if web:
                 turn.finish_gap(session, run, data)
             elif not (context.decision or {}).get("gap_id"):
                 invalidate_cli(session, context)
-                context.decision = {"gap_id": data["gap_id"]}
+                context.decision = {
+                    "gap_status": data["status"],
+                    "gap_id": data["gap_id"],
+                    # Replaying a confirmed choice returns its original receipt.
+                    "confirmed_draft": bool(
+                        context.active_clarification and data["auto_draft_triggered"]
+                    ),
+                    "gap_from_turn": original_turn,
+                    "gap_from_revision": original_revision,
+                    "gap_request_digest": args_digest,
+                }
                 context.active_clarification = None
             session.commit()
             return tool_result(rid, data, notice=data["user_facing_notice"])
@@ -483,12 +536,20 @@ def call_tool(request, session, context, actor, rid, params, tool):
 
         session.flush()
         invalidate_cli(session, context)
+    business = False
     if name == "validate_sql":
         session.flush()
         require_active(session, plan)
         if not web:
+            from semantica_agent.modules.query.targets import KIND
+
+            business = (plan.cli_request or {}).get("kind") == KIND
             session.add(plan)
     session.commit()
+    if business:
+        from semantica_agent.modules.query.cli_business import NOTICE
+
+        data["reason"] = notice = NOTICE
     response = tool_result(rid, data, notice=notice)
     if name == "sample_table_data":
         response.headers["Cache-Control"] = "no-store"

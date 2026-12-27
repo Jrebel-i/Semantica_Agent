@@ -23,7 +23,7 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_jobs_in
 from semantica_agent.modules.query.execution import evaluation_target
 from semantica_agent.modules.workspace.model_pool import _binding_ref, _credential, personal_models
 
-from . import cases, run_queries
+from . import cases, diagnostics, run_queries
 from .router import _list_snapshot, _uid
 from .runs import (
     KIND,
@@ -42,7 +42,7 @@ from .runs import (
 )
 from .tickets import authorize
 
-router = APIRouter(prefix="/api/v1/eval/{project_id}/runs", tags=["evaluation"])
+runs = APIRouter(prefix="/api/v1/eval/{project_id}/runs", tags=["evaluation"])
 ITEM = "/{run_id}/cases/{case_id}"
 
 
@@ -78,12 +78,20 @@ def snapshot(state, db, actor, project, config, view):
 
 
 def enqueue(db, batch, tasks):
+    release_id = batch.snapshot["release_id"]
+    backend = batch.snapshot["backend"]
     inputs = [
         SubmitJobInput(
             project_id=batch.project_id,
             kind=KIND,
             dedupe_key=task.turn_id + ("-compare" if task.execution_ids else "-infer"),
-            payload=dict(run_id=batch.run_id, case_id=task.case_id),
+            input_version=f"{release_id}:{backend}",
+            payload=dict(
+                run_id=batch.run_id,
+                case_id=task.case_id,
+                release_id=release_id,
+                backend=backend,
+            ),
         )
         for task in tasks
     ]
@@ -106,7 +114,7 @@ def snapshot_changed():
     )
 
 
-@router.post("")
+@runs.post("")
 def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[EvalReport]:
     state = request.app.state
     factory = create_session_factory(state.engine)
@@ -199,7 +207,7 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
         return reply(request, report(db, batch, state.settings))
 
 
-@router.get("")
+@runs.get("")
 def history(
     request: Request,
     project_id: str,
@@ -217,7 +225,7 @@ def history(
         return reply(request, PaginatedData[EvalSummary].page_of(items, total, page, page_size))
 
 
-@router.get("/{run_id}")
+@runs.get("/{run_id}")
 def detail(request: Request, project_id: str, run_id: str) -> ApiEnvelope[EvalReport]:
     uid = _uid(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
@@ -265,13 +273,18 @@ def _act(request, pid, rid, key, confirm):
         return reply(request, report(db, batch, state.settings))
 
 
-@router.post(ITEM + "/confirm")
+@runs.post(ITEM + "/confirm")
 def confirm(
     request: Request, project_id: str, run_id: str, case_id: str, payload: Confirm
 ) -> ApiEnvelope[EvalReport]:
     return _act(request, project_id, run_id, case_id, payload)
 
 
-@router.post(ITEM + "/retry")
+@runs.post(ITEM + "/retry")
 def retry(request: Request, project_id: str, run_id: str, case_id: str) -> ApiEnvelope[EvalReport]:
     return _act(request, project_id, run_id, case_id, None)
+
+
+router = APIRouter()
+router.include_router(runs)
+router.include_router(diagnostics.router)

@@ -3,11 +3,14 @@
 import re
 import time
 from collections import deque
-from contextlib import closing, nullcontext, suppress
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext, suppress
 from string import ascii_letters, digits
 from threading import Thread
 from types import SimpleNamespace
 from uuid import uuid4
+
+from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -15,7 +18,7 @@ from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.plans import evaluate, message_plan, require_active
 
-from . import choices, clarifications, grants
+from . import choices, clarifications, grants, grounding, share_preview
 from .attachments import turn_metadata
 from .journal import append, find
 from .models import ChatRun, ChatSession
@@ -73,6 +76,124 @@ class _AnswerText:
         return "".join(self.parts)
 
 
+def _close_stream(stream):
+    with suppress(ValueError, Exception):
+        stream.close()
+
+
+@contextmanager
+def _managed_stream(sandbox, req):
+    """Close stream cleanly; if a reader holds next(), cancel sandbox once to unblock it."""
+    stream = sandbox.stream(req)
+    cancelled = False
+
+    def cancel_once():
+        nonlocal cancelled
+        if not cancelled and hasattr(sandbox, "cancel"):
+            cancelled = True
+            with suppress(Exception):
+                sandbox.cancel(req.run_id)
+
+    try:
+        yield stream, cancel_once
+    finally:
+        try:
+            stream.close()
+        except ValueError:
+            cancel_once()
+
+
+def _answer_frames(
+    stream,
+    context,
+    factory,
+    authorized,
+    *,
+    clock=time.monotonic,
+    cancel=None,
+    recheck_interval=1.0,
+):
+    """Only the producer scans and writes. No transaction spans a runner read."""
+
+    def flush(batch):
+        if batch:
+            # A concurrent stop may already have committed. Recheck inside
+            # this short transaction and never replay a rejected batch.
+            with factory.begin() as db:
+                append(db, authorized(db), "message.delta", delta=batch)
+
+    answer = _AnswerText()
+    first = True
+    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-read")
+    pending = None
+
+    def read_next(future=None):
+        nonlocal pending
+        pending = future or reader.submit(next, stream)
+        while True:
+            try:
+                result = pending.result(timeout=recheck_interval)
+                pending = None
+                return result
+            except TimeoutError:
+                if pending.done():
+                    result = pending.result()
+                    pending = None
+                    return result
+                with factory() as db:
+                    authorized(db)
+
+    try:
+        frame = read_next(reader.submit(stream.send, context))
+        while True:
+            if frame["type"] != "text":
+                flush(answer.finish())
+                answer.parts.clear()
+                yield frame, answer.length
+                frame = read_next()
+                continue
+            batch = answer.add(frame["text"])
+            if not batch:
+                frame = read_next()
+                continue
+            deadline = clock() + 0.080
+            pending = None
+            fetched = False
+            try:
+                while (
+                    not first
+                    and len(batch) < 64
+                    and not batch.endswith(("。", "！", "？", "!", "?", "\n"))
+                ):
+                    remaining = deadline - clock()
+                    if remaining <= 0:
+                        break
+                    pending = reader.submit(next, stream)
+                    if not wait([pending], timeout=remaining).done:
+                        break
+                    frame = pending.result()
+                    pending = None
+                    if frame["type"] != "text":
+                        fetched = True
+                        break
+                    batch += answer.add(frame["text"])
+            finally:
+                # Also commit the verified prefix on EOF or a reader/scanner error.
+                flush(batch)
+            first = False
+            if pending is not None:
+                frame = read_next(pending)
+            elif not fetched:
+                frame = read_next()
+    finally:
+        if pending is not None and not pending.done():
+            if cancel is not None:
+                with suppress(Exception):
+                    cancel()
+            pending.add_done_callback(lambda _: _close_stream(stream))
+        reader.shutdown(wait=False, cancel_futures=True)
+
+
 def _related(node, links, nodes, ranked, question):
     """Prefer named scenario members, then its overview. Follow only issued links."""
     members = [link for link in links if "section_count" not in link]
@@ -80,9 +201,11 @@ def _related(node, links, nodes, ranked, question):
         named = {
             link["ref"]
             for link in members
-            if link["ref"] in question
-            or evidence.matching_term(
-                question, nodes[link["ref"]]["name"], nodes[link["ref"]]["payload"]
+            if evidence.strong_term(
+                question.casefold(),
+                link["ref"],
+                nodes[link["ref"]]["name"],
+                nodes[link["ref"]]["payload"],
             )
         }
         selected = named or set(node["payload"].get("overview_metrics", []))
@@ -290,6 +413,84 @@ def launch(request, req, kind):
     Thread(target=run, daemon=True).start()
 
 
+def _history(db, run, settings, ctx):
+    if run.is_evaluation or not hasattr(ctx, "_choice_search"):
+        return []
+    previous = db.scalars(
+        select(ChatRun)
+        .where(
+            ChatRun.session_id == run.session_id,
+            ChatRun.project_id == run.project_id,
+            ChatRun.user_id == run.user_id,
+            ChatRun.release_id == run.release_id,
+            ChatRun.backend == run.backend,
+            ChatRun.status == "completed",
+            ChatRun.is_evaluation.is_(False),
+            ChatRun.created_at < run.created_at,
+        )
+        .order_by(ChatRun.created_at.desc())
+        .limit(3)
+    )
+    view = ctx._choice_search[0].manifest
+    nodes = {n["id"] for n in view["graph"] if n["zone"] == "C"} - view["quarantine"].keys()
+    summaries = []
+    for prior in previous:
+        if (
+            not prior.context_manifest
+            or prior.context_manifest.get("attachments")
+            or prior.context_manifest.get("skills")
+        ):
+            continue
+        try:
+            events = share_preview._visible(db, prior, settings)
+            question, answer, _ = share_preview._summarize(events, prior)
+        except (AppError, KeyError, TypeError, ValueError):
+            continue
+        if any(e.event == "gap.reported" or e.data.get("citations_hidden") for e in events):
+            continue
+        plan = next((e.data["plan_summary"] for e in events if e.event == "sql.validated"), None)
+        if plan:
+            refs = plan["selected_refs"]
+        elif prior.clarification:
+            refs = clarifications.selected(prior.clarification)["selected_refs"]
+        else:
+            refs = []
+        if len(refs) > 12 or not set(refs) <= nodes:
+            continue
+        summaries.append(dict(question=question, selected_refs=refs, answer_summary=answer))
+    return summaries[::-1]
+
+
+def _ground(ctx, result, decision, question, dialect):
+    result["can_generate_sql"] = False
+    for hit in result["c_zone_hits"]:
+        for key in ("base_table_refs", "required_filters", "dialect_expressions"):
+            hit.pop(key, None)
+    if not decision.can_generate_sql:
+        return
+    release, zones, _ = ctx._choice_search
+    sql = (
+        grounding.sql_context(release.manifest, decision.selected_refs, question, dialect)
+        if "B" in zones
+        else None
+    )
+    if not sql:
+        decision.can_generate_sql = False
+        decision.execution_notice = (
+            "当前发布的物理依据不完整或超出预算，仅解释业务定义，不生成 SQL。"
+        )
+        result["b_zone_tables"] = []
+        result["similar_tickets"] = []
+    else:
+        result["sql_context"] = sql
+        result["can_generate_sql"] = True
+        tables = {d["table_fqn"] for d in sql.get("datasets", {}).values()}
+        if "physical_check" in sql:
+            tables.add(sql["physical_check"]["table_fqn"])
+        # Do not copy the broad table search or grain hints into a scoped check.
+        result["b_zone_tables"] = [dict(table_fqn=table) for table in sorted(tables)]
+
+
 def produce(state, req, kind, trace=None):
     if trace:
         trace.bind("web", req.session_id)
@@ -315,9 +516,10 @@ def produce(state, req, kind, trace=None):
         with factory.begin() as db:
             run = authorized(db)
             is_evaluation = run.is_evaluation
+            dialect = run.dialect
             card = run.clarification
             shared_summary = db.get(ChatSession, req.session_id).shared_summary
-        with closing(state.chat_sandbox.stream(req)) as stream:
+        with _managed_stream(state.chat_sandbox, req) as (stream, cancel_sandbox):
             if next(stream)["type"] != "ready":
                 raise ValueError
             if not card:
@@ -409,6 +611,10 @@ def produce(state, req, kind, trace=None):
                             authorized(db),
                             project,
                             decision.reason or "当前发布中缺少足够的可核验证据，已停止生成 SQL。",
+                            result,
+                            ctx._choice_search[0].manifest
+                            if hasattr(ctx, "_choice_search")
+                            else None,
                         )
                 return
             if decision.options and not card:
@@ -419,28 +625,26 @@ def produce(state, req, kind, trace=None):
                     )
                 return
             clarifications.scope_answer(result, decision, card)
+            _ground(ctx, result, decision, req.question, dialect)
             error = "RUN_INTERRUPTED"
             if decision.execution_notice:
                 notice += " " + decision.execution_notice
                 emit("message.delta", delta=decision.execution_notice + "\n")
             context = dict(result, notice=notice)
+            with factory() as db:
+                history = _history(db, db.get(ChatRun, req.run_id), state.settings, ctx)
+                authorized(db)
+            if history:
+                context["conversation_summary"] = history
             if shared_summary:
                 context["shared_summary"] = shared_summary
-            frame = stream.send(context)
-            answer = _AnswerText()
             has_plan = False
-            while True:
-                if frame["type"] != "text":
-                    pending = answer.finish()
-                if frame["type"] == "text":
-                    delta = answer.add(frame["text"])
-                    if delta:
-                        emit("message.delta", delta=delta)
-                elif frame["type"] == "sql" and decision.execution_notice:
+            for frame, answer_length in _answer_frames(
+                stream, context, factory, authorized, cancel=cancel_sandbox
+            ):
+                if frame["type"] == "sql" and decision.execution_notice:
                     # Discard unsolicited SQL. Preserve only the authorized definition.
-                    if pending:
-                        emit("message.delta", delta=pending)
-                    if not answer.length:
+                    if not answer_length:
                         for hit in result["c_zone_hits"]:
                             emit("message.delta", delta=hit["description"])
                     emit("run.completed", execution_restricted=True)
@@ -467,7 +671,7 @@ def produce(state, req, kind, trace=None):
                             # failure, missing JOIN proof or an earlier partial answer.
                             if (
                                 is_evaluation
-                                and not answer.length
+                                and not answer_length
                                 and checked["errors"]
                                 in (
                                     ["fanout_grain_check · 右侧度量可能重复，请按公共键预聚合"],
@@ -505,9 +709,7 @@ def produce(state, req, kind, trace=None):
                             plan_summary=checked["plan_summary"],
                         )
                     has_plan = True
-                elif frame["type"] == "completed" and (answer.length or has_plan):
-                    if pending:
-                        emit("message.delta", delta=pending)
+                elif frame["type"] == "completed" and (answer_length or has_plan):
                     with factory.begin() as db:
                         run = authorized(db)
                         if card:
@@ -517,7 +719,6 @@ def produce(state, req, kind, trace=None):
                     return
                 else:
                     raise ValueError
-                frame = next(stream)
     except Exception as exc:
         with factory.begin() as db:
             run = db.get(ChatRun, req.run_id, with_for_update=True)

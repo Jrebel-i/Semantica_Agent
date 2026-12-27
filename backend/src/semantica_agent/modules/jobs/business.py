@@ -1,7 +1,7 @@
 """Adapters for outbox records created by business use cases."""
 
 from pydantic import ValidationError
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event, select
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -24,9 +24,14 @@ from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, _safe_json_loads
 from semantica_agent.modules.operations.models import PlatformModelConfig
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.models import ZoneCCommitRun
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
+    CommitFence,
+    _resolve_git_adapter,
     commit_approved_revision,
+    verified_empty_repository,
 )
 
 
@@ -35,6 +40,14 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
     if settings is None:
         return False
     payload = _safe_json_loads(row.payload_json) or {}
+    if row.kind == "evolution.auto_alignment":
+        from semantica_agent.modules.distillation.evolution.verification import alignment_ready
+        from semantica_agent.modules.projects.pg_scope import valid_alignment_job
+
+        if not valid_alignment_job(row, payload):
+            return False
+        with create_session_factory(engine)() as session:
+            return alignment_ready(session, row)
     with create_session_factory(engine)() as session:
         if row.kind == "synthesis":
             from semantica_agent.modules.distillation import synthesis_worker
@@ -71,10 +84,28 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
             build = session.get(Build, row.job_id)
             return bool(build and build.project_id == row.project_id and not build.release_id)
         if row.kind == "zone_c_commit":
+            if "group_id" in payload:
+                from semantica_agent.modules.semantics.commit_groups import ready_group
+
+                return ready_group(engine, settings, row, payload["group_id"])
             proposal_id = payload.get("proposal_id")
-            if not isinstance(proposal_id, str) or type(payload.get("revision")) is not int:
+            revision = payload.get("revision")
+            if not isinstance(proposal_id, str) or type(revision) is not int or revision <= 0:
                 return False
             proposal = session.get(DistillationProposal, proposal_id)
+            if proposal and proposal.project_id == row.project_id:
+                from semantica_agent.modules.semantics.commit_groups import reject_held
+
+                try:
+                    actor = resolve_job_actor(
+                        session, user_id=row.user_id, job_id=row.job_id, project_id=row.project_id
+                    )
+                    reject_held(session, row.project_id, proposal_id, actor)
+                except AppError as exc:
+                    if exc.code == "PROPOSAL_HELD_BY_COMMIT_GROUP":
+                        return False
+                    if exc.status_code not in (401, 403):
+                        raise
             return (
                 proposal is not None
                 and proposal.project_id == row.project_id
@@ -82,6 +113,8 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
                 and proposal.approved_by_user_id == row.user_id
                 and proposal.approved_revision == payload.get("revision")
                 and proposal.status == "approved"
+                and getattr(proposal, "commit_status", None) != "needs_reconcile"
+                and getattr(row, "state", None) != "needs_reconcile"
             )
         task_id = payload.get("task_id")
         if not isinstance(task_id, str):
@@ -124,6 +157,91 @@ def _migration_outcome(task: ZoneAMigrationTask | ZoneAMigrationTaskItem) -> Job
     )
 
 
+def sync_commit_failure(session, job, state, code, message, now):
+    """The caller already holds #140. Release it before locking business rows."""
+    from semantica_agent.modules.semantics.commit_groups import finish_failed_group
+    from semantica_agent.modules.warehouse.publication import lock_project
+
+    engine = session.get_bind()
+    pid, jid, attempt = job.project_id, job.job_id, job.attempt
+    committed = False
+
+    def mark(db):
+        nonlocal committed
+        if not db.in_nested_transaction():
+            committed = True
+
+    def sync(db, tx):
+        if tx.parent or not committed:
+            return
+        with create_session_factory(engine)() as check:
+            row = check.get(BackgroundJob, jid)
+            if not row or row.project_id != pid or row.attempt != attempt or row.state != state:
+                return
+            gid = (_safe_json_loads(row.payload_json) or {}).get("group_id")
+        if gid:
+            finish_failed_group(engine, pid, jid, gid, code, attempt=attempt)
+            return
+        with create_session_factory(engine).begin() as fresh:
+            lock_project(fresh, pid)
+
+            def rows(model, pk):
+                return fresh.scalars(
+                    select(model)
+                    .filter_by(project_id=pid, commit_job_id=jid)
+                    .order_by(pk)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).all()
+
+            proposals = rows(DistillationProposal, DistillationProposal.proposal_id)
+            runs = rows(ZoneCCommitRun, ZoneCCommitRun.commit_run_id)
+            current = fresh.get(BackgroundJob, jid, with_for_update=True, populate_existing=True)
+            if (
+                not current
+                or current.project_id != pid
+                or current.attempt != attempt
+                or current.state != state
+            ):
+                return
+            for p in proposals:
+                p.commit_status, p.commit_error_code, p.commit_error_message, p.updated_at = (
+                    state,
+                    code,
+                    message,
+                    now,
+                )
+            for run in runs:
+                run.status, run.error_code, run.error_message, run.updated_at = (
+                    state,
+                    code,
+                    message,
+                    now,
+                )
+
+    event.listen(session, "after_commit", mark, once=True)
+    event.listen(session, "after_transaction_end", sync, once=True)
+
+
+def _clean_head(engine, settings, job):
+    """A previous attempt may have switched the ref before this worker even started."""
+    factory = create_session_factory(engine)
+    try:
+        with factory() as db:
+            project = db.get(Project, job.project_id)
+            repo = _resolve_git_adapter(
+                engine, project, zone_c_git_root=settings.resolved_zone_c_git_root
+            )
+        with repo.project_lock(), factory() as db:
+            expected = db.get(Project, job.project_id).git_head
+            head = repo.get_head_sha()
+            if head:
+                return head == expected
+            return not expected and verified_empty_repository(repo)
+    except Exception:
+        return False
+
+
 def execute(
     engine: Engine,
     settings: Settings,
@@ -135,6 +253,10 @@ def execute(
         from semantica_agent.modules.distillation import synthesis_worker
 
         return synthesis_worker.execute(engine, settings, job)
+    if job.kind == "evolution.auto_alignment":
+        from semantica_agent.modules.distillation.evolution.verification import execute_alignment
+
+        return execute_alignment(engine, settings, job)
     if job.kind == "distillation.regenerate":
         from semantica_agent.modules.distillation import regeneration
 
@@ -183,6 +305,21 @@ def execute(
                 request_id=job.job_id,
             )
             return _migration_outcome(result)
+        if job.kind == "zone_c_commit" and "group_id" in job.payload:
+            from semantica_agent.modules.semantics.commit_groups import execute_group
+
+            fence = CommitFence(
+                job.job_id,
+                job.attempt,
+                job.lease_token,
+                job.project_id,
+                job.input_version,
+                group_id=job.payload["group_id"],
+                heartbeat_failed=job.heartbeat_failed,
+            )
+            return JobExecutionOutcome(
+                status="succeeded", result=execute_group(engine, settings, actor, fence)
+            )
         try:
             revision = CommitApprovedRevisionInput(
                 proposal_id=job.payload["proposal_id"],
@@ -198,6 +335,14 @@ def execute(
             actor=actor,
             request_id=job.job_id,
             zone_c_git_root=settings.resolved_zone_c_git_root,
+            fence=CommitFence(
+                job.job_id,
+                job.attempt,
+                job.lease_token,
+                job.project_id,
+                job.input_version,
+                heartbeat_failed=job.heartbeat_failed,
+            ),
         )
         return JobExecutionOutcome(
             status="succeeded",
@@ -206,7 +351,61 @@ def execute(
                 "build_job_id": commit.build_job_id,
             },
         )
-    except AppError as exc:
+    except Exception as exc:
+        if job.kind == "zone_c_commit" and job.payload.get("group_id"):
+            from semantica_agent.modules.semantics.commit_groups import finish_failed_group
+
+            if isinstance(exc, AppError) and exc.code == "COMMIT_LEASE_LOST":
+                return JobExecutionOutcome(status="failed", error_code="COMMIT_LEASE_LOST")
+            if isinstance(exc, AppError) and exc.code in (
+                "COMMIT_RECONCILE_MISMATCH",
+                "BASE_COMMIT_STALE",
+            ):
+                with create_session_factory(engine)() as db:
+                    row = db.get(BackgroundJob, job.job_id)
+                    if (
+                        row
+                        and row.state in ("failed", "needs_reconcile")
+                        and row.attempt == job.attempt
+                    ):
+                        return JobExecutionOutcome(status="failed", error_code=exc.code)
+            code = (
+                "EXECUTOR_PERMISSION_REVOKED"
+                if isinstance(exc, AppError) and exc.status_code in (401, 403)
+                else getattr(exc, "code", "COMMIT_OUTCOME_UNKNOWN")
+            )
+            state = finish_failed_group(
+                engine,
+                job.project_id,
+                job.job_id,
+                job.payload["group_id"],
+                code,
+                settings=settings,
+                fence=job,
+            )
+            if not state:
+                return JobExecutionOutcome(status="failed", error_code="COMMIT_LEASE_LOST")
+            return JobExecutionOutcome(
+                status="failed",
+                error_code="COMMIT_RECONCILE_MISMATCH"
+                if state == "needs_reconcile"
+                else "BASE_COMMIT_STALE",
+            )
+        if not isinstance(exc, AppError):
+            if job.kind != "zone_c_commit":
+                raise
+            return JobExecutionOutcome(
+                status="unknown_external", error_code="COMMIT_OUTCOME_UNKNOWN"
+            )
+        if (
+            job.kind == "zone_c_commit"
+            and exc.code != "COMMIT_LEASE_LOST"
+            and (
+                exc.code in ("COMMIT_HEAD_UNKNOWN", "COMMIT_OUTCOME_UNKNOWN")
+                or not _clean_head(engine, settings, job)
+            )
+        ):
+            return JobExecutionOutcome(status="unknown_external", error_code=exc.code)
         return JobExecutionOutcome(
             status="failed",
             error_code=exc.code,

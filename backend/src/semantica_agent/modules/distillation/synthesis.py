@@ -101,6 +101,13 @@ class Attempt:
         self.job_id = job_id
         self.ledger = ledger
         self._actual = {}
+        self.last_model_actual = {}
+        self._unsent = set()
+
+    def mark_unsent(self) -> None:
+        key = getattr(self, "_model_key", None)
+        if key:
+            self._unsent.add(key)
 
     @contextmanager
     def tool(self, n):
@@ -129,6 +136,8 @@ class Attempt:
         key = f"{self.job_id}/model/{n}"
         self._model_key = key
         self._actual = {}
+        self.last_model_actual = {}
+        self._unsent.discard(key)
         if self.ledger:
             timeout = min(
                 timeout,
@@ -155,23 +164,38 @@ class Attempt:
                     budget_failed = True
                     raise ResponseBudgetError(str(deadline)) from deadline
             raise
+        except PreDispatchError:
+            budget_failed = True
+            self._unsent.add(key)
+            raise
         except BudgetError:
             budget_failed = True
             raise
         finally:
+            actual = self._actual.pop(key, {})
+            self.last_model_actual = dict(actual)
+            unsent = key in self._unsent
+            self._unsent.discard(key)
             if self.ledger:
-                actual = self._actual.pop(key, {})
-                try:
-                    if fail_version is None:
-                        self.ledger.settle(key, **actual)
-                    else:
-                        self.ledger.settle(
-                            key, **actual, fail_version=fail_version if budget_failed else None
-                        )
-                except BudgetError:
-                    if actual:
-                        self._actual[key] = actual
-                    raise
+                if unsent and not actual:
+                    void_fn = getattr(self.ledger, "void_unsent", None)
+                    if void_fn is not None:
+                        if fail_version is None:
+                            void_fn(key)
+                        else:
+                            void_fn(key, fail_version=fail_version if budget_failed else None)
+                else:
+                    try:
+                        if fail_version is None:
+                            self.ledger.settle(key, **actual)
+                        else:
+                            self.ledger.settle(
+                                key, **actual, fail_version=fail_version if budget_failed else None
+                            )
+                    except BudgetError:
+                        if actual:
+                            self._actual[key] = actual
+                        raise
 
     def account(self, response, inputs, outputs):
         if not isinstance(response, Answer):

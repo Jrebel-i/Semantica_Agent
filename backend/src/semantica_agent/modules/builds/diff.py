@@ -1,5 +1,6 @@
 """Diff two pinned releases. Never infer deletion from a missing input."""
 
+import json
 from collections import defaultdict, deque
 
 from sqlalchemy import select
@@ -12,7 +13,79 @@ from semantica_agent.modules.semantics.validator import StrictYamlError
 
 from .table_diff import classify, missing_column, tables
 
+B_CAUSES = {"b1_missing_column", "b1_type_drift", "b2_lineage_changed", "b3_transform_changed"}
+REVIEWED_B_CAUSES = (B_CAUSES - {"b1_missing_column"}) | {"unknown", "grain_proof"}
 _RECHECK = "B 区待重验 · "
+
+
+def reason_code(reason):
+    """Decode the stable S05 reason in old and new persisted quarantine lists."""
+    detail = reason.split(" · ", 2)[-1]
+    if detail.startswith("缺列 "):
+        return "b1_missing_column"
+    if " 类型不兼容" in detail or " 整数拓宽" in detail:
+        return "b1_type_drift"
+    if detail.startswith("B2 血缘变化"):
+        return "b2_lineage_changed"
+    if detail.startswith("B3 加工变化"):
+        return "b3_transform_changed"
+    if detail.startswith("粒度变化"):
+        return "grain_proof"
+    return "unknown"
+
+
+def _reviewed_repairs(session, previous, candidate):
+    """A human review must name the exact outstanding cause, scope and B version."""
+    from ..distillation.models import DistillationRevision
+    from ..distillation.usecases import verify_review_evidence
+    from .impacts import entries
+
+    pid = candidate["project_id"]
+    active = entries(session, previous)
+    if not active:
+        return {}
+    approved = {}
+    for path, review in candidate["reviews"].items():
+        if review.get("b_snapshot") != candidate["b_version"] or review.get("commit") == previous[
+            "reviews"
+        ].get(path, {}).get("commit"):
+            continue
+        revision = session.scalar(
+            select(DistillationRevision).filter_by(
+                project_id=pid, proposal_id=review["proposal_id"], revision=review["revision"]
+            )
+        )
+        if not revision or revision.evidence_sha256 != review["evidence_sha256"]:
+            continue
+        verify_review_evidence(revision)
+        for anchor in json.loads(revision.evidence_items_json):
+            item = active.get(anchor.get("evidence_id"))
+            if not item or item["cause_code"] not in REVIEWED_B_CAUSES:
+                continue
+            ref = item["ref"]
+            node = candidate["evidence"].get(ref, {})
+            if (
+                not item.get("confirmed_at")
+                and not item.get("table_fqn")
+                and node.get("sql_eligible") is True
+                and node.get("file_path") == path
+                and anchor.get("source_type") == "zone_b"
+                and anchor.get("version_id") == candidate["b_version"]
+                and anchor.get("scope") == item["cause_code"]
+                and anchor.get("target_ref") == ref
+                and (anchor.get("excerpt") or "").strip()
+            ):
+                approved[item["id"]] = revision.evidence_sha256
+    unresolved = {
+        (item["ref"], item["reason"])
+        for key, item in active.items()
+        if key not in approved and key not in previous.get("recovery_proofs", {})
+    }
+    return {
+        key: dict(basis=basis, ref=active[key]["ref"], reason=active[key]["reason"])
+        for key, basis in approved.items()
+        if (active[key]["ref"], active[key]["reason"]) not in unresolved
+    }
 
 
 def _nodes(view):
@@ -190,7 +263,12 @@ def _compare(session, project, previous, candidate):
     counts = dict(UNCHANGED=0, ADDED=0, MODIFIED=0, REMOVED=0)
     entries = []
     for name in sorted(old.keys() | new.keys()):
-        entry, changes = classify(name, old.get(name), new.get(name))
+        entry, changes = classify(
+            name,
+            old.get(name),
+            new.get(name),
+            prior_grain=previous.get("grain_proofs", {}).get(name),
+        )
         counts[entry["diff_type"]] += 1
         entries.append(entry)
         if not changes:
@@ -257,7 +335,11 @@ def _compare(session, project, previous, candidate):
         for ref in sql_refs:
             disabled[ref].add("B 区依赖范围未知")
     affected.update(disabled)
+    repairs = (
+        _reviewed_repairs(session, previous, candidate) if known and candidate["b_version"] else {}
+    )
     return dict(
+        reviewed_repairs=repairs,
         counts=counts,
         entries=entries,
         documents=messages,
@@ -314,6 +396,8 @@ def repaired_reasons(previous: dict, candidate: dict, delta: dict) -> dict[str, 
         for source in item["sources"]:
             edges[source].add(ref)
     covered = defaultdict(set)
+    for repair in delta.get("reviewed_repairs", {}).values():
+        covered[repair["ref"]].add(repair["reason"])
     for reason, roots in proofs.items():
         for ref in _walk(edges, roots):
             covered[ref].add(reason)

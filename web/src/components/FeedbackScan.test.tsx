@@ -4,16 +4,26 @@ import {afterEach, expect, it, vi} from 'vitest';
 import type {components} from '../api/schema.generated';
 import {DistillationReviewPanel} from './DistillationReviewPanel';
 
-const project={project_id:'proj_dw',name:'订单分析',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
+const project:components['schemas']['ProjectItem']={project_id:'proj_dw',name:'订单分析',type:'warehouse',status:'active',
+  description:'',git_repo_url:'',dtb_pull_configured:true,storage_backend:'postgresql',provision_state:{postgresql:'done'},b_table_count:0,members_version:1,
+  created_at_utc:'2026-12-01T00:00:00Z',updated_at_utc:'2026-12-01T00:00:00Z'};
 const root='/api/v1/distillation/proj_dw/';
 const report={
   scan_id:'scan-1',channel:'conversation',release_id:'r9',created_at:'2026-12-15T05:00:00Z',
   start:'2026-12-01T00:00:00.000Z',end:'2026-12-13T00:00:00.000Z',
-  scanned:8,deduplicated:3,queued:2,drafted:1,failed:2,skipped:1,failures:['1 条来源已失效或补证未完成'],
-};
+  discovered:0,qualified:0,scanned:8,deduplicated:3,queued:2,drafted:1,failed:2,skipped:1,failures:['1 条来源已失效或补证未完成'],
+} satisfies components['schemas']['ScanReport'];
 const empty={items:[],total:0,page:1,page_size:20,total_pages:0};
 function reply(data:unknown,status=200){
   return new Response(JSON.stringify({code:status===200?'OK':'ERROR',message:'原始报错勿回显',request_id:'scan',data}),{status});
+}
+function wizardReply(path:string){
+  if(path.includes('/catalog-tree')) return reply({project_id:path.split('/')[4],personal_key_required:false,total_tables:0,queryable_count:0,lineage_only_count:0,catalogs:[]});
+  if(path.includes('/jobs?')) return reply({...empty,impacts_verified:true,active_job_id:null,current:null,report:null});
+  if(path.includes('/templates?')) return reply({...empty,page_size:10});
+}
+function openScan(){
+  fireEvent.click(screen.getByRole('button',{name:/2 · 采集 SQL/}));
 }
 function fields(){
   fireEvent.change(screen.getByLabelText('开始时间（UTC）'),{target:{value:'2026-12-01T00:00'}});
@@ -61,13 +71,14 @@ it.each(['paste','upload'])('sends only the authorized SQL batch via %s, clears 
   vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
     if(init.method==='POST'){
       writes.push([path,JSON.parse(String(init.body))]);
-      return reply({...report,channel:'coldstart'});
+      return reply({...report,channel:'coldstart',mode:'discovery'});
     }
     if(path.endsWith('/scans')) return reply([]);
     if(path.endsWith('/items/i9')) return reply(candidate);
-    return reply(writes.length?{...empty,total:1,items:[candidate]}:empty);
+    return wizardReply(path)??reply(writes.length?{...empty,total:1,items:[candidate]}:empty);
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  openScan();
   const submit=await screen.findByRole('button',{name:'扫描历史 SQL'});
   expect(screen.getByText(/仅静态分析获准且已脱敏的历史 SQL，不会执行/)).toBeVisible();
   expect(screen.getByText(/独立证据/)).toBeVisible();
@@ -83,7 +94,7 @@ it.each(['paste','upload'])('sends only the authorized SQL batch via %s, clears 
   expect(await screen.findByText('扫描 8')).toBeVisible();
   expect(textarea).toHaveValue('');
   expect(consent).not.toBeChecked();
-  expect(writes).toEqual([[root+'coldstart/scan',{start:report.start,end:report.end,authorized:true,limit:36,min_frequency:1,records:[record]}]]);
+  expect(writes).toEqual([[root+'coldstart/scan',{start:report.start,end:report.end,authorized:true,limit:36,mode:'discovery',min_frequency:1,records:[record]}]]);
   await user.click(await screen.findByRole('button',{name:/订单量口径/}));
   expect(await screen.findByText('log_22')).toBeVisible();
   expect(screen.getByText('脱敏历史 SQL')).toBeVisible();
@@ -116,9 +127,10 @@ it('requires new consent after edits and rejects mixed, oversized and invalid ba
   const writes:string[]=[];
   vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
     if(init.method==='POST') writes.push(path);
-    return reply(path.endsWith('/scans')?[]:empty);
+    return wizardReply(path)??reply(path.endsWith('/scans')?[]:empty);
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  openScan();
   const submit=screen.getByText('扫描历史 SQL');
   const consent=screen.getByLabelText(/我已获授权/);
   const textarea=screen.getByLabelText('脱敏 SQL 批次');
@@ -137,7 +149,7 @@ it('requires new consent after edits and rejects mixed, oversized and invalid ba
   await user.click(consent);
   await user.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('JSON');
-  expect(textarea).toHaveValue('not JSON');
+  expect(textarea).toHaveValue('');
   const value=JSON.stringify([record]);
   fireEvent.change(textarea,{target:{value}});
   await user.click(consent);
@@ -154,15 +166,16 @@ it('requires new consent after edits and rejects mixed, oversized and invalid ba
   expect(writes).toEqual([]);
 });
 
-it('retains input after a failed scan, hides raw errors and clears both reports and candidates on revocation',async()=>{
+it('clears input after a failed scan, hides raw errors and clears both reports and candidates on revocation',async()=>{
   let submissions=0;
   const user=userEvent.setup();
   const candidate={item_id:'c1',question:'订单线索',channel:'coldstart',status:'open',trigger_count:1};
   vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
     if(init.method==='POST') return reply(null,++submissions===1?503:403);
-    return reply(path.endsWith('/scans')?[{...report,channel:'coldstart'}]:{...empty,total:1,items:[candidate]});
+    return wizardReply(path)??reply(path.endsWith('/scans')?[{...report,channel:'coldstart',mode:'discovery'}]:{...empty,total:1,items:[candidate]});
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  openScan();
   expect(await screen.findByText(/scan-1/)).toBeVisible();
   expect(await screen.findByText('订单线索')).toBeVisible();
   const input=screen.getByLabelText('脱敏 SQL 批次');
@@ -174,7 +187,8 @@ it('retains input after a failed scan, hides raw errors and clears both reports 
   await user.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('无法确认');
   expect(screen.queryByText(/原始报错/)).toBeNull();
-  expect(input).toHaveValue(value);
+  expect(input).toHaveValue('');
+  fireEvent.change(input,{target:{value}});
   await user.click(authorize);
   await user.click(submit);
   expect(await screen.findByText(/当前无权访问此来源/)).toBeVisible();
@@ -189,15 +203,17 @@ it('does not restore the old scan receipt or its batch after switching projects'
   const wait=new Promise<Response>(resolve=>{finish=resolve;});
   vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
     if(init.method==='POST') return wait;
-    return reply(path.endsWith('/scans')?[]:empty);
+    return wizardReply(path)??reply(path.endsWith('/scans')?[]:empty);
   }));
   const view=render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  openScan();
   fireEvent.change(screen.getByLabelText('脱敏 SQL 批次'),{target:{value:JSON.stringify([record])}});
   await user.click(screen.getByLabelText(/我已获授权/));
   await user.click(screen.getByText('扫描历史 SQL'));
   expect(await screen.findByText('扫描中…')).toBeVisible();
   view.rerender(<DistillationReviewPanel project={{...project,project_id:'other'}} canRetryFeedback subView="coldstart"/>);
-  await act(async()=>finish(reply({...report,channel:'coldstart'})));
+  openScan();
+  await act(async()=>finish(reply({...report,channel:'coldstart',mode:'discovery'})));
   expect(screen.queryByText(/scan-1/)).toBeNull();
   expect(screen.getByLabelText('脱敏 SQL 批次')).toHaveValue('');
   expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
@@ -205,8 +221,9 @@ it('does not restore the old scan receipt or its batch after switching projects'
 
 it('clears only batch content and consent, leaving the configured scan window intact',async()=>{
   const user=userEvent.setup();
-  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/scans')?[]:empty)));
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>wizardReply(path)??reply(path.endsWith('/scans')?[]:empty)));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  openScan();
   fields();
   const file=screen.getByLabelText<HTMLInputElement>('上传 JSON 文件');
   const text=screen.getByLabelText('脱敏 SQL 批次');
@@ -237,13 +254,15 @@ it('shows refreshed draft counts and does not resubmit a scan on refresh',async(
 
 it('does not reuse consent when scan permissions are restored in place',async()=>{
   const user=userEvent.setup();
-  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/scans')?[]:empty)));
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>wizardReply(path)??reply(path.endsWith('/scans')?[]:empty)));
   const editable=<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>;
   const view=render(editable);
+  openScan();
   await user.click(screen.getByLabelText(/我已获授权/));
   view.rerender(<DistillationReviewPanel project={project} subView="coldstart"/>);
   expect(screen.queryByRole('checkbox')).toBeNull();
   view.rerender(editable);
+  openScan();
   expect(await screen.findByText('暂无扫描记录。')).toBeVisible();
   expect(await screen.findByText('没有符合条件的问题。')).toBeVisible();
   expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();

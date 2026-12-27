@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import batched, groupby
 from threading import Event, Thread
@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, defer
 
 from semantica_agent.config import Settings, synthesis_lease_seconds, zone_a_active_horizon_seconds
-from semantica_agent.core.envelope import PaginatedData, format_utc, project_row
+from semantica_agent.core.envelope import PaginatedData, as_utc, format_utc, project_row
 from semantica_agent.core.envelope import utc_now as _utc_now
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import (
@@ -38,6 +38,7 @@ from semantica_agent.db.engine import (
     database_session,
 )
 from semantica_agent.modules.documents.migrator import DualModelMigrationClient
+from semantica_agent.modules.jobs.dispatch import register
 from semantica_agent.modules.jobs.models import BackgroundJob, JobBusinessEffect
 
 JobState = Literal[
@@ -154,6 +155,7 @@ class ClaimedJob:
     lease_until: datetime
     input_version: str
     payload: dict[str, Any]
+    heartbeat_failed: Event = field(default_factory=Event, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -170,6 +172,7 @@ class JobExecutionOutcome:
 
 JobDispatcher = Callable[[str], bool | None]
 BUSINESS_KINDS = {
+    "evolution.auto_alignment",
     "synthesis",
     "evaluation.case",
     "distillation.regenerate",
@@ -276,10 +279,6 @@ def submit_jobs_in_session(
         )
     if not records:
         return []
-    conn = session.connection()
-    # SQLite legacy mode otherwise releases a first SAVEPOINT as a standalone commit.
-    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
-        conn.exec_driver_sql("BEGIN")
     session.flush()
     try:
         with session.begin_nested():
@@ -303,6 +302,10 @@ def submit_jobs_in_session(
             f"Active job already exists for dedupe_key '{active.dedupe_key}'",
             data={"existing_job_id": active.job_id},
         ) from exc
+    for record in records.values():
+        # /system/jobs owns its explicit deferred, inline and broker modes.
+        if record.kind in BUSINESS_KINDS:
+            register(session, record.job_id, record.project_id, record.kind)
     return [_to_job_item(record, 0) for record in records.values()]
 
 
@@ -468,9 +471,10 @@ def job_heartbeat(engine: Engine, job: ClaimedJob, seconds: int):
                     attempt=job.attempt,
                     lease_seconds=seconds,
                 ):
+                    job.heartbeat_failed.set()
                     return
             except SQLAlchemyError:
-                # The next conditional write still requires a live lease.
+                job.heartbeat_failed.set()
                 return
 
     thread = Thread(target=renew, daemon=True)
@@ -537,6 +541,18 @@ def complete_in_session(
     return True
 
 
+def require_commit_deadline(
+    deadline: datetime | None, now: LeaseTime = None, *, heartbeat_failed: Event | None = None
+) -> None:
+    """Recheck both local heartbeat and locked deadline after clearing the stored lease."""
+    if (
+        deadline is None
+        or _utc_now(now() if callable(now) else now) >= as_utc(deadline)
+        or (heartbeat_failed is not None and heartbeat_failed.is_set())
+    ):
+        raise AppError.conflict("COMMIT_LEASE_LOST", "提交任务租约已失效")
+
+
 def fail_job(
     engine: Engine,
     job_id: str,
@@ -546,6 +562,7 @@ def fail_job(
     error_code: str,
     error_message: str,
     unknown_external_outcome: bool = False,
+    commit_job: ClaimedJob | None = None,
     retryable: bool = False,
     now: LeaseTime = None,
 ) -> bool:
@@ -558,7 +575,7 @@ def fail_job(
         can_retry = and_(BackgroundJob.idempotent.is_(True), BackgroundJob.max_attempts > attempt)
         next_state = case((can_retry, "pending_dispatch"), else_="failed")
     with create_session_factory(engine).begin() as session:
-        _, ts = lock_job(session, job_id, now)
+        deadline, ts = lock_job(session, job_id, now)
         res = session.execute(
             update(BackgroundJob)
             .where(live_attempt(job_id, lease_token, attempt, ts))
@@ -571,7 +588,32 @@ def fail_job(
                 updated_at=ts,
             )
         )
+        if res.rowcount == 1 and commit_job is not None:
+            from semantica_agent.modules.jobs.business import sync_commit_failure
+
+            if unknown_external_outcome or not (
+                retryable and commit_job.idempotent and attempt < commit_job.max_attempts
+            ):
+                sync_commit_failure(
+                    session,
+                    commit_job,
+                    "needs_reconcile" if unknown_external_outcome else "failed",
+                    error_code,
+                    error_message,
+                    ts,
+                )
+            session.flush()
+            require_commit_deadline(deadline, now, heartbeat_failed=commit_job.heartbeat_failed)
         return res.rowcount == 1
+
+
+def _record_failure(*args, **kwargs):
+    try:
+        return fail_job(*args, **kwargs)
+    except AppError as exc:
+        if exc.code != "COMMIT_LEASE_LOST":
+            raise
+        return False
 
 
 def run_claimed_job(
@@ -613,7 +655,12 @@ def run_claimed_job(
     if row.kind == "synthesis":
         timeout = settings.zone_a_migration_timeout_seconds if settings else 0
         lease_seconds = max(lease_seconds, synthesis_lease_seconds(timeout))
-    if row.kind in ("distillation.regenerate", "query.execute", "feedback.draft"):
+    if row.kind in (
+        "distillation.regenerate",
+        "query.execute",
+        "feedback.draft",
+        "evolution.auto_alignment",
+    ):
         lease_seconds = max(lease_seconds, 120)
     if row.kind == "evaluation.case":
         lease_seconds = max(lease_seconds, 360)
@@ -637,24 +684,30 @@ def run_claimed_job(
         )
         return "failed" if recorded else "stale_lease_rejected"
 
-    if claimed.kind in ("zone_a.migrate", "synthesis"):
+    if claimed.kind in ("zone_a.migrate", "synthesis", "zone_c_commit", "evolution.auto_alignment"):
         # Generation and verification can each outlive the original claim.
         with job_heartbeat(engine, claimed, lease_seconds):
             outcome = handler(claimed)
     else:
         outcome = handler(claimed)
+    commit_job = claimed if claimed.kind == "zone_c_commit" else None
     if outcome.status == "succeeded":
-        committed = complete_job(
-            engine,
-            claimed.job_id,
-            lease_token=claimed.lease_token,
-            attempt=claimed.attempt,
-            result_payload=outcome.result or {},
-            effect_payload=outcome.effect,
-            now=now_fn,
-        )
+        # A heartbeat racing an already committed CAS can fail. Only accept the
+        # existing result in that case, never start another completion write.
+        committed = False
+        if not commit_job or not commit_job.heartbeat_failed.is_set():
+            committed = complete_job(
+                engine,
+                claimed.job_id,
+                lease_token=claimed.lease_token,
+                attempt=claimed.attempt,
+                result_payload=outcome.result or {},
+                effect_payload=outcome.effect,
+                now=now_fn,
+            )
         # Git commits and build publications finalize their outbox rows atomically.
         if not committed and claimed.kind in {
+            "evolution.auto_alignment",
             "distillation.regenerate",
             "synthesis",
             "zone_c_commit",
@@ -669,8 +722,21 @@ def run_claimed_job(
                 )
         return "succeeded" if committed else "stale_lease_rejected"
 
+    if commit_job and outcome.error_code in ("BASE_COMMIT_STALE", "COMMIT_RECONCILE_MISMATCH"):
+        # Conflict and mismatch are recorded together with the revision under the project lock.
+        with factory() as db:
+            detail = db.get(BackgroundJob, claimed.job_id)
+            if (
+                detail
+                and detail.attempt == claimed.attempt
+                and detail.state in ("failed", "needs_reconcile")
+                and detail.error_code == outcome.error_code
+            ):
+                return detail.state
+    if commit_job and commit_job.heartbeat_failed.is_set():
+        return "stale_lease_rejected"
     if outcome.status == "unknown_external":
-        recorded = fail_job(
+        recorded = _record_failure(
             engine,
             claimed.job_id,
             lease_token=claimed.lease_token,
@@ -679,18 +745,21 @@ def run_claimed_job(
             error_message=outcome.error_message
             or "External submission outcome is unknown; automatic retry disabled",
             unknown_external_outcome=True,
+            commit_job=commit_job,
             now=now_fn,
         )
         return "needs_reconcile" if recorded else "stale_lease_rejected"
 
     if outcome.error_code in (
+        "COMMIT_LEASE_LOST",
         "SYNTHESIS_LEASE_LOST",
         "REGENERATION_LEASE_LOST",
         "QUERY_LEASE_LOST",
+        "AUTO_ALIGNMENT_LEASE_LOST",
         "BUILD_LEASE_LOST",
     ):
         return "stale_lease_rejected"
-    recorded = fail_job(
+    recorded = _record_failure(
         engine,
         claimed.job_id,
         lease_token=claimed.lease_token,
@@ -698,6 +767,7 @@ def run_claimed_job(
         error_code=outcome.error_code or "JOB_EXECUTION_FAILED",
         error_message=outcome.error_message or "Background job execution failed",
         retryable=outcome.retryable,
+        commit_job=commit_job,
         now=now_fn,
     )
     if not recorded and claimed.kind == "synthesis":
@@ -828,19 +898,61 @@ def scan_and_recover_jobs(
 
         for row in rows:
             transition = reset.filter_by(job_id=row.job_id, attempt=row.attempt, idempotent=True)
+            is_budget_job = row.kind in ("feedback.draft", "distillation.regenerate") and bool(
+                row.project_id
+            )
             if row.attempt < row.max_attempts:
                 with session_factory.begin() as session:
+                    if is_budget_job:
+                        from semantica_agent.modules.projects.models import Project
+
+                        session.execute(
+                            select(Project.project_id)
+                            .where(Project.project_id == row.project_id)
+                            .with_for_update()
+                        ).scalar_one_or_none()
                     res = session.execute(
                         transition.values(state="pending_dispatch", dispatched_at=None)
                     )
                     if res.rowcount != 1:
                         continue
+                    if is_budget_job:
+                        from semantica_agent.modules.distillation.evolution_policy import (
+                            reconcile_reclaimed_job_budget,
+                        )
+
+                        reconcile_reclaimed_job_budget(
+                            session, row.project_id, job_id=row.job_id, attempt=row.attempt
+                        )
                 if dispatch_pending_job(engine, row.job_id, deliver, now=ts, settings=settings):
                     requeued_expired += 1
                     recovered_ids.append(row.job_id)
                 continue
 
             with session_factory() as session:
+                if is_budget_job:
+                    from semantica_agent.modules.projects.models import Project
+
+                    session.execute(
+                        select(Project.project_id)
+                        .where(Project.project_id == row.project_id)
+                        .with_for_update()
+                    ).scalar_one_or_none()
+                if row.kind == "zone_c_commit":
+                    from semantica_agent.modules.jobs.business import sync_commit_failure
+
+                    code = "COMMIT_OUTCOME_UNKNOWN"
+                    message = "Commit lease expired before Git outcome was recorded"
+                    res = session.execute(
+                        transition.values(
+                            state="needs_reconcile", error_code=code, error_message=message
+                        )
+                    )
+                    if res.rowcount == 1:
+                        sync_commit_failure(session, row, "needs_reconcile", code, message, ts)
+                        session.commit()
+                        reconcile_ids.append(row.job_id)
+                    continue
                 terminal_run = None
                 if row.kind == "synthesis":
                     from semantica_agent.modules.distillation.synthesis_worker import (
@@ -888,6 +1000,14 @@ def scan_and_recover_jobs(
                         update(Feedback)
                         .where(Feedback.job_id == row.job_id, Feedback.status == "open")
                         .values(status="SOURCE_UNAVAILABLE")
+                    )
+                if is_budget_job:
+                    from semantica_agent.modules.distillation.evolution_policy import (
+                        reconcile_reclaimed_job_budget,
+                    )
+
+                    reconcile_reclaimed_job_budget(
+                        session, row.project_id, job_id=row.job_id, attempt=row.attempt
                     )
                 session.commit()
                 marked_failed += 1

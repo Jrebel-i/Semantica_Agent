@@ -3,12 +3,14 @@
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from semantica_agent.core.envelope import ApiEnvelope, PageModel
 from semantica_agent.core.request_context import (
     get_request_id,
     reply,
 )
+from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.distillation.usecases import (
     CreateProposalRequest,
     DecideProposalRequest,
@@ -28,11 +30,70 @@ from semantica_agent.modules.distillation.usecases import (
     revoke_join,
 )
 from semantica_agent.modules.iam.dependencies import require_actor
+from semantica_agent.modules.semantics.asset_operations import (
+    BindConcept,
+    EnsureDataset,
+    EnsureLogicalField,
+    PromotePendingMetric,
+)
+from semantica_agent.modules.warehouse.publication import lock_project
 
+from .evolution.inbox import router as inbox_router
+from .evolution.promotion import PromotionPlanner
+from .feedback_router import authorized
 from .metric_impact import ImpactDecision, decide_impact
 from .topic_evidence import TopicComparison
 
 router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillation"])
+router.include_router(inbox_router)
+
+
+class PromotionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operation: PromotePendingMetric
+    setup: list[EnsureDataset | EnsureLogicalField | BindConcept] = Field(
+        default_factory=list, max_length=100
+    )
+    meaning: dict
+    proof: dict = Field(default_factory=dict, description="仅供旧客户端兼容，服务端独立计算证明")
+
+
+class PromotionPreview(BaseModel):
+    ref: str
+    original: dict
+    ready: bool
+    blockers: list[str]
+    equivalence_checks: dict
+    semantic_diffs: list[dict]
+
+
+@router.post("/promotions/plan")
+def plan_promotion(
+    request: Request, project_id: str, payload: PromotionRequest
+) -> ApiEnvelope[PromotionPreview]:
+    actor = authorized(request, project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        lock_project(db, project_id)
+        planner = PromotionPlanner(db, project_id, actor.user.user_id, request.app.state.settings)
+        plan = planner.plan(payload.operation, payload.proof, payload.meaning, payload.setup)
+        return reply(request, PromotionPreview.model_validate(plan, from_attributes=True))
+
+
+@router.post("/promotions")
+def register_promotion(
+    request: Request, project_id: str, payload: PromotionRequest
+) -> ApiEnvelope[DistillationProposalDetail]:
+    actor = authorized(request, project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        planner = PromotionPlanner(db, project_id, actor.user.user_id, request.app.state.settings)
+        detail = planner.register(
+            payload.operation,
+            payload.proof,
+            payload.meaning,
+            payload.setup,
+            request_id=get_request_id(request),
+        )
+        return reply(request, detail)
 
 
 @router.post("/items/{proposal_id}/metric-impact")

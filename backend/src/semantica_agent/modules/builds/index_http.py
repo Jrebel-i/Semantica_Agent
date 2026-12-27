@@ -3,6 +3,7 @@
 import json
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from threading import TIMEOUT_MAX
 from urllib.parse import urlsplit
 
 from semantica_agent.modules.operations.models import InfraService
@@ -40,9 +41,18 @@ class ModelClient:
             "Content-Type": "application/json",
             "Authorization": "Bearer " + self._secrets[service],
         }
+        timeout = 20
+        if service == "rerank":
+            raw_params = self.services[service].params_json
+            params = {} if raw_params is None else json.loads(raw_params)
+            if not isinstance(params, dict):
+                raise ValueError("Invalid rerank configuration")
+            timeout = params.get("timeout_seconds", 2.0)
+            if type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_MAX:
+                raise ValueError("Invalid rerank timeout")
         try:
             return _post_json(
-                connection(url.hostname, url.port, timeout=0.8 if service == "rerank" else 20),
+                connection(url.hostname, url.port, timeout=timeout),
                 url.path.rstrip("/") + path,
                 headers,
                 body,

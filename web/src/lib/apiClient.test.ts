@@ -127,8 +127,9 @@ describe('apiRequest status mapping', () => {
     clearStoredAccessToken();
   });
 
-  it('only publishes matching downloads to the requesting workspace, even after reading bytes', async () => {
-    vi.stubGlobal('crypto', webcrypto);
+  it.each(['WebCrypto', 'PureJS'])('only publishes matching downloads to the requesting workspace using %s', async implementation => {
+    const compute = vi.fn(webcrypto.subtle.digest.bind(webcrypto.subtle));
+    vi.stubGlobal('crypto', implementation === 'WebCrypto' ? { subtle: { digest: compute } } : {});
     const digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
     for (const zip of [true, false]) for (const corrupt of [true, false]) {
       for (const change of ['none', 'identity', 'project', 'abort']) {
@@ -151,8 +152,10 @@ describe('apiRequest status mapping', () => {
           };
           return response;
         });
+        compute.mockClear();
         const result = zip ? await requestZip('/api/v1/zip', signal, digest) :
           await requestQueryExport('p', 'one', 'csv', signal);
+        expect(compute).toHaveBeenCalledTimes(implementation === 'WebCrypto' && change !== 'abort' ? 1 : 0);
         if (change !== 'none') expect(result).toMatchObject({ ok: false, data: null, code: 'ABORTED' });
         else if (corrupt) expect(result).toMatchObject({ ok: false, data: null, code: 'INVALID_RESPONSE' });
         else {
@@ -162,6 +165,18 @@ describe('apiRequest status mapping', () => {
         }
       }
     }
+  });
+
+  it('rejects a matching ZIP if the available digest implementation fails', async () => {
+    const digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+    const compute = vi.fn().mockRejectedValue(new Error('digest failed'));
+    vi.stubGlobal('crypto', { subtle: { digest: compute } });
+    vi.stubGlobal('fetch', async () => new Response('abc', { headers: {
+      'Content-Type': 'application/zip', 'X-Archive-SHA256': digest,
+    } }));
+    const result = await requestZip('/api/v1/zip', new AbortController().signal, digest);
+    expect(compute).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ ok: false, data: null });
   });
 
   it('keeps job and event reads scoped and discards late outcomes after every kind of invalidation', async () => {

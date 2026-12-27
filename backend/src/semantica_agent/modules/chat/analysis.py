@@ -184,7 +184,22 @@ def analyze(
                 quarantine(factory, key, manifest)
                 raise result_store.invalid() from exc
             with stream:
-                result = state.chat_sandbox.run_analysis(attempt, header, stream, authorize)
+                request_header = header.copy()
+                if "numeric_text" in manifest:
+                    names = manifest["numeric_text"]
+                    string_fields = {
+                        name
+                        for name, kind in zip(manifest["columns"], manifest["types"], strict=True)
+                        if kind == "string"
+                    }
+                    if (
+                        not isinstance(names, list)
+                        or not names
+                        or len(set(names) & string_fields) != len(names)
+                    ):
+                        raise result_store.invalid()
+                    request_header["numeric_text"] = names
+                result = state.chat_sandbox.run_analysis(attempt, request_header, stream, authorize)
                 stats = _validate(result, header, manifest)
         except AppError:
             raise

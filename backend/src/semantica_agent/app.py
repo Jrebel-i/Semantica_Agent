@@ -22,11 +22,15 @@ from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
 from semantica_agent.modules.builds.router import router as builds_router
 from semantica_agent.modules.chat.analysis import router as analysis_router
+from semantica_agent.modules.chat.cli_contributions import router as cli_contributions_router
 from semantica_agent.modules.chat.grants import router as grant_router
 from semantica_agent.modules.chat.router import router as chat_router
 from semantica_agent.modules.chat.router import share_router
 from semantica_agent.modules.credentials.router import router as credentials_router
 from semantica_agent.modules.distillation import alignment, batch, regeneration
+from semantica_agent.modules.distillation.evolution.governance_router import (
+    router as governance_router,
+)
 from semantica_agent.modules.distillation.feedback_router import router as feedback_router
 from semantica_agent.modules.distillation.router import router as distillation_router
 from semantica_agent.modules.distillation.scans import router as scan_router
@@ -226,6 +230,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(retrieval_router)
     app.include_router(mcp_router)
     app.include_router(cli_clarifications_router)
+    app.include_router(cli_contributions_router)
     app.include_router(chat_router)
     app.include_router(analysis_router)
     app.include_router(share_router)
@@ -236,6 +241,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(warehouse_router)
     app.include_router(operations_router)
     app.include_router(distillation_router)
+    app.include_router(governance_router)
     app.include_router(synthesis_router)
     app.include_router(synthesis_task_router)
     app.include_router(alignment.router)

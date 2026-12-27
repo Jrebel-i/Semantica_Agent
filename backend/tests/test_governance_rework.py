@@ -88,19 +88,29 @@ def test_preserves_mapping_to_draft_concept_and_blocks_incompatible_edit(warehou
     path = ROOT + "/items/" + prior["proposal_id"]
     (original,) = prior["files"]
     doc = original["structured_doc"]
-    concept = doc["ontology"][0]
+    concept = next(
+        c for c in doc["ontology"] if c["annotations"]["semantica"]["display_name"] == "有效订单"
+    )
     ref = concept["annotations"]["semantica"]["ref"]
     mapping = documents()[MAPPING]
-    mapping["name"] = "feedback_orders"
     mapping["ontology_ref"]["name"] = doc["name"]
-    mapping["concept_mappings"][0]["concept"] = concept["concept"]
-    extension(mapping)["bindings"][0].update(ref="binding:review__order", concept_ref=ref)
-    files = [
-        dict(file_path=original["file_path"], structured_doc=doc, operation="create"),
+    mapping["concept_mappings"].append(
+        dict(mapping["concept_mappings"][0], concept=concept["concept"])
+    )
+    extension(mapping)["bindings"].append(
         dict(
-            file_path="mappings/feedback_orders.mapping.yaml",
+            extension(mapping)["bindings"][0],
+            ref="binding:review__order",
+            concept_ref=ref,
+            role_alias="review_order",
+        )
+    )
+    files = [
+        dict(file_path=original["file_path"], structured_doc=doc, operation=original["operation"]),
+        dict(
+            file_path=MAPPING,
             structured_doc=mapping,
-            operation="create",
+            operation="update",
         ),
     ]
     current = ok(client.patch(path + "/draft", json=dict(expected_revision=1, files=files)))
@@ -396,7 +406,12 @@ def test_post_adoption_contradictory_concept_edit_is_rejected_at_approval(wareho
     ont = next(f for f in files if f["file_path"].startswith("ontology/"))
     revision = adopted["current_revision"]
     for claim in ("包含测试单且未出票的订单。", "仅统计未出票的测试订单。"):
-        ont["structured_doc"]["ontology"][0]["description"] = claim
+        target_concept = next(
+            c
+            for c in ont["structured_doc"]["ontology"]
+            if c["annotations"]["semantica"]["display_name"] == "有效订单"
+        )
+        target_concept["description"] = claim
         edited = ok(
             client.patch(path + "/draft", json=dict(expected_revision=revision, files=files))
         )
@@ -424,7 +439,11 @@ def test_updated_existing_ontology_draft_reconciles_by_business_identity(
     baseline(warehouse, "gaps")
     prior = scanned(warehouse, "gaps", monkeypatch, unedited=True)
     path = ROOT + "/items/" + prior["proposal_id"]
-    draft_concept = prior["files"][0]["structured_doc"]["ontology"][0]
+    draft_concept = next(
+        c
+        for c in prior["files"][0]["structured_doc"]["ontology"]
+        if c["annotations"]["semantica"]["display_name"] == "有效订单"
+    )
     with Session(client.app.state.engine) as db:
         raw = db.scalar(
             select(ZoneCFile.yaml_content).filter_by(project_id="proj_dw", file_path=ONTOLOGY)

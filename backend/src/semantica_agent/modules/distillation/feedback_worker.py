@@ -1,5 +1,8 @@
 """Run inference outside locks. Publish only a reviewed-queue draft under a live lease."""
 
+import http.client
+
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
@@ -8,9 +11,18 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import JobExecutionOutcome, complete_in_session
+from semantica_agent.modules.projects.models import Project
 
 from . import investigation
-from .feedback import Feedback, check_scan_sources, invalid, project_lock
+from .evolution import clustering
+from .feedback import (
+    Feedback,
+    check_scan_sources,
+    feedback_reasons,
+    invalid,
+    redact_contacts,
+)
+from .models import DistillationProposal
 from .usecases import (
     _maybe_auto_approve_in_session,
     _register_draft,
@@ -20,7 +32,10 @@ from .usecases import (
 
 
 def _investigate(engine, settings, job, row):
-    d = row.details
+    d = redact_contacts(row.details)
+    if "reasons" not in d:
+        with Session(engine) as db:
+            d["reasons"] = feedback_reasons(db, row)
     frozen = d["frozen"]
     return investigation.investigate(
         engine,
@@ -34,6 +49,8 @@ def _investigate(engine, settings, job, row):
         source=row.channel,
         source_id=row.item_id,
         job_id=job.job_id,
+        job_lease=(job.job_id, job.lease_token, job.attempt),
+        is_p0=row.details.get("priority") == "P0",
         require_management=bool(
             job.payload.get("retry")
             or row.channel in {"conversation", "coldstart"}
@@ -44,19 +61,26 @@ def _investigate(engine, settings, job, row):
         missing=d["missing_concepts"],
         searched=d["searched_scope"],
         expert_hint=d["expert_hint"],
-        reason=d["reason"],
+        reason="\n".join(d.get("reasons") or [d["reason"]]),
         expected_definition=d["expected_definition"],
         tables=d["candidate_b_tables"],
         alternatives=d.get("alternatives", []),
     )
 
 
-def _draft(db, job, row, result):
-    project = project_lock(db, job.project_id, job.user_id, "ask:chat")
+def _check_access(db, job, row):
     actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id)
+    require_permission(actor, "ask:chat", project_id=job.project_id)
     check_scan_sources(db, row)
     if job.payload.get("retry") or row.channel in {"conversation", "coldstart"}:
         require_permission(actor, "distill:manage", project_id=job.project_id)
+    return actor
+
+
+def _draft(db, project, job, row, result, shared):
+    if not project or project.status != "active":
+        raise invalid()
+    actor = _check_access(db, job, row)
     current = _resolve_frozen_project_context(db, project)
     frozen = row.details["frozen"]
     if any(
@@ -70,6 +94,38 @@ def _draft(db, job, row, result):
         p.required and p.status != "RESOLVED" for p in draft.pending_items
     ):
         raise invalid()
+    refs = list(dict.fromkeys([*draft.evidence_refs, *(r.item_id for r in shared)]))
+    draft = draft.model_copy(update={"evidence_refs": refs})
+    # Under Project, the public feedback binding also serializes chat-only workers.
+    for candidate_row in (row, *shared):
+        prior_pid = candidate_row.details.get("prior_proposal_id")
+        if prior_pid:
+            existing_prop = db.get(DistillationProposal, prior_pid)
+            if (
+                existing_prop
+                and existing_prop.project_id == job.project_id
+                and existing_prop.status in ("pending_review", "approved")
+            ):
+                return existing_prop.proposal_id
+    target = row.details.get("target_entity_ref")
+    candidates = (
+        select(Feedback, DistillationProposal)
+        .join(
+            DistillationProposal,
+            Feedback.details["proposal_id"].as_string() == DistillationProposal.proposal_id,
+        )
+        .where(
+            Feedback.project_id == job.project_id,
+            DistillationProposal.project_id == job.project_id,
+            DistillationProposal.status.in_(["pending_review", "approved"]),
+            Feedback.details["target_entity_ref"].as_string() == target,
+        )
+        .order_by(DistillationProposal.created_at)
+    )
+    if target:
+        for prior, proposal in db.execute(candidates):
+            if clustering.dimensions({}, prior.details) == clustering.dimensions({}, row.details):
+                return proposal.proposal_id
     return _register_draft(db, project, actor, draft, job.job_id, _utc_now()).proposal_id
 
 
@@ -83,15 +139,9 @@ def execute_feedback(engine, settings, job):
         db.expunge(initial)
     try:
         with Session(engine) as db:
-            actor = resolve_job_actor(
-                db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
-            )
-            require_permission(actor, "ask:chat", project_id=job.project_id)
-            check_scan_sources(db, initial)
-            if job.payload.get("retry") or initial.channel in {"conversation", "coldstart"}:
-                require_permission(actor, "distill:manage", project_id=job.project_id)
+            _check_access(db, job, initial)
         result = _investigate(engine, settings, job, initial)
-    except (AppError, TimeoutError, OSError):
+    except (AppError, OSError, http.client.HTTPException):
         result = investigation.InvestigationResult("SOURCE_UNAVAILABLE")
     with Session(engine) as db, db.begin():
         preload_ok = True
@@ -120,18 +170,23 @@ def execute_feedback(engine, settings, job):
                 preload_evidence(db, job.project_id, docs)
             except AppError:
                 preload_ok = False
-        lease = db.get(BackgroundJob, job.job_id, with_for_update=True)
+        project = db.get(Project, job.project_id, with_for_update=True, populate_existing=True)
+        shared = list(
+            db.scalars(
+                clustering.locked(
+                    select(Feedback)
+                    .where(Feedback.project_id == job.project_id, Feedback.job_id == job.job_id)
+                    .order_by(Feedback.item_id)
+                )
+            )
+        )
+        row = next((r for r in shared if r.item_id == key), None)
         if (
-            lease.state != "running"
-            or lease.lease_token != job.lease_token
-            or _as_utc(lease.lease_until) <= _utc_now()
+            not row
+            or row.project_id != job.project_id
+            or row.job_id != job.job_id
+            or row.status != "open"
         ):
-            return stale
-        from semantica_agent.modules.projects.models import Project
-
-        db.get(Project, job.project_id, with_for_update=True)
-        row = db.get(Feedback, key, with_for_update=True)
-        if row.job_id != job.job_id or row.status != "open":
             return stale
         details = dict(row.details)
         history = details.get("attempts", [])
@@ -162,15 +217,30 @@ def execute_feedback(engine, settings, job):
         elif result.proposal:
             try:
                 with db.begin_nested():
-                    created_proposal_id = _draft(db, job, row, result)
+                    created_proposal_id = _draft(db, project, job, row, result, shared)
                     details["proposal_id"] = created_proposal_id
             except (AppError, ValueError):
                 row.status = "SOURCE_UNAVAILABLE"
                 details["remaining"] = ["证据基准或候选校验未通过，请复核。"]
         row.details = details
+        for sibling in shared:
+            if sibling is row:
+                continue
+            sibling.status = row.status
+            sibling.details = dict(
+                sibling.details,
+                proposal_id=created_proposal_id,
+                remaining=details["remaining"],
+                evidence_refs=details["evidence_refs"],
+                attempts=details["attempts"],
+            )
         db.flush()
-        if result.status == "RESOLVED" and created_proposal_id and preload_ok:
-            project = db.get(Project, job.project_id)
+        if (
+            result.status == "RESOLVED"
+            and created_proposal_id
+            and preload_ok
+            and row.channel != "correction"
+        ):
             actor = resolve_job_actor(
                 db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id
             )
@@ -183,6 +253,20 @@ def execute_feedback(engine, settings, job):
                 settings=settings,
                 ts=_utc_now(),
             )
+        # The lease is last, after all proposal/revision locks. A lost lease rolls
+        # back even the draft and approval savepoints released above.
+        lease = db.get(BackgroundJob, job.job_id, with_for_update=True, populate_existing=True)
+        if (
+            not lease
+            or lease.state != "running"
+            or lease.project_id != job.project_id
+            or lease.lease_token != job.lease_token
+            or lease.attempt != job.attempt
+            or not lease.lease_until
+            or _as_utc(lease.lease_until) <= _utc_now()
+        ):
+            db.rollback()
+            return stale
         db.expunge(lease)  # The conditional SQL update owns the final lease check.
         outcome = {"item_id": key, "status": row.status}
         if not complete_in_session(

@@ -1,6 +1,7 @@
 """A choice scopes a single answer. It never authorizes warehouse execution."""
 
 import json
+import re
 from datetime import timedelta
 from uuid import uuid4
 
@@ -197,14 +198,72 @@ def handle(request, sid, cid, pid, payload):
     return journal.subscribe(request, sid, cid, pid, 0, _reader)
 
 
-def report_gap(db, run, project, reason):
+def gap_terms(question, result, view=None):
+    from semantica_agent.modules.distillation import feedback
+    from semantica_agent.modules.retrieval.postgres import contains_term
+
+    try:
+        question = feedback.checked(question)
+    except AppError:
+        return "问题含敏感或受限内容，已隐去原文。", [], []
+    remaining = question
+    nodes = {n["id"]: n for n in view["graph"] if n["id"] not in view["quarantine"]} if view else {}
+    known = set()
+    for hit in result["c_zone_hits"]:
+        if hit["entity_kind"] not in {
+            "concept",
+            "metric",
+            "rule",
+            "knowledge",
+            "scenario",
+            "segment",
+            "pending_metric",
+        }:
+            continue
+        ref = hit.get("entity_ref")
+        if view and (ref not in nodes or not hit.get("source_path")):
+            continue
+        payload = nodes.get(ref, {}).get("payload", {})
+        known.update(hit["display_name"].split(" / "))
+        known.update((payload.get("ai_context") or {}).get("synonyms", []))
+        known.update(filter(None, [ref, payload.get("display_name"), payload.get("name")]))
+    known_folded = {term.casefold() for term in known}
+    for term in sorted(known, key=len, reverse=True):
+        if contains_term(remaining.casefold(), term.casefold()):
+            ascii_left = term[0].isascii() and (term[0].isalnum() or term[0] in "_+-")
+            ascii_right = term[-1].isascii() and (term[-1].isalnum() or term[-1] in "_+-")
+            left = r"(?<![a-z0-9_+-])(?<![a-z0-9_]\.)" if ascii_left else ""
+            right = r"(?![a-z0-9_+-]|\.[a-z0-9_])" if ascii_right else ""
+            remaining = re.sub(left + re.escape(term) + right, " ", remaining, flags=re.I)
+    parts = [
+        p.strip(".")
+        for p in re.split(
+            r"请帮我|请问|请|统计|查询|汇总|计算|取数|多少|按|上月|本月|昨天|今天|以及|和|的"
+            r"|[^\w.+-]+",
+            remaining,
+        )
+    ]
+    terms = list(
+        dict.fromkeys(
+            p
+            for p in parts
+            if 2 <= len(p) <= 120 and not p.isdecimal() and p.casefold() not in known_folded
+        )
+    )
+    tables = []
+    for item in result["b_zone_tables"][:12]:
+        try:
+            tables.append(feedback.checked(item["table_fqn"], 160))
+        except AppError:
+            continue
+    return question, terms[:12], tables
+
+
+def report_gap(db, run, project, reason, result, view=None):
     from semantica_agent.modules.distillation import feedback
 
     # Never promote attachments, transcript history or credentials into the queue.
-    try:
-        question = feedback.checked(run.content)
-    except AppError:
-        question = "问题含敏感或受限内容，已隐去原文。"
+    question, missing, tables = gap_terms(run.content, result, view)
     call = dict(tool="report_knowledge_gap", call_id=uuid4().hex)
     journal.append(db, run, "tool.call", args={}, **call)
     row = feedback.record(
@@ -216,7 +275,8 @@ def report_gap(db, run, project, reason):
         release=run.release_id,
         backend=run.backend,
         question=question,
-        missing=["可验证的业务口径或映射"],
+        missing=missing,
+        tables=tables,
         searched=["当前项目已发布的可见证据"],
     )
     journal.append(

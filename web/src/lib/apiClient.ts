@@ -1,3 +1,5 @@
+import { sha256Hex } from './sha256';
+
 export type ApiOutcomeKind = 'ok' | 'unauthorized' | 'forbidden' | 'validation_error' | 'error';
 
 export const RECHECK_ACCESS_EVENT = 'semantica:recheck-access';
@@ -87,6 +89,7 @@ export class RequestGenerationGuard {
 
 export interface ApiRequestOptions {
   cache?: RequestCache;
+  strictEnvelope?: boolean;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   headers?: Record<string, string>;
@@ -159,8 +162,7 @@ function mediaType(response: Response) {
 async function verifiedBlob(response: Response, type: string, expected: string, signal?: AbortSignal, length?: number) {
   const bytes = await response.arrayBuffer();
   if (signal?.aborted || (length !== undefined && bytes.byteLength !== length)) return null;
-  const hash = await crypto.subtle.digest('SHA-256', bytes);
-  const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+  const actual = await sha256Hex(bytes, signal);
   return signal?.aborted || actual !== expected ? null : new Blob([bytes], { type });
 }
 
@@ -168,7 +170,7 @@ export function requestZip(path: string, signal: AbortSignal, expectedSha256: st
   const options = { headers: { Accept: 'application/zip, application/json' }, signal, cache: 'no-store' as const };
   return request(path, options, async response => {
     if (mediaType(response) !== 'application/zip' || response.headers.get('X-Archive-SHA256') !== expectedSha256) return null;
-    return verifiedBlob(response, 'application/zip', expectedSha256);
+    return verifiedBlob(response, 'application/zip', expectedSha256, signal);
   });
 }
 
@@ -245,10 +247,22 @@ async function request<T>(
     }
     const { status: httpStatus } = response;
     const envelope = parsed && typeof parsed.code === 'string' ? parsed : null;
-    const code = envelope ? envelope.code : 'INVALID_RESPONSE';
-    const message = envelope ? envelope.message : `服务端返回了非标准响应 (HTTP ${httpStatus})`;
-    const requestId = envelope?.request_id || headerRequestId;
-    const data = envelope?.data ?? null;
+    const rawValidEnvelope = !options.strictEnvelope || (
+      !!envelope &&
+      typeof envelope.message === 'string' &&
+      typeof envelope.request_id === 'string' &&
+      !!envelope.request_id.trim() &&
+      Object.prototype.hasOwnProperty.call(envelope, 'data')
+    );
+    const invalidStrict = response.ok && envelope?.code === 'OK' && !rawValidEnvelope;
+    const code = invalidStrict ? 'INVALID_RESPONSE' : envelope ? envelope.code : 'INVALID_RESPONSE';
+    const message = invalidStrict
+      ? '响应信封格式异常。'
+      : envelope ? envelope.message : `服务端返回了非标准响应 (HTTP ${httpStatus})`;
+    const requestId = options.strictEnvelope
+      ? ((envelope && typeof envelope.request_id === 'string' && envelope.request_id.trim()) || headerRequestId)
+      : (envelope?.request_id || headerRequestId);
+    const data = invalidStrict ? null : (envelope?.data ?? null);
     let kind: ApiOutcomeKind = 'error';
     if (httpStatus === 401) {
       kind = 'unauthorized';
@@ -258,7 +272,7 @@ async function request<T>(
       kind = 'forbidden';
     } else if (httpStatus === 422 && envelope) {
       kind = 'validation_error';
-    } else if (response.ok && code === 'OK') {
+    } else if (response.ok && code === 'OK' && rawValidEnvelope) {
       kind = 'ok';
     }
     const archiveSha256 = kind === 'ok' && response.headers.get('X-Archive-SHA256');

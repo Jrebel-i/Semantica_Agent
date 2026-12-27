@@ -2,6 +2,7 @@ import { ArrowUp, BookOpen, FileText, Search, Table2, TrendingUp } from 'lucide-
 import {CliPlans} from './CliPlans';
 import {CliClarifications} from './CliClarifications';
 import {SharedConversation, SummaryText} from './ChatShares';
+import { useCorrectionReceipts } from './ChatCorrectionReceipts';
 import {ChatTranscript, EvidenceDrawer} from './ChatTranscript';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
@@ -31,6 +32,7 @@ export function ChatPanel(props:ChatPanelProps) {
 
 function PrivateChat({project, session, models}: ChatPanelProps) {
   const chat = useChatSessions();
+  const receipts = useCorrectionReceipts();
   const projectId = project.project_id;
   const canConfigure = canAccessView(session, 'settings', projectId);
   const composer = useAskDraft(models, canConfigure);
@@ -62,6 +64,12 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       setNotice('');
     }
   }, [current?.session_id]);
+  const threadEnd = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if (!draft.source) return;
+    threadEnd.current?.scrollIntoView?.({block:'end'});
+    inputRef.current?.focus();
+  },[draft.source]);
   const savedRunner = models.pool?.runners.find(item => item.agent_id === current?.agent_runner);
   const warehouse = project.type === 'warehouse';
   const dialect = draft.dialect ?? project.default_dialect ?? 'Doris';
@@ -169,17 +177,22 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </div>}
     {readOnly && <p>已归档，只能查看历史配置。</p>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
-    <ChatTranscript showEvidence={showEvidence} archived={project.status!=='active'} turns={runs.turns} live={runs.live} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
+    <ChatTranscript key={current?.session_id} receipts={receipts} showEvidence={showEvidence} archived={project.status!=='active'} turns={runs.turns} live={runs.live} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}
       disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>
       {runs.stopping?'正在停止…':'停止生成'}
     </button>}
     {runs.problem && <p role="alert">{runs.problem}</p>}
+    {receipts.error && <p className="text-xs text-[var(--muted)]">{receipts.error} <button type="button" className="underline" onClick={receipts.refresh}>重试加载回执</button></p>}
+    {draft.source && <div ref={threadEnd}/>}
     </div>
     <div className={isWelcome ? 'ask-home' : 'ask-dock'}>
       {isWelcome && <Welcome project={project} />}
       <div className="wb-composer min-w-0 bg-[var(--sheet)] p-4" onChange={()=>setNotice('')}>
+        {draft.source && <p className="mb-2 w-fit rounded-lg bg-[var(--tint)] px-2 py-1 text-xs text-[var(--accent)]">
+          来自第 {draft.source.round} 轮 · 原 {draft.source.release ?? '版本未知'}
+        </p>}
         <AskModelControls inputRef={inputRef} settingsBtnRef={settingsBtnRef} bound={bound} showFeedback={bound && canConfigure && project.status === 'active'} canSend={canSend} canUpload={canSave} onSend={()=>void save(true)}
           upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} disabled={disabled} settingsOpen={settingsOpen}
           onOpenSettings={()=>setSettingsOpen(true)} settingsIndicator={composer.selected.length > 0 || composer.staleSkills || composer.incompatibleSkills || !!retrySkills}
@@ -265,7 +278,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
 
     </div>
   </section>
-  {turn && <EvidenceDrawer key={turn.run_id} turn={turn} close={()=>chat.closeEvidence()}/>}
+  {turn && <EvidenceDrawer key={turn.run_id} turn={turn} refresh={readOnly?undefined:receipts.refresh} close={()=>chat.closeEvidence()}/>}
   </div>;
 }
 

@@ -270,6 +270,10 @@ class Ledger:
                     raise TimeoutError("Budget lock wait exceeded") from exc
                 raise
 
+    def void_unsent(self, request_id: str, *, fail_version: int | None = None) -> None:
+        """Release an unsent reservation before dispatch without recording unknown usage."""
+        self._void_unsent(request_id, fail_version=fail_version)
+
     def _void_unsent(self, request_id: str, *, fail_version: int | None = None) -> None:
         with self._locked(lock_scopes=True) as (db, _, _, scopes):
             entry = db.get(_Reservation, (*self._task, _id(request_id)))

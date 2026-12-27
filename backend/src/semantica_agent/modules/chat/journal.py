@@ -3,10 +3,11 @@
 import asyncio
 import json
 from contextlib import suppress
+from time import monotonic
 
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, load_only
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -18,6 +19,19 @@ from .models import ChatEvent, ChatRun, RunEvent, RunItem
 # A paused run can carry encrypted attachments. Expiry still reads and removes
 # them under the same row lock, but cursors and idempotency checks need no body.
 WITHOUT_CLARIFICATION = (defer(ChatRun.clarification),)
+_POLL_FIELDS = (
+    load_only(
+        ChatRun.session_id,
+        ChatRun.is_evaluation,
+        ChatRun.active_slot,
+        ChatRun.expires_at,
+        ChatRun.seq,
+        ChatRun.status,
+        ChatRun.message_id,
+        ChatRun.project_id,
+        ChatRun.release_id,
+    ),
+)
 
 
 def append(db, run, event, **payload):
@@ -58,8 +72,12 @@ def append(db, run, event, **payload):
     db.flush()
 
 
+def _expired(run):
+    return run.active_slot and _as_utc(run.expires_at) <= _utc_now()
+
+
 def expire(db, run):
-    if run.active_slot and _as_utc(run.expires_at) <= _utc_now():
+    if _expired(run):
         append(db, run, "run.failed", code="RUN_INTERRUPTED")
 
 
@@ -119,7 +137,15 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                 if view["b_version"]:
                     check_scope(db, settings, run.project_id, view)
                 online = effective_recall(db, view, run.release_id)
-                blocked = _runtime_blocks(db, settings, project, view, online_recall=online)
+                blocked = _runtime_blocks(
+                    db,
+                    settings,
+                    project,
+                    view,
+                    online_recall=online,
+                    actor_user_id=getattr(run, "user_id", None),
+                    permission="ask:chat",
+                )
                 cache[key] = (
                     set(blocked) | set(view["quarantine"]),
                     withdrawals(db, run.project_id, view["documents"])
@@ -214,6 +240,7 @@ def history(db, sid, *, settings):
             ChatRun.run_id,
             ChatRun.message_id,
             ChatRun.project_id,
+            ChatRun.user_id,
             ChatRun.release_id,
             ChatRun.seq,
             ChatRun.content,
@@ -256,14 +283,18 @@ def history(db, sid, *, settings):
     return result
 
 
-def subscribe(request, sid, rid, pid, after, authorize):
+def subscribe(request, sid, rid, pid, after, authorize, *, heartbeat_seconds=15):
     factory = create_session_factory(request.app.state.engine)
 
     def read(cursor):
         with factory.begin() as db:
             authorize(db, request, sid, pid)
-            run = find(db, sid, rid, lock=True, options=WITHOUT_CLARIFICATION)
-            expire(db, run)
+            run = find(db, sid, rid, options=_POLL_FIELDS)
+            if _expired(run):
+                # A locking get alone can reuse stale fields from the identity map.
+                db.expunge(run)
+                run = find(db, sid, rid, lock=True)
+                expire(db, run)
             if cursor > run.seq:
                 raise AppError.conflict("CHAT_CURSOR_INVALID", "请刷新会话")
             return (
@@ -277,6 +308,7 @@ def subscribe(request, sid, rid, pid, after, authorize):
     async def stream():
         cursor = after
         batch, status, _ = initial
+        last_sent = monotonic()
         completion = getattr(request.state, "chat_completion", None)
         if completion:
             # Register first, then check for a worker that finished before subscription.
@@ -290,6 +322,7 @@ def subscribe(request, sid, rid, pid, after, authorize):
             for frame in batch:
                 cursor = frame.data["seq"]
                 data = json.dumps(frame.data, ensure_ascii=False)
+                last_sent = monotonic()
                 yield f"event: {frame.event}\ndata: {data}\n\n"
             if status != "running":
                 if status in ("failed", "cancelled"):
@@ -306,6 +339,13 @@ def subscribe(request, sid, rid, pid, after, authorize):
                 return
             try:
                 batch, status, _ = await asyncio.to_thread(read, cursor)
+                if (
+                    not batch
+                    and status == "running"
+                    and monotonic() - last_sent >= heartbeat_seconds
+                ):
+                    last_sent = monotonic()
+                    yield ": ping\n\n"
             except AppError:
                 request.state.observation.failed = True
                 return

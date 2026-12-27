@@ -276,7 +276,7 @@ it('shows the release comparison, pins risk and pagination to the job, and resto
   await user.click(screen.getByRole('button', { name: '下一页' }));
   await user.click(await screen.findByRole('button', { name: '上一页' }));
   expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual([0, 50, 0].map(
-    cursor => `/api/v1/builds/dw/jobs?job_id=job_a&risk=L3&cursor=${cursor}`,
+    cursor => `/api/v1/builds/dw/jobs?job_id=job_a&risk=L3&cursor=${cursor}&cause_version=2`,
   ));
 });
 
@@ -314,7 +314,7 @@ it('opens the chosen historical job, retries the same report and clears it after
   expect(await screen.findByRole('alert')).toHaveTextContent('IAM_PERMISSION_DENIED');
   expect(screen.queryByText(/base_b/)).toBeNull();
   expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual(
-    Array(3).fill('/api/v1/builds/dw/jobs?job_id=job_a&cursor=0'),
+    Array(3).fill('/api/v1/builds/dw/jobs?job_id=job_a&cursor=0&cause_version=2'),
   );
 });
 
@@ -436,7 +436,7 @@ it('compares both complete releases before rollback and refreshes the current re
     method: 'POST', body: JSON.stringify({ expected_release_id: 'release_new' }),
   })]);
   expect(await screen.findByText('当前生效版本 · release_previous')).toBeVisible();
-  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20');
+  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20&cause_version=2');
   expect(screen.getByRole('status')).toHaveTextContent('待发布');
   expect(screen.queryByRole('dialog')).toBeNull();
 });

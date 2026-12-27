@@ -10,13 +10,26 @@ import socketserver
 import subprocess
 import threading
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 from semantica_agent.modules.chat.sandbox import _manifest, _mount_inputs
 
 SOCKET = "/run/session/manager.sock"
 LIMIT = 32768
+CREATE = ["create", "-f", "-"]
+UNAPPROVED = "Unapproved runner specification"
+PINNED = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}")
+REPO_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 KUBECTL = "/usr/local/bin/kubectl"
+
+
+def _is_pinned(image) -> bool:
+    return (
+        isinstance(image, str)
+        and bool(PINNED.fullmatch(image))
+        and bool(REPO_NAME.fullmatch(image.partition("@")[0].rsplit("/", 1)[-1]))
+    )
 
 
 def _commands(name):
@@ -34,23 +47,48 @@ def _commands(name):
     )
 
 
-def validate(argv, body, namespace, image):
+def _runner_images():
+    raw = os.environ.get("ADDITIONAL_RUNNER_IMAGES", "").strip()
+    try:
+        extra = json.loads(raw) if raw.startswith("[") else raw.split(",")
+    except ValueError as exc:
+        raise ValueError(UNAPPROVED) from exc
+    images = {os.environ.get("RUNNER_IMAGE", "")}
+    for item in extra:
+        if not isinstance(item, str):
+            raise ValueError(UNAPPROVED)
+        if ref := item.strip():
+            images.add(ref)
+    return images
+
+
+def validate(argv, body, namespace, image: str | Collection[str]):
     if argv[:4] != ["--context", "session", "--namespace", namespace]:
         raise ValueError("Unexpected target")
     args = argv[4:]
-    if args == ["create", "-f", "-"]:
+    if args == CREATE:
         meta = body["metadata"]
         name = meta["name"]
         attempt = meta["annotations"]["semantica.io/attempt"]
         if not re.fullmatch("pi-[0-9a-f]{48}", name) or not re.fullmatch("[0-9a-f]{32}", attempt):
             raise ValueError("Invalid session identity")
-        expected = _manifest(name, image)
+        allowed = (image,) if isinstance(image, str) else image
+        if not all(_is_pinned(i) for i in allowed):
+            raise ValueError(UNAPPROVED)
+        spec = body.get("spec")
+        containers = spec.get("containers") if isinstance(spec, dict) else None
+        if not isinstance(containers, list) or len(containers) not in (1, 2):
+            raise ValueError(UNAPPROVED)
+        matched = containers[0].get("image") if isinstance(containers[0], dict) else None
+        if not isinstance(matched, str) or matched not in allowed:
+            raise ValueError(UNAPPROVED)
+        expected = _manifest(name, matched)
         expected["metadata"]["annotations"] = {"semantica.io/attempt": attempt}
-        if len(body["spec"]["containers"]) == 2:
+        if len(containers) == 2:
             _mount_inputs(expected["spec"])
         canonical = json.dumps(expected, sort_keys=True)
         if json.dumps(body, sort_keys=True) != canonical:
-            raise ValueError("Unapproved runner specification")
+            raise ValueError(UNAPPROVED)
         return canonical.encode()
     name = args[2].removeprefix("pod/") if len(args) > 2 else ""
     if not re.fullmatch("pi-[0-9a-f]{48}", name):
@@ -73,7 +111,8 @@ class Handler(socketserver.BaseRequestHandler):
             if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(fds) != 2:
                 return
             argv, body = json.loads(packet)
-            data = validate(argv, body, os.environ["SESSION_NS"], os.environ["RUNNER_IMAGE"])
+            images = _runner_images() if argv[4:] == CREATE else ()
+            data = validate(argv, body, os.environ["SESSION_NS"], images)
             # Recovery must remain available while every execution slot is busy.
             slots = self.server.cleanup if argv[4] == "delete" else self.server.slots
             if not slots.acquire(blocking=False):

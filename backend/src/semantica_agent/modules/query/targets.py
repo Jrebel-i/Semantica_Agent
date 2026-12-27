@@ -9,6 +9,7 @@ from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.chat.models import ChatRun
 from semantica_agent.modules.mcp.models import McpSession
 
+KIND = "business_purpose"
 UNKNOWN = "请先由本人澄清业务指标或另起独立物理核查，当前仅检查 SQL。"
 _IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
 
@@ -34,7 +35,7 @@ def turn_scope(plan):
     )
 
 
-def purpose(db, plan):
+def purpose(db, plan, *, now=None):
     from .cli_plans import rollback_marker
 
     targets = sorted(r for r in plan.selected_refs if r.startswith("metric:"))
@@ -45,12 +46,18 @@ def purpose(db, plan):
         # Only the workbench can resolve an issued business clarification.
         if not ctx:
             return None
-        if ctx.active_clarification:
+        if (plan.cli_request or {}).get("kind") == KIND:
+            from .cli_business import confirmed_origin
+
+            origin = confirmed_origin(db, ctx, plan, now=now)
+            if not origin:
+                return None
+        elif ctx.active_clarification:
             origin = [ctx.sa_id, ctx.active_clarification, (ctx.decision or {}).get("turn_id")]
         else:
             from .cli_physical import declared
 
-            if targets or not (physical := declared(db, ctx, plan)):
+            if targets or not (physical := declared(db, ctx, plan, now=now)):
                 return None
             scope, origin = physical
     else:
@@ -128,4 +135,6 @@ def dependencies(view, refs):
             for r in item["sources"]
             if r.startswith(("metric:", "dataset:", "field:", "binding:", "segment:", "join:"))
         )
+    if "grain_proofs" in view:
+        proof["grain_proofs"] = view["grain_proofs"]
     return digest(json.dumps(proof, sort_keys=True, ensure_ascii=False))

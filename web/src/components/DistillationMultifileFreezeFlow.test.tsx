@@ -41,6 +41,7 @@ function makeMultifileDetail(opts: {
   return {
     synthesis_blocked: false,
     alignment_generated: false,
+    semantic_diff_status: 'empty',
     proposal_id: 'prop_air_multi',
     project_id: 'proj_air',
     source: 'conversation',
@@ -248,6 +249,8 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       revision_id: 'drev_1',
       proposal_id: baseRev1.proposal_id,
       project_id: baseRev1.project_id,
+      source: baseRev1.source,
+      semantic_diff_status: 'empty',
       revision: 1,
       manifest_sha256: baseRev1.manifest_sha256,
       manifest_version: 'v1',
@@ -436,6 +439,10 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-distill-approve'));
+    const checks=screen.getAllByLabelText(/^已核对 /);
+    expect(checks).toHaveLength(3);
+    for(const check of checks) await user.click(check);
+    await user.click(screen.getByRole('button',{name:'仅批准，等待提交'}));
     await waitFor(() => {
       expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
     });
@@ -487,6 +494,7 @@ describe('JOIN review permissions', () => {
     const reload = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if(url.includes('/inbox')) return makeJsonResponse({},404);
       if (url.endsWith('/revoke-join')) denied = true;
       else if (denied) reload();
       if (denied) return makeJsonResponse({

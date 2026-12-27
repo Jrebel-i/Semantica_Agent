@@ -47,6 +47,7 @@ function start(chat:Handler, context?:Handler, bound=true, search='', pool?:unkn
       }
       return ok({items:pendingImage?[pngItem]:[]});
     }
+    if (path.includes('/corrections?') && options?.method!=='POST') return ok({items:[]});
     if (path.startsWith('/api/v1/chat/')) return chat(new URL(path, window.location.origin), options?.method ?? 'GET',
       options?.body ? JSON.parse(String(options.body)) : null);
     if (path.endsWith('/auth/session')) return ok({
@@ -1128,6 +1129,8 @@ it('shows desktop evidence alongside the chat, switching to a trapped drawer at 
   vi.stubGlobal('innerWidth',1120);
   fireEvent(window,new Event('resize'));
   expect(screen.getByRole('dialog')).toHaveTextContent('第十五行原文');
+  await user.tab({shift:true});
+  expect(screen.getByText('纠正这条定义')).toHaveFocus();
   await user.tab({shift:true});
   expect(screen.getByText('查看原文详情')).toHaveFocus();
   await user.keyboard('{Escape}');

@@ -20,6 +20,22 @@ def pinned(image):
     return None
 
 
+def _manager_images(raw, default):
+    if not isinstance(raw, str):
+        return [None]
+    try:
+        entries = json.loads(raw) if raw.lstrip().startswith("[") else raw.split(",")
+    except ValueError:
+        return [None]
+    images = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            images.append(None)
+        elif entry.strip() and entry.strip() != default:
+            images.append(pinned(entry.strip()))
+    return images
+
+
 def previous_images(response):
     items = response["items"] if response["kind"] == "List" else [response]
     if not isinstance(items, list):
@@ -40,6 +56,7 @@ def previous_images(response):
     if "SEMANTICA_RUNNER_IMAGE_DIGEST" in config:
         sources["configmap"] = pinned(config["SEMANTICA_RUNNER_IMAGE_DIGEST"])
     box = config.get("SEMANTICA_CHAT_SANDBOX")
+    manager_images = []
     for role in ("api", "worker"):
         workload = objects.get(f"semantica-{role}")
         if not workload:
@@ -64,7 +81,10 @@ def previous_images(response):
             if "session-manager" in named:
                 env = {e["name"]: e.get("value") for e in named["session-manager"].get("env", [])}
                 sources["session_manager"] = pinned(env.get("RUNNER_IMAGE"))
-                complete &= box is not None
+                manager_images = _manager_images(
+                    env.get("ADDITIONAL_RUNNER_IMAGES", ""), sources["session_manager"]
+                )
+                complete &= box is not None and not named["session-manager"].get("envFrom")
 
     additional = []
     if box is not None:
@@ -75,6 +95,8 @@ def previous_images(response):
         except (ValueError, TypeError, KeyError, AttributeError):
             sources["chat_sandbox"] = None
 
+    if manager_images:
+        additional = list(dict.fromkeys([*additional, *manager_images]))
     refs = set(sources.values())
     runner = refs.pop() if len(refs) == 1 else None
     complete &= bool(runner and "configmap" in sources and not additional)

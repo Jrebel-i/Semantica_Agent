@@ -78,7 +78,27 @@ def cli(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     case.origin = f"http://127.0.0.1:{server.server_port}"
 
-    def run(fmt="csv", *, direct=False):
+    def run(fmt="csv", *, direct=False, env_override=None, stdin_text=None):
+        env = {
+            "HOME": str(tmp_path),
+            "SEMANTICA_SA_TOKEN": token,
+            "SEMANTICA_MCP_SESSION_ID": session,
+        }
+        if env_override is not None:
+            for key, value in env_override.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+        payload = (
+            stdin_text
+            if stdin_text is not None
+            else json.dumps(
+                result
+                if direct
+                else {"result": {"isError": case.error, "structuredContent": result}}
+            )
+        )
         proc = subprocess.run(
             [
                 sys.executable,
@@ -93,25 +113,21 @@ def cli(tmp_path):
                 "--workspace",
                 str(case.workspace),
             ],
-            env={
-                "HOME": str(tmp_path),
-                "SEMANTICA_SA_TOKEN": token,
-                "SEMANTICA_MCP_SESSION_ID": session,
-            },
-            input=json.dumps(
-                result
-                if direct
-                else {"result": {"isError": case.error, "structuredContent": result}}
-            ),
+            env=env,
+            input=payload,
             capture_output=True,
             text=True,
             timeout=8,
             check=False,
             cwd=tmp_path,
         )
-        assert all(s not in proc.stdout + proc.stderr for s in (token, session, "Traceback"))
+        secrets_to_hide = {token, session, "Traceback"}
+        if env_override:
+            secrets_to_hide.update(v for v in env_override.values() if v and len(v) >= 4)
+        assert all(s not in proc.stdout + proc.stderr for s in secrets_to_hide)
         return proc
 
+    case.token = token
     case.run = run
     thread = threading.Thread(target=server.serve_forever, args=(0.02,))
     thread.start()
@@ -238,3 +254,56 @@ def test_direct_structured_content_requires_success(cli):
     assert cli.run(direct=True).returncode != 0 and not cli.requests
     del cli.result["isError"]
     assert cli.run(direct=True).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "mcp_kind,sa_kind",
+    [
+        ("none", "valid"),
+        ("valid", "none"),
+        ("empty", "valid"),
+        ("valid", "empty"),
+        ("valid", "valid"),
+    ],
+)
+def test_token_env_compat_accepts_mcp_and_legacy_sa_token(cli, mcp_kind, sa_kind):
+    mapping = {"none": None, "empty": "", "valid": cli.token}
+    proc = cli.run(
+        env_override={
+            "SEMANTICA_MCP_TOKEN": mapping[mcp_kind],
+            "SEMANTICA_SA_TOKEN": mapping[sa_kind],
+        }
+    )
+    assert proc.returncode == 0, proc.stderr
+    path = cli.workspace / f"{EXECUTION}.csv"
+    assert proc.stdout.strip() == str(path)
+    assert path.read_bytes() == cli.files["csv"]
+    assert len(cli.requests) == 1 and cli.requests[0][1:] == (True, True)
+
+
+@pytest.mark.parametrize("stdin_text", [None, "not-valid-json"])
+def test_conflicting_tokens_fail_fast_before_stdin_and_network(cli, stdin_text):
+    other = secrets.token_urlsafe()
+    proc = cli.run(
+        env_override={"SEMANTICA_MCP_TOKEN": other, "SEMANTICA_SA_TOKEN": cli.token},
+        stdin_text=stdin_text,
+    )
+    assert proc.returncode == 1
+    assert not proc.stdout
+    assert not cli.requests
+    assert not list(cli.workspace.glob("*"))
+    assert "SEMANTICA_MCP_TOKEN" in proc.stderr and "SEMANTICA_SA_TOKEN" in proc.stderr
+    assert "冲突" in proc.stderr
+    assert other not in proc.stderr
+
+
+@pytest.mark.parametrize("bad_token", ["", "bad token", "invalid\nheader"])
+def test_missing_or_invalid_tokens_rejected_without_leak(cli, bad_token):
+    proc = cli.run(
+        env_override={"SEMANTICA_MCP_TOKEN": bad_token, "SEMANTICA_SA_TOKEN": ""},
+    )
+    assert proc.returncode == 1
+    assert not proc.stdout
+    assert not cli.requests
+    if bad_token:
+        assert bad_token not in proc.stderr

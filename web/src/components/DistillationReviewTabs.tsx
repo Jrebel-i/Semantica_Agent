@@ -123,7 +123,7 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
   }
   const evidenceRequiredSources = new Set(['conversation', 'coldstart', 'correction', 'gaps']);
   if (
-    evidenceRequiredSources.has(detail.source) &&
+    (evidenceRequiredSources.has(detail.source) || detail.revision_sources?.some(s=>evidenceRequiredSources.has(String(s.source_channel)))) &&
     (detail.evidence_refs ?? []).length === 0 &&
     (detail.evidence_items ?? []).length === 0
   ) {
@@ -324,7 +324,7 @@ export function OverviewTab({
                 </Notice>
               </div>
               <div className="flex flex-wrap gap-2">
-                {detail.status === 'approved' &&
+                {!detail.delivery?.group_id && detail.status === 'approved' &&
                   detail.commit_status !== 'committed' &&
                   detail.commit_status !== 'needs_reconcile' &&
                   onCommitApproved && (
@@ -338,7 +338,7 @@ export function OverviewTab({
                       原子提交至 Git
                     </button>
                   )}
-                {(detail.commit_status === 'needs_reconcile' ||
+                {!detail.delivery?.group_id && (detail.commit_status === 'needs_reconcile' ||
                   detail.commit_status === 'failed') &&
                   onReconcileCommit && (
                     <button

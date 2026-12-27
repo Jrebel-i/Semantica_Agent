@@ -59,7 +59,8 @@ it('recomputes a revoked grant even if the caller reused its session object', ()
 });
 
 it('offers only reachable return routes and excludes archived DTB pulls for every grant subset', () => {
-  const grants = ['ask:chat', 'personal:workspace', 'builds:manage', 'knowledge:assets', 'admin:platform'];
+  const grants = ['ask:chat', 'personal:workspace', 'builds:manage', 'knowledge:assets', 'admin:platform', 'distill:manage'];
+  let combinations = 0;
   for (const type of ['warehouse', 'knowledge_only'] as const) {
     for (const status of ['active', 'archived', 'provisioning', 'init_failed'] as const) {
       const project: ProjectItem = {
@@ -73,16 +74,35 @@ it('offers only reachable return routes and excludes archived DTB pulls for ever
         const allowed = (code: string) => user === 'active' &&
           (permissions.includes(code) || permissions.includes('admin:platform'));
         const ready = status === 'active' || status === 'archived';
-        const { ask, settings, all } = navigation(session, project);
+        combinations++;
+        const { ask, settings, all, sidebarGroups } = navigation(session, project);
+        const sidebar = sidebarGroups.flatMap(group => group.items);
+        const warehouse = type === 'warehouse';
+        const expected = (compact: boolean) => [
+          ...ready && allowed('knowledge:assets') ? ['semantics', 'documents', ...warehouse ? ['warehouse'] : []] : [],
+          ...ready && allowed('builds:manage') ? ['pipeline', ...warehouse && status === 'active' ? ['dtb-pull'] : [], ...warehouse ? ['diff'] : []] : [],
+          ...ready && allowed('retrieval:debug') ? ['retrieval'] : [],
+          ...ready && allowed('distill:manage') ? [ 'all', ...compact ? [] : ['conversation'], ...warehouse ? ['coldstart'] : [],
+            ...compact ? [] : ['correction','gaps', ...warehouse ? ['alignment'] : []]] : [],
+          ...ready && allowed('eval:manage') ? ['evaluation', 'tickets'] : [],
+          ...allowed('admin:platform') ? ['governance', 'governance'] : [],
+        ];
+        expect(sidebar.map(item => item.subView ?? item.view)).toEqual(expected(true));
+        expect(all.map(item => item.subView ?? item.view)).toEqual([
+          ...ready && allowed('ask:chat') ? ['ask'] : [], ...expected(false), ...allowed('personal:workspace') ? ['settings'] : [],
+        ]);
+        expect(sidebar.filter(item => item.view === 'distillation').map(item => item.label)).toEqual(
+          ready && allowed('distill:manage') ? warehouse ? ['演进工作台', '冷启动向导'] : ['演进工作台'] : []);
         expect(ask?.path).toBe(ready && allowed('ask:chat') ? '/p/kb' : undefined);
         expect(settings?.path).toBe(allowed('personal:workspace') ? '/p/kb/settings' : undefined);
         expect(all.some(item => item.subView === 'dtb-pull')).toBe(
           type === 'warehouse' && status === 'active' && allowed('builds:manage'));
-        for (const { path, view, subView } of all) {
+        for (const { path, view, subView } of [...all, ...sidebar]) {
           expect(parseWorkbenchPath(path)).toEqual({ projectId: 'kb', view, subView, isUnknownPath: false });
           expect(canOpen(session, project, view, subView)).toBe(true);
         }
       }
     }
   }
+  expect(combinations).toBe(1024);
 });

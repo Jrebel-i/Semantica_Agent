@@ -65,8 +65,15 @@ def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
         return
     evidence = inputs["evidence"]
     blocked = set(disabled)
+    proofs = inputs.get("grain_proofs", {})
+    for name, proof in list(proofs.items()):
+        remaining = [ref for ref in proof["affected_refs"] if ref not in blocked]
+        if remaining:
+            proofs[name] = dict(proof, affected_refs=remaining)
+        else:
+            del proofs[name]
     for ref, reasons in disabled.items():
-        inputs["quarantine"][ref] = reasons
+        inputs["quarantine"][ref] = sorted(set(inputs["quarantine"].get(ref, ())) | set(reasons))
         inputs.get("join_proofs", {}).pop(ref, None)
         if ref in evidence:
             evidence[ref]["sql_eligible"] = False
@@ -78,7 +85,9 @@ def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
     inputs["chunks"] = [c for c in inputs["chunks"] if c["source"] not in blocked]
 
 
-def _require_promotions(inputs, promotions):
+def _require_promotions(session, inputs, promotions):
+    from ..semantics.promotions import promotion_verified, reviewed_revision
+
     if not promotions:
         return
     nodes = {node["id"]: node for node in inputs["graph"]}
@@ -93,6 +102,17 @@ def _require_promotions(inputs, promotions):
             or not evidence.get("sql_eligible")
             or ref in inputs["quarantine"]
             or not dependencies_match(original, node["payload"])
+            or not promotion_verified(
+                session,
+                inputs["project_id"],
+                ref,
+                original,
+                node["payload"],
+                reviewed_revision(
+                    session, inputs["project_id"], inputs["reviews"].get(node["file_path"])
+                ),
+                inputs,
+            )
         ):
             raise ValueError("待绑定指标转正缺少物理资格或业务依赖变化")
 
@@ -109,7 +129,12 @@ def assess(
         for ref in formal & prior.keys()
         if prior[ref]["kind"] == "pending_metric"
     }
-    promotions.update(pending_history(session, project.project_id, formal - prior.keys()))
+    # Quarantine removes the searchable node, but retains its formal execution record.
+    # Recovering such a record is a repair, not a new pending-to-formal transition.
+    existing = (previous or {}).get("evidence", {})
+    promotions.update(
+        pending_history(session, project.project_id, formal - prior.keys() - existing.keys())
+    )
     compatible = previous is not None and comparable(session, previous, inputs)
     if mode == "incremental" and (
         not compatible
@@ -119,7 +144,7 @@ def assess(
         raise AppError.conflict("FULL_BUILD_REQUIRED", "请先按当前范围和配置全量构建")
     if not compatible:
         carry_pending(session, previous, inputs)
-        _require_promotions(inputs, promotions)
+        _require_promotions(session, inputs, promotions)
         if any(review.get("stale_targets") for review in inputs["reviews"].values()):
             raise ValueError("Cannot verify stale review across scope change")
         return None
@@ -134,7 +159,7 @@ def assess(
     }
     publication_proofs(session, previous, inputs, delta, proven)
     restrict(inputs, disabled)
-    _require_promotions(inputs, promotions)
+    _require_promotions(session, inputs, promotions)
     delta["gate"] = (
         "blocked"
         if not delta["impact_known"]

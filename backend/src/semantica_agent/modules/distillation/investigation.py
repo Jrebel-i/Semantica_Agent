@@ -2,16 +2,16 @@
 
 import http.client
 import json
+import logging
 import re
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from hashlib import sha256
 from socket import SHUT_RDWR
 from threading import Event, Timer
 from time import monotonic
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.core.errors import AppError
@@ -36,14 +36,13 @@ from semantica_agent.modules.documents.migrator import DualModelCallError, _extr
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.semantics.ledger import bind_concept
-from semantica_agent.modules.semantics.mapping_types import build_assets
-from semantica_agent.modules.semantics.models import ZoneCFile
-from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.request_budget import BudgetError, ModelBudget
 from semantica_agent.semantic_audit.diagnostics import extract_usage_metrics
 
-from . import frozen_sources, paged_tools, synthesis
-from .native_plan import native_concept
+from . import evolution_policy, frozen_sources, paged_tools, synthesis
+from .evolution.resolution import TargetResolution
+from .feedback import digest
+from .native_plan import _domain, native_concept
 from .usecases import (
     ConflictSide,
     CreateProposalRequest,
@@ -111,6 +110,10 @@ def _safe_protocol_headers(extra_headers):
             raise ValueError(f"reserved transport header {name}")
         result[name] = value
     return result
+
+
+class _RequestRejected(ValueError):
+    """Invalid endpoint or explicit client rejection before inference."""
 
 
 class PolicyRejectionResponse(synthesis.InvalidResponse):
@@ -343,7 +346,7 @@ class HttpInvestigator:
             or url.query
             or url.fragment
         ):
-            raise ValueError
+            raise _RequestRejected
         transport = (
             http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         )
@@ -363,6 +366,8 @@ class HttpInvestigator:
                 with conn.getresponse() as response:
                     if response.status in (408, 504):
                         raise TimeoutError
+                    if 400 <= response.status < 500:
+                        raise _RequestRejected
                     if response.status != 200:
                         raise ValueError
                     raw = response.read(self.wire_limit + 1)
@@ -572,7 +577,59 @@ def _platform(engine, settings, *, verify=False, stage2=False):
     )
 
 
-def _ask(client, config, budget, data, attempt):
+class ProjectBudgetExhausted(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _ProjectCalls:
+    engine: Engine
+    project_id: str
+    job_lease: tuple[str, str, int]
+    is_p0: bool
+
+    def check_available(self):
+        with database_session(self.engine) as db:
+            if not evolution_policy.has_available_project_budget(
+                db, self.project_id, job_lease=self.job_lease, is_p0=self.is_p0
+            ):
+                raise ProjectBudgetExhausted
+
+    def reserve(self):
+        with database_session(self.engine) as db, db.begin():
+            ticket = evolution_policy.reserve_project_budget(
+                db, self.project_id, job_lease=self.job_lease, is_p0=self.is_p0, calls=1
+            )
+            if ticket is None:
+                raise ProjectBudgetExhausted
+            return ticket
+
+    def finish(self, ticket, *, mode):
+        move = {
+            "settle": evolution_policy.settle_project_budget,
+            "unknown": evolution_policy.mark_budget_unknown,
+            "void": evolution_policy.void_project_budget,
+        }[mode]
+        # A fresh transaction can recover a transient failure. Never resend the model
+        # request or mask its result. Unreconciled tickets still count against the cap.
+        for retry in range(2):
+            try:
+                with database_session(self.engine) as db, db.begin():
+                    if not move(db, self.project_id, job_lease=self.job_lease, reservation=ticket):
+                        raise RuntimeError("Project budget ticket was not outstanding")
+                return
+            except Exception as exc:
+                logging.getLogger(__name__).error(
+                    "Project budget %s failed job=%s ticket=%s retry=%d error=%s",
+                    mode,
+                    self.job_lease[0],
+                    ticket.reservation_id,
+                    retry,
+                    type(exc).__name__,
+                )
+
+
+def _ask(client, config, budget, data, attempt, project_calls):
     _check_data(data, config.key)
     window = config.window
     request = synthesis.serialize(
@@ -583,18 +640,62 @@ def _ask(client, config, budget, data, attempt):
         disable_thinking=config.disable_thinking,
     )
     timeout = min(30, budget.left())
-    with attempt.model(
-        budget.rounds + 1, len(request), window.output_reserve, timeout
-    ) as available:
-        budget.rounds += 1
-        answer = client.complete(
-            base_url=config.url,
-            model=config.model,
-            api_key=config.key,
-            request=request,
-            timeout=min(available, budget.left()),
+    # Reserve project daily budget before task-level ledger reservation so a rejected
+    # project call never records a phantom unknown on the task budget ledger.
+    ticket = project_calls.reserve() if project_calls else None
+    sent = False
+    unknown = True
+    try:
+        timeout = min(30, budget.left())
+        with attempt.model(
+            budget.rounds + 1, len(request), window.output_reserve, timeout
+        ) as available:
+            try:
+                call_timeout = min(available, budget.left())
+            except BaseException:
+                attempt.mark_unsent()
+                raise
+            budget.rounds += 1
+            sent = True
+            answer = client.complete(
+                base_url=config.url,
+                model=config.model,
+                api_key=config.key,
+                request=request,
+                timeout=call_timeout,
+            )
+            usage = getattr(answer, "usage", {})
+            unknown = not isinstance(usage, dict) or not all(
+                type(usage.get(k)) is int and usage[k] > 0
+                for k in ("prompt_tokens", "completion_tokens")
+            )
+            attempt.account(answer, len(request), window.output_reserve)
+    except synthesis.PreDispatchError:
+        sent = False
+        unknown = False
+        raise
+    except (AppError, _RequestRejected, PolicyRejectionResponse):
+        unknown = False
+        raise
+    except Exception:
+        # If the HTTP transport already accounted positive usage before a post-parse error,
+        # treat the project call as settled rather than unknown.
+        recorded = attempt._actual.get(getattr(attempt, "_model_key", None)) or getattr(
+            attempt, "last_model_actual", {}
         )
-        attempt.account(answer, len(request), window.output_reserve)
+        if (
+            isinstance(recorded, dict)
+            and type(recorded.get("input_tokens")) is int
+            and recorded["input_tokens"] > 0
+            and type(recorded.get("output_tokens")) is int
+            and recorded["output_tokens"] > 0
+        ):
+            unknown = False
+        raise
+    finally:
+        if ticket is not None:
+            mode = "void" if not sent else ("unknown" if unknown else "settle")
+            project_calls.finish(ticket, mode=mode)
     budget.left()
     _check_data(answer, config.key)
     return answer
@@ -623,10 +724,15 @@ def investigate(
     tables=None,
     alternatives=None,
     job_id=None,
+    job_lease=None,
+    is_p0=False,
     require_management=False,
 ):
     """Run serial, deduplicated reads against one verified publication for one attempt."""
     budget = _Budget(monotonic())
+    project_calls = (
+        _ProjectCalls(engine, project_id, job_lease, is_p0) if job_lease is not None else None
+    )
     attempt = synthesis.Attempt(job_id, None)
     config = None
     evidence = []
@@ -706,6 +812,8 @@ def investigate(
             budget.left()
             if budget.rounds >= 4:
                 raise BudgetError
+            if project_calls:
+                project_calls.check_available()
             before = budget.calls
             try:
                 loaded = len(
@@ -796,7 +904,7 @@ def investigate(
             if _platform(engine, settings) != config:
                 raise ValueError
             authorize()
-            answer = _ask(client, config, budget, data, attempt)
+            answer = _ask(client, config, budget, data, attempt, project_calls)
             if not isinstance(answer, dict):
                 raise ValueError
             if "search" in answer:
@@ -820,10 +928,14 @@ def investigate(
                     answer,
                     list(items.values()),
                     evidence,
+                    scope,
+                    user_id,
                 )
                 budget.left()
                 return result
         raise ValueError
+    except ProjectBudgetExhausted:
+        return finish("BUDGET_EXHAUSTED", remaining=["项目今日调查额度已用尽。"])
     except (TimeoutError, BudgetError) as failure:
         remaining = [f"{zone} 区未核实，起点 {offset}" for zone, _, offset in queue[:12]]
         reason = (
@@ -913,14 +1025,16 @@ def _compare(term, items, anchors, expected, alternatives):
     return conflicts, list(dict.fromkeys(pending))
 
 
-def _review(engine, project_id, finish, source, source_id, data, answer, items, anchors):
+def _review(
+    engine, project_id, finish, source, source_id, data, answer, items, anchors, scope, user_id
+):
     term = data["target"]
     symbols = [
         i
         for i in items
         if i["zone"] == "C"
         and i["ref"].startswith(("concept:", "metric:"))
-        and term in (i["ref"], i.get("name"))
+        and term in (i["ref"], i.get("name"), (i.get("payload") or {}).get("name"))
     ]
     if len(symbols) > 1:
         return finish("UNRESOLVED", remaining=["存在多个有效口径，请先澄清目标引用"])
@@ -980,21 +1094,127 @@ def _review(engine, project_id, finish, source, source_id, data, answer, items, 
     ):
         raise ValueError
     pending.extend("待核实：" + s for s in data["missing"] if s != term)
-    stem = "draft_" + sha256(term.encode()).hexdigest()[:16]
-    ref = "concept:review__" + stem
-    concept = native_concept("C" + stem, ref, term, definition)
-    changes = [
-        FileChangeInput(
-            file_path=f"ontology/{stem}.ontology.yaml",
-            operation="create",
-            structured_doc=dict(
-                version="0.3.0.dev0", name=stem, description=term, ontology=[concept]
-            ),
-        )
+    from semantica_agent.modules.projects.models import Project
+    from semantica_agent.modules.semantics.baselines import (
+        base_c_commit,
+        load_baseline_file_records,
+    )
+
+    from .evolution.clustering import assignments_for_actor
+
+    mentions = [
+        m
+        for i in cited
+        for m in items[i - 1].get("mentions", [])
+        if items[i - 1]["zone"] == "A"
+        and m.get("normalized_term") == term
+        and m.get("business_domain")
+        and definition in items[i - 1]["text"].splitlines()
     ]
-    if symbol:
-        ref = symbol["ref"]
-        changes = [_edit(engine, project_id, symbol, definition)]
+    if not mentions and not symbol:
+        cited_mentions = [
+            m
+            for i in cited
+            for m in items[i - 1].get("mentions", [])
+            if items[i - 1]["zone"] == "A"
+            and m.get("business_domain")
+            and definition in items[i - 1]["text"].splitlines()
+        ]
+        if len({m["business_domain"] for m in cited_mentions}) == 1:
+            mentions = cited_mentions
+    domain = mentions[0]["business_domain"] if mentions else None
+    with database_session(engine) as db:
+        project = db.get(Project, project_id)
+        baseline = load_baseline_file_records(db, project_id)
+        docs = {path: row.structured_doc for path, row in baseline.items()}
+        stale = scope.get("base_c_commit") and scope["base_c_commit"] != base_c_commit(
+            db, project, baseline
+        )
+        assignments = (
+            assignments_for_actor(db, project_id, user_id) if scope.get("base_c_commit") else []
+        )
+        if assignments is None and not symbol:
+            return finish("UNRESOLVED", remaining=["blocked: 待维护者确认业务域归属"])
+        resolver = TargetResolution(docs, assignments or ())
+        mention_attrs = dict(mentions[0]) if mentions else {}
+        resolved_domain = domain
+        if symbol and domain:
+            from .evolution.resolution import normalize
+
+            if not (
+                resolver.assignments.get(normalize(domain))
+                or resolver.domains.get(normalize(domain))
+                or resolver.domains.get(_domain(domain))
+            ):
+                mention_attrs.pop("business_domain", None)
+                mention_attrs.pop("domain", None)
+                resolved_domain = None
+        resolved = resolver.resolve(
+            ref=symbol["ref"] if symbol else None,
+            name=term,
+            domain_key=resolved_domain,
+            **mention_attrs,
+        )
+    if (
+        not stale
+        and symbol
+        and resolved.disposition == "conflicted"
+        and "domain_key" not in resolved.conflict_fields
+    ):
+        pending.append("业务身份待核对：" + ", ".join(resolved.conflict_fields))
+    elif stale or resolved.disposition in ("blocked", "conflicted", "ambiguous"):
+        return finish(
+            "UNRESOLVED", remaining=["blocked: " + ("发布基线已变化" if stale else resolved.reason)]
+        )
+    if resolved.target_ref:
+        ref = resolved.target_ref
+        if not symbol:
+            symbol = next((i for i in items if i["zone"] == "C" and i["ref"] == ref), None)
+        if not symbol or not ref.startswith(("metric:", "concept:")):
+            return finish("UNRESOLVED", remaining=["blocked: 请先核对候选引用 " + ref])
+        changes = [_edit(docs, resolver.assets[ref], symbol, definition)]
+    elif resolved.file_path or (
+        domain
+        and not resolver.ontologies
+        and grounded
+        and mentions[0].get("mention_role") == "primary_def"
+    ):
+        # An explicit primary domain in a cited source can seed the first real ontology.
+        stem = resolver.ontologies.get(resolved.file_path) or _domain(domain)
+        path = resolved.file_path or f"ontology/{stem}.ontology.yaml"
+        doc = docs.get(path) or dict(
+            version="0.3.0.dev0", name=stem, description=domain, ontology=[]
+        )
+        key = (
+            "v"
+            + digest(domain, term, mentions[0].get("object"), mentions[0].get("applicable_scope"))[
+                :16
+            ]
+        )
+        ref = f"concept:{_domain(domain)}__{key}"
+        concept = native_concept("C" + key, ref, term, definition)
+        doc["ontology"].append(concept)
+        changes = [
+            FileChangeInput(
+                file_path=path, operation="update" if path in docs else "create", structured_doc=doc
+            )
+        ]
+    else:
+        return finish(
+            "UNRESOLVED",
+            CreateProposalRequest(
+                source=source,
+                title=f"待归属：{term}"[:256],
+                summary=definition,
+                evidence_items=anchors,
+                evidence_refs=[source_id],
+                pending_items=[
+                    PendingVerificationItemInput(description="unassigned: 请选择业务域和本体")
+                ],
+                conflicts=conflicts,
+            ),
+            ["unassigned: 请选择业务域和本体"],
+        )
     if (
         "B" in data["zones"]
         and ref.startswith("concept:")
@@ -1081,21 +1301,12 @@ def _mapping(stem, concept, items, selection):
     ]
 
 
-def _edit(engine, project_id, symbol, definition):
+def _edit(docs, asset, symbol, definition):
     """Replace only the matched, frozen definition. Keep all neighboring definitions."""
     path = symbol["path"]
-    with database_session(engine) as db:
-        raw = db.scalar(
-            select(ZoneCFile.yaml_content).where(
-                ZoneCFile.project_id == project_id, ZoneCFile.file_path == path
-            )
-        )
-    if not raw:
+    if path != asset.file_path or asset.payload != symbol["payload"]:
         raise ValueError
-    doc = load_zone_c(path, raw)
-    asset = build_assets({path: doc}, include_yaml=False).get(symbol["ref"])
-    if not asset or asset.payload != symbol["payload"]:
-        raise ValueError
+    doc = docs[path]
     if asset.kind == "concept":
         (entry,) = [c for c in doc["ontology"] if c["annotations"]["semantica"]["ref"] == asset.ref]
     elif asset.kind == "metric":

@@ -196,7 +196,12 @@ def open_embedder(settings: Settings, engine: Engine, project: Project, config: 
         raise ValueError("Expected PostgreSQL index configuration")
     expected = config
     # Lexical tokenization does not change the embedding service or its input.
-    if config.get("tokenizer_version") == "identifiers-v1":
+    tv = config.get("tokenizer_version")
+    if tv == "identifiers-v1" or (
+        isinstance(tv, str)
+        and tv.split(":", 1)[0] == "mixed-v2"
+        and tv.split(":", 1)[1:] == current["tokenizer_version"].split(":", 1)[1:]
+    ):
         expected = dict(config, tokenizer_version=current["tokenizer_version"])
     if expected != current:
         raise ValueError("Index configuration changed")

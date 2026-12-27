@@ -7,14 +7,28 @@ import sys
 from pathlib import Path
 
 
-def render(app, sessions, manager_image, runner_image):
+def render(app, sessions, manager_image, runner_image, additional_runner_images=()):
     if app == sessions or "default" in (app, sessions):
         raise ValueError("Use distinct non-default namespaces")
     for ns in (app, sessions):
         if not re.fullmatch("[a-z][a-z0-9-]{0,61}[a-z0-9]", ns):
             raise ValueError("Invalid namespace")
-    for image in (manager_image, runner_image):
-        if not re.fullmatch("[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", image):
+    extra = additional_runner_images
+    if isinstance(extra, str):
+        extra = json.loads(extra) if extra.lstrip().startswith("[") else extra.split(",")
+    additional = {}
+    for item in extra:
+        if not isinstance(item, str):
+            raise ValueError("Require pinned images")
+        ref = item.strip()
+        if ref and ref != runner_image:
+            additional[ref] = None
+    for image in (manager_image, runner_image, *additional):
+        if (
+            not isinstance(image, str)
+            or not re.fullmatch("[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", image)
+            or not re.fullmatch("[a-z0-9][a-z0-9._-]*", image.partition("@")[0].rsplit("/", 1)[-1])
+        ):
             raise ValueError("Require pinned images")
     name = "semantica-session-manager"
     group = "rbac.authorization.k8s.io"
@@ -116,6 +130,7 @@ def render(app, sessions, manager_image, runner_image):
         KUBECONFIG="/opt/session/config",
         SESSION_NS=sessions,
         RUNNER_IMAGE=runner_image,
+        ADDITIONAL_RUNNER_IMAGES=json.dumps(list(additional)),
     )
     manager = dict(
         name="session-manager",

@@ -3,6 +3,7 @@
 import hashlib
 import json
 from collections import defaultdict
+from dataclasses import asdict
 from functools import cache
 from itertools import batched
 
@@ -522,9 +523,57 @@ def _reviewed_links(session, project_id, view, assets, files, allow_stale):
     return links
 
 
-def _semantics(session, settings, project, view, files, nodes, allow_stale):
+def _semantics(
+    session, settings, project, view, files, nodes, allow_stale, actor_user_id, grain_permission
+):
     docs = _tree(session, settings, project, view, files)
-    assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
+    proofs = {}
+    assets = analyze(
+        session,
+        project,
+        docs,
+        view["b_version"],
+        include_yaml=False,
+        grain_proofs=proofs,
+        actor_user_id=actor_user_id,
+        grain_permission=grain_permission,
+    )
+    # A reviewed declaration can precede the first logical dataset. Freeze only
+    # confirmed tables, leaving the rest of the catalog available to discovery.
+    modeled = {a.table_ref for a in assets.values() if a.kind == "dataset"}
+    unmodeled = {
+        n["payload"]["table_fqn"]: n
+        for n in nodes.values()
+        if n["zone"] == "B" and n["id"].removeprefix("table:") not in modeled
+    }
+    if unmodeled:
+        from ..warehouse.grain import load_grain_declarations, resolve_grain_proof
+
+        declarations = load_grain_declarations(
+            session,
+            project.project_id,
+            view["b_version"],
+            view["scope_hash"],
+            [name for name, node in unmodeled.items() if not node["payload"]["grain_candidates"]],
+            actor_user_id=actor_user_id,
+            permission=grain_permission,
+        )
+        for name, node in unmodeled.items():
+            raw = node["payload"]["grain_candidates"]
+            if not raw and name not in declarations:
+                continue
+            proof = resolve_grain_proof(
+                session,
+                project_id=project.project_id,
+                batch_id=view["b_version"],
+                table_fqn=name,
+                scope_hash=view["scope_hash"],
+                schema_core_hash=node["schema_core_hash"],
+                raw_grain_candidates=raw,
+                declarations=declarations,
+            )
+            if proof:
+                proofs[name] = proof
     view["metric_index"] = metric_index(assets)
     links = _reviewed_links(session, project.project_id, view, assets, files, allow_stale)
     paragraph_reviews = defaultdict(list)
@@ -604,7 +653,29 @@ def _semantics(session, settings, project, view, files, nodes, allow_stale):
                 ).removesuffix("\r")
                 _chunks(view, ref, "C", body, source_path=asset.file_path, **section)
             continue
+    from .diff import _walk
+    from .impacts import dependencies
     from .public_assets import definition
+
+    if proofs:
+        edges, _ = dependencies(view)
+        for ref, node in nodes.items():
+            for parent in node["sources"]:
+                edges[parent].add(ref)
+        for name, proof in sorted(proofs.items()):
+            if proof.source not in ("verified_declaration", "verified_b1"):
+                continue
+            key = "table:" + name
+            affected = sorted((_walk(edges, [key]) - {key}) & nodes.keys())
+            if name in unmodeled:
+                affected = [key]
+            if affected:
+                view.setdefault("grain_proofs", {})[name] = dict(
+                    asdict(proof),
+                    table_fqn=name,
+                    schema_core_hash=nodes[key]["schema_core_hash"],
+                    affected_refs=affected,
+                )
 
     for ref, node in nodes.items():
         if node["zone"] == "C" and node["kind"] != "knowledge":
@@ -617,7 +688,13 @@ def _semantics(session, settings, project, view, files, nodes, allow_stale):
 
 
 def compile_sources(
-    session: Session, settings: Settings, project: Project, *, allow_stale: bool = False
+    session: Session,
+    settings: Settings,
+    project: Project,
+    *,
+    allow_stale: bool = False,
+    actor_user_id: str | None = None,
+    grain_permission: str = "builds:manage",
 ) -> dict:
     """Return deterministic JSON or fail before any candidate can be written."""
     view = dict(
@@ -661,7 +738,27 @@ def compile_sources(
                 and not latest_success(session, project.project_id)
             ):
                 _warehouse(session, settings, project.project_id, view, nodes)
-        _semantics(session, settings, project, view, files, nodes, allow_stale)
+        _semantics(
+            session,
+            settings,
+            project,
+            view,
+            files,
+            nodes,
+            allow_stale,
+            actor_user_id,
+            grain_permission,
+        )
+        if "commit_review" not in view and project.git_head:
+            from .events import project_group
+
+            project_group(
+                session,
+                project.project_id,
+                view,
+                actor_user_id=actor_user_id,
+                permission=grain_permission,
+            )
         for node in nodes.values():
             node["reverse_refs"] = []
         for ref in sorted(nodes):

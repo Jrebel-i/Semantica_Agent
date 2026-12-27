@@ -6,7 +6,7 @@ import {DistillationReviewPanel} from './DistillationReviewPanel';
 
 const project = {project_id:'proj_dw',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
 const gap:components['schemas']['FeedbackItem'] = {
-  channel:'gaps',source_kind:'',item_id:'g1',question:'有效订单如何计算',reason:'信息不全',expected_definition:'',
+  channel:'gaps',source_kind:'',item_id:'g1',content_version:1,budget_epoch:0,question:'有效订单如何计算',reason:'信息不全',expected_definition:'',
   target_entity_ref:'',release_id:'v2',expert_hint:'',status:'BUDGET_EXHAUSTED',created_at:'2026-12-14T10:00:00Z',
   missing_concepts:['有效订单'],searched_scope:['订单口径'],candidate_b_tables:['orders'],
   budget:{model:'local-gen',version:'4'.repeat(64),window:32000,input_limit:26904,output_reserve:4096,

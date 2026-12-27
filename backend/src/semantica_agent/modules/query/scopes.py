@@ -10,12 +10,32 @@ Origin = tuple[str, str]
 Projection = dict[str, Origin | None]
 
 
+@dataclass(frozen=True)
+class PartitionWitness:
+    select_id: int
+    scan_alias: str
+    table: str
+    key: str
+    predicate_id: int
+    bounds: frozenset[str]
+    pure: bool
+
+
 @dataclass
 class Analysis:
     tables: set[str] = field(default_factory=set)
     pruned: list[str] = field(default_factory=list)
     partition_errors: list[str] = field(default_factory=list)
     columns: dict[int, Origin] = field(default_factory=dict)
+    partition_terms: dict[tuple[int, int], PartitionWitness] = field(default_factory=dict)
+
+    def record_partition(self, query, alias, table, key, term, bounds):
+        witness = PartitionWitness(id(query), alias, table, key, id(term), frozenset(bounds), True)
+        self.partition_terms[witness.select_id, witness.predicate_id] = witness
+
+    def is_pure_partition_term(self, query, term) -> bool:
+        witness = self.partition_terms.get((id(query), id(term)))
+        return bool(witness and witness.pure)
 
 
 def _index(names):

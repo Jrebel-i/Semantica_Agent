@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
+from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun, RunEvent
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -134,6 +135,10 @@ class EvalReport(EvalSummary):
     consistency: EvalMetric
 
 
+def gold_digest(gold: Gold) -> str:
+    return digest(gold.model_dump_json())
+
+
 def unavailable():
     return AppError.conflict("EVAL_SNAPSHOT_CHANGED", "评测条件已变化，请重新发起")
 
@@ -150,12 +155,20 @@ def _status(status, job_state, expiry, error=None):
     return status, error
 
 
+def effective_status(task, job_state):
+    report = task.report
+    return _status(
+        task.status,
+        job_state,
+        (report.get("query") or {}).get("expires_at"),
+        report.get("error_code"),
+    )
+
+
 def result(task, gold, job_state):
     report = task.report
     q = report.get("query")
-    status, error = _status(
-        task.status, job_state, (q or {}).get("expires_at"), report.get("error_code")
-    )
+    status, error = effective_status(task, job_state)
     return EvalResult(
         recall_denominator=len(set(gold.references)),
         clarification_denominator=int(bool(gold.clarifications)),
@@ -208,7 +221,9 @@ _SCORE = (
     )
 )
 _REPORT = (
-    _TASKS.add_columns(ChatRun.run_id, ChatRun.project_id, ChatRun.release_id, ChatEvent.payload)
+    _TASKS.add_columns(
+        ChatRun.run_id, ChatRun.user_id, ChatRun.project_id, ChatRun.release_id, ChatEvent.payload
+    )
     .outerjoin(ChatRun, _TURN)
     .outerjoin(
         ChatEvent,

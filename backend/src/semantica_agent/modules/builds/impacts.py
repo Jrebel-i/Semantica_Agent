@@ -9,7 +9,7 @@ from sqlalchemy import event, select
 
 from semantica_agent.db.engine import database_session, read_snapshot
 
-from .diff import _walk
+from .diff import B_CAUSES, REVIEWED_B_CAUSES, _walk, reason_code
 from .models import RuntimeDisable
 from .visibility import effective_recall, recall_enabled, source_failures
 
@@ -19,7 +19,12 @@ LABELS = {
     "deprecated": "指标废弃",
     "source_withdrawn": "项目来源已撤回",
     "evidence_damaged": "证据损坏或授权失效",
+    "b1_missing_column": "B1 缺列",
+    "b1_type_drift": "B1 类型漂移",
+    "b2_lineage_changed": "B2 血缘变化",
+    "b3_transform_changed": "B3 加工变化",
     "physical": "物理依赖失效",
+    "grain_proof": "粒度声明失效",
     "join_proof": "关联证明失效",
     "unknown": "影响范围待人工复核",
 }
@@ -79,6 +84,9 @@ def entries(db, view):
             if isinstance(item, str):
                 # Pre-S17 rows had no recovery proof. Keep them fenced for review.
                 item = cause(view, row.ref, "unknown", row.source_job_id + ":" + item, item)
+            elif item.get("cause_code") == "physical":
+                # The historical id (also the recovery proof key) is immutable.
+                item["cause_code"] = reason_code(item["reason"])
             result[item["id"]] = item
     return result
 
@@ -105,6 +113,31 @@ def save(db, build, items):
             db.add(row)
         row.source_job_id = build.job_id
         row.reasons = json.dumps(values, ensure_ascii=False, sort_keys=True)
+
+
+def grain_invalidated(db, declaration):
+    """Persist current impacts under the same lock as revocation or supersession."""
+    from ..warehouse.grain import grain_reason
+    from .models import Build, CurrentRelease
+    from .policy import baseline
+
+    pid = declaration.project_id
+    pointer = db.get(CurrentRelease, pid)
+    if not pointer:
+        return
+    view = baseline(db, pid, pointer.release_id)
+    proof = view.get("grain_proofs", {}).get(declaration.table_fqn)
+    if not proof or proof.get("declaration_id") != declaration.declaration_id:
+        return
+    build = db.scalar(select(Build).filter_by(project_id=pid, release_id=pointer.release_id))
+    items = entries(db, view)
+    for ref in proof["affected_refs"]:
+        reason = grain_reason(pid, proof, ref)
+        item = cause(view, ref, "grain_proof", reason, reason)
+        item["table_fqn"] = declaration.table_fqn
+        items[item["id"]] = item
+    save(db, build, items)
+    db.flush()
 
 
 def imported_batch(db, batch):
@@ -142,27 +175,26 @@ def changes(previous, candidate, delta):
                 previous, ref, "join_proof", joins[ref], "、".join(candidate["quarantine"][ref])
             )
         for reason in reasons:
+            independent = reason.startswith(("A 区", "已废弃")) or reason in {
+                "B 区依赖范围未知",
+                "原语义引用已删除",
+            }
             if (
-                joins
+                not independent
+                and (joins or physical)
                 and reason in candidate["quarantine"].get(ref, [])
                 and not reason.startswith("B 区待重验")
             ):
                 continue
-            if (
-                physical
-                and reason not in physical
-                and reason in candidate["quarantine"].get(ref, [])
-            ):
-                continue
             if reason in previous["quarantine"].get(ref, []) and reason.startswith("B 区待重验"):
                 continue
-            code = "physical"
+            code = reason_code(reason)
             trigger = candidate["b_version"] or candidate["c_commit"]
             if reason.startswith("A 区"):
                 code, trigger = "source_withdrawn", candidate["a_version"]
             elif reason.startswith("已废弃") or reason == "原语义引用已删除":
                 code, trigger = "deprecated", candidate["c_commit"]
-            elif not delta["impact_known"]:
+            elif reason == "B 区依赖范围未知":
                 code = "unknown"
             item = cause(previous, ref, code, f"{trigger} · {reason}", reason)
             if code == "source_withdrawn":
@@ -196,8 +228,29 @@ def publication_proofs(db, previous, candidate, delta, repaired):
                     definition=definition(candidate, ref), basis=candidate["evidence_sha256"]
                 )
             continue
-        if code == "physical":
-            if item["reason"] in repaired.get(ref, set()):
+        if (
+            code in B_CAUSES
+            or (code == "unknown" and not item.get("confirmed_at"))
+            or (code == "grain_proof" and not item.get("table_fqn"))
+        ):
+            review_proof = delta.get("reviewed_repairs", {}).get(key)
+            if (
+                code in REVIEWED_B_CAUSES
+                and review_proof
+                and review_proof["basis"]
+                and review_proof["ref"] == ref
+                and review_proof["reason"] == item["reason"]
+                and evidence.get("sql_eligible")
+                and delta["impact_known"] is True
+            ):
+                accepted[key] = dict(
+                    definition=definition(candidate, ref), basis=review_proof["basis"]
+                )
+            elif (
+                code == "b1_missing_column"
+                and item["reason"] in repaired.get(ref, set())
+                and reason_code(item["reason"]) == "b1_missing_column"
+            ):
                 accepted[key] = dict(
                     definition=definition(candidate, ref),
                     basis=f"{candidate['b_version']} · {candidate['c_commit']}",
@@ -217,6 +270,18 @@ def publication_proofs(db, previous, candidate, delta, repaired):
             # Carry an unresolved decision forward only along its own release lineage.
             if definition(candidate, ref) != item["definition_sha256"]:
                 inherited[key] = definition(candidate, ref)
+        if code == "grain_proof" and item.get("table_fqn"):
+            proof = candidate.get("grain_proofs", {}).get(item["table_fqn"])
+            table_key = "table:" + item["table_fqn"]
+            if (
+                proof
+                and (ref in proof["affected_refs"] or (ref == table_key and proof["affected_refs"]))
+                and not applies(candidate, item)
+            ):
+                accepted[key] = dict(
+                    definition=definition(candidate, ref), basis=proof["grain_digest"]
+                )
+            continue
         if ref in candidate["quarantine"] or not evidence.get("sql_eligible"):
             continue
         if old and old["definition"] == definition(candidate, ref):
@@ -227,6 +292,7 @@ def publication_proofs(db, previous, candidate, delta, repaired):
             renewed = candidate.get("asset_reviews", {}).get(target)
             if (
                 renewed
+                and renewed.get("source_evidence_sha256")
                 and renewed["source_evidence_sha256"] != item.get("source_digest")
                 and renewed["anchors"]
                 and not any(
@@ -336,6 +402,27 @@ def damaged_approvals(item, records):
 
 
 def applies(view, item, by_ref=None):
+    if item["cause_code"] == "grain_proof" and item.get("table_fqn"):
+        from ..warehouse.grain import grain_reason
+
+        proof = view.get("grain_proofs", {}).get(item["table_fqn"])
+        table_key = "table:" + item["table_fqn"]
+        affected = proof.get("affected_refs", ()) if proof else ()
+        if (
+            not proof
+            or not proof.get("grain_digest")
+            or (item["ref"] not in affected and not (item["ref"] == table_key and affected))
+        ):
+            return True
+        if proof.get("source") == "verified_b1":
+            return False
+        if proof.get("source", "verified_declaration") != "verified_declaration" or not proof.get(
+            "declaration_id"
+        ):
+            return True
+        return item["trigger_evidence"] == grain_reason(view["project_id"], proof, item["ref"])
+    if item["cause_code"] == "unknown" and not item.get("confirmed_at"):
+        return True
     if item["cause_code"] in LOCAL_CAUSES:
         version = definition(view, item["ref"])
         return version == item["definition_sha256"]
@@ -467,7 +554,8 @@ def impacts(db, view, failures=None, *, online_recall=None):
         if not proof and not applies(view, item, by_ref):
             continue
         root = item["ref"]
-        targets = _walk(edges, [root])
+        # Each grain finding already belongs to exactly one frozen downstream reference.
+        targets = {root} if item["cause_code"] == "grain_proof" else _walk(edges, [root])
         if item["cause_code"] == "unknown" and item.get("confirmed_at"):
             # Bound unresolved impact to the reviewed model and its consumers.
             model = view["evidence"].get(root, {}).get("payload", {}).get("model")

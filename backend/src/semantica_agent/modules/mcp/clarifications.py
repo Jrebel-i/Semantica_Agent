@@ -56,6 +56,7 @@ class CliCard(BaseModel):
 class CliResolution(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     selected_option_key: str = Field(min_length=1, max_length=160)
+    share_evolution_clue: bool = False
     expected_revision: int = Field(ge=0)
 
 
@@ -93,6 +94,8 @@ def _line(state, ctx, ref):
 def remember(state, ctx, result, kind, query):
     from semantica_agent.modules.chat.choices import assess
 
+    from .feedback_context import project_evidence
+
     decision = assess(state, ctx, result, kind, query)
     if (ctx.decision or {}).get("gap_id"):
         return "本次已登记缺口，不能继续编写 SQL。"
@@ -114,6 +117,7 @@ def remember(state, ctx, result, kind, query):
             or previous.get("blocked")
         )
         or bool(decision.selected_refs or decision.options or decision.reason),
+        feedback_context=project_evidence(result, decision),
         query_hash=digest(query.strip()),
         anchors=anchors,
         options=decision.options,
@@ -381,6 +385,9 @@ def resolve(
     try:
         with factory.begin() as db:
             if snapshot:
+                db.get(
+                    Project, snapshot[0].project_id, with_for_update=True, populate_existing=True
+                )
                 _serialize_writes(db, snapshot[0].session_hash)
             row = db.execute(query.with_for_update()).one_or_none()
             if not row:
@@ -400,6 +407,10 @@ def resolve(
                 card.selected_option_key = key
                 card.revision += 1
                 ctx.revision += 1
+            if payload.share_evolution_clue:
+                from .feedback_context import capture
+
+                capture(db, ctx, card)
             return _reply(request, response, CliCard.model_validate(card))
     except StaleDataError as exc:
         raise stale() from exc

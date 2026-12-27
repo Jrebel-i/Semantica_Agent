@@ -1,6 +1,7 @@
 import { AccessibleModal } from './AccessibleModal';
 import { ArrowRight, Inbox } from 'lucide-react';
 import { Link, useInRouterContext } from 'react-router-dom';
+import {transferTicket} from '../lib/evaluationDiagnosticsApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { EmptyState } from './ui/EmptyState';
 import { StatusBadge } from './ui/StatusBadge';
@@ -11,7 +12,7 @@ import {apiRequest,RequestGenerationGuard,type ApiRequestOptions} from '../lib/a
 
 type Ticket=components['schemas']['TicketItem'];
 type Page=components['schemas']['PaginatedData_TicketItem_'];
-type Action='remove'|'approve'|'promote-to-eval'|'send-to-evolution';
+type Action='remove'|'approve'|'promote-to-eval'|'evolution';
 type Props={
   project:components['schemas']['ProjectItem'];
   canEvolve:boolean;
@@ -24,7 +25,14 @@ const filters={pending:'待审定',approved:'已审定',removed:'已移除',pend
 const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
 const primary='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
 
-export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}:Props){
+export function TicketPanel(props:Props){
+  return <ProjectTickets key={props.project.project_id} {...props}/>;
+}
+
+function ProjectTickets({project,canEvolve,canEvaluate=false,onUnauthorized}:Props){
+  const evolutionPath=buildWorkbenchPath({projectId:project.project_id,view:'distillation',subView:'all'});
+  const target=useRef<HTMLInputElement>(null);
+  const [receipts,setReceipts]=useState(new Map<string,components['schemas']['EvolutionReceipt']>());
   const inRouter = useInRouterContext();
   const root='/api/v1/tickets/'+encodeURIComponent(project.project_id);
   const [keyword,setKeyword]=useState('');
@@ -42,9 +50,13 @@ export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}
   const filter=useRef<HTMLSelectElement>(null);
   const guard=useRef(new RequestGenerationGuard());
   useEffect(()=>{
+    setReceipts(new Map());
+  },[project.project_id]);
+  useEffect(()=>{
     const requests=guard.current;
     const {signal}=requests.next();
     setRemoving(null);
+    setWriting(false);
     setPage(null);
     setSelected('');
     setLoading(true);
@@ -71,7 +83,10 @@ export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}
     setError('');
     const remove=action==='remove';
     const path=root+'/'+encodeURIComponent(ticket.ticket_id)+(remove?'':'/'+action);
-    const res=await apiRequest<Ticket>(path,{method:remove?'DELETE':'POST',signal,cache:'no-store',onUnauthorized});
+    const ref=target.current?.value.trim();
+    const res=action==='evolution'
+      ? await transferTicket(project.project_id,ticket.ticket_id,ref?{target_entity_ref:ref}:undefined,{signal,onUnauthorized})
+      : await apiRequest<Ticket>(path,{method:remove?'DELETE':'POST',signal,cache:'no-store',onUnauthorized});
     if(signal.aborted) return;
     setWriting(false);
     setRequestId(res.requestId);
@@ -85,7 +100,18 @@ export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}
       setPage(null);
       return setError('工单状态已变化，请刷新后再操作。');
     }
-    const row=res.data;
+    if(action==='evolution' && res.httpStatus===422){
+      return setError('目标语义引用无效或不在本工单引用范围内，请核对后重试。');
+    }
+    const data=typeof res.data==='object'?res.data:null;
+    if(action==='evolution' && res.ok && data && 'feedback_id' in data && data.ticket_id===ticket.ticket_id &&
+      typeof data.evolution_id==='string' && data.evolution_id.trim() && typeof data.feedback_id==='string' && data.feedback_id.trim()){
+      setReceipts(prev=>new Map(prev).set(ticket.ticket_id,data));
+      setPage(prev=>prev && {...prev,items:prev.items.map(old=>old.ticket_id===ticket.ticket_id?
+        {...old,evolution_id:data.evolution_id}:old)});
+      return;
+    }
+    const row=action!=='evolution' && data && 'project_id' in data ? data : null;
     if(!res.ok || !row || row.ticket_id!==ticket.ticket_id || row.project_id!==project.project_id){
       setPage(null);
       return setError('工单操作未确认，请刷新后重试。');
@@ -141,6 +167,7 @@ export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}
       {page.items.map((row,index)=>{
         const day=row.created_at.slice(0,10);
         const open=selected===row.ticket_id;
+        const receipt=receipts.get(row.ticket_id);
         return <Fragment key={row.ticket_id}>
           {day!==page.items[index-1]?.created_at.slice(0,10) && <h2 className="font-semibold">
             <time dateTime={day}>{day}</time> <span className="text-xs text-[var(--muted)]">UTC</span>
@@ -168,14 +195,27 @@ export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}
               {project.type==='warehouse' && <TicketSql ticket={row}/>}
               <div role="status" className="text-[var(--muted)]">
                 {row.case_id && <p>评测题 {row.case_id} · 转入时待审未启用，当前状态请到题库核对。</p>}
-                {row.evolution_id && <p>演化 {row.evolution_id} · 待处理</p>}
+                {row.evolution_id && <>
+                  <p>演化 {row.evolution_id} · 待处理</p>
+                  {receipt?.evolution_id===row.evolution_id && <p>反馈 {receipt.feedback_id}</p>}
+                  {canEvolve && (inRouter ?
+                    <Link className="text-[var(--accent)] underline" to={evolutionPath}>前往演进工作台</Link> :
+                    <a className="text-[var(--accent)] underline" href={evolutionPath}>前往演进工作台</a>)}
+                </>}
               </div>
               {project.status==='active' && <fieldset disabled={writing} className="flex min-w-0 flex-wrap gap-2">
                 {row.status==='pending' && <button className={primary} onClick={()=>void change(row,'approve')}>审定并允许召回</button>}
                 {row.status==='approved' && !row.case_id &&
                   <button className={primary} onClick={()=>void change(row,'promote-to-eval')}>转为评测题</button>}
-                {row.status==='approved' && canEvolve && !row.evolution_id &&
-                  <button className={control} onClick={()=>void change(row,'send-to-evolution')}>转入演化</button>}
+                {row.status==='approved' && canEvolve && !row.evolution_id && <>
+                  <label className="flex min-w-0 flex-wrap items-center gap-2">目标语义引用（可选）
+                    <input ref={target} list={`ticket-targets-${row.ticket_id}`} className={control+' min-w-0'} maxLength={160} placeholder="如 metric:net_amt"/>
+                    <datalist id={`ticket-targets-${row.ticket_id}`}>
+                      {[...new Set(row.references.map(r=>r.split('#')[0]).filter(Boolean))].map(r=><option key={r} value={r}/>)}
+                    </datalist>
+                  </label>
+                  <button className={control} onClick={()=>void change(row,'evolution')}>转入演化</button>
+                </>}
                 {row.status!=='removed' && <button className={control} onClick={()=>setRemoving(row)}>移除工单</button>}
               </fieldset>}
             </section>}

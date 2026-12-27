@@ -67,6 +67,9 @@ def test_negotiated_cli_tools_revocation_and_close(kb):
     tools = rpc(client, headers, "tools/list").json()["result"]["tools"]
     assert len(tools) == 10
     assert {t["name"]: t["inputSchema"] for t in tools} == tool_schemas()
+    gap = next(t for t in tools if t["name"] == "report_knowledge_gap")
+    assert "不可用" not in gap["description"]
+    assert "用户确认" in gap["description"]
     assert client.get(URL, headers=headers).status_code == 405
     assert rpc(client, headers, "tools/list", url="/mcp/another").status_code == 403
     assert (

@@ -1,6 +1,7 @@
 """Authenticated per-owner chat session controls."""
 
-from datetime import timedelta
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from itertools import permutations
 from uuid import uuid4
@@ -26,11 +27,12 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.dependencies import require_actor
 from semantica_agent.modules.iam.usecases import (
     SessionData,
+    _as_utc,
     _record_audit,
     _utc_now,
 )
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.query import execution
+from semantica_agent.modules.query import cli_business, cli_physical, cli_plans, execution, plans
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
@@ -87,6 +89,212 @@ def _project(db: Session, actor: SessionData, pid: str, *, write=False):
     if write or project.status != "archived":
         _require_active_project(project)
     return project
+
+
+@cli_plans.router.get("/business-requests")
+def business_requests(
+    request: Request, project_id: str
+) -> ApiEnvelope[cli_business.BusinessRequests]:
+    actor = cli_plans._owner(request, project_id)
+    state = request.app.state
+    with impact_snapshot(state.engine) as db:
+        project = _project(db, actor, project_id)
+        _require_active_project(project)
+        if project.project_type != "warehouse":
+            raise plans.stale()
+        return reply(
+            request, cli_business.listing(db, state.settings, actor.user.user_id, project_id)
+        )
+
+
+@cli_plans.router.post("/business-requests/{request_id}/confirm")
+def confirm_business(
+    request: Request, project_id: str, request_id: str, payload: cli_physical.PurposeDecision
+) -> ApiEnvelope[cli_plans.CliPlan]:
+    actor = cli_plans._owner(request, project_id)
+    return reply(
+        request, cli_business.resolve(request, actor, project_id, request_id, payload, confirm=True)
+    )
+
+
+@cli_plans.router.post("/business-requests/{request_id}/cancel")
+def cancel_business(
+    request: Request, project_id: str, request_id: str, payload: cli_physical.PurposeDecision
+) -> ApiEnvelope[None]:
+    actor = cli_plans._owner(request, project_id)
+    return reply(
+        request,
+        cli_business.resolve(request, actor, project_id, request_id, payload, confirm=False),
+    )
+
+
+def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
+    """Build the runtime-filtered release view directly on the outer impact_snapshot session."""
+    from semantica_agent.modules.builds.models import Build
+    from semantica_agent.modules.builds.policy import baseline, digest, published_row, restrict
+    from semantica_agent.modules.builds.usecases import check_scope
+    from semantica_agent.modules.builds.views import (
+        ReleaseView,
+        _exclude_withdrawn,
+        _runtime_blocks,
+        effective_recall,
+        hide_topics,
+        require_native_release,
+    )
+
+    pid = project.project_id
+    build = published_row(db, pid, release_id, Build.storage_backend)
+    if not build or build.storage_backend != "postgresql":
+        raise AppError.conflict("INVALID_CLARIFICATION", "发布已失效")
+    if digest(build.manifest) != build.published_digest:
+        raise AppError.unavailable("RELEASE_INVALID", "发布清单无法核验")
+    inputs = baseline(db, pid, release_id)
+    require_native_release(project, inputs)
+    a_recall = effective_recall(db, inputs, release_id)
+    if inputs["b_version"]:
+        check_scope(db, settings, pid, inputs)
+    blocked = _runtime_blocks(
+        db,
+        settings,
+        project,
+        inputs,
+        online_recall=a_recall,
+        actor_user_id=actor_user_id,
+        permission="ask:chat",
+    )
+    restrict(inputs, blocked)
+    hidden = blocked.keys() & inputs.get("topics", {}).keys()
+    hide_topics(inputs, hidden)
+    for ref in hidden:
+        inputs["quarantine"].pop(ref, None)
+    withdrawn = frozenset(hidden) | _exclude_withdrawn(db, pid, inputs)
+    return ReleaseView(
+        pid,
+        release_id,
+        inputs,
+        None,
+        build.storage_backend,
+        build.published_digest,
+        len(inputs["chunks"]) + len(inputs["graph"]),
+        a_recall,
+        withdrawn,
+    )
+
+
+def _options_valid_in_view(ctx, release, options):
+    from semantica_agent.modules.mcp import evidence
+
+    evidence.bind(ctx, release)
+    view = release.manifest
+    refs = set()
+    for item in options:
+        ref = item["evidence_ref"]
+        if ref.startswith(("concept:", "metric:", "segment:", "binding:")):
+            refs.add(ref)
+            continue
+        path, sep, _ = ref.rpartition("#")
+        if not sep or not release.a_recall_enabled:
+            raise AppError.conflict("INVALID_CLARIFICATION", "出处已不可用")
+        if not any(
+            c["zone"] == "A"
+            and c["id"] in ctx.evidence
+            and ctx.evidence[c["id"]]["file_path"] == path
+            and c["source"] == ctx.evidence[c["id"]]["anchor"]
+            for c in view["chunks"]
+        ):
+            raise AppError.conflict("INVALID_CLARIFICATION", "出处已不可用")
+    if not refs:
+        return
+    nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
+    if (
+        not refs <= nodes.keys()
+        or not refs <= ctx.evidence.keys()
+        or refs.intersection(view["quarantine"])
+    ):
+        raise AppError.conflict("INVALID_CLARIFICATION", "候选实体已失效")
+    for item in options:
+        if item["can_generate_sql"] and any(
+            ref not in nodes or not nodes[ref].get("sql_eligible") or ref in view["quarantine"]
+            for ref in item["selected_refs"]
+        ):
+            raise AppError.conflict("INVALID_CLARIFICATION", "候选口径不可执行")
+
+
+def _clarification_deadlines(db, settings, project, uid, now):
+    from semantica_agent.modules.mcp import clarifications as cli_cards
+    from semantica_agent.modules.mcp.models import CliClarification, McpSession
+    from semantica_agent.modules.workspace.models import McpServiceAccount as SA
+
+    pid = project.project_id
+    cards = (
+        select(McpSession, CliClarification.options, SA.expires_at)
+        .join(SA, SA.sa_id == McpSession.sa_id)
+        .join(
+            CliClarification, CliClarification.clarification_id == McpSession.active_clarification
+        )
+        .where(
+            McpSession.user_id == uid,
+            McpSession.project_id == pid,
+            McpSession.initialized.is_(True),
+            McpSession.searched_release == McpSession.release_id,
+            SA.owner_user_id == uid,
+            SA.project_id == pid,
+            SA.revoked_at.is_(None),
+            SA.expires_at > now,
+            CliClarification.session_hash == McpSession.session_hash,
+            CliClarification.selected_option_key.is_(None),
+        )
+    )
+    by_release = defaultdict(list)
+    for ctx, options, expiry in db.execute(cards):
+        try:
+            cli_cards._authorize(db, ctx)
+        except AppError:
+            continue
+        by_release[ctx.release_id].append((ctx, options, _as_utc(expiry)))
+
+    for release_id, rows in by_release.items():
+        try:
+            release = _snapshot_view(db, settings, project, release_id, actor_user_id=uid)
+        except AppError as exc:
+            if exc.code in {"INVALID_CLARIFICATION", "RELEASE_UNAVAILABLE"}:
+                continue
+            raise
+        for ctx, options, expiry in rows:
+            try:
+                _options_valid_in_view(ctx, release, options)
+            except AppError:
+                continue
+            yield expiry
+
+
+@cli_plans.router.get("/cli-tasks/summary")
+def cli_tasks_summary(request: Request, project_id: str) -> ApiEnvelope[dict]:
+    actor = cli_plans._owner(request, project_id)
+    uid = actor.user.user_id
+    state = request.app.state
+    counts = dict(clarification=0, metric_purpose=0, physical_request=0, query_plan=0)
+    deadlines = []
+    with impact_snapshot(state.engine) as db:
+        now = _utc_now()
+        project = _project(db, actor, project_id)
+        _require_active_project(project)
+        deadlines.extend(_clarification_deadlines(db, state.settings, project, uid, now))
+        counts["clarification"] = len(deadlines)
+        if project.project_type == "warehouse":
+            for kind, end in cli_plans.task_deadlines(db, state.settings, actor, project_id, now):
+                counts[kind] += 1
+                deadlines.append(datetime.fromtimestamp(end, UTC))
+    return reply(
+        request,
+        dict(
+            project_id=project_id,
+            as_of=now,
+            counts=counts,
+            total=sum(counts.values()),
+            next_expiry_at=min(deadlines, default=None),
+        ),
+    )
 
 
 def _owned(db: Session, actor: SessionData, sid: str, pid: str | None, *, write=False):

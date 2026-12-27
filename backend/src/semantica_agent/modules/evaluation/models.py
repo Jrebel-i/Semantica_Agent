@@ -64,6 +64,7 @@ class Transfer(Base):
     __tablename__ = "ticket_transfers"
     __table_args__ = (UniqueConstraint("ticket_id", "kind"),)
     transfer_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    feedback_id: Mapped[str | None] = mapped_column(String(64))
     ticket_id: Mapped[str] = mapped_column(ForeignKey("success_tickets.ticket_id"))
     project_id: Mapped[str] = mapped_column(String(64))
     kind: Mapped[str] = mapped_column(String(16))
@@ -129,9 +130,11 @@ def bind_recall(db, project_id, release_id, backend):
     )
     if not ok:
         raise AppError.unavailable("TICKET_SCOPE_UNAVAILABLE", "工单隔离策略不可用")
+    from semantica_agent.modules.projects.pg_scope import _bind_project
+
+    _bind_project(db, project_id)
     db.execute(
-        text("""SELECT set_config('semantica.project_id',:pid,true),
-        set_config('semantica.release_id',:rid,true),
+        text("""SELECT set_config('semantica.release_id',:rid,true),
         set_config('semantica.ticket_backend',:backend,true)"""),
-        dict(pid=project_id, rid=release_id, backend=backend),
+        dict(rid=release_id, backend=backend),
     )

@@ -5,14 +5,16 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, case, delete, select
+from sqlalchemy import Engine, case, delete, select, update
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.envelope import PaginatedData, page_count, project_row, strip_text
@@ -25,7 +27,9 @@ from semantica_agent.modules.iam.usecases import (
     _utc_now,
     record_actor_audit,
 )
+from semantica_agent.modules.jobs.dispatch import register
 from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import live_attempt, lock_job, require_commit_deadline
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.projects.usecases import (
     require_knowledge_project as _require_zone_c_project,
@@ -816,6 +820,8 @@ def get_zone_c_entities(
             },
             batch_id,
             include_yaml=False,
+            actor_user_id=actor.user.user_id,
+            grain_permission="knowledge:assets",
         )
 
         mapping_summary = _mapping_summary(graph) if project.project_type == "warehouse" else None
@@ -984,6 +990,8 @@ def create_zone_c_draft(
                 payload.mapping_batch_id,
                 norm_path,
                 load_zone_c(norm_path, canonical_yaml),
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
             )
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         old_yaml = existing_file.yaml_content if existing_file else ""
@@ -1158,25 +1166,141 @@ def _ensure_s07_build_job(session: Session, payload, user_id, ts) -> BackgroundJ
         updated_at=ts,
     )
     session.add(job)
+    register(session, job.job_id, project_id, job.kind)
     return job
 
 
-def _commit_jobs(
-    session: Session, project_id: str, proposal_id: str, revision: int, ts: datetime
-) -> Iterator[BackgroundJob]:
-    jobs = session.scalars(
-        select(BackgroundJob).where(
-            BackgroundJob.project_id == project_id,
-            BackgroundJob.kind == "zone_c_commit",
-            BackgroundJob.dedupe_key == f"zone_c_commit:{proposal_id}:rev{revision}",
-            BackgroundJob.state.in_(("pending_dispatch", "queued", "running", "needs_reconcile")),
+def verified_empty_repository(repo: ZoneCGitAdapter) -> bool:
+    """A failed rev-parse alone cannot distinguish an unborn branch from a broken ref."""
+    git_dir = repo.repo_dir / ".git"
+    try:
+        try:
+            git_dir.lstat()
+        except FileNotFoundError:
+            return True
+        branch = repo._run_git(["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])
+        ref = branch.stdout.strip()
+        if not ref.startswith("refs/heads/"):
+            return False
+        repo._run_git(["check-ref-format", ref])
+        # An interrupted commit-tree may leave unreachable objects, but no ref or reflog.
+        for path in (git_dir / ref, git_dir / "logs/HEAD", git_dir / "logs" / ref):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        refs = repo._run_git(["show-ref", "--head"], check=False)
+        return refs.returncode == 1 and not refs.stdout and not refs.stderr
+    except (AppError, OSError, UnicodeError):
+        return False
+
+
+@dataclass(frozen=True)
+class CommitFence:
+    job_id: str
+    attempt: int
+    lease_token: str
+    project_id: str
+    input_version: str
+    group_id: str | None = None
+    heartbeat_failed: Event | None = None
+
+    def check_heartbeat(self):
+        if self.heartbeat_failed is not None and self.heartbeat_failed.is_set():
+            raise _lost_lease()
+
+
+def _lost_lease():
+    return AppError.conflict("COMMIT_LEASE_LOST", "提交任务租约已失效")
+
+
+def _commit_key(proposal, rev):
+    return (
+        BackgroundJob.project_id == proposal.project_id,
+        BackgroundJob.kind == "zone_c_commit",
+        BackgroundJob.dedupe_key == f"zone_c_commit:{proposal.proposal_id}:rev{rev.revision}",
+    )
+
+
+def _fenced_attempt(fence, proposal, rev, now):
+    if (
+        proposal.project_id != fence.project_id
+        or proposal.commit_job_id != fence.job_id
+        or fence.input_version != (rev.manifest_version or MANIFEST_ALGORITHM_VERSION)
+    ):
+        raise _lost_lease()
+    return (
+        live_attempt(fence.job_id, fence.lease_token, fence.attempt, now),
+        BackgroundJob.input_version == fence.input_version,
+    )
+
+
+def _check_fence(session, fence, proposal, rev):
+    if fence is None:
+        return
+    fence.check_heartbeat()
+    # A plain read leaves the heartbeat free to renew during review and tree creation.
+    deadline = session.scalar(
+        select(BackgroundJob.lease_until).where(
+            *_commit_key(proposal, rev), *_fenced_attempt(fence, proposal, rev, _utc_now())
         )
     )
-    for job in jobs:
-        job.lease_token = None
-        job.lease_until = None
-        job.updated_at = ts
-        yield job
+    require_commit_deadline(deadline, heartbeat_failed=fence.heartbeat_failed)
+
+
+class _FencedGitAdapter(ZoneCGitAdapter):
+    """Check the worker after commit-tree, immediately before switching the ref."""
+
+    def __init__(self, repo_dir: Path, before_ref: Callable[[], None]):
+        super().__init__(repo_dir)
+        self.before_ref = before_ref
+        self.ref_unchanged = True
+        self.attempted_commit_sha: str | None = None
+
+    def _run_git(self, args, **kwargs):
+        if args[0] != "update-ref":
+            return super()._run_git(args, **kwargs)
+        self.attempted_commit_sha = args[2] if len(args) >= 3 else None
+        self.before_ref()
+        # Only Git's explicit compare-and-swap old-value mismatch proves HEAD was never
+        # switched to attempted_commit_sha. Signals, lock contention, or generic non-zero
+        # exits cannot prove the ref stayed unchanged before failure.
+        self.ref_unchanged = False
+        result = super()._run_git(args, **kwargs)
+        if result.returncode > 0:
+            raw_err = getattr(result, "stderr", "")
+            err_text = (
+                raw_err.decode("utf-8", errors="replace")
+                if isinstance(raw_err, bytes)
+                else str(raw_err or "")
+            ).lower()
+            self.ref_unchanged = (
+                "but expected" in err_text or "reference already exists" in err_text
+            )
+        return result
+
+
+def _finish_commit_job(session, fence, proposal, rev, ts, **values):
+    stmt = update(BackgroundJob).where(*_commit_key(proposal, rev))
+    if fence is None:
+        stmt = stmt.where(
+            BackgroundJob.state.in_(("pending_dispatch", "queued", "running", "needs_reconcile"))
+        )
+    else:
+        # Include time spent flushing the ledger, audit and build event in the final check.
+        fence.check_heartbeat()
+        session.flush()
+        deadline, checked = lock_job(session, fence.job_id)
+        fence.check_heartbeat()
+        stmt = stmt.where(*_fenced_attempt(fence, proposal, rev, checked))
+    changed = session.execute(
+        stmt.values(lease_token=None, lease_until=None, updated_at=ts, **values)
+    )
+    if fence is not None:
+        if changed.rowcount != 1:
+            raise _lost_lease()
+        require_commit_deadline(deadline, heartbeat_failed=fence.heartbeat_failed)
 
 
 def _build_git_trailers(
@@ -1228,8 +1352,11 @@ def _apply_committed_revision_to_db(
     request_id: str,
     ts: datetime,
     recovered_from_git: bool,
+    group_event=None,
+    grouped=False,
 ) -> ZoneCCommitRun:
-    _apply_files(session, project, files, commit_sha, actor.user.user_id, ts)
+    if not grouped:
+        _apply_files(session, project, files, commit_sha, actor.user.user_id, ts)
     event = dict(
         project_id=project.project_id,
         commit_sha=commit_sha,
@@ -1251,28 +1378,27 @@ def _apply_committed_revision_to_db(
             )
         )
 
-    build_job = _ensure_s07_build_job(
-        session, dict(**event, evidence_sha256=rev.evidence_sha256 or ""), actor.user.user_id, ts
-    )
-    for job in _commit_jobs(
-        session, project.project_id, proposal.proposal_id, int(rev.revision), ts
-    ):
-        job.state = "succeeded"
-        job.result_json = json.dumps(
-            {"commit_sha": commit_sha, "build_job_id": build_job.job_id}, separators=(",", ":")
+    build_job = (
+        group_event
+        if grouped
+        else _ensure_s07_build_job(
+            session,
+            dict(**event, evidence_sha256=rev.evidence_sha256 or ""),
+            actor.user.user_id,
+            ts,
         )
-        job.error_code = job.error_message = None
+    )
 
     file_paths_json = json.dumps([str(item["file_path"]) for item in files], ensure_ascii=False)
     if commit_run is None:
         commit_run = _new_commit_run(session, proposal, rev, ts)
         commit_run.commit_job_id = proposal.commit_job_id
-    commit_run.status = "committed"
+    commit_run.status = "group_committed" if grouped else "committed"
     commit_run.commit_sha = commit_sha
     commit_run.parent_commit_sha = parent_commit_sha
     commit_run.file_paths_json = file_paths_json
     commit_run.commit_message = commit_message
-    commit_run.build_job_id = build_job.job_id
+    commit_run.build_job_id = build_job.job_id if build_job else None
     commit_run.recovered_from_git = recovered_from_git
     commit_run.error_code = None
     commit_run.error_message = None
@@ -1286,7 +1412,7 @@ def _apply_committed_revision_to_db(
     proposal.committed_sha = commit_sha
     proposal.committed_revision = int(rev.revision)
     proposal.committed_at = ts
-    proposal.build_job_id = build_job.job_id
+    proposal.build_job_id = commit_run.build_job_id
     proposal.commit_error_code = None
     proposal.commit_error_message = None
     proposal.commit_conflict_json = None
@@ -1332,6 +1458,10 @@ def put_zone_c_file(
 
     with database_session(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        if payload.proposal_id:
+            from .commit_groups import reject_held
+
+            reject_held(session, project_id, payload.proposal_id, actor)
         val = _validate_file(session, project, norm_path, payload.yaml_content, require_valid=True)
         canonical_yaml = val.normalized_yaml
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
@@ -1398,6 +1528,7 @@ def _execute_reconcile_or_commit(
     actor: SessionData,
     request_id: str,
     reconcile_only: bool,
+    fence: CommitFence | None = None,
     single_file: tuple[str, str] | None = None,
     zone_c_git_root: Path | None = None,
     after_git_commit_hook: Callable[[str], None] | None = None,
@@ -1413,6 +1544,9 @@ def _execute_reconcile_or_commit(
     with git_adapter.project_lock():
         with database_session(engine) as session:
             actor = lock_revision_actor(session, project_id, actor, "knowledge:assets")
+            from .commit_groups import reject_held
+
+            reject_held(session, project_id, proposal_id, actor)
             project = _require_zone_c_project(session, project_id, require_writable=True)
             from semantica_agent.modules.distillation.models import (
                 DistillationDecision,
@@ -1448,6 +1582,12 @@ def _execute_reconcile_or_commit(
                     f"Revision {revision} not found on proposal '{proposal_id}'"
                 )
 
+            _check_fence(session, fence, proposal, rev)
+            from .commit_groups import check_sources
+
+            check_sources(session, rev)
+            if proposal.commit_error_code == "SOURCE_REVOKED":
+                raise AppError.conflict("SOURCE_REVOKED", "贡献授权已撤回，请重审")
             if proposal.commit_status == "evidence_only":
                 raise AppError.conflict("EVIDENCE_ONLY", "仅证据修订无需 Git 提交")
             raw_files, recorded_base_commits = reviewed_files(rev)
@@ -1470,7 +1610,7 @@ def _execute_reconcile_or_commit(
                     ZoneCCommitRun.revision == revision,
                 )
             )
-            if existing_run is not None and existing_run.status == "committed":
+            if existing_run is not None and existing_run.status in ("committed", "group_committed"):
                 if (
                     expected_manifest_sha256
                     and existing_run.manifest_sha256 != expected_manifest_sha256
@@ -1582,6 +1722,8 @@ def _execute_reconcile_or_commit(
                 return run
 
             def persist(files, sha, parent, message, *, recovered):
+                if fence is not None:
+                    fence.check_heartbeat()
                 run = _apply_committed_revision_to_db(
                     session,
                     project=project,
@@ -1597,6 +1739,19 @@ def _execute_reconcile_or_commit(
                     ts=ts,
                     recovered_from_git=recovered,
                 )
+                _finish_commit_job(
+                    session,
+                    fence,
+                    proposal,
+                    rev,
+                    ts,
+                    state="succeeded",
+                    error_code=None,
+                    error_message=None,
+                    result_json=json.dumps(
+                        {"commit_sha": sha, "build_job_id": run.build_job_id}, separators=(",", ":")
+                    ),
+                )
                 session.commit()
                 return _commit_run_to_detail(run)
 
@@ -1604,7 +1759,16 @@ def _execute_reconcile_or_commit(
 
             frozen = verify_review_evidence(rev)
             baseline_map = load_baseline_file_records(session, project_id)
-            head_info = git_adapter.inspect_head_commit()
+            try:
+                head_info = git_adapter.inspect_head_commit()
+            except (AppError, OSError, UnicodeError) as exc:
+                raise AppError.conflict(
+                    "COMMIT_HEAD_UNKNOWN", "无法确认 Git HEAD，需核对后恢复"
+                ) from exc
+            if head_info is None and (
+                project.git_head or not verified_empty_repository(git_adapter)
+            ):
+                raise AppError.conflict("COMMIT_HEAD_UNKNOWN", "无法确认 Git HEAD，需核对后恢复")
             recovering = head_info is not None and (
                 head_info.trailers.get("Semantica-Proposal") == proposal_id
                 and head_info.trailers.get("Semantica-Revision") == str(revision)
@@ -1700,6 +1864,16 @@ def _execute_reconcile_or_commit(
                     )
                     mismatch.commit_sha = head_info.commit_sha
                     mismatch.parent_commit_sha = head_info.parent_sha
+                    _finish_commit_job(
+                        session,
+                        fence,
+                        proposal,
+                        rev,
+                        ts,
+                        state="needs_reconcile",
+                        error_code="COMMIT_RECONCILE_MISMATCH",
+                        error_message=mismatch_msg,
+                    )
                     session.commit()
                     raise AppError.conflict("COMMIT_RECONCILE_MISMATCH", mismatch_msg)
 
@@ -1753,7 +1927,7 @@ def _execute_reconcile_or_commit(
                         }
                     )
 
-            if live_git_head != live_db_head or drifted_paths or not safe_overlay:
+            def baseline_conflict(live_git_head):
                 conflict_details: dict[str, Any] = {
                     "reason": "Baseline commit moved before atomic Git commit executed",
                     "expected_base_c_commit": rev.base_c_commit,
@@ -1807,10 +1981,6 @@ def _execute_reconcile_or_commit(
                         linked_draft.status = "pending_review"
                         linked_draft.updated_at = ts
 
-                for job in _commit_jobs(session, project_id, proposal_id, revision, ts):
-                    job.state = "failed"
-                    job.error_code = "BASE_COMMIT_STALE"
-                    job.error_message = conflict_msg
                 record_actor_audit(
                     session,
                     actor,
@@ -1819,6 +1989,16 @@ def _execute_reconcile_or_commit(
                     request_id=request_id,
                     now=ts,
                     reason_code=f"{project_id}:{proposal_id}:rev{revision}",
+                )
+                _finish_commit_job(
+                    session,
+                    fence,
+                    proposal,
+                    rev,
+                    ts,
+                    state="failed",
+                    error_code="BASE_COMMIT_STALE",
+                    error_message=conflict_msg,
                 )
                 session.commit()
                 raise AppError.conflict(
@@ -1830,30 +2010,77 @@ def _execute_reconcile_or_commit(
                     },
                 )
 
+            if live_git_head != live_db_head or drifted_paths or not safe_overlay:
+                baseline_conflict(live_git_head)
+
             from semantica_agent.modules.semantics.join_proofs import require_join_reports
 
             from .ledger import require_promotions
 
-            require_promotions(session, project, raw_files, rev.b_snapshot_ref, frozen)
-            require_join_reports(session, project, raw_files, rev.b_snapshot_ref)
-
-            new_sha, parent_sha = git_adapter.commit_files_atomically(
-                expected_head=live_git_head,
-                files=[
-                    (f.file_path, None if f.operation == "delete" else f.yaml_content)
-                    for f in overlay_res.prepared_files
-                ],
-                commit_message=resolved_msg,
-                trailers=_build_git_trailers(
-                    project_id=project_id,
-                    proposal_id=proposal_id,
-                    revision=revision,
-                    manifest_sha256=rev.manifest_sha256,
-                    evidence_sha256=rev.evidence_sha256 or "",
-                ),
-                author_name=actor.user.username,
-                author_email=f"{actor.user.username}@semantica.local.invalid",
+            require_promotions(
+                session,
+                project,
+                raw_files,
+                rev.b_snapshot_ref,
+                frozen,
+                revision=rev,
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
             )
+            require_join_reports(
+                session,
+                project,
+                raw_files,
+                rev.b_snapshot_ref,
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
+            )
+
+            writer = _FencedGitAdapter(
+                git_adapter.repo_dir, lambda: _check_fence(session, fence, proposal, rev)
+            )
+            try:
+                new_sha, parent_sha = writer.commit_files_atomically(
+                    expected_head=live_git_head,
+                    files=[
+                        (f.file_path, None if f.operation == "delete" else f.yaml_content)
+                        for f in overlay_res.prepared_files
+                    ],
+                    commit_message=resolved_msg,
+                    trailers=_build_git_trailers(
+                        project_id=project_id,
+                        proposal_id=proposal_id,
+                        revision=revision,
+                        manifest_sha256=rev.manifest_sha256,
+                        evidence_sha256=rev.evidence_sha256 or "",
+                    ),
+                    author_name=actor.user.username,
+                    author_email=f"{actor.user.username}@semantica.local.invalid",
+                )
+            except AppError as exc:
+                if exc.code == "BASE_COMMIT_STALE":
+                    if not writer.ref_unchanged:
+                        raise AppError.conflict(
+                            "COMMIT_OUTCOME_UNKNOWN", "无法确认 Git 引用切换状态"
+                        ) from exc
+                    try:
+                        observed = writer.get_head_sha()
+                        empty_ok = observed is not None or verified_empty_repository(writer)
+                    except (AppError, OSError, UnicodeError) as read_exc:
+                        raise AppError.conflict(
+                            "COMMIT_HEAD_UNKNOWN", "无法确认 Git HEAD"
+                        ) from read_exc
+                    if not empty_ok:
+                        raise AppError.conflict("COMMIT_HEAD_UNKNOWN", "无法确认 Git HEAD") from exc
+                    expected_sha = None if live_git_head in (None, "empty_tree") else live_git_head
+                    if observed == expected_sha or (
+                        writer.attempted_commit_sha and observed == writer.attempted_commit_sha
+                    ):
+                        raise AppError.conflict(
+                            "COMMIT_OUTCOME_UNKNOWN", "无法确认 Git 引用切换状态"
+                        ) from exc
+                    baseline_conflict(observed or "empty_tree")
+                raise
             if after_git_commit_hook is not None:
                 after_git_commit_hook(new_sha)
 
@@ -1881,6 +2108,7 @@ def commit_approved_revision(
     request_id: str,
     zone_c_git_root: Path | None = None,
     after_git_commit_hook: Callable[[str], None] | None = None,
+    fence: CommitFence | None = None,
     now: datetime | None = None,
 ) -> ZoneCCommitRunDetail:
     """Idempotently commit a frozen, S11-approved multi-file revision into Git & enqueue S07."""
@@ -1894,6 +2122,7 @@ def commit_approved_revision(
         actor=actor,
         request_id=request_id,
         reconcile_only=False,
+        fence=fence,
         zone_c_git_root=zone_c_git_root,
         after_git_commit_hook=after_git_commit_hook,
         now=now,

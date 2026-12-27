@@ -26,6 +26,20 @@ class Hint:
     terms: list[str]
 
 
+class PatternError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__("无法安全提取已映射的历史查询")
+
+
+@dataclass(frozen=True)
+class SqlPatternEvidence(Hint):
+    columns: list[str]
+    joins: list[list[str]]
+    filters: list[list[str]]
+    aggregations: list[list[str]]
+
+
 def _pattern(tree, analysis):
     shape = []
     fields = {}
@@ -68,20 +82,36 @@ def _parse(sql, dialect):
         or scan_sensitive_content([ParsedLine(1, text, "sql")])
         or redact_sql_and_extract_literals(text)[1]
     ):
-        raise ValueError
-    check_tokens(sql, dialect)
+        raise PatternError("SQL_SENSITIVE_OR_REDACTED")
+    try:
+        check_tokens(sql, dialect)
+    except ValueError:
+        raise PatternError("SQL_UNSAFE_OR_NON_READONLY") from None
     tree = parse_readonly(sql, dialect)
     for node in tree.find_all(exp.Identifier):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,119}", node.name) or re.search(
             r"\d{6,}", node.name
         ):
-            raise ValueError
+            raise PatternError("SQL_SENSITIVE_OR_REDACTED")
     return tree
 
 
-def extract(sql: str, dialect: str, manifest: dict) -> Hint:
+def extract(sql: str, dialect: str, manifest: dict, *, mode="mapped") -> Hint:
+    code = "SQL_DIALECT_OR_SYNTAX_INVALID"
     try:
-        return _hint(_parse(sql, dialect), dialect, manifest)
+        if mode not in ("mapped", "discovery"):
+            raise ValueError
+        if (
+            mode == "discovery"
+            and isinstance(sql, str)
+            and re.search(
+                r"(?i)<redacted(?::[^>]*)?>|\[redacted\]", unicodedata.normalize("NFKC", sql)
+            )
+        ):
+            raise PatternError("SQL_SENSITIVE_OR_REDACTED")
+        return _hint(_parse(sql, dialect), dialect, manifest, mode)
+    except PatternError as exc:
+        code = exc.code
     except (
         AppError,
         SqlglotError,
@@ -94,10 +124,10 @@ def extract(sql: str, dialect: str, manifest: dict) -> Hint:
     ):
         # Do not retain a parser exception (it may include input fragments).
         pass
-    raise ValueError("无法安全提取已映射的历史查询")
+    raise PatternError(code)
 
 
-def _hint(tree, dialect, manifest):
+def _hint(tree, dialect, manifest, mode):
     catalog = {
         n["payload"]["table_fqn"]: {c["name"] for c in n["payload"]["columns"]}
         for n in manifest["graph"]
@@ -107,20 +137,65 @@ def _hint(tree, dialect, manifest):
         and n["payload"]["query_policy"] == "queryable"
     }
     # This is a historical usage signal, never permission to run a partitionless scan.
-    analysis = analyze(tree, catalog, {})
+    blocked = {ref[6:].casefold() for ref in manifest["quarantine"] if ref.startswith("table:")}
+    blocked.update(
+        n["payload"]["table_fqn"].casefold()
+        for n in manifest["graph"]
+        if n["zone"] == "B" and n["kind"] == "table" and n["payload"]["query_policy"] != "queryable"
+    )
+    for table in tree.find_all(exp.Table):
+        if ".".join((table.catalog, table.db, table.name)).casefold() in blocked:
+            raise PatternError("SQL_TABLE_QUARANTINED_OR_UNQUERYABLE")
+    try:
+        analysis = analyze(tree, catalog, {})
+    except ValueError as exc:
+        if str(exc).startswith("未知物理表"):
+            raise PatternError("SQL_TABLE_NOT_IN_B1") from None
+        if "字段" in str(exc) or "通配符" in str(exc):
+            raise PatternError("SQL_COLUMN_NOT_FOUND") from None
+        raise
     if not analysis.columns or manifest["policy"]["project_type"] != "warehouse":
-        raise ValueError
-    check_grain(tree, analysis, manifest)
-    refs = check_mapping(tree, analysis, manifest, set(), dialect=dialect)
-    # S09 guarantees at least one valid mapping per origin. History has no selected
-    # business definition, so a second eligible mapping would be ambiguous.
-    mapped_fields = sum(ref.startswith("field:") for ref in refs)
-    datasets = sum(ref.startswith("dataset:") for ref in refs)
-    if mapped_fields != len(set(analysis.columns.values())) or datasets != len(analysis.tables):
-        raise ValueError
+        raise PatternError("SQL_COLUMN_NOT_FOUND")
+    if mode == "mapped":
+        try:
+            check_grain(tree, analysis, manifest)
+        except (AppError, ValueError):
+            raise PatternError("SQL_GRAIN_UNVERIFIED") from None
+        try:
+            refs = check_mapping(tree, analysis, manifest, set(), dialect=dialect)
+            mapped_fields = sum(ref.startswith("field:") for ref in refs)
+            datasets = sum(ref.startswith("dataset:") for ref in refs)
+            if mapped_fields != len(set(analysis.columns.values())) or datasets != len(
+                analysis.tables
+            ):
+                raise ValueError
+        except (AppError, ValueError):
+            raise PatternError("SQL_MAPPING_UNMAPPED_OR_AMBIGUOUS") from None
     tables = sorted(checked(name, 160) for name in analysis.tables)
     template_hash, fields = _pattern(tree, analysis)
     aggregates = sorted({node.key.upper() for node in tree.find_all(exp.AggFunc)})
     summary = f"来源表 {'、'.join(tables)}；字段 {'、'.join(fields)}"
     summary += f"；聚合 {'、'.join(aggregates) or '无'}"
+    if mode == "discovery":
+        # Only catalog origins and allowlisted AST node kinds may leave the parser.
+        def origins(node):
+            return [
+                ".".join(analysis.columns[id(c)])
+                for c in node.find_all(exp.Column)
+                if id(c) in analysis.columns
+            ]
+
+        return SqlPatternEvidence(
+            template_hash,
+            checked(summary, 400),
+            tables,
+            fields[:5],
+            sorted(set(origins(tree))),
+            [origins(j.args["on"]) for j in tree.find_all(exp.Join)],
+            [[p.key, *origins(p)] for p in tree.find_all(exp.Where, exp.Having)],
+            [
+                [a.key, *(["distinct"] if isinstance(a.this, exp.Distinct) else []), *origins(a)]
+                for a in tree.find_all(exp.AggFunc)
+            ],
+        )
     return Hint(template_hash, checked(summary, 400), tables, fields[:5])

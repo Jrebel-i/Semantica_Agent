@@ -2,10 +2,13 @@
 
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 
 import sqlglot
 from sqlglot import exp
+
+from .partitions import is_plain_date_cast
 
 
 def _shape(node, column):
@@ -34,13 +37,75 @@ def _atoms(node):
 
 def _date(node):
     node = node.unnest()
-    if isinstance(node, exp.Cast) and node.to.this.name == "DATE":
-        node = node.this
+    is_cast = False
+    if is_plain_date_cast(node):
+        is_cast = True
+        node = node.this.unnest()
     if not isinstance(node, exp.Literal) or not re.fullmatch(
         r"[0-9]{4}(?:[0-9]{4}|-[0-9]{2}-[0-9]{2})", node.this
     ):
         raise ValueError("必选日期须为明确的日历日期")
-    return date.fromisoformat(node.this)
+    if not node.is_string:
+        inner = "int"
+    elif "-" in node.this:
+        inner = "iso_str"
+    else:
+        inner = "compact_str"
+    kind = f"date_cast:{inner}" if is_cast else inner
+    return date.fromisoformat(node.this), kind
+
+
+@dataclass(frozen=True)
+class WindowWitness:
+    period: tuple[date, date]
+    repr_kind: str
+    predicate_ids: frozenset[int]
+
+
+def _window(where, origin, columns):
+    # Review._resolve guarantees one physical scan per table. Use only its
+    # own WHERE and resolved columns, never expanded projections or JOIN ON.
+    def matches(node):
+        return isinstance(node, exp.Column) and columns.get(id(node)) == origin
+
+    bounds = {}
+    kinds = {}
+    predicates = set()
+    for term in _atoms(where.this):
+        cols = list(term.find_all(exp.Column))
+        if not any(matches(c) for c in cols):
+            continue
+        if not all(matches(c) for c in cols):
+            raise ValueError("日期窗口不得混入其他列")
+        if isinstance(term, exp.Between) and matches(term.this.unnest()):
+            parsed = {k: _date(term.args[k]) for k in ("low", "high")}
+            parts = {k: parsed[k][0] for k in parsed}
+            part_kinds = {k: parsed[k][1] for k in parsed}
+        elif isinstance(term, (exp.EQ, exp.GTE, exp.LTE)):
+            left, right = term.this.unnest(), term.expression.unnest()
+            normal = matches(left)
+            if not normal and not matches(right):
+                raise ValueError("日期窗口须直接比较日期列")
+            value, kind = _date(right if normal else left)
+            if isinstance(term, exp.EQ):
+                parts = {"low": value, "high": value}
+                part_kinds = {"low": kind, "high": kind}
+            else:
+                side = "low" if normal == isinstance(term, exp.GTE) else "high"
+                parts = {side: value}
+                part_kinds = {side: kind}
+        else:
+            raise ValueError("日期窗口须为闭区间")
+        if bounds.keys() & parts.keys():
+            raise ValueError("日期窗口存在重复边界")
+        bounds.update(parts)
+        kinds.update(part_kinds)
+        predicates.add(id(term))
+    if len(bounds) != 2 or bounds["low"] > bounds["high"]:
+        raise ValueError("缺少同一数据集的必选筛选或日期范围无效")
+    if kinds["low"] != kinds["high"]:
+        raise ValueError("日期窗口上下界格式须一致")
+    return WindowWitness((bounds["low"], bounds["high"]), kinds["low"], frozenset(predicates))
 
 
 class Review:
@@ -60,6 +125,7 @@ class Review:
             raise ValueError("不能以无关子查询证明口径")
         self.tree = tree
         self.period = None
+        self.period_repr = None
         self.proved = set()
         self.hits = set()
 
@@ -131,18 +197,23 @@ class Review:
             return self._logical(dataset, c)
 
         for condition in _atoms(expected):
-            for actual in _atoms(where.this):
-                if (
-                    isinstance(condition, exp.Between)
-                    and all(isinstance(condition.args[k], exp.Placeholder) for k in ("low", "high"))
-                    and isinstance(actual, exp.Between)
-                    and _shape(condition.this, logical) == _shape(actual.this, self._actual)
+            if isinstance(condition, exp.Between) and all(
+                isinstance(condition.args[k], exp.Placeholder) for k in ("low", "high")
+            ):
+                column = condition.this.unnest()
+                if not isinstance(column, exp.Column):
+                    raise ValueError("日期窗口须使用直接映射列")
+                _, origin = logical(column)
+                witness = _window(where, origin, self.analysis.columns)
+                if self.period and (
+                    witness.period != self.period or witness.repr_kind != self.period_repr
                 ):
-                    bounds = _date(actual.args["low"]), _date(actual.args["high"])
-                    if bounds[0] > bounds[1] or self.period and bounds != self.period:
-                        raise ValueError("日期范围无效或口径时间窗口不一致")
-                    self.period = bounds
-                    break
+                    raise ValueError("口径时间窗口不一致")
+                self.period = witness.period
+                self.period_repr = witness.repr_kind
+                self.proved.update(witness.predicate_ids)
+                continue
+            for actual in _atoms(where.this):
                 if _shape(condition, logical) == _shape(actual, self._actual):
                     break
             else:
@@ -217,8 +288,9 @@ class Review:
                     grouped.add(_shape(key, self._actual))
             if where := query.args.get("where"):
                 for term in _atoms(where.this):
-                    if id(term) not in self.proved:
-                        filtered.update(self._actual(c) for c in term.find_all(exp.Column))
+                    if id(term) in self.proved or self.analysis.is_pure_partition_term(query, term):
+                        continue
+                    filtered.update(self._actual(c) for c in term.find_all(exp.Column))
         return grouped, filtered
 
     def _bindings(self, metric):
