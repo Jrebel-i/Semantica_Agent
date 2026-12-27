@@ -7,8 +7,14 @@ import { RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient
 import { readBuildDiff, type BuildDiff, type BuildPage } from '../lib/buildsApi';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 
-const card = 'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4';
-const button = 'rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[var(--hover)] disabled:opacity-50';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { SelectField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { SplitPane } from './ui/SplitPane';
+import { StatusBadge } from './ui/StatusBadge';
+import { Toolbar } from './ui/Toolbar';
 const changes: Record<string, string> = { UNCHANGED: '未变', ADDED: '新增', MODIFIED: '修改', REMOVED: '删除' };
 const gates: Record<string, string> = { blocked: '全局阻断', failed: '构建失败', ready: '待发布', published: '已发布' };
 
@@ -27,17 +33,20 @@ function Values({ title, rows }: { title: string; rows: string[] }) {
 
 export function BuildImpact({ report }: { report: BuildDiff }) {
   return (
-    <section className={card}>
-      <h3 className="font-semibold text-[var(--accent)]">
-        {report.job_id} · {gates[report.gate] ?? report.gate}
-      </h3>
-      {report.stale && <p role="status">报告已过期，仅供追溯。</p>}
-      {!report.impact_known && <p>影响范围未知，以下仅列出已确认的对象。</p>}
+    <Panel className="space-y-3" title={`影响范围 · ${report.job_id}`} badge={
+      <StatusBadge tone={report.gate === 'published' ? 'green' : report.gate === 'ready' ? 'info' : 'danger'}>
+        {gates[report.gate] ?? report.gate}
+      </StatusBadge>
+    }>
+      {report.stale && <Notice tone="warning">报告已过期，仅供追溯。</Notice>}
+      {!report.impact_known && <Notice tone="warning">影响范围未知，以下仅列出已确认的对象。</Notice>}
+      <div className="grid gap-4 md:grid-cols-2">
       {report.documents.length > 0 && <Values title="A 区文档变更" rows={report.documents} />}
       <Values title="受影响对象" rows={report.affected} />
       {report.target_snapshot_id && <Values title="禁用的 SQL 路径及原因"
         rows={Object.entries(report.disabled).map(([ref, reasons]) => `${ref} · ${reasons.join('、')}`)} />}
-    </section>
+      </div>
+    </Panel>
   );
 }
 
@@ -51,34 +60,34 @@ function Tables({ report }: { report: BuildDiff }) {
     else source.current?.focus();
   }, [selection]);
 
-  if (!report.entries.length) return <p>当前筛选下没有匹配的表。</p>;
+  if (!report.entries.length) return <EmptyState title="当前筛选下没有匹配的表。" />;
   return (
-    <div className="grid items-start gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-      <div className={`space-y-2 ${selection ? 'hidden md:block' : ''}`}>
+    <SplitPane mobileShowDetail={!!selection} masterWidth="34%" master={
+      <div className="max-h-[65dvh] space-y-2 p-1">
         {report.entries.map(entry => (
-          <button key={entry.table_ref} aria-pressed={entry === selection}
-            className={`block w-full rounded-lg border border-[var(--line)] p-3 text-left hover:bg-[var(--hover)]
-              ${entry === selection ? 'bg-[var(--tint)] text-[var(--accent)]' : 'bg-[var(--sheet)]'}`}
+          <Button key={entry.table_ref} aria-pressed={entry === selection}
+            className={`w-full flex-col items-start whitespace-normal py-3 text-left ${entry === selection ? 'bg-[var(--tint)]' : ''}`}
             onClick={event => {
               source.current = event.currentTarget;
               setSelection(entry);
             }}>
             <strong className="block">{entry.table_ref}</strong>
-            {changes[entry.diff_type] ?? entry.diff_type} · {entry.risk}
-          </button>
+            <StatusBadge tone={entry.risk === 'L3' ? 'danger' : entry.risk === 'L2' ? 'amber' : 'neutral'}>
+              {changes[entry.diff_type] ?? entry.diff_type} · {entry.risk}
+            </StatusBadge>
+          </Button>
         ))}
       </div>
-      {selection ? (
-        <article className={card}>
-          <button ref={back} className={button} onClick={() => setSelection(null)}>返回表列表</button>
+    } detail={selection ? (
+        <Panel className="space-y-3">
+          <Button ref={back} size="sm" onClick={() => setSelection(null)}>返回表列表</Button>
           <h3 className="font-semibold">{selection.table_ref} · {selection.risk}</h3>
           <Values title="字段变化" rows={selection.fields} />
           <Values title="判定原因" rows={selection.reasons} />
           <Values title="证据" rows={selection.evidence} />
           <Values title="影响路径" rows={selection.paths} />
-        </article>
-      ) : <p className="hidden text-[var(--muted)] md:block">选择一张表查看字段、证据和影响路径。</p>}
-    </div>
+        </Panel>
+      ) : <EmptyState title="选择一张表查看字段、证据和影响路径。" />} />
   );
 }
 
@@ -147,21 +156,19 @@ function Comparison({ projectId, jobId, canAlign, warehouse, onUnauthorized }: P
   return (
     <section className="space-y-4 text-[13px] [overflow-wrap:anywhere]">
       <PageHeader title="快照差异" actions={
-        <button className={button} onClick={() => setQuery({ jobId, risk: '', cursors: [0] })}>刷新快照差异</button>
+        <Button onClick={() => setQuery({ jobId, risk: '', cursors: [0] })}>刷新快照差异</Button>
       } />
-      <section aria-label="当前生效发布影响" className={card}>
-        <h3 className="font-semibold">当前生效发布影响</h3>
+      <Panel aria-label="当前生效发布影响" title="当前生效发布影响" className="space-y-3">
         <p>当前生效 B · {page.current?.b_version ?? '暂无快照'} · 发布号 {page.current?.release_id ?? '未发布'}</p>
         <AssetImpacts items={page.impacts} verified={page.impacts_verified} />
-      </section>
-      {job?.failure && <p role="alert">{job.failure}</p>}
+      </Panel>
+      {job?.failure && <Notice tone="danger">{job.failure}</Notice>}
       {!report ? (
         <RequestStateView state={{ kind: 'empty', title: '暂无可比较的快照',
           description: '请核对基准发布和候选来源的完整性，待构建完成后刷新。' }} />
       ) : (
         <>
-          <div className={card}>
-            <h3 className="font-semibold">候选构建对比报告 · {report.job_id} / {report.target_snapshot_id ?? '无 B 批次'}</h3>
+          <Panel title={`候选构建对比报告 · ${report.job_id} / ${report.target_snapshot_id ?? '无 B 批次'}`} className="space-y-3">
             <p>基准发布 · {report.base_release_id}</p>
             <h3 className="text-[15px] font-semibold">
               基准 B · {report.base_snapshot_id ?? '未知'} → 候选 B · {report.target_snapshot_id ?? '未知'}
@@ -179,32 +186,31 @@ function Comparison({ projectId, jobId, canAlign, warehouse, onUnauthorized }: P
               <p>规则 · {report.rules_version}　策略 · {report.policy_version}</p>
               <p>生成时间 · {new Date(report.generated_at).toLocaleString()}</p>
             </details>
-          </div>
+          </Panel>
           <BuildImpact report={report} />
-          <p>缺少表关联证明、证据已撤回或受损定义未重验时禁止取数。批准和提交后，须重新构建并核对生效发布的恢复依据。</p>
+          <Notice role="note" tone="warning">缺少表关联证明、证据已撤回或受损定义未重验时禁止取数。批准和提交后，须重新构建并核对生效发布的恢复依据。</Notice>
           {canAlign && report.target_snapshot_id && <nav aria-label="候选对齐审校" className="flex flex-wrap gap-3">
             {alignmentLink()}
             {[...new Set([...report.affected, ...Object.keys(report.disabled)])].map(ref => <span key={ref}>{alignmentLink(ref)}</span>)}
           </nav>}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label>风险等级
-              <select className={`${button} ml-2 bg-[var(--sheet)]`} value={query.risk}
-                onChange={event => setQuery({ jobId: report.job_id, risk: event.target.value, cursors: [0] })}>
-                <option value="">全部</option>
-                <option value="L1">L1</option>
-                <option value="L2">L2</option>
-                <option value="L3">L3</option>
-              </select>
-            </label>
+          <Toolbar actions={
             <nav aria-label="快照差异分页" className="flex gap-2">
-              <button className={button} disabled={query.cursors.length === 1}
-                onClick={() => setQuery({ ...query, cursors: query.cursors.slice(0, -1) })}>上一页</button>
-              <button className={button} disabled={next == null}
+              <Button disabled={query.cursors.length === 1}
+                onClick={() => setQuery({ ...query, cursors: query.cursors.slice(0, -1) })}>上一页</Button>
+              <Button disabled={next == null}
                 onClick={() => next != null && setQuery({ ...query, jobId: report.job_id, cursors: [...query.cursors, next] })}>
                 下一页
-              </button>
+              </Button>
             </nav>
-          </div>
+          }>
+            <SelectField id="build-diff-risk" label="风险等级" value={query.risk}
+              onChange={event => setQuery({ jobId: report.job_id, risk: event.target.value, cursors: [0] })}>
+              <option value="">全部</option>
+              <option value="L1">L1 无损</option>
+              <option value="L2">L2 需重验</option>
+              <option value="L3">L3 失效</option>
+            </SelectField>
+          </Toolbar>
           <Tables report={report} />
         </>
       )}
