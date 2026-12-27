@@ -5,20 +5,26 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 from sqlalchemy import Engine, func, select, text, update
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session, aliased, defer, load_only, undefer
 
 from semantica_agent.core.envelope import project_row
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory, database_session, read_snapshot
-from semantica_agent.modules.builds.delivery import RevisionDelivery, revision_delivery
+from semantica_agent.modules.builds.delivery import (
+    RevisionDelivery,
+    _commit_progress,
+    revision_delivery,
+)
 from semantica_agent.modules.builds.impacts import impact_snapshot
+from semantica_agent.modules.builds.models import Build, CurrentRelease, Rollback
 from semantica_agent.modules.distillation.models import (
     DistillationDecision,
     DistillationProposal,
@@ -28,17 +34,22 @@ from semantica_agent.modules.documents.snapshots import (
     current_snapshot_ref,
     require_current_evidence,
 )
-from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.authz import (
+    compute_effective_project_permissions,
+    require_permission,
+)
+from semantica_agent.modules.iam.models import IamRole, IamUser
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
+    _parse_permissions,
     _utc_now,
 )
 from semantica_agent.modules.iam.usecases import record_actor_audit as _record_audit
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import ACTIVE_STATES
 from semantica_agent.modules.operations.models import PlatformModelConfig
-from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.projects.models import Project, ProjectMember
 from semantica_agent.modules.semantics.baselines import base_c_commit
 from semantica_agent.modules.semantics.baselines import (
     load_baseline_file_records as _load_baseline_file_records,
@@ -76,7 +87,15 @@ from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded
 from . import approved_evidence
 from .evolution import clustering
 from .evolution.resolution import FROZEN_KEYS, freeze_diff, revision_diff
-from .feedback_receipts import is_personal_claim_feedback
+from .evolution_models import (
+    EvolutionCase,
+    EvolutionCaseSignal,
+    EvolutionRevisionSource,
+    EvolutionSignal,
+)
+from .evolution_models import ZoneCCommitGroup as Group
+from .evolution_models import ZoneCCommitGroupMember as Member
+from .feedback_receipts import is_personal_claim_feedback, mention_source_kind
 from .topic_evidence import TopicBinding, freeze_topics, verify_topics
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
@@ -391,7 +410,27 @@ class ProposalRevisionSummary(BaseModel):
     created_at: str
 
 
+class PersonalVerificationSummary(BaseModel):
+    required_count: int = 0
+    completed_count: int = 0
+    remaining_count: int = 0
+
+
+def _verification_summary(sources, revision):
+    required = [s for s in sources if s.get("requires_personal_verification")]
+    completed = sum(
+        bool(s.get("verification_conclusion")) and s.get("verification_revision") == revision
+        for s in required
+    )
+    return PersonalVerificationSummary(
+        required_count=len(required),
+        completed_count=completed,
+        remaining_count=len(required) - completed,
+    )
+
+
 class DistillationRevisionDetail(BaseModel):
+    personal_verification: PersonalVerificationSummary | None = None
     semantic_diff_status: Literal["ready", "empty", "unavailable"] = "unavailable"
     source: str = ""
     semantic_diffs: list[dict] = Field(default_factory=list)
@@ -427,6 +466,33 @@ class DistillationRevisionDetail(BaseModel):
     created_at: str
 
 
+class ProposerSummary(BaseModel):
+    display_name: str | None = None
+    contributor_count: int = 0
+    origin: Literal["feedback", "migration", "alignment", "coldstart", "manual", "system"] = (
+        "system"
+    )
+    draft_origin: Literal["ai_generated", "human_authored", "system_aligned"] = "ai_generated"
+
+
+class ProposalDeliverySummary(BaseModel):
+    effective: bool = False
+    waiting_reason: str | None = None
+    state: str | None = None
+    stage: str | None = None
+    current_release: str | None = None
+    eligibility: str | None = None
+
+
+class RelatedCaseSummary(BaseModel):
+    case_id: str
+    generation: int
+    status: str
+    has_conflict: bool = False
+    priority: str = "P2"
+    title: str = ""
+
+
 class DistillationProposalSummary(BaseModel):
     """Queue card representation of a distillation review proposal."""
 
@@ -446,6 +512,12 @@ class DistillationProposalSummary(BaseModel):
     config_version: int | None = None
     evidence_sha256: str = ""
     base_commits: dict[str, str | None]
+    source_kinds: list[str] = Field(default_factory=list)
+    proposer_summary: ProposerSummary | None = None
+    layer_counts: dict[str, int] = Field(default_factory=dict)
+    # A literal OpenAPI default makes openapi-typescript require this on legacy cards.
+    evidence_only: bool = Field(default_factory=bool)
+    delivery_summary: ProposalDeliverySummary | None = None
     file_count: int
     file_paths: list[str]
     affected_metrics: list[str]
@@ -476,6 +548,8 @@ class DistillationProposalSummary(BaseModel):
 
 
 class DistillationProposalDetail(DistillationProposalSummary):
+    related_cases: list[RelatedCaseSummary] = Field(default_factory=list)
+    personal_verification: PersonalVerificationSummary | None = None
     semantic_diff_status: Literal["ready", "empty", "unavailable"] = "unavailable"
     semantic_diffs: list[dict] = Field(default_factory=list)
     semantic_diff_facts: dict = Field(default_factory=dict)
@@ -526,6 +600,21 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
+
+
+def _parse_event_outcome(raw: str | None) -> dict[str, Any] | None:
+    if raw is None or raw == "":
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("merged_into", "attempt_job_id"):
+        if key in parsed and (not isinstance(parsed[key], str) or not parsed[key]):
+            return None
+    return parsed
 
 
 def _compute_evidence_sha256(
@@ -904,6 +993,27 @@ def _revision_clarifications(
 
 class _FilePath(TypedDict):
     file_path: str
+    layer: NotRequired[str | None]
+
+
+_LAYERS = {
+    "ontology": "ontology",
+    "semantic_models": "semantic",
+    "mappings": "mapping",
+    "knowledge": "knowledge",
+}
+
+
+def _layer_counts(files):
+    counts = Counter()
+    for file in files:
+        if not isinstance(file, dict):
+            continue
+        prefix, slash, _ = str(file.get("file_path", "")).partition("/")
+        layer = file.get("layer") or (slash and _LAYERS.get(prefix))
+        if layer in _LAYERS.values():
+            counts[layer] += 1
+    return dict(counts)
 
 
 _FILE_PATHS = TypeAdapter(list[_FilePath])
@@ -984,11 +1094,203 @@ def _history_record(model, row, **fields):
     )
 
 
+_ORIGINS = {
+    "manual": "manual",
+    "b_zone_alignment": "alignment",
+    "migration": "migration",
+    "coldstart": "coldstart",
+    "correction": "feedback",
+    "gaps": "feedback",
+    "conversation": "feedback",
+}
+
+
+def _proposer(proposal, contributors, names):
+    origin = _ORIGINS.get(proposal.source, "system")
+    name = next((names[uid] for uid in contributors if names.get(uid)), None)
+    count = len(contributors)
+    if not count and origin in {"manual", "alignment", "migration"}:
+        name = proposal.created_by_username if proposal.created_by_user_id in names else None
+        count = 1
+    return ProposerSummary(
+        display_name=name,
+        contributor_count=count,
+        origin=origin,
+        draft_origin={"manual": "human_authored", "alignment": "system_aligned"}.get(
+            origin, "ai_generated"
+        ),
+    )
+
+
+def _contributor_names(session, pid, ids):
+    """Resolve names only for active identities with a live project grant or platform access."""
+    if not ids:
+        return {}
+    admin_roles = [
+        role_id
+        for role_id, permissions in session.execute(
+            select(IamRole.role_id, IamRole.permissions_json).where(IamRole.enabled)
+        )
+        if "admin:platform" in _parse_permissions(permissions)
+    ]
+    members = (
+        select(ProjectMember.user_id)
+        .join(IamRole, IamRole.role_id == ProjectMember.role_id)
+        .where(ProjectMember.project_id == pid, IamRole.enabled)
+    )
+    users = (
+        select(IamUser.user_id, IamUser.username)
+        .join(IamRole, IamRole.role_id == IamUser.role_id)
+        .where(
+            IamUser.user_id.in_(ids),
+            IamUser.status == "active",
+            IamRole.enabled,
+            IamUser.user_id.in_(members) | IamUser.role_id.in_(admin_roles),
+        )
+    )
+    return dict(session.execute(users).all())
+
+
+def _page_sources(session, pid, rows):
+    """Resolve current frozen sources, active cases and legacy feedback in page-sized batches."""
+    from .feedback import Feedback, Mention
+
+    kinds = defaultdict(set)
+    contributors = defaultdict(dict)
+    receipts = defaultdict(set)
+    items = defaultdict(set)
+    revisions = {}
+
+    def collect(key, kind, uid):
+        if isinstance(kind, str) and kind:
+            kinds[key].add(kind)
+        if isinstance(uid, str) and uid:
+            contributors[key][uid] = None
+
+    for proposal, rev, fields in rows:
+        key = proposal.proposal_id
+        revisions[key] = rev.revision_id
+        for ref in fields["evidence_refs"]:
+            items[ref].add(key)
+        for anchor in fields["evidence_items"]:
+            if anchor.get("project_id") == pid:
+                collect(key, anchor.get("source_kind"), anchor.get("user_id"))
+            elif "project_id" not in anchor:
+                collect(key, anchor.get("source_kind"), None)
+    source, signal = EvolutionRevisionSource, EvolutionSignal
+    frozen = select(
+        source.proposal_id, source.source_type, source.source_id, source.signal_id
+    ).where(
+        source.project_id == pid,
+        source.proposal_id.in_(revisions),
+        source.revision_id.in_(revisions.values()),
+    )
+    case, link = EvolutionCase, EvolutionCaseSignal
+    linked = select(
+        case.active_proposal_id, signal.channel, signal.source_ref, signal.signal_id
+    ).where(
+        case.project_id == pid,
+        link.project_id == pid,
+        signal.project_id == pid,
+        case.active_proposal_id.in_(revisions),
+        case.case_id == link.case_id,
+        link.signal_id == signal.signal_id,
+    )
+    refs = frozen.union_all(linked).subquery()
+    for key, channel, ref, uid, payload in session.execute(
+        select(
+            refs.c.proposal_id,
+            refs.c.source_type,
+            refs.c.source_id,
+            signal.actor_user_id,
+            signal.payload_json,
+        )
+        .outerjoin(signal, (signal.project_id == pid) & (signal.signal_id == refs.c.signal_id))
+        .order_by(signal.created_at, signal.signal_id)
+    ):
+        receipts[channel, ref].add(key)
+        collect(key, _parse_json_dict(payload).get("source_kind"), uid)
+    proposal_ref = Feedback.details["proposal_id"].as_string()
+    receipt = func.coalesce(Mention.receipt_id, Mention.fingerprint)
+    feedback = (
+        select(Mention, Feedback)
+        .select_from(Feedback)
+        .outerjoin(Mention)
+        .options(
+            load_only(Mention.receipt_id, Mention.user_id, Mention.source_ref, Mention.fields),
+            load_only(Feedback.channel, Feedback.details),
+        )
+        .where(
+            Feedback.project_id == pid,
+            proposal_ref.in_(revisions)
+            | Feedback.item_id.in_(items)
+            | receipt.in_([ref for _, ref in receipts]),
+        )
+    )
+    for mention, row in session.execute(feedback.order_by(Mention.created_at, Mention.fingerprint)):
+        keys = items[row.item_id].copy()
+        if mention:
+            keys.update(receipts[row.channel, mention.receipt_id or mention.fingerprint])
+        if (key := row.details.get("proposal_id")) in revisions:
+            keys.add(key)
+        kind = row.details.get("source_kind")
+        if mention:
+            kind = mention.fields.get("source_kind") or kind or mention_source_kind(mention, row)
+        if not kind and row.channel == "correction":
+            kind = "web_correction"
+        for key in keys:
+            collect(key, kind, mention.user_id if mention else None)
+    ids = {uid for group in contributors.values() for uid in group}
+    ids.update(
+        p.created_by_user_id
+        for p, _, _ in rows
+        if not contributors[p.proposal_id]
+        and p.source in {"manual", "migration", "b_zone_alignment"}
+    )
+    names = _contributor_names(session, pid, ids)
+    return {
+        p.proposal_id: (
+            sorted(kinds[p.proposal_id]),
+            _proposer(p, contributors[p.proposal_id], names),
+        )
+        for p, _, _ in rows
+    }
+
+
+def _related_cases(session, proposal):
+    from .evolution.inbox import _inbox_title
+
+    title = _inbox_title(proposal.title, None, None, has_proposal=True)
+    case = EvolutionCase
+    return [
+        RelatedCaseSummary(
+            case_id=row.case_id,
+            generation=row.generation,
+            status=row.state,
+            has_conflict=row.conflict_flag,
+            priority=row.priority,
+            title=title,
+        )
+        for row in session.scalars(
+            select(case)
+            .where(
+                case.project_id == proposal.project_id,
+                case.active_proposal_id == proposal.proposal_id,
+                case.state.not_in(clustering.CLOSED),
+            )
+            .order_by(case.updated_at.desc(), case.case_id)
+        )
+    ]
+
+
 def _build_proposal_summary(
-    proposal: DistillationProposal, latest_revision: DistillationRevision, fields=None
+    proposal: DistillationProposal,
+    latest_revision: DistillationRevision,
+    fields,
+    attribution,
+    delivery=None,
 ) -> DistillationProposalSummary:
-    if fields is None:
-        fields = _review_fields(latest_revision, proposal, card=True)
+    kinds, proposer = attribution
     files = fields["files"]
     metrics = fields["impact_summary"].get("affected_metrics")
     if not isinstance(metrics, list):
@@ -1006,6 +1308,16 @@ def _build_proposal_summary(
         evidence_sha256=latest_revision.evidence_sha256,
         base_commits=_parse_json_dict(latest_revision.base_commits_json),
         file_count=len(files),
+        source_kinds=kinds,
+        proposer_summary=proposer,
+        layer_counts=_layer_counts(files),
+        evidence_only=bool(
+            fields["impact_summary"].get("evidence_only")
+            or proposal.commit_status == "evidence_only"
+        ),
+        delivery_summary=ProposalDeliverySummary.model_validate(delivery, from_attributes=True)
+        if delivery
+        else None,
         file_paths=[str(f.get("file_path", "")) for f in files if isinstance(f, dict)],
         affected_metrics=[str(m) for m in metrics],
         unresolved_ambiguities_count=unresolved_ambs,
@@ -1052,7 +1364,6 @@ def _build_proposal_detail(
             (row for row in revisions if row.revision == proposal.current_revision), revisions[-1]
         )
     fields = _review_fields(latest, proposal, strict_impact=True)
-    summary = _build_proposal_summary(proposal, latest, fields)
     decision = DistillationDecision
     decisions = session.execute(
         select(decision.__table__)
@@ -1078,11 +1389,8 @@ def _build_proposal_detail(
             actor_user_id=viewer.user.user_id if viewer else None,
             grain_permission=grain_permission,
         )
-    from semantica_agent.modules.semantics.batch_validator import needs_b_snapshot
-
     from .alignment import Target
 
-    impact = fields["impact_summary"]
     generated = (
         proposal.source == "b_zone_alignment"
         and session.scalar(
@@ -1094,31 +1402,40 @@ def _build_proposal_detail(
     )
     from .evidence_ledger import synthesis_blocked
 
+    manage = viewer and clustering.can_manage(viewer, proposal.project_id)
+    sources = clustering.revision_sources(session, latest, viewer.user.user_id) if manage else []
+    attribution = (
+        _page_sources(session, proposal.project_id, [(proposal, latest, fields)])[
+            proposal.proposal_id
+        ]
+        if manage
+        else ([], _proposer(proposal, {}, {}))
+    )
+    delivery_inputs = _delivery_inputs(proposal, latest, fields, generated)
+    if proposal.build_job_id:
+        event = session.get(BackgroundJob, proposal.build_job_id)
+        if event and event.project_id == proposal.project_id and event.kind == "s07_build":
+            if not _valid_build_payload(event, _build_payload(event), proposal, latest):
+                # S07 reports recovery_incomplete before interpreting an event without a commit.
+                delivery_inputs["commit"] = None
+    delivery = revision_delivery(
+        session,
+        proposal.project_id,
+        **delivery_inputs,
+        viewer=viewer,
+        proposal_id=proposal.proposal_id,
+        revision=latest.revision,
+    )
+    summary = _build_proposal_summary(proposal, latest, fields, attribution, delivery)
     return DistillationProposalDetail(
+        personal_verification=_verification_summary(sources, latest.revision),
+        related_cases=_related_cases(session, proposal) if manage else [],
         synthesis_blocked=synthesis_blocked(session, proposal),
         alignment_generated=generated,
         join_reports=reports,
         **summary.model_dump(),
-        delivery=revision_delivery(
-            session,
-            proposal.project_id,
-            proposal.build_job_id or proposal.commit_job_id,
-            latest.base_c_commit
-            if proposal.commit_status == "evidence_only"
-            else proposal.committed_sha,
-            viewer=viewer,
-            proposal_id=proposal.proposal_id,
-            revision=latest.revision,
-            b_version=latest.b_snapshot_ref
-            if generated
-            or needs_b_snapshot(impact)
-            or any(f.get("layer") == "mapping" for f in raw_files)
-            else None,
-            affected=impact.get("affected_entities", []) + impact.get("affected_metrics", []),
-        ),
-        revision_sources=clustering.revision_sources(session, latest, viewer.user.user_id)
-        if viewer and clustering.can_manage(viewer, proposal.project_id)
-        else [],
+        delivery=delivery,
+        revision_sources=sources,
         **_review_detail_fields(latest, proposal, fields),
         revisions=[_history_record(ProposalRevisionSummary, row) for row in revisions],
         decisions=[_history_record(ProposalDecisionRecord, row) for row in decisions],
@@ -1286,6 +1603,617 @@ def register_manual_zone_c_draft_proposal(
     )
 
 
+def _delivery_inputs(proposal, rev, fields, generated):
+    from semantica_agent.modules.semantics.batch_validator import needs_b_snapshot
+
+    impact = fields["impact_summary"]
+    needs_b = (
+        generated
+        or needs_b_snapshot(impact)
+        or any(isinstance(f, dict) and f.get("layer") == "mapping" for f in fields["files"])
+    )
+    affected = [
+        ref
+        for k in ("affected_entities", "affected_metrics")
+        for ref in (impact.get(k) or [])
+        if isinstance(ref, str)
+    ]
+    return dict(
+        event_id=proposal.build_job_id or proposal.commit_job_id,
+        commit=rev.base_c_commit
+        if proposal.commit_status == "evidence_only"
+        else proposal.committed_sha,
+        b_version=rev.b_snapshot_ref if needs_b else None,
+        affected=affected,
+    )
+
+
+def _release_eligibility(result, current, view, nodes, blocks, affected, b_version):
+    if not affected:
+        result.eligibility = "not_applicable"
+        return False, False
+    if not current:
+        return False, False
+    hidden = any(ref in view.get("topics", {}) and ref in blocks for ref in affected)
+    physical = view.get("evidence", {})
+    if (b_version and current.b_version != b_version) or any(
+        blocks.get(ref) or view.get("quarantine", {}).get(ref) for ref in affected
+    ):
+        result.eligibility = "blocked"
+    elif all(ref in nodes for ref in affected):
+        if any(ref in physical and nodes[ref] is False for ref in affected):
+            result.eligibility = "blocked"
+        elif all(nodes[ref] is False for ref in affected):
+            result.eligibility = "not_applicable"
+        elif any(nodes[ref] is True for ref in affected):
+            return hidden, True
+    return hidden, False
+
+
+def _build_payload(event):
+    try:
+        payload = json.loads(event.payload_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if "group_id" in payload and (
+        not isinstance(payload["group_id"], str) or not payload["group_id"]
+    ):
+        return None
+    return payload
+
+
+def _valid_build_payload(event, payload, proposal, revision):
+    from semantica_agent.modules.builds.events import matches_approval
+
+    if payload is None or payload.get("project_id") != proposal.project_id:
+        return False
+    if (
+        proposal.commit_status == "evidence_only"
+        or (event.dedupe_key or "").startswith("evidence:")
+        or "base_commit_sha" in payload
+    ):
+        # Sharing a Git head with a published file build proves nothing about this approval.
+        return bool(
+            revision.base_c_commit
+            and revision.manifest_sha256
+            and revision.evidence_sha256
+            and matches_approval(
+                event,
+                payload,
+                dict(
+                    build_job_id=proposal.build_job_id,
+                    user_id=proposal.approved_by_user_id,
+                    proposal_id=proposal.proposal_id,
+                    revision=revision.revision,
+                    base_c_commit=revision.base_c_commit,
+                    manifest_sha256=revision.manifest_sha256,
+                    evidence_sha256=revision.evidence_sha256,
+                ),
+            )
+        )
+    return bool(proposal.committed_sha and payload.get("commit_sha") == proposal.committed_sha)
+
+
+def _pending_candidates(session, pid, events, current, view, payloads):
+    """Check S11 outbox ownership in bulk, without scanning unrelated pending events."""
+    from semantica_agent.modules.builds.events import (
+        _has_revision,
+        _version,
+        covered,
+        matches_approval,
+        valid_reviews,
+    )
+    from semantica_agent.modules.builds.policy import digest
+
+    if current.stage != "published" or digest(current.manifest) != current.published_digest:
+        return set()
+    known = {a["build_job_id"] for a in view.get("evidence_approvals", [])}
+    approvals = (
+        {a["build_job_id"]: a for a in approved_evidence.approvals(session, pid)}
+        if any("base_commit_sha" in data for data in payloads.values())
+        else {}
+    )
+    run = ZoneCCommitRun
+    runs = {
+        r.build_job_id: r
+        for r in session.execute(
+            select(
+                run.build_job_id,
+                run.commit_sha,
+                run.proposal_id,
+                run.revision,
+                run.evidence_sha256,
+                run.manifest_sha256,
+                run.committed_by_user_id,
+            ).where(
+                run.project_id == pid, run.build_job_id.in_(payloads), run.status == "committed"
+            )
+        )
+    }
+    group_ids = {
+        data["group_id"] for data in payloads.values() if isinstance(data.get("group_id"), str)
+    }
+    groups = _pending_groups(session, pid, group_ids) if group_ids else {}
+    candidates = set()
+    for job in events:
+        key = job.job_id
+        data = payloads[key]
+        if data.get("project_id") != pid or (key in known and not covered(data, view)):
+            continue
+        if _version(data) == 2:
+            group = groups.get((data.get("group_id"), key))
+            reviews = data.get("commit_reviews")
+            if (
+                group
+                and valid_reviews(reviews)
+                and data.get("executor_id") == job.user_id
+                and group[:4]
+                == (data.get("commit_sha"), job.user_id, data.get("manifest_sha256"), len(reviews))
+                and len(group[4]) == len(reviews)
+                and all(
+                    all(review[k] == value for k, value in stored.items())
+                    for stored, review in zip(group[4], reviews, strict=True)
+                )
+                and approved_evidence.digest(reviews) == data["manifest_sha256"]
+            ):
+                candidates.add(key)
+        elif key in approvals and matches_approval(job, data, approvals[key]):
+            candidates.add(key)
+        elif (
+            key in runs
+            and _version(data) == 1
+            and _has_revision(data)
+            and "commit_reviews" not in data
+            and runs[key].committed_by_user_id == job.user_id
+            and all(
+                getattr(runs[key], k) == data.get(k)
+                for k in (
+                    "commit_sha",
+                    "proposal_id",
+                    "revision",
+                    "manifest_sha256",
+                    "evidence_sha256",
+                )
+            )
+        ):
+            candidates.add(key)
+    return candidates
+
+
+def _pending_groups(session, pid, ids):
+    m, d, p, r = Member, DistillationDecision, DistillationProposal, ZoneCCommitRun
+    groups = {}
+    rows = session.execute(
+        select(
+            Group.group_id,
+            Group.committed_sha,
+            Group.sealed_digest,
+            Group.member_count,
+            r.build_job_id,
+            r.committed_by_user_id,
+            m.proposal_id,
+            m.revision,
+            m.manifest_sha256,
+            m.evidence_sha256,
+            m.approved_by_user_id,
+        )
+        .where(
+            Group.project_id == pid,
+            Group.group_id.in_(ids),
+            Group.state == "COMMITTED",
+            m.project_id == pid,
+            m.group_id == Group.group_id,
+            m.state == "COMMITTED",
+            d.project_id == pid,
+            d.decision_id == m.decision_id,
+            d.proposal_id == m.proposal_id,
+            d.revision == m.revision,
+            d.action == "approve",
+            d.reviewer_user_id == m.approved_by_user_id,
+            d.manifest_sha256 == m.manifest_sha256,
+            d.evidence_sha256 == m.evidence_sha256,
+            r.project_id == pid,
+            r.proposal_id == m.proposal_id,
+            r.revision == m.revision,
+            r.commit_sha == Group.committed_sha,
+            r.status == "group_committed",
+            p.project_id == pid,
+            p.proposal_id == m.proposal_id,
+            p.build_job_id == r.build_job_id,
+            p.committed_sha == Group.committed_sha,
+            p.committed_revision == m.revision,
+            p.commit_status == "committed",
+            p.commit_error_code.is_(None),
+        )
+        .order_by(m.proposal_id, m.revision)
+    )
+    for row in rows:
+        *_, reviews = groups.setdefault(
+            (row.group_id, row.build_job_id),
+            (row.committed_sha, row.committed_by_user_id, row.sealed_digest, row.member_count, []),
+        )
+        reviews.append(
+            {
+                k: getattr(row, k)
+                for k in (
+                    "proposal_id",
+                    "revision",
+                    "manifest_sha256",
+                    "evidence_sha256",
+                    "approved_by_user_id",
+                )
+            }
+        )
+    return groups
+
+
+def _pending_reasons(session, pid, events, current, view, payloads):
+    from semantica_agent.modules.builds.usecases import active_job
+
+    candidates = _pending_candidates(session, pid, events, current, view, payloads)
+    if active_job(session, pid):
+        return dict.fromkeys(candidates, "build_queue_locked")
+    role = aliased(IamRole)
+    permissions = {}
+    for uid, platform, project in session.execute(
+        select(IamUser.user_id, IamRole.permissions_json, role.permissions_json)
+        .join(IamRole, IamRole.role_id == IamUser.role_id)
+        .outerjoin(
+            ProjectMember,
+            (ProjectMember.user_id == IamUser.user_id) & (ProjectMember.project_id == pid),
+        )
+        .outerjoin(role, (role.role_id == ProjectMember.role_id) & role.enabled)
+        .where(
+            IamUser.user_id.in_({j.user_id for j in events}),
+            IamUser.status == "active",
+            IamRole.enabled,
+        )
+    ):
+        permissions[uid] = set(
+            compute_effective_project_permissions(json.loads(platform), json.loads(project or "[]"))
+        )
+    reasons = {}
+    for job in events:
+        if job.job_id not in candidates:
+            continue
+        granted = permissions.get(job.user_id, set())
+        required = {"builds:manage"}
+        if "base_commit_sha" in payloads[job.job_id]:
+            required.update(("distill:manage", "knowledge:assets"))
+        allowed = "admin:platform" in granted or required <= granted
+        reasons[job.job_id] = "dispatch_pending" if allowed else "build_permission_missing"
+    return reasons
+
+
+def _build_wait(result, build, rolled_back):
+    if result.effective:
+        return None
+    if result.state == "failed":
+        return "build_failed"
+    if result.state == "needs_reconcile":
+        return "recovery_incomplete"
+    if build and build.release_id:
+        if build.release_id in rolled_back:
+            return "release_rolled_back"
+        if (
+            build.stage == "published"
+            and result.state == "succeeded"
+            and result.current_release
+            and build.release_id != result.current_release
+        ):
+            return "release_superseded"
+    return {
+        "running": "build_running",
+        "queued": "build_queued",
+        "pending_dispatch": "dispatch_pending",
+    }.get(result.state, "recovery_incomplete")
+
+
+def _page_builds(session, pid, inputs, targets, payloads, outcomes):
+    """Fetch evidence and merged attempts by ID and the latest retry of each file commit."""
+    from sqlalchemy import case
+
+    if not targets:
+        return {}, {}
+    job = BackgroundJob
+    with_manifest = {
+        t
+        for key, t in targets.items()
+        if t
+        and ("base_commit_sha" in payloads[key] or (outcomes.get(key) or {}).get("merged_into"))
+    }
+    target_ids = {t for t in targets.values() if t}
+    query = (
+        select(
+            Build.job_id,
+            Build.c_commit,
+            Build.b_version,
+            Build.stage,
+            Build.release_id,
+            Build.published_digest,
+            job.state,
+            job.kind,
+        )
+        .join(job)
+        .where(Build.project_id == pid, job.project_id == pid)
+    )
+    builds = (
+        {
+            b.job_id: b
+            for b in session.execute(
+                query.add_columns(
+                    case((Build.job_id.in_(with_manifest), Build.manifest)).label("manifest")
+                ).where(Build.job_id.in_(target_ids))
+            )
+        }
+        if target_ids
+        else {}
+    )
+    commits = {i["commit"] for i in inputs.values() if i["commit"]} | {
+        b.c_commit for b in builds.values() if b.c_commit
+    }
+    rank = func.row_number().over(
+        partition_by=Build.c_commit, order_by=(job.created_at.desc(), Build.job_id.desc())
+    )
+    ranked = query.add_columns(rank.label("rank")).where(Build.c_commit.in_(commits)).subquery()
+    latest = {b.c_commit: b for b in session.execute(select(ranked).where(ranked.c.rank == 1))}
+    return builds, latest
+
+
+def _page_delivery(session, pid, actor, rows):
+    """Read S07 state once per page. No build history, actions or payloads leave this projection."""
+    from semantica_agent.config import get_settings
+    from semantica_agent.modules.builds.delivery import merged_build_covers, parse_manifest_dict
+    from semantica_agent.modules.builds.events import covered
+    from semantica_agent.modules.builds.views import _runtime_blocks
+
+    from .alignment import Target
+
+    approved = [(p, r, f) for p, r, f in rows if p.status == "approved"]
+    if not approved:
+        return {}
+    alignments = [p.proposal_id for p, _, _ in approved if p.source == "b_zone_alignment"]
+    generated = (
+        set(
+            session.scalars(
+                select(Target.proposal_id).where(
+                    Target.project_id == pid, Target.proposal_id.in_(alignments)
+                )
+            )
+        )
+        if alignments
+        else set()
+    )
+    inputs = {
+        p.proposal_id: _delivery_inputs(p, r, f, p.proposal_id in generated) for p, r, f in approved
+    }
+    current = session.scalar(
+        select(Build)
+        .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
+        .where(CurrentRelease.project_id == pid, Build.project_id == pid)
+        .options(undefer(Build.manifest))
+    )
+    view = (
+        parse_manifest_dict(
+            current.manifest,
+            expected_project_id=pid,
+            expected_c_commit=current.c_commit,
+            expected_digest=current.published_digest,
+            require_digest=True,
+        )
+        if current
+        else {}
+    )
+    if current and view is None:
+        return {
+            p.proposal_id: RevisionDelivery(current_release=current.release_id).waiting(
+                "recovery_incomplete"
+            )
+            for p, _, _ in approved
+        }
+    nodes = {n["id"]: n.get("sql_eligible") for n in view.get("graph", []) if n.get("zone") == "C"}
+    blocks = {}
+    project = session.get(Project, pid)
+    if current and any(i["affected"] for i in inputs.values()):
+        settings = get_settings()
+        root = session.get_bind().get_execution_options().get("zone_a_root")
+        if root:
+            settings = settings.model_copy(update={"zone_a_snapshot_root": root})
+        # Keep runtime evidence findings local to this read-only queue snapshot.
+        session.info["impact_snapshot"] = {}
+        session.info["pending_evidence_damage"] = {}
+        try:
+            blocks = _runtime_blocks(
+                session,
+                settings,
+                project,
+                view,
+                actor_user_id=actor.user.user_id,
+                permission="distill:manage",
+            )
+        except (KeyError, TypeError, ValueError, AttributeError, AppError):
+            return {
+                p.proposal_id: RevisionDelivery(current_release=current.release_id).waiting(
+                    "recovery_incomplete"
+                )
+                for p, _, _ in approved
+            }
+
+    job = BackgroundJob
+    event_ids = {i["event_id"] for i in inputs.values() if i["event_id"]}
+    events = {
+        j.job_id: j
+        for j in session.execute(
+            select(
+                job.job_id,
+                job.project_id,
+                job.kind,
+                job.user_id,
+                job.state,
+                job.error_code,
+                job.dedupe_key,
+                job.payload_json,
+                job.result_json,
+            ).where(job.project_id == pid, job.job_id.in_(event_ids))
+        )
+    }
+    payloads = {
+        key: payload
+        for key, j in events.items()
+        if j.kind == "s07_build" and (payload := _build_payload(j)) is not None
+    }
+    outcomes = {key: _parse_event_outcome(j.result_json) for key, j in events.items()}
+    targets = {
+        key: outcome.get("merged_into")
+        or (outcome.get("attempt_job_id") if "base_commit_sha" in payloads[key] else key)
+        for key, outcome in outcomes.items()
+        if key in payloads and outcome is not None
+    }
+    builds, latest = _page_builds(session, pid, inputs, targets, payloads, outcomes)
+    release = current.release_id if current else None
+    rolled_back = (
+        set(session.scalars(select(Rollback.previous).filter_by(project_id=pid, target=release)))
+        if release
+        else set()
+    )
+    groups = {}
+    by_job = {}
+    for row in session.execute(
+        select(
+            Member.proposal_id, Member.revision, Group.state, Group.group_id, Group.commit_job_id
+        )
+        .join(Group, Group.group_id == Member.group_id)
+        .where(Group.project_id == pid, Member.project_id == pid, Member.proposal_id.in_(inputs))
+        .order_by(Member.added_at.desc(), Group.group_id.desc())
+    ):
+        groups.setdefault((row.proposal_id, row.revision), row.state)
+        by_job[row.group_id, row.commit_job_id] = row.state
+    reconcile = session.scalar(
+        select(ZoneCCommitRun.commit_run_id)
+        .filter_by(project_id=pid, status="needs_reconcile")
+        .limit(1)
+    )
+    summaries = {}
+    pending = []
+    for p, rev, _ in approved:
+        key = p.proposal_id
+        data = inputs[key]
+        eid, commit = data["event_id"], data["commit"]
+        result = summaries[key] = RevisionDelivery(current_release=release)
+        hidden, eligible = _release_eligibility(
+            result, current, view, nodes, blocks, data["affected"], data["b_version"]
+        )
+        if not eid:
+            state = groups.get((key, rev.revision))
+            if p.commit_status == "approved":
+                result.waiting("handoff_required")
+            elif state and state != "COMMITTED":
+                result.waiting("group_" + state.lower())
+            elif reconcile:
+                result.waiting("commit_reconcile_required")
+            continue
+        event = events.get(eid)
+        if event and event.kind == "zone_c_commit":
+            _commit_progress(session, pid, result, event)
+            state = by_job.get((result.group_id, eid))
+            if state and state != "COMMITTED":
+                result.waiting("group_" + state.lower())
+            continue
+        if (
+            not event
+            or not commit
+            or outcomes.get(eid) is None
+            or not _valid_build_payload(event, payloads.get(eid), p, rev)
+        ):
+            result.waiting("recovery_incomplete")
+            continue
+        payload, outcome, target = payloads[eid], outcomes[eid], targets[eid]
+        if outcome.get("source_revoked") or (
+            event.state == "failed" and event.error_code == "SOURCE_REVOKED"
+        ):
+            result.state = event.state
+            result.waiting("source_revoked")
+            continue
+        if outcome.get("manual_publish") and (not current or current.c_commit != commit):
+            result.waiting("publish_required")
+            continue
+        build = builds.get(target)
+        if "base_commit_sha" in payload:
+            result.state = event.state
+            if target:
+                if not build or not merged_build_covers(
+                    session,
+                    pid,
+                    payload,
+                    commit,
+                    build.c_commit,
+                    build.manifest,
+                    build.kind,
+                    target_digest=build.published_digest,
+                    target_stage=build.stage,
+                ):
+                    result.waiting("recovery_incomplete")
+                    continue
+                result.state = build.state
+            result.effective = bool(
+                current and not hidden and event.state == "succeeded" and covered(payload, view)
+            )
+        else:
+            if outcome.get("merged_into"):
+                if not build or not merged_build_covers(
+                    session,
+                    pid,
+                    payload,
+                    commit,
+                    build.c_commit,
+                    build.manifest,
+                    build.kind,
+                    target_digest=build.published_digest,
+                    target_stage=build.stage,
+                ):
+                    result.waiting("recovery_incomplete")
+                    continue
+            sha = (build and build.c_commit) or commit
+            build = latest.get(sha)
+            result.state = build.state if build else event.state
+            if build and current and not hidden:
+                result.effective = (
+                    covered(payload, view)
+                    if payload.get("group_id")
+                    else bool(
+                        release
+                        and build.release_id == release
+                        and result.state == "succeeded"
+                        and (not data["b_version"] or build.b_version == data["b_version"])
+                    )
+                )
+        if result.effective and eligible:
+            result.eligibility = "eligible"
+        result.stage = build.stage if build else None
+        result.waiting_reason = _build_wait(result, build, rolled_back)
+        if not build and result.waiting_reason == "dispatch_pending":
+            if "commit_sha" in payload and payload["commit_sha"] != project.git_head:
+                result.waiting("event_superseded")
+            elif not release:
+                result.waiting("initial_full_build_required")
+            else:
+                pending.append((event, result))
+    if pending:
+        reasons = _pending_reasons(
+            session,
+            pid,
+            [j for j, _ in pending],
+            current,
+            view,
+            {j.job_id: payloads[j.job_id] for j, _ in pending},
+        )
+        for event, result in pending:
+            result.waiting(reasons.get(event.job_id, "recovery_incomplete"))
+    return summaries
+
+
 def list_distillation_items(
     engine: Engine,
     *,
@@ -1332,7 +2260,10 @@ def list_distillation_items(
             stmt = stmt.where(r.impact_summary_json.contains('"ref": "scenario:'))
         elif layer:
             prefix = "semantic_models" if layer == "semantic" else layer
-            stmt = stmt.where(r.files_json.contains('"file_path": "' + prefix + "/"))
+            stmt = stmt.where(
+                r.files_json.contains('"file_path": "' + prefix + "/", autoescape=True)
+                | r.files_json.contains('"file_path":"' + prefix + "/", autoescape=True)
+            )
         total = session.scalar(
             stmt.with_only_columns(func.count())
             .select_from(p)
@@ -1357,7 +2288,16 @@ def list_distillation_items(
             if offset >= total:
                 return [], total
             stmt = stmt.offset(offset).limit(page_size)
-        return [_build_proposal_summary(item, rev) for item, rev in session.execute(stmt)], total
+        rows = [(p, r, _review_fields(r, p, card=True)) for p, r in session.execute(stmt)]
+        clustering.authorize(session, project_id, actor.user.user_id)
+        attribution = _page_sources(session, project_id, rows)
+        deliveries = _page_delivery(session, project_id, actor, rows)
+        return [
+            _build_proposal_summary(
+                p, r, fields, attribution[p.proposal_id], deliveries.get(p.proposal_id)
+            )
+            for p, r, fields in rows
+        ], total
 
 
 def _proposal_revision(
@@ -1409,13 +2349,15 @@ def get_distillation_revision(
                 "DISTILL_REVISION_NOT_FOUND",
                 f"Revision {revision} not found for proposal '{proposal_id}'",
             )
+        sources = clustering.revision_sources(session, rev, actor.user.user_id)
         return _history_record(
             DistillationRevisionDetail,
             rev,
             proposal_id=proposal_id,
             project_id=project_id,
             source=proposal.source,
-            revision_sources=clustering.revision_sources(session, rev, actor.user.user_id),
+            revision_sources=sources,
+            personal_verification=_verification_summary(sources, rev.revision),
             **_review_detail_fields(rev, proposal, _review_fields(rev, proposal)),
         )
 
