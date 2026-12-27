@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import { ColdstartWizard } from './ColdstartWizard';
-
+import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { FeedbackPanel } from './FeedbackPanel';
 import { ReviewWorkspace } from './ReviewBatch';
 const created = '2026-12-15T05:00:00Z';
@@ -396,4 +396,60 @@ it('discards stale filter and project responses, pages templates and blocks writ
   expect(screen.queryByText('刷新模板')).toBeNull();
   expect(fetch.mock.calls.filter(([url]) => /\/other\/.*(grain-declarations|templates)/.test(url))).toHaveLength(0);
   expect(fetch.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
+});
+
+it('DistillationReviewPanel 冷启动向导挂载真实转正规划器并严格透传知识与构建权限', async () => {
+  const fetch = stub(({ pathname }) => {
+    if (pathname.endsWith('/coldstart/items')) return reply(empty);
+    if (pathname.endsWith('/templates')) return reply(empty);
+    if (pathname.endsWith('/scans')) return reply({ items: [] });
+    if (pathname.endsWith('/catalog-tree')) return reply(tree([entry('orders')]));
+    if (pathname.endsWith('/grain-declarations')) return reply(empty);
+    if (pathname.includes('/builds/')) return reply(builds);
+  });
+  const view = render(
+    <DistillationReviewPanel
+      project={project}
+      subView="coldstart"
+      canAlign={false}
+      canReadBuilds={false}
+      canRetryFeedback
+    />,
+  );
+  await screen.findByText('无权查看 B 区目录和粒度，请检查知识资产权限。');
+  expect(screen.getByText('无权查看构建状态或触发 R0。')).toBeVisible();
+  click('下一步');
+  click('下一步');
+  expect(await screen.findByRole('button', { name: '生成转正规划' })).toBeVisible();
+  expect(fetch.mock.calls.some(([url]) => /\/(catalog-tree|grain-declarations|builds\/)/.test(url))).toBe(false);
+
+  // 仅开知识权限、关构建权限：允许读目录/粒度，禁止读构建
+  fetch.mockClear();
+  view.rerender(
+    <DistillationReviewPanel
+      project={project}
+      subView="coldstart"
+      canAlign
+      canReadBuilds={false}
+      canRetryFeedback
+    />,
+  );
+  await screen.findByText('无权查看构建状态或触发 R0。');
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.includes('/catalog-tree'))).toBe(true));
+  expect(fetch.mock.calls.some(([url]) => url.includes('/builds/'))).toBe(false);
+
+  // 仅开构建权限、关知识权限：允许读构建，禁止读目录/粒度
+  fetch.mockClear();
+  view.rerender(
+    <DistillationReviewPanel
+      project={project}
+      subView="coldstart"
+      canAlign={false}
+      canReadBuilds
+      canRetryFeedback
+    />,
+  );
+  await screen.findByText('无权查看 B 区目录和粒度，请检查知识资产权限。');
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.includes('/builds/'))).toBe(true));
+  expect(fetch.mock.calls.some(([url]) => /\/(catalog-tree|grain-declarations)/.test(url))).toBe(false);
 });

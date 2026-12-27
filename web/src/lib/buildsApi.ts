@@ -15,11 +15,19 @@ export function listBuilds(projectId: string, page: number, signal: AbortSignal)
 export type BuildMode = components['schemas']['BuildInput']['mode'];
 export type BuildDiff = components['schemas']['BuildDiff'];
 
-export function readBuildDiff(projectId: string, jobId: string, risk: string, cursor: number, signal: AbortSignal) {
+export function readBuildDiff(
+  projectId: string,
+  jobId: string,
+  risk: string,
+  cursor: number,
+  signal: AbortSignal,
+  causeVersion?: 1 | 2,
+) {
   const params = new URLSearchParams();
   if (jobId) params.set('job_id', jobId);
   if (risk) params.set('risk', risk);
   params.set('cursor', String(cursor));
+  if (causeVersion === 2) params.set('cause_version', '2');
   return apiRequest<BuildPage>(`${jobs(projectId)}?${params}`, { signal });
 }
 

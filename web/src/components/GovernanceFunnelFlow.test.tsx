@@ -912,3 +912,43 @@ it('停用基线下临时勾选启用并填写执行人后再取消勾选，仍�
   await screen.findByText('治理策略已保存');
   expect(writes).toEqual([{ daily_llm_call_budget: 52 }]);
 });
+
+it('深链直达时普通刷新回读事项返回 503，在主区域也输出可读错误与 request_id', async () => {
+  window.history.pushState({}, '', '/p/dw/distillation/all?proposal=p');
+  try {
+    let leftFilter = false;
+    start(path => {
+      if (path.startsWith('inbox')) return ok(leftFilter ? inbox : { ...inbox, items: [row], total: 1 });
+      if (path === 'items/p') return ok(proposal('p'));
+      if (path === 'cases/c/verifications') return ok({ items: [record] });
+      if (path === 'cases/c') return leftFilter ? problem('CASE_READ_FAILED', '服务暂不可用', 503) : ok({ ...row, claim_groups: [], signals: [], actions: [] });
+    });
+    await screen.findByText('首版交付');
+    leftFilter = true;
+    await click('刷新');
+    await screen.findByText(/当前打开事项的最新状态尚未确认.*request_id err/);
+  } finally {
+    window.history.pushState({}, '', '/');
+  }
+});
+
+it('同项目切换 currentUserId 时隔离并清空治理与复验草稿', async () => {
+  const app = start(path => {
+    if (path.startsWith('inbox')) return ok({ ...inbox, items: [row], total: 1 });
+    if (path === 'items/p') return ok(proposal('p'));
+    if (path === 'cases/c/verifications') return ok({ items: [record] });
+    if (path === 'cases/c') return ok({ ...row, claim_groups: [], signals: [], actions: [] });
+  });
+  fireEvent.click(await screen.findByTestId('distill-item-p'));
+  await screen.findByText('首版交付');
+  change('复验依据', 'alice 的未保存依据');
+  await click('治理策略');
+  await screen.findByLabelText('每日 LLM 调用预算');
+  change('每日 LLM 调用预算', '42');
+  app.rerender(<DistillationReviewPanel project={project} subView="all" currentUserId="bob" canAlign />);
+  fireEvent.click(await screen.findByTestId('distill-item-p'));
+  await screen.findByText('首版交付');
+  expect(screen.getByLabelText('复验依据')).toHaveValue('');
+  await click('治理策略');
+  expect(await screen.findByLabelText('每日 LLM 调用预算')).toHaveValue(80);
+});

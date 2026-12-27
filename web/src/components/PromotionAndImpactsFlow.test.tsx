@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { catalogWarehouse } from '../test/projectFixtures';
+import { BuildDiffPanel } from './BuildDiffPanel';
 import { BuildPanel } from './BuildPanel';
 import { PromotionPlannerPanel } from './PromotionPlannerPanel';
 
@@ -225,4 +226,42 @@ it.each([{ type: 'knowledge_only' }, { status: 'archived' }] as const)('hides R0
   render(builds({ ...project, ...changes }));
   await screen.findByRole('button', { name: '全量构建' });
   expect(screen.queryByText(/R0/)).toBeNull();
+});
+
+it('BuildDiffPanel for warehouse projects requests cause_version=2, renders independent causes, and honors warehouse toggle', async () => {
+  const fetch = vi.fn().mockImplementation(async () => response({
+    ...page,
+    impacts: [{
+      ref: 'metric:air__rate',
+      status: 'quarantine',
+      causes: [{
+        id: 'b1_missing_column',
+        cause_code: 'b1_missing_column',
+        ref: 'metric:air__rate',
+        definition_sha256: 'b'.repeat(64),
+        reason: '字段 deleted_col 已下线',
+        trigger_evidence: '批次 2',
+        recovery_basis: null,
+      }],
+    }],
+  }));
+  vi.stubGlobal('fetch', fetch);
+  const view = render(<MemoryRouter><BuildDiffPanel warehouse projectId="proj_dw" canAlign /></MemoryRouter>);
+  const summary = await screen.findByRole('button', { name: /metric:air__rate · 禁止取数/ });
+  await userEvent.click(summary);
+  expect(screen.getByText('B1 缺列')).toBeVisible();
+  expect(fetch.mock.calls[0][0]).toContain('cause_version=2');
+
+  // 非数仓 / 切换 warehouse=false 时重新请求且不附带 cause_version=2
+  view.rerender(<MemoryRouter><BuildDiffPanel warehouse={false} projectId="proj_dw" canAlign /></MemoryRouter>);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(fetch.mock.calls[1][0]).not.toContain('cause_version=2');
+
+  // 省略 warehouse 时与 false 等价，向后兼容不重复请求且不附带 cause_version=2
+  view.rerender(<MemoryRouter><BuildDiffPanel projectId="proj_dw" canAlign /></MemoryRouter>);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  cleanup();
+  render(<MemoryRouter><BuildDiffPanel projectId="proj_dw" canAlign /></MemoryRouter>);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+  expect(fetch.mock.calls[2][0]).not.toContain('cause_version=2');
 });

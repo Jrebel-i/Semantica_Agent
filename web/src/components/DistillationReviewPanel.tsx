@@ -8,6 +8,7 @@ import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
 import { CaseVerificationCard, EvolutionFunnelPanel, type VerificationDraft } from './EvolutionFunnelPanel';
 import { EvolutionGovernancePanel } from './EvolutionGovernancePanel';
+import { PromotionPlannerPanel } from './PromotionPlannerPanel';
 import { StatusBadge } from './ui/StatusBadge';
 import { WorkbenchTabs } from './WorkbenchTabs';
 import { useUnsavedChanges } from './UnsavedChanges';
@@ -101,7 +102,7 @@ function defaultSourceForSubView(subView: string | null): string {
 }
 
 export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
-  return <ReviewWorkspace key={[props.project.project_id,props.project.status,props.project.type,props.canRetryFeedback,props.canAlign,props.canReadBuilds].join(':')}
+  return <ReviewWorkspace key={[props.project.project_id,props.project.status,props.project.type,props.currentUserId ?? '',props.canRetryFeedback,props.canAlign,props.canReadBuilds].join(':')}
     canReadBuilds={!!props.canReadBuilds} canAlign={!!props.canAlign} projectId={props.project.project_id} onUnauthorized={props.onUnauthorized}>
     <Channel key={`${props.subView}:${window.location.search}`} {...props}/>
   </ReviewWorkspace>;
@@ -119,7 +120,10 @@ function Channel(props:DistillationReviewPanelProps){
   if (channel === 'coldstart' && props.project.type !== 'warehouse') return <p role="alert">纯知识项目不支持历史 SQL 扫描。</p>;
   if (channel !== 'gaps' && channel !== 'correction' && channel !== 'conversation' && channel !== 'coldstart') return <ProposalReviewPanel {...props} />;
   return <FeedbackPanel key={props.project.project_id + ':' + channel} project={props.project}
-    channel={channel} canRetry={!!props.canRetryFeedback} onUnauthorized={props.onUnauthorized}
+    channel={channel} canRetry={!!props.canRetryFeedback}
+    canReadKnowledge={!!props.canAlign} canReadBuilds={!!props.canReadBuilds}
+    promotionSlot={channel === 'coldstart' ? <PromotionPlannerPanel project={props.project} onUnauthorized={props.onUnauthorized} /> : undefined}
+    onUnauthorized={props.onUnauthorized}
     renderProposal={(id, onDenied) => <ProposalReviewPanel key={id} {...props} fixedId={id} onDenied={onDenied} />} />;
 }
 
@@ -1576,7 +1580,7 @@ function ProposalReviewPanel({
       </div>}
       {inbox ? <>
         {verificationNotice && <p role="status">{verificationNotice}</p>}
-        {listError && !listLoading && (focus || mobileShowDetail) && (
+        {listError && !listLoading && (focus || mobileShowDetail || !!selectedId || selectedCase) && (
           <p role="alert" className={focus ? '' : 'min-[721px]:hidden'}>
             {listError.message}{listError.requestId ? `（request_id ${listError.requestId}）` : ''}
           </p>
