@@ -78,7 +78,14 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
   selected.current = current;
   useLayoutEffect(()=>{
     const guard = mutation.current;
-    return ()=>guard.abort();
+    if (!writable || !listEnabled) {
+      setRowTarget(null);
+      setRowError('');
+    }
+    return ()=>{
+      guard.abort();
+      setRowTarget(null);
+    };
   },[listEnabled,projectId,writable]);
   const selection = useRef(new RequestGenerationGuard());
   const reading = useRef<string|null>(null);
