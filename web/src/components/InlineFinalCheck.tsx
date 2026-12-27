@@ -209,8 +209,10 @@ export function InlineFinalCheck({
   const complete = !evidenceMismatch && requiresFileReview(detail) && rows.length > 0 && count === rows.length &&
     rows.every(row => !row.warning) && filesConfirmed(detail, [...checkedFileKeys]);
 
-  const previewStale = (preview.revision !== undefined && preview.revision !== detail.current_revision) ||
-    (preview.deliveryMode !== undefined && preview.deliveryMode !== selectedMode);
+  const previewStale = preview.status === 'ready' && (
+    preview.revision !== detail.current_revision ||
+    preview.deliveryMode !== selectedMode
+  );
   const ready = preview.status === 'ready' && !preview.blockers.length && !previewStale;
   const canConfirm = !locked && !evidenceMismatch && modeAllowed && ready && (actualEvidenceOnly || complete);
   const canBatch = !locked && !evidenceMismatch && (actualEvidenceOnly || complete);
@@ -239,9 +241,10 @@ export function InlineFinalCheck({
       {allowBatch && onAddToBatch && <button type="button" className="wb-btn text-[var(--sub)]"
         disabled={!canBatch} onClick={onAddToBatch}>加入批量审校</button>}
       <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-        {effectiveAllowedModes && effectiveAllowedModes.length > 1 && <label className="text-xs text-[var(--sub)]">切换交付方式
-          <select className="wb-btn" value={selectedMode} disabled={locked || !onChangeMode}
-            onChange={event => onChangeMode?.(event.target.value as DeliveryModeOption)}>
+        {effectiveAllowedModes && (effectiveAllowedModes.length > 1 || (!modeAllowed && effectiveAllowedModes.length === 1)) && <label className="text-xs text-[var(--sub)]">切换交付方式
+          <select className="wb-btn" value={modeAllowed ? selectedMode : ''} disabled={locked || !onChangeMode}
+            onChange={event => { if (event.target.value) onChangeMode?.(event.target.value as DeliveryModeOption); }}>
+            {!modeAllowed && <option value="">请选择可用方式</option>}
             {effectiveAllowedModes.map(({ mode, label }) => <option key={mode} value={mode}>{label}</option>)}
           </select>
         </label>}

@@ -10,6 +10,7 @@ const baseFiles: ProposalFileSnapshot[] = [
 ];
 
 function makeDetail(overrides: Partial<DistillationProposalDetail> = {}): DistillationProposalDetail {
+  const files = overrides.files ?? baseFiles;
   return {
     proposal_id: 'prop_demo_01',
     project_id: 'proj_air',
@@ -27,8 +28,8 @@ function makeDetail(overrides: Partial<DistillationProposalDetail> = {}): Distil
     config_version: 1,
     evidence_sha256: 'b'.repeat(64),
     base_commits: {},
-    file_count: baseFiles.length,
-    file_paths: baseFiles.map(f => f.file_path),
+    file_count: files.length,
+    file_paths: files.map(f => f.file_path),
     affected_metrics: [],
     unresolved_ambiguities_count: 0,
     blocking_count: 0,
@@ -71,7 +72,7 @@ function makeDetail(overrides: Partial<DistillationProposalDetail> = {}): Distil
     field_pairs: [],
     ambiguous_candidates: [],
     clarifications: {},
-    files: baseFiles,
+    files,
     revisions: [],
     decisions: [],
     ...overrides,
@@ -80,6 +81,9 @@ function makeDetail(overrides: Partial<DistillationProposalDetail> = {}): Distil
 
 const detail = makeDetail();
 const keys = baseFiles.map(file => JSON.stringify([file.file_path, file.content_sha256]));
+const readyPreview = (revision = 2, deliveryMode: InlineFinalCheckProps['selectedMode'] = 'approve_publish'): InlinePreviewState => ({
+  status: 'ready', blockers: [], revision, deliveryMode,
+});
 const confirmBtn = () => screen.getByTestId('btn-inline-confirm-approve');
 const triggerShortcut = (target: Element | Document = screen.getByTestId('inline-final-check'), extra: KeyboardEventInit = {}) =>
   fireEvent.keyDown(target, { key: 'Enter', ctrlKey: true, ...extra });
@@ -90,7 +94,7 @@ function setup(overrides: Partial<InlineFinalCheckProps> = {}) {
     primaryMode: 'approve_publish',
     primaryLabel: '批准并发布',
     selectedMode: 'approve_publish',
-    preview: { status: 'ready', blockers: [] },
+    preview: readyPreview(),
     checkedFileKeys: new Set(keys),
     onToggleFile: vi.fn(),
     onConfirm: vi.fn(),
@@ -145,12 +149,10 @@ describe('InlineFinalCheck', () => {
     expect(props.onConfirm).toHaveBeenCalledTimes(1);
     expect(props.onAddToBatch).toHaveBeenCalledTimes(1);
 
-    // Extra stale key blocks both approve and batch
     update({ checkedFileKeys: new Set([...keys, '旧版本']) });
     expect(confirmBtn()).toBeDisabled();
     expect(batch).toBeDisabled();
 
-    // 1-file proposal CAN join batch once confirmed
     update({ detail: makeDetail({ files: [baseFiles[0]] }), checkedFileKeys: new Set([keys[0]]) });
     expect(confirmBtn()).toBeEnabled();
     expect(batch).toBeEnabled();
@@ -173,7 +175,7 @@ describe('InlineFinalCheck', () => {
     expect(confirmBtn()).toBeDisabled();
   });
 
-  it('拒绝空文件列表与重复路径（含同路径同指纹），并给出明确冲突提示', () => {
+  it('拒绝空文件列表与重复路径（含同指纹与不同指纹），并给出明确冲突提示', () => {
     const { update } = setup({ detail: makeDetail({ files: [] }), checkedFileKeys: new Set() });
     expect(confirmBtn()).toBeDisabled();
 
@@ -185,13 +187,21 @@ describe('InlineFinalCheck', () => {
     expect(screen.getAllByText(/存在重复文件路径/).length).toBeGreaterThanOrEqual(2);
     for (const cb of screen.getAllByRole('checkbox')) expect(cb).toBeDisabled();
     expect(confirmBtn()).toBeDisabled();
+
+    const samePathDiffSha = { ...baseFiles[0], content_sha256: '9'.repeat(64) };
+    update({
+      detail: makeDetail({ files: [baseFiles[0], samePathDiffSha] }),
+      checkedFileKeys: new Set([keys[0], JSON.stringify([samePathDiffSha.file_path, samePathDiffSha.content_sha256])]),
+    });
+    expect(screen.getAllByText(/存在重复文件路径/).length).toBeGreaterThanOrEqual(2);
+    expect(confirmBtn()).toBeDisabled();
   });
 
   it.each<[InlinePreviewState, string, string?]>([
     [{ status: 'idle', blockers: [] }, '等待校验'],
     [{ status: 'loading', blockers: [] }, '正在校验基准与摘要…'],
     [{ status: 'blocked', blockers: [{ kind: 'conflict', message: '基准已变化' }] }, '基准已变化'],
-    [{ status: 'ready', blockers: [{ kind: 'disclosure', message: '专题披露未确认' }] }, '专题披露未确认'],
+    [{ status: 'ready', blockers: [{ kind: 'disclosure', message: '专题披露未确认' }], revision: 2, deliveryMode: 'approve_publish' }, '专题披露未确认'],
     [{ status: 'expired', blockers: [] }, '校验预览已过期（超过有效期），请重新校验后再批准', '重新校验'],
     [{ status: 'error', blockers: [], errorMessage: '网络异常', requestId: 'req-42' }, '网络异常', '重试校验'],
   ])('校验未通过或存在阻塞项时禁止确认并提示原因 %s', (preview, message, retry) => {
@@ -208,28 +218,38 @@ describe('InlineFinalCheck', () => {
     }
   });
 
-  it('预览绑定旧修订或旧交付方式时阻止批准并提示重新校验', () => {
-    const { props, update } = setup({
-      preview: { status: 'ready', blockers: [], revision: 1, deliveryMode: 'approve_publish' },
-    });
+  it('R2-B1：未绑定 revision 或 deliveryMode 的 ready 预览、以及切版/切换模式后的旧预览必须阻止批准', () => {
+    const { props, update } = setup({ preview: { status: 'ready', blockers: [] } });
     expect(confirmBtn()).toBeDisabled();
+    triggerShortcut();
+    expect(props.onConfirm).not.toHaveBeenCalled();
     expect(screen.getByText(/校验结果与当前修订或交付方式不匹配/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '重新校验' }));
     expect(props.onRetryPreview).toHaveBeenCalledTimes(1);
 
-    update({ preview: { status: 'ready', blockers: [], revision: 2, deliveryMode: 'approve_commit' } });
+    update({ preview: { status: 'ready', blockers: [], revision: 2 } });
     expect(confirmBtn()).toBeDisabled();
 
-    update({ preview: { status: 'ready', blockers: [], revision: 2, deliveryMode: 'approve_publish' } });
+    update({ preview: { status: 'ready', blockers: [], deliveryMode: 'approve_publish' } });
+    expect(confirmBtn()).toBeDisabled();
+
+    update({ preview: readyPreview(1, 'approve_publish') });
+    expect(confirmBtn()).toBeDisabled();
+
+    update({ preview: readyPreview(2, 'approve_commit') });
+    expect(confirmBtn()).toBeDisabled();
+
+    update({ preview: readyPreview(2, 'approve_publish') });
     expect(confirmBtn()).toBeEnabled();
   });
 
-  it('B1/N1：普通修订误传 evidenceOnly=true 必须拒绝跳过文件核对；真实仅证据修订仅允许 approve_publish', () => {
-    // Normal proposal with mismatched evidenceOnly=true -> MUST NOT skip files or allow confirm
+  it('B1/N1：普通修订误传 evidenceOnly=true 拒绝跳过核对；真实仅证据修订仅允许 approve_publish 并支持原位切回', () => {
+    const onChangeMode = vi.fn();
     const { props, update } = setup({
       detail: makeDetail({ impact_summary: {}, commit_status: null }),
       evidenceOnly: true,
       checkedFileKeys: new Set(),
+      onChangeMode,
     });
     expect(screen.getByText(/修订类型与仅证据标记不一致/)).toBeVisible();
     expect(screen.getAllByRole('checkbox')).toHaveLength(3);
@@ -237,7 +257,6 @@ describe('InlineFinalCheck', () => {
     triggerShortcut();
     expect(props.onConfirm).not.toHaveBeenCalled();
 
-    // Genuine evidence-only proposal
     const evidenceDetail = makeDetail({ impact_summary: { evidence_only: true }, commit_status: 'evidence_only' });
     update({
       detail: evidenceDetail,
@@ -248,11 +267,14 @@ describe('InlineFinalCheck', () => {
         { mode: 'approve_handoff', label: '批准并移交' },
       ],
       selectedMode: 'approve_handoff',
+      onChangeMode,
     });
     expect(screen.queryByRole('checkbox')).toBeNull();
-    expect(screen.queryByRole('combobox')).toBeNull();
     expect(screen.getByText(/仅证据修订只支持「批准并发布」/)).toBeVisible();
     expect(confirmBtn()).toBeDisabled();
+    // Can recover in-place by selecting approve_publish
+    fireEvent.change(screen.getByRole('combobox', { name: '切换交付方式' }), { target: { value: 'approve_publish' } });
+    expect(onChangeMode).toHaveBeenCalledWith('approve_publish');
 
     update({
       detail: evidenceDetail,
@@ -263,6 +285,7 @@ describe('InlineFinalCheck', () => {
         { mode: 'approve_handoff', label: '批准并移交' },
       ],
       selectedMode: 'approve_publish',
+      preview: readyPreview(2, 'approve_publish'),
     });
     expect(confirmBtn()).toBeEnabled();
     fireEvent.click(confirmBtn());
@@ -279,25 +302,26 @@ describe('InlineFinalCheck', () => {
     expect(screen.queryByText('加入批量审校')).toBeNull();
     fireEvent.change(screen.getByRole('combobox', { name: '切换交付方式' }), { target: { value: 'approve_handoff' } });
     expect(props.onChangeMode).toHaveBeenCalledWith('approve_handoff');
-    update({ selectedMode: 'approve_handoff' });
+    update({ selectedMode: 'approve_handoff', preview: readyPreview(2, 'approve_handoff') });
     expect(confirmBtn()).toHaveAccessibleName('确认批准并移交');
-    update({ allowedModes: allowedModes.slice(1) });
-    expect(screen.queryByRole('combobox')).toBeNull();
+    update({ allowedModes: allowedModes.slice(1), selectedMode: 'approve_publish' });
     expect(confirmBtn()).toBeDisabled();
     fireEvent.click(screen.getByText('返回继续修改'));
     expect(props.onCancel).toHaveBeenCalledOnce();
   });
 
-  it('同路径同指纹进入下一修订时重新展示完整正文', () => {
+  it('同路径同指纹进入下一修订时重新展示完整正文并禁用旧预览批准', () => {
     const { update } = setup();
     fireEvent.click(screen.getAllByText('变更差异')[0]);
     update({ detail: makeDetail({ current_revision: 3 }) });
     expect(screen.getAllByText('完整正文')[0]).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText(baseFiles[0].yaml_content)).toBeVisible();
+    expect(confirmBtn()).toBeDisabled();
   });
 
-  it('B2：Ctrl+Enter 在区域外、输入控件、repeat/composing、隐藏祖先及模态弹窗遮挡时绝不触发批准', () => {
-    const onConfirm = vi.fn();
+  it('多面板、disabled、submitting 以及区域外/输入控件/隐藏/弹窗遮挡下 Ctrl+Enter 均不误触发', () => {
+    const onConfirmA = vi.fn();
+    const onConfirmB = vi.fn();
     const { rerender } = render(
       <div>
         <button type="button" data-testid="outside-btn">页面其他按钮</button>
@@ -307,53 +331,107 @@ describe('InlineFinalCheck', () => {
             primaryMode="approve_publish"
             primaryLabel="批准并发布"
             selectedMode="approve_publish"
-            preview={{ status: 'ready', blockers: [] }}
+            preview={readyPreview()}
             checkedFileKeys={new Set(keys)}
             onToggleFile={vi.fn()}
-            onConfirm={onConfirm}
+            onConfirm={onConfirmA}
             onCancel={vi.fn()}
             onRetryPreview={vi.fn()}
           />
-          <textarea data-testid="inside-ta" />
-          <div contentEditable suppressContentEditableWarning data-testid="inside-ce" />
+          <InlineFinalCheck
+            detail={detail}
+            primaryMode="approve_publish"
+            primaryLabel="批准并发布"
+            selectedMode="approve_publish"
+            preview={readyPreview()}
+            checkedFileKeys={new Set(keys)}
+            onToggleFile={vi.fn()}
+            onConfirm={onConfirmB}
+            onCancel={vi.fn()}
+            onRetryPreview={vi.fn()}
+          />
         </div>
       </div>,
     );
 
-    const panel = screen.getByTestId('inline-final-check');
+    const panels = screen.getAllByTestId('inline-final-check');
     const outsideBtn = screen.getByTestId('outside-btn');
     outsideBtn.focus();
     fireEvent.keyDown(outsideBtn, { key: 'Enter', ctrlKey: true });
     fireEvent.keyDown(document, { key: 'Enter', ctrlKey: true });
-    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onConfirmA).not.toHaveBeenCalled();
+    expect(onConfirmB).not.toHaveBeenCalled();
 
-    // Focus inside panel on input/checkbox/repeat/composing/keyCode 229
+    // Trigger inside panel B ONLY calls B
+    fireEvent.keyDown(panels[1], { key: 'Enter', ctrlKey: true });
+    expect(onConfirmA).not.toHaveBeenCalled();
+    expect(onConfirmB).toHaveBeenCalledOnce();
+
+    // Test repeat, composing, keyCode 229, checkbox, hidden/display/inert/aria-hidden, alertdialog, disabled, submitting
+    const onConfirm = vi.fn();
+    rerender(
+      <div data-testid="host">
+        <InlineFinalCheck
+          detail={detail}
+          primaryMode="approve_publish"
+          primaryLabel="批准并发布"
+          selectedMode="approve_publish"
+          preview={readyPreview()}
+          checkedFileKeys={new Set(keys)}
+          onToggleFile={vi.fn()}
+          onConfirm={onConfirm}
+          onCancel={vi.fn()}
+          onRetryPreview={vi.fn()}
+          allowedModes={[
+            { mode: 'approve_publish', label: '批准并发布' },
+            { mode: 'approve_commit', label: '批准并提交' },
+          ]}
+          onChangeMode={vi.fn()}
+        />
+      </div>,
+    );
+
+    const panel = screen.getByTestId('inline-final-check');
     fireEvent.keyDown(screen.getAllByRole('checkbox')[0], { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(screen.getByRole('combobox', { name: '切换交付方式' }), { key: 'Enter', ctrlKey: true });
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true, repeat: true });
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true, isComposing: true });
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true, keyCode: 229 });
-    expect(onConfirm).not.toHaveBeenCalled();
 
-    // Hidden ancestor via hidden attribute / display:none / inert / aria-hidden
     const host = screen.getByTestId('host');
     host.hidden = true;
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true });
     host.hidden = false;
-
     host.style.display = 'none';
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true });
     host.style.display = '';
-
     host.setAttribute('inert', '');
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true });
     host.removeAttribute('inert');
-
     host.setAttribute('aria-hidden', 'true');
     fireEvent.keyDown(panel, { key: 'Enter', ctrlKey: true });
     host.removeAttribute('aria-hidden');
     expect(onConfirm).not.toHaveBeenCalled();
 
-    // Occluded by visible alertdialog
+    // Disabled / submitting / alertdialog occlusion
+    for (const extra of [{ disabled: true }, { submitting: true }]) {
+      rerender(
+        <InlineFinalCheck
+          detail={detail}
+          primaryMode="approve_publish"
+          primaryLabel="批准并发布"
+          selectedMode="approve_publish"
+          preview={readyPreview()}
+          checkedFileKeys={new Set(keys)}
+          onToggleFile={vi.fn()}
+          onConfirm={onConfirm}
+          onCancel={vi.fn()}
+          onRetryPreview={vi.fn()}
+          {...extra}
+        />,
+      );
+      fireEvent.keyDown(screen.getByTestId('inline-final-check'), { key: 'Enter', ctrlKey: true });
+    }
     rerender(
       <div>
         <div role="alertdialog">其他确认弹窗</div>
@@ -362,7 +440,7 @@ describe('InlineFinalCheck', () => {
           primaryMode="approve_publish"
           primaryLabel="批准并发布"
           selectedMode="approve_publish"
-          preview={{ status: 'ready', blockers: [] }}
+          preview={readyPreview()}
           checkedFileKeys={new Set(keys)}
           onToggleFile={vi.fn()}
           onConfirm={onConfirm}
@@ -373,23 +451,5 @@ describe('InlineFinalCheck', () => {
     );
     fireEvent.keyDown(screen.getByTestId('inline-final-check'), { key: 'Enter', ctrlKey: true });
     expect(onConfirm).not.toHaveBeenCalled();
-
-    // Clean visible panel with focus inside -> succeeds once!
-    rerender(
-      <InlineFinalCheck
-        detail={detail}
-        primaryMode="approve_publish"
-        primaryLabel="批准并发布"
-        selectedMode="approve_publish"
-        preview={{ status: 'ready', blockers: [] }}
-        checkedFileKeys={new Set(keys)}
-        onToggleFile={vi.fn()}
-        onConfirm={onConfirm}
-        onCancel={vi.fn()}
-        onRetryPreview={vi.fn()}
-      />,
-    );
-    fireEvent.keyDown(screen.getByTestId('inline-final-check'), { key: 'Enter', ctrlKey: true });
-    expect(onConfirm).toHaveBeenCalledOnce();
   });
 });
