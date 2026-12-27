@@ -1,6 +1,11 @@
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
+import { Toolbar } from './ui/Toolbar';
+import { StatusBadge } from './ui/StatusBadge';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
+
   ArrowRight,
   Code2,
   ExternalLink,
@@ -23,16 +28,12 @@ export function ZoneBDiagnostics({ items, lineage }: {
 }) {
   if (!items?.length) return null;
   return (
-    <div data-testid={lineage ? 'zone-b-lineage-diagnostics' : 'zone-b-diagnostics'}
-      className="space-y-1.5 rounded-[10px] bg-[var(--warm)] p-3.5 text-[12.5px]">
-      <div className="flex items-center gap-1.5 font-semibold text-[var(--warning)]">
-        <AlertTriangle className="h-4 w-4 shrink-0" />
-        <span>{lineage ? '血缘与静态解析诊断' : '解析与序号诊断'} ({items.length})</span>
-      </div>
-      <ul className="space-y-1 font-mono text-[11.5px] text-[var(--sub)]">
+    <Notice tone="warning" data-testid={lineage ? 'zone-b-lineage-diagnostics' : 'zone-b-diagnostics'}
+      title={`${lineage ? '血缘与静态解析诊断' : '解析与序号诊断'} (${items.length})`}>
+      <ul className="space-y-1 font-mono text-[12px] text-[var(--sub)]">
         {items.map((diag, idx) => <li key={idx}>[{String(diag.code)}] {String(diag.message)}</li>)}
       </ul>
-    </div>
+    </Notice>
   );
 }
 
@@ -134,14 +135,19 @@ export function ZoneBLineagePanel({
 
   return (
     <div data-testid="zone-b-lineage-tab" className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2 rounded-[10px] bg-[var(--tint2)] p-3 text-[12.5px]">
+      <Toolbar className="rounded-xl bg-[var(--tint2)] p-3 text-[13px]" actions={
+        <Button data-testid="btn-refresh-lineage" size="sm" leadingIcon={<RefreshCw size={16} aria-hidden />}
+          onClick={() => void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId)}>
+          刷新血缘
+        </Button>
+      }>
         <label className="inline-flex min-w-0 max-w-full items-center gap-1.5">
-          <span className="shrink-0 text-[var(--sub)]">粒度</span>
+          <span className="shrink-0 text-[var(--sub)]">追溯范围</span>
           <select
             data-testid="select-lineage-column"
             value={selectedColumn ?? ''}
             onChange={(e) => onSelectColumn(e.target.value || null)}
-            className="min-w-0 max-w-[260px] rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 font-mono text-[12px]"
+            className="min-w-0 max-w-[260px] wb-field min-h-9 w-auto font-mono text-[12px]"
           >
             <option value="">全表级 ({tableFqn})</option>
             {columns.map((c) => (
@@ -160,7 +166,7 @@ export function ZoneBLineagePanel({
             onChange={(e) =>
               onControls({ ...controls, direction: e.target.value as LineageControls['direction'] })
             }
-            className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px]"
+            className="wb-field min-h-9 w-auto text-[12px]"
           >
             <option value="upstream">仅上游</option>
             <option value="downstream">仅下游</option>
@@ -174,7 +180,7 @@ export function ZoneBLineagePanel({
             data-testid="select-lineage-hops"
             value={String(hops)}
             onChange={(e) => onControls({ ...controls, hops: Number(e.target.value) })}
-            className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 font-mono text-[12px]"
+            className="wb-field min-h-9 w-auto font-mono text-[12px]"
           >
             {[1, 2, 3, 4, 5].map((h) => (
               <option key={h} value={String(h)}>
@@ -183,22 +189,10 @@ export function ZoneBLineagePanel({
             ))}
           </select>
         </label>
-
-        <button
-          type="button"
-          data-testid="btn-refresh-lineage"
-          onClick={() =>
-            void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId)
-          }
-          className="wb-btn wb-btn-border ml-auto !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          <span>刷新血缘</span>
-        </button>
-      </div>
+      </Toolbar>
 
       {loading ? (
-        <div className="rounded-[10px] bg-[var(--tint2)] p-4 text-[13px] text-[var(--muted)]">
+        <div className="rounded-xl bg-[var(--tint2)] p-4 text-[13px] text-[var(--muted)]">
           正在加载字段/表级血缘与脱敏加工 SQL…
         </div>
       ) : error ? (
@@ -215,52 +209,34 @@ export function ZoneBLineagePanel({
         />
       ) : !graph ? null : (
         <div className="space-y-4">
-          <div
-            data-testid="zone-b-lineage-disclaimer"
-            className="rounded-[10px] bg-[var(--tint2)] px-4 py-3 text-[12.5px] leading-relaxed"
-          >
+          <Notice data-testid="zone-b-lineage-disclaimer">
             <p className="font-medium text-[var(--ink)]">
               加工血缘只说明数据来源。表关联证明需另行核验关联键、唯一性和有效期。
             </p>
             <p className="mt-0.5 text-[var(--sub)]">{graph.join_proof_disclaimer}</p>
-          </div>
+          </Notice>
 
           {!graph.lineage_collected && (
-            <div
-              data-testid="zone-b-lineage-disabled-banner"
-              className="rounded-[10px] bg-[var(--warm)] px-4 py-3 text-[12.5px] text-[var(--warning)]"
-            >
+            <Notice tone="warning" data-testid="zone-b-lineage-disabled-banner">
               该批次拉取已关闭血缘采集（include_lineage=false），未收集 B2/B3 任务加工依赖。
-            </div>
+            </Notice>
           )}
 
           {graph.has_cycle && (
-            <div
-              data-testid="zone-b-lineage-cycle-banner"
-              className="rounded-[10px] bg-[var(--warm)] px-4 py-3 text-[12.5px] text-[var(--warning)]"
-            >
-              <div className="flex items-center gap-1.5 font-semibold">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>检测到循环依赖 ({(graph.cycles ?? []).length} 组)</span>
-              </div>
-              <div className="mt-1 space-y-1 font-mono text-[11.5px] text-[var(--sub)]">
+            <Notice tone="warning" data-testid="zone-b-lineage-cycle-banner"
+              title={`检测到循环依赖 (${graph.cycles?.length ?? 0} 组)`}>
+              <div className="mt-1 space-y-1 font-mono text-[12px] text-[var(--sub)]">
                 {(graph.cycles ?? []).map((cyc, idx) => (
                   <div key={idx}>{cyc.join(' → ')}</div>
                 ))}
               </div>
-            </div>
+            </Notice>
           )}
 
-          <div
-            data-testid="zone-b-lineage-nodes"
-            className="space-y-2 rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] p-3.5"
-          >
-            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]">
-              <GitBranch className="h-4 w-4 text-[var(--accent)]" />
-              <span>上下游节点 ({(graph.nodes ?? []).length})</span>
-            </div>
+          <Panel data-testid="zone-b-lineage-nodes"
+            title={<span className="inline-flex items-center gap-2"><GitBranch size={16} aria-hidden />上下游节点 ({graph.nodes?.length ?? 0})</span>}>
 
-            <div className="divide-y divide-[var(--line)] text-[12.5px]">
+            <div className="divide-y divide-[var(--line)] text-[13px]">
               {(graph.nodes ?? []).map((node, idx) => {
                 const isSelf = node.table_fqn === tableFqn;
                 const expectedId = node.column_name ? `${node.table_fqn}::${node.column_name}` : node.table_fqn;
@@ -277,17 +253,17 @@ export function ZoneBLineagePanel({
                         <span className="font-mono font-medium text-[var(--ink)]">
                           {node.display_name}
                         </span>
-                        <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--sub)]">
+                        <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--sub)]">
                           hop={node.hop_distance}
                         </span>
-                        <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--sub)]">
+                        <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--sub)]">
                           {node.query_policy}
                         </span>
                       </div>
                       {node.jump_warning && (
                         <div
                           data-testid={`lineage-ref-warning-${idx}`}
-                          className="flex items-center gap-1 text-[11.5px] text-[var(--warning)]"
+                          className="flex items-center gap-1 text-[12px] text-[var(--warning)]"
                         >
                           <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
                           <span>{node.jump_warning}</span>
@@ -296,21 +272,20 @@ export function ZoneBLineagePanel({
                     </div>
 
                     {resolved && node.table_fqn && !isSelf ? (
-                      <button
-                        type="button"
+                      <Button
                         data-testid={`btn-lineage-jump-${node.table_fqn}`}
                         aria-label={`跳转到 ${node.table_fqn}`}
                         data-lineage-node={node.node_id}
                         onClick={() => onJumpToTable(node.table_fqn!, node.column_name ?? null, node.node_id)}
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-[7px] bg-[var(--tint)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent)] hover:opacity-90"
+                        variant="ghost" size="sm" className="text-[var(--accent)]"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                         <span>跳转到三段表</span>
-                      </button>
+                      </Button>
                     ) : isSelf ? (
-                      <span className="text-[11.5px] text-[var(--muted)]">当前表</span>
+                      <span className="text-[12px] text-[var(--muted)]">当前表</span>
                     ) : (
-                      <span className="text-[11.5px] font-medium text-[var(--warning)]">
+                      <span className="text-[12px] font-medium text-[var(--warning)]">
                         保留原引用 · 禁止跳转
                       </span>
                     )}
@@ -318,17 +293,12 @@ export function ZoneBLineagePanel({
                 );
               })}
             </div>
-          </div>
+          </Panel>
 
-          <div
-            data-testid="zone-b-lineage-edges"
-            className="space-y-2 rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] p-3.5"
-          >
-            <div className="text-[13px] font-semibold text-[var(--ink)]">
-              依赖边明细 ({(graph.edges ?? []).length})
-            </div>
+          <Panel data-testid="zone-b-lineage-edges"
+            title={<>依赖边明细 ({graph.edges?.length ?? 0})</>}>
             {(graph.edges ?? []).length === 0 ? (
-              <div className="text-[12.5px] text-[var(--muted)]">当前条件下无匹配血缘边。</div>
+              <div className="text-[13px] text-[var(--muted)]">当前条件下无匹配血缘边。</div>
             ) : (
               <div className="divide-y divide-[var(--line)] text-[12px]">
                 {(graph.edges ?? []).map((edge) => (
@@ -346,22 +316,22 @@ export function ZoneBLineagePanel({
                         {edge.target_table_fqn || edge.target_raw_ref}
                         {edge.target_column ? `.${edge.target_column}` : ''}
                       </span>
-                      <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 text-[10.5px] text-[var(--sub)]">
+                      <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 text-[12px] text-[var(--sub)]">
                         {edge.evidence_source}
                       </span>
                       {edge.is_cycle_edge && (
-                        <span className="rounded bg-[var(--warm)] px-1.5 py-0.5 text-[10.5px] text-[var(--warning)]">
+                        <span className="text-[var(--warning)]">
                           CYCLE
                         </span>
                       )}
                     </div>
                     {edge.expression_redacted && (
-                      <div className="mt-1 text-[11.5px] text-[var(--muted)]">
+                      <div className="mt-1 text-[12px] text-[var(--muted)]">
                         expr: {edge.expression_redacted}
                       </div>
                     )}
                     {edge.resolution_warning && (
-                      <div className="mt-1 text-[11.5px] text-[var(--warning)]">
+                      <div className="mt-1 text-[12px] text-[var(--warning)]">
                         {edge.resolution_warning}
                       </div>
                     )}
@@ -369,17 +339,12 @@ export function ZoneBLineagePanel({
                 ))}
               </div>
             )}
-          </div>
+          </Panel>
 
-          <div
-            data-testid="zone-b-lineage-tasks"
-            className="space-y-2 rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] p-3.5"
-          >
-            <div className="text-[13px] font-semibold text-[var(--ink)]">
-              关联离线任务 ({(graph.tasks ?? []).length})
-            </div>
+          <Panel data-testid="zone-b-lineage-tasks"
+            title={<>关联离线任务 ({graph.tasks?.length ?? 0})</>}>
             {(graph.tasks ?? []).length === 0 ? (
-              <div className="text-[12.5px] text-[var(--muted)]">暂无关联离线任务。</div>
+              <div className="text-[13px] text-[var(--muted)]">暂无关联离线任务。</div>
             ) : (
               <div className="divide-y divide-[var(--line)] text-[12px] font-mono">
                 {(graph.tasks ?? []).map((task) => (
@@ -393,18 +358,10 @@ export function ZoneBLineagePanel({
                       <span className="text-[var(--sub)]">{task.source_system}:{task.source_project_name || '—'}</span>
                       <span className="text-[var(--muted)]">#{task.task_id} v{task.version_id}</span>
                       <span className="text-[var(--muted)]">{task.task_type} · {task.dialect}</span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[11px] ${
-                          task.parse_status === 'parsed'
-                            ? 'bg-[var(--tint)] text-[var(--accent)]'
-                            : 'bg-[var(--warm)] text-[var(--warning)]'
-                        }`}
-                      >
-                        {task.parse_status}
-                      </span>
+                      <StatusBadge tone={task.parse_status === 'parsed' ? 'green' : 'amber'}>{task.parse_status}</StatusBadge>
                     </div>
                     {(task.unresolved_variables ?? []).length > 0 && (
-                      <div className="mt-1 text-[11.5px] text-[var(--warning)]">
+                      <div className="mt-1 text-[12px] text-[var(--warning)]">
                         未解变量（严禁执行）: {(task.unresolved_variables ?? []).join(', ')}
                       </div>
                     )}
@@ -412,19 +369,13 @@ export function ZoneBLineagePanel({
                 ))}
               </div>
             )}
-          </div>
+          </Panel>
 
-          <div
-            data-testid="zone-b-b3-sql"
-            className="space-y-2.5 rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] p-3.5"
-          >
-            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]">
-              <Code2 className="h-4 w-4 text-[var(--accent)]" />
-              <span>脱敏加工 SQL ({(graph.b3_statements ?? []).length})</span>
-            </div>
+          <Panel data-testid="zone-b-b3-sql"
+            title={<span className="inline-flex items-center gap-2"><Code2 size={16} aria-hidden />脱敏加工 SQL ({graph.b3_statements?.length ?? 0})</span>}>
 
             {(graph.b3_statements ?? []).length === 0 ? (
-              <div className="text-[12.5px] text-[var(--muted)]">
+              <div className="text-[13px] text-[var(--muted)]">
                 当前表/字段无抽取到的 B3 SQL 语句（例如 merge_onself 或未采集血缘）。
               </div>
             ) : (
@@ -432,26 +383,18 @@ export function ZoneBLineagePanel({
                 {(graph.b3_statements ?? []).map((stmt, idx) => (
                   <div
                     key={`${stmt.task_identity_key}::${stmt.statement_index}::${idx}`}
-                    className="overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--rail)]"
+                    className="overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--rail)]"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-3 py-1.5 font-mono text-[11px] text-[var(--sub)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-3 py-1.5 font-mono text-[12px] text-[var(--sub)]">
                       <span>
                         {stmt.source_system}:{stmt.source_project_name || '—'} · task={stmt.task_id}{' '}
                         v{stmt.version_id} ({stmt.task_name}) · {stmt.extractor} · L{stmt.start_line}
                         -L{stmt.end_line}
                       </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 ${
-                          stmt.parse_status === 'parsed'
-                            ? 'bg-[var(--tint)] text-[var(--accent)]'
-                            : 'bg-[var(--warm)] text-[var(--warning)]'
-                        }`}
-                      >
-                        {stmt.dialect} · {stmt.parse_status}
-                      </span>
+                      <StatusBadge tone={stmt.parse_status === 'parsed' ? 'green' : 'amber'}>{stmt.dialect} · {stmt.parse_status}</StatusBadge>
                     </div>
                     {stmt.parse_status === 'unknown' && (
-                      <div className="border-b border-[var(--line)] bg-[var(--warm)] px-3 py-1.5 text-[11.5px] text-[var(--warning)]">
+                      <div className="border-b border-[var(--line)] bg-[var(--warm)] px-3 py-1.5 text-[12px] text-[var(--warning)]">
                         静态解析失败，已标为 unknown（不可用于同义字段判定或在线 JOIN 证明）。
                       </div>
                     )}
@@ -462,7 +405,7 @@ export function ZoneBLineagePanel({
                 ))}
               </div>
             )}
-          </div>
+          </Panel>
 
           <ZoneBDiagnostics items={graph.diagnostics} lineage />
         </div>

@@ -1,3 +1,10 @@
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { Notice } from './ui/Notice';
+import { Toolbar } from './ui/Toolbar';
+import { PageControls } from './ui/PageControls';
+import { StatusBadge } from './ui/StatusBadge';
+import { EmptyState } from './ui/EmptyState';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
@@ -24,9 +31,7 @@ export const grainErrorReasons: Record<string, string> = {
   GRAIN_REVOKE_INVALID: '请核对声明和撤销理由',
   GRAIN_DECLARATION_INVALID: '原已确认声明已损坏，请先人工撤销后再重新确认',
 };
-const field = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-[13px]';
-const secondary = 'wb-btn wb-btn-border';
-const primary = 'wb-btn wb-btn-primary';
+const field = 'wb-field min-h-9 w-auto min-w-0 max-w-full';
 const initial: GrainQuery = { page: 1, page_size: 50 };
 
 function snapshot({ table_fqn, batch_id, scope_hash, schema_core_hash }: GrainDeclarationItem) {
@@ -97,7 +102,7 @@ function CandidateGroup({ group: { columns, tables, topic }, confirm, inspect }:
               }} />
             <span>{name}</span>
           </label>
-          {inspect && <button type="button" className="text-[var(--accent)]" onClick={() => inspect(name)}>核对列</button>}
+          {inspect && <Button size="sm" variant="ghost" className="text-[var(--accent)]" onClick={() => inspect(name)}>核对列</Button>}
           </div>
         ))}
       </div>
@@ -106,8 +111,8 @@ function CandidateGroup({ group: { columns, tables, topic }, confirm, inspect }:
       {topic && <label className="flex items-center gap-2"><input type="checkbox" checked={verified}
         onChange={e => setVerified(e.target.checked)} />已核对{chosen.length ? '勾选表' : '整组'}的候选列语义一致</label>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={primary} disabled={!verified || !chosen.length || chosen.length > 200} onClick={() => send(chosen)}>确认勾选（{chosen.length}）</button>
-        <button type="button" className={secondary} disabled={!verified || tables.length > 200 || (!!topic && !!chosen.length)} onClick={() => send(tables)}>整组确认（{tables.length}）</button>
+        <Button variant="primary" disabled={!verified || !chosen.length || chosen.length > 200} onClick={() => send(chosen)}>确认勾选（{chosen.length}）</Button>
+        <Button disabled={!verified || tables.length > 200 || (!!topic && !!chosen.length)} onClick={() => send(tables)}>整组确认（{tables.length}）</Button>
       </div>
     </fieldset>
   );
@@ -135,7 +140,7 @@ export function GroupPreview({ rows, confirm, topicFor, inspect }: {
   if (!groups.size) return null;
   return (
     <div className="space-y-3 border-y border-[var(--line)] py-3">
-      <button type="button" className={secondary} aria-expanded={open} onClick={() => setOpen(!open)}>按相同候选粒度分组预览</button>
+      <Button aria-expanded={open} onClick={() => setOpen(!open)}>按相同候选粒度分组预览</Button>
       {open && <>
         <p className="text-[13px] text-[var(--muted)]">{topicFor ? '仅列出筛选范围内的待确认表。请核对列含义，每次最多确认 200 张表。' : '仅列出本页待确认表。整组确认使用组内全部表和所示候选列，不采用逐表编辑的列。'}</p>
         {Array.from(groups, ([key, group]) => <CandidateGroup key={key} group={group} confirm={confirm} inspect={inspect} />)}
@@ -183,14 +188,13 @@ function RevokeForm({
 
   if (!open) {
     return (
-      <button
+      <Button
         ref={triggerRef}
-        type="button"
-        className={`${secondary} wb-btn-danger`}
+        variant="danger"
         onClick={() => setOpen(true)}
       >
         {label}
-      </button>
+      </Button>
     );
   }
   return (
@@ -213,8 +217,8 @@ function RevokeForm({
           value={reason}
           onChange={e => onReasonChange(e.target.value)}
         />
-        <button type="button" className={`${secondary} wb-btn-danger`} disabled={!reason.trim()} onClick={() => revoke(reason.trim())}>确认撤销</button>
-        <button type="button" className={secondary} onClick={handleCancel}>取消</button>
+        <Button variant="danger" disabled={!reason.trim()} onClick={() => revoke(reason.trim())}>确认撤销</Button>
+        <Button onClick={handleCancel}>取消</Button>
       </div>
     </div>
   );
@@ -233,16 +237,16 @@ export function ColumnEditor({ row, value, availableColumns, edit, confirm }: {
     <>
       <div className="flex flex-wrap gap-2">
         {row.inferred_grain_candidates.map(candidate => (
-          <button key={JSON.stringify(candidate)} type="button" className="min-w-0 rounded-md bg-[var(--tint2)] px-2 py-1 text-left font-mono text-[13px] text-[var(--accent)]"
-            onClick={() => edit(candidate.join(', '))}>采用建议 {candidate.join(', ')}</button>
+          <Button key={JSON.stringify(candidate)} variant="ghost" size="sm" className="min-w-0 whitespace-normal bg-[var(--tint2)] text-left font-mono text-[var(--accent)]"
+            onClick={() => edit(candidate.join(', '))}>采用建议 {candidate.join(', ')}</Button>
         ))}
       </div>
       <div className="flex flex-wrap gap-2">
         <input aria-label="粒度列" className={`${field} grow font-mono`} value={value} placeholder="粒度列，多个列名用英文逗号分隔"
           aria-invalid={!!value && !check.ok} onChange={e => edit(e.target.value)} />
-        <button type="button" className={primary} disabled={!check.ok} onClick={() => confirm(columns)}>
+        <Button variant="primary" disabled={!check.ok} onClick={() => confirm(columns)}>
           {row.state === 'INVALID' ? '重新确认' : '确认粒度'}
-        </button>
+        </Button>
       </div>
       {value && !check.ok && <p className="text-[13px] text-[var(--danger)]">{check.error}</p>}
     </>
@@ -469,23 +473,21 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
   if (archivedLock) {
     return (
       <div className="min-w-0 space-y-3 text-[14px] text-[var(--ink)] [overflow-wrap:anywhere]">
-        <p className="text-[var(--warning)]">
+        <Notice tone="warning">
           项目已归档，当前仅支持在数仓目录只读查看快照，不可读取或修改人工粒度声明。
-        </p>
-        {error && (
-          <div role="alert" className="text-[var(--danger)]">
-            <p>{error}</p>
-          </div>
-        )}
+        </Notice>
+        {error && <Notice tone="danger">{error}</Notice>}
       </div>
     );
   }
 
   return (
     <fieldset disabled={writing} className="min-w-0 space-y-4 text-[14px] text-[var(--ink)] [overflow-wrap:anywhere]">
-      {denied ? null : single ? <button type="button" className={secondary} onClick={() => reload(initial, true)}>查看全部表</button> : (
-        <div className="flex flex-wrap items-center gap-2">
-          <input className={field} aria-label="库名" placeholder="库名（精确匹配）" value={query.database ?? ''}
+      {denied ? null : single ? <Button onClick={() => reload(initial, true)}>查看全部表</Button> : (
+        <Toolbar className="rounded-xl bg-[var(--tint2)] p-3" actions={
+          <Button onClick={() => reload(initial, true)}>清除筛选</Button>
+        }>
+          <input className={field} aria-label="库名" placeholder="库名(精确匹配)" value={query.database ?? ''}
             onChange={e => filter({ database: e.target.value })} />
           <input className={field} aria-label="表名" placeholder="搜索表名" value={query.table_name ?? ''}
             onChange={e => filter({ table_name: e.target.value })} />
@@ -498,37 +500,39 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
             onChange={e => filter({ page_size: Number(e.target.value) })}>
             {[50, 100, 200].map(n => <option key={n} value={n}>每页 {n} 表</option>)}
           </select>
-          <button type="button" className={secondary} onClick={() => reload(initial, true)}>清除筛选</button>
-        </div>
+        </Toolbar>
       )}
-      {error && <div role="alert" className="space-y-2 text-[var(--danger)]">
-        <p>{error}</p><button type="button" className={secondary} onClick={() => reload()}>重试加载</button>
-      </div>}
+      {error && <Notice tone="danger" action={<Button onClick={() => reload()}>重试加载</Button>}>{error}</Notice>}
       {receipt && (receipt.failures.length ? (
-        <div role="alert" className="space-y-2 rounded-lg bg-[var(--rose)] p-3 text-[var(--danger)]">
+        <Notice tone="danger" action={<Button onClick={() => reload()}>刷新列表</Button>}>
           <p>提交 {receipt.count} 表，{receipt.failures.length} 项失败或结果未知 · request_id {receipt.id ?? '未知'}</p>
           <ul>{receipt.failures.map(({ table_fqn, error_code }, index) => (
             <li key={index}><code>{table_fqn}</code> · {error_code ? `${error_code} ${grainErrorReasons[error_code] ?? ''}` : '未收到有效回执'}</li>
           ))}</ul>
-          <button type="button" className={secondary} onClick={() => reload()}>刷新列表</button>
-        </div>
-      ) : <p role="status">已成功处理 {receipt.count} 表 · request_id {receipt.id ?? '未知'}</p>)}
+        </Notice>
+      ) : <Notice tone="success">已成功处理 {receipt.count} 表 · request_id {receipt.id ?? '未知'}</Notice>)}
       {writing && <p role="status">正在提交粒度声明…</p>}
       {!page && !error && <p role="status">正在读取粒度声明…</p>}
-      {page && !rows.length && <p>暂无匹配表，请清除筛选或核对已交付的数仓批次。</p>}
-      {page && !single && <div className="flex flex-wrap items-center gap-3 text-[13px] text-[var(--sub)]">
-        <span>共 {page.total} 表 · 第 {page.page} / {Math.max(1, page.total_pages)} 页</span>
-        <button type="button" className={secondary} disabled={page.page <= 1} onClick={() => reload({ ...query, page: page.page - 1 }, true)}>上一页</button>
-        <button type="button" className={secondary} disabled={page.page >= page.total_pages} onClick={() => reload({ ...query, page: page.page + 1 }, true)}>下一页</button>
-      </div>}
-      {rows.some(editable) && <p className="text-[13px] text-[var(--warning)]">候选列仅作静态推断建议，未确认不生效，且不能替代 JOIN 唯一性证明。</p>}
+      {page && !rows.length && <EmptyState title="暂无匹配表，请清除筛选或核对已交付的数仓批次。" />}
+      {page && !single && <Toolbar actions={
+        <PageControls prefix="zone-b-grain" page={page.page} totalPages={page.total_pages} busy={writing}
+          setPage={update => reload({ ...query, page: update(page.page) }, true)} />
+      }>
+        <StatusBadge tone="neutral">共 {page.total} 表</StatusBadge>
+      </Toolbar>}
+      {rows.some(editable) && <Notice tone="warning">候选列仅作静态推断建议，未确认不生效，且不能替代 JOIN 唯一性证明。</Notice>}
       {active && !single && rows.length > 0 && <GroupPreview rows={rows} confirm={items => void submit('confirm', items)} />}
-      <div className="divide-y divide-[var(--line)]">
+      <div className="space-y-3">
         {rows.map(row => {
           const rKey = revokeDraftKey(row);
           return (
-            <article key={row.table_fqn} aria-label={row.table_fqn} className="space-y-2 py-3">
-              <h3 className="font-mono font-semibold">{row.table_fqn}</h3>
+            <Panel key={row.table_fqn} role="article" aria-label={row.table_fqn} className="space-y-2 text-[13px]"
+              title={<code>{row.table_fqn}</code>}
+              badge={row.raw_grain_candidates.length ? <StatusBadge tone="neutral">B1 只读</StatusBadge> : (
+                <StatusBadge tone={row.state === 'CONFIRMED' ? 'green' : row.state === 'INVALID' ? 'danger' : 'amber'}>
+                  {states[row.state]}
+                </StatusBadge>
+              )}>
               {row.raw_grain_candidates.length ? (
                 <p><span>B1 原生粒度（只读不可覆盖）</span> · <code>{row.raw_grain_candidates.join(', ')}</code></p>
               ) : row.state === 'CONFIRMED' ? (
@@ -551,11 +555,9 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
                 </>
               ) : (
                 <>
-                  <p>
-                    {row.state === 'INVALID'
-                      ? `声明已损坏，SQL 资格已关闭${row.declaration_id ? ` · 声明 ID ${row.declaration_id}` : ''}`
-                      : states[row.state]}
-                  </p>
+                  {row.state === 'INVALID' && (
+                    <p>声明已损坏，SQL 资格已关闭{row.declaration_id ? ` · 声明 ID ${row.declaration_id}` : ''}</p>
+                  )}
                   {active && row.state === 'INVALID' && row.declaration_id && (
                     revokedIds[row.declaration_id] ? (
                       <p className="text-[13px] text-[var(--accent)]">
@@ -595,7 +597,7 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
                   )}
                 </>
               )}
-            </article>
+            </Panel>
           );
         })}
       </div>
