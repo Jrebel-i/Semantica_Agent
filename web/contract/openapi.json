@@ -10804,6 +10804,11 @@
       "CreateServiceAccountInput": {
         "description": "Payload for POST /api/v1/me/service-accounts.",
         "properties": {
+          "allow_knowledge_contributions": {
+            "default": false,
+            "title": "Allow Knowledge Contributions",
+            "type": "boolean"
+          },
           "expires_days": {
             "default": 90,
             "maximum": 365.0,
@@ -19981,6 +19986,11 @@
       "PolicyData": {
         "additionalProperties": false,
         "properties": {
+          "allow_mcp_knowledge_contributions": {
+            "default": false,
+            "title": "Allow Mcp Knowledge Contributions",
+            "type": "boolean"
+          },
           "approval_mode": {
             "default": "manual_all",
             "enum": [
@@ -20062,6 +20072,11 @@
       "PolicyInput": {
         "additionalProperties": false,
         "properties": {
+          "allow_mcp_knowledge_contributions": {
+            "default": false,
+            "title": "Allow Mcp Knowledge Contributions",
+            "type": "boolean"
+          },
           "approval_mode": {
             "default": "manual_all",
             "enum": [
@@ -23986,6 +24001,10 @@
       "ServiceAccountItem": {
         "description": "Non-secret persisted view of an issued MCP Service Account.",
         "properties": {
+          "allow_knowledge_contributions": {
+            "title": "Allow Knowledge Contributions",
+            "type": "boolean"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "string"
@@ -24092,6 +24111,7 @@
           "name_suffix",
           "scope",
           "scope_label",
+          "allow_knowledge_contributions",
           "secret_prefix",
           "status",
           "expires_at_utc",
@@ -27362,6 +27382,11 @@
       "VerifiedMcpServiceAccount": {
         "description": "Verified caller identity and effective bounded scope returned to S08 MCP handlers.",
         "properties": {
+          "allow_knowledge_contributions": {
+            "default": false,
+            "title": "Allow Knowledge Contributions",
+            "type": "boolean"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "string"
@@ -27543,6 +27568,11 @@
             "minLength": 2,
             "title": "Project Id",
             "type": "string"
+          },
+          "require_knowledge_contributions": {
+            "default": false,
+            "title": "Require Knowledge Contributions",
+            "type": "boolean"
           },
           "required_permission": {
             "anyOf": [

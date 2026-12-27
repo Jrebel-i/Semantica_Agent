@@ -4416,6 +4416,11 @@ export interface components {
          */
         CreateServiceAccountInput: {
             /**
+             * Allow Knowledge Contributions
+             * @default false
+             */
+            allow_knowledge_contributions: boolean;
+            /**
              * Expires Days
              * @default 90
              */
@@ -7488,6 +7493,11 @@ export interface components {
         /** PolicyData */
         PolicyData: {
             /**
+             * Allow Mcp Knowledge Contributions
+             * @default false
+             */
+            allow_mcp_knowledge_contributions: boolean;
+            /**
              * Approval Mode
              * @default manual_all
              * @enum {string}
@@ -7527,6 +7537,11 @@ export interface components {
         };
         /** PolicyInput */
         PolicyInput: {
+            /**
+             * Allow Mcp Knowledge Contributions
+             * @default false
+             */
+            allow_mcp_knowledge_contributions: boolean;
             /**
              * Approval Mode
              * @default manual_all
@@ -9013,6 +9028,8 @@ export interface components {
          * @description Non-secret persisted view of an issued MCP Service Account.
          */
         ServiceAccountItem: {
+            /** Allow Knowledge Contributions */
+            allow_knowledge_contributions: boolean;
             /** Client Id */
             client_id: string;
             /** Created At Utc */
@@ -10233,6 +10250,11 @@ export interface components {
          * @description Verified caller identity and effective bounded scope returned to S08 MCP handlers.
          */
         VerifiedMcpServiceAccount: {
+            /**
+             * Allow Knowledge Contributions
+             * @default false
+             */
+            allow_knowledge_contributions: boolean;
             /** Client Id */
             client_id: string;
             /** Effective Permissions */
@@ -10300,6 +10322,11 @@ export interface components {
         VerifyServiceAccountInput: {
             /** Project Id */
             project_id: string;
+            /**
+             * Require Knowledge Contributions
+             * @default false
+             */
+            require_knowledge_contributions: boolean;
             /** Required Permission */
             required_permission?: string | null;
             /** Required Scope */

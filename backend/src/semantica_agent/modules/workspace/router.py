@@ -215,6 +215,7 @@ def post_me_service_account_verify(
         bearer_token=bearer_token,
         required_scope=payload.required_scope,
         required_permission=payload.required_permission,
+        require_knowledge_contributions=payload.require_knowledge_contributions,
     )
     return reply(request, data, "verified")
 

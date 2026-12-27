@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from semantica_agent.core.envelope import project_row, strip_text
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import generate_request_id
 from semantica_agent.db.engine import (
     begin_read_snapshot,
     begin_sqlite_write,
@@ -38,6 +39,7 @@ from semantica_agent.modules.iam.usecases import (
     _as_utc,
     _format_utc,
     _parse_permissions,
+    _record_audit,
     _utc_now,
     record_actor_audit,
 )
@@ -173,6 +175,7 @@ class ServiceAccountItem(BaseModel):
     name_suffix: str
     scope: str
     scope_label: str
+    allow_knowledge_contributions: bool
     required_permissions: list[str] = Field(default_factory=list)
     secret_prefix: str
     status: ServiceAccountStatus
@@ -200,6 +203,7 @@ class CreateServiceAccountInput(BaseModel):
     name_suffix: str = Field(min_length=1, max_length=32)
     scope: str = Field(min_length=1, max_length=64)
     expires_days: int = Field(default=90, ge=1, le=365)
+    allow_knowledge_contributions: bool = Field(default=False, strict=True)
 
     _normalize = field_validator("project_id", "name_suffix", "scope", mode="before")(strip_text)
 
@@ -231,6 +235,7 @@ class VerifyServiceAccountInput(BaseModel):
     project_id: str = Field(min_length=2, max_length=64)
     required_scope: str | None = Field(default=None, max_length=64)
     required_permission: str | None = Field(default=None, max_length=64)
+    require_knowledge_contributions: bool = Field(default=False, strict=True)
 
     @field_validator("project_id", "required_scope", "required_permission", mode="before")
     @classmethod
@@ -251,6 +256,7 @@ class VerifiedMcpServiceAccount(BaseModel):
     project_id: str
     project_type: str
     scope: str
+    allow_knowledge_contributions: bool = False
     effective_permissions: list[str]
     expires_at_utc: str
     last_used_at_utc: str
@@ -440,8 +446,8 @@ def list_service_accounts(
 def _account_audit(
     session, row: McpServiceAccount, actor: SessionData, request_id: str, ts: datetime, action: str
 ):
-    """The unique SA key identifies the owner, project and scope within the 64-char audit field."""
-    reference = f"sa_id={row.sa_id};project={row.project_id};scope={row.scope}"
+    """Project and SA IDs have dedicated columns. Keep the scope and grant within 64 chars."""
+    grant = json.dumps(row.allow_knowledge_contributions)
     record_actor_audit(
         session,
         actor,
@@ -449,7 +455,7 @@ def _account_audit(
         outcome="success",
         request_id=request_id,
         now=ts,
-        reason_code=reference if len(reference) <= 64 else f"sa_id={row.sa_id};scope={row.scope}",
+        reason_code=f"scope={row.scope};allow_knowledge_contributions={grant}",
         project_id=row.project_id,
         target_id=row.sa_id,
     )
@@ -524,6 +530,7 @@ def create_service_account(
             client_id=client_id,
             name_suffix=payload.name_suffix,
             scope=spec.code,
+            allow_knowledge_contributions=payload.allow_knowledge_contributions,
             required_permissions_json=json.dumps(list(spec.required_permissions)),
             secret_prefix=_mask_sa_secret(plaintext_secret),
             secret_salt=secret_salt,
@@ -638,6 +645,7 @@ def verify_mcp_service_account_token(
     bearer_token: str,
     required_scope: str | None = None,
     required_permission: str | None = None,
+    require_knowledge_contributions: bool = False,
     now: datetime | None = None,
 ) -> VerifiedMcpServiceAccount:
     """Authenticate an MCP SA token against expiry, revocation, project binding, and RBAC."""
@@ -738,6 +746,25 @@ def verify_mcp_service_account_token(
             row.owner_user_id,
             issuing=False,
         )
+
+        if require_knowledge_contributions and not row.allow_knowledge_contributions:
+            error = AppError.forbidden(
+                "MCP_CONTRIBUTIONS_DISABLED", "当前服务账号未授权知识纠错与补充能力"
+            )
+            _record_audit(
+                session,
+                action="mcp_sa_contributions_denied",
+                outcome="denied",
+                reason_code=error.code,
+                request_id=generate_request_id(),
+                actor_user_id=row.owner_user_id,
+                actor_username=access.username,
+                project_id=row.project_id,
+                target_id=row.sa_id,
+                now=ts,
+            )
+            session.commit()
+            raise error
 
         row.last_used_at = ts
         row.updated_at = ts
