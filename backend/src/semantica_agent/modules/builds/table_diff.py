@@ -80,7 +80,7 @@ def _outgoing_only(table: Table) -> bool:
     return tasks <= {edge["task_identity_key"] for edge in edges}
 
 
-def classify(name, old, new):
+def classify(name, old, new, *, prior_grain=None):
     """Return the visible entry and individual physical changes, preserving local risk."""
     if not old:
         kind = "ADDED"
@@ -111,9 +111,21 @@ def classify(name, old, new):
             ("query_policy", "查询权限"),
         ):
             if a.get(key) != b.get(key):
-                add(
-                    "L3" if key != "query_policy" or b[key] != "queryable" else "L1", label + "变化"
-                )
+                # Revocation remains a separate block until the replacement B1 is published.
+                if (
+                    key == "grain_candidates"
+                    and a.get(key) == []
+                    and prior_grain
+                    and prior_grain.get("source") == "verified_declaration"
+                    and b.get(key) == prior_grain["columns"]
+                ):
+                    add("L1", "B1 补齐与已审声明一致的粒度")
+                    evidence.append(f"checks/{name}/grain_unchanged")
+                else:
+                    add(
+                        "L3" if key != "query_policy" or b[key] != "queryable" else "L1",
+                        label + "变化",
+                    )
                 fields.append(f"{label} {a.get(key)} → {b.get(key)}")
         left, right = ({c["name"]: c for c in s["columns"]} for s in (a, b))
         for col in sorted(left.keys() | right.keys()):

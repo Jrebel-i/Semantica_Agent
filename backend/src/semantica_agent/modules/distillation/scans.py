@@ -1,29 +1,34 @@
 """Authorized offline scans. Retain source receipts, never submitted SQL or result rows."""
 
+import json
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import JSON, DateTime, Index, String, select, update
+from sqlalchemy import JSON, DateTime, Index, String, func, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import reply
 from semantica_agent.db.base import Base
-from semantica_agent.db.engine import create_session_factory, database_session
-from semantica_agent.modules.builds.usecases import current_id
+from semantica_agent.db.engine import create_session_factory, database_session, read_snapshot
+from semantica_agent.modules.builds.policy import baseline
+from semantica_agent.modules.builds.usecases import check_scope, current_id
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.projects.pg_scope import authorize_evolution_scope
+from semantica_agent.modules.warehouse.lineage_features import published_features
 
 from . import feedback, sql_history
+from .evolution_models import ColdstartSqlTemplate
 from .feedback_router import authorized
 
 ScanChannel = Literal["conversation", "coldstart"]
@@ -47,16 +52,36 @@ class HistoryRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     occurred_at: AwareDatetime
-    dialect: Literal["Presto", "Doris"]
+    dialect: str = Field(min_length=1, max_length=64)
     sql: str = Field(min_length=1, max_length=8000, repr=False)
 
 
 class HistoryWindow(Window):
+    mode: Literal["mapped", "discovery"] = "mapped"
     min_frequency: int = Field(strict=True, ge=1, le=100)
     records: list[HistoryRecord] = Field(min_length=1, max_length=100, repr=False)
 
+    @model_validator(mode="after")
+    def mapped_dialects(self):
+        if self.mode == "mapped" and any(
+            r.dialect not in ("Presto", "Doris") for r in self.records
+        ):
+            raise ValueError("不支持的历史 SQL 方言")
+        return self
+
+
+class ScanFailure(BaseModel):
+    index: int
+    code: str
+
 
 class ScanReport(BaseModel):
+    mode: Literal["mapped", "discovery"] | None = None
+    error_buckets: dict[str, int] = Field(default_factory=dict)
+    structured_failures: list[ScanFailure] = Field(default_factory=list)
+
+    discovered: int = 0
+    qualified: int = 0
     scan_id: str
     channel: ScanChannel
     start: datetime
@@ -70,6 +95,10 @@ class ScanReport(BaseModel):
     failed: int = 0
     skipped: int = 0
     failures: list[str] = Field(default_factory=list)
+
+    def reject(self, index, code="SQL_OUT_OF_WINDOW_OR_DUPLICATE"):
+        self.error_buckets[code] = self.error_buckets.get(code, 0) + 1
+        self.structured_failures.append(ScanFailure(index=index, code=code))
 
 
 class Scan(Base):
@@ -121,33 +150,46 @@ def _templates(payload, manifest, report):
     seen = set()
     for index, item in enumerate(payload.records, 1):
         if not payload.start <= item.occurred_at < payload.end:
+            report.reject(index)
             report.skipped += 1
             continue
         report.scanned += 1
         key = "sql:" + feedback.digest(item.source_id)[:48]
         if key in seen:
+            report.reject(index)
             report.deduplicated += 1
             continue
         try:
-            hint = sql_history.extract(item.sql, item.dialect, manifest)
+            hint = sql_history.extract(item.sql, item.dialect, manifest, mode=payload.mode)
             feedback.checked(hint.summary, 400)
             for term in hint.terms:
                 feedback.checked(term, 120)
             for table in hint.tables:
                 feedback.checked(table, 160)
-        except (AppError, ValueError):
+        except (AppError, ValueError) as exc:
+            report.reject(
+                index,
+                exc.code
+                if isinstance(exc, sql_history.PatternError)
+                else "SQL_SENSITIVE_OR_REDACTED",
+            )
             report.failed += 1
             report.failures.append(f"第 {index} 条未通过只读语法或映射校验")
             continue
         seen.add(key)
-        groups[hint.template_hash][key] = hint
+        groups[hint.template_hash][key] = (index, hint)
     return sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0]))
 
 
 def _sql(db, scope, payload, groups, report, existing):
     issued = set()
     for template, records in groups:
-        fresh = {ref: hint for ref, hint in records.items() if ref not in existing}
+        fresh = {}
+        for ref, (index, hint) in records.items():
+            if ref in existing:
+                report.reject(index)
+            else:
+                fresh[ref] = hint
         report.deduplicated += len(records) - len(fresh)
         records = fresh
         if len(records) < payload.min_frequency:
@@ -237,6 +279,7 @@ def scan(request, pid, payload, channel):
     report = ScanReport(
         scan_id=uuid4().hex,
         channel=channel,
+        mode=payload.mode if channel == "coldstart" else None,
         start=payload.start,
         end=payload.end,
         created_at=_utc_now(),
@@ -270,12 +313,17 @@ def scan(request, pid, payload, channel):
             refs = refs.where(
                 feedback.Mention.source_ref.in_([ref for _, group in groups for ref in group])
             )
-        existing = set(db.scalars(refs))
-        created = list(
-            _sql(db, scope, payload, groups, report, existing)
-            if groups is not None
-            else _conversation(db, scope, payload, report, existing)
-        )
+        if report.mode == "discovery":
+            check_scope(db, state.settings, pid, view.manifest)
+            _discover(db, pid, uid, view.manifest["b_version"], groups, payload, report)
+            created = []
+        else:
+            existing = set(db.scalars(refs))
+            created = list(
+                _sql(db, scope, payload, groups, report, existing)
+                if groups is not None
+                else _conversation(db, scope, payload, report, existing)
+            )
         report.queued = len(created)
         db.add(
             Scan(
@@ -288,6 +336,163 @@ def scan(request, pid, payload, channel):
             )
         )
     return report
+
+
+def _discover(db, pid, uid, batch, groups, payload, report):
+    # The caller holds the project lock, including for a first insert. The database
+    # uniqueness constraint alone only protects a single B delivery.
+    if not batch:
+        raise feedback.invalid()
+    authorize_evolution_scope(db, project_id=pid, actor_user_id=uid, action="write")
+    model = ColdstartSqlTemplate
+    existing = {
+        r.pattern_hash: r
+        for r in db.scalars(
+            select(model).where(
+                model.project_id == pid, model.pattern_hash.in_([key for key, _ in groups])
+            )
+        )
+    }
+    for pos, (key, records) in enumerate(groups):
+        if pos >= payload.limit:
+            report.skipped += len(records)
+            continue
+        row = existing.get(key)
+        sources = set(json.loads(row.source_hashes_json)) if row else set()
+        for source, (index, _) in records.items():
+            if source in sources:
+                report.deduplicated += 1
+                report.reject(index)
+            sources.add(source)
+        if not row:
+            report.discovered += 1
+            _, hint = next(iter(records.values()))
+            row = model(
+                template_id=uuid4().hex,
+                project_id=pid,
+                pattern_hash=key,
+                normalized_template=hint.summary,
+                created_at=report.created_at,
+                tables_json=json.dumps(hint.tables),
+                columns_json=json.dumps(hint.columns),
+                joins_json=json.dumps(hint.joins),
+                filters_json=json.dumps(hint.filters),
+                aggregations_json=json.dumps(hint.aggregations),
+            )
+            db.add(row)
+        # Count low-frequency evidence across scans. Only count a qualification
+        # once, when the current threshold is crossed by a new distinct source.
+        if (row.distinct_source_count or 0) < payload.min_frequency <= len(sources):
+            report.qualified += 1
+        if row.b_batch_id != batch or row.distinct_source_count != len(sources):
+            row.b_batch_id = batch
+            row.source_hashes_json = json.dumps(sorted(sources))
+            row.distinct_source_count = len(sources)
+            row.updated_at = report.created_at
+
+
+class TemplateItem(BaseModel):
+    template_id: str
+    template_hash: str
+    b_batch_id: str
+    normalized_template: str
+    tables: list[str]
+    columns: list[str]
+    joins: list[list[str]]
+    filters: list[list[str]]
+    aggregations: list[list[str]]
+    distinct_source_count: int
+    frequency: int
+    status: str
+    anti_double_agg_warnings: list[str] = Field(default_factory=list)
+    b3_evidence_unavailable: bool = False
+    pre_aggregated_metrics: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class TemplatePage(BaseModel):
+    items: list[TemplateItem]
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
+
+
+@router.get("/coldstart/templates")
+def templates(
+    request: Request,
+    project_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    min_frequency: int = Query(1, ge=1),
+) -> ApiEnvelope[TemplatePage]:
+    model = ColdstartSqlTemplate
+    with read_snapshot(request.app.state.engine) as db:
+        actor = authorized(request, project_id)
+        authorize_evolution_scope(
+            db, project_id=project_id, actor_user_id=actor.user.user_id, action="read"
+        )
+        version = current_id(db, project_id)
+        if not version:
+            return reply(
+                request,
+                TemplatePage(items=[], page=page, page_size=page_size, total=0, total_pages=0),
+            )
+        view = baseline(db, project_id, version)
+        check_scope(db, request.app.state.settings, project_id, view)
+        criteria = (
+            model.project_id == project_id,
+            model.b_batch_id == view["b_version"],
+            model.distinct_source_count >= min_frequency,
+        )
+        total = db.scalar(select(func.count()).select_from(model).where(*criteria))
+        rows = db.scalars(
+            select(model)
+            .where(*criteria)
+            .order_by(model.distinct_source_count.desc(), model.pattern_hash)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        items = [
+            TemplateItem(
+                template_id=r.template_id,
+                template_hash=r.pattern_hash,
+                b_batch_id=r.b_batch_id,
+                normalized_template=r.normalized_template,
+                tables=json.loads(r.tables_json),
+                columns=json.loads(r.columns_json),
+                joins=json.loads(r.joins_json),
+                filters=json.loads(r.filters_json),
+                aggregations=json.loads(r.aggregations_json),
+                distinct_source_count=r.distinct_source_count,
+                frequency=r.distinct_source_count,
+                status=r.status,
+            )
+            for r in rows
+        ]
+        names = {name for item in items for name in item.tables}
+        bundles = published_features(db, view, names)
+        for item in items:
+            for name in item.tables:
+                if name not in bundles:
+                    item.b3_evidence_unavailable = True
+                    continue
+                feature, _ = bundles[name]
+                item.b3_evidence_unavailable |= feature.incomplete
+                if feature.is_pre_aggregated:
+                    item.pre_aggregated_metrics[name] = feature.pre_aggregated_metrics
+                    item.anti_double_agg_warnings.extend(
+                        f"{name} · {warning}" for warning in feature.anti_double_agg_warnings
+                    )
+    return reply(
+        request,
+        TemplatePage(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=(total + page_size - 1) // page_size,
+        ),
+    )
 
 
 @router.post("/conversation/extract")

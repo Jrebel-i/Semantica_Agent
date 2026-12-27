@@ -2023,6 +2023,7 @@ def _execute_reconcile_or_commit(
                 raw_files,
                 rev.b_snapshot_ref,
                 frozen,
+                revision=rev,
                 actor_user_id=actor.user.user_id,
                 grain_permission="knowledge:assets",
             )

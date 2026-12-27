@@ -2702,6 +2702,7 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
         raw_files,
         current_rev.b_snapshot_ref,
         reviewed,
+        revision=current_rev,
         actor_user_id=actor.user.user_id,
         grain_permission="distill:manage",
     )

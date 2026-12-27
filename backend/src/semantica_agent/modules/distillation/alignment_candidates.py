@@ -63,6 +63,7 @@ class Candidate:
     basis: str
     patch: MappingEdit | None
     pair: FieldPairInput | None
+    reason_codes: tuple[str, ...] = ()
 
     def draft(self, view):
         anchors = [
@@ -102,7 +103,19 @@ class Candidate:
         )
 
 
-def repairs(docs, assets, tables, previous, lineage):
+def _drift(before, table, features):
+    codes = []
+    if before and (
+        before.etl_ast_hash != table.etl_ast_hash
+        or (not table.etl_ast_hash and before.b3_etl_sql != table.b3_etl_sql)
+    ):
+        codes.append("b3_transform_changed")
+    if features.is_pre_aggregated:
+        codes.append("b3_pre_aggregated")
+    return codes
+
+
+def repairs(docs, assets, tables, previous, lineage, features):
     by_table = {
         name: {c["column_name"]: c for c in json.loads(t.columns_json)}
         for name, t in tables.items()
@@ -162,6 +175,10 @@ def repairs(docs, assets, tables, previous, lineage):
                 evidence.extend(_offline(table, edges))
             if supported:
                 reason = "疑似改名，上游、投影和列类型相符。请核对粒度、业务含义与适用范围。"
+        feature = features[item.table_ref]
+        codes = ["b1_missing_column", *_drift(before, table, feature)]
+        reason += "".join(feature.anti_double_agg_warnings)
+        evidence.extend(codes)
         yield Candidate(
             0,
             item.ref,
@@ -183,6 +200,7 @@ def repairs(docs, assets, tables, previous, lineage):
             ),
             patch,
             pair,
+            tuple(codes),
         )
 
 
@@ -346,34 +364,59 @@ def candidates(db, view, tables):
         for c in json.loads(t.columns_json)
     }
     lineage = {name: _lineage(t, tables) for name, t in tables.items()}
-    yield from repairs(docs, assets, tables, previous, lineage)
+    from ..warehouse.lineage_features import snapshot_features
+
+    previous_types = {
+        (ref, col["column_name"]): col["data_type"]
+        for ref, t in previous.items()
+        for col in json.loads(t.columns_json)
+    }
+    requested = {a.table_ref for a in assets.values() if a.kind == "field"}
+    features = {name: snapshot_features(t) for name, t in tables.items() if name in requested}
+    yield from repairs(docs, assets, tables, previous, lineage, features)
     for item in assets.values():
         if item.kind != "field" or (item.table_ref, item.column) not in columns:
             continue
         table = tables[item.table_ref]
         edges = lineage[item.table_ref].get(item.column)
-        if not edges:
+        feature = features[item.table_ref]
+        before = previous.get(f"dataset:{item.dataset}")
+        codes = _drift(before, table, feature)
+        prior_type = previous_types.get((f"dataset:{item.dataset}", item.column))
+        current_type = columns[item.table_ref, item.column]["data_type"]
+        if prior_type and prior_type != current_type:
+            codes.append("b1_type_drift")
+        if not edges and not codes:
             continue
         impacts = impact_refs(assets, item.ref)
         evidence = [
             f"B1 {item.table_ref}.{item.column}",
-            *_offline(table, edges),
+            *(_offline(table, edges) if edges else []),
+            *codes,
+            *([f"B1 类型 {prior_type} → {current_type}"] if "b1_type_drift" in codes else []),
+            *feature.anti_double_agg_warnings,
             "C 影响 " + "、".join(impacts),
         ]
         yield Candidate(
             1,
             item.ref,
             "b_to_c",
-            "核对已有绑定和受影响指标。离线关联与过滤不能直接用作在线规则。",
+            ("、".join(codes) + " · " if codes else "")
+            + "核对已有绑定和受影响指标。离线关联与过滤不能直接用作在线规则。"
+            + "".join(feature.anti_double_agg_warnings),
             evidence,
             digest(
+                codes,
                 item.payload,
-                columns[item.table_ref, item.column],
+                columns[item.table_ref, item.column]
+                if edges
+                else columns[item.table_ref, item.column]["data_type"],
                 edges,
                 table.etl_ast_hash,
                 [assets[ref].payload for ref in impacts],
             ),
             None,
             None,
+            tuple(codes),
         )
     yield from _terms(view, docs, assets, columns)
