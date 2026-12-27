@@ -1,17 +1,25 @@
 """Consume S05, S06 and S11 outbox rows only when covered by verified inputs."""
 
 import json
+import re
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.distillation.approved_evidence import approvals
+from semantica_agent.modules.distillation.approved_evidence import digest as review_digest
+from semantica_agent.modules.distillation.evolution_models import ZoneCCommitGroup as Group
+from semantica_agent.modules.distillation.evolution_models import ZoneCCommitGroupMember as Member
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.projects.pg_scope import (
+    authorize_evolution_scope,
+    evolution_read_scope,
+)
 from semantica_agent.modules.semantics.models import ZoneCCommitRun
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 
@@ -21,7 +29,192 @@ from .schemas import BuildInput
 
 def _has_revision(record):
     # Python would otherwise match true and 1.0 with revision 1.
-    return isinstance(record, dict) and type(record.get("revision")) is int
+    return (
+        isinstance(record, dict) and type(record.get("revision")) is int and record["revision"] > 0
+    )
+
+
+def _version(data):
+    v = data.get("event_version", 1)
+    return v if type(v) is int and v in (1, 2) else None
+
+
+def valid_reviews(rows):
+    if not isinstance(rows, list) or not rows:
+        return False
+    paths = set()
+    previous = ""
+    for r in rows:
+        if not _has_revision(r) or set(r) != {
+            "proposal_id",
+            "revision",
+            "manifest_sha256",
+            "evidence_sha256",
+            "approved_by_user_id",
+            "file_paths",
+            "deleted_paths",
+        }:
+            return False
+        if (
+            not all(
+                isinstance(r[k], str) and r[k]
+                for k in (
+                    "proposal_id",
+                    "approved_by_user_id",
+                    "manifest_sha256",
+                    "evidence_sha256",
+                )
+            )
+            or r["proposal_id"] <= previous
+        ):
+            return False
+        previous = r["proposal_id"]
+        if not all(
+            re.fullmatch("[0-9a-f]{64}", r[k]) for k in ("manifest_sha256", "evidence_sha256")
+        ):
+            return False
+        for files in (r["file_paths"], r["deleted_paths"]):
+            if (
+                not isinstance(files, list)
+                or not all(isinstance(p, str) and p for p in files)
+                or sorted(set(files)) != files
+            ):
+                return False
+        if (
+            not r["file_paths"]
+            or paths.intersection(r["file_paths"])
+            or not set(r["deleted_paths"]) <= set(r["file_paths"])
+        ):
+            return False
+        paths.update(r["file_paths"])
+    return True
+
+
+def _group_owned(db, row, data, *, actor_user_id=None, permission="distill:manage"):
+    pid = row.project_id
+    reviews = data.get("commit_reviews")
+    if (
+        not valid_reviews(reviews)
+        or data.get("executor_id") != row.user_id
+        or not isinstance(data.get("group_id"), str)
+        or not isinstance(data.get("commit_sha"), str)
+    ):
+        return False
+    if db.get_bind().dialect.name == "postgresql":
+        builder = db.scalar(text("SELECT current_user")) == "semantica_builder"
+        if not builder:
+            with evolution_read_scope(
+                db,
+                project_id=pid,
+                actor_user_id=actor_user_id or row.user_id,
+                permission=permission,
+            ):
+                return _matches_group(db, row, data)
+        if db.info.get("publishing_project") != pid:
+            authorize_evolution_scope(
+                db, project_id=pid, actor_user_id=actor_user_id or row.user_id, action="build"
+            )
+    return _matches_group(db, row, data)
+
+
+def _matches_group(db, row, data):
+    pid = row.project_id
+    reviews = data["commit_reviews"]
+    gid = data["group_id"]
+    group = db.execute(
+        select(Group.sealed_digest, Group.member_count).filter_by(
+            project_id=pid, group_id=gid, state="COMMITTED", committed_sha=data["commit_sha"]
+        )
+    ).one_or_none()
+    if (
+        not group
+        or group.member_count != len(reviews)
+        or group.sealed_digest != review_digest(reviews)
+        or group.sealed_digest != data.get("manifest_sha256")
+    ):
+        return False
+    if (
+        db.scalar(select(func.count()).select_from(Member).filter_by(project_id=pid, group_id=gid))
+        != group.member_count
+    ):
+        return False
+    from semantica_agent.modules.distillation.models import DistillationDecision as D
+    from semantica_agent.modules.distillation.models import DistillationProposal as P
+
+    m = Member
+    rows = (
+        db.execute(
+            select(
+                m.proposal_id,
+                m.revision,
+                m.manifest_sha256,
+                m.evidence_sha256,
+                m.approved_by_user_id,
+            )
+            .where(
+                m.project_id == pid,
+                m.group_id == gid,
+                m.state == "COMMITTED",
+                D.project_id == pid,
+                D.decision_id == m.decision_id,
+                D.proposal_id == m.proposal_id,
+                D.revision == m.revision,
+                ZoneCCommitRun.project_id == pid,
+                ZoneCCommitRun.proposal_id == m.proposal_id,
+                ZoneCCommitRun.revision == m.revision,
+                ZoneCCommitRun.committed_by_user_id == row.user_id,
+                ZoneCCommitRun.build_job_id == row.job_id,
+                ZoneCCommitRun.commit_sha == data["commit_sha"],
+                ZoneCCommitRun.status == "group_committed",
+                D.action == "approve",
+                D.reviewer_user_id == m.approved_by_user_id,
+                D.manifest_sha256 == m.manifest_sha256,
+                D.evidence_sha256 == m.evidence_sha256,
+                P.project_id == pid,
+                P.proposal_id == m.proposal_id,
+                P.build_job_id == row.job_id,
+                P.committed_sha == data["commit_sha"],
+                P.committed_revision == m.revision,
+                P.commit_status == "committed",
+                P.commit_error_code.is_(None),
+            )
+            .order_by(m.proposal_id, m.revision)
+        )
+        .mappings()
+        .all()
+    )
+    return len(rows) == len(reviews) and all(
+        all(r[k] == v for k, v in stored.items()) for stored, r in zip(rows, reviews, strict=True)
+    )
+
+
+def project_group(db, pid, inputs, *, actor_user_id=None, permission="builds:manage"):
+    """Reconstruct the v2 proof from the immutable source event, including manual builds."""
+    sha = inputs.get("c_commit")
+    if not sha or sha == "empty_tree" or "commit_review" in inputs:
+        return
+    event = db.scalar(
+        select(BackgroundJob).filter_by(
+            project_id=pid, kind="s07_build", dedupe_key=f"s07_build:{pid}:{sha}"
+        )
+    )
+    if not event:
+        raise AppError.conflict("BUILD_INPUT_INVALID", "缺少组提交来源")
+    data = json.loads(event.payload_json)
+    if (
+        not isinstance(data, dict)
+        or data.get("project_id") != pid
+        or _version(data) != 2
+        or not _group_owned(db, event, data, actor_user_id=actor_user_id, permission=permission)
+    ):
+        raise AppError.conflict("BUILD_INPUT_INVALID", "提交组归属已变化")
+    inputs.update(
+        commit_reviews=data["commit_reviews"],
+        group_id=data["group_id"],
+        executor_id=data["executor_id"],
+    )
+    if not covered(data, inputs):
+        raise AppError.conflict("BUILD_INPUT_INVALID", "提交组文件归属不符")
 
 
 def _owned(session: Session, row: BackgroundJob, approved=None) -> bool:
@@ -30,6 +223,10 @@ def _owned(session: Session, row: BackgroundJob, approved=None) -> bool:
     except ValueError:
         return False
     if not isinstance(data, dict) or data.get("project_id") != row.project_id:
+        return False
+    if _version(data) == 2:
+        return _group_owned(session, row, data)
+    if _version(data) != 1 or "commit_reviews" in data:
         return False
     if "base_commit_sha" in data:
         if approved is None:
@@ -72,7 +269,8 @@ def matches_approval(row, data, a):
         and row.user_id == a["user_id"]
         and _has_revision(data)
         and _has_revision(a)
-        and data
+        and _version(data) == 1
+        and {k: v for k, v in data.items() if k != "event_version"}
         == dict(
             project_id=row.project_id,
             proposal_id=a["proposal_id"],
@@ -85,24 +283,103 @@ def matches_approval(row, data, a):
 
 
 def covered(data, inputs):
+    if not isinstance(data, dict) or not isinstance(inputs, dict) or not _version(data):
+        return False
+    if _version(data) == 2:
+        reviews = data.get("commit_reviews")
+        if (
+            set(data)
+            != {
+                "event_version",
+                "commit_reviews",
+                "project_id",
+                "commit_sha",
+                "group_id",
+                "executor_id",
+                "manifest_sha256",
+            }
+            or not all(
+                isinstance(data[k], str) and data[k]
+                for k in ("project_id", "group_id", "executor_id", "commit_sha")
+            )
+            or "commit_review" in inputs
+            or not valid_reviews(reviews)
+            or not valid_reviews(inputs.get("commit_reviews"))
+            or reviews != inputs["commit_reviews"]
+            or review_digest(reviews) != data["manifest_sha256"]
+            or data["commit_sha"] != inputs.get("c_commit")
+            or any(data[k] != inputs.get(k) for k in ("project_id", "group_id", "executor_id"))
+        ):
+            return False
+        owners = inputs.get("reviews", {})
+        if not isinstance(owners, dict) or not all(isinstance(o, dict) for o in owners.values()):
+            return False
+        expected = set()
+        for review in reviews:
+            for path in review["file_paths"]:
+                if path in review["deleted_paths"]:
+                    if path in owners or path in inputs.get("c_file_sha256", {}):
+                        return False
+                    continue
+                expected.add(path)
+                owner = owners.get(path)
+                if not _has_revision(owner) or any(
+                    owner.get(k) != review[k]
+                    for k in ("revision", "proposal_id", "manifest_sha256", "evidence_sha256")
+                ):
+                    return False
+        return expected == {p for p, o in owners.items() if o.get("commit") == data["commit_sha"]}
+    if "commit_reviews" in data:
+        return False
     if "base_commit_sha" in data:
+        if not isinstance(data.get("proposal_id"), str):
+            return False
         record = inputs.get("evidence_coverage", {}).get(data["proposal_id"])
         keys = ("revision", "base_commit_sha", "evidence_sha256", "manifest_sha256")
     elif "batch_id" in data:
         return (
-            data["batch_id"] == inputs["b_version"]
-            and data["manifest_sha256"] == inputs["manifest_sha256"]
-            and data["scope_hash"] == inputs["scope_hash"]
+            data["batch_id"] == inputs.get("b_version")
+            and "manifest_sha256" in data
+            and data["manifest_sha256"] == inputs.get("manifest_sha256")
+            and "scope_hash" in data
+            and data["scope_hash"] == inputs.get("scope_hash")
         )
     else:
-        if data["commit_sha"] != inputs["c_commit"]:
+        if not isinstance(data.get("commit_sha"), str) or data["commit_sha"] != inputs.get(
+            "c_commit"
+        ):
             return False
         record = inputs.get("commit_review")
         keys = ("proposal_id", "revision", "manifest_sha256", "evidence_sha256")
-    return _has_revision(data) and _has_revision(record) and record == {k: data[k] for k in keys}
+    return (
+        _has_revision(data)
+        and _has_revision(record)
+        and all(k in data for k in keys)
+        and record == {k: data[k] for k in keys}
+    )
 
 
 def check_approvals(session, pid, inputs):
+    # Runtime withdrawals are mirrored onto the public proposal. The builder has
+    # no grants on private clues or signals, even during the final switch.
+    from semantica_agent.modules.distillation.models import DistillationProposal as Proposal
+
+    revoked = set(
+        session.scalars(
+            select(Proposal.proposal_id).filter_by(
+                project_id=pid, commit_error_code="SOURCE_REVOKED"
+            )
+        )
+    )
+    if revoked and any(
+        r.get("proposal_id") in revoked
+        for r in (
+            *inputs.get("reviews", {}).values(),
+            *inputs.get("asset_reviews", {}).values(),
+            *inputs.get("evidence_manifest", []),
+        )
+    ):
+        raise AppError.conflict("SOURCE_REVOKED", "来源已撤回，请重新核验")
     if "evidence_approvals" not in inputs:
         return
     live = approvals(session, pid)
@@ -166,6 +443,8 @@ def actionable(session, pid):
     result = []
     for event in events:
         data = json.loads(event.payload_json)
+        if json.loads(event.result_json or "{}").get("manual_publish"):
+            continue
         if "batch_id" in data and (not batch or batch.batch_id != data["batch_id"]):
             continue
         if "commit_sha" in data and data["commit_sha"] != head:

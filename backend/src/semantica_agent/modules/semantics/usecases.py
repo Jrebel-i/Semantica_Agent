@@ -1261,8 +1261,8 @@ class _FencedGitAdapter(ZoneCGitAdapter):
     def _run_git(self, args, **kwargs):
         if args[0] != "update-ref":
             return super()._run_git(args, **kwargs)
-        self.before_ref()
         self.attempted_commit_sha = args[2] if len(args) >= 3 else None
+        self.before_ref()
         # Only Git's explicit compare-and-swap old-value mismatch proves HEAD was never
         # switched to attempted_commit_sha. Signals, lock contention, or generic non-zero
         # exits cannot prove the ref stayed unchanged before failure.
@@ -1352,8 +1352,11 @@ def _apply_committed_revision_to_db(
     request_id: str,
     ts: datetime,
     recovered_from_git: bool,
+    group_event=None,
+    grouped=False,
 ) -> ZoneCCommitRun:
-    _apply_files(session, project, files, commit_sha, actor.user.user_id, ts)
+    if not grouped:
+        _apply_files(session, project, files, commit_sha, actor.user.user_id, ts)
     event = dict(
         project_id=project.project_id,
         commit_sha=commit_sha,
@@ -1375,20 +1378,27 @@ def _apply_committed_revision_to_db(
             )
         )
 
-    build_job = _ensure_s07_build_job(
-        session, dict(**event, evidence_sha256=rev.evidence_sha256 or ""), actor.user.user_id, ts
+    build_job = (
+        group_event
+        if grouped
+        else _ensure_s07_build_job(
+            session,
+            dict(**event, evidence_sha256=rev.evidence_sha256 or ""),
+            actor.user.user_id,
+            ts,
+        )
     )
 
     file_paths_json = json.dumps([str(item["file_path"]) for item in files], ensure_ascii=False)
     if commit_run is None:
         commit_run = _new_commit_run(session, proposal, rev, ts)
         commit_run.commit_job_id = proposal.commit_job_id
-    commit_run.status = "committed"
+    commit_run.status = "group_committed" if grouped else "committed"
     commit_run.commit_sha = commit_sha
     commit_run.parent_commit_sha = parent_commit_sha
     commit_run.file_paths_json = file_paths_json
     commit_run.commit_message = commit_message
-    commit_run.build_job_id = build_job.job_id
+    commit_run.build_job_id = build_job.job_id if build_job else None
     commit_run.recovered_from_git = recovered_from_git
     commit_run.error_code = None
     commit_run.error_message = None
@@ -1402,7 +1412,7 @@ def _apply_committed_revision_to_db(
     proposal.committed_sha = commit_sha
     proposal.committed_revision = int(rev.revision)
     proposal.committed_at = ts
-    proposal.build_job_id = build_job.job_id
+    proposal.build_job_id = commit_run.build_job_id
     proposal.commit_error_code = None
     proposal.commit_error_message = None
     proposal.commit_conflict_json = None
@@ -1448,6 +1458,10 @@ def put_zone_c_file(
 
     with database_session(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        if payload.proposal_id:
+            from .commit_groups import reject_held
+
+            reject_held(session, project_id, payload.proposal_id, actor)
         val = _validate_file(session, project, norm_path, payload.yaml_content, require_valid=True)
         canonical_yaml = val.normalized_yaml
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
@@ -1530,6 +1544,9 @@ def _execute_reconcile_or_commit(
     with git_adapter.project_lock():
         with database_session(engine) as session:
             actor = lock_revision_actor(session, project_id, actor, "knowledge:assets")
+            from .commit_groups import reject_held
+
+            reject_held(session, project_id, proposal_id, actor)
             project = _require_zone_c_project(session, project_id, require_writable=True)
             from semantica_agent.modules.distillation.models import (
                 DistillationDecision,
@@ -1566,6 +1583,11 @@ def _execute_reconcile_or_commit(
                 )
 
             _check_fence(session, fence, proposal, rev)
+            from .commit_groups import check_sources
+
+            check_sources(session, rev)
+            if proposal.commit_error_code == "SOURCE_REVOKED":
+                raise AppError.conflict("SOURCE_REVOKED", "贡献授权已撤回，请重审")
             if proposal.commit_status == "evidence_only":
                 raise AppError.conflict("EVIDENCE_ONLY", "仅证据修订无需 Git 提交")
             raw_files, recorded_base_commits = reviewed_files(rev)
@@ -1588,7 +1610,7 @@ def _execute_reconcile_or_commit(
                     ZoneCCommitRun.revision == revision,
                 )
             )
-            if existing_run is not None and existing_run.status == "committed":
+            if existing_run is not None and existing_run.status in ("committed", "group_committed"):
                 if (
                     expected_manifest_sha256
                     and existing_run.manifest_sha256 != expected_manifest_sha256
@@ -1996,12 +2018,21 @@ def _execute_reconcile_or_commit(
             from .ledger import require_promotions
 
             require_promotions(
-                session, project, raw_files, rev.b_snapshot_ref, frozen,
-                actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+                session,
+                project,
+                raw_files,
+                rev.b_snapshot_ref,
+                frozen,
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
             )
             require_join_reports(
-                session, project, raw_files, rev.b_snapshot_ref,
-                actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+                session,
+                project,
+                raw_files,
+                rev.b_snapshot_ref,
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
             )
 
             writer = _FencedGitAdapter(
@@ -2040,9 +2071,7 @@ def _execute_reconcile_or_commit(
                         ) from read_exc
                     if not empty_ok:
                         raise AppError.conflict("COMMIT_HEAD_UNKNOWN", "无法确认 Git HEAD") from exc
-                    expected_sha = (
-                        None if live_git_head in (None, "empty_tree") else live_git_head
-                    )
+                    expected_sha = None if live_git_head in (None, "empty_tree") else live_git_head
                     if observed == expected_sha or (
                         writer.attempted_commit_sha and observed == writer.attempted_commit_sha
                     ):

@@ -135,7 +135,8 @@ def _read(
         raise AppError.unavailable("RELEASE_UNAVAILABLE", "发布索引无法核验") from exc
     withdrawn = frozenset()
     if (
-        inputs["b_version"]
+        inputs.get("reviews")
+        or inputs["b_version"]
         or inputs.get("evidence_manifest")
         or (search and inputs.get("documents"))
     ):
@@ -208,6 +209,64 @@ def _exclude_withdrawn(session, pid, inputs):
     return sections
 
 
+def approval_refs(view):
+    """Resolve a release's exact revision owners, including inherited evidence."""
+    from collections import defaultdict
+
+    result = defaultdict(set)
+
+    def add(record, ref):
+        if record and record.get("proposal_id") and type(record.get("revision")) is int:
+            result[record["proposal_id"], record["revision"]].add(ref)
+
+    for row in view.get("evidence_manifest", []):
+        add(row, row["entity_ref"])
+    for ref, row in view.get("asset_reviews", {}).items():
+        add(row, ref)
+    for node in view.get("graph", []):
+        if node.get("zone") == "C":
+            add(view.get("reviews", {}).get(node.get("file_path")), node["id"])
+    return result
+
+
+def revoked_clue_refs(db, view, user_id, permission):
+    from ..distillation.evolution_models import CliEvolutionClue as C
+    from ..distillation.evolution_models import EvolutionRevisionSource as S
+    from ..distillation.evolution_models import EvolutionSignal as Signal
+    from ..distillation.models import DistillationRevision as R
+    from ..projects.pg_scope import evolution_read_scope
+
+    owners = approval_refs(view)
+    if not owners:
+        return set()
+    pid = view["project_id"]
+    if not user_id:
+        # Unauthenticated internal previews cannot establish a live consent proof.
+        from ..distillation.models import DistillationProposal as P
+
+        revoked = set(
+            db.scalars(
+                select(P.proposal_id).filter_by(project_id=pid, commit_error_code="SOURCE_REVOKED")
+            )
+        )
+        return {ref for (key, _), refs in owners.items() if key in revoked for ref in refs}
+    with evolution_read_scope(db, project_id=pid, actor_user_id=user_id, permission=permission):
+        revoked = select(C.clue_id).where(C.project_id == pid, C.state == "REVOKED")
+        signals = select(Signal.signal_id).where(
+            Signal.project_id == pid, Signal.source_ref.in_(revoked)
+        )
+        rows = db.execute(
+            select(R.proposal_id, R.revision).where(
+                R.project_id == pid,
+                S.project_id == pid,
+                R.revision_id == S.revision_id,
+                R.proposal_id.in_({k for k, _ in owners}),
+                S.source_id.in_(revoked) | S.signal_id.in_(signals),
+            )
+        )
+        return {ref for row in rows for ref in owners.get(tuple(row), ())}
+
+
 def _runtime_blocks(
     session,
     settings,
@@ -255,6 +314,16 @@ def runtime_impacts(
     if online_recall is None:
         online_recall = effective_recall(session, inputs)
     blocked = impacts(session, inputs, online_recall=online_recall)
+    # Consent can change independently of both the release pointer and B batch.
+    revoked = revoked_clue_refs(session, inputs, actor_user_id, permission)
+    if revoked:
+        from .diff import _walk
+        from .impacts import dependencies
+
+        edges, _ = dependencies(inputs)
+        for ref in _walk(edges, revoked):
+            item = cause(inputs, ref, "source_withdrawn", "cli_consent")
+            blocked[ref].append(dict(item, recovery_basis=None))
     if not inputs["b_version"]:
         return blocked
     latest = session.scalar(
