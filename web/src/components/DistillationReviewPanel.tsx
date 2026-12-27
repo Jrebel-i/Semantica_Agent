@@ -6,6 +6,8 @@ import { TargetedFieldEditor, targetedFiles, type FieldDraft } from './TargetedF
 import { BatchPreviewDrawer } from './BatchPreviewDrawer';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
+import { CaseVerificationCard, EvolutionFunnelPanel, type VerificationDraft } from './EvolutionFunnelPanel';
+import { EvolutionGovernancePanel } from './EvolutionGovernancePanel';
 import { StatusBadge } from './ui/StatusBadge';
 import { WorkbenchTabs } from './WorkbenchTabs';
 import { useUnsavedChanges } from './UnsavedChanges';
@@ -33,7 +35,7 @@ import {
   createDistillationProposal,
   decideDistillationItem,
   getDistillationItem,
-  getEvolutionInbox, reconcileCommitGroup, type InboxPage, type InboxRow, type ResolutionOp,
+  getEvolutionCase, getEvolutionInbox, reconcileCommitGroup, type InboxPage, type InboxRow, type ResolutionOp,
   getDistillationRevision,
   listDistillationItems,
   patchDistillationDraft,
@@ -68,6 +70,7 @@ type ProjectItem = components['schemas']['ProjectItem'];
 interface DistillationReviewPanelProps {
   project: ProjectItem;
   subView: string | null;
+  currentUserId?: string;
   platformAdmin?: boolean;
   canRetryFeedback?: boolean;
   canAlign?: boolean;
@@ -122,6 +125,7 @@ function Channel(props:DistillationReviewPanelProps){
 
 function ProposalReviewPanel({
   fixedId,
+  currentUserId,
   canReadBuilds,
   canRetryFeedback,
   platformAdmin,
@@ -139,11 +143,21 @@ function ProposalReviewPanel({
     ? new URLSearchParams(window.location.search).get('proposal') : null;
   const cached=deepId ? undefined : queues.get(key);
   const [history,setHistory]=useState(false);
+  const [tool,setTool]=useState<'治理策略' | '演进漏斗' | null>(null);
   const [inbox,setInbox]=useState<InboxPage>();
   const [inboxFilter,setInboxFilter]=useState<QueueFilter>(()=>deepId ? {} : inboxFilters.get(key) ?? {});
   const [expired,setExpired]=useState(false);
   const [focus,setFocus]=useState(false);
   const [currentRow,setCurrentRow]=useState<InboxRow>();
+  const [governanceOpened, setGovernanceOpened] = useState(false);
+  const [verificationDrafts, setVerificationDrafts] = useState(new Map<string, VerificationDraft>());
+  const [verificationNotice, setVerificationNotice] = useState('');
+  const [funnelRevision, setFunnelRevision] = useState(0);
+  const activeRow = useRef<InboxRow | undefined>(undefined);
+  const verifiedCase = useRef<string | null>(null);
+  const selectionSeq = useRef(0);
+  useUnsavedChanges(verificationDrafts.size > 0);
+
   const [target,setTarget]=useState<FieldDraft>();
   const [reader,setReader]=useState(false);
   const [publishing,setPublishing]=useState<string[] | false>(false);
@@ -259,6 +273,14 @@ function ProposalReviewPanel({
     setDetail(null);
     setInspectedRevision(null);
     setSelection(null);
+    setCurrentRow(undefined);
+    activeRow.current = undefined;
+    verifiedCase.current = null;
+    selectionSeq.current += 1;
+    setTool(null);
+    setGovernanceOpened(false);
+    setVerificationDrafts(new Map());
+    setVerificationNotice('');
     setItems([]);
     setEditedYamls({});
     setFormBuffers({});
@@ -312,6 +334,30 @@ function ProposalReviewPanel({
   const queryRef = useRef({ sourceFilter, statusFilter, layer, page, search });
   queryRef.current = { sourceFilter, statusFilter, layer, page, search };
 
+  // rowKey prefers case_id. A case survives replacement or removal of its proposal.
+  const reconcileRow = useCallback((updated: InboxRow, expected?: InboxRow) => {
+    const current = activeRow.current ?? expected;
+    if (!current || rowKey(updated) !== rowKey(current)) return;
+    if (current.generation != null && updated.generation != null && updated.generation < current.generation) return;
+    activeRow.current = updated;
+    setCurrentRow(updated);
+    if (current.proposal_id === updated.proposal_id) return;
+    if (updated.case_id) {
+      setVerificationDrafts(previous => {
+        if (!previous.has(updated.case_id!)) return previous;
+        const next = new Map(previous);
+        next.delete(updated.case_id!);
+        return next;
+      });
+    }
+    if (current.proposal_id) choose(current.proposal_id);
+    detailGuardRef.current.abort();
+    setDetail(null);
+    setInspectedRevision(null);
+    setSelection(updated.proposal_id ? { projectId: project.project_id, proposalId: updated.proposal_id } : null);
+    setFocus(false);
+  }, [choose, project.project_id]);
+
   const loadQueue = useCallback(
     async () => {
       if (fixedId) return;
@@ -336,14 +382,51 @@ function ProposalReviewPanel({
           inboxAvailable.current=true;
           snapshot.current=data.snapshot_id;
           const rows=[...new Map(data.items.filter(row=>row.case_id || row.proposal_id).map(row=>[rowKey(row),row])).values()];
+          const active = activeRow.current;
+          const startSeq = selectionSeq.current;
+          const match = active && rows.find(item => rowKey(item) === rowKey(active));
+          if (!match && active) setCurrentRow(current => current ?? active);
           setInbox({...data,items:rows});
           setExpired(false);
           setListLoading(false);
           inboxFilters.set(key,{...inboxFilter,page:1});
+          // Prune stale verification drafts for any returned case that is no longer verifiable or switched proposals.
+          setVerificationDrafts(previous => {
+            if (!previous.size) return previous;
+            let changed = false;
+            const next = new Map(previous);
+            for (const item of rows) {
+              if (!item.case_id) continue;
+              const saved = next.get(item.case_id);
+              if (!saved) continue;
+              const verifiable = ['PUBLISHED_UNVERIFIED', 'COMMITTED', 'VERIFIED_RESOLVED'].includes(item.status);
+              if (!verifiable || (saved.proposalId ?? null) !== (item.proposal_id ?? null)) {
+                next.delete(item.case_id);
+                changed = true;
+              }
+            }
+            return changed ? next : previous;
+          });
           const prior=restoredId.current;
           restoredId.current=undefined;
           if(prior && rows.some(row=>row.proposal_id===prior)) setSelection(current=>current ?? {projectId:project.project_id,proposalId:prior});
-          setCurrentRow(current=>current && (rows.find(row=>rowKey(row)===rowKey(current) && row.proposal_id===current.proposal_id) ?? current));
+          if (match) reconcileRow(match);
+          // An open case (verified locally or mutated externally) can leave the active filter while its detail remains open.
+          const wasVerified = !!verifiedCase.current;
+          const caseId = verifiedCase.current ?? (!match ? active?.case_id ?? null : null);
+          if (caseId && !rows.some(item => item.case_id === caseId)) {
+            const latest = await getEvolutionCase(project.project_id, caseId, signal);
+            if (!queueGuardRef.current.isCurrent(generation) || latest.aborted) return;
+            if ([401,403].includes(latest.httpStatus)) return denyReview(latest);
+            if (selectionSeq.current !== startSeq) { verifiedCase.current = null; return; }
+            const updated = latest.data;
+            if (latest.ok && updated?.case_id === caseId) {
+              reconcileRow(updated, active);
+            } else if (wasVerified || latest.httpStatus === 0 || latest.httpStatus >= 500) {
+              setListError({ kind: 'error', message: wasVerified ? '无法核对复验后的事项，请刷新列表。' : '当前打开事项的最新状态尚未确认，请刷新列表后再操作。', requestId: latest.requestId });
+            }
+          }
+          verifiedCase.current = null;
           return;
         }
         if(inboxAvailable.current || result.ok || ![404,405,501].includes(result.httpStatus)){
@@ -392,7 +475,7 @@ function ProposalReviewPanel({
           : null;
       });
     },
-    [denyReview, fixedId, project.project_id, sourceFilter, statusFilter, layer,page,search,inboxFilter,deepId,key,inboxFilters,history],
+    [denyReview, reconcileRow, fixedId, project.project_id, sourceFilter, statusFilter, layer,page,search,inboxFilter,deepId,key,inboxFilters,history],
   );
 
   const loadDetail = useCallback(
@@ -775,6 +858,7 @@ function ProposalReviewPanel({
   const layered=!!scopedDetail && requiresFileReview(scopedDetail);
   const showSemantics=!!inbox || !!scopedDetail?.semantic_diff_status || !!scopedDetail?.revision_sources?.some(s=>s.source_channel==='correction');
   const row=currentRow ?? inbox?.items.find(item=>selectedId && item.proposal_id===selectedId);
+  useLayoutEffect(() => { activeRow.current = row; }, [row]);
   const selectedCase=!!row?.case_id && !row.proposal_id;
   const writable=!!scopedDetail && !older && !conflictStale && !isHistoricalView && !submitting && project.status==='active' && scopedDetail.status==='pending_review';
   const sideScope=JSON.stringify([project.project_id,row?.case_id ?? null,selectedId ?? null]);
@@ -787,7 +871,10 @@ function ProposalReviewPanel({
   const approvalBlocked=!writable || dirty || sideDirty || !!assetsRequired || !scopedDetail || !disclosureReady(scopedDetail,disclosed) ||
     !scopedDetail?.manifest_sha256 || !scopedDetail.evidence_sha256 || detectBlockingGate(scopedDetail).blocked;
   function selectRow(item?:InboxRow) {
+    selectionSeq.current += 1;
     if(!item && row) returning.current=rowKey(row);
+    activeRow.current = item;
+    setVerificationNotice('');
     setCurrentRow(item);
     setSelection(item?.proposal_id?{projectId:project.project_id,proposalId:item.proposal_id}:null);
     setMobileShowDetail(!!item);
@@ -866,6 +953,7 @@ function ProposalReviewPanel({
   });
   const pendingCount = listLoading || listError ? 0 : items.filter(item => item.status === 'pending_review').length;
   function filterStatus(status: string) {
+    selectionSeq.current += 1;
     setPage(1);
     setStatusFilter(status);
     setSelection(null);
@@ -875,6 +963,9 @@ function ProposalReviewPanel({
     <PageHeader title={inbox?'演进工作台':'知识审校'}
       badge={pendingCount > 0 && <StatusBadge tone="amber">{total > items.length ? '本页 ' : ''}{pendingCount} 条待审校</StatusBadge>}
       actions={<>
+          {inbox && (['治理策略','演进漏斗'] as const).map(name => <button key={name} type="button"
+            className={`wb-btn ${tool===name?'wb-btn-primary':'wb-btn-border'}`} aria-expanded={tool===name}
+            onClick={()=>{ if (name === '治理策略') setGovernanceOpened(true); setTool(tool===name?null:name); }}>{name}</button>)}
           {(inbox || history) && <button type="button" disabled={submitting} className="wb-btn wb-btn-border" onClick={()=>{
             selectRow();setHistory(!history);setInbox(undefined);setItems([]);snapshot.current=undefined;
           }}>{history?'返回演进工作台':'全部提案与历史'}</button>}
@@ -987,6 +1078,7 @@ function ProposalReviewPanel({
                       type="button"
                       data-testid={`distill-item-${item.proposal_id}`}
                       onClick={() => {
+                        selectionSeq.current += 1;
                         setSelection({ projectId: project.project_id, proposalId: item.proposal_id });
                         setMobileShowDetail(true);
                       }}
@@ -1431,6 +1523,33 @@ function ProposalReviewPanel({
             )}
           </div>}
           {(selectedCase || (showSemantics && scopedDetail && !isHistoricalView)) && <div className={inbox && !selectedCase?'min-w-0 max-[1120px]:-order-1 max-[1120px]:col-span-full max-[1120px]:justify-self-end':'min-w-0'}>
+            {row?.case_id && <CaseVerificationCard projectId={project.project_id} caseId={row.case_id} status={row.status}
+              proposalId={row.proposal_id} currentUserId={currentUserId} draft={verificationDrafts.get(row.case_id)}
+              changeDraft={draft => setVerificationDrafts(previous => {
+                const next = new Map(previous);
+                if (draft) next.set(row.case_id!, draft); else next.delete(row.case_id!);
+                return next;
+              })}
+              readOnly={project.status!=='active'} onUnauthorized={onUnauthorized} onVerified={(record, source = 'direct')=>{
+                verifiedCase.current = record.case_id;
+                const regressed = record.status === 'REGRESSED';
+                const priority = row.priority === 'P0' ? 'P0' : 'P1';
+                if (source === 'external_change') {
+                  const actorText = record.verified_by_user_id ? `（提交人 ${record.verified_by_user_id}）` : '';
+                  setVerificationNotice(`未确认本次提交生效；回读发现事项已产生复发回退记录${actorText}，已同步重新打开事项（优先级 ${priority}），请核对最新记录。`);
+                } else {
+                  const prefix = source === 'confirmed' ? '回读确认提交已生效：' : '';
+                  setVerificationNotice(regressed
+                    ? `${prefix}已重新打开事项，优先级 ${priority}`
+                    : `${prefix}复验通过`);
+                }
+                setFunnelRevision(value => value + 1);
+                if (regressed) {
+                  reconcileRow({ ...row, status: 'NEEDS_REVIEW', proposal_id: null, priority,
+                    generation: row.generation == null ? null : row.generation + 1, next_action: 'triage', requires_action: true });
+                } else setCurrentRow({ ...row, status: record.status });
+                refreshQueue(!regressed);
+              }}/>}
             <ClaimGroupsBar key={sideKey} row={row} detail={scopedDetail} draft={sideDraft}
               staleDraft={staleSide}
               restoreStale={()=>{
@@ -1451,7 +1570,19 @@ function ProposalReviewPanel({
     </>;
   return (
     <section ref={panel} data-testid="distillation-review-panel" className="min-w-0 space-y-4">
-      {inbox ? <>{header}{workspace}</> : fixedId || selectedId ? workspace : <>
+      {inbox && header}
+      {governanceOpened && <div hidden={!inbox || tool !== '治理策略'}>
+        <EvolutionGovernancePanel project={project} canAlign={!!canAlign} onUnauthorized={onUnauthorized} />
+      </div>}
+      {inbox ? <>
+        {verificationNotice && <p role="status">{verificationNotice}</p>}
+        {listError && !listLoading && (focus || mobileShowDetail) && (
+          <p role="alert" className={focus ? '' : 'min-[721px]:hidden'}>
+            {listError.message}{listError.requestId ? `（request_id ${listError.requestId}）` : ''}
+          </p>
+        )}
+        {tool==='演进漏斗' && <EvolutionFunnelPanel projectId={project.project_id} revision={funnelRevision} onUnauthorized={onUnauthorized} />}
+        {workspace}</> : fixedId || selectedId ? workspace : <>
         {header}
         <WorkbenchTabs label="提案状态" tabs={{ '': '全部提案', ...STATUS_LABELS }} active={statusFilter} disabled={submitting} select={filterStatus}
           aside={<button type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}

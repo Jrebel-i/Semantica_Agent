@@ -1,0 +1,242 @@
+import { useState, type ReactNode } from 'react';
+import type { components } from '../api/schema.generated';
+import { useUnsavedChanges } from './UnsavedChanges';
+import type { ProjectItem } from '../lib/projectsApi';
+import { getAutoAlignment, getDomains, getPolicy, putDomain, putPolicy, triggerAutoAlignment,
+  useGovernanceRequest, type PolicyInput, type Unauthorized } from '../lib/governanceApi';
+
+type Props = { project: ProjectItem; canAlign: boolean; onUnauthorized?: Unauthorized };
+type Schema = components['schemas'];
+const field = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 min-w-0 max-w-full';
+const card = 'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4';
+
+type Recovery = Pick<ReturnType<typeof useGovernanceRequest>, 'busy' | 'ready' | 'error' | 'uncertain' | 'refresh' | 'confirm'>;
+export function RequestFeedback({ request, children }: { request: Recovery; children?: ReactNode }) {
+  const { error, uncertain, ready, busy, refresh, confirm } = request;
+  return <>
+    {error && <p role="alert">{error}</p>}
+    {uncertain && <div className="space-y-2 rounded-lg bg-[var(--tint)] p-3">
+      <p role="alert">写入结果不确定。{uncertain} 请核对回读结果后再决定是否重试，避免重复提交。</p>
+      {busy && <p role="status">正在回读…</p>}
+      {ready && !busy && <>{children}<button type="button" className="wb-btn wb-btn-border" onClick={confirm}>已核对回读结果</button></>}
+    </div>}
+    {error && !busy && <button type="button" className="wb-btn wb-btn-border" onClick={refresh}>重新读取</button>}
+  </>;
+}
+
+export function EvolutionGovernancePanel(props: Props) {
+  const { project } = props;
+  return <section key={`${project.project_id}:${project.status}:${project.type}:${props.canAlign}`}
+    aria-label="治理策略" className="grid items-start gap-4 text-sm [overflow-wrap:anywhere] lg:grid-cols-2">
+    <PolicyCard {...props} />
+    <DomainOwners {...props} />
+  </section>;
+}
+
+function policyForm(data: Schema['PolicyData']) {
+  return { tiered: data.approval_mode === 'tiered_auto', tier0: data.tier0_auto_enabled,
+    budget: String(data.daily_llm_call_budget), enabled: data.auto_alignment_enabled,
+    actor: data.auto_alignment_actor_user_id ?? '', cap: String(data.auto_alignment_daily_cap) };
+}
+type PolicyForm = ReturnType<typeof policyForm>;
+type PolicyField = keyof PolicyForm;
+type PolicyDraft = { baseVersion: number; base: PolicyForm; patch: Partial<PolicyForm> };
+const fieldLabels: Record<PolicyField, string> = {
+  tiered: '审批模式', tier0: '允许 L0 自动审批', budget: '每日 LLM 调用预算',
+  enabled: '启用自动对齐', actor: '执行人用户 ID', cap: '每日自动对齐上限',
+};
+function formatPolicyValue(field: PolicyField, form: PolicyForm) {
+  if (field === 'tiered') return form.tiered ? '分级自动' : '全人工';
+  if (field === 'tier0' || field === 'enabled') return form[field] ? '开' : '关';
+  return form[field] || '无';
+}
+
+function PolicyCard({ project, canAlign, onUnauthorized }: Props) {
+  const id = project.project_id;
+  const warehouse = project.type === 'warehouse';
+  const request = useGovernanceRequest(signal => getPolicy(id, signal), onUnauthorized);
+  const { data: policy, busy, locked } = request;
+  const [saved, setSaved] = useState('');
+  const [draft, setDraft] = useState<PolicyDraft>();
+  const base = policy ? policyForm(policy) : undefined;
+  const patchKeys = draft ? (Object.keys(draft.patch) as PolicyField[]) : [];
+  const hasDraft = patchKeys.length > 0;
+  useUnsavedChanges(hasDraft);
+  const form = base ? { ...base, ...draft?.patch } : undefined;
+  // Auto-alignment toggle and actor form a coupled write unit; conflict checks must cover all affected fields.
+  const affectedFields = new Set<PolicyField>(patchKeys);
+  if (affectedFields.has('enabled') || affectedFields.has('actor')) {
+    affectedFields.add('enabled');
+    affectedFields.add('actor');
+  }
+  const conflicts = base && draft
+    ? [...affectedFields].filter(key => base[key] !== draft.base[key]) : [];
+  const mergedServerFields = base && draft
+    ? (Object.keys(base) as PolicyField[]).filter(key => !affectedFields.has(key) && base[key] !== draft.base[key]) : [];
+  const serverChanged = !!policy && !!draft && (
+    policy.policy_version !== draft.baseVersion || conflicts.length > 0 || mergedServerFields.length > 0
+  );
+
+  function change(update: Partial<PolicyForm>) {
+    if (!policy || !base) return;
+    setDraft(previous => {
+      const origin = previous ?? { baseVersion: policy.policy_version, base, patch: {} };
+      const nextPatch: Partial<PolicyForm> = { ...origin.patch, ...update };
+      if (update.enabled === false) delete nextPatch.actor;
+      for (const key of Object.keys(nextPatch) as PolicyField[]) {
+        if (nextPatch[key] === base[key]) delete nextPatch[key];
+      }
+      return Object.keys(nextPatch).length ? { ...origin, patch: nextPatch } : undefined;
+    });
+    setSaved('');
+  }
+  function confirmConflictOverride() {
+    if (!policy || !base || !draft) return;
+    const nextPatch: Partial<PolicyForm> = { ...draft.patch };
+    // Preserve intent to update actor even if another maintainer disabled auto-alignment.
+    if ('actor' in nextPatch && !('enabled' in nextPatch) && !base.enabled) {
+      nextPatch.enabled = draft.base.enabled;
+    }
+    setDraft({ baseVersion: policy.policy_version, base, patch: nextPatch });
+  }
+  const readOnly = project.status !== 'active';
+  async function save() {
+    if (readOnly || !policy || !form || locked || conflicts.length > 0) return;
+    const patch = draft?.patch ?? {};
+    const input: PolicyInput = {};
+    if ('tiered' in patch) input.approval_mode = form.tiered ? 'tiered_auto' : 'manual_all';
+    if ('tier0' in patch) input.tier0_auto_enabled = form.tier0;
+    if ('budget' in patch) input.daily_llm_call_budget = Number(form.budget);
+    if ('enabled' in patch) {
+      input.auto_alignment_enabled = form.enabled;
+      input.auto_alignment_actor_user_id = form.enabled ? form.actor.trim() || null : null;
+    } else if ('actor' in patch && form.enabled) {
+      input.auto_alignment_actor_user_id = form.actor.trim() || null;
+    }
+    if ('cap' in patch) input.auto_alignment_daily_cap = Number(form.cap);
+    if (!Object.keys(input).length) {
+      setSaved('当前没有未保存的策略修改');
+      return;
+    }
+    setSaved('');
+    const data = await request.write(signal => putPolicy(id, input, signal), value => value);
+    if (data) { setDraft(undefined); setSaved('治理策略已保存'); }
+  }
+  return <div className={card}>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-semibold">审批与调用预算 {policy && <small>· v{policy.policy_version}</small>}</h3>
+      <button type="button" className="wb-btn wb-btn-border" disabled={busy} onClick={() => { setSaved(''); void request.refresh(); }}>刷新策略</button>
+    </div>
+    {readOnly && <p>项目只读，无法修改治理设置。</p>}
+    <RequestFeedback request={request}>
+      {policy && <p>服务端策略 v{policy.policy_version} · {policy.approval_mode === 'tiered_auto' ? '分级自动' : '全人工'} · L0 {policy.tier0_auto_enabled ? '开' : '关'} · 预算 {policy.daily_llm_call_budget} · 自动对齐 {policy.auto_alignment_enabled ? '开' : '关'} · 执行人 {policy.auto_alignment_actor_user_id ?? '无'} · 上限 {policy.auto_alignment_daily_cap}</p>}
+    </RequestFeedback>
+    {serverChanged && base && draft && (conflicts.length > 0 ? (
+      <div role="alert" className="space-y-2 rounded-lg bg-[var(--tint)] p-3">
+        <p>服务端策略已变化（当前 v{policy.policy_version}），与你正在编辑的字段存在冲突：{conflicts.map(key => `${fieldLabels[key]}（服务端最新：${formatPolicyValue(key, base)}）`).join('、')}。请确认是否保留草稿覆盖，或放弃草稿采用服务端版本。</p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="wb-btn wb-btn-border" onClick={confirmConflictOverride}>确认按草稿覆盖冲突字段</button>
+          <button type="button" className="wb-btn wb-btn-border" onClick={() => setDraft(undefined)}>放弃策略草稿</button>
+        </div>
+      </div>
+    ) : (
+      <p role="status">服务端策略已更新至 v{policy.policy_version}，未修改项已同步最新值；保存时仅提交你修改的字段。</p>
+    ))}
+    {!policy && busy && <p role="status">正在读取策略…</p>}
+    {form && <form onSubmit={e => { e.preventDefault(); void save(); }}>
+      <fieldset disabled={readOnly || locked} className="grid min-w-0 gap-3 disabled:opacity-70">
+        <label className="grid gap-1">审批模式<select className={field} value={form.tiered ? 'tiered_auto' : 'manual_all'} onChange={e => change({ tiered: e.target.value === 'tiered_auto' })}>
+          <option value="manual_all">全人工</option><option value="tiered_auto">分级自动（仅 L0）</option>
+        </select></label>
+        <label><input type="checkbox" checked={form.tier0} onChange={e => change({ tier0: e.target.checked })} /> 允许 L0 自动审批</label>
+        {form.tiered && form.tier0 && <p role="alert" className="rounded-lg bg-[var(--tint)] p-3">请再次确认，L0 补证范围仅限零歧义纯证据补证。当前服务端仍要求人工审批此类补证，仅允许既有概念描述的空白调整自动通过。高风险口径和用户纠错绝不自动批准。</p>}
+        <label className="grid gap-1">每日 LLM 调用预算<input className={field} type="number" required min={0} max={1000000} value={form.budget} onChange={e => change({ budget: e.target.value })} /></label>
+        <small className="text-[var(--sub)]">预算时区由服务端管理，默认 Asia/Shanghai。</small>
+        {warehouse && <>
+          <h4 className="border-t border-[var(--line)] pt-3 font-semibold">受控 B 漂移自动对齐</h4>
+          <label><input type="checkbox" checked={form.enabled} onChange={e => change({ enabled: e.target.checked })} /> 启用自动对齐</label>
+          <small className="text-[var(--sub)]">取消勾选并保存将关闭自动对齐并清空执行人，即使执行人已撤权也可停用。</small>
+          <label className="grid gap-1">执行人用户 ID<input className={field} disabled={!form.enabled} required={form.enabled} pattern=".*\S.*" maxLength={64} value={form.actor} onChange={e => change({ actor: e.target.value })} placeholder="需具备审校和知识资产权限" /></label>
+          <label className="grid gap-1">每日自动对齐上限<input className={field} type="number" required min={0} max={10000} value={form.cap} onChange={e => change({ cap: e.target.value })} /></label>
+          <small className="text-[var(--sub)]">静态扫描不消耗 LLM 预算，模型补证计入当日预算。</small>
+        </>}
+        <div><button disabled={conflicts.length > 0} className="wb-btn wb-btn-primary">保存治理策略</button>
+          {hasDraft && <button type="button" className="wb-btn wb-btn-border" onClick={() => setDraft(undefined)}>放弃策略草稿</button>}</div>
+      </fieldset>
+      {saved && <p role="status">{saved}</p>}
+    </form>}
+    {warehouse && hasDraft && <p>请先保存策略，再按已保存的执行人和额度触发任务。</p>}
+    {warehouse && (canAlign ? <Alignment id={id} onUnauthorized={onUnauthorized}
+      disabled={readOnly || hasDraft || locked || !policy?.auto_alignment_enabled} /> : <p>查看或触发任务需要知识资产权限。</p>)}
+  </div>;
+}
+
+function Alignment({ id, disabled, onUnauthorized }: { id: string; disabled: boolean; onUnauthorized?: Unauthorized }) {
+  const request = useGovernanceRequest(signal => getAutoAlignment(id, signal), onUnauthorized);
+  const { data: job, busy, locked, refresh } = request;
+  const recover = job && (job.partial || job.failed > 0 || job.state === 'failed');
+  return <section className="space-y-2 border-t border-[var(--line)] pt-3">
+    <h4 className="font-semibold">最近对齐任务</h4>
+    {job === null && <p>暂无任务</p>}
+    {job && <><p>{job.job_id} · {job.state} · B 版本 {job.b_version}</p>
+      <p>已处理 {job.processed} · 剩余 {job.remaining} · 失败 {job.failed}{job.partial && ' · 部分完成'}</p>
+      {job.error_code && <p role="alert">{job.error_code}，请刷新任务并核对失败候选（request_id {request.requestId ?? '未返回'}）</p>}</>}
+    <RequestFeedback request={request} />
+    <div className="flex flex-wrap gap-2">
+      <button className={recover ? 'wb-btn wb-btn-primary' : 'wb-btn wb-btn-border'} disabled={disabled || locked}
+        onClick={() => void request.write(signal => triggerAutoAlignment(id, signal), value => value)}>{recover ? '手动触发 / 恢复失败候选' : '手动触发'}</button>
+      <button className="wb-btn wb-btn-border" disabled={busy} onClick={refresh}>刷新任务</button>
+    </div>
+  </section>;
+}
+
+function DomainOwners({ project, onUnauthorized }: Props) {
+  const id = project.project_id;
+  const request = useGovernanceRequest(signal => getDomains(id, signal), onUnauthorized);
+  const domains = request.data?.items;
+  const [drafts, setDrafts] = useState(new Map<string, string>());
+  const [name, setName] = useState('');
+  const [notice, setNotice] = useState('');
+  const readOnly = project.status !== 'active';
+  useUnsavedChanges(!!name || drafts.size > 0);
+  function edit(key: string, value: string) {
+    const next = new Map(drafts);
+    if (value) next.set(key, value); else next.delete(key);
+    setDrafts(next);
+  }
+  async function assign(rowKey: string, owner: string | null) {
+    const key = rowKey || name.trim();
+    if (readOnly || request.locked || !domains || !key || owner === '') return;
+    setNotice('');
+    const data = await request.write(signal => putDomain(id, key, { owner_user_id: owner }, signal),
+      value => ({ items: [...domains.filter(row => row.domain_key !== key), value].sort((a,b) => a.domain_key.localeCompare(b.domain_key)) }));
+    if (!data) return;
+    setNotice(`${key} 已${owner ? '指定负责人' : '解除指派'}`);
+    if (!rowKey) setName('');
+    edit(rowKey, '');
+  }
+  return <section className={card} aria-label="业务域负责人">
+    <h3 className="font-semibold">业务域负责人</h3>
+    <RequestFeedback request={request} />
+    {notice && <p role="status">{notice}</p>}
+    {domains && !domains.length && <p>暂无登记业务域</p>}
+    {domains && <fieldset disabled={request.locked || readOnly} className="min-w-0 divide-y divide-[var(--line)] disabled:opacity-70">
+      {[undefined, ...domains].map(row => {
+        const key = row?.domain_key ?? '';
+        const owner = drafts.get(key) ?? '';
+        return <form key={key} className="space-y-2 py-3" onSubmit={e => {
+          e.preventDefault();
+          void assign(key, owner.trim());
+        }}>
+          {row && <p><strong>{key}</strong> · {row.owner_user_id ?? '未指派'} {row.description}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            {!key && <input className={field} required value={name} onChange={e => setName(e.target.value)} aria-label="新业务域" placeholder="新业务域" maxLength={128} />}
+            <input className={field} required value={owner} onChange={e => edit(key, e.target.value)} aria-label={`${key || '新业务域'}负责人 ID`} placeholder="负责人用户 ID" maxLength={64} />
+            <button className="wb-btn wb-btn-border">{key ? '指定负责人' : '登记业务域'}</button>
+            {row?.owner_user_id && <button className="wb-btn wb-btn-border" type="button" onClick={() => void assign(key, null)}>解除指派</button>}
+          </div>
+        </form>;
+      })}
+    </fieldset>}
+  </section>;
+}
