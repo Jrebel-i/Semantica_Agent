@@ -108,8 +108,11 @@ def _check_dataset(
             ds.columns = list(current.types)
             if current.unknown:
                 _block(ds, "unverified", "B1 存在未确定的分区列")
+            # A first formal B1 grain must still match the reviewed dataset keys below.
+            first_b1 = before and not before.grain and proof and proof.source == "verified_b1"
             if before and (
-                current.partitions != before.partitions or current.grain != before.grain
+                current.partitions != before.partitions
+                or (current.grain != before.grain and not first_b1)
             ):
                 _block(ds, "incompatible", "B1 分区或候选粒度键已变更")
             if not current.partitions.issubset({f.column for f in fields.values()}):
@@ -301,7 +304,10 @@ def check_physical(
     for item in items.values():
         if item.kind == "dataset":
             schema = _check_dataset(
-                item, items, tables.get(item.table_ref), previous.get(item.ref),
+                item,
+                items,
+                tables.get(item.table_ref),
+                previous.get(item.ref),
                 (grain_proofs or {}).get(item.table_ref),
             )
             if schema:

@@ -36,6 +36,7 @@ def history(
     job_id: Annotated[str | None, Query(max_length=64)] = None,
     risk: Annotated[str | None, Query(pattern="^L[123]$")] = None,
     cursor: Annotated[int, Query(ge=0)] = 0,
+    cause_version: Annotated[int, Query(ge=1, le=2)] = 1,
 ) -> ApiEnvelope[BuildPage]:
 
     return reply(
@@ -50,6 +51,24 @@ def history(
             job_id=job_id,
             risk=risk,
             cursor=cursor,
+            cause_version=cause_version,
+        ),
+    )
+
+
+@router.post("/coldstart")
+def coldstart(request: Request, project_id: str) -> ApiEnvelope[BuildItem]:
+    state = request.app.state
+    return reply(
+        request,
+        submit_build(
+            state.engine,
+            state.settings,
+            project_id,
+            require_actor(request),
+            BuildInput(mode="full", trigger_reason="R0 · B1 冷启动"),
+            get_request_id(request),
+            coldstart=True,
         ),
     )
 

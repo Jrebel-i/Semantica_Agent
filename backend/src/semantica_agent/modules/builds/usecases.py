@@ -98,6 +98,7 @@ def list_builds(
     job_id: str | None = None,
     risk: str | None = None,
     cursor: int = 0,
+    cause_version: int = 2,
 ) -> BuildPage:
     with impact_snapshot(engine) as session:
         project = project_for(session, pid, actor)
@@ -146,6 +147,13 @@ def list_builds(
                 status = "hidden" if ref in view.get("topics", {}) else "quarantine"
                 if all(c["recovery_basis"] for c in causes) and ref not in view["quarantine"]:
                     status = "recovered"
+                if cause_version == 1:
+                    from .diff import B_CAUSES
+
+                    causes = [
+                        dict(c, cause_code="physical") if c["cause_code"] in B_CAUSES else c
+                        for c in causes
+                    ]
                 affected.append(AssetImpact(ref=ref, status=status, causes=causes))
         return BuildPage.page_of(
             impacts_verified=verified,
@@ -240,6 +248,7 @@ def submit_build(
     request_id: str,
     *,
     event_ids: list[str] | None = None,
+    coldstart: bool = False,
     change=None,
 ) -> BuildItem:
     factory = create_session_factory(engine)
@@ -247,6 +256,8 @@ def submit_build(
         project = project_for(session, pid, actor, write=True)
         _available(session, pid)
         base = current_id(session, pid)
+        if coldstart and (base or project.project_type != "warehouse" or payload.mode != "full"):
+            raise AppError.conflict("COLDSTART_NOT_READY", "仅限尚未发布的数仓项目首次全量构建")
         if payload.mode == "incremental" and not base:
             raise AppError.conflict("FULL_BUILD_REQUIRED", "首次请执行全量构建")
         if change:
@@ -282,16 +293,15 @@ def submit_build(
     )
     with factory.begin() as session:
         lock_project(session, pid)
-        live = project_for(session, pid, actor, write=True)
-        if change:
+        if change or coldstart:
             from semantica_agent.modules.iam.usecases import resolve_job_actor
 
-            authorize(
-                resolve_job_actor(
-                    session, user_id=actor.user.user_id, job_id=request_id, project_id=pid
-                ),
-                pid,
+            actor = resolve_job_actor(
+                session, user_id=actor.user.user_id, job_id=request_id, project_id=pid
             )
+        live = project_for(session, pid, actor, write=True)
+        if change:
+            authorize(actor, pid)
             validate(session, live, change)
         _available(session, pid)
         existing = session.execute(
@@ -317,6 +327,11 @@ def submit_build(
             )
         from .events import check_approvals
 
+        if coldstart:
+            from .events import require_coldstart_event
+
+            require_coldstart_event(session, live, inputs)
+            check_scope(session, settings, pid, inputs)
         check_approvals(session, pid, inputs)
         job = None
         if event_ids:

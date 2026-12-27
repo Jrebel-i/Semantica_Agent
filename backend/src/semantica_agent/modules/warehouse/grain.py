@@ -36,7 +36,8 @@ class GrainProof:
 
 def _valid(columns, available):
     return (
-        isinstance(columns, list) and bool(columns)
+        isinstance(columns, list)
+        and bool(columns)
         and all(isinstance(c, str) and c and c in available for c in columns)
         and len(set(columns)) == len(columns)
     )
@@ -82,9 +83,7 @@ def infer_grain_candidates(table_snapshot, b3_tasks=()) -> list[list[str]]:
                     keys = node.args.get("partition_by") or []
                 elif isinstance(node, exp.Merge) and node.args.get("on"):
                     alias = node.this.alias_or_name
-                    keys = [
-                        c for c in node.args["on"].find_all(exp.Column) if c.table == alias
-                    ]
+                    keys = [c for c in node.args["on"].find_all(exp.Column) if c.table == alias]
                 else:
                     continue
                 if all(isinstance(k, exp.Column) for k in keys):
@@ -93,8 +92,16 @@ def infer_grain_candidates(table_snapshot, b3_tasks=()) -> list[list[str]]:
 
 
 def _digest(row, columns):
-    identity = [row.project_id, row.batch_id, row.table_fqn, row.scope_hash, row.schema_core_hash,
-                row.declaration_id, row.version, columns]
+    identity = [
+        row.project_id,
+        row.batch_id,
+        row.table_fqn,
+        row.scope_hash,
+        row.schema_core_hash,
+        row.declaration_id,
+        row.version,
+        columns,
+    ]
     return sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -118,10 +125,17 @@ def _batch(db, pid):
 
 def _audit(db, row, actor, reason=None):
     _record_audit(
-        db, action="grain_" + row.state.lower(), outcome="success", now=_utc_now(),
-        actor_user_id=actor.user.user_id, actor_username=actor.user.username,
-        session_id=actor.session_id, request_id=current_request_id.get() or uuid4().hex,
-        project_id=row.project_id, target_id=row.declaration_id, reason_code=reason,
+        db,
+        action="grain_" + row.state.lower(),
+        outcome="success",
+        now=_utc_now(),
+        actor_user_id=actor.user.user_id,
+        actor_username=actor.user.username,
+        session_id=actor.session_id,
+        request_id=current_request_id.get() or uuid4().hex,
+        project_id=row.project_id,
+        target_id=row.declaration_id,
+        reason_code=reason,
     )
 
 
@@ -140,8 +154,13 @@ def _terminate(db, row, actor, reason=None):
 
 
 def _result(row):
-    return dict(table_fqn=row.table_fqn, state=row.state, declaration_id=row.declaration_id,
-                version=row.version, grain_digest=row.grain_digest)
+    return dict(
+        table_fqn=row.table_fqn,
+        state=row.state,
+        declaration_id=row.declaration_id,
+        version=row.version,
+        grain_digest=row.grain_digest,
+    )
 
 
 def _verified_columns(row, table):
@@ -155,26 +174,39 @@ def _verified_columns(row, table):
 
 
 def _matches(item, batch, table):
-    return (table is not None and item.get("batch_id") == batch.batch_id
-            and item.get("scope_hash") == batch.scope_hash
-            and item.get("schema_core_hash") == table.schema_core_hash)
+    return (
+        table is not None
+        and item.get("batch_id") == batch.batch_id
+        and item.get("scope_hash") == batch.scope_hash
+        and item.get("schema_core_hash") == table.schema_core_hash
+    )
 
 
 def confirm_grain_declarations(db, *, project_id, actor, items, expected_batch_id=None):
     _authorize(db, project_id, actor, True)
     batch = _batch(db, project_id)
     names = [i["table_fqn"] for i in items]
-    tables = {t.table_fqn: t for t in db.scalars(
-        select(ZoneBTableSnapshot).filter_by(project_id=project_id, batch_id=batch.batch_id)
-        .where(ZoneBTableSnapshot.table_fqn.in_(names)).with_for_update()
-        .execution_options(populate_existing=True)
-    )}
-    previous = {r.table_fqn: r for r in db.scalars(
-        select(Declaration).filter_by(project_id=project_id, batch_id=batch.batch_id,
-                                      scope_hash=batch.scope_hash)
-        .where(Declaration.table_fqn.in_(names)).order_by(Declaration.version).with_for_update()
-        .execution_options(populate_existing=True)
-    )}
+    tables = {
+        t.table_fqn: t
+        for t in db.scalars(
+            select(ZoneBTableSnapshot)
+            .filter_by(project_id=project_id, batch_id=batch.batch_id)
+            .where(ZoneBTableSnapshot.table_fqn.in_(names))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    }
+    previous = {
+        r.table_fqn: r
+        for r in db.scalars(
+            select(Declaration)
+            .filter_by(project_id=project_id, batch_id=batch.batch_id, scope_hash=batch.scope_hash)
+            .where(Declaration.table_fqn.in_(names))
+            .order_by(Declaration.version)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    }
     results = []
     seen = set()
     for item in items:
@@ -206,13 +238,20 @@ def confirm_grain_declarations(db, *, project_id, actor, items, expected_batch_i
                 continue
             _terminate(db, prior, actor)
         row = Declaration(
-            project_id=project_id, batch_id=batch.batch_id, table_fqn=name,
-            scope_hash=batch.scope_hash, schema_core_hash=table.schema_core_hash,
-            declaration_id=uuid4().hex, version=prior.version + 1 if prior else 1,
-            supersedes_id=prior.declaration_id if prior else None, state="CONFIRMED",
-            grain_columns_json=json.dumps(columns), business_meaning=item.get("business_meaning"),
+            project_id=project_id,
+            batch_id=batch.batch_id,
+            table_fqn=name,
+            scope_hash=batch.scope_hash,
+            schema_core_hash=table.schema_core_hash,
+            declaration_id=uuid4().hex,
+            version=prior.version + 1 if prior else 1,
+            supersedes_id=prior.declaration_id if prior else None,
+            state="CONFIRMED",
+            grain_columns_json=json.dumps(columns),
+            business_meaning=item.get("business_meaning"),
             evidence_refs_json=json.dumps(item.get("evidence_refs", [])),
-            confirmed_by_user_id=actor.user.user_id, confirmed_at=_utc_now(),
+            confirmed_by_user_id=actor.user.user_id,
+            confirmed_at=_utc_now(),
         )
         row.grain_digest = _digest(row, columns)
         db.add(row)
@@ -227,21 +266,29 @@ def revoke_grain_declaration(
     db, *, project_id, actor, declaration_id, reason, expected=None, expected_batch_id=None
 ):
     _authorize(db, project_id, actor, True)
-    row = db.scalar(select(Declaration).filter_by(
-        project_id=project_id, declaration_id=declaration_id
-    ).with_for_update().execution_options(populate_existing=True))
+    row = db.scalar(
+        select(Declaration)
+        .filter_by(project_id=project_id, declaration_id=declaration_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if not row or row.state != "CONFIRMED" or not reason or not reason.strip():
         raise AppError.conflict("GRAIN_REVOKE_INVALID", "需指定有效声明与撤销理由")
     if expected is not None:
         batch = _batch(db, project_id)
-        table = db.scalar(select(ZoneBTableSnapshot).filter_by(
-            project_id=project_id, batch_id=batch.batch_id, table_fqn=row.table_fqn
-        ).with_for_update())
-        if (expected_batch_id not in (None, batch.batch_id)
-                or expected.get("table_fqn") != row.table_fqn
-                or not _matches(expected, batch, table)
-                or not _matches(expected, batch, row) or row.batch_id != batch.batch_id
-                or row.scope_hash != batch.scope_hash):
+        table = db.scalar(
+            select(ZoneBTableSnapshot)
+            .filter_by(project_id=project_id, batch_id=batch.batch_id, table_fqn=row.table_fqn)
+            .with_for_update()
+        )
+        if (
+            expected_batch_id not in (None, batch.batch_id)
+            or expected.get("table_fqn") != row.table_fqn
+            or not _matches(expected, batch, table)
+            or not _matches(expected, batch, row)
+            or row.batch_id != batch.batch_id
+            or row.scope_hash != batch.scope_hash
+        ):
             raise AppError.conflict("GRAIN_SNAPSHOT_CHANGED", "快照已变更")
     _terminate(db, row, actor, reason.strip())
     return _result(row)
@@ -251,18 +298,29 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
     _authorize(db, project_id, actor, False)
     batch = _batch(db, project_id)
     table = ZoneBTableSnapshot
-    ranked = select(
-        Declaration.declaration_id, Declaration.table_fqn, Declaration.schema_core_hash,
-        func.row_number().over(partition_by=Declaration.table_fqn,
-                               order_by=Declaration.version.desc()).label("rank"),
-    ).filter_by(
-        project_id=project_id, batch_id=batch.batch_id, scope_hash=batch.scope_hash
-    ).subquery()
-    query = select(table, Declaration).select_from(table).outerjoin(
-        ranked, (ranked.c.table_fqn == table.table_fqn) & (ranked.c.rank == 1)
-        & (ranked.c.schema_core_hash == table.schema_core_hash)
-    ).outerjoin(Declaration, Declaration.declaration_id == ranked.c.declaration_id).where(
-        table.project_id == project_id, table.batch_id == batch.batch_id
+    ranked = (
+        select(
+            Declaration.declaration_id,
+            Declaration.table_fqn,
+            Declaration.schema_core_hash,
+            func.row_number()
+            .over(partition_by=Declaration.table_fqn, order_by=Declaration.version.desc())
+            .label("rank"),
+        )
+        .filter_by(project_id=project_id, batch_id=batch.batch_id, scope_hash=batch.scope_hash)
+        .subquery()
+    )
+    query = (
+        select(table, Declaration)
+        .select_from(table)
+        .outerjoin(
+            ranked,
+            (ranked.c.table_fqn == table.table_fqn)
+            & (ranked.c.rank == 1)
+            & (ranked.c.schema_core_hash == table.schema_core_hash),
+        )
+        .outerjoin(Declaration, Declaration.declaration_id == ranked.c.declaration_id)
+        .where(table.project_id == project_id, table.batch_id == batch.batch_id)
     )
     if database:
         query = query.where(table.database_name == database)
@@ -275,8 +333,11 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
             query = query.where(func.coalesce(Declaration.state, "UNCONFIRMED") == state)
         if state != "UNCONFIRMED":
             candidates = db.execute(query.with_only_columns(Declaration, table.columns_json))
-            invalid = [row[0].declaration_id for row in candidates
-                       if _verified_columns(row[0], row) is None]
+            invalid = [
+                row[0].declaration_id
+                for row in candidates
+                if _verified_columns(row[0], row) is None
+            ]
             match = Declaration.declaration_id.in_(invalid)
             query = query.where(match if state == "INVALID" else ~match)
     total = db.scalar(select(func.count()).select_from(query.subquery()))
@@ -284,9 +345,11 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
         query.order_by(table.table_fqn).offset((page - 1) * page_size).limit(page_size)
     ).all()
     tasks = defaultdict(list)
-    for task in db.scalars(select(ZoneBTaskSnapshot).filter_by(
-        project_id=project_id, batch_id=batch.batch_id
-    ).where(ZoneBTaskSnapshot.output_table_fqn.in_([t.table_fqn for t, _ in rows]))):
+    for task in db.scalars(
+        select(ZoneBTaskSnapshot)
+        .filter_by(project_id=project_id, batch_id=batch.batch_id)
+        .where(ZoneBTaskSnapshot.output_table_fqn.in_([t.table_fqn for t, _ in rows]))
+    ):
         tasks[task.output_table_fqn].append(task)
     items = []
     for t, row in rows:
@@ -294,22 +357,40 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
         columns = _verified_columns(row, t) if row else []
         if columns is None:
             item.update(state="INVALID", error_code="GRAIN_DECLARATION_INVALID")
-        items.append(dict(
-            item, batch_id=batch.batch_id, scope_hash=batch.scope_hash,
-            schema_core_hash=t.schema_core_hash, database_name=t.database_name,
-            table_name=t.table_name, raw_grain_candidates=json.loads(t.grain_candidates_json),
-            inferred_grain_candidates=infer_grain_candidates(t, tasks[t.table_fqn]),
-            columns=columns or [],
-        ))
+        items.append(
+            dict(
+                item,
+                batch_id=batch.batch_id,
+                scope_hash=batch.scope_hash,
+                schema_core_hash=t.schema_core_hash,
+                database_name=t.database_name,
+                table_name=t.table_name,
+                raw_grain_candidates=json.loads(t.grain_candidates_json),
+                inferred_grain_candidates=infer_grain_candidates(t, tasks[t.table_fqn]),
+                columns=columns or [],
+            )
+        )
     return dict(
-        items=items, page=page, page_size=page_size, total=total,
+        items=items,
+        page=page,
+        page_size=page_size,
+        total=total,
         total_pages=(total + page_size - 1) // page_size,
     )
 
 
 def resolve_grain_proof(
-    db, *, project_id, batch_id, table_fqn, scope_hash, schema_core_hash,
-    raw_grain_candidates, frozen_proof=None, actor_user_id=None, declarations=None,
+    db,
+    *,
+    project_id,
+    batch_id,
+    table_fqn,
+    scope_hash,
+    schema_core_hash,
+    raw_grain_candidates,
+    frozen_proof=None,
+    actor_user_id=None,
+    declarations=None,
     permission="distill:manage",
 ) -> GrainProof | None:
     if not isinstance(raw_grain_candidates, list):
@@ -317,7 +398,17 @@ def resolve_grain_proof(
     if raw_grain_candidates:
         if frozen_proof is not None or not _valid(raw_grain_candidates, raw_grain_candidates):
             return None
-        return GrainProof("verified_b1", raw_grain_candidates)
+        identity = [
+            project_id,
+            batch_id,
+            table_fqn,
+            scope_hash,
+            schema_core_hash,
+            "verified_b1",
+            raw_grain_candidates,
+        ]
+        digest = sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        return GrainProof("verified_b1", raw_grain_candidates, grain_digest=digest)
     if frozen_proof is not None:
         if isinstance(frozen_proof, GrainProof):
             frozen_proof = vars(frozen_proof)
@@ -327,8 +418,12 @@ def resolve_grain_proof(
             return None
         proof = dict(table_fqn=table_fqn, schema_core_hash=schema_core_hash)
         proof.update(frozen_proof, affected_refs=[table_fqn])
-        manifest = dict(project_id=project_id, b_version=batch_id, scope_hash=scope_hash,
-                        grain_proofs={table_fqn: proof})
+        manifest = dict(
+            project_id=project_id,
+            b_version=batch_id,
+            scope_hash=scope_hash,
+            grain_proofs={table_fqn: proof},
+        )
         if frozen_proof.get("schema_core_hash", schema_core_hash) != schema_core_hash:
             return None
         if actor_user_id:
@@ -338,17 +433,28 @@ def resolve_grain_proof(
         if active_grain_blocks(db, project_id, manifest):
             return None
         return GrainProof(
-            "verified_declaration", proof["columns"], proof["declaration_id"],
-            proof["version"], proof["grain_digest"],
+            "verified_declaration",
+            proof["columns"],
+            proof["declaration_id"],
+            proof["version"],
+            proof["grain_digest"],
         )
     if declarations is None:
         declarations = load_grain_declarations(
-            db, project_id, batch_id, scope_hash, [table_fqn],
-            actor_user_id=actor_user_id, permission=permission,
+            db,
+            project_id,
+            batch_id,
+            scope_hash,
+            [table_fqn],
+            actor_user_id=actor_user_id,
+            permission=permission,
         )
     row = declarations.get(table_fqn)
     if not row or (row.project_id, row.batch_id, row.scope_hash, row.schema_core_hash) != (
-        project_id, batch_id, scope_hash, schema_core_hash
+        project_id,
+        batch_id,
+        scope_hash,
+        schema_core_hash,
     ):
         return None
     columns = _verified_columns(row, row)
@@ -365,8 +471,10 @@ def load_grain_declarations(
     """Read a single committed projection for ledger and SQL admission, without ORM autoflush."""
     if not names or _latest_import(db, pid) != (batch, scope):
         return {}
-    query = _declarations(pid, batch, scope).add_columns(Declaration.grain_columns_json).where(
-        Declaration.table_fqn.in_(names)
+    query = (
+        _declarations(pid, batch, scope)
+        .add_columns(Declaration.grain_columns_json)
+        .where(Declaration.table_fqn.in_(names))
     )
     if actor_user_id:
         try:
@@ -387,12 +495,29 @@ def load_grain_declarations(
 def _declarations(pid, batch, scope):
     """Only the runtime projection may add columns beyond the builder grant."""
     d, t = Declaration, ZoneBTableSnapshot
-    return select(
-        d.project_id, d.declaration_id, d.batch_id, d.table_fqn, d.scope_hash, d.schema_core_hash,
-        d.grain_digest, d.version, t.columns_json, t.grain_candidates_json,
-    ).join(t, (t.project_id == d.project_id) & (t.table_fqn == d.table_fqn)
-           & (t.batch_id == d.batch_id) & (t.schema_core_hash == d.schema_core_hash)).where(
-        d.project_id == pid, d.batch_id == batch, d.scope_hash == scope, d.state == "CONFIRMED"
+    return (
+        select(
+            d.project_id,
+            d.declaration_id,
+            d.batch_id,
+            d.table_fqn,
+            d.scope_hash,
+            d.schema_core_hash,
+            d.grain_digest,
+            d.version,
+            t.columns_json,
+            t.grain_candidates_json,
+        )
+        .join(
+            t,
+            (t.project_id == d.project_id)
+            & (t.table_fqn == d.table_fqn)
+            & (t.batch_id == d.batch_id)
+            & (t.schema_core_hash == d.schema_core_hash),
+        )
+        .where(
+            d.project_id == pid, d.batch_id == batch, d.scope_hash == scope, d.state == "CONFIRMED"
+        )
     )
 
 
@@ -402,7 +527,11 @@ def grain_reason(pid, proof, ref):
 
 def active_grain_blocks(db, project_id, manifest, *, authorized=True) -> dict[str, list[str]]:
     """Caller binds the transaction. Only the nine builder-readable columns are needed."""
-    proofs = manifest.get("grain_proofs", {})
+    proofs = {
+        name: proof
+        for name, proof in manifest.get("grain_proofs", {}).items()
+        if proof.get("source") != "verified_b1"
+    }
     if not proofs:
         return {}
     live = {}
@@ -415,21 +544,27 @@ def active_grain_blocks(db, project_id, manifest, *, authorized=True) -> dict[st
         )
         if runtime:
             query = query.add_columns(Declaration.grain_columns_json)
-        rows = db.execute(query.where(
-            Declaration.declaration_id.in_([p["declaration_id"] for p in proofs.values()])
-        ))
+        rows = db.execute(
+            query.where(
+                Declaration.declaration_id.in_([p["declaration_id"] for p in proofs.values()])
+            )
+        )
         live = {r.declaration_id: r for r in rows}
     blocks = defaultdict(list)
     for name, proof in proofs.items():
         row = live.get(proof["declaration_id"])
-        if (row and manifest["project_id"] == project_id
-                and latest == (row.batch_id, row.scope_hash)
-                and row.table_fqn == name == proof["table_fqn"]
-                and row.schema_core_hash == proof["schema_core_hash"]
-                and row.version == proof["version"] and json.loads(row.grain_candidates_json) == []
-                and (not runtime or _verified_columns(row, row) == proof["columns"])
-                and _valid(proof["columns"], _names(row))
-                and row.grain_digest == proof["grain_digest"] == _digest(row, proof["columns"])):
+        if (
+            row
+            and manifest["project_id"] == project_id
+            and latest == (row.batch_id, row.scope_hash)
+            and row.table_fqn == name == proof["table_fqn"]
+            and row.schema_core_hash == proof["schema_core_hash"]
+            and row.version == proof["version"]
+            and json.loads(row.grain_candidates_json) == []
+            and (not runtime or _verified_columns(row, row) == proof["columns"])
+            and _valid(proof["columns"], _names(row))
+            and row.grain_digest == proof["grain_digest"] == _digest(row, proof["columns"])
+        ):
             continue
         for ref in proof["affected_refs"]:
             blocks[ref].append(grain_reason(project_id, proof, ref))
@@ -438,6 +573,9 @@ def active_grain_blocks(db, project_id, manifest, *, authorized=True) -> dict[st
 
 def _latest_import(db, pid):
     b = DtbPullBatch
-    return db.execute(select(b.batch_id, b.scope_hash).where(
-        b.project_id == pid, b.status == "succeeded", b.snapshot_status == "imported"
-    ).order_by(b.created_at.desc(), b.batch_id.desc()).limit(1)).first()
+    return db.execute(
+        select(b.batch_id, b.scope_hash)
+        .where(b.project_id == pid, b.status == "succeeded", b.snapshot_status == "imported")
+        .order_by(b.created_at.desc(), b.batch_id.desc())
+        .limit(1)
+    ).first()

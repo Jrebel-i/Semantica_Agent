@@ -538,6 +538,42 @@ def _semantics(
         actor_user_id=actor_user_id,
         grain_permission=grain_permission,
     )
+    # A reviewed declaration can precede the first logical dataset. Freeze only
+    # confirmed tables, leaving the rest of the catalog available to discovery.
+    modeled = {a.table_ref for a in assets.values() if a.kind == "dataset"}
+    unmodeled = {
+        n["payload"]["table_fqn"]: n
+        for n in nodes.values()
+        if n["zone"] == "B" and n["id"].removeprefix("table:") not in modeled
+    }
+    if unmodeled:
+        from ..warehouse.grain import load_grain_declarations, resolve_grain_proof
+
+        declarations = load_grain_declarations(
+            session,
+            project.project_id,
+            view["b_version"],
+            view["scope_hash"],
+            [name for name, node in unmodeled.items() if not node["payload"]["grain_candidates"]],
+            actor_user_id=actor_user_id,
+            permission=grain_permission,
+        )
+        for name, node in unmodeled.items():
+            raw = node["payload"]["grain_candidates"]
+            if not raw and name not in declarations:
+                continue
+            proof = resolve_grain_proof(
+                session,
+                project_id=project.project_id,
+                batch_id=view["b_version"],
+                table_fqn=name,
+                scope_hash=view["scope_hash"],
+                schema_core_hash=node["schema_core_hash"],
+                raw_grain_candidates=raw,
+                declarations=declarations,
+            )
+            if proof:
+                proofs[name] = proof
     view["metric_index"] = metric_index(assets)
     links = _reviewed_links(session, project.project_id, view, assets, files, allow_stale)
     paragraph_reviews = defaultdict(list)
@@ -627,10 +663,12 @@ def _semantics(
             for parent in node["sources"]:
                 edges[parent].add(ref)
         for name, proof in sorted(proofs.items()):
-            if proof.source != "verified_declaration":
+            if proof.source not in ("verified_declaration", "verified_b1"):
                 continue
             key = "table:" + name
             affected = sorted((_walk(edges, [key]) - {key}) & nodes.keys())
+            if name in unmodeled:
+                affected = [key]
             if affected:
                 view.setdefault("grain_proofs", {})[name] = dict(
                     asdict(proof),

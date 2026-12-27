@@ -175,21 +175,33 @@ def analyze(
                         # Leave invalid B1 data to the physical schema validator.
                         continue
                 declarations = load_grain_declarations(
-                    session, project.project_id, batch_id, batch.scope_hash,
+                    session,
+                    project.project_id,
+                    batch_id,
+                    batch.scope_hash,
                     [n for n, raw in candidates.items() if raw == []],
-                    actor_user_id=actor_user_id, permission=grain_permission,
+                    actor_user_id=actor_user_id,
+                    permission=grain_permission,
                 )
                 for name, raw in candidates.items():
                     table = tables[name]
                     proof = resolve_grain_proof(
-                        session, project_id=project.project_id, batch_id=batch_id, table_fqn=name,
-                        scope_hash=batch.scope_hash, schema_core_hash=table.schema_core_hash,
-                        raw_grain_candidates=raw, declarations=declarations,
+                        session,
+                        project_id=project.project_id,
+                        batch_id=batch_id,
+                        table_fqn=name,
+                        scope_hash=batch.scope_hash,
+                        schema_core_hash=table.schema_core_hash,
+                        raw_grain_candidates=raw,
+                        declarations=declarations,
                     )
                     if proof:
                         proofs[name] = proof
             check_physical(
-                items, tables, previous, grain_proofs=proofs,
+                items,
+                tables,
+                previous,
+                grain_proofs=proofs,
                 verify_join=verify_join if batch else None,
             )
         else:
@@ -203,7 +215,7 @@ def analyze(
 
 
 def require_promotions(
-    session, project, files, batch_id, impact, *, actor_user_id, grain_permission
+    session, project, files, batch_id, impact, *, revision=None, actor_user_id, grain_permission
 ):
     if not (promotions := impact.get("promotions")):
         return
@@ -225,9 +237,27 @@ def require_promotions(
         grain_permission=grain_permission,
         reviewing={change["ref"] for change in impact["changed_keys"] if change["kind"] == "join"},
     )
-    for ref in promotions:
-        if not items[ref].sql_eligible:
-            raise AppError.conflict("PROMOTION_UNVERIFIED", f"{ref} 转正缺少 B1 物理或映射证明")
+    from ..builds.policy import baseline
+    from ..builds.usecases import current_id
+    from .promotions import promotion_verified
+
+    # The ledger's read-only physical eligibility probe accepts a list of existing refs.
+    if isinstance(promotions, list) and not files and revision is None:
+        if not all(items[ref].sql_eligible for ref in promotions):
+            raise AppError.conflict("PROMOTION_UNVERIFIED", "缺少 B1 物理或映射证明")
+        return
+    if not isinstance(promotions, dict):
+        raise AppError.conflict("PROMOTION_UNVERIFIED", "缺少转正原始定义")
+    pid = project.project_id
+    release = current_id(session, pid)
+    view = baseline(session, pid, release) if release else None
+    for ref, original in promotions.items():
+        if not items[ref].sql_eligible or not promotion_verified(
+            session, pid, ref, original, items[ref].payload, revision, view
+        ):
+            raise AppError.conflict(
+                "PROMOTION_UNVERIFIED", f"{ref} 转正缺少物理资格、业务等价或上游证明"
+            )
 
 
 def read_ledger(
@@ -265,8 +295,13 @@ def read_ledger(
             docs = {path: parse_file(project_id, path, text) for path, text in raw.items()}
         version = batch.batch_id if batch else None
         items = analyze(
-            session, project, docs, version, current_tree=target == head and batch == latest,
-            actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+            session,
+            project,
+            docs,
+            version,
+            current_tree=target == head and batch == latest,
+            actor_user_id=actor.user.user_id,
+            grain_permission="knowledge:assets",
         )
         from ..builds.visibility import clean_links
 
@@ -330,8 +365,13 @@ def preview_change(
         files = _current_files(session, project_id)
         docs = load_documents(files.values())
         assets = analyze(
-            session, project, docs, change.batch_id, include_yaml=False,
-            actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+            session,
+            project,
+            docs,
+            change.batch_id,
+            include_yaml=False,
+            actor_user_id=actor.user.user_id,
+            grain_permission="knowledge:assets",
         )
         field = assets.get(f"field:{change.dataset}.{change.field}")
         if not field:
@@ -372,8 +412,13 @@ def preview_change(
             issue = validation.issues[0]
             raise AppError.invalid(issue.code, f"{issue.path} · {issue.message}")
         proposed = analyze(
-            session, project, {**docs, path: doc}, change.batch_id, include_yaml=False,
-            actor_user_id=actor.user.user_id, grain_permission="knowledge:assets",
+            session,
+            project,
+            {**docs, path: doc},
+            change.batch_id,
+            include_yaml=False,
+            actor_user_id=actor.user.user_id,
+            grain_permission="knowledge:assets",
         )
         validate_mapping_delta(assets, proposed, ref)
         return MappingPreview(
@@ -459,20 +504,36 @@ def remap_field(doc, dataset, field, column):
 
 
 def validate_ledger_draft(
-    session: Session, project: Project, batch_id: str, path: str, doc: dict[str, Any],
-    *, actor_user_id: str, grain_permission: str,
+    session: Session,
+    project: Project,
+    batch_id: str,
+    path: str,
+    doc: dict[str, Any],
+    *,
+    actor_user_id: str,
+    grain_permission: str,
 ) -> None:
     """Recheck a single ledger edit against the frozen source, including unchanged metrics."""
     docs = load_documents(_current_files(session, project.project_id).values())
     if path not in docs or not path.startswith(("semantic_models/", "mappings/")):
         raise _invalid("映射台账仅支持修改现有映射文件")
     before = analyze(
-        session, project, docs, batch_id, include_yaml=False,
-        actor_user_id=actor_user_id, grain_permission=grain_permission,
+        session,
+        project,
+        docs,
+        batch_id,
+        include_yaml=False,
+        actor_user_id=actor_user_id,
+        grain_permission=grain_permission,
     )
     after = analyze(
-        session, project, {**docs, path: doc}, batch_id, include_yaml=False,
-        actor_user_id=actor_user_id, grain_permission=grain_permission,
+        session,
+        project,
+        {**docs, path: doc},
+        batch_id,
+        include_yaml=False,
+        actor_user_id=actor_user_id,
+        grain_permission=grain_permission,
     )
     changes = [
         item

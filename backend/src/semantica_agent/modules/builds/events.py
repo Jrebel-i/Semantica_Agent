@@ -406,6 +406,38 @@ def check_approvals(session, pid, inputs):
                 require_permission(actor, permission, project_id=pid)
 
 
+def require_coldstart_event(session, project, inputs):
+    """Compare the current A/B/C heads with the compiled inputs under the project lock."""
+    from ..documents.snapshots import current_snapshot_ref
+    from ..warehouse.publication import latest_success
+
+    pid = project.project_id
+    batch = latest_success(session, pid)
+    if (
+        project.project_type != "warehouse"
+        or (project.git_head or "empty_tree") != "empty_tree"
+        or current_snapshot_ref(session, pid) != "a_snap_empty"
+        or not batch
+        or batch.snapshot_status != "imported"
+        or batch.batch_id != inputs["b_version"]
+        or batch.manifest_sha256 != inputs["manifest_sha256"]
+        or batch.scope_hash != inputs["scope_hash"]
+    ):
+        raise AppError.conflict("COLDSTART_NOT_READY", "冷启动输入已变化，请重试")
+    event = session.get(BackgroundJob, batch.build_job_id) if batch and batch.build_job_id else None
+    if (
+        not event
+        or event.project_id != pid
+        or event.kind != "s07_build"
+        or not _owned(session, event)
+        or not covered(json.loads(event.payload_json), inputs)
+        or inputs["a_version"] != "a_snap_empty"
+        or inputs["c_commit"] != "empty_tree"
+        or not any(n["zone"] == "B" and n["kind"] == "table" for n in inputs["graph"])
+    ):
+        raise AppError.conflict("COLDSTART_NOT_READY", "需要已获批且已导入的可查询 B1、空 A 和空 C")
+
+
 def _pending():
     return select(BackgroundJob).where(
         BackgroundJob.state == "pending_dispatch",
