@@ -21,6 +21,7 @@ const counts = (row: Record<string, unknown>, keys: string[]) => keys.every(key 
 function policy(v: unknown): v is Schema['PolicyData'] {
   return object(v) && (v.approval_mode === 'manual_all' || v.approval_mode === 'tiered_auto') &&
     typeof v.tier0_auto_enabled === 'boolean' && typeof v.auto_alignment_enabled === 'boolean' &&
+    (v.allow_mcp_knowledge_contributions === undefined || typeof v.allow_mcp_knowledge_contributions === 'boolean') &&
     (v.auto_alignment_actor_user_id == null ? !v.auto_alignment_enabled :
       idString(v.auto_alignment_actor_user_id) && v.auto_alignment_actor_user_id.length <= 64) &&
     count(v.policy_version) && v.policy_version > 0 && count(v.daily_llm_call_budget) && v.daily_llm_call_budget <= 1000000 &&
@@ -68,6 +69,7 @@ export const putPolicy = (id: string, body: PolicyInput, signal?: AbortSignal) =
     policy(v) &&
     (body.approval_mode === undefined || v.approval_mode === body.approval_mode) &&
     (body.tier0_auto_enabled === undefined || v.tier0_auto_enabled === body.tier0_auto_enabled) &&
+    (body.allow_mcp_knowledge_contributions === undefined || v.allow_mcp_knowledge_contributions === body.allow_mcp_knowledge_contributions) &&
     (body.daily_llm_call_budget === undefined || v.daily_llm_call_budget === body.daily_llm_call_budget) &&
     (body.auto_alignment_enabled === undefined || v.auto_alignment_enabled === body.auto_alignment_enabled) &&
     (body.auto_alignment_daily_cap === undefined || v.auto_alignment_daily_cap === body.auto_alignment_daily_cap) &&

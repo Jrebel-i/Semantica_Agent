@@ -521,6 +521,7 @@ describe('PersonalMcpSaFlow integration', () => {
             project_id: string;
             name_suffix: string;
             scope: string;
+            allow_knowledge_contributions: boolean;
             expires_days: number;
           };
           if (body.name_suffix === 'dup') {
@@ -543,6 +544,7 @@ describe('PersonalMcpSaFlow integration', () => {
             client_id: `sa_${body.project_id}_alice_${body.name_suffix}`,
             name_suffix: body.name_suffix,
             scope: body.scope,
+            allow_knowledge_contributions: body.allow_knowledge_contributions,
             scope_label: '仅知识检索',
             required_permissions: ['ask:chat'],
             secret_prefix: 'sda_sa_••••7788',
@@ -610,11 +612,19 @@ describe('PersonalMcpSaFlow integration', () => {
       );
       expect(dtbOption?.disabled).toBe(true);
 
+      const contribution = screen.getByLabelText(/允许通过外部 MCP 提交知识纠错与补充/);
+      expect(contribution).not.toBeChecked();
+      expect(screen.getByTestId('sa-row-sa_existing01')).toHaveTextContent('未授权知识贡献');
+      const issuedFlags = () => fetchMock.mock.calls
+        .filter(([path, init]) => path === '/api/v1/me/service-accounts' && init?.method === 'POST')
+        .map(([, init]) => JSON.parse(String(init?.body)).allow_knowledge_contributions);
       // Conflict feedback keeps issue modal open
       await user.type(screen.getByTestId('input-sa-name-suffix'), 'dup');
       await user.click(screen.getByTestId('btn-submit-issue-sa'));
       expect(await screen.findByTestId('issue-sa-error')).toHaveTextContent('SA_NAME_CONFLICT');
 
+      expect(issuedFlags()).toEqual([false]);
+      await user.click(contribution);
       // Issue valid SA -> one-time secret modal appears
       await user.clear(screen.getByTestId('input-sa-name-suffix'));
       await user.type(screen.getByTestId('input-sa-name-suffix'), 'cursor_cli');
@@ -636,6 +646,8 @@ describe('PersonalMcpSaFlow integration', () => {
         expect(screen.queryByTestId('sa-one-time-secret-modal')).not.toBeInTheDocument();
       });
       expect(document.body.innerHTML).not.toContain(issuedToken);
+      expect(issuedFlags()).toEqual([false, true]);
+      expect(await screen.findByTestId('sa-row-sa_new123456')).toHaveTextContent('允许知识贡献');
       await user.click(await screen.findByText('预览'));
       expect(screen.getByTestId('agents-preview')).toHaveTextContent('Doris');
       await user.click(screen.getByText('复制 AGENTS.md'));

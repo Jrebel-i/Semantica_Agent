@@ -48,10 +48,14 @@ function CaseForm({data,projectId,denied,done,draft,change,reset}:Editor & {data
   </form>;
 }
 
+export const isVerifiableSource = (s: Record<string, unknown>) =>
+  typeof s.requires_personal_verification === 'boolean' ? s.requires_personal_verification : s.source_channel === 'correction';
+
 type Resolve=(op:ResolutionOp | ResolutionOp[])=>void;
 function Resolutions({detail,resolve,data,draft,change,reset}:Editor & {detail:Detail;resolve:Resolve;data?:EvolutionCase}) {
   const {note,conclusions}=draft;
-  const sources=detail.revision_sources?.filter(s=>s.source_channel==='correction' && s.source_id) ?? [];
+  const sources=detail.revision_sources?.filter(s=>isVerifiableSource(s) && s.source_id) ?? [];
+  const verification=sources.some(s=>s.source_channel==='gaps')?'个人核验':'纠错核验';
   const ids=[...new Set(sources.map(s=>String(s.source_id)))];
   const staged=Object.keys(conclusions).length>0;
   const complete=ids.length>0 && ids.every(id=>Object.hasOwn(conclusions,id));
@@ -81,16 +85,17 @@ function Resolutions({detail,resolve,data,draft,change,reset}:Editor & {detail:D
       <button key={String(p.item_id)} className={field} disabled={!note.trim()} onClick={()=>resolve({op:'resolve_pending',item_id:String(p.item_id),resolution_note:note.trim()})}>核实 · {String(p.description)}</button>)}
     {detail.ambiguous_candidates?.map(p=>Array.isArray(p.candidates) && p.candidates.map(id=><button key={`${p.item_id}:${id}`} className={field} onClick={()=>resolve({op:'select_candidate',item_id:String(p.item_id),candidate_id:String(id)})}>选择 {String(id)}</button>))}
     </fieldset>
-    {staged && <small>请先提交全部纠错核验或重置裁决。</small>}
+    {staged && <small>请先提交全部{verification}或重置裁决。</small>}
     {sources.map(s=>{
       const id=String(s.source_id);
       const claim=data?.claim_groups.find(group=>group.signal_ids.some(signal=>signal===s.signal_id))?.claim;
       const summary=data?.signals.find(signal=>signal.signal_id===s.signal_id)?.summary;
-      return <label key={id}>纠错 {id} · {claim} · {summary}
+      const kind=s.source_channel==='gaps'?'主动补充':'纠错';
+      return <label key={id}>{[`${kind} ${id}`,claim,summary].filter(Boolean).join(' · ')}
       <select className={field} value={conclusions[id] ?? ''} onChange={e=>change({conclusions:{...conclusions,[id]:e.target.value as SideDraft['conclusions'][string]}})}>
         <option disabled value="">核验结论</option><option value="accepted">采纳</option><option value="partially_accepted">部分采纳</option><option value="rejected">不采纳</option><option value="unrelated">无关</option>
       </select></label>;})}
-    {!!ids.length && <button className={field} disabled={!complete} onClick={verify}>提交全部纠错核验</button>}
+    {!!ids.length && <button className={field} disabled={!complete} onClick={verify}>提交全部{verification}</button>}
     <button className={field} onClick={reset}>重置裁决</button>
   </div>;
 }

@@ -35,6 +35,7 @@ export function EvolutionGovernancePanel(props: Props) {
 
 function policyForm(data: Schema['PolicyData']) {
   return { tiered: data.approval_mode === 'tiered_auto', tier0: data.tier0_auto_enabled,
+    contributions: data.allow_mcp_knowledge_contributions === true,
     budget: String(data.daily_llm_call_budget), enabled: data.auto_alignment_enabled,
     actor: data.auto_alignment_actor_user_id ?? '', cap: String(data.auto_alignment_daily_cap) };
 }
@@ -43,11 +44,11 @@ type PolicyField = keyof PolicyForm;
 type PolicyDraft = { baseVersion: number; base: PolicyForm; patch: Partial<PolicyForm> };
 const fieldLabels: Record<PolicyField, string> = {
   tiered: '审批模式', tier0: '允许 L0 自动审批', budget: '每日 LLM 调用预算',
-  enabled: '启用自动对齐', actor: '执行人用户 ID', cap: '每日自动对齐上限',
+  contributions: '外部 MCP 知识贡献', enabled: '启用自动对齐', actor: '执行人用户 ID', cap: '每日自动对齐上限',
 };
 function formatPolicyValue(field: PolicyField, form: PolicyForm) {
   if (field === 'tiered') return form.tiered ? '分级自动' : '全人工';
-  if (field === 'tier0' || field === 'enabled') return form[field] ? '开' : '关';
+  if (field === 'tier0' || field === 'enabled' || field === 'contributions') return form[field] ? '开' : '关';
   return form[field] || '无';
 }
 
@@ -106,6 +107,7 @@ function PolicyCard({ project, canAlign, onUnauthorized }: Props) {
     const input: PolicyInput = {};
     if ('tiered' in patch) input.approval_mode = form.tiered ? 'tiered_auto' : 'manual_all';
     if ('tier0' in patch) input.tier0_auto_enabled = form.tier0;
+    if ('contributions' in patch) input.allow_mcp_knowledge_contributions = form.contributions;
     if ('budget' in patch) input.daily_llm_call_budget = Number(form.budget);
     if ('enabled' in patch) {
       input.auto_alignment_enabled = form.enabled;
@@ -129,7 +131,7 @@ function PolicyCard({ project, canAlign, onUnauthorized }: Props) {
     </div>
     {readOnly && <p>项目只读，无法修改治理设置。</p>}
     <RequestFeedback request={request}>
-      {policy && <p>服务端策略 v{policy.policy_version} · {policy.approval_mode === 'tiered_auto' ? '分级自动' : '全人工'} · L0 {policy.tier0_auto_enabled ? '开' : '关'} · 预算 {policy.daily_llm_call_budget} · 自动对齐 {policy.auto_alignment_enabled ? '开' : '关'} · 执行人 {policy.auto_alignment_actor_user_id ?? '无'} · 上限 {policy.auto_alignment_daily_cap}</p>}
+      {policy && <p>服务端策略 v{policy.policy_version} · {policy.approval_mode === 'tiered_auto' ? '分级自动' : '全人工'} · L0 {policy.tier0_auto_enabled ? '开' : '关'} · 预算 {policy.daily_llm_call_budget} · 外部 MCP 知识贡献 {policy.allow_mcp_knowledge_contributions === true ? '开' : '关'} · 自动对齐 {policy.auto_alignment_enabled ? '开' : '关'} · 执行人 {policy.auto_alignment_actor_user_id ?? '无'} · 上限 {policy.auto_alignment_daily_cap}</p>}
     </RequestFeedback>
     {serverChanged && base && draft && (conflicts.length > 0 ? (
       <div role="alert" className="space-y-2 rounded-lg bg-[var(--tint)] p-3">
@@ -150,6 +152,7 @@ function PolicyCard({ project, canAlign, onUnauthorized }: Props) {
         </select></label>
         <label><input type="checkbox" checked={form.tier0} onChange={e => change({ tier0: e.target.checked })} /> 允许 L0 自动审批</label>
         {form.tiered && form.tier0 && <p role="alert" className="rounded-lg bg-[var(--tint)] p-3">请再次确认，L0 补证范围仅限零歧义纯证据补证。当前服务端仍要求人工审批此类补证，仅允许既有概念描述的空白调整自动通过。高风险口径和用户纠错绝不自动批准。</p>}
+        <label><input type="checkbox" checked={form.contributions} onChange={e => change({ contributions: e.target.checked })} /> 允许外部 MCP 主动提交知识纠错与补充（需配合用户 SA 显式授权，提交内容强制人工审校）</label>
         <label className="grid gap-1">每日 LLM 调用预算<input className={field} type="number" required min={0} max={1000000} value={form.budget} onChange={e => change({ budget: e.target.value })} /></label>
         <small className="text-[var(--sub)]">预算时区由服务端管理，默认 Asia/Shanghai。</small>
         {warehouse && <>
