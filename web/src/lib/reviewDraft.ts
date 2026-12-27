@@ -6,7 +6,7 @@ type FieldEdit = { ref: string; key: string; sha: string; text: string };
 type FileDraft = {
   fieldEdits: Record<string, FieldEdit>;
   rawContent?: string;
-  baseSha?: string;
+  baseSha: string;
   mode?: 'structured' | 'source';
 };
 export type ReviewDraftState = Record<string, FileDraft>;
@@ -41,12 +41,12 @@ export function undoFieldEdit(draft: ReviewDraftState, filePath: string, ref: st
     : setFileSourceEdit(draft, filePath, file.rawContent, file.baseSha);
 }
 // Source input is the complete editor buffer, including any edits already shown in the preview.
-// baseSha binds the source edit to the file snapshot content_sha256 so stale source drafts never overwrite newer revisions.
+// baseSha is required to bind the source edit to content_sha256 so stale source drafts never overwrite newer revisions.
 export function setFileSourceEdit(
   draft: ReviewDraftState,
   filePath: string,
   rawContent: string,
-  baseSha?: string,
+  baseSha: string,
 ): ReviewDraftState {
   const priorSha = draft[filePath]?.baseSha;
   return {
@@ -107,7 +107,7 @@ function materialize(detail: Detail, file: ProposalFileSnapshot | undefined, sta
   if (!file) return invalid('文件不存在或路径重复，请重新核对。');
   if (!state) return { content: original, dirty: false };
   if (file.operation === 'delete') return invalid('不能修改已删除的文件。');
-  if (state.baseSha !== undefined && (!state.baseSha || state.baseSha !== file.content_sha256)) {
+  if (!state.baseSha || state.baseSha !== file.content_sha256) {
     return invalid('文件摘要不匹配，请重新核对修订。');
   }
   if (!edits.length) return { content: raw ?? original, dirty: raw !== undefined && raw !== original };

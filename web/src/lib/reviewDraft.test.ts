@@ -52,11 +52,13 @@ describe('统一草稿', () => {
     expect(isDraftDirty(detail, clearDraft())).toBe(false);
     expect(isDraftDirty(detail, draft)).toBe(true);
   });
-  it('B2：源码草稿绑定基准 SHA，文件更新后拒绝覆盖新快照', () => {
+  it('B2：源码草稿强制绑定基准 SHA，缺失/空值/旧 SHA 均拒绝覆盖快照', () => {
     const staleSource = setFileSourceEdit(createEmptyDraft(), path, 'name: edited_from_sha_a', sha);
     const newerDetail = { files: [{ ...model, content_sha256: 'b'.repeat(64) }, knowledge, removed] };
     expect(getEffectiveFilePreview(newerDetail, staleSource, path).parseError).toContain('摘要不匹配');
     expect(buildPatchFilesPayload(newerDetail, staleSource)).toMatchObject({ ok: false, error: expect.stringContaining('摘要不匹配') });
+    expect(buildPatchFilesPayload(detail, setFileSourceEdit(createEmptyDraft(), path, 'name: x', '')).ok).toBe(false);
+    expect(buildPatchFilesPayload(detail, { [path]: { fieldEdits: {}, rawContent: 'name: x', baseSha: undefined as unknown as string } }).ok).toBe(false);
     expect(buildPatchFilesPayload(detail, staleSource).ok).toBe(true);
   });
   it('不将还原原值的输入计为修改', () => {

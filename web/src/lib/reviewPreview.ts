@@ -20,8 +20,10 @@ function toExpiryMs(expiresAt?: number | null): number | null {
 export function isPreviewFresh(fetchedAt: number, now = Date.now(), serverExpiresAt?: number | null): boolean {
   const elapsed = now - fetchedAt;
   if (!(elapsed >= 0 && elapsed < SIGNED_PREVIEW_TTL_MS)) return false;
-  const expiryMs = toExpiryMs(serverExpiresAt);
-  if (expiryMs !== null && now >= expiryMs - SERVER_EXPIRY_SAFETY_MS) return false;
+  if (serverExpiresAt !== undefined) {
+    const expiryMs = toExpiryMs(serverExpiresAt);
+    if (expiryMs === null || now >= expiryMs - SERVER_EXPIRY_SAFETY_MS) return false;
+  }
   return true;
 }
 

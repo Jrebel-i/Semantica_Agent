@@ -72,9 +72,13 @@ describe('签名校验', () => {
     expect(isPreviewFresh(1000, 271000)).toBe(false);
     expect(isPreviewFresh(1000, 999)).toBe(false);
     expect(isPreviewFresh(NaN)).toBe(false);
-    // Server expires_at in epoch seconds (15s safety buffer)
+    // Server expires_at in epoch seconds (15s safety buffer); invalid values (0, NaN, null) must be rejected
     expect(isPreviewFresh(1_000_000, 1_010_000, 1026)).toBe(true);
     expect(isPreviewFresh(1_000_000, 1_010_000, 1025)).toBe(false);
+    expect(isPreviewFresh(1_000_000, 1_010_000, 0)).toBe(false);
+    expect(isPreviewFresh(1_000_000, 1_010_000, -10)).toBe(false);
+    expect(isPreviewFresh(1_000_000, 1_010_000, null)).toBe(false);
+    expect(isPreviewFresh(1_000_000, 1_010_000, NaN)).toBe(false);
   });
 });
 
@@ -94,13 +98,16 @@ describe('签名预览请求和裁决', () => {
       signedRequest: { ...body, preview_digest: preview.preview_digest, idempotency_key: expect.stringMatching(/^[\da-f-]{36}$/) } });
     expect(isPreviewFresh(result.fetchedAt, Date.now(), result.expiresAt)).toBe(true);
     if (!result.signedRequest) throw new Error('缺少签名请求');
-    vi.mocked(submitBatchDecision).mockResolvedValue(response({ items: [] }));
-    const submitted = await submitSignedDecision({ projectId: 'project', request: result.signedRequest, signal });
-    expect(submitBatchDecision).toHaveBeenCalledWith('project', result.signedRequest, signal);
-    expect(submitted).toMatchObject({ ok: true, data: { items: [] }, aborted: false });
-    // Retry keeps exact same idempotency_key
-    await submitSignedDecision({ projectId: 'project', request: result.signedRequest, signal });
-    expect(vi.mocked(submitBatchDecision).mock.calls[1][1].idempotency_key).toBe(result.signedRequest.idempotency_key);
+    const originalKey = result.signedRequest.idempotency_key;
+    vi.mocked(submitBatchDecision)
+      .mockResolvedValueOnce({ ...response({ items: [] }), data: null, ok: false, httpStatus: 503, message: '暂时不可用' })
+      .mockResolvedValueOnce(response({ items: [] }));
+    const firstAttempt = await submitSignedDecision({ projectId: 'project', request: result.signedRequest, signal });
+    expect(firstAttempt).toMatchObject({ ok: false, httpStatus: 503 });
+    const retried = await submitSignedDecision({ projectId: 'project', request: result.signedRequest, signal });
+    expect(retried).toMatchObject({ ok: true, data: { items: [] }, aborted: false });
+    expect(vi.mocked(submitBatchDecision).mock.calls[0][1].idempotency_key).toBe(originalKey);
+    expect(vi.mocked(submitBatchDecision).mock.calls[1][1].idempotency_key).toBe(originalKey);
   });
   it('预览已过期或存在阻塞原因时不能直接提交', async () => {
     vi.mocked(previewBatchDecision).mockResolvedValueOnce(response(makePreview({ expires_at: 1234567890 })))
