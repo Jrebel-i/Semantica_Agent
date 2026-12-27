@@ -211,7 +211,16 @@ def test_real_pipe_protocol_with_local_pi_stub(tmp_path):
 import json,os,sys
 assert '--no-tools' in sys.argv and '--no-session' in sys.argv
 payload=json.loads(input())
+instructions=payload['message'].split('\\n',1)[0]
 assert payload['type']=='prompt' and '说明' in payload['message']
+assert '正文禁止使用三反引号代码块' in instructions and '```' not in instructions
+assert (
+    '不得出现独立的英文单词 '
+    'select、with、insert、update、delete、drop、alter、create、merge、truncate'
+    in instructions
+)
+assert '单反引号行内格式' in instructions
+assert '上述限制仅适用于正文。本轮仅解释知识，不输出 SQL。' in instructions
 assert os.environ['SEMANTICA_MODEL_TOKEN'] not in str(payload)+str(sys.argv)
 assert 'OTHER_CREDENTIAL' not in os.environ
 for event in {Cluster().events!r}:
@@ -240,6 +249,52 @@ for event in {Cluster().events!r}:
         {"type": "text", "text": "中文"}
     ]
     assert REQ.model_token not in (tmp_path / ".pi/agent/models.json").read_text()
+
+
+@pytest.mark.parametrize("protocol_family", ["openai_codex", "anthropic_claude"])
+@pytest.mark.parametrize("can_generate_sql", [False, True])
+def test_prompt_prose_guardrail_reaches_cli_runners_and_preserves_sql_rule(
+    monkeypatch, protocol_family, can_generate_sql
+):
+    from semantica_agent.modules.chat import cli_bridge, pi_runner
+
+    captured = {}
+
+    def fake_run(payload, prompt):
+        captured["payload"] = payload
+        captured["prompt"] = prompt
+
+    monkeypatch.setattr(cli_bridge, "run", fake_run)
+    evidence = (
+        {"hits": ["口径"], "sql_context": {"metric": "m1"}, "can_generate_sql": True}
+        if can_generate_sql
+        else {"hits": ["口径"]}
+    )
+    question = "请解释 ```示例``` 对应的公式"
+    pi_runner.run(
+        {
+            "protocol_family": protocol_family,
+            "base_url": "https://proxy.invalid/v1",
+            "model": REQ.model_id,
+            "token": REQ.model_token,
+            "question": question,
+            "evidence": evidence,
+        }
+    )
+    instructions, body = captured["prompt"]["message"].split("\n", 1)
+    assert "正文禁止使用三反引号代码块" in instructions
+    assert "```" not in instructions
+    assert (
+        "不得出现独立的英文单词 "
+        "select、with、insert、update、delete、drop、alter、create、merge、truncate" in instructions
+    )
+    assert "单反引号行内格式" in instructions
+    assert "上述限制仅适用于正文。" in instructions
+    if can_generate_sql:
+        assert "<sql>候选语句</sql>" in instructions
+    else:
+        assert "本轮仅解释知识，不输出 SQL。" in instructions
+    assert json.loads(body)["question"] == question
 
 
 @pytest.mark.parametrize(
