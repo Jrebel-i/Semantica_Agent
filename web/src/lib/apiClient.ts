@@ -89,6 +89,7 @@ export class RequestGenerationGuard {
 
 export interface ApiRequestOptions {
   cache?: RequestCache;
+  strictEnvelope?: boolean;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   headers?: Record<string, string>;
@@ -246,10 +247,22 @@ async function request<T>(
     }
     const { status: httpStatus } = response;
     const envelope = parsed && typeof parsed.code === 'string' ? parsed : null;
-    const code = envelope ? envelope.code : 'INVALID_RESPONSE';
-    const message = envelope ? envelope.message : `服务端返回了非标准响应 (HTTP ${httpStatus})`;
-    const requestId = envelope?.request_id || headerRequestId;
-    const data = envelope?.data ?? null;
+    const rawValidEnvelope = !options.strictEnvelope || (
+      !!envelope &&
+      typeof envelope.message === 'string' &&
+      typeof envelope.request_id === 'string' &&
+      !!envelope.request_id.trim() &&
+      Object.prototype.hasOwnProperty.call(envelope, 'data')
+    );
+    const invalidStrict = response.ok && envelope?.code === 'OK' && !rawValidEnvelope;
+    const code = invalidStrict ? 'INVALID_RESPONSE' : envelope ? envelope.code : 'INVALID_RESPONSE';
+    const message = invalidStrict
+      ? '响应信封格式异常。'
+      : envelope ? envelope.message : `服务端返回了非标准响应 (HTTP ${httpStatus})`;
+    const requestId = options.strictEnvelope
+      ? ((envelope && typeof envelope.request_id === 'string' && envelope.request_id.trim()) || headerRequestId)
+      : (envelope?.request_id || headerRequestId);
+    const data = invalidStrict ? null : (envelope?.data ?? null);
     let kind: ApiOutcomeKind = 'error';
     if (httpStatus === 401) {
       kind = 'unauthorized';
@@ -259,7 +272,7 @@ async function request<T>(
       kind = 'forbidden';
     } else if (httpStatus === 422 && envelope) {
       kind = 'validation_error';
-    } else if (response.ok && code === 'OK') {
+    } else if (response.ok && code === 'OK' && rawValidEnvelope) {
       kind = 'ok';
     }
     const archiveSha256 = kind === 'ok' && response.headers.get('X-Archive-SHA256');
