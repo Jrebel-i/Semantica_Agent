@@ -8,6 +8,8 @@ import { StatusBadge } from './ui/StatusBadge';
 import { UnifiedDiffView } from './UnifiedDiffView';
 import type { DistillationProposalDetail, ProposalFileSnapshot } from '../lib/distillationApi';
 
+export const fieldOverrideKey = (ref: string, fieldKey: string) => JSON.stringify([ref, fieldKey]);
+
 export interface ActiveFieldEdit {
   filePath: string;
   ref: string;
@@ -53,7 +55,13 @@ const order = Object.keys(layers);
 const operations = { create: '新增', update: '修改', delete: '删除' };
 const modes = ['业务差异', '源码差异', '完整正文'] as const;
 type Mode = typeof modes[number];
-type FileProps = { view: ProposalChangesViewProps; file: ProposalFileSnapshot; overlay?: FileDraftOverlay };
+type FileProps = {
+  view: ProposalChangesViewProps;
+  file: ProposalFileSnapshot;
+  overlay?: FileDraftOverlay;
+  duplicatePath: boolean;
+  isEvidenceOnly: boolean;
+};
 
 function FileLabels({ file, evidenceOnly }: { file: ProposalFileSnapshot; evidenceOnly?: boolean }) {
   return <>
@@ -69,19 +77,33 @@ function scrollToFile(id: string) {
 }
 
 export function ProposalChangesView(view: ProposalChangesViewProps) {
-  const { files, detail, focusFileIndex, evidenceOnly } = view;
+  const { files, detail, focusFileIndex } = view;
+  const isEvidenceOnly = Boolean(view.evidenceOnly || detail.impact_summary?.evidence_only || detail.commit_status === 'evidence_only');
   const prefix = useId();
-  const entries = files.map((file, index) => ({
-    file, id: `${prefix}-${index}`, rank: Object.hasOwn(layers, file.layer) ? order.indexOf(file.layer) : order.length,
-    overlay: evidenceOnly || file.operation === 'delete' ? undefined : view.draftOverlays?.[file.file_path],
-  })).sort((a, b) => a.rank - b.rank);
-  const focusId = focusFileIndex != null && files[focusFileIndex] ? `${prefix}-${focusFileIndex}` : null;
+  const pathCounts = new Map<string, number>();
+  for (const f of files) pathCounts.set(f.file_path, (pathCounts.get(f.file_path) ?? 0) + 1);
+
+  const entries = files.map((file, index) => {
+    const duplicatePath = (pathCounts.get(file.file_path) ?? 0) > 1;
+    return {
+      file,
+      index,
+      duplicatePath,
+      id: `${prefix}-${index}`,
+      rank: Object.hasOwn(layers, file.layer) ? order.indexOf(file.layer) : order.length,
+      overlay: isEvidenceOnly || file.operation === 'delete' || duplicatePath ? undefined : view.draftOverlays?.[file.file_path],
+    };
+  }).sort((a, b) => a.rank - b.rank || a.index - b.index);
+
+  const focusId = focusFileIndex != null && focusFileIndex >= 0 && focusFileIndex < files.length
+    ? `${prefix}-${focusFileIndex}`
+    : null;
   useEffect(() => {
     if (focusId) scrollToFile(focusId);
   }, [focusId, detail.proposal_id, detail.current_revision]);
 
   return <div className="min-w-0 space-y-4 text-sm text-[var(--ink)] [overflow-wrap:anywhere]">
-    {evidenceOnly && <p className="wb-note bg-[var(--tint)]">仅证据修订 · 文件正文无变更</p>}
+    {isEvidenceOnly && <p className="wb-note bg-[var(--tint)]">仅证据修订 · 文件正文无变更</p>}
     {!files.length ? <p className="wb-empty">当前修订未包含文件变更</p> : <>
       <nav aria-label="本次变更文件" className="space-y-2">
         <h3 className="font-semibold">本次变更文件 <span className="text-[var(--sub)]">共 {files.length} 个文件</span></h3>
@@ -89,40 +111,41 @@ export function ProposalChangesView(view: ProposalChangesViewProps) {
           {entries.map(({ file, id, overlay }) => <button type="button" key={id} aria-controls={id} title={file.file_path}
             className="flex max-w-full flex-wrap items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 hover:bg-[var(--tint)]"
             onClick={() => scrollToFile(id)}>
-            <FileLabels file={file} evidenceOnly={evidenceOnly} />
+            <FileLabels file={file} evidenceOnly={isEvidenceOnly} />
             <span className="min-w-0 font-mono text-xs">{file.file_path.split('/').at(-1)}</span>
             {overlay?.dirty && <StatusBadge tone="green">已修改</StatusBadge>}
           </button>)}
         </div>
       </nav>
-      {!evidenceOnly && detail.semantic_diff_status === 'unavailable' && <p role="alert" className="wb-note wb-note-amber">业务差异暂不可用，请核对源码差异或完整正文</p>}
-      {entries.map(({ file, id, overlay }) => <section id={id} aria-label={file.file_path}
-        key={`${detail.project_id}:${detail.proposal_id}:${detail.current_revision}:${file.file_path}`}
+      {!isEvidenceOnly && detail.semantic_diff_status === 'unavailable' && <p role="alert" className="wb-note wb-note-amber">业务差异暂不可用，请核对源码差异或完整正文</p>}
+      {entries.map(({ file, index, duplicatePath, id, overlay }) => <section id={id} aria-label={file.file_path}
+        key={`${detail.project_id}:${detail.proposal_id}:${detail.current_revision}:${index}:${file.file_path}`}
         className="wb-card min-w-0 scroll-mt-4 space-y-3 p-3 sm:p-4">
-        <FileCard view={view} file={file} overlay={overlay} />
+        <FileCard view={view} file={file} overlay={overlay} duplicatePath={duplicatePath} isEvidenceOnly={isEvidenceOnly} />
       </section>)}
     </>}
   </div>;
 }
 
 function FileCard(props: FileProps) {
-  const { view, file, overlay } = props;
-  const { detail, evidenceOnly } = view;
+  const { view, file, overlay, duplicatePath, isEvidenceOnly } = props;
+  const { detail } = view;
   const [selected, select] = useState<Mode>();
-  const diffs = detail.semantic_diff_status === 'ready' && !evidenceOnly
+  const diffs = detail.semantic_diff_status === 'ready' && !isEvidenceOnly && !duplicatePath
     ? detail.semantic_diffs?.filter(diff => diff.file_path === file.file_path) ?? [] : [];
-  const initial = diffs.length && file.operation !== 'delete' ? '业务差异' : '源码差异';
-  const mode = evidenceOnly ? '完整正文' : selected === '业务差异' && !diffs.length ? '源码差异' : selected ?? initial;
+  const initial: Mode = diffs.length ? '业务差异' : '源码差异';
+  const mode: Mode = isEvidenceOnly ? '完整正文' : selected === '业务差异' && !diffs.length ? '源码差异' : selected ?? initial;
   return <>
     <header className="flex flex-wrap items-center gap-2">
-      <FileLabels file={file} evidenceOnly={evidenceOnly} />
+      <FileLabels file={file} evidenceOnly={isEvidenceOnly} />
       <code className="min-w-0 font-mono text-xs">{file.file_path}</code>
       {overlay?.dirty && <StatusBadge tone="green">已修改（未保存）</StatusBadge>}
-      {!evidenceOnly && <div className="wb-segment ml-auto max-w-full flex-wrap text-xs" role="group" aria-label="文件视图">
+      {!isEvidenceOnly && <div className="wb-segment ml-auto max-w-full flex-wrap text-xs" role="group" aria-label="文件视图">
         {modes.map(item => <button type="button" key={item} className="wb-segment-btn disabled:opacity-50"
           disabled={item === '业务差异' && !diffs.length} aria-pressed={mode === item} onClick={() => select(item)}>{item}</button>)}
       </div>}
     </header>
+    {duplicatePath && <p role="alert" className="wb-note wb-note-amber">存在重复文件路径，已禁止直接编辑，请核对修订内容。</p>}
     {overlay?.parseError && <p role="alert" className="wb-note wb-note-bad">源码解析失败，请核对输入。{overlay.parseError}</p>}
     {mode === '业务差异' ? diffs.map((diff, index) => {
       const fact = records(detail.semantic_diff_facts?.items).find(item => item.file_path === file.file_path && item.ref === diff.ref);
@@ -141,7 +164,7 @@ function FileCard(props: FileProps) {
 type Row = Record<string, unknown>;
 const inputClass = 'w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-3 focus:border-[var(--accent)]';
 
-function FieldChange({ view, file, overlay, diff, row }: FileProps & { diff: Row; row: Row }) {
+function FieldChange({ view, file, overlay, duplicatePath, isEvidenceOnly, diff, row }: FileProps & { diff: Row; row: Row }) {
   const { activeFieldEdit: active, busy, onStartFieldEdit, onUndoFieldEdit } = view;
   const path = file.file_path;
   const ref = typeof diff.ref === 'string' ? diff.ref : '';
@@ -149,12 +172,12 @@ function FieldChange({ view, file, overlay, diff, row }: FileProps & { diff: Row
   const label = String(row.label ?? field);
   const sha = typeof diff.file_sha256 === 'string' ? diff.file_sha256 : '';
   const anchor = object(row.editor_target);
-  const anchored = !!ref.trim() && !!field.trim() && !!sha.trim() && sha === file.content_sha256
+  const anchored = !duplicatePath && !!ref.trim() && !!field.trim() && !!sha.trim() && sha === file.content_sha256
     && anchor.ref === ref && anchor.file_path === path && anchor.field === field && anchor.file_sha256 === sha;
-  const writable = !view.readOnly && !view.evidenceOnly && file.operation !== 'delete';
+  const writable = !view.readOnly && !isEvidenceOnly && !duplicatePath && file.operation !== 'delete';
   const edit = writable && active?.filePath === path && active.ref === ref && active.fieldKey === field ? active : null;
   const valid = edit?.targetValid && anchored && edit.sha === sha;
-  const override = overlay?.fieldOverrides?.[`${ref}::${field}`];
+  const override = overlay?.fieldOverrides?.[fieldOverrideKey(ref, field)];
   const modified = override !== undefined;
   const after = valid ? edit.currentText : modified ? override : row.after;
   return <section className="space-y-2 border-t border-[var(--line)] pt-3">
@@ -203,12 +226,17 @@ function FieldEditor({ view, edit, valid }: { view: ProposalChangesViewProps; ed
   </div>;
 }
 
-function SourceView({ view, file, overlay, mode }: FileProps & { mode: Mode }) {
+function SourceView({ view, file, overlay, duplicatePath, isEvidenceOnly, mode }: FileProps & { mode: Mode }) {
   const [editing, setEditing] = useState(false);
-  const { busy, readOnly, evidenceOnly, onChangeFileSource, onUndoFileEdit } = view;
-  const writable = !readOnly && !evidenceOnly && file.operation !== 'delete';
+  const { busy, readOnly, detail, onChangeFileSource, onUndoFileEdit } = view;
+  const writable = !readOnly && !isEvidenceOnly && !duplicatePath && file.operation !== 'delete';
   const content = overlay?.effectiveContent ?? file.yaml_content;
   const showEditor = writable && editing;
+  const hasLiveDiff = Boolean(overlay?.dirty && overlay.liveDiffText !== undefined);
+  const missingLiveDiff = Boolean(overlay?.dirty && overlay.liveDiffText === undefined);
+  const emptyDiffText = detail.semantic_diff_status === 'unavailable'
+    ? '源码差异暂不可用，请核对完整正文'
+    : undefined;
   return <>
     {writable && <div className="flex flex-wrap gap-2">
       <button type="button" className="wb-btn wb-btn-border" disabled={busy || !onChangeFileSource} aria-expanded={showEditor}
@@ -220,8 +248,9 @@ function SourceView({ view, file, overlay, mode }: FileProps & { mode: Mode }) {
       className={`${inputClass} font-mono text-[13px]`} disabled={busy || !onChangeFileSource} value={content}
       onChange={e => onChangeFileSource?.(file.file_path, e.target.value)} />}
     {mode === '源码差异' ? <>
-      {overlay?.dirty && <StatusBadge tone="green">含未保存修改实时差异</StatusBadge>}
-      <UnifiedDiffView diffText={overlay?.liveDiffText ?? file.diff_text} />
+      {hasLiveDiff && <StatusBadge tone="green">含未保存修改实时差异</StatusBadge>}
+      {missingLiveDiff && <p role="alert" className="wb-note wb-note-amber">暂无法生成实时差异，请核对完整正文</p>}
+      <UnifiedDiffView diffText={hasLiveDiff ? overlay!.liveDiffText! : file.diff_text} emptyText={emptyDiffText} />
     </> : !showEditor && <pre className="max-h-96 overflow-auto rounded-lg bg-[var(--rail)] p-3 font-mono text-[13px]">{content}</pre>}
   </>;
 }
