@@ -1,3 +1,5 @@
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 import type { components } from '../api/schema.generated';
 
 type Batch = components['schemas']['BatchProgress'];
@@ -30,7 +32,7 @@ export function DocumentBatchProgress({
   const verified = batches.filter((batch) => batch.stage === 'verified').length;
   return (
     <section aria-label="分片进度" className="space-y-1">
-      {failed > 0 && <p>失败分片 {failed} 片 · 点击分片回看原文，重试时从可复用的检查点继续。</p>}
+      {failed > 0 && <Notice tone="danger" role="status">失败分片 {failed} 片 · 点击分片回看原文，重试时从可复用的检查点继续。</Notice>}
       <div className="flex flex-wrap items-center gap-3">
         <span role="status">已核验 {verified} / {batches.length} 片</span>
         <progress
@@ -43,20 +45,20 @@ export function DocumentBatchProgress({
       <div className="max-h-36 divide-y divide-[var(--line)] overflow-auto">
         {batches.map((batch) => (
           <div key={batch.number} className="flex flex-wrap items-center gap-x-3 py-1">
-            <button
-              type="button"
+            <Button
+              size="sm" variant={batch.stage.endsWith('_failed') ? 'danger' : 'secondary'}
               onClick={() => onJump(batch)}
-              className="text-left font-medium text-[var(--primary)] hover:underline"
+              className={`max-w-full whitespace-normal text-left ${batch.stage === 'verify_warning' ? 'bg-[var(--warm)] text-[var(--warning)]' : ''}`}
             >
               第 {batch.number} 片 · {stages[batch.stage] ?? batch.stage} · L{batch.start_line}
               {batch.end_line !== batch.start_line && `–${batch.end_line}`}
               {batch.start_offset != null && ` · 字符 ${batch.start_offset + 1}–${batch.end_offset}`}
               {batch.page_number != null && ` · 第 ${batch.page_number} 页`}
               {batch.paragraph_index != null && ` · 段落 ${batch.paragraph_index}`}
-            </button>
+            </Button>
             {batch.context.map((source, index) =>
               typeof source.line_no === 'number' && (
-                <button
+                <Button
                   key={index}
                   type="button"
                   onClick={() => onJump({
@@ -64,10 +66,10 @@ export function DocumentBatchProgress({
                     start_offset: typeof source.start_offset === 'number' ? source.start_offset : null,
                     end_offset: typeof source.end_offset === 'number' ? source.end_offset : null,
                   })}
-                  className="text-[var(--muted)] hover:underline"
+                  size="sm" variant="ghost"
                 >
                   {contextKinds[String(source.kind)] ?? '上下文'} L{source.line_no}
-                </button>
+                </Button>
               ),
             )}
           </div>
@@ -84,7 +86,7 @@ export function SourceLine({ text, range }: { text: string; range?: SourceRange 
   return (
     <>
       {characters.slice(0, range.start_offset).join('')}
-      <mark>{characters.slice(range.start_offset, range.end_offset).join('')}</mark>
+      <mark className="rounded bg-[var(--warm)] text-[var(--warning)]">{characters.slice(range.start_offset, range.end_offset).join('')}</mark>
       {characters.slice(range.end_offset).join('')}
     </>
   );

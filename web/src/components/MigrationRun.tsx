@@ -1,7 +1,11 @@
+import { PageHeader } from './ui/PageHeader';
+import { Panel } from './ui/Panel';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 import {useEffect,useState} from 'react';
 import {phase,RunProgress} from './MigrationProgress';
 import {MigrationEvidence} from './MigrationEvidence';
-import {field,primary,useMigration,type Access,type Run,type Schema} from './useMigration';
+import {useMigration,type Access,type Run,type Schema} from './useMigration';
 
 const actions:Record<string,string>={pause:'暂停',resume:'继续原任务',reanalyze:'用最新版重新分析',cancel:'取消执行'};
 type Props={access:Access;id:string;onChange:(id:string)=>void};
@@ -40,22 +44,15 @@ export function MigrationRun({access,id,onChange}:Props){
   }
   const c=run?.coverage;
   return <>
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-semibold">{run?run.target+' · '+phase(run):'概念进度'}</h3>
-      <button className={field} disabled={busy} onClick={()=>void refresh()}>刷新执行</button>
-    </div>
-    {busy && !run && <p role="status">正在读取执行…</p>}
-    {error && <p role="alert">{error}</p>}
+    <PageHeader as="h2" compact title={run?run.target+' · '+phase(run):'概念进度'}
+      actions={<Button size="sm" disabled={busy} onClick={()=>void refresh()}>刷新执行</Button>}/>
+    {busy && !run && <Notice>正在读取执行…</Notice>}
+    {error && <Notice tone="danger">{error}</Notice>}
     {run && c && <>
       <RunProgress run={run}/>
-      <div>
-        {run.proposal_id?<a className="block underline" target="_blank" rel="noopener noreferrer"
-          href={'/p/'+encodeURIComponent(access.projectId)+'/distillation/all?proposal='+encodeURIComponent(run.proposal_id)}>
-          核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
-      </div>
-      <fieldset className="flex flex-wrap gap-2" disabled={busy || !!error}>
-        {run.available_actions.filter(a=>Object.hasOwn(actions,a)).map(a=><button key={a} className={field}
-          onClick={()=>a==='cancel'||a==='reanalyze'||(a==='resume' && (run.uncertain_batches || run.unconfirmed_request_ids?.length))?setConfirm(a):void act(a)}>{actions[a]}</button>)}
+      <fieldset aria-label="执行操作" className="flex flex-wrap gap-2" disabled={busy || !!error || !!confirm}>
+        {run.available_actions.filter(a=>Object.hasOwn(actions,a)).map(a=><Button key={a} variant={a==='cancel'?'danger':'secondary'}
+          onClick={()=>a==='cancel'||a==='reanalyze'||(a==='resume' && (run.uncertain_batches || run.unconfirmed_request_ids?.length))?setConfirm(a):void act(a)}>{actions[a]}</Button>)}
       </fieldset>
       {confirm && <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
         {confirm==='resume'?<>
@@ -63,9 +60,14 @@ export function MigrationRun({access,id,onChange}:Props){
           {run.unconfirmed_request_ids?.map(k=><p key={k}>{k}</p>)}
           <label className="block"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/> 已核对以上请求，允许重试</label>
         </>:<p>{confirm==='cancel'?'将停止本次执行，保留已用额度与检查点。':'将按最新发布创建新执行。可核验且输入与配置一致的成功批次会复用，其他批次会重新计费。'}</p>}
-        <button className={primary} disabled={busy || (confirm==='resume' && !ack)} onClick={()=>void act(confirm)}>确认{actions[confirm]}</button>
-        <button className={field} disabled={busy} onClick={()=>{setAck(false);setConfirm('');}}>返回</button>
+        <Button variant={confirm==='cancel'?'danger':'primary'} disabled={busy || (confirm==='resume' && !ack)} onClick={()=>void act(confirm)}>确认{actions[confirm]}</Button>
+        <Button disabled={busy} onClick={()=>{setAck(false);setConfirm('');}}>返回</Button>
       </div>}
+      <Panel title="审校提案">
+        {run.proposal_id?<a className="block text-[var(--accent)] underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+          href={'/p/'+encodeURIComponent(access.projectId)+'/distillation/all?proposal='+encodeURIComponent(run.proposal_id)}>
+          核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
+      </Panel>
       {!error && <MigrationEvidence access={access} run={run} path={path} refresh={refresh} key={run.version}/>}
     </>}
   </>;

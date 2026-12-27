@@ -60,12 +60,6 @@ export function collectAllFolderPaths(
   return expanded;
 }
 
-export function collectFolderPathSet(nodes: ZoneAFolderNode[]): Set<string> {
-  const paths = new Set<string>();
-  for (const node of foldersInOrder(nodes)) paths.add(node.path);
-  return paths;
-}
-
 export function countFolderNodes(nodes: ZoneAFolderNode[]): number {
   let count = 0;
   for (const _ of foldersInOrder(nodes)) count++;

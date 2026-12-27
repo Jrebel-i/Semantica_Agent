@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import type {ProjectItem} from '../lib/projectsApi';
 import {ZoneADocumentsPanel} from './ZoneADocumentsPanel';
+import {KnowledgeMigration} from './KnowledgeMigration';
 
 afterEach(()=>{vi.unstubAllGlobals();vi.restoreAllMocks();});
 const project={project_id:'kb',name:'规则库',type:'knowledge_only',status:'active'} as ProjectItem;
@@ -17,6 +18,33 @@ async function openScope(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole('tab',{name:'迁移任务'}));
   await user.click(button('返回范围选择'));
 }
+
+it('从勾选栏直接预览同名文档，保留完整路径且不读取平台配置',async()=>{
+  const user=userEvent.setup();
+  const requests:string[]=[];
+  const scopes:unknown[]=[];
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    requests.push(url);
+    if(url.endsWith('/preview')){
+      scopes.push(JSON.parse(String(init.body)));
+      return reply({...preview,target_documents:2});
+    }
+    return reply({...page,project_id:'kb',folders:[],status_counts:{all:2},items:[
+      {doc_id:'d1',folder_path:'air/rules',filename:'spec.md'},
+      {doc_id:'d2',folder_path:'air/archive',filename:'spec.md'},
+    ]});
+  });
+  render(<ZoneADocumentsPanel project={project} canMigrate/>);
+  await user.click(await screen.findByLabelText('勾选 air/rules/spec.md'));
+  await user.click(screen.getByLabelText('勾选 air/archive/spec.md'));
+  await user.click(button('迁移所选文档'));
+  expect(screen.getByLabelText('迁移范围')).toHaveValue('documents');
+  expect(screen.getByRole('tabpanel')).toHaveTextContent('air/rules/spec.md、air/archive/spec.md');
+  await user.click(button('预览范围'));
+  expect(await screen.findByText(/目标文档 2 篇/)).toBeVisible();
+  expect(scopes).toEqual([{mode:'selected',doc_ids:['d1','d2']}]);
+  expect(requests.some(url=>url.includes('platform-sk'))).toBe(false);
+});
 
 it('shows tasks and model policy inline only with migration permission',async()=>{
   const user=userEvent.setup();
@@ -303,6 +331,7 @@ it('不确定批次须明确核对后才能继续，操作以执行详情为准'
   await user.click(button('开始迁移'));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
   expect(await screen.findByText('无适用证据')).toBeVisible();
+  expect(screen.getByText(/核实率 未知.*归并率 未知/)).toBeVisible();
   expect(screen.queryByText('用最新版重新分析')).toBeNull();
   await user.click(button('继续原任务'));
   expect(button('确认继续原任务')).toBeDisabled();
@@ -584,4 +613,58 @@ it('按勾选文档或完整目录限定目标，切换范围不混用选择',as
     await user.click(button('预览范围'));
   }
   expect(writes).toEqual([{mode:'selected',doc_ids:['doc1']},{mode:'selected',folder_path:'业务/规则'}]);
+});
+
+it('批量迁移在废弃进行中（含切换文档）禁用，且已选文档失效后固定保持 documents 范围而绝不自动扩大为全量',async()=>{
+  const user=userEvent.setup();
+  let finishDeprecate!:(r:Response)=>void;
+  const deprecatePending=new Promise<Response>(done=>{finishDeprecate=done;});
+  const doc1={
+    project_id:'kb',doc_id:'doc1',folder_path:'业务/规则',filename:'订单.md',title:'订单规则',
+    migration_status:'synced',latest_version_number:1,is_deprecated:false,is_frozen:false,
+  };
+  const doc2={
+    project_id:'kb',doc_id:'doc2',folder_path:'业务/规则',filename:'退改.md',title:'退改规则',
+    migration_status:'synced',latest_version_number:1,is_deprecated:false,is_frozen:false,
+  };
+  const makeDetail=(doc:typeof doc1)=>({
+    ...doc,
+    active_version:{version_id:'v1',version_number:1,content_sha256:'a'.repeat(64),migration_status:'synced'},
+    versions:[{version_id:'v1',version_number:1,content_sha256:'a'.repeat(64),migration_status:'synced'}],
+    sections:[],mentions:[],verification_diffs:[],lines:[{line_no:1,text:'正文第一行'}],
+  });
+  vi.stubGlobal('fetch',async(url:string,init?:RequestInit)=>{
+    if(url.endsWith('/flags') && init?.method==='PATCH') return deprecatePending;
+    if(url.includes('/tree?')) return reply({project_id:'kb',status_counts:{all:2},total:2,total_pages:1,
+      folders:[{name:'规则',path:'业务/规则',children:[],doc_count:2,matching_count:2}],
+      items:[doc1,doc2]});
+    if(url.includes('/doc2')) return reply(makeDetail(doc2));
+    if(url.includes('/doc1')) return reply(makeDetail(doc1));
+    return reply(page);
+  });
+  render(<ZoneADocumentsPanel project={project} canMigrate/>);
+  await user.click(await screen.findByTestId('checkbox-doc-doc1'));
+  await user.click(screen.getByTestId('open-doc-doc1'));
+  const deprecateBtn=await screen.findByTestId('btn-toggle-deprecated');
+  await user.click(deprecateBtn);
+  expect(button('迁移所选文档')).toBeDisabled();
+  // Switching to another document while deprecate is still in flight must NOT re-enable batch migrate
+  await user.click(screen.getByTestId('open-doc-doc2'));
+  expect(await screen.findByRole('heading',{name:'退改规则'})).toBeVisible();
+  expect(button('迁移所选文档')).toBeDisabled();
+  finishDeprecate(reply({...doc1,is_deprecated:true}));
+  await waitFor(()=>expect(button('迁移所选文档')).toBeEnabled());
+});
+
+it('从批量入口进入且已选文档被清空时固定保持 documents 范围并禁用预览',async()=>{
+  const user=userEvent.setup();
+  vi.stubGlobal('fetch',async()=>reply(page));
+  const { rerender } = render(<KnowledgeMigration inline={{dirty:{current:false},startAtScope:true}} projectId="kb" documents={['doc1']} documentPaths={{doc1:'业务/订单.md'}} />);
+  expect(screen.getByLabelText('迁移范围')).toHaveValue('documents');
+  expect(button('预览范围')).toBeEnabled();
+  rerender(<KnowledgeMigration inline={{dirty:{current:false},startAtScope:true}} projectId="kb" documents={[]} documentPaths={{}} />);
+  expect(screen.getByLabelText('迁移范围')).toHaveValue('documents');
+  expect(button('预览范围')).toBeDisabled();
+  expect(screen.getByText('请先在文档列表勾选要迁移的文档。')).toBeVisible();
+  expect(user).toBeDefined();
 });

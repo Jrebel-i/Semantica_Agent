@@ -1,9 +1,11 @@
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 import {useEffect,useState} from 'react';
 import {fetchZoneADocumentDetail} from '../lib/documentsApi';
 import {SourceLine} from './DocumentBatchProgress';
 import {StatementRoutes} from './MigrationReview';
 import {Pager} from './MigrationProgress';
-import {field,useMigration,type Access,type Run,type Schema} from './useMigration';
+import {useMigration,type Access,type Run,type Schema} from './useMigration';
 
 const states={PENDING:'未读',EXTRACTED:'已提取',VERIFIED:'已核实',MERGED:'已归并',
   CONFLICTED:'冲突',QUARANTINED:'已隔离',EXCLUDED:'已排除',FAILED:'失败'};
@@ -28,13 +30,13 @@ export function MigrationEvidence(props:Props){
   return <section className="space-y-3">
     {!!run.coverage.by_status.PENDING && <p>未读依据须逐条回看原文。阅读本身不会改变核验状态。适用的出处需继续核验，不适用时请逐条说明排除理由。</p>}
     <label className="flex flex-wrap items-center gap-2">证据状态
-      <select className={field} value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}>
+      <select className="wb-field min-h-9 py-2" value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}>
         <option value="">全部出处</option>
         {Object.entries(states).map(([value,name])=><option key={value} value={value}>{name}（{run.coverage.by_status[value] ?? 0}）</option>)}
       </select>
     </label>
-    {busy && <p role="status">正在读取证据…</p>}
-    {error && <p role="alert">{error} <button className={field} onClick={()=>void load()}>重试</button></p>}
+    {busy && <Notice>正在读取证据…</Notice>}
+    {error && <Notice tone="danger">{error} <Button onClick={()=>void load()}>重试</Button></Notice>}
     {data && !data.items.length && <p>没有符合条件的出处。</p>}
     <div className="grid gap-3 md:grid-cols-2">
       {data?.items.map(item=><Source {...props} key={item.fingerprint} item={item}/>)}
@@ -73,19 +75,19 @@ function Source({access,item,run,path,refresh}:Props & {item:Evidence}){
     <p>{a.section_id} · 第 {a.start_line}–{a.end_line} 行</p>
     {(!item.rules.length || item.status==='EXCLUDED')?<p>{item.reason}</p>:
       <StatementRoutes item={item} projectId={access.projectId}/>}
-    {error && <p role="alert">{error}</p>}
-    <button className={field} disabled={busy} aria-expanded={!!lines}
-      onClick={()=>lines?setLines(undefined):void read()}>{lines?'收起原文':'核对原文'}</button>
+    {error && <Notice tone="danger">{error}</Notice>}
+    <Button disabled={busy} aria-expanded={!!lines}
+      onClick={()=>lines?setLines(undefined):void read()}>{lines?'收起原文':'核对原文'}</Button>
     {lines && <>
       <blockquote className="max-h-52 overflow-auto whitespace-pre-wrap bg-[var(--tint)] p-2">
         {lines.map(l=><p key={l.line_no}>{l.line_no} · <SourceLine text={l.text} range={a}/></p>)}
       </blockquote>
       {canExclude && <>
         <label className="block">排除理由
-          <textarea className={field+' block w-full'} value={reason} maxLength={512} disabled={busy}
+          <textarea className="wb-field min-h-9 py-2" value={reason} maxLength={512} disabled={busy}
             placeholder="核实此处不适用的原因，至少 4 字" onChange={e=>setReason(e.target.value)}/>
         </label>
-        <button className={field} disabled={busy || Array.from(reason.trim()).length<4} onClick={()=>void exclude()}>排除此条并记录</button>
+        <Button disabled={busy || Array.from(reason.trim()).length<4} onClick={()=>void exclude()}>排除此条并记录</Button>
       </>}
     </>}
   </article>;
