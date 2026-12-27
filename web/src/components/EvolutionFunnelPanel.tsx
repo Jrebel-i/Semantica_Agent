@@ -3,6 +3,12 @@ import type { components } from '../api/schema.generated';
 import type { ApiResult } from '../lib/apiClient';
 import { getFunnel, getVerifications, useGovernanceRequest, verifyCase, type Unauthorized, type VerifyInput } from '../lib/governanceApi';
 import { RequestFeedback } from './EvolutionGovernancePanel';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { SelectField, TextareaField, TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { Toolbar } from './ui/Toolbar';
 import { StatusBadge } from './ui/StatusBadge';
 
 type Schema = components['schemas'];
@@ -13,8 +19,7 @@ const stages = [
   ['cases_clustered', '事项聚类'], ['proposals_drafted', '提案成稿'], ['proposals_published', '提案发布'],
   ['verified_resolved', '已验证解决'],
 ] as const;
-const card = 'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-sm [overflow-wrap:anywhere]';
-const field = 'w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5';
+const card = 'space-y-3 text-[14px] [overflow-wrap:anywhere]';
 
 export function EvolutionFunnelPanel(props: Props) {
   return <Funnel key={props.projectId} {...props} />;
@@ -26,34 +31,33 @@ function Funnel({ projectId, onUnauthorized, onDenied, revision }: Props) {
   const data = request.ready && request.data?.days === days ? request.data : undefined;
   const budget = data?.daily_budget;
   const peak = data ? Math.max(1, ...stages.map(([key]) => data[key])) : 1;
-  return <section className={card} aria-label="问数与演进漏斗">
-    <div className="flex flex-wrap items-center gap-2">
-      <h3 className="mr-auto font-semibold">问数与演进漏斗</h3>
-      {[1, 7, 30, 90].map(n => <button key={n} type="button" aria-pressed={days === n}
-        className={`wb-btn ${days === n ? 'wb-btn-primary' : 'wb-btn-border'}`}
-        onClick={() => setDays(n)}>{n} 天</button>)}
-    </div>
+  return <Panel className={card} aria-label="问数与演进漏斗" title="问数与演进漏斗"
+    description="各环节按所选时间窗分别计数，条长按最大值缩放。"
+    actions={<Toolbar role="group" aria-label="统计时间窗">
+      {[1, 7, 30, 90].map(n => <Button key={n} size="sm" aria-pressed={days === n}
+        variant={days === n ? 'primary' : 'secondary'} onClick={() => setDays(n)}>{n} 天</Button>)}
+    </Toolbar>}>
     {busy && <p role="status">正在加载漏斗…</p>}
     <RequestFeedback request={request} />
     {data && budget && <div className="grid gap-6 md:grid-cols-[3fr_2fr]">
       <ol className="space-y-2 tabular-nums">
-        {stages.map(([key, label], i) => <li key={key} className="flex items-center gap-3">
-          <small className="text-[var(--sub)]">{String(i+1).padStart(2, '0')}</small><span className="w-20">{label}</span>
+        {stages.map(([key, label]) => <li key={key} className={`flex items-center gap-3 ${key === 'corrections_submitted' ? 'border-t border-[var(--line)] pt-3' : ''}`}>
+          <span className="w-24">{label}</span>
           <div aria-hidden className="h-2 flex-1 overflow-hidden rounded-full bg-[var(--tint2)]">
             <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${100 * data[key] / peak}%` }} />
           </div><strong className="min-w-10 text-right">{data[key]}</strong>
         </li>)}
       </ol>
-      <div className="space-y-3 rounded-xl bg-[var(--rail)] p-4 tabular-nums">
-        <p>待复验 <strong>{data.published_unverified_count}</strong></p>
-        <p>复发 / 回退 <strong>{data.regressed_count}</strong></p>
-        <p>复发率 <strong>{data.recurrence_rate.toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 2 })}</strong></p>
+      <Panel variant="subtle" title="发布后跟踪" className="space-y-3 tabular-nums">
+        <p className="flex flex-wrap justify-between">待复验 <StatusBadge tone={data.published_unverified_count ? 'amber' : 'neutral'}>{data.published_unverified_count}</StatusBadge></p>
+        <p className="flex flex-wrap justify-between">复发 / 回退 <StatusBadge tone={data.regressed_count ? 'danger' : 'neutral'}>{data.regressed_count}</StatusBadge></p>
+        <p className="flex flex-wrap justify-between">复发率 <strong>{data.recurrence_rate.toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 2 })}</strong></p>
         <h4 className="border-t border-[var(--line)] pt-3 font-semibold">当日 LLM 预算 · 上限 {budget.limit}</h4>
         <progress aria-label="当日 LLM 预算占用" className="w-full accent-[var(--accent)]" max={budget.limit || 1} value={Math.min(budget.limit, budget.used + budget.inflight)} />
         <p>已用 {budget.used} · 在途 {budget.inflight} · 剩余 {budget.remaining}</p>
-      </div>
+      </Panel>
     </div>}
-  </section>;
+  </Panel>;
 }
 
 const labels = { COMMITTED: '已提交', PUBLISHED_UNVERIFIED: '已发布待复验', VERIFIED_RESOLVED: '已验证解决', REGRESSED: '复发回退' };
@@ -137,13 +141,11 @@ function Verification({ projectId, caseId, proposalId, status, readOnly, current
     changeDraft();
     onVerified(result, 'direct');
   }
-  return <section aria-label="发布后复验" className={card}>
-    <div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold">发布后复验</h3>
-      <StatusBadge tone={status === 'VERIFIED_RESOLVED' ? 'green' : 'amber'}>{labels[status as keyof typeof labels]}</StatusBadge>
-    </div>
-    <h4>复验历史</h4>
-    {!busy && !error && !records.length && <p>暂无复验记录</p>}
-    <ol className="max-h-48 space-y-2 overflow-auto text-xs">
+  return <Panel aria-label="发布后复验" title="发布后复验" className={card}
+    badge={<StatusBadge tone={status === 'VERIFIED_RESOLVED' ? 'green' : 'amber'}>{labels[status as keyof typeof labels]}</StatusBadge>}>
+    <h3 className="font-medium">复验历史</h3>
+    {!busy && !error && !records.length && <EmptyState title="暂无复验记录"/>}
+    <ol className="max-h-48 space-y-2 overflow-auto text-[13px]">
       {records.map(item => <li key={item.verification_id} className="border-l-2 border-[var(--accent)] pl-2">
         <strong>{labels[item.status]}</strong> · {item.release_id} · {item.verified_by_user_id ?? '系统'}
         <p>{new Date(item.verified_at ?? item.created_at).toLocaleString('zh-CN')} · 复发 {item.recurrence_count} 次</p>
@@ -152,18 +154,22 @@ function Verification({ projectId, caseId, proposalId, status, readOnly, current
     </ol>
     <form onSubmit={e => { e.preventDefault(); void submit(); }}>
       <fieldset className="grid min-w-0 gap-2 disabled:opacity-70" disabled={readOnly || request.locked}>
-        <label>复验结论<select className={field} value={outcome} onChange={e => changeDraft({ ...form, proposalId: proposalId ?? null, outcome: e.target.value === 'REGRESSED' ? 'REGRESSED' : 'VERIFIED_RESOLVED' })}>
+        <SelectField id="verification-outcome" label="复验结论" value={outcome} onChange={e => changeDraft({ ...form, proposalId: proposalId ?? null, outcome: e.target.value === 'REGRESSED' ? 'REGRESSED' : 'VERIFIED_RESOLVED' })}>
           <option value="VERIFIED_RESOLVED">复验通过</option><option value="REGRESSED">复发回退</option>
-        </select></label>
-        {outcome === 'REGRESSED' && <p role="alert">将自动重新打开事项并升至 P1。</p>}
-        <label>发布版本 ID<input className={field} required maxLength={32} value={releaseId} onChange={e => changeDraft({ ...form, proposalId: proposalId ?? null, release_id: e.target.value })} /></label>
-        <small className="text-[var(--sub)]">请先脱敏，勿粘贴密钥、令牌、个人信息或查询结果行。</small>
-        <label>复验依据<textarea className={field} required maxLength={4000} value={basis} onChange={e => changeDraft({ ...form, proposalId: proposalId ?? null, basis: e.target.value })} /></label>
-        {sensitive(basis) && <p role="alert">检测到疑似凭据，请移除后再提交。</p>}
-        <button disabled={blocked} className="wb-btn wb-btn-primary">提交复验</button>
-        {activeDraft && <button type="button" className="wb-btn wb-btn-border" onClick={() => changeDraft()}>放弃复验草稿</button>}
+        </SelectField>
+        {outcome === 'REGRESSED' && <Notice role="alert" tone="warning">将自动重新打开事项并升至 P1。</Notice>}
+        <TextField id="verification-release" label="发布版本 ID" required maxLength={32} value={releaseId}
+          onValue={release_id => changeDraft({ ...form, proposalId: proposalId ?? null, release_id })} />
+        <TextareaField id="verification-basis" label="复验依据" required maxLength={4000} value={basis}
+          hint="请先脱敏，勿粘贴密钥、令牌、个人信息或查询结果行。"
+          error={sensitive(basis) && '检测到疑似凭据，请移除后再提交。'}
+          onValue={basis => changeDraft({ ...form, proposalId: proposalId ?? null, basis })} />
+        <Toolbar>
+          <Button type="submit" disabled={blocked} variant="primary">提交复验</Button>
+          {activeDraft && <Button onClick={() => changeDraft()}>放弃复验草稿</Button>}
+        </Toolbar>
       </fieldset>
     </form>
     <RequestFeedback request={request} />
-  </section>;
+  </Panel>;
 }

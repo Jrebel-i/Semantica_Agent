@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Button } from './ui/Button';
+import { SelectField, TextareaField, TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { TableContainer } from './ui/TableContainer';
 import { Link, useInRouterContext } from 'react-router-dom';
 import { RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
 import { planPromotion, registerPromotion, type PromotionPreview, type PromotionRequest } from '../lib/promotionApi';
@@ -61,7 +66,6 @@ interface Props {
 }
 
 type Plan = { request: PromotionRequest; preview: PromotionPreview };
-const input = 'mt-1 block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2';
 
 export function PromotionPlannerPanel(props: Props) {
   const { project, initialRef } = props;
@@ -103,10 +107,11 @@ function Planner({ project, initialRef = '', onUnauthorized }: Props) {
     setProposal('');
   }
 
+  const prefix = useId();
   function control(key: keyof typeof fields) {
-    return { value: fields[key], onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+    return { id: `${prefix}-${key}`, value: fields[key], onValue: (value: string) => {
       reset();
-      setFields({ ...fields, [key]: event.target.value });
+      setFields({ ...fields, [key]: value });
     } };
   }
 
@@ -180,40 +185,45 @@ function Planner({ project, initialRef = '', onUnauthorized }: Props) {
     (!dataset || (fields.dataset.trim() && !!fields.field.trim() === !!fields.column.trim()));
   const reviewPath = buildWorkbenchPath({ projectId, view: 'distillation', subView: 'all' });
   return (
-    <section aria-label="指标原地转正" className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px] [overflow-wrap:anywhere]">
-      <h3 className="text-[15px] font-semibold">指标原地转正</h3>
-      <fieldset disabled={archived || busy === 'registering'} className="grid min-w-0 gap-3 disabled:opacity-70 sm:grid-cols-2">
-        <label>待转正指标 ref<input className={input} {...control('ref')} required /></label>
-        <label>本体文件路径<input className={input} {...control('ontology')} required /></label>
-        <label>目标语义模型文件路径<input className={input} {...control('model')} required /></label>
-        <label>指标名称<input className={input} {...control('metric')} required /></label>
-        <label>目标范围<select className={input} {...control('scope')}>
+    <Panel aria-label="指标原地转正" title="指标原地转正" className="space-y-4 text-[13px] [overflow-wrap:anywhere]"
+      description="核对原指标与目标文件，生成规划并通过八项等价性校验后，再登记提案。">
+      <fieldset disabled={archived || busy === 'registering'} className="grid min-w-0 gap-3 sm:grid-cols-2 [&>div]:min-w-0">
+        <TextField label="待转正指标 ref" mono {...control('ref')} required />
+        <TextField label="指标名称" {...control('metric')} required />
+        <TextField label="本体文件路径" mono {...control('ontology')} required />
+        <TextField label="目标语义模型文件路径" mono {...control('model')} required />
+        <h3 className="border-t border-[var(--line)] pt-3 text-[14px] font-semibold sm:col-span-2">指标口径与绑定</h3>
+        <SelectField id={`${prefix}-scope`} label="目标范围" value={fields.scope} onChange={e => control('scope').onValue(e.target.value)}>
           <option value="dataset">数据集指标</option><option value="derived">派生指标</option>
-        </select></label>
-        {dataset && <label>数据集名称<input className={input} {...control('dataset')} required /></label>}
-        <label>指标表达式 SQL<input className={input} {...control('sql')} required /></label>
-        <label>计量单位（留空沿用原值）<input className={input} {...control('unit')} /></label>
+        </SelectField>
+        {dataset && <TextField label="数据集名称" {...control('dataset')} required />}
+        <TextField label="计量单位（留空沿用原值）" {...control('unit')} />
         {dataset && <>
-          <label>补充逻辑字段（可选）<input className={input} {...control('field')} required={!!fields.column.trim()} /></label>
-          <label>绑定物理列（与逻辑字段成对填写）<input className={input} {...control('column')} required={!!fields.field.trim()} /></label>
+          <TextField label="补充逻辑字段（可选）" {...control('field')} required={!!fields.column.trim()} />
+          <TextField label="绑定物理列（与逻辑字段成对填写）" {...control('column')} required={!!fields.field.trim()} />
         </>}
-        {dataset ? <label>必选过滤条件（每行一项）<textarea className={input} {...control('filters')} /></label>
-          : <label>依赖指标 ref（英文逗号分隔）<input className={input} {...control('dependencies')} /></label>}
-        <label className="sm:col-span-2">业务口径 JSON<textarea rows={4} className={`${input} font-mono`} {...control('meaning')} /></label>
+        {dataset ? <TextareaField label="必选过滤条件（每行一项）" mono rows={2} {...control('filters')} />
+          : <TextField label="依赖指标 ref（英文逗号分隔）" {...control('dependencies')} />}
+        <div className="sm:col-span-2"><TextField label="指标表达式 SQL" mono {...control('sql')} required /></div>
+        <div className="sm:col-span-2"><TextareaField label="业务口径 JSON" mono {...control('meaning')} /></div>
         <p className="sm:col-span-2 text-[var(--sub)]">按已审定义填写 entity、scope、business_formula、time_window、effective_from、effective_to、exceptions、null_handling、rounding 和 precision。不适用项请提供 status 为 not_applicable 的对象并填写 reason。</p>
       </fieldset>
-      <button type="button" className="wb-btn wb-btn-border" disabled={archived || !!busy || !valid} onClick={() => void generate()}>
+      <Button loading={busy === 'planning'} disabled={archived || !!busy || !valid} onClick={() => void generate()}>
         {busy === 'planning' ? '规划中…' : '生成转正规划'}
-      </button>
+      </Button>
       {plan && preview && <div className="space-y-3">
         <p>{preview.ref === plan.request.operation.ref ? '原地保留 ref' : 'ref 不匹配'} · {preview.ref}</p>
         <h4 className="font-semibold">形式化等价性校验 · {rows.filter(row => row.status === 'pass').length} / 8 通过</h4>
-        <ul className="grid gap-2 sm:grid-cols-2">
-          {rows.map(row => <li key={row.key} className="rounded-lg bg-[var(--paper)] p-2">
-            <StatusBadge tone={badges[row.status][0]}>{badges[row.status][1]}</StatusBadge> {row.label}
-            <p className="text-[var(--sub)]">{row.detail}</p>
-          </li>)}
-        </ul>
+        <TableContainer aria-label="形式化等价性校验">
+          <table className="min-w-[420px]">
+            <thead><tr><th scope="col">校验项</th><th scope="col">结论</th><th scope="col">依据</th></tr></thead>
+            <tbody>{rows.map(row => <tr key={row.key}>
+              <th scope="row" className="font-medium">{row.label}</th>
+              <td><StatusBadge tone={badges[row.status][0]}>{badges[row.status][1]}</StatusBadge></td>
+              <td className="text-[var(--sub)]">{row.detail}</td>
+            </tr>)}</tbody>
+          </table>
+        </TableContainer>
         <h4 className="font-semibold">阻断项 · {Array.isArray(preview.blockers) ? preview.blockers.length : '未知'}</h4>
         <ul>{Array.isArray(preview.blockers) && preview.blockers.map((item, index) => <li key={index}>{item}</li>)}</ul>
         {targetCheck.ok && <p>已核验目标文件 · {targetCheck.sourcePath} → {targetCheck.targetPath}</p>}
@@ -221,13 +231,13 @@ function Planner({ project, initialRef = '', onUnauthorized }: Props) {
           <pre className="max-h-80 overflow-auto whitespace-pre-wrap">{JSON.stringify({ original: preview.original, semantic_diffs: preview.semantic_diffs }, null, 2)}</pre>
         </details>
       </div>}
-      {blocked && <p className="text-[var(--sub)]">{blocked}</p>}
-      {error && <p role="alert">{error}</p>}
-      <button type="button" className="wb-btn wb-btn-primary disabled:opacity-50" disabled={!!blocked || !!busy || !!proposal}
-        onClick={() => void register()}>{busy === 'registering' ? '登记中…' : '登记转正提案'}</button>
-      {proposal && <p role="status">提案 {proposal} 已登记，等待 S11 审校。{' '}
+      {blocked && <Notice tone={archived || preview ? 'warning' : 'info'}>{blocked}</Notice>}
+      {error && <Notice tone="danger">{error}</Notice>}
+      <Button variant="primary" loading={busy === 'registering'} disabled={!!blocked || !!busy || !!proposal}
+        onClick={() => void register()}>{busy === 'registering' ? '登记中…' : '登记转正提案'}</Button>
+      {proposal && <Notice tone="success">提案 {proposal} 已登记，等待 S11 审校。{' '}
         {inRouter ? <Link className="text-[var(--accent)] underline" to={reviewPath}>前往知识审校 · 全部提案</Link>
-          : <a className="text-[var(--accent)] underline" href={reviewPath}>前往知识审校 · 全部提案</a>}</p>}
-    </section>
+          : <a className="text-[var(--accent)] underline" href={reviewPath}>前往知识审校 · 全部提案</a>}</Notice>}
+    </Panel>
   );
 }
