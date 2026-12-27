@@ -18,7 +18,7 @@ interface Props {
 const states: Record<GrainState, string> = {
   UNCONFIRMED: '待确认', CONFIRMED: '已确认', REVOKED: '已撤销', INVALID: '已损坏',
 };
-const reasons: Record<string, string> = {
+export const grainErrorReasons: Record<string, string> = {
   GRAIN_SNAPSHOT_CHANGED: '快照已变更，请刷新后核对', GRAIN_COLUMNS_INVALID: '请核对列名',
   GRAIN_B1_CONFLICT: '与 B1 原生粒度冲突', GRAIN_DUPLICATE_TABLE: '表名重复',
   GRAIN_REVOKE_INVALID: '请核对声明和撤销理由',
@@ -69,13 +69,15 @@ function valid(columns: string[]) {
   return validateGrainColumns(columns).ok;
 }
 
-type Group = { columns: string[]; tables: GrainDeclarationItem[] };
+type Group = { columns: string[]; tables: GrainDeclarationItem[]; topic?: string };
 
-function CandidateGroup({ group: { columns, tables }, confirm }: {
+function CandidateGroup({ group: { columns, tables, topic }, confirm, inspect }: {
   group: Group;
+  inspect?: (name: string) => void;
   confirm: (items: GrainAction['items']) => void;
 }) {
   const [checked, setChecked] = useState<string[]>([]);
+  const [verified, setVerified] = useState(!topic);
   const chosen = tables.filter(row => checked.includes(row.table_fqn));
   function send(rows: GrainDeclarationItem[]) {
     confirm(rows.map(row => ({ ...snapshot(row), columns })));
@@ -83,25 +85,38 @@ function CandidateGroup({ group: { columns, tables }, confirm }: {
   return (
     <fieldset className="min-w-0 space-y-2 py-3">
       <legend className="max-w-full font-mono font-medium">候选列 {columns.join(', ')}</legend>
+      {topic && <p className="text-[var(--muted)]">{topic} · 影响 {tables.length} 张表</p>}
       <div className="grid max-h-60 min-w-0 gap-1 overflow-y-auto min-[721px]:grid-cols-2">
         {tables.map(({ table_fqn: name }) => (
-          <label key={name} className="flex min-w-0 items-start gap-2 py-1 font-mono text-[13px]">
+          <div key={name} className="flex flex-wrap items-center gap-2">
+          <label className="flex min-w-0 items-start gap-2 py-1 font-mono text-[13px]">
             <input type="checkbox" className="mt-1 shrink-0 accent-[var(--primary)]" checked={checked.includes(name)}
-              onChange={e => setChecked(e.target.checked ? [...checked, name] : checked.filter(item => item !== name))} />
+              onChange={e => {
+                if (topic) setVerified(false);
+                setChecked(e.target.checked ? [...checked, name] : checked.filter(item => item !== name));
+              }} />
             <span>{name}</span>
           </label>
+          {inspect && <button type="button" className="text-[var(--accent)]" onClick={() => inspect(name)}>核对列</button>}
+          </div>
         ))}
       </div>
+      {columns.some(column => /^(id|pk|code)$/i.test(column.trim())) &&
+        <p className="text-[var(--warning)]">泛化列名在不同表可能含义不同，请逐表核对列语义后再确认</p>}
+      {topic && <label className="flex items-center gap-2"><input type="checkbox" checked={verified}
+        onChange={e => setVerified(e.target.checked)} />已核对{chosen.length ? '勾选表' : '整组'}的候选列语义一致</label>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={primary} disabled={!chosen.length || chosen.length > 200} onClick={() => send(chosen)}>确认勾选（{chosen.length}）</button>
-        <button type="button" className={secondary} disabled={tables.length > 200} onClick={() => send(tables)}>整组确认（{tables.length}）</button>
+        <button type="button" className={primary} disabled={!verified || !chosen.length || chosen.length > 200} onClick={() => send(chosen)}>确认勾选（{chosen.length}）</button>
+        <button type="button" className={secondary} disabled={!verified || tables.length > 200 || (!!topic && !!chosen.length)} onClick={() => send(tables)}>整组确认（{tables.length}）</button>
       </div>
     </fieldset>
   );
 }
 
-function GroupPreview({ rows, confirm }: {
+export function GroupPreview({ rows, confirm, topicFor, inspect }: {
   rows: GrainDeclarationItem[];
+  topicFor?: (name: string) => string;
+  inspect?: (name: string) => void;
   confirm: (items: GrainAction['items']) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -110,8 +125,9 @@ function GroupPreview({ rows, confirm }: {
     if (row.state !== 'UNCONFIRMED' || !editable(row)) continue;
     for (const columns of row.inferred_grain_candidates) {
       if (!valid(columns)) continue;
-      const key = JSON.stringify(columns);
-      const group = groups.get(key) ?? { columns, tables: [] };
+      const topic = topicFor?.(row.table_fqn);
+      const key = JSON.stringify([topic, columns]);
+      const group = groups.get(key) ?? { columns, tables: [], topic };
       group.tables.push(row);
       groups.set(key, group);
     }
@@ -121,8 +137,8 @@ function GroupPreview({ rows, confirm }: {
     <div className="space-y-3 border-y border-[var(--line)] py-3">
       <button type="button" className={secondary} aria-expanded={open} onClick={() => setOpen(!open)}>按相同候选粒度分组预览</button>
       {open && <>
-        <p className="text-[13px] text-[var(--sub)]">仅列出本页待确认表。整组确认使用组内全部表和所示候选列，不采用逐表编辑的列。</p>
-        {Array.from(groups, ([key, group]) => <CandidateGroup key={key} group={group} confirm={confirm} />)}
+        <p className="text-[13px] text-[var(--muted)]">{topicFor ? '仅列出筛选范围内的待确认表。请核对列含义，每次最多确认 200 张表。' : '仅列出本页待确认表。整组确认使用组内全部表和所示候选列，不采用逐表编辑的列。'}</p>
+        {Array.from(groups, ([key, group]) => <CandidateGroup key={key} group={group} confirm={confirm} inspect={inspect} />)}
       </>}
     </div>
   );
@@ -204,7 +220,7 @@ function RevokeForm({
   );
 }
 
-function ColumnEditor({ row, value, availableColumns, edit, confirm }: {
+export function ColumnEditor({ row, value, availableColumns, edit, confirm }: {
   row: GrainDeclarationItem;
   value: string;
   availableColumns?: ReadonlySet<string> | null;
@@ -492,7 +508,7 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
         <div role="alert" className="space-y-2 rounded-lg bg-[var(--rose)] p-3 text-[var(--danger)]">
           <p>提交 {receipt.count} 表，{receipt.failures.length} 项失败或结果未知 · request_id {receipt.id ?? '未知'}</p>
           <ul>{receipt.failures.map(({ table_fqn, error_code }, index) => (
-            <li key={index}><code>{table_fqn}</code> · {error_code ? `${error_code} ${reasons[error_code] ?? ''}` : '未收到有效回执'}</li>
+            <li key={index}><code>{table_fqn}</code> · {error_code ? `${error_code} ${grainErrorReasons[error_code] ?? ''}` : '未收到有效回执'}</li>
           ))}</ul>
           <button type="button" className={secondary} onClick={() => reload()}>刷新列表</button>
         </div>
