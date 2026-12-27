@@ -76,6 +76,7 @@ from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded
 from . import approved_evidence
 from .evolution import clustering
 from .evolution.resolution import FROZEN_KEYS, freeze_diff, revision_diff
+from .feedback_receipts import is_personal_claim_feedback
 from .topic_evidence import TopicBinding, freeze_topics, verify_topics
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
@@ -285,7 +286,7 @@ def _resolve_ops(payload, rev, pending, conflicts, sources):
 
     by_id = {item["item_id"]: item for item in pending}
     by_conflict = {item["conflict_id"]: item for item in conflicts}
-    verified = {s["source_id"] for s in sources if s["source_channel"] == "correction"}
+    verified = {s["source_id"] for s in sources if s["requires_personal_verification"]}
     decisions = {}
     rationale = rev.decision_rationale or ""
     for op in payload.resolution_ops:
@@ -3110,9 +3111,19 @@ def _maybe_auto_approve_in_session(
         raw_files, _ = reviewed_files(current_rev)
     except AppError:
         return False
-    if proposal.source != "migration":
-        from . import evolution_policy
+    from . import evolution_policy
 
+    if proposal.source == "migration":
+        # Migration otherwise bypasses tiered approval. Never bypass frozen user claims.
+        try:
+            with session.begin_nested():
+                clustering.authorize(session, project.project_id, actor.user.user_id)
+                if evolution_policy.requires_manual_review(session, current_rev):
+                    return False
+        except Exception:
+            # A missing scope or unreadable source must leave the draft pending.
+            return False
+    else:
         try:
             # L0 is only a candidate. The policy verifies the frozen source, dependencies
             # and the actual before/after description before it can authorize this edit.
@@ -3124,7 +3135,7 @@ def _maybe_auto_approve_in_session(
                     proposal_source=proposal.source,
                     has_topic_disclosure=bool(reviewed.get("topic_evidence")),
                     is_user_correction_claim=(
-                        proposal.source == "correction"
+                        is_personal_claim_feedback(proposal.source, reviewed.get("source_kind", ""))
                         or bool(reviewed.get("is_user_correction_claim"))
                     ),
                     is_evidence_only=bool(reviewed.get("evidence_only")),

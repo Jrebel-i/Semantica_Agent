@@ -150,6 +150,11 @@ def rollback(
             event.state = "needs_reconcile"
             event.error_code = "ROLLBACK_PAUSED"
             event.updated_at = now
+        from semantica_agent.modules.distillation.feedback_receipts import (
+            snapshot_published_adoptions,
+        )
+
+        snapshot_published_adoptions(session, project_id=pid, release_id=current)
         session.get(CurrentRelease, pid).release_id = target
         key = uuid4().hex
         session.add(
