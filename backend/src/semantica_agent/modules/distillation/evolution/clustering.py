@@ -1285,9 +1285,12 @@ def _mark_personal_sources(db, pid, sources, *, revision=None):
         else:
             source["verification_revision"] = max(
                 (
-                    int(n)
+                    number
                     for k in saved
-                    if k.startswith(prefix) and (n := k[len(prefix) :]).isdecimal()
+                    if k.startswith(prefix)
+                    and (n := k[len(prefix) :]).isdecimal()
+                    and len(n) <= len(str(revision.revision))
+                    and 0 < (number := int(n)) < revision.revision
                 ),
                 default=None,
             )

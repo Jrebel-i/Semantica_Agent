@@ -19,7 +19,9 @@ from semantica_agent.modules.distillation.evolution_models import (
 )
 from semantica_agent.modules.distillation.feedback import Feedback, Mention
 from semantica_agent.modules.distillation.models import DistillationProposal, DistillationRevision
+from semantica_agent.modules.iam.models import IamRole, IamUser
 from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.projects.models import ProjectMember
 
 
 def _get(client, url, **params):
@@ -54,11 +56,11 @@ def test_saved_claims_stay_on_their_revision(manual_revision):
                 "mcp_correction",
                 "correction",
                 "peer",
-                {f"{key}:1": "accepted", "other:9": "rejected"},
+                {f"{key}:1": "accepted", f"{key}:3": "rejected", "other:9": "rejected"},
             ),
             ("mcp_supplement", "gaps", "peer", {f"{key}:2": "rejected"}),
             ("mcp_gap", "gaps", "peer", {}),
-            ("web_correction", "correction", proposal.created_by_user_id, {}),
+            ("web_correction", "correction", proposal.created_by_user_id, {f"{key}:0": "rejected"}),
         ]:
             db.add(
                 Feedback(
@@ -109,6 +111,14 @@ def test_saved_claims_stay_on_their_revision(manual_revision):
     )
     current = {s["source_id"]: s for s in detail["revision_sources"]}
     assert current["mcp_correction"]["verification_conclusion"] is None
+    historical = _get(client, url + "/revisions/2")
+    assert historical["revision_sources"] == detail["revision_sources"]
+    assert (
+        next(s for s in old["revision_sources"] if s["source_id"] == "mcp_supplement")[
+            "verification_revision"
+        ]
+        is None
+    )
     assert current["mcp_correction"]["verification_revision"] == 1
     assert current["mcp_supplement"]["verification_conclusion"] == "rejected"
     assert current["mcp_supplement"]["verification_revision"] == 2
@@ -122,7 +132,7 @@ def test_saved_claims_stay_on_their_revision(manual_revision):
     assert card["proposer_summary"] == detail["proposer_summary"]
     proposer = card["proposer_summary"]
     assert proposer["contributor_count"] == 2
-    assert proposer["display_name"] in {proposal_name, "peer"}
+    assert proposer["display_name"] == proposal_name
     assert proposer["origin"] == "feedback"
     assert (
         next(s for s in old["revision_sources"] if s["source_id"] == "mcp_correction")[
@@ -156,6 +166,7 @@ def test_manual_and_system_origins_layers_and_cases(manual_revision):
         for case_id, state, row in [
             ("active", "CONFLICTED", proposal),
             ("done", "CLOSED", proposal),
+            ("verified", "VERIFIED_RESOLVED", proposal),
             ("foreign", "OPEN", other),
         ]:
             db.add(
@@ -239,6 +250,46 @@ def test_manual_and_system_origins_layers_and_cases(manual_revision):
     ]
 
 
+def test_related_case_title_uses_inbox_safety_rules(manual_revision):
+    client, _, draft = manual_revision
+    key = draft["proposal_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        proposal = db.get(DistillationProposal, key)
+        db.add(
+            EvolutionCase(
+                case_id="open",
+                project_id=proposal.project_id,
+                subject_key="open",
+                state="OPEN",
+                active_proposal_id=key,
+                created_at=proposal.created_at,
+                updated_at=proposal.updated_at,
+            )
+        )
+    for title, expected in [
+        ("  业务\n  口径  ", "业务 口径"),
+        ("航" * 97, "航" * 95 + "…"),
+        ("航" * 97 + " token=example", "待审提案"),
+        ("[已脱敏]", "待审提案"),
+    ]:
+        with Session(client.app.state.engine) as db, db.begin():
+            db.get(DistillationProposal, key).title = title
+        (case,) = _get(client, f"{ITEMS}/{key}")["related_cases"]
+        assert case["title"] == expected
+
+
+def test_layer_filter_treats_json_keys_and_prefixes_literally(manual_revision):
+    client, _, draft = manual_revision
+    key = draft["proposal_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        rev = db.scalar(select(DistillationRevision).filter_by(proposal_id=key))
+        rev.files_json = json.dumps(
+            [{"fileXpath": "knowledge/air/a.md"}, {"file_path": "semanticXmodels/air.yaml"}]
+        )
+    for layer in ("knowledge", "semantic"):
+        assert _get(client, ITEMS, keyword=key, layer=layer)["total"] == 0
+
+
 def test_signal_and_frozen_evidence_are_project_scoped(manual_revision):
     client, settings, draft = manual_revision
     key = draft["proposal_id"]
@@ -247,6 +298,11 @@ def test_signal_and_frozen_evidence_are_project_scoped(manual_revision):
         proposal = db.get(DistillationProposal, key)
         pid = proposal.project_id
         now = proposal.created_at
+        db.add(
+            ProjectMember(
+                project_id=pid, user_id="author", role_id="user", created_at=now, updated_at=now
+            )
+        )
         db.add(
             EvolutionCase(
                 case_id="linked",
@@ -279,6 +335,7 @@ def test_signal_and_frozen_evidence_are_project_scoped(manual_revision):
         rev.evidence_items_json = json.dumps(
             [
                 dict(project_id=pid, user_id="author", source_kind="mcp_supplement"),
+                dict(user_id=proposal.created_by_user_id, source_kind="mcp_gap"),
                 dict(
                     project_id="another",
                     user_id=proposal.created_by_user_id,
@@ -291,6 +348,68 @@ def test_signal_and_frozen_evidence_are_project_scoped(manual_revision):
     assert card["proposer_summary"] == dict(
         display_name="author", contributor_count=1, origin="manual", draft_origin="human_authored"
     )
+
+
+def test_contributor_names_follow_current_project_grants(manual_revision):
+    client, settings, draft = manual_revision
+    key = draft["proposal_id"]
+    seed_user_headers(settings, user_id="outside", username="outside")
+    creator = _card(client, key)["created_by_user_id"]
+    create_project(client, {}, project_id="proj_other", admin_user_id=creator)
+    engine = client.app.state.engine
+
+    def check(expected):
+        card = _card(client, key)
+        detail = _get(client, f"{ITEMS}/{key}")
+        assert card["proposer_summary"] == detail["proposer_summary"]
+        assert card["proposer_summary"]["contributor_count"] == 1
+        assert card["proposer_summary"]["display_name"] == expected
+
+    with Session(engine) as db, db.begin():
+        rev = db.scalar(select(DistillationRevision).filter_by(proposal_id=key))
+        now = rev.created_at
+        rev.evidence_items_json = json.dumps(
+            [dict(project_id=rev.project_id, user_id="outside"), dict(user_id=creator)]
+        )
+        db.add(
+            ProjectMember(
+                project_id="proj_other",
+                user_id="outside",
+                role_id="user",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    check(None)
+    with Session(engine) as db, db.begin():
+        db.add(
+            ProjectMember(
+                project_id="proj_air",
+                user_id="outside",
+                role_id="maintainer",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    check("outside")
+    with Session(engine) as db, db.begin():
+        db.get(IamRole, "maintainer").enabled = False
+    check(None)
+    with Session(engine) as db, db.begin():
+        db.get(IamRole, "maintainer").enabled = True
+        db.get(IamRole, "user").enabled = False
+    check(None)
+    with Session(engine) as db, db.begin():
+        db.get(IamRole, "user").enabled = True
+        db.get(IamUser, "outside").status = "disabled"
+    check(None)
+    with Session(engine) as db, db.begin():
+        db.get(IamUser, "outside").status = "active"
+        db.delete(db.get(ProjectMember, ("proj_air", "outside")))
+    check(None)
+    with Session(engine) as db, db.begin():
+        db.get(IamUser, "outside").role_id = "admin"
+    check("outside")
 
 
 def test_approved_delivery_matches_detail_with_bounded_queries(manual_revision):
@@ -393,6 +512,32 @@ def test_evidence_only_and_group_delivery(warehouse, sources):
         return _assert_delivery(card, _get(client, f"{REVIEW}/items/{key}"))
 
     assert not check(evidence)["effective"]
+    engine = client.app.state.engine
+    event_id = evidence["build_job_id"]
+    with Session(engine) as db:
+        job = db.get(BackgroundJob, event_id)
+        assert job.state == "pending_dispatch"
+        original = job.payload_json
+        payload = json.loads(original)
+        assert evidence["delivery"]["current_commit"] == payload["base_commit_sha"]
+    for broken in (
+        "{",
+        "[]",
+        "null",
+        "{}",
+        json.dumps({k: v for k, v in payload.items() if k != "base_commit_sha"}),
+        json.dumps(dict(payload, revision=True)),
+        json.dumps(dict(payload, evidence_sha256="stale")),
+        json.dumps(dict(payload, commit_sha=payload["base_commit_sha"])),
+        json.dumps(dict(payload, project_id="other")),
+    ):
+        with Session(engine) as db, db.begin():
+            db.get(BackgroundJob, event_id).payload_json = broken
+        projection = check(evidence)
+        assert projection["effective"] is False
+        assert projection["waiting_reason"] == "recovery_incomplete"
+    with Session(engine) as db, db.begin():
+        db.get(BackgroundJob, event_id).payload_json = original
     run(client)
     assert check(evidence)["effective"]
     drafts = [draft(client, "proj_dw", n) for n in (91, 92)]

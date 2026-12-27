@@ -42,6 +42,7 @@ from semantica_agent.modules.iam.models import IamRole, IamUser
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
+    _parse_permissions,
     _utc_now,
 )
 from semantica_agent.modules.iam.usecases import record_actor_audit as _record_audit
@@ -1094,7 +1095,8 @@ def _proposer(proposal, contributors, names):
     name = next((names[uid] for uid in contributors if names.get(uid)), None)
     count = len(contributors)
     if not count and origin in {"manual", "alignment", "migration"}:
-        name, count = proposal.created_by_username, 1
+        name = proposal.created_by_username if proposal.created_by_user_id in names else None
+        count = 1
     return ProposerSummary(
         display_name=name,
         contributor_count=count,
@@ -1103,6 +1105,35 @@ def _proposer(proposal, contributors, names):
             origin, "ai_generated"
         ),
     )
+
+
+def _contributor_names(session, pid, ids):
+    """Resolve names only for active identities with a live project grant or platform access."""
+    if not ids:
+        return {}
+    admin_roles = [
+        role_id
+        for role_id, permissions in session.execute(
+            select(IamRole.role_id, IamRole.permissions_json).where(IamRole.enabled)
+        )
+        if "admin:platform" in _parse_permissions(permissions)
+    ]
+    members = (
+        select(ProjectMember.user_id)
+        .join(IamRole, IamRole.role_id == ProjectMember.role_id)
+        .where(ProjectMember.project_id == pid, IamRole.enabled)
+    )
+    users = (
+        select(IamUser.user_id, IamUser.username)
+        .join(IamRole, IamRole.role_id == IamUser.role_id)
+        .where(
+            IamUser.user_id.in_(ids),
+            IamUser.status == "active",
+            IamRole.enabled,
+            IamUser.user_id.in_(members) | IamUser.role_id.in_(admin_roles),
+        )
+    )
+    return dict(session.execute(users).all())
 
 
 def _page_sources(session, pid, rows):
@@ -1127,8 +1158,10 @@ def _page_sources(session, pid, rows):
         for ref in fields["evidence_refs"]:
             items[ref].add(key)
         for anchor in fields["evidence_items"]:
-            if anchor.get("project_id", pid) == pid:
+            if anchor.get("project_id") == pid:
                 collect(key, anchor.get("source_kind"), anchor.get("user_id"))
+            elif "project_id" not in anchor:
+                collect(key, anchor.get("source_kind"), None)
     source, signal = EvolutionRevisionSource, EvolutionSignal
     frozen = select(
         source.proposal_id, source.source_type, source.source_id, source.signal_id
@@ -1193,15 +1226,13 @@ def _page_sources(session, pid, rows):
         for key in keys:
             collect(key, kind, mention.user_id if mention else None)
     ids = {uid for group in contributors.values() for uid in group}
-    names = (
-        dict(
-            session.execute(
-                select(IamUser.user_id, IamUser.username).where(IamUser.user_id.in_(ids))
-            ).all()
-        )
-        if ids
-        else {}
+    ids.update(
+        p.created_by_user_id
+        for p, _, _ in rows
+        if not contributors[p.proposal_id]
+        and p.source in {"manual", "migration", "b_zone_alignment"}
     )
+    names = _contributor_names(session, pid, ids)
     return {
         p.proposal_id: (
             sorted(kinds[p.proposal_id]),
@@ -1212,6 +1243,9 @@ def _page_sources(session, pid, rows):
 
 
 def _related_cases(session, proposal):
+    from .evolution.inbox import _inbox_title
+
+    title = _inbox_title(proposal.title, None, None, has_proposal=True)
     case = EvolutionCase
     return [
         RelatedCaseSummary(
@@ -1220,14 +1254,14 @@ def _related_cases(session, proposal):
             status=row.state,
             has_conflict=row.conflict_flag,
             priority=row.priority,
-            title=proposal.title,
+            title=title,
         )
         for row in session.scalars(
             select(case)
             .where(
                 case.project_id == proposal.project_id,
                 case.active_proposal_id == proposal.proposal_id,
-                case.state != "CLOSED",
+                case.state.not_in(clustering.CLOSED),
             )
             .order_by(case.updated_at.desc(), case.case_id)
         )
@@ -1362,10 +1396,17 @@ def _build_proposal_detail(
         if manage
         else ([], _proposer(proposal, {}, {}))
     )
+    delivery_inputs = _delivery_inputs(proposal, latest, fields, generated)
+    if proposal.build_job_id:
+        event = session.get(BackgroundJob, proposal.build_job_id)
+        if event and event.project_id == proposal.project_id and event.kind == "s07_build":
+            if not _valid_build_payload(event, _build_payload(event), proposal, latest):
+                # S07 reports recovery_incomplete before interpreting an event without a commit.
+                delivery_inputs["commit"] = None
     delivery = revision_delivery(
         session,
         proposal.project_id,
-        **_delivery_inputs(proposal, latest, fields, generated),
+        **delivery_inputs,
         viewer=viewer,
         proposal_id=proposal.proposal_id,
         revision=latest.revision,
@@ -1594,7 +1635,47 @@ def _release_eligibility(result, current, view, nodes, blocks, affected, b_versi
     return hidden, False
 
 
-def _pending_candidates(session, pid, events, current, view):
+def _build_payload(event):
+    try:
+        payload = json.loads(event.payload_json)
+    except (ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _valid_build_payload(event, payload, proposal, revision):
+    from semantica_agent.modules.builds.events import matches_approval
+
+    if payload is None or payload.get("project_id") != proposal.project_id:
+        return False
+    if (
+        proposal.commit_status == "evidence_only"
+        or (event.dedupe_key or "").startswith("evidence:")
+        or "base_commit_sha" in payload
+    ):
+        # Sharing a Git head with a published file build proves nothing about this approval.
+        return bool(
+            revision.base_c_commit
+            and revision.manifest_sha256
+            and revision.evidence_sha256
+            and matches_approval(
+                event,
+                payload,
+                dict(
+                    build_job_id=proposal.build_job_id,
+                    user_id=proposal.approved_by_user_id,
+                    proposal_id=proposal.proposal_id,
+                    revision=revision.revision,
+                    base_c_commit=revision.base_c_commit,
+                    manifest_sha256=revision.manifest_sha256,
+                    evidence_sha256=revision.evidence_sha256,
+                ),
+            )
+        )
+    return bool(proposal.committed_sha and payload.get("commit_sha") == proposal.committed_sha)
+
+
+def _pending_candidates(session, pid, events, current, view, payloads):
     """Check S11 outbox ownership in bulk, without scanning unrelated pending events."""
     from semantica_agent.modules.builds.events import (
         _has_revision,
@@ -1607,7 +1688,6 @@ def _pending_candidates(session, pid, events, current, view):
 
     if current.stage != "published" or digest(current.manifest) != current.published_digest:
         return set()
-    payloads = {j.job_id: _parse_json_dict(j.payload_json) for j in events}
     known = {a["build_job_id"] for a in view.get("evidence_approvals", [])}
     approvals = (
         {a["build_job_id"]: a for a in approved_evidence.approvals(session, pid)}
@@ -1748,10 +1828,10 @@ def _pending_groups(session, pid, ids):
     return groups
 
 
-def _pending_reasons(session, pid, events, current, view):
+def _pending_reasons(session, pid, events, current, view, payloads):
     from semantica_agent.modules.builds.usecases import active_job
 
-    candidates = _pending_candidates(session, pid, events, current, view)
+    candidates = _pending_candidates(session, pid, events, current, view, payloads)
     if active_job(session, pid):
         return dict.fromkeys(candidates, "build_queue_locked")
     role = aliased(IamRole)
@@ -1779,7 +1859,7 @@ def _pending_reasons(session, pid, events, current, view):
             continue
         granted = permissions.get(job.user_id, set())
         required = {"builds:manage"}
-        if "base_commit_sha" in _parse_json_dict(job.payload_json):
+        if "base_commit_sha" in payloads[job.job_id]:
             required.update(("distill:manage", "knowledge:assets"))
         allowed = "admin:platform" in granted or required <= granted
         reasons[job.job_id] = "dispatch_pending" if allowed else "build_permission_missing"
@@ -1915,18 +1995,23 @@ def _page_delivery(session, pid, actor, rows):
                 job.user_id,
                 job.state,
                 job.error_code,
+                job.dedupe_key,
                 job.payload_json,
                 job.result_json,
             ).where(job.project_id == pid, job.job_id.in_(event_ids))
         )
     }
-    payloads = {key: _parse_json_dict(j.payload_json) for key, j in events.items()}
+    payloads = {
+        key: payload
+        for key, j in events.items()
+        if j.kind == "s07_build" and (payload := _build_payload(j)) is not None
+    }
     outcomes = {key: _parse_json_dict(j.result_json) for key, j in events.items()}
     targets = {
         key: outcome.get("merged_into")
         or (outcome.get("attempt_job_id") if "base_commit_sha" in payloads[key] else key)
         for key, outcome in outcomes.items()
-        if events[key].kind == "s07_build"
+        if key in payloads
     }
     builds, latest = _page_builds(session, pid, inputs, targets, payloads)
     release = current.release_id if current else None
@@ -1978,7 +2063,7 @@ def _page_delivery(session, pid, actor, rows):
             if state and state != "COMMITTED":
                 result.waiting("group_" + state.lower())
             continue
-        if not event or event.kind != "s07_build" or not commit:
+        if not event or not commit or not _valid_build_payload(event, payloads.get(eid), p, rev):
             result.waiting("recovery_incomplete")
             continue
         payload, outcome, target = payloads[eid], outcomes[eid], targets[eid]
@@ -2033,7 +2118,14 @@ def _page_delivery(session, pid, actor, rows):
             else:
                 pending.append((event, result))
     if pending:
-        reasons = _pending_reasons(session, pid, [j for j, _ in pending], current, view)
+        reasons = _pending_reasons(
+            session,
+            pid,
+            [j for j, _ in pending],
+            current,
+            view,
+            {j.job_id: payloads[j.job_id] for j, _ in pending},
+        )
         for event, result in pending:
             result.waiting(reasons.get(event.job_id, "recovery_incomplete"))
     return summaries
@@ -2086,8 +2178,8 @@ def list_distillation_items(
         elif layer:
             prefix = "semantic_models" if layer == "semantic" else layer
             stmt = stmt.where(
-                r.files_json.contains('"file_path": "' + prefix + "/")
-                | r.files_json.contains('"file_path":"' + prefix + "/")
+                r.files_json.contains('"file_path": "' + prefix + "/", autoescape=True)
+                | r.files_json.contains('"file_path":"' + prefix + "/", autoescape=True)
             )
         total = session.scalar(
             stmt.with_only_columns(func.count())
