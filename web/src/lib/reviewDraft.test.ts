@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { ProposalFileSnapshot } from './distillationApi';
 import {
-  buildPatchFilesPayload, clearDraft, computeLineDiff, createEmptyDraft, getDirtyFilePaths, getEffectiveFieldText,
-  getEffectiveFilePreview, isDraftDirty, setFieldEdit, setFileSourceEdit, undoFieldEdit, undoFileEdit,
+  buildPatchFilesPayload, computeLineDiff, createEmptyDraft, getEffectiveFieldText,
+  getEffectiveFilePreview, setFieldEdit, setFileSourceEdit, undoFieldEdit, undoFileEdit,
 } from './reviewDraft';
 
 const path = 'semantic_models/air_order.semantic_model.yaml';
@@ -43,14 +43,14 @@ describe('统一草稿', () => {
   });
   it('跨文件保留源码和字段，支持分层撤销', () => {
     const draft = setFileSourceEdit(setFieldEdit(initial, expression), topic, '# 新订单', sha);
-    expect(getDirtyFilePaths(detail, draft)).toEqual([path, topic]);
+    const dirty = (state: typeof draft) => [path, topic].filter(file => getEffectiveFilePreview(detail, state, file).dirty);
+    expect(dirty(draft)).toEqual([path, topic]);
     const partial = undoFieldEdit(draft, path, ref, 'expression');
     expect(getEffectiveFieldText(detail, partial, path, ref, edit.key)).toBe('成交额');
     expect(JSON.parse(getEffectiveFieldText(detail, partial, path, ref, 'expression'))).toEqual(metrics[0].expression);
-    expect(getDirtyFilePaths(detail, undoFieldEdit(partial, path, ref, edit.key))).toEqual([topic]);
-    expect(getDirtyFilePaths(detail, undoFileEdit(draft, topic))).toEqual([path]);
-    expect(isDraftDirty(detail, clearDraft())).toBe(false);
-    expect(isDraftDirty(detail, draft)).toBe(true);
+    expect(dirty(undoFieldEdit(partial, path, ref, edit.key))).toEqual([topic]);
+    expect(dirty(undoFileEdit(draft, topic))).toEqual([path]);
+    expect(dirty(createEmptyDraft())).toEqual([]);
   });
   it('B2：源码草稿强制绑定基准 SHA，缺失/空值/旧 SHA 及连续编辑篡改 SHA 均拒绝覆盖快照', () => {
     const staleSource = setFileSourceEdit(createEmptyDraft(), path, 'name: edited_from_sha_a', sha);
@@ -69,7 +69,7 @@ describe('统一草稿', () => {
   it('不将还原原值的输入计为修改', () => {
     const same = setFieldEdit(initial, { ...edit, text: '机票成交金额' });
     expect(getEffectiveFilePreview(detail, same, path)).toMatchObject({ content: model.yaml_content, dirty: false });
-    expect(isDraftDirty(detail, setFileSourceEdit(same, topic, knowledge.yaml_content, sha))).toBe(false);
+    expect(getEffectiveFilePreview(detail, setFileSourceEdit(same, topic, knowledge.yaml_content, sha), topic).dirty).toBe(false);
   });
   it('保留原始 YAML 和空字符串，知识专题按 ref 精确编辑 Markdown', () => {
     const raw = 'name: air_order\n# 保留注释\n';
@@ -95,6 +95,12 @@ describe('统一草稿', () => {
     const draft = setFieldEdit({}, { ...edit, ...fields });
     expect(buildPatchFilesPayload(detail, draft)).toMatchObject({ ok: false, error: expect.any(String) });
     expect(getEffectiveFilePreview(detail, draft, fields.path ?? path).parseError).toBeTruthy();
+  });
+  it('字段的基准摘要过期时保留输入并指出出错文件，禁止提交', () => {
+    const stale = setFieldEdit(createEmptyDraft(), { ...edit, sha: 'stale' });
+    expect(getEffectiveFieldText(detail, stale, path, ref, edit.key)).toBe(edit.text);
+    expect(buildPatchFilesPayload(detail, stale)).toMatchObject({ ok: false, error: expect.stringContaining(path) });
+    expect(getEffectiveFilePreview(detail, stale, path).parseError).toContain('摘要');
   });
   it('拒绝重复路径、重复指标和已删除文件的源码覆盖', () => {
     expect(buildPatchFilesPayload({ files: [model, model] }, initial).ok).toBe(false);

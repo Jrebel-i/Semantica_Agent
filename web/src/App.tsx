@@ -229,7 +229,7 @@ function Workspace({ onRefreshSession, onUnauthorized, failure, ...props }: Work
     return <Navigate replace to={buildWorkbenchPath({ projectId: projects[0].project_id, view: 'ask' })} />;
   }
   const shared = { ...props, route, projects, activeProject };
-  return <UnsavedChanges key={JSON.stringify([scope, routePermissions, shareId, activeProject?.status, activeProject?.type])}>
+  return <UnsavedChanges key={JSON.stringify([scope, routePermissions, shareId, activeProject?.type])}>
     <ChatSessions scope={scope} projectName={activeProject?.name} writable={activeProject?.status==='active'} shareId={shareId} projectId={canAsk ? route.projectId : null}
       listEnabled={listEnabled} activeEnabled={listEnabled && route.view === 'ask'} onUnauthorized={onUnauthorized}>
       <WorkbenchShell {...shared}>

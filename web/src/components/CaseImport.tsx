@@ -5,6 +5,10 @@ import {validateGold,type Gold} from '../lib/caseGold';
 import {AccessibleModal} from './AccessibleModal';
 import {useDraftDismissal} from './useDraftDismissal';
 import {GoldForm} from './GoldForm';
+import {Button} from './ui/Button';
+import {TextareaField} from './ui/FormControls';
+import {Notice} from './ui/Notice';
+import {Panel} from './ui/Panel';
 
 type Props={
   project:components['schemas']['ProjectItem'];
@@ -17,7 +21,6 @@ type Props={
 };
 type Report=components['schemas']['Report'];
 const maxBytes=1024*1024;
-const button='rounded-lg border border-[var(--line)] px-3 py-2 disabled:opacity-50';
 
 export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauthorized}:Props){
   const warehouse=project.type==='warehouse';
@@ -106,10 +109,10 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
     onClose={exit.dismiss}>
     <section onChange={()=>{if(!batch)setDirty(true);}} className="space-y-3 text-sm [overflow-wrap:anywhere]">
       {batch?<fieldset disabled={busy} className="min-w-0 space-y-3">
-        <p>上传或粘贴脱敏的 UTF-8 JSON 数组，每次 1–100 题，最多 1 MiB。成功读取文件后会替换输入。任一行有误则整批不写入。</p>
+        <Notice>上传或粘贴脱敏的 UTF-8 JSON 数组，每次 1–100 题，最多 1 MiB。成功读取文件后会替换输入。任一行有误则整批不写入。</Notice>
         <details>
           <summary className="cursor-pointer text-[var(--accent)]">查看题目格式</summary>
-          <pre className="mt-2 whitespace-pre-wrap text-xs">{JSON.stringify([{
+          <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3 text-[13px]">{JSON.stringify([{
             question:'有效订单如何定义',expected_answer:'已支付订单',references:['concept:orders'],clarifications:[],
             ...(warehouse && {dialect:'Doris',gold_sql:'SELECT amount FROM orders',comparison:{ordered:false,tolerance:0,columns:['amount']}}),
           }],null,2)}</pre>
@@ -120,24 +123,23 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
             e.target.value='';
             if(file) loadFile(file);
           }}/></label>
-        <label className="block">题目 JSON 数组<textarea className={button+' mt-1 block w-full bg-[var(--paper)] font-mono text-xs'}
-          value={text} rows={7} spellCheck={false} autoComplete="off" onChange={e=>{reset();setText(e.target.value);}}/></label>
-        <div className="flex flex-wrap gap-2">
-          <button className={button} disabled={!text.trim()} onClick={check}>预览导入</button>
-          <button className={button+' bg-[var(--primary)] text-white'} disabled={!preview}
-            onClick={()=>preview && void submit(preview)}>确认导入</button>
+        <TextareaField id="case-json" label="题目 JSON 数组" mono value={text} rows={7} spellCheck={false} autoComplete="off"
+          onValue={value=>{reset();setText(value);}}/>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button disabled={!text.trim()} onClick={check}>预览导入</Button>
+          <Button variant="primary" disabled={!preview} onClick={()=>preview && void submit(preview)}>确认导入</Button>
         </div>
-        {preview && <section className="space-y-2">
+        {preview && <Panel variant="subtle" className="space-y-2">
           <p role="status">可导入 {preview.length} 题，确认后进入待审列表。</p>
           <ol className="max-h-48 list-decimal overflow-y-auto pl-6">{preview.map((row,i)=><li key={i}>{row.question}</li>)}</ol>
-        </section>}
+        </Panel>}
       </fieldset>:<GoldForm disabled={busy} warehouse={warehouse} onSave={gold=>void submit([gold])}/>}
       {busy && <p role="status">正在处理…</p>}
-      {problem && <p role="alert">{problem}{requestId && ' request_id: '+requestId}</p>}
-      {!!errors.length && <div role="alert">
+      {problem && <Notice tone="danger">{problem}{requestId && ' request_id: '+requestId}</Notice>}
+      {!!errors.length && <Notice tone="danger">
         <p>未写入题库，请修正以下内容。{requestId && ' request_id: '+requestId}</p>
         {errors.map((err,i)=><p key={i}>第 {err.row} 行 · {err.message}</p>)}
-      </div>}
+      </Notice>}
     </section>
   </AccessibleModal>{exit.confirmation}</>;
 }

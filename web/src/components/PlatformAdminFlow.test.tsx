@@ -233,7 +233,13 @@ describe('PlatformAdminFlow integration', () => {
       expect(screen.getByTestId('platform-admin-panel').innerHTML).not.toContain('internal.corp');
       expect(screen.getByTestId('tab-gov-platform')).toHaveAttribute('aria-selected','true');
       expect(screen.getByRole('tabpanel')).toHaveAccessibleName('平台与基础设施');
-      await user.type(screen.getByTestId('input-platform-sk'), 'sk-platform-secret-8888');
+      const directory = screen.getByRole('navigation', { name: '平台配置快速目录' });
+      for (const link of directory.querySelectorAll('a')) {
+        expect(document.getElementById(link.hash.slice(1))).toBeVisible();
+      }
+      expect(directory).toHaveTextContent('管理员密码');
+      await user.click(screen.getByTestId('input-platform-sk'));
+      await user.paste('sk-platform-secret-8888');
       await user.type(screen.getByTestId('input-platform-distill-model'), 'claude-sonnet-4');
       await user.click(screen.getByTestId('btn-refresh-infra-services'));
       await waitFor(()=>expect(screen.getByTestId('btn-refresh-infra-services')).toBeEnabled());
@@ -266,7 +272,8 @@ describe('PlatformAdminFlow integration', () => {
 
       // Candidate failure keeps modal open & does not change unconfigured endpoint
       await user.click(screen.getByTestId('btn-edit-infra-embedding'));
-      await user.type(screen.getByTestId('input-infra-endpoint'), 'http://bad-tei.internal.corp:8080/embed');
+      await user.click(screen.getByTestId('input-infra-endpoint'));
+      await user.paste('http://bad-tei.internal.corp:8080/embed');
       await user.click(screen.getByTestId('btn-submit-infra-save'));
       expect(await screen.findByTestId('infra-edit-error')).toHaveTextContent(
         'INFRA_CANDIDATE_VALIDATION_FAILED',
@@ -274,7 +281,7 @@ describe('PlatformAdminFlow integration', () => {
 
       // Update with valid endpoint + live probe
       await user.clear(screen.getByTestId('input-infra-endpoint'));
-      await user.type(screen.getByTestId('input-infra-endpoint'), 'http://good-tei.internal.corp:8080/embed');
+      await user.paste('http://good-tei.internal.corp:8080/embed');
       await user.click(screen.getByTestId('btn-submit-infra-save'));
       await waitFor(() => {
         expect(screen.queryByTestId('infra-edit-modal')).not.toBeInTheDocument();
@@ -283,6 +290,8 @@ describe('PlatformAdminFlow integration', () => {
 
       await user.click(screen.getByTestId('btn-healthcheck-embedding'));
       expect(await screen.findByTestId('infra-latency-embedding')).toHaveTextContent('9 ms');
+      expect(await screen.findByTestId('infra-probe-banner')).toHaveTextContent('探测完成');
+      expect(screen.getByTestId('infra-config-banner')).toHaveTextContent('验证并保存');
 
       // Password change logs out & redirects to login
       await user.type(screen.getByTestId('input-admin-old-password'), 'ValidAdminPass!2026');
@@ -356,13 +365,16 @@ describe('audit ledger',()=>{
   });
   it('lets a platform administrator inspect UTC metadata without exposing raw event payloads',async()=>{
     const calls:string[]=[];
-    await visit((url,options)=>{
+    const user = await visit((url,options)=>{
       calls.push([options.method,url.pathname,url.searchParams.get('page'),url.searchParams.get('page_size'),options.cache].join(' '));
       return reply({...auditList,items:[{...auditRow,sql:'hidden-marker'}]});
     });
     expect(await screen.findByText('audit-17')).toBeVisible();
     expect(screen.getByText('2026-03-31 16:30:00 UTC')).toBeVisible();
+    expect(screen.queryByText('rel-4')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '查看审计详情 audit-17' }));
     expect(screen.getByText('rel-4')).toBeVisible();
+    expect(screen.getByRole('button', { name: '复制请求号' })).toBeEnabled();
     expect(screen.getByText(/丢弃.*7/)).toBeVisible();
     expect(screen.queryByText(/hidden-marker/)).toBeNull();
     expect(calls).toEqual(['GET '+auditPath+' 1 20 no-store']);
@@ -379,7 +391,9 @@ describe('audit ledger',()=>{
       action:'download',outcome:'authorized',target_id:'exec-23'};
     const calls:unknown[]=[];
     const links:string[]=[];
-    const csv='audit_id,request_id\r\naudit-17,req-51\r\naudit-21,req-51\r\n';
+    const csvHeader='audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id';
+    const csvRows=Array.from({length:21},(_,idx)=>`audit-${idx+1},query,download,authorized,req-51,2026-12-10T10:00:00Z,usr-1,proj-a,exec-23,rel-1`);
+    const csv='\uFEFF'+[csvHeader,...csvRows].join('\r\n')+'\r\n';
     const create=vi.fn((_file:Blob)=> 'blob:audit');
     vi.stubGlobal('URL',class extends URL{static createObjectURL=create;static revokeObjectURL=vi.fn();});
     vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){links.push(this.download);});
@@ -403,7 +417,7 @@ describe('audit ledger',()=>{
     await waitFor(()=>expect(links).toEqual(['audit-logs.csv']));
     const reader=new FileReader();
     reader.readAsText(create.mock.calls[0][0]);
-    await waitFor(()=>expect(reader.result).toBe(csv));
+    await waitFor(()=>expect(reader.result).toBe(csv.slice(1)));
     expect(calls.slice(1)).toEqual([
       [auditPath,{...parameters,page:'1',page_size:'20'},'Bearer valid.jwt'],
       [auditPath,{...parameters,cutoff:'snap+1',page:'2',page_size:'20'},'Bearer valid.jwt'],
@@ -429,6 +443,28 @@ describe('audit ledger',()=>{
     expect(screen.queryByText(/hidden-marker/)).toBeNull();
     expect(save).not.toHaveBeenCalled();
     if(status===403) expect(screen.queryByText('audit-17')).toBeNull();
+  });
+
+  it.each([
+    ['html error page disguised as csv','<html><body>502 Bad Gateway</body></html>'],
+    ['empty csv body','   \r\n'],
+    ['header only without rows','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\n'],
+    ['wrong header columns','id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\naudit-17,query,download,authorized,req-51,2026-12-10T10:00:00Z,usr-1,proj-a,exec-23,rel-1'],
+    ['row count mismatch','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\naudit-17,query,download,authorized,req-51,2026-12-10T10:00:00Z,usr-1,proj-a,exec-23,rel-1\r\naudit-18,query,download,authorized,req-52,2026-12-10T10:00:00Z,usr-1,proj-a,exec-24,rel-1'],
+    ['missing required category action outcome timestamp','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\naudit-17,,,,req-51,,,,,'],
+    ['invalid trailing chars after closing quote','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\naudit-17,query,"down"load,authorized,req-51,2026-12-10T10:00:00Z,usr-1,proj-a,exec-23,rel-1'],
+    ['stray empty quoted row before data','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\n""\r\naudit-17,query,download,authorized,req-51,2026-12-10T10:00:00Z,usr-1,proj-a,exec-23,rel-1'],
+    ['truncated row with missing columns','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\naudit-17,query,download'],
+    ['unclosed quote truncated csv','audit_id,category,action,outcome,request_id,created_at,actor_user_id,project_id,target_id,release_id\r\naudit-17,query,"download,authorized,req-51,2026-12-10T10:00:00Z,usr-1,proj-a,exec-23,rel-1'],
+  ] as const)('rejects malformed audit CSV download (%s) without triggering file save',async(_,body)=>{
+    const save=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+    const user=await visit(url=>url.pathname.endsWith('/export')
+      ? new Response(body,{headers:{'Content-Type':'text/csv; charset=utf-8'}})
+      : reply(auditList));
+    await screen.findByText('audit-17');
+    await user.click(screen.getByText('导出 CSV'));
+    expect(await screen.findByText(/导出失败/)).toBeVisible();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it('offers a retry after an unknown count and distinguishes zero events',async()=>{

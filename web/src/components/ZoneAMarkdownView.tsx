@@ -1,3 +1,4 @@
+import { TableContainer } from './ui/TableContainer';
 import { Fragment, useMemo, type ReactNode, type RefObject } from 'react';
 import {
   parseInlineMarkdown,
@@ -28,7 +29,7 @@ function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
         return (
           <code
             key={idx}
-            className="rounded-[5px] border border-[var(--line)]/70 bg-[var(--rail)] px-1.5 py-[1px] font-mono text-[13px] text-[var(--accent)]"
+            className="rounded-md border border-[var(--line)]/70 bg-[var(--rail)] px-1.5 py-px font-mono text-sm text-[var(--accent)]"
           >
             {token.text}
           </code>
@@ -80,12 +81,12 @@ function isRangeOverlap(startLine: number, endLine: number, range?: HighlightRan
 }
 
 const HEADING_CLASSES: Record<1 | 2 | 3 | 4 | 5 | 6, string> = {
-  1: 'mt-1 mb-2 text-[21px] font-semibold tracking-tight text-[var(--ink)]',
-  2: 'mt-5 mb-1.5 text-[17px] font-semibold tracking-tight text-[var(--ink)]',
-  3: 'mt-4 mb-1 text-[15.5px] font-semibold text-[var(--ink)]',
-  4: 'mt-3 mb-1 text-[14.5px] font-semibold text-[var(--ink)]',
-  5: 'mt-2.5 mb-1 text-[14px] font-semibold text-[var(--sub)]',
-  6: 'mt-2 mb-1 text-[13.5px] font-semibold text-[var(--sub)]',
+  1: 'mt-1 mb-2 text-xl font-semibold tracking-tight text-[var(--ink)]',
+  2: 'mt-5 mb-1.5 text-lg font-semibold tracking-tight text-[var(--ink)]',
+  3: 'mt-4 mb-1 text-base font-semibold text-[var(--ink)]',
+  4: 'mt-3 mb-1 text-sm font-semibold text-[var(--ink)]',
+  5: 'mt-2.5 mb-1 text-sm font-semibold text-[var(--sub)]',
+  6: 'mt-2 mb-1 text-sm font-semibold text-[var(--sub)]',
 };
 
 const ALIGN_CLASSES: Record<'left' | 'center' | 'right', string> = {
@@ -146,7 +147,7 @@ export function ZoneAMarkdownView({
           <div
             key={`bq-${block.startLine}-${idx}`}
             ref={anchorRefFor(block.startLine, block.endLine)}
-            className={`my-3 rounded-r-[9px] border-l-[3px] border-[var(--accent)] bg-[var(--tint2)] px-4 py-2.5 text-[14.5px] leading-[1.85] text-[var(--ink)] ${
+            className={`my-3 rounded-r-lg border-l-4 border-[var(--accent)] bg-[var(--tint2)] px-4 py-2.5 text-sm leading-7 text-[var(--ink)] ${
               hl ? 'ring-1 ring-[var(--accent)]/35' : ''
             }`}
           >
@@ -175,16 +176,16 @@ export function ZoneAMarkdownView({
             ref={anchorRefFor(block.startLine, block.endLine)}
             data-testid={`doc-line-${block.startLine}`}
             data-highlighted={hl ? 'true' : 'false'}
-            className={`my-3 overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--rail)] ${
+            className={`my-3 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--rail)] ${
               hl ? 'ring-1 ring-[var(--accent)]' : ''
             }`}
           >
             {block.lang && (
-              <div className="border-b border-[var(--line)] px-3.5 py-1 font-mono text-[11px] uppercase tracking-wide text-[var(--muted)]">
+              <div className="border-b border-[var(--line)] px-3.5 py-1 font-mono text-xs uppercase tracking-wide text-[var(--muted)]">
                 {block.lang}
               </div>
             )}
-            <pre className="overflow-x-auto px-4 py-3 font-mono text-[13px] leading-[1.7] text-[var(--ink)]">
+            <pre className="overflow-x-auto px-4 py-3 font-mono text-sm leading-7 text-[var(--ink)]">
               <code>
                 {block.lines.map((ln, lineIdx) => {
                   const lineHl = isLineHighlighted(ln.lineNo, activeRange);
@@ -215,7 +216,7 @@ export function ZoneAMarkdownView({
             className="my-2.5"
           >
             <ListTag
-              className={`space-y-1.5 pl-5 text-[15px] leading-[1.8] text-[var(--ink)] ${
+              className={`space-y-1.5 pl-5 text-base leading-7 text-[var(--ink)] ${
                 block.ordered ? 'list-decimal' : 'list-disc'
               } marker:text-[var(--muted)]`}
             >
@@ -254,14 +255,13 @@ export function ZoneAMarkdownView({
       case 'table': {
         const hl = isRangeOverlap(block.startLine, block.endLine, activeRange);
         return (
-          <div
+          <TableContainer
+            aria-label={`文档表格 · 第 ${block.startLine} 行`}
             key={`tbl-${block.startLine}-${idx}`}
             ref={anchorRefFor(block.startLine, block.endLine)}
-            className={`my-3.5 overflow-x-auto rounded-[10px] border border-[var(--line)] ${
-              hl ? 'ring-1 ring-[var(--accent)]' : ''
-            }`}
+            className={`my-4 ${hl ? 'ring-1 ring-[var(--accent)]' : ''}`}
           >
-            <table className="w-full border-collapse text-[13.5px]">
+            <table className="border-collapse">
               <thead>
                 <tr
                   data-testid={`doc-line-${block.headerLineNo}`}
@@ -305,7 +305,7 @@ export function ZoneAMarkdownView({
                 })}
               </tbody>
             </table>
-          </div>
+          </TableContainer>
         );
       }
 
@@ -315,7 +315,7 @@ export function ZoneAMarkdownView({
             key={`p-${block.startLine}-${idx}`}
             data-paragraph={articleRef ? '' : undefined}
             ref={anchorRefFor(block.startLine, block.endLine)}
-            className="my-2.5 text-[15px] leading-[1.88] text-[var(--ink)] [overflow-wrap:anywhere]"
+            className="my-2.5 text-base leading-7 text-[var(--ink)] [overflow-wrap:anywhere]"
           >
             {block.lines.map((ln, lineIdx) => {
               const hl = isLineHighlighted(ln.lineNo, activeRange);
@@ -342,7 +342,7 @@ export function ZoneAMarkdownView({
     <article
       ref={articleRef}
       data-testid="zone-a-markdown-article"
-      className="min-w-0 max-w-[820px] pb-12"
+      className="min-w-0 max-w-4xl pb-12"
     >
       {blocks.map(renderBlock)}
     </article>

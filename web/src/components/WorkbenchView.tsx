@@ -48,7 +48,6 @@ interface Props extends Partial<Pick<React.ComponentProps<typeof WorkbenchShell>
 export function WorkbenchView(props: Props) {
   const { route, session, projects = [], activeProject, projectsLoading, onRefreshProjects, onRefreshSession } = props;
   const navigate = useNavigate();
-  const { search } = useLocation();
   const { view, subView, projectId } = route;
   const def = getViewDefinition(view);
   const back = () => navigate('/');
@@ -74,10 +73,11 @@ export function WorkbenchView(props: Props) {
       {target && <Link className="text-[var(--accent)] underline" to={target.path}>返回{target.label}视图</Link>}
     </section>;
   }
-  const govTab = view === 'governance' ? new URLSearchParams(search).get('tab') ?? '' : '';
-  const width = view === 'ask' ? 'max-w-[788px]' : view === 'knowledge' ? 'max-w-[1490px]' :
-    view === 'governance' ? (['events', 'jobs', 'audit'].includes(govTab) ? 'max-w-[1210px]' : 'max-w-[960px]') :
-    view === 'settings' ? 'max-w-[900px]' : 'max-w-[1210px]';
+  const width = {
+    ask: 'max-w-[788px]', settings: 'max-w-[900px]', knowledge: 'max-w-[1490px]',
+    builds: 'max-w-[1680px]', evaluation: 'max-w-[1680px]', tickets: 'max-w-[1680px]', governance: 'max-w-[1680px]',
+    distillation: 'max-w-none', retrieval: 'max-w-none',
+  }[view];
   const layout = view === 'ask' ? 'flex min-h-full flex-col' : '';
   const allowed = canOpen(session, activeProject, view, subView);
   const returnTarget = navigation(session, activeProject).ask;
@@ -89,7 +89,7 @@ export function WorkbenchView(props: Props) {
       <PageHeader title={def.label} />
       <RequestStateView state={{ kind: 'forbidden', code: 'WORKBENCH_VIEW_UNAVAILABLE', message: '当前项目状态或授权不允许打开此页面。' }} />
       {returnTarget && <Link className="text-[13px] text-[var(--accent)] underline" to={returnTarget.path}>返回问数空间</Link>}
-    </section> : <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, activeProject?.status])} {...props} />}
+    </section> : <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, view === 'governance' ? null : activeProject?.status])} {...props} />}
   </div>;
 }
 
@@ -129,11 +129,16 @@ function Panel(props: Props) {
 }
 
 const tabs = { projects: '项目空间', rbac: '角色与成员授权', platform: '平台与基础设施', events: '运行事件', jobs: '后台任务与恢复', audit: '审计台账' };
-function Governance({ session, projects = [], projectsLoading = false, projectsError = null, onRefreshProjects = async () => {}, onUnauthorized, route }: Props) {
+export function governanceTab(session: SessionData, search: string) {
   const admin = isPlatformAdmin(session);
-  const { search } = useLocation();
   const requested = new URLSearchParams(search).get('tab');
-  const tab = admin && requested && Object.hasOwn(tabs, requested) ? requested : admin ? 'projects' : 'rbac';
+  const key = admin && requested && Object.hasOwn(tabs, requested) ? requested as keyof typeof tabs : admin ? 'projects' : 'rbac';
+  return { key, label: tabs[key], admin };
+}
+
+function Governance({ session, projects = [], projectsLoading = false, projectsError = null, onRefreshProjects = async () => {}, onUnauthorized, route }: Props) {
+  const { search } = useLocation();
+  const { key: tab, admin } = governanceTab(session, search);
   const projectId = route.projectId;
   const navigate = useNavigate();
   return <div className="min-w-0 space-y-4">

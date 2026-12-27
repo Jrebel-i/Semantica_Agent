@@ -1,3 +1,6 @@
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import { readCorrections, type PersonalCorrection } from '../lib/evolutionChatApi';
@@ -91,9 +94,10 @@ export function ChatCorrectionReceipts({rows,turn,round,readOnly}:{rows:Personal
   const busy = chat.pending || chat.rowPending || chat.runs.busy || chat.attachments.busy || !!chat.writeCheck;
   const physicalCheck = isPhysicalCheckTurn(turn);
   const canAsk = !readOnly && !physicalCheck && rows.some(r=>r.status==='adopted_effective' || r.status==='topic_updated');
-  return <section aria-label="我的纠错回执" className="space-y-2 rounded-lg bg-[var(--tint)] px-3 py-2 text-[13px] leading-6">
-    {rows.map(row=><div key={row.receipt_id}>
-      <strong className="text-[var(--accent)]">{status[row.status]}</strong>
+  return <Panel variant="subtle" aria-label="我的纠错回执" className="space-y-3 text-sm leading-6">
+    {rows.map(row=><div key={row.receipt_id} className="space-y-1">
+      <StatusBadge tone={row.status==='adopted_effective' || row.status==='topic_updated' ? 'green' :
+        row.status==='rolled_back' || row.status==='not_adopted' ? 'amber' : 'neutral'} dot>{status[row.status]}</StatusBadge>
       {row.adoption!=='undecided' && !(row.status==='adopted_effective' && row.adoption==='accepted') && <> · {adoption[row.adoption]}</>}
       {row.adopted_release_id && <> · 发布版本 {row.adopted_release_id}</>}
       <p className="text-xs text-[var(--muted)]">{row.target_entity_ref ?? '整条回答'} · 回执 {row.receipt_id}</p>
@@ -102,11 +106,11 @@ export function ChatCorrectionReceipts({rows,turn,round,readOnly}:{rows:Personal
       <p className="text-xs text-[var(--muted)]">独立物理核查轮次不支持直接复制重问，请按最新需要重新明确核查范围。</p>
     )}
     {canAsk && <div className="flex flex-wrap gap-2">
-      <button type="button" disabled={busy || chat.attachments.unknown} className="rounded-lg bg-[var(--primary)] px-3 py-1 text-white disabled:opacity-50"
-        onClick={()=>chat.askAgain(turn,round,false)}>用最新知识重新提问</button>
-      <button type="button" disabled={busy} className="rounded-lg px-2 py-1 text-[var(--accent)] disabled:opacity-50"
-        onClick={()=>chat.askAgain(turn,round,true)}>在新会话提问</button>
+      <Button size="sm" variant="primary" disabled={busy || chat.attachments.unknown}
+        onClick={()=>chat.askAgain(turn,round,false)}>用最新知识重新提问</Button>
+      <Button size="sm" disabled={busy}
+        onClick={()=>chat.askAgain(turn,round,true)}>在新会话提问</Button>
       {chat.attachments.unknown && <p className="w-full">请先重新加载附件，核对草稿后再在本会话提问。</p>}
     </div>}
-  </section>;
+  </Panel>;
 }

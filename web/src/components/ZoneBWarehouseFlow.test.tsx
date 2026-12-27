@@ -250,6 +250,15 @@ describe('ZoneBWarehouseFlow', () => {
       await waitFor(() => {
         expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('hive.air_dw.orders');
       });
+      const schema = screen.getByRole('tab', { name: /字段结构/, selected: true });
+      const fields = screen.getByRole('region', { name: '字段结构' });
+      expect(fields).toHaveAttribute('data-sticky', 'true');
+      expect(fields).toHaveAttribute('tabindex', '0');
+      schema.focus();
+      await user.keyboard('{End}');
+      expect(screen.getByRole('tab', { name: '个人取样', selected: true })).toHaveFocus();
+      await user.keyboard('{Home}');
+      expect(schema).toHaveFocus();
       expect(screen.getByTestId('zone-b-field-diffs')).toHaveTextContent('type_changed');
       expect(screen.getByTestId('zone-b-diagnostics')).toHaveTextContent('PARTITION_UNKNOWN_FROM_SEQ');
       expect(screen.getByTestId('zone-b-b1-yaml')).toHaveTextContent('layer: zone_b_b1');
@@ -358,6 +367,9 @@ describe('ZoneBWarehouseFlow', () => {
       expect.objectContaining({ method: 'POST', body: JSON.stringify({ batch_id: 'dtb_batch_2', limit: 5 }) }),
     );
     expect(await screen.findByText('20261214')).toBeVisible();
+    expect(screen.getByText('当前登录用户（本人）')).toBeVisible();
+    expect(screen.getByText(/实际返回 1 行/)).toBeVisible();
+    expect(screen.getByRole('region', { name: '滚动查看取样数据' })).toHaveAttribute('data-sticky', 'true');
     expect(screen.getByText('NULL')).toBeVisible();
     expect(screen.getByText(/dt=20261214/)).toBeVisible();
     expect(screen.getByText(/2026-12-14T10:16:00Z/)).toBeVisible();

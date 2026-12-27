@@ -3,6 +3,11 @@ import type {components} from '../api/schema.generated';
 import {apiRequest,RequestGenerationGuard} from '../lib/apiClient';
 import {isPlanSummary,type PlanSummary} from '../lib/queryPlan';
 import {sha256Hex} from '../lib/sha256';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
 import {QueryScope} from './QueryCard';
@@ -11,7 +16,6 @@ import {CliPhysicalRequest,PhysicalColumns,isPurpose,isScope,type Purpose,type D
 const purposesPath='/api/v1/chat/physical-requests';
 
 export type Plan=components['schemas']['CliPlan'] & {plan_summary:PlanSummary};
-const control='rounded-lg border border-[var(--line)] px-3 py-2 enabled:hover:bg-[var(--hover)] disabled:opacity-50';
 
 export function isPlan(value:unknown,projectId:string):value is Plan {
   if(!value || typeof value!=='object') return false;
@@ -66,11 +70,12 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger,embedded,initia
   useEffect(()=>{
     const deadlines=[...items.map(p=>p.plan_summary.expires_at),...cards.map(c=>c.expires_at)].map(t=>t*1000).filter(t=>t>now);
     if(!deadlines.length) return;
-    const timer=window.setTimeout(()=>tick(Date.now()),Math.min(Math.min(...deadlines)-Date.now(),2_147_483_647));
+    const delay = Math.min(Math.min(...deadlines) - Date.now(), 2_147_483_647);
+    const timer = window.setTimeout(() => tick(Date.now()), Math.max(0, delay));
     return ()=>window.clearTimeout(timer);
   },[items,cards,now]);
 
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     if(busy || selected || !previous.current) return;
     const id=previous.current;
     previous.current=null;
@@ -245,19 +250,19 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger,embedded,initia
   },[openSignal]);
 
   const content = <div ref={containerRef} className="space-y-3 [overflow-wrap:anywhere]">
-        <p>当前项目 · {projectId}</p>
-        {busy && <p role="status">正在同步取数计划…</p>}
-        {problem && <><p role="alert">{problem}</p><button autoFocus className={control} onClick={()=>void load()}>重新加载</button></>}
-        {feedback && <p role="status">{feedback}</p>}
+        <StatusBadge tone="neutral" className="whitespace-normal">当前项目 · {projectId}</StatusBadge>
+        {busy && <Notice>正在同步取数计划…</Notice>}
+        {problem && <Notice tone="danger" action={<Button autoFocus onClick={()=>void load()}>重新加载</Button>}>{problem}</Notice>}
+        {feedback && <Notice>{feedback}</Notice>}
         {!selected && cards.map(card=><CliPhysicalRequest key={card.request_id} card={card} now={now} busy={busy}
           decide={action=>void load(undefined,{card,action})}/>)}
-        {!busy && !problem && !feedback && !cards.length && !items.length && <p>{embedded==='physical_request'?'暂无 CLI 物理核查请求。':'暂无 CLI 取数计划。'}</p>}
-        {selected?<div className="space-y-3">
-          <button autoFocus className={control} disabled={busy} onClick={()=>{
+        {!busy && !problem && !feedback && !cards.length && !items.length && <EmptyState title={embedded==='physical_request'?'暂无 CLI 物理核查请求。':'暂无 CLI 取数计划。'} />}
+        {selected?<Panel className="space-y-3">
+          <Button autoFocus size="sm" disabled={busy} onClick={()=>{
             previous.current=selected.plan_id;
             select(null);
             if(initialPlan) void load();
-          }}>返回计划列表</button>
+          }}>返回计划列表</Button>
           <h3 className="font-semibold">{selected.sa_name} · {selected.sa_id} · {selected.created_at}</h3>
           {selected.plan_summary.request_type==='physical_check' && Array.isArray(selected.plan_summary.physical_scope) && <>
             <h3 className="font-semibold">第二步 · 执行计划确认</h3>
@@ -265,22 +270,23 @@ export function CliPlans({projectId,bound,openSignal,hideTrigger,embedded,initia
             <PhysicalColumns scope={selected.plan_summary.physical_scope}/>
           </>}
           <QueryScope summary={selected.plan_summary}/>
-          <pre className="whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3">{selected.sql}</pre>
-          {notice?<p tabIndex={-1} ref={node=>{if(node && selected.confirmed) node.focus();}} role="status">{notice}</p>:
-            <button className={control} disabled={busy} onClick={()=>void load(selected)}>{selected.plan_summary.request_type==='physical_check'?'确认执行此计划一次':'仅授权此计划一次'}</button>}
-        </div>:items.map(item=><button key={item.plan_id} ref={node=>{
+          <pre className="whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{selected.sql}</pre>
+          {notice?<Notice tone={selected.confirmed && selected.plan_summary.expires_at*1000>now?'success':'warning'} tabIndex={-1} ref={node=>{if(node && selected.confirmed) node.focus();}}>{notice}</Notice>:
+            <Button variant="primary" loading={busy} onClick={()=>void load(selected)}>{selected.plan_summary.request_type==='physical_check'?'确认执行此计划一次':'仅授权此计划一次'}</Button>}
+        </Panel>:items.map(item=><Button key={item.plan_id} ref={node=>{
           if(node) rowRefs.current.set(item.plan_id,node);
           else rowRefs.current.delete(item.plan_id);
-        }} disabled={busy} className={control+' block w-full text-left'} onClick={()=>select(item)}>
+        }} disabled={busy} className="block w-full space-y-1 whitespace-normal p-4 text-left" onClick={()=>select(item)}>
           {item.physical_request_id && <span className="block font-semibold">仅核对物理数据，未核验业务口径 · 请求 {item.physical_request_id}</span>}
           <strong>{item.sa_name} · {item.sa_id}</strong>
-          <span className="block">{item.created_at} · {item.plan_summary.dialect} · {item.plan_id} · {item.plan_summary.expires_at*1000<=now?'已过期':item.confirmed?'已授权':'待确认'}</span>
+          <span className="block text-[var(--sub)]">{item.created_at} · {item.plan_summary.dialect} · {item.plan_id}</span>
+          <StatusBadge tone={item.plan_summary.expires_at*1000<=now?'neutral':item.confirmed?'green':'amber'}>{item.plan_summary.expires_at*1000<=now?'已过期':item.confirmed?'已授权':'待确认'}</StatusBadge>
           <code className="block truncate">{item.sql}</code>
-        </button>)}
+        </Button>)}
       </div>;
   if(embedded) return content;
   return <>
-    {!hideTrigger && <button className={control} onClick={()=>void load()}>确认 CLI 取数</button>}
+    {!hideTrigger && <Button onClick={()=>void load()}>确认 CLI 取数</Button>}
     <AccessibleModal open={open} title="CLI 物理核查声明与执行计划确认" maxWidthClass="max-w-2xl" onClose={close}
       description="声明目的后需另行确认执行计划。仅授权原 MCP 会话使用相同 SQL 和方言执行一次，请返回原客户端执行。">
       {content}

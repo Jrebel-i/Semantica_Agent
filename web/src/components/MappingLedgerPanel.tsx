@@ -1,6 +1,11 @@
+import { Panel } from './ui/Panel';
+import { TextField } from './ui/FormControls';
+import { EmptyState } from './ui/EmptyState';
+import { StatusBadge } from './ui/StatusBadge';
+import { Button } from './ui/Button';
 import { JoinEvidence } from './JoinEvidence';
-import { ArrowLeft, ChevronRight, Plus, Search } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ArrowLeft, ChevronRight, Plus } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { fetchMappingLedger, type MappingAsset, type MappingLedger } from '../lib/semanticsApi';
 import { MappingEditor } from './MappingEditor';
@@ -12,7 +17,6 @@ export const mappingStatuses: Record<string, string> = {
   deprecated: '已废弃', valid: '正常', unverified: '待核验', dangling: '悬空', incompatible: '不兼容', unbound: '未绑定',
 };
 const link = 'text-left font-medium text-[var(--accent)] hover:underline';
-const button = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 hover:bg-[var(--hover)]';
 const codeBlock = 'max-h-96 overflow-auto rounded-xl bg-[var(--rail)] p-3 text-xs';
 type PanelProps = {
   projectId: string;
@@ -74,6 +78,7 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
   const initial = entityRef && byRef.get(entityRef);
   const [tab, setTab] = useState<Tab>(initial && initial.kind === 'join' ? 'join'
     : initial && (initial.kind === 'dataset' || initial.kind === 'field') ? 'dataset' : 'binding');
+  const searchId = useId();
   const [query, setQuery] = useState('');
   const [ref, setRef] = useState(entityRef);
   const [editor, setEditor] = useState<MappingAsset | 'new'>();
@@ -117,16 +122,16 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
   ) : ref ? <p role="alert">该版本中没有可查看的目标。</p> : null;
 
   return (
-    <section data-testid="zone-c-mapping-view"
-      className="grid min-w-0 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] text-[13px] [overflow-wrap:anywhere] lg:grid-cols-[35%_minmax(0,1fr)]">
+    <Panel padded={false} data-testid="zone-c-mapping-view"
+      className="grid text-[13px] [overflow-wrap:anywhere] lg:grid-cols-[minmax(268px,31%)_minmax(0,1fr)]">
       <div className={`min-w-0 space-y-3 p-4 lg:block lg:border-r lg:border-[var(--line)] ${ref ? 'hidden' : ''}`}>
-        <div className="flex flex-wrap gap-1">
+        <div role="group" aria-label="台账类别" className="wb-segment max-w-full flex-wrap">
           {(Object.keys(tabs) as Tab[]).map(t => (
-            <button key={t} data-testid={`tab-mapping-${t}s`} aria-pressed={t === tab}
-              className="rounded-lg px-2 py-1.5 font-medium hover:bg-[var(--hover)] aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
+            <Button key={t} data-testid={`tab-mapping-${t}s`} aria-pressed={t === tab}
+              variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
               onClick={() => { setTab(t); setQuery(''); select(undefined); }}>
               {tabs[t]} <span className="text-xs">{items.filter(i => i.kind === t).length}</span>
-            </button>
+            </Button>
           ))}
         </div>
         {tab === 'binding' && writable && (
@@ -134,11 +139,8 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
             <Plus size={15} />新建绑定
           </button>
         )}
-        <label className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2">
-          <Search size={15} className="text-[var(--muted)]" />
-          <input type="search" className="min-w-0 flex-1 bg-transparent" placeholder="搜索概念、表或字段" aria-label="搜索映射"
-            data-testid="mapping-search" value={query} onChange={e => { setQuery(e.target.value); select(undefined); }} />
-        </label>
+        <TextField id={searchId} type="search" label="搜索映射" placeholder="搜索概念、表或字段"
+          data-testid="mapping-search" value={query} onValue={value => { setQuery(value); select(undefined); }} />
         <div ref={list} className="max-h-[55dvh] space-y-1 overflow-auto">
           {visible.map(item => (
             <button key={item.ref} data-testid={`mapping-${tab}-${item.ref}`} aria-current={item.ref === selected?.ref}
@@ -154,7 +156,7 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
               <ChevronRight size={16} className="shrink-0 text-[var(--muted)]" />
             </button>
           ))}
-          {!visible.length && <p className="p-3 text-[var(--muted)]">{term ? '没有匹配项，请更换关键词。' : '暂无' + tabs[tab]}</p>}
+          {!visible.length && <EmptyState title={term ? '没有匹配项，请更换关键词。' : '暂无' + tabs[tab]} />}
         </div>
       </div>
       <article className={`min-w-0 space-y-4 p-4 lg:block lg:p-5 ${ref ? '' : 'hidden'}`}>
@@ -165,7 +167,7 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
         {detail}
       </article>
       {editor && <MappingEditor ledger={ledger} target={editor} onClose={() => setEditor(undefined)} onSaved={onSaved} onDenied={onDenied} />}
-    </section>
+    </Panel>
   );
 }
 
@@ -243,19 +245,19 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
     <div data-testid="mapping-detail" className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-base font-semibold">{title(asset)}</h3>
-        <button className={button} data-testid="mapping-yaml" aria-pressed={raw} onClick={() => setRaw(!raw)}>
+        <Button data-testid="mapping-yaml" aria-pressed={raw} onClick={() => setRaw(!raw)}>
           {raw ? '查看详情' : '查看 YAML'}
-        </button>
+        </Button>
       </div>
       <p className="font-mono text-xs text-[var(--muted)]">{asset.file_path} · {asset.ref}</p>
       {kind !== 'mapping' && (
-        <div className={`rounded-lg px-3 py-2 ${status === 'valid' ? 'bg-[var(--rail)]' : 'bg-amber-500/10 text-amber-900 dark:text-amber-200'}`}>
-          <strong>{mappingStatuses[status] ?? '待核验'}</strong>
+        <div className="space-y-1 rounded-lg bg-[var(--rail)] px-3 py-2">
+          <StatusBadge tone={status === 'valid' ? 'green' : 'amber'}>{mappingStatuses[status] ?? '待核验'}</StatusBadge>
           {!asset.sql_eligible && ' · 不可用于自动生成 SQL'}
           {asset.issues?.map((issue, i) => <p key={i}>{issue}</p>)}
         </div>
       )}
-      {raw ? <pre className={codeBlock}>{asset.yaml_content}</pre> : (
+      {raw ? <pre tabIndex={0} className={codeBlock}>{asset.yaml_content}</pre> : (
         <>
           <dl>
             {kind === 'join' && (
@@ -264,7 +266,7 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
                 {!asset.join_proof && asset.join_scope && <Fact label="待核验范围">
                   <details>
                     <summary className={link}>查看质量报告所需范围</summary>
-                    <pre className={codeBlock}>{JSON.stringify(asset.join_scope, null, 2)}</pre>
+                    <pre tabIndex={0} className={codeBlock}>{JSON.stringify(asset.join_scope, null, 2)}</pre>
                   </details>
                 </Fact>}
                 <Fact label="关联方向">{title(asset)}</Fact>
@@ -303,8 +305,8 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
             {!!indirect?.length && <Fact label="间接受影响">{links(indirect)}</Fact>}
           </dl>
           <div className="flex flex-wrap gap-2">
-            <button className={button} data-testid="mapping-delete-impact" onClick={() => void inspect(false)}>预览删除影响</button>
-            <button className={button} data-testid="mapping-template-impact" onClick={() => void inspect(true)}>预览模型升级影响</button>
+            <Button data-testid="mapping-delete-impact" onClick={() => void inspect(false)}>预览删除影响</Button>
+            <Button data-testid="mapping-template-impact" onClick={() => void inspect(true)}>预览模型升级影响</Button>
           </div>
           {loading && <p role="status">正在核对下游引用…</p>}
           {error && <p role="alert">无法核对该版本的影响，请重试。</p>}

@@ -1,3 +1,7 @@
+import { Button } from './ui/Button';
+import { IconButton } from './ui/IconButton';
+import { Notice } from './ui/Notice';
+import { EmptyState } from './ui/EmptyState';
 import { History } from 'lucide-react';
 import {SessionRow} from './SessionRow';
 import { useLocation, useNavigationType } from 'react-router-dom';
@@ -74,7 +78,14 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
   selected.current = current;
   useLayoutEffect(()=>{
     const guard = mutation.current;
-    return ()=>guard.abort();
+    if (!writable || !listEnabled) {
+      setRowTarget(null);
+      setRowError('');
+    }
+    return ()=>{
+      guard.abort();
+      setRowTarget(null);
+    };
   },[listEnabled,projectId,writable]);
   const selection = useRef(new RequestGenerationGuard());
   const reading = useRef<string|null>(null);
@@ -504,37 +515,36 @@ export function SessionHistory({open}: {open: (id: string) => void}) {
   return <div className="mt-2 space-y-2 text-[13px]">
     <div className="flex items-center justify-between px-2">
       <span className="text-xs text-[var(--muted)]">近期对话</span>
-      <button type="button" className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"
-        aria-label="筛选会话" title="搜索与归档会话" aria-expanded={showFilters} onClick={()=>{
+      <IconButton size="sm" label="筛选会话" title="搜索与归档会话" aria-expanded={showFilters} onClick={()=>{
           if (showFilters) {
             setFilterOpen(false);
             if (filter.lifecycle !== 'active' || filter.search) setFilter({...filter, page:1, lifecycle:'active', search:''});
           } else setFilterOpen(true);
         }}>
-        <History size={15}/>
-      </button>
+        <History size={16}/>
+      </IconButton>
     </div>
     {showFilters && <>
       <div className="flex gap-1">
-        {['active','archived'].map(value => <button key={value} type="button"
-          className="rounded-lg px-2 py-1 aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
+        {['active','archived'].map(value => <Button key={value} variant="ghost" size="sm"
+          className="flex-1 aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
           aria-pressed={filter.lifecycle===value} onClick={()=>setFilter({...filter, page:1, lifecycle:value})}>
           {value === 'active' ? '活跃' : '已归档'}
-        </button>)}
+        </Button>)}
       </div>
       <input type="search" maxLength={128} aria-label="搜索会话" placeholder="搜索会话" value={filter.search}
-        className="w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5"
+        className="wb-field min-h-10"
         onChange={event=>setFilter({...filter,page:1,search:event.target.value})}/>
     </>}
-    {rowError && <p role="alert">{rowError} <button onClick={retry}>刷新列表</button></p>}
-    {historyError ? <p>{historyError} <button className="underline" onClick={retry}>重试列表</button></p>
-      : !history ? <p>正在读取会话…</p> : !history.items.length ?
-        <p className="px-2 text-[var(--muted)]">{filter.search ? '没有匹配的会话' : filter.lifecycle==='archived' ? '暂无归档会话' : '暂无近期对话'}</p>
+    {rowError && <Notice tone="danger">{rowError} <Button size="sm" onClick={retry}>刷新列表</Button></Notice>}
+    {historyError ? <Notice tone="warning">{historyError} <Button size="sm" onClick={retry}>重试列表</Button></Notice>
+      : !history ? <p role="status">正在读取会话…</p> : !history.items.length ?
+        <EmptyState title={filter.search ? '没有匹配的会话' : filter.lifecycle==='archived' ? '暂无归档会话' : '暂无近期对话'}/>
       : history.items.map(row => <SessionRow key={row.session_id} row={row} open={open}/>)}
-    {history && (history.total_pages>1 || filter.page>1) && <div className="flex justify-between">
-      <button disabled={filter.page===1} onClick={()=>setFilter({...filter,page:filter.page-1})}>上一页</button>
+    {history && (history.total_pages>1 || filter.page>1) && <div className="flex flex-wrap items-center justify-between">
+      <Button size="sm" variant="ghost" disabled={filter.page===1} onClick={()=>setFilter({...filter,page:filter.page-1})}>上一页</Button>
       <span>{filter.page} / {history.total_pages}</span>
-      <button disabled={filter.page>=history.total_pages} onClick={()=>setFilter({...filter,page:filter.page+1})}>下一页</button>
+      <Button size="sm" variant="ghost" disabled={filter.page>=history.total_pages} onClick={()=>setFilter({...filter,page:filter.page+1})}>下一页</Button>
     </div>}
   </div>;
 }

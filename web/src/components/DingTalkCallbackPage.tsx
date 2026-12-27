@@ -1,4 +1,6 @@
-import { AlertTriangle, Clock, Layers3 } from 'lucide-react';
+import { AlertTriangle, Clock, Layers3, Loader2 } from 'lucide-react';
+import { Button } from './ui/Button';
+import { Panel } from './ui/Panel';
 import { useEffect, useRef, useState } from 'react';
 import { clearStoredAccessToken } from '../lib/apiClient';
 import {
@@ -118,20 +120,18 @@ export function DingTalkCallbackPage({
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--paper)] text-[var(--ink)]">
-      <header className="flex h-16 items-center border-b border-[var(--line)] px-4 sm:px-6">
-        <div className="flex items-center gap-2.5 font-semibold tracking-tight">
-          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--primary)] text-white">
-            <Layers3 className="h-4 w-4" />
-          </span>
-          <span className="text-[18px]">Semantica</span>
+      <header className="flex min-h-[63px] items-center border-b border-[var(--line)] bg-[var(--sheet)] px-4 sm:px-6">
+        <div className="flex items-center gap-2 text-[20px] font-bold tracking-tight">
+          <span className="wb-brand-mark"><Layers3 size={18} /></span>Semantica
         </div>
       </header>
 
       <main className="flex flex-1 items-center justify-center px-4 py-8">
-        <div className="w-full max-w-md rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-6 shadow-sm">
+        <Panel padded={false} className="wb-auth-card">
           {phase.kind === 'exchanging' && (
             <div role="status" className="space-y-2 text-center">
-              <div className="text-[16px] font-semibold">正在验证钉钉企业身份…</div>
+              <Loader2 aria-hidden className="mx-auto mb-4 animate-spin text-[var(--accent)]" />
+              <div className="text-[18px] font-semibold">正在验证钉钉企业身份…</div>
               <p className="text-[13px] text-[var(--muted)]">
                 正在校验授权状态、一次性 state 与企业允许名单，请稍候。
               </p>
@@ -141,7 +141,7 @@ export function DingTalkCallbackPage({
           {phase.kind === 'pending' && (
             <div data-testid="dingtalk-pending-card" className="space-y-4">
               <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--warm)] text-[var(--warning)]">
                   <Clock className="h-5 w-5" />
                 </span>
                 <div>
@@ -161,20 +161,13 @@ export function DingTalkCallbackPage({
               </div>
 
               <p className="text-[13px]">获批后刷新本页，重新验证钉钉身份。</p>
-              <button
-                type="button"
-                data-testid="btn-back-to-login"
-                onClick={onReturnToLogin}
-                className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-4 py-2 text-[13px] font-medium hover:bg-[var(--hover)]"
-              >
-                返回登录页
-              </button>
+              <Button data-testid="btn-back-to-login" onClick={onReturnToLogin} className="w-full">返回登录页</Button>
             </div>
           )}
 
           {phase.kind === 'error' && (
             <div role="alert" data-testid="dingtalk-callback-error" className="space-y-4">
-              <div className="flex items-start gap-2.5 text-red-700 dark:text-red-300">
+              <div className="wb-note wb-note-bad flex items-start gap-2.5">
                 <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
                 <div className="min-w-0">
                   <h1 className="text-[16px] font-semibold">
@@ -193,17 +186,10 @@ export function DingTalkCallbackPage({
                 </div>
               </div>
 
-              <button
-                type="button"
-                data-testid="btn-back-to-login"
-                onClick={onReturnToLogin}
-                className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-4 py-2 text-[13px] font-medium hover:bg-[var(--hover)]"
-              >
-                返回登录页
-              </button>
+              <Button data-testid="btn-back-to-login" onClick={onReturnToLogin} className="w-full">返回登录页</Button>
             </div>
           )}
-        </div>
+        </Panel>
       </main>
     </div>
   );

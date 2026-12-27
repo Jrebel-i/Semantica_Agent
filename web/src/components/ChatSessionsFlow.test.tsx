@@ -421,6 +421,23 @@ const evidence = [
   frame(4,'message.delta',{delta:'根据审定指标'}),
 ];
 const active = {run_id:'r1', message_id:'m1', content:'净销售额怎么算', status:'running', events:evidence};
+it('keeps session actions reachable while scrolling a short menu and restores focus on Escape', async () => {
+  vi.stubGlobal('innerHeight', 180);
+  const user = start(() => ok(page));
+  const trigger = await screen.findByRole('button', {name:'口径的会话操作'});
+  await user.click(trigger);
+  const menu = screen.getByRole('group', {name:'会话操作'});
+  // A pending scroll event may arrive after the trigger has settled into position.
+  fireEvent.scroll(window);
+  expect(menu).toBeVisible();
+  fireEvent.scroll(menu);
+  expect(menu).toBeVisible();
+  within(menu).getByRole('button', {name:'删除'}).focus();
+  await user.keyboard('{Escape}');
+  expect(menu).not.toBeInTheDocument();
+  expect(trigger).toHaveFocus();
+});
+
 const page = {items:[item],total_pages:1,total:1};
 
 function startWithSessionList(chat: Handler, context?: Handler) {

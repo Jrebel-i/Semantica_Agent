@@ -4,6 +4,11 @@ import { isClarification, type Clarification } from '../lib/chatRun';
 import { AccessibleModal } from './AccessibleModal';
 import { useChatSessions } from './ChatSessions';
 import { CliBusinessPurpose, isBusinessRequest, matchesPurpose, matchesSqlDigest, type BusinessRequest } from './CliBusinessPurpose';
+import { ClarificationCard } from './CliClarifications';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { EmptyState } from './ui/EmptyState';
+import { StatusBadge } from './ui/StatusBadge';
 import { CliPlans, type Plan } from './CliPlans';
 
 const titles = {
@@ -119,21 +124,14 @@ function PurposeList({ projectId, action, onPlan }: ListProps) {
   }
 
   return <div className="space-y-3 [overflow-wrap:anywhere]">
-    <p>当前项目 · {projectId}</p>
-    {busy && <p role="status">正在同步待办…</p>}
-    {problem && <div role="alert">{problem} <button autoFocus className="underline" onClick={() => void load()}>重新加载</button></div>}
-    {notice && <p role="status" tabIndex={-1} ref={node => node?.focus()}>{notice}</p>}
-    {!busy && !problem && !notice && !cards.length && !questions.length && <p>暂无待处理事项。</p>}
+    <StatusBadge tone="neutral" className="whitespace-normal">当前项目 · {projectId}</StatusBadge>
+    {busy && <Notice>正在同步待办…</Notice>}
+    {problem && <Notice tone="danger" action={<Button autoFocus onClick={() => void load()}>重新加载</Button>}>{problem}</Notice>}
+    {notice && <Notice tone="success" tabIndex={-1} ref={node => node?.focus()}>{notice}</Notice>}
+    {!busy && !problem && !notice && !cards.length && !questions.length && <EmptyState title="暂无待处理事项。" />}
     {cards.map(card => <CliBusinessPurpose key={card.request_id} card={card} busy={busy} reload={() => void load()}
       decide={decision => void load({ card, decision })} />)}
-    {questions.map(item => <section key={item.clarification_id} className="space-y-2">
-      <h3 className="font-semibold">{item.question}</h3>
-      <p>仅确认业务口径，不授权执行。</p>
-      {item.options.map(option => <button key={option.key} disabled={busy} onClick={() => void load({ item, key: option.key })}
-        className="block w-full rounded-lg border border-[var(--line)] p-3 text-left enabled:hover:bg-[var(--hover)] disabled:opacity-50">
-        <strong>{option.title}</strong> {option.badge}
-        <span className="block">{option.description}</span><code>{option.evidence_ref}</code>
-      </button>)}
-    </section>)}
+    {questions.map(item => <ClarificationCard key={item.clarification_id} item={item} busy={busy}
+      choose={key => void load({ item, key })} />)}
   </div>;
 }

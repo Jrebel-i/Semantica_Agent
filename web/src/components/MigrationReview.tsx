@@ -1,8 +1,10 @@
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 import {useState} from 'react';
 import {AccessibleModal} from './AccessibleModal';
 import {MigrationRun} from './MigrationRun';
 import {Pager,phase,RunProgress} from './MigrationProgress';
-import {field,useMigrationPage,type Access,type Schema} from './useMigration';
+import {useMigrationPage,type Access,type Schema} from './useMigration';
 
 const labels:Record<string,string>={
   topic:'专题段落',process:'背景与流程',concept:'本体概念',rule:'业务规则',scenario:'业务场景',
@@ -31,7 +33,7 @@ export function StatementRoutes({item,projectId}:{item:Evidence;projectId:string
 export function MigrationReview({access,proposal,revision}:{access:Access;proposal:string;revision:number}){
   const [open,setOpen]=useState(false);
   return <section className="space-y-2">
-    <button className={field} aria-expanded={open} onClick={()=>setOpen(!open)}>核对迁移去向与出处</button>
+    <Button aria-expanded={open} onClick={()=>setOpen(!open)}>核对迁移去向与出处</Button>
     {open && <ReviewPage key={JSON.stringify([access.projectId,proposal,revision])} access={access} proposal={proposal} revision={revision}/>}
   </section>;
 }
@@ -50,18 +52,18 @@ function ReviewPage({access,proposal,revision}:{access:Access;proposal:string;re
   const [execution,setExecution]=useState('');
   const [page,setPage]=useState(1);
   const {data,busy,error,refresh}=useMigrationPage<Evidence,Schema['SynthesisEvidencePage']>(access,'reviews/'+encodeURIComponent(proposal)+'?expected_revision='+revision+'&page='+page);
-  if(data && (data.version!==revision || data.runs?.some(r=>r.project_id!==access.projectId || r.proposal_id!==proposal || r.revision!==revision))) return <p role="alert">提案或修订已变化，请重新核对。</p>;
+  if(data && (data.version!==revision || data.runs?.some(r=>r.project_id!==access.projectId || r.proposal_id!==proposal || r.revision!==revision))) return <Notice tone="danger">提案或修订已变化，请重新核对。</Notice>;
   return <>
     <p>迁移完成后仍需审校、验证绑定并发布，才能按获准口径取数。</p>
-    {busy && <p role="status">正在核对迁移依据…</p>}
-    {error && <p role="alert">{error} <button className={field} onClick={refresh}>重试</button></p>}
-    {data && <button className={field} disabled={busy} onClick={refresh}>刷新证据与预算</button>}
+    {busy && <Notice>正在核对迁移依据…</Notice>}
+    {error && <Notice tone="danger">{error} <Button onClick={refresh}>重试</Button></Notice>}
+    {data && <Button disabled={busy} onClick={refresh}>刷新证据与预算</Button>}
     {data?.total===0 && !data.runs?.length && <p>未关联跨篇执行，可从「跨篇归并」选择术语。</p>}
     {data?.runs?.map(run=><section key={run.synthesis_run_id} className="space-y-2 text-sm">
       <h4>{run.target} · {phase(run)} · 补证预算与续扫进度</h4>
       <RunProgress run={run}/>
       {run.phase==='blocked' && <p>{nextStep(run)}</p>}
-      <button className={field} onClick={()=>setExecution(run.synthesis_run_id)}>查看{run.target}的执行详情</button>
+      <Button className="max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" onClick={()=>setExecution(run.synthesis_run_id)}>查看{run.target}的执行详情</Button>
     </section>)}
     <AccessibleModal open={!!execution} title="跨篇执行详情" onClose={()=>{setExecution('');refresh();}} maxWidthClass="max-w-3xl">
       {execution && <MigrationRun key={execution} access={access} id={execution} onChange={setExecution}/>}

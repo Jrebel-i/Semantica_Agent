@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { deferredResponse, jsonResponse, okResponse } from '../test/httpFixtures';
@@ -6,7 +6,88 @@ import { SystemJobsPanel } from './SystemJobsPanel';
 
 describe('SystemJobsPanel', () => {
   afterEach(() => {
+    cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it('does not reopen a task dismissed during a platform recovery scan', async () => {
+    const user = userEvent.setup();
+    const recovery = deferredResponse();
+    const job = { project_id: 'air', job_id: 'job-1', state: 'pending_dispatch', kind: 'system.noop', dedupe_key: 'one' };
+    const page = () => okResponse('list', { items: [job], total: 1, page: 1, total_pages: 1 });
+    const fetch = vi.fn().mockResolvedValueOnce(page()).mockResolvedValueOnce(okResponse('detail', job))
+      .mockResolvedValueOnce(page()).mockReturnValueOnce(recovery.promise).mockResolvedValueOnce(page());
+    vi.stubGlobal('fetch', fetch);
+    render(<SystemJobsPanel projectId="air" />);
+    await user.click(await screen.findByText('job-1'));
+    await screen.findByTestId('job-detail-card');
+    await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByText('返回任务列表'));
+    recovery.resolve(okResponse('recover', { dispatched_pending: 1, requeued_expired: 0, marked_needs_reconcile: 0,
+      marked_failed: 0, executed_inline: 1, recovered_job_ids: ['job-1'], reconcile_job_ids: [] }));
+    await screen.findByTestId('recovery-summary-banner');
+    await screen.findByText('job-1');
+    expect(screen.queryByText('返回任务列表')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it('refreshes the newly selected job detail when switching jobs during recovery scan', async () => {
+    const user = userEvent.setup();
+    const recovery = deferredResponse();
+    let recovered = false;
+    const jobA = () => ({ project_id: 'air', job_id: 'job-a', state: recovered ? 'succeeded' : 'pending_dispatch', kind: 'system.noop', dedupe_key: 'a' });
+    const jobB = () => ({ project_id: 'air', job_id: 'job-b', state: recovered ? 'succeeded' : 'pending_dispatch', kind: 'system.noop', dedupe_key: 'b' });
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('/api/v1/system/jobs/recover')) return recovery.promise;
+      if (url.includes('/api/v1/system/jobs/job-a')) return okResponse('detail-a', jobA());
+      if (url.includes('/api/v1/system/jobs/job-b')) return okResponse('detail-b', jobB());
+      return okResponse('list', { items: [jobA(), jobB()], total: 2, page: 1, total_pages: 1 });
+    });
+    vi.stubGlobal('fetch', fetch);
+    render(<SystemJobsPanel projectId="air" />);
+    await user.click(await screen.findByText('job-a'));
+    await screen.findByTestId('job-detail-card');
+    await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByText('job-b'));
+    await waitFor(() => expect(screen.getByTestId('job-detail-card')).toHaveTextContent('待投递'));
+    recovered = true;
+    recovery.resolve(okResponse('recover', { dispatched_pending: 2, requeued_expired: 0, marked_needs_reconcile: 0,
+      marked_failed: 0, executed_inline: 2, recovered_job_ids: ['job-a', 'job-b'], reconcile_job_ids: [] }));
+    await screen.findByTestId('recovery-summary-banner');
+    await waitFor(() => {
+      const card = screen.getByTestId('job-detail-card');
+      expect(card).toHaveTextContent('job-b');
+      expect(card).toHaveTextContent('已完成');
+    });
+  });
+
+  it('refreshes a job opened for the first time during recovery scan', async () => {
+    const user = userEvent.setup();
+    const recovery = deferredResponse();
+    let recovered = false;
+    const jobB = () => ({ project_id: 'air', job_id: 'job-b', state: recovered ? 'succeeded' : 'pending_dispatch', kind: 'system.noop', dedupe_key: 'b' });
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('/api/v1/system/jobs/recover')) return recovery.promise;
+      if (url.includes('/api/v1/system/jobs/job-b')) return okResponse('detail-b', jobB());
+      return okResponse('list', { items: [jobB()], total: 1, page: 1, total_pages: 1 });
+    });
+    vi.stubGlobal('fetch', fetch);
+    render(<SystemJobsPanel projectId="air" />);
+    await screen.findByText('job-b');
+    await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByText('job-b'));
+    await waitFor(() => expect(screen.getByTestId('job-detail-card')).toHaveTextContent('待投递'));
+    recovered = true;
+    recovery.resolve(okResponse('recover', { dispatched_pending: 1, requeued_expired: 0, marked_needs_reconcile: 0,
+      marked_failed: 0, executed_inline: 1, recovered_job_ids: ['job-b'], reconcile_job_ids: [] }));
+    await screen.findByTestId('recovery-summary-banner');
+    await waitFor(() => {
+      const card = screen.getByTestId('job-detail-card');
+      expect(card).toHaveTextContent('job-b');
+      expect(card).toHaveTextContent('已完成');
+    });
   });
 
   it('looks up job by id, keeps modal input on 409 conflict, and triggers recovery scan', async () => {

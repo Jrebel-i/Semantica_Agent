@@ -3,22 +3,25 @@ import {useChatSessions} from './ChatSessions';
 import {useRef,useEffect,useState} from 'react';
 import type {Execution} from '../lib/queryPlan';
 import {usableAnalysis,type Analysis,type QueryResult} from '../lib/queryPreview';
+import {Button} from './ui/Button';
+import {Notice} from './ui/Notice';
+import {TableContainer} from './ui/TableContainer';
 
 function Statistics({analysis}:{analysis:Analysis}){
-  return <div tabIndex={0} aria-label="滚动查看全量统计" className="max-h-80 overflow-auto rounded-lg border border-[var(--line)]">
-    <table className="w-full text-right text-xs tabular-nums">
-      <caption className="p-2 text-left font-semibold">全量统计 · {analysis.total_rows} 行</caption>
-      <thead className="sticky top-0 bg-[var(--sheet)]">
+  return <TableContainer stickyHeader aria-label="滚动查看全量统计" className="max-h-80">
+    <table className="tabular-nums">
+      <caption className="p-3 text-left font-semibold">全量统计 · {analysis.total_rows} 行</caption>
+      <thead>
         <tr>{['列名','非空数','空值数','合计','最小值','最大值','均值'].map(label=>
-          <th scope="col" className="whitespace-nowrap px-3 py-2 first:text-left" key={label}>{label}</th>)}</tr>
+          <th scope="col" className="whitespace-nowrap text-right first:text-left" key={label}>{label}</th>)}</tr>
       </thead>
-      <tbody>{analysis.columns.map(c=><tr key={c.name} className="border-t border-[var(--line)]">
-        <th scope="row" className="min-w-24 max-w-64 px-3 py-2 text-left">{c.name}</th>
+      <tbody>{analysis.columns.map(c=><tr key={c.name}>
+        <th scope="row" className="min-w-28 max-w-64 text-left">{c.name}</th>
         {[c.count,c.nulls,c.sum,c.min,c.max,c.mean].map((value,i)=>
-          <td key={i} className="whitespace-nowrap px-3 py-2">{value ?? '—'}</td>)}
+          <td key={i} className="whitespace-nowrap text-right">{value ?? '—'}</td>)}
       </tr>)}</tbody>
     </table>
-  </div>;
+  </TableContainer>;
 }
 
 export type AnalysisState=Analysis|'unknown'|'archived';
@@ -73,15 +76,15 @@ export function QueryAnalysis({row,data,archived,state,save,projectId,invalidate
     running?'分析进行中，可稍后刷新状态。':failed?
       (analysis.error_code==='ANALYSIS_INTERRUPTED'?'分析中断':'分析暂不可用')+'，可使用原文件重试，无需重新取数。':'';
   return <div className="space-y-2 border-t border-[var(--line)] pt-3">
-    <p>统计仅覆盖本次 SQL 返回的完整结果，受筛选条件和行数限制。</p>
-    {analysis && !usableAnalysis(analysis,id,total,data.columns)?<p role="alert">分析摘要核验失败，请重新打开会话核对。</p>:
+    <h4 className="text-[14px] font-semibold">完整分析</h4>
+    <p className="text-[var(--sub)]">统计仅覆盖本次 SQL 返回的完整结果，受筛选条件和行数限制。</p>
+    {analysis && !usableAnalysis(analysis,id,total,data.columns)?<Notice tone="danger">分析摘要核验失败，请重新打开会话核对。</Notice>:
       analysis?.status==='completed'?<>
         <Statistics analysis={analysis}/>
-        <p className="text-xs text-[var(--muted)]">— 表示该列没有可统计的数值。</p>
-      </>:readOnly?<p>归档后无法发起分析。</p>:<>
-        {notice && !busy && <p role="status">{notice}</p>}
-        <button className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 hover:bg-[var(--hover)] disabled:opacity-50"
-          disabled={busy || pending} onClick={()=>void analyze()}>{label}</button>
+        <p className="text-[12px] text-[var(--sub)]">— 表示该列没有可统计的数值。</p>
+      </>:readOnly?<Notice>归档后无法发起分析。</Notice>:<>
+        {notice && !busy && <Notice tone={running?'info':'warning'}>{notice}</Notice>}
+        <Button loading={busy} disabled={pending} onClick={()=>void analyze()}>{label}</Button>
       </>}
   </div>;
 }

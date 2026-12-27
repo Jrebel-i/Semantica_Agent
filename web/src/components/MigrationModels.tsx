@@ -1,7 +1,9 @@
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 import {useEffect, useState} from 'react';
 import {fetchPlatformSkConfig, updatePlatformSkConfig, modelSlotError, type ModelSlots as Draft, type PlatformSkConfigData} from '../lib/operationsApi';
 import {modelLabel, operationText} from './operationLabels';
-import {field, useMigration, type Access} from './useMigration';
+import {useMigration, type Access} from './useMigration';
 import {useUnsavedChanges} from './UnsavedChanges';
 
 type SlotKey = keyof Draft;
@@ -141,25 +143,25 @@ export function PlatformModels({models,disabled}:{models:ReturnType<typeof usePl
       <p>版本 {config.version} · 推理 {config.default_distill_model ? modelLabel(config.default_distill_model) : '未配置'} · 核对 {config.default_verify_model ? modelLabel(config.default_verify_model) : '沿用推理模型'}
         {config.secondary_verify_model && ` · 核对 2 ${modelLabel(config.secondary_verify_model)}`}
         {config.default_distill_model && (!config.default_verify_model || config.default_verify_model===config.default_distill_model) && '（两步使用同一模型）'}</p>
-      {issues.length>0 && <p role="alert">跨篇合成受阻 · {issues.join('、')}。请在下方修改模型，凭据和预算请到平台设置核对。</p>}
+      {issues.length>0 && <Notice tone="danger">跨篇合成受阻 · {issues.join('、')}。请在下方修改模型，凭据和预算请到平台设置核对。</Notice>}
       {dirty && <p>以下为未保存的模型草稿，请与上方平台配置核对。</p>}
       <div className="grid gap-2 md:grid-cols-3">
-        <label>推理模型<input className={field+' block w-full'} maxLength={128} value={displayValue('default_distill_model')}
+        <label>推理模型<input className="wb-field min-h-9 py-2" maxLength={128} value={displayValue('default_distill_model')}
           placeholder={protectedSlot('default_distill_model') ? '保留当前模型（受保护）' : undefined}
           onChange={e=>editSlot('default_distill_model',e.target.value)}/></label>
-        <label>核对模型<input className={field+' block w-full'} maxLength={128} value={displayValue('default_verify_model')}
+        <label>核对模型<input className="wb-field min-h-9 py-2" maxLength={128} value={displayValue('default_verify_model')}
           placeholder={protectedSlot('default_verify_model') ? '保留当前模型（受保护）' : undefined}
           onChange={e=>editSlot('default_verify_model',e.target.value)}/></label>
-        <label>核对模型 2（可选）<input className={field+' block w-full'} maxLength={128} value={displayValue('secondary_verify_model')}
+        <label>核对模型 2（可选）<input className="wb-field min-h-9 py-2" maxLength={128} value={displayValue('secondary_verify_model')}
           placeholder={protectedSlot('secondary_verify_model') ? '保留当前模型（受保护）' : undefined}
           onChange={e=>editSlot('secondary_verify_model',e.target.value)}/></label>
       </div>
-      <button className={field} disabled={!dirty || conflict || models.invalid} onClick={()=>void save()}>保存平台模型</button>
-      {dirty && <button className={field} onClick={reset}>撤销模型修改</button>}
+      <Button disabled={!dirty || conflict || models.invalid} onClick={()=>void save()}>保存平台模型</Button>
+      {dirty && <Button onClick={reset}>撤销模型修改</Button>}
     </>}
-    <button className={field} onClick={()=>void load()}>重新读取平台配置</button>
-    {busy && <p role="status">正在核对平台配置…</p>}
-    {error && <p role="alert">{conflict?'平台配置版本已变化，请重新读取后核对。':'无法确认平台配置，请重新读取后核对。'}</p>}
-    {saved && <p role="status">平台模型已更新，已保留选择，请重新预览。</p>}
+    <Button onClick={()=>void load()}>重新读取平台配置</Button>
+    {busy && <Notice>正在核对平台配置…</Notice>}
+    {error && <Notice tone="danger">{conflict?'平台配置版本已变化，请重新读取后核对。':'无法确认平台配置，请重新读取后核对。'}</Notice>}
+    {saved && <Notice>平台模型已更新，已保留选择，请重新预览。</Notice>}
   </fieldset>;
 }

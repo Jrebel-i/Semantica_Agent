@@ -1,3 +1,6 @@
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { Button } from './ui/Button';
 import { useEffect, useRef, useState } from 'react';
 import {
   createZoneCDraft, fetchScenarioEditor, validateZoneCDraft, previewRevision, type BatchPreview, type BatchChange,
@@ -6,7 +9,7 @@ import {
 import { useUnsavedChanges } from './UnsavedChanges';
 import { RevisionPreview } from './ScenarioReview';
 import { AccessibleModal } from './AccessibleModal';
-import { button, field, entries, sameScenarioContext, withEntries, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
+import { entries, sameScenarioContext, withEntries, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
 
 type Props = {
   projectId: string;
@@ -223,45 +226,45 @@ export function ScenarioEditor(props: Props) {
     {removed && <p>该场景已申请删除，等待人工审校。</p>}
     {data && !removed && <fieldset disabled={busy || data.stale || !!preview} className="min-w-0 space-y-4">
       <label className="block">所属本体
-        {locked ? <input className={field} value={path} readOnly /> :
-          <select className={field} value={path} onChange={e => void switchOntology(e.target.value)}>
+        {locked ? <input className="wb-field min-h-[36px]" value={path} readOnly /> :
+          <select className="wb-field min-h-[36px]" value={path} onChange={e => void switchOntology(e.target.value)}>
             <option disabled value="">请选择已建立的本体</option>
             {Object.keys(data.ontologies).map(p=><option key={p} value={p}>{p}</option>)}
           </select>}
       </label>
       {!path && <p>请先选择真实本体，再添加场景。</p>}
       {path && <>
-      <div className="flex gap-2">
-        <button className={button} aria-pressed={!source} disabled={!source} onClick={() => void convert()}>表单</button>
-        <button className={button} aria-pressed={source} disabled={source} onClick={() => void convert()}>YAML</button>
+      <div className="wb-segment" role="group" aria-label="场景编辑模式">
+        <Button variant="ghost" size="sm" className="wb-segment-btn" aria-pressed={!source} disabled={!source} onClick={() => void convert()}>表单</Button>
+        <Button variant="ghost" size="sm" className="wb-segment-btn" aria-pressed={source} disabled={source} onClick={() => void convert()}>YAML</Button>
       </div>
-      {source ? <textarea aria-label="场景 YAML" spellCheck={false} className={field + ' min-h-80 font-mono'}
+      {source ? <textarea aria-label="场景 YAML" spellCheck={false} className="wb-field min-h-80 max-h-[55vh] overflow-auto py-2 font-mono"
         value={yaml} onChange={e => { modify(); setYaml(e.target.value); }} /> :
         <ScenarioForm entry={entry} change={change} choices={data.choices} locked={locked} onMetric={leave} />}
       <div className="flex flex-wrap justify-between gap-2">
-        <button className="rounded-lg bg-[var(--primary)] px-4 py-2 text-white" onClick={() => void save()}>保存场景草稿</button>
-        {data.operation === 'update' && <button className={button} onClick={() => void save(true)}>申请删除场景</button>}
+        <Button variant="primary" onClick={() => void save()}>保存场景草稿</Button>
+        {data.operation === 'update' && <Button variant="danger" onClick={() => void save(true)}>申请删除场景</Button>}
       </div></>}
     </fieldset>}
     {preview && <div>
       <RevisionPreview data={preview.data} />
-      <button className={button} disabled={busy} onClick={()=>setPreview(undefined)}>返回修改</button>
-      {preview.data.valid && <button className={button} disabled={busy} onClick={()=>void save(preview.deleting,true)}>确认送审</button>}
+      <Button disabled={busy} onClick={()=>setPreview(undefined)}>返回修改</Button>
+      {preview.data.valid && <Button variant="primary" disabled={busy} onClick={()=>void save(preview.deleting,true)}>确认送审</Button>}
     </div>}
     {message && <p className="break-all text-xs">在知识审校中选择手工变更，查看 {data?.proposal_id}</p>}
     {busy && <p role="status">处理中…</p>}
     {message && <p role="status" className="mt-3 text-[var(--accent)]">{message}</p>}
-    {error && <p role="alert" className="mt-3 whitespace-pre-wrap text-red-700 dark:text-red-300">{error}</p>}
-    {conflict && <section className="mt-3 space-y-2">
+    {error && <Notice tone="danger" className="mt-3 whitespace-pre-wrap">{error}</Notice>}
+    {conflict && <Panel variant="subtle" title="对照场景修订" className="mt-3 space-y-2">
       <div className="grid gap-3 sm:grid-cols-2">
-        <div className="min-w-0">我的输入<pre className="overflow-auto text-xs">{source ? yaml : JSON.stringify(doc,null,2)}</pre></div>
-        <div className="min-w-0">最新修订 {conflict.base_commit} · 重载后请人工复核<pre className="overflow-auto text-xs">{conflict.yaml_content ?? '基准已变化，请刷新目录'}</pre></div>
+        <div className="min-w-0">我的输入<pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{source ? yaml : JSON.stringify(doc,null,2)}</pre></div>
+        <div className="min-w-0">最新修订 {conflict.base_commit} · 重载后请人工复核<pre tabIndex={0} className="max-h-80 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{conflict.yaml_content ?? '基准已变化，请刷新目录'}</pre></div>
       </div>
-      <button className={button} disabled={busy} onClick={() => {
+      <Button disabled={busy} onClick={() => {
         if (window.confirm('放弃当前输入并加载最新修订？')) {
           setReload(conflict.proposal_id ? {proposal_id:conflict.proposal_id} : data?.operation === 'update' ? {scenario_ref:data.scenario_ref} : {});
         }
-      }}>重载最新修订</button>
-    </section>}
+      }}>重载最新修订</Button>
+    </Panel>}
   </AccessibleModal>;
 }

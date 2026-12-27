@@ -305,7 +305,8 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
 
     // Verify pi startup & handshake -> transitions to 可选
     await user.click(screen.getByTestId('btn-open-verify-pi'));
-    await user.type(screen.getByTestId('input-verify-runner-digest'), validDigest);
+    await user.click(screen.getByTestId('input-verify-runner-digest'));
+    await user.paste(validDigest);
     await user.click(screen.getByTestId('btn-submit-verify-runner'));
     await waitFor(() => {
       expect(screen.getByTestId('runner-selectable-pi')).toHaveTextContent('可选');
@@ -317,7 +318,7 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     await user.clear(screen.getByTestId('input-verify-runner-ver'));
     await user.type(screen.getByTestId('input-verify-runner-ver'), '0.53.0');
     await user.clear(screen.getByTestId('input-verify-runner-digest'));
-    await user.type(screen.getByTestId('input-verify-runner-digest'), badUpgradeDigest);
+    await user.paste(badUpgradeDigest);
     await user.click(screen.getByTestId('btn-submit-verify-runner'));
     await waitFor(() => {
       expect(screen.getByTestId('runner-diagnostic-pi')).toHaveTextContent('核对版本与握手协议');

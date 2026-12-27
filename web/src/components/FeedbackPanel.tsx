@@ -1,4 +1,11 @@
-import {field, useReview} from './ReviewBatch';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { SelectField, TextareaField, TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { PageControls } from './ui/PageControls';
+import { Panel } from './ui/Panel';
+import { Toolbar } from './ui/Toolbar';
+import {useReview} from './ReviewBatch';
 import {ReviewAuditDetails} from './ReviewAuditDetails';
 import {ReviewMarkdownView} from './ReviewMarkdownView';
 import {StatusBadge} from './ui/StatusBadge';
@@ -24,12 +31,13 @@ type Props = {
 
 
 function FeedbackBadges({item}:{item:Feedback}) {
-  if(!item.source_kind && !item.contribution_kind && !item.requires_manual_review) return null;
-  const badge='rounded-full bg-[var(--tint2)] px-2 py-0.5';
-  return <span className="my-1 flex flex-wrap gap-1 text-xs">
-    {item.source_kind && <span className={badge}>{labelOf(SOURCE_KIND_LABELS,item.source_kind,'其他')}</span>}
-    {item.contribution_kind && <span className={badge}>建议类型 · {labelOf(CONTRIBUTION_KIND_LABELS,item.contribution_kind,'其他')}</span>}
-    {item.requires_manual_review && <span className={badge+' font-medium text-[var(--accent)]'}>强制人工审校</span>}
+  const personal=item.source_kind==='mcp_correction' || item.source_kind==='mcp_supplement';
+  return <span className="my-1 flex flex-wrap gap-1">
+    {item.source_kind ? <StatusBadge tone="info">{labelOf(SOURCE_KIND_LABELS,item.source_kind,'其他')}</StatusBadge>
+      : item.channel==='gaps' && <StatusBadge tone="neutral">知识缺口</StatusBadge>}
+    {item.contribution_kind && <StatusBadge tone="neutral">建议类型 · {labelOf(CONTRIBUTION_KIND_LABELS,item.contribution_kind,'其他')}</StatusBadge>}
+    {personal && <StatusBadge tone="amber">需本人核验</StatusBadge>}
+    {item.requires_manual_review && <StatusBadge tone="amber">强制人工审校</StatusBadge>}
   </span>;
 }
 const channelLabels={gaps:'知识缺口',correction:'用户纠错',conversation:'对话演化',coldstart:'冷启动向导'};
@@ -37,8 +45,6 @@ const labels:Record<string,string> = {
   open:'已入队', RESOLVED:'已解决', CONFLICTED:'存在冲突', UNRESOLVED:'未解决',
   BUDGET_EXHAUSTED:'预算耗尽', SOURCE_UNAVAILABLE:'来源不可用',
 };
-const control='wb-btn wb-btn-border';
-const action='wb-btn wb-btn-primary';
 const limit=20;
 
 export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderProposal,promotionSlot,canReadKnowledge=true,canReadBuilds=true}:Props) {
@@ -143,11 +149,11 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
 
   const inline=channel==='gaps';
   const detail=item && <article className={'min-w-0 space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 '+(wide?'hidden':mobileDetail?'':'hidden lg:block')}>
-        <button ref={backButton} type="button" className={control+' lg:hidden'}
-          onClick={()=>setMobileDetail(false)}>返回问题列表</button>
+        <Button ref={backButton} className="lg:hidden"
+          onClick={()=>setMobileDetail(false)}>返回问题列表</Button>
         <header className="space-y-2">
-          <h3 className="text-lg font-semibold">{item.question}</h3>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+          <h3 className="text-[20px] font-semibold leading-[30px]">{item.question}</h3>
+          <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
             <StatusBadge tone={PENDING_STATUS_META[item.status as keyof typeof PENDING_STATUS_META]?.tone ?? 'neutral'}>
               {labelOf(labels,item.status)}
             </StatusBadge>
@@ -188,7 +194,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
             <p>{item.budget.model} · 窗口 {item.budget.window} · 单轮输入上限 {item.budget.input_limit} 字节 · 输出预留 {item.budget.output_reserve}</p>
             <p>本次补证累计输入 {item.budget.input_tokens} · 累计输出 {item.budget.output_tokens} Token</p>
             {item.budget.unknown>0 && <p>{item.budget.unknown} 次用量待核对，累计值包含预留上限。</p>}
-            <p className="text-xs text-[var(--muted)]">预算版本 {item.budget.version}</p>
+            <p className="text-[12px] text-[var(--muted)]">预算版本 {item.budget.version}</p>
           </div>}
           <dl><Field title="证据来源" value={item.evidence_refs}/></dl>
           {item.evidence_items?.map((anchor,index)=>{
@@ -196,88 +202,93 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
             const lines=anchor.start_line ? 'L'+anchor.start_line+
               (anchor.end_line && anchor.end_line!==anchor.start_line ? '–L'+anchor.end_line : '') : '';
             return <blockquote key={index} className="space-y-1 rounded-lg border-l-2 border-[var(--accent)] bg-[var(--tint2)] p-3">
-              <p className="text-xs text-[var(--muted)]">
+              <p className="font-mono text-[13px] text-[var(--sub)]">
                 {[anchor.doc_id,anchor.target_ref,anchor.version_id,lines].filter(Boolean).join(' · ')}
               </p>
               <ReviewMarkdownView compact text={anchor.excerpt ?? ''}/>
             </blockquote>;
           })}
         </details>
-        {item.proposal_id ? <button className={control} aria-expanded={!!expanded}
-          onClick={()=>setExpanded(!expanded)}>{expanded?'收起':'查看'}候选定义与修订</button>
-        : item.status==='open' ? <p>正在等待初稿，请稍后刷新。</p>
-        : !canRetry ? <p>重试需要同时具备问数与审校权限。</p>
+        {item.proposal_id ? <Button aria-expanded={!!expanded}
+          onClick={()=>setExpanded(!expanded)}>{expanded?'收起':'查看'}候选定义与修订</Button>
+        : item.status==='open' ? <Notice>正在等待初稿，请稍后刷新。</Notice>
+        : !canRetry ? <Notice tone="warning">重试需要同时具备问数与审校权限。</Notice>
         : project.status==='active' && <form className="space-y-2" onSubmit={e=>{
           e.preventDefault();
           void inspect(item.item_id,true);
         }}>
-          <label>专家提示<textarea rows={3} className={field+' mt-1 block w-full'} maxLength={400} value={hint}
-            placeholder="选填，最多 400 字。请勿填写结果行、附件内容或凭据。"
-            disabled={loading} onChange={e=>setHint(e.target.value)}/></label>
-          <button className={action} disabled={loading}>重试生成初稿</button>
+          <TextareaField id={`${channel}-hint`} label="专家提示" rows={3} maxLength={400} value={hint}
+            hint="选填，最多 400 字。请勿填写结果行、附件内容或凭据。" disabled={loading} onValue={setHint}/>
+          <Button type="submit" variant="primary" disabled={loading}>重试生成初稿</Button>
         </form>}
         <ReviewAuditDetails subtitle="反馈编号与发布版本" items={[
           {label:'反馈编号',value:item.item_id}, {label:'发布版本',value:item.release_id},
         ]}/>
       </article>;
   const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded} className={!expanded?undefined:!mobileDetail?'hidden lg:block':wide?'':'lg:ml-6 lg:border-l-2 lg:border-[var(--line)] lg:pl-3'}>
-      <button className={control} ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</button>
+      <Button ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</Button>
       {renderProposal(item.proposal_id,deny)}
     </div>;
   const scanProps={project,canScan:canRetry,onUnauthorized,onDenied:deny,onScanned:()=>{
     if(hasSelection.current) setStale(true);
     else setQuery(prev=>({...prev,offset:0}));
   }};
-  const offset=query.offset;
-  return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px] [overflow-wrap:anywhere]">
-    <h2 className="text-base font-semibold">{channelLabels[channel]} · {project.name}</h2>
+  const currentPage=query.offset/limit+1;
+  const totalPages=page ? Math.ceil(page.total/limit) : 0;
+  return <Panel title={project.name ? `${channelLabels[channel]} · ${project.name}` : channelLabels[channel]} className="space-y-4 text-[14px] [overflow-wrap:anywhere]">
     {!denied && channel==='conversation' && <FeedbackScan key={project.status+String(canRetry)} channel={channel} {...scanProps}/>}
     {!denied && channel==='coldstart' && <>
       <ColdstartWizard {...scanProps} canReadKnowledge={canReadKnowledge} canReadBuilds={canReadBuilds} promotionSlot={promotionSlot}/>
       <h3 className="border-t border-[var(--line)] pt-4 font-semibold">历史冷启动反馈与提案审校</h3>
     </>}
-    {stale && <p role="status">扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</p>}
-      <form className={wide?'hidden':'flex flex-wrap gap-2'} onSubmit={e=>{
+    {stale && <Notice>扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</Notice>}
+    <form hidden={wide} onSubmit={e=>{
       e.preventDefault();
       setQuery({...query,keyword:keyword.trim(),offset:0});
     }}>
-      <input className={field+' min-w-0 grow'} aria-label="问题或编号" placeholder="搜索问题或编号"
-        maxLength={120} value={keyword} onChange={e=>setKeyword(e.target.value)}/>
-      <select className={field} aria-label="验证状态" value={query.status}
-        onChange={e=>setQuery({keyword:keyword.trim(),status:e.target.value,offset:0})}>
-        <option value="">全部验证状态</option>
-        {Object.entries(labels).map(([code,label])=><option key={code} value={code}>{label}</option>)}
-      </select>
-      <button className={action}>搜索</button>
-      <button type="button" className={control} onClick={()=>setQuery({...query})}>刷新</button>
+      <Toolbar className="[&>div]:items-end">
+        <TextField id={`${channel}-keyword`} label="问题或编号" placeholder="搜索问题或编号" maxLength={120} value={keyword} onValue={setKeyword}/>
+        <SelectField id={`${channel}-status`} label="验证状态" value={query.status}
+          onChange={e=>setQuery({keyword:keyword.trim(),status:e.target.value,offset:0})}>
+          <option value="">全部验证状态</option>
+          {Object.entries(labels).map(([code,label])=><option key={code} value={code}>{label}</option>)}
+        </SelectField>
+        <Button size="sm" type="submit" variant="primary">搜索</Button>
+        <Button size="sm" onClick={()=>setQuery({...query})}>刷新</Button>
+      </Toolbar>
     </form>
-    {error && <p role="alert">{error}</p>}
+    {error && <Notice tone="danger">{error}</Notice>}
     {loading && <p role="status">请求处理中…</p>}
     {page && <div className={inline?'space-y-3':wide?'hidden':'grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]'}>
       <div className={!inline && mobileDetail && item ? 'hidden space-y-2 lg:block' : 'space-y-2'}>
-        {!page.items.length && <p role="status">没有符合条件的问题。</p>}
+        {!page.items.length && <div role="status"><EmptyState title="没有符合条件的问题。"/></div>}
         <div className={inline?"space-y-3":"max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]"}>
           {page.items.map(row=><div key={row.item_id} className="space-y-2">
-          <button ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
-            className={control+' w-full space-y-1 whitespace-normal rounded-xl bg-[var(--paper)] p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
+          <Button ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
+            className={'w-full space-y-1 whitespace-normal p-3 text-left aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
             onClick={()=>void inspect(row.item_id)}>
             <span className="block text-sm">{row.question}</span>
             {(channel==='gaps' || channel==='correction') && <FeedbackBadges item={row}/>}
-            <span className="text-xs text-[var(--muted)]">{labelOf(labels,row.status)} · 触发 {row.trigger_count} 次</span>
-          </button>
+            <span className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--sub)]">
+              <StatusBadge tone={PENDING_STATUS_META[row.status as keyof typeof PENDING_STATUS_META]?.tone ?? 'neutral'}>{labelOf(labels,row.status)}</StatusBadge>
+              {row.proposal_id && <StatusBadge tone="info">已有提案</StatusBadge>}
+              累计触发 {row.trigger_count} 次
+            </span>
+          </Button>
           {inline && item?.item_id===row.item_id && <>{detail}{proposal}</>}
           </div>)}
         </div>
-        <div className={'flex-wrap items-center gap-2 text-xs '+(wide?'hidden':inline && mobileDetail?'hidden lg:flex':'flex')}>
-          共 {page.total} 项{page.total_pages>1 && ` · 第 ${page.page} / ${page.total_pages} 页`}
-          <button className={control} disabled={!offset} onClick={()=>setQuery({...query,offset:offset-limit})}>上一页</button>
-          <button className={control} disabled={offset+limit>=page.total} onClick={()=>setQuery({...query,offset:offset+limit})}>下一页</button>
+        <div className={wide?'hidden':inline && mobileDetail?'hidden lg:block':'block'}>
+          {currentPage>totalPages && currentPage>1 ? <Button size="sm" onClick={()=>setQuery({...query,offset:query.offset-limit})}>上一页</Button>
+            : totalPages>1 ? <PageControls prefix={`feedback-${channel}`} page={currentPage} totalPages={totalPages} total={page.total}
+              setPage={update=>setQuery({...query,offset:(update(currentPage)-1)*limit})}/>
+            : <p className="text-[13px] text-[var(--sub)]">共 {page.total} 项</p>}
         </div>
       </div>
       {!inline && detail}
     </div>}
     {!inline && proposal}
-  </section>;
+  </Panel>;
 }
 
 function Field({title,value}:{title:string;value?:string|string[]}) {

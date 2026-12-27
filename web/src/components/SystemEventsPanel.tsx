@@ -1,4 +1,11 @@
 import { Plus, Search } from 'lucide-react';
+import { Button } from './ui/Button';
+import { PageHeader } from './ui/PageHeader';
+import { Toolbar } from './ui/Toolbar';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { SelectField, TextField, TextareaField } from './ui/FormControls';
+import { SystemIdentifier } from './SystemIdentifier';
 import { CreateRecordDialog, RecordSelect, SystemRecordDetail, SystemRecordList, useSystemRecords } from './SystemRecords';
 import { operationText } from './operationLabels';
 import { useOperationAccess } from './useOperationAccess';
@@ -65,6 +72,7 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
 
   const handleCreateSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (formSubmitting) return;
     setFormSubmitting(true);
     setFormError(null);
     const res = await createSystemEvent(
@@ -104,69 +112,30 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
 
   return (
     <section data-testid="system-events-panel" className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-[16px] font-semibold">运行事件</h2>
-          <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-            列表范围 · {projectId ?? '全部项目'}。新事件将记录到 {projectId ?? '平台'}。
-          </p>
-        </div>
-
-        <button
-          type="button"
-          data-testid="btn-open-create-event"
-          onClick={() => {
-            setFormError(null);
-            setCreateOpen(true);
-          }}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-        >
-          <Plus className="h-4 w-4" />
-          <span>记录运维事件</span>
-        </button>
-      </div>
-
-      <div className="grid gap-5 min-[721px]:grid-cols-2">
-        {/* List column: visible on desktop always, hidden on mobile while reading detail */}
-        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden min-[721px]:block' : 'block'}`}>
-          <form onSubmit={handleSearchSubmit} className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-0 flex-1">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-              <input
-                type="search"
-                ref={focus.filter}
-                aria-label="检索系统事件"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="搜索标题或详情…"
-                className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] py-1.5 pl-8 pr-3 text-[13px] text-[var(--ink)] placeholder:text-[var(--muted)]"
-              />
-            </div>
-
-            <select
-              aria-label="事件分类筛选"
-              value={category}
-              onChange={(e) => {
-                setCategory(e.target.value as EventCategory | '');
-              }}
-              className="rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px] text-[var(--ink)]"
-            >
+      <PageHeader compact as="h2" title="运行事件"
+        subtitle={`列表范围 · ${projectId ?? '全部项目'}。新事件将记录到 ${projectId ?? '平台'}。`}
+        actions={<Button variant="primary" data-testid="btn-open-create-event" leadingIcon={<Plus size={16} />}
+          onClick={() => { setFormError(null); setCreateOpen(true); }}>记录运维事件</Button>} />
+      <div className={`grid gap-4 ${isReadingDetail ? 'lg:grid-cols-[minmax(0,1fr)_minmax(320px,34%)]' : ''}`}>
+        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden lg:block' : ''}`}>
+          <form onSubmit={handleSearchSubmit}>
+            <Toolbar>
+              <TextField id="event-search" label="检索系统事件" type="search" ref={focus.filter}
+                value={searchInput} onValue={setSearchInput} placeholder="搜索标题或详情…" />
+              <SelectField id="event-category" label="事件分类筛选" value={category}
+                onChange={e => setCategory(e.target.value as EventCategory | '')}>
               <option value="">全部分类</option>
               <option value="bootstrap">初始化</option>
               <option value="migration">迁移</option>
               <option value="healthcheck">探针检查</option>
               <option value="note">运维记录</option>
-            </select>
-
-            <button
-              type="submit"
-              className="rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-            >
-              筛选
-            </button>
+              </SelectField>
+              <Button className="self-end" size="sm" type="submit" leadingIcon={<Search size={16} />}>筛选</Button>
+            </Toolbar>
           </form>
 
-          <SystemRecordList records={records} name="events" empty={{
+          <SystemRecordList records={records} name="events" title={item => operationText(item.title)}
+            columns={['事件标题', '严重级别', '分类', '所属项目', '产生时间 (UTC)']} empty={{
             kind: 'empty',
             title: '暂无匹配的系统事件',
             description: appliedSearch || category
@@ -174,43 +143,19 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
               : '当前项目范围尚未登记运维事件，可点击右上角「记录运维事件」创建。',
           }}>
             {item => <>
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-[14px] font-semibold text-[var(--ink)]">
-                  {operationText(item.title)}
-                </span>
-                <span className="shrink-0 rounded-md bg-[var(--tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                  {CATEGORY_LABELS[item.category]}
-                </span>
-              </div>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
-                <span className="font-mono">{operationText(item.project_id)}</span>
-                <span>·</span>
-                <span>{SEVERITY_LABELS[item.severity]}</span>
-                <span>·</span>
-                <span className="font-mono">{item.created_at_utc}</span>
-              </div>
+              <td><StatusBadge dot tone={item.severity === 'error' ? 'danger' : item.severity === 'warning' ? 'amber' : 'info'}>{SEVERITY_LABELS[item.severity]}</StatusBadge></td>
+              <td>{CATEGORY_LABELS[item.category]}</td>
+              <td className="max-w-[12rem] truncate font-mono">{operationText(item.project_id)}</td>
+              <td className="tabular-nums text-[var(--sub)]">{item.created_at_utc}</td>
             </>}
           </SystemRecordList>
         </div>
 
         <SystemRecordDetail records={records} backLabel="返回列表"
-          empty="从左侧选择一条事件记录以查看请求号、所属项目与详细说明。">
+          empty="选择事件标题，查看请求号、所属项目与详细说明。">
           {item => (
-            <article
-              data-testid="event-detail-card"
-              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
-                <div className="min-w-0">
-                  <h3 className="break-words text-[18px] font-semibold">{operationText(item.title)}</h3>
-                  <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
-                    {operationText(item.id)} · project={operationText(item.project_id)}
-                  </div>
-                </div>
-                <span className="rounded-md bg-[var(--tint)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent)]">
-                  {CATEGORY_LABELS[item.category]}
-                </span>
-              </div>
+            <Panel key={item.id} data-testid="event-detail-card" title={operationText(item.title)}
+              className="[overflow-wrap:anywhere]" badge={<StatusBadge tone="neutral">{CATEGORY_LABELS[item.category]} · {SEVERITY_LABELS[item.severity]}</StatusBadge>}>
 
               <p className="mt-4 whitespace-pre-wrap break-words text-[14px] leading-relaxed text-[var(--ink)]">
                 {operationText(item.detail)}
@@ -221,12 +166,11 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
                   <dt className="text-[var(--muted)]">产生时间 (UTC)</dt>
                   <dd className="mt-0.5 font-mono">{item.created_at_utc}</dd>
                 </div>
-                <div>
-                  <dt className="text-[var(--muted)]">记录 Request ID</dt>
-                  <dd className="mt-0.5 break-all font-mono">{operationText(item.request_id)}</dd>
-                </div>
+                <SystemIdentifier label="事件编号" value={item.id} />
+                <SystemIdentifier label="项目编号" value={item.project_id} />
+                <SystemIdentifier label="请求号" value={item.request_id} />
               </dl>
-            </article>
+            </Panel>
           )}
         </SystemRecordDetail>
       </div>
@@ -251,27 +195,10 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
           </RecordSelect>
         </div>
 
-        <label className="block text-[13px]">
-          <span className="font-medium">事件标题（至少 3 个字符）</span>
-          <input
-            type="text"
-            value={formTitle}
-            onChange={(e) => setFormTitle(e.target.value)}
-            placeholder="例如：验证空库迁移与分页统计"
-            className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-          />
-        </label>
-
-        <label className="block text-[13px]">
-          <span className="font-medium">详细说明</span>
-          <textarea
-            rows={3}
-            value={formDetail}
-            onChange={(e) => setFormDetail(e.target.value)}
-            placeholder="填写非敏感的操作说明或验证结果"
-            className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-          />
-        </label>
+        <TextField id="event-title" label="事件标题（至少 3 个字符）" value={formTitle} onValue={setFormTitle}
+          placeholder="例如：验证空库迁移与分页统计" />
+        <TextareaField id="event-description" rows={3} label="详细说明" value={formDetail} onValue={setFormDetail}
+          placeholder="填写非敏感的操作说明或验证结果" />
       </CreateRecordDialog>
     </section>
   );

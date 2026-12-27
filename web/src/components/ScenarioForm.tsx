@@ -1,3 +1,7 @@
+import { useId } from 'react';
+import { TextField, TextareaField } from './ui/FormControls';
+import { Panel } from './ui/Panel';
+import { Button } from './ui/Button';
 import type { ScenarioEditorData } from '../lib/semanticsApi';
 
 type Group = { name: string; metrics: string[] };
@@ -29,10 +33,10 @@ function Order<T>({ items, index, label, change }: {
     change(next);
   };
   const name = label + '第 ' + (index + 1) + ' 项';
-  return <div className="flex gap-1 text-xs">
-    <button className={button} aria-label={'上移' + name} disabled={!index} onClick={() => move(index - 1)}>上移</button>
-    <button className={button} aria-label={'下移' + name} disabled={index === items.length - 1} onClick={() => move(index + 1)}>下移</button>
-    <button className={button} aria-label={'移除' + name} onClick={() => change(items.filter((_, i) => i !== index))}>移除</button>
+  return <div className="flex flex-wrap gap-1 text-xs">
+    <Button size="sm" aria-label={'上移' + name} disabled={!index} onClick={() => move(index - 1)}>上移</Button>
+    <Button size="sm" aria-label={'下移' + name} disabled={index === items.length - 1} onClick={() => move(index + 1)}>下移</Button>
+    <Button size="sm" aria-label={'移除' + name} onClick={() => change(items.filter((_, i) => i !== index))}>移除</Button>
   </div>;
 }
 
@@ -51,7 +55,7 @@ function References({ label, choices, selected, change, onMetric }: {
 }) {
   return <section className="min-w-0 space-y-2">
     <label>{label}
-      <select className={field} value="" onChange={e => change([...selected, e.target.value])}>
+      <select className="wb-field min-h-[36px] min-w-0" value="" onChange={e => change([...selected, e.target.value])}>
         <option value="" disabled>选择{label}</option>
         {choices.filter(c => !selected.includes(c.ref)).map(c => (
           <option key={c.ref} value={c.ref}>{c.name} · {c.ref} {c.version}</option>
@@ -73,6 +77,7 @@ export function ScenarioForm({ entry, choices, locked, change, onMetric }: {
   entry: Entry; choices: Choice[]; locked: boolean; change: (entry: Entry) => void;
   onMetric: (ref: string) => void;
 }) {
+  const id = useId();
   const groups = entry.metric_groups ?? [];
   const update = (changes: Partial<Entry>) => change({ ...entry, ...changes });
   const metrics = choices.filter(c => c.ref.startsWith('metric:'));
@@ -80,10 +85,10 @@ export function ScenarioForm({ entry, choices, locked, change, onMetric }: {
   const setGroups = (metric_groups: Group[]) => update({ metric_groups });
   const edit = (i: number, data: Partial<Group>) => setGroups(groups.map((g,j) => i === j ? {...g,...data} : g));
   return <div className="grid min-w-0 gap-4">
-    <label>稳定键<input className={field} disabled={locked} value={entry.ref}
-      placeholder="scenario:air__adp" onChange={e => update({ref:e.target.value})} /></label>
-    <label>场景名称<input className={field} value={entry.display_name} onChange={e => update({display_name:e.target.value})} /></label>
-    <label>场景说明<textarea className={field} value={entry.description} onChange={e => update({description:e.target.value})} /></label>
+    <TextField id={`${id}-ref`} label="稳定键" disabled={locked} value={entry.ref} mono
+      placeholder="scenario:air__adp" onValue={ref => update({ref})} />
+    <TextField id={`${id}-name`} label="场景名称" value={entry.display_name} onValue={display_name => update({display_name})} />
+    <TextareaField id={`${id}-description`} label="场景说明" value={entry.description} onValue={description => update({description})} />
     <div className="grid min-w-0 gap-4 md:grid-cols-2">
       <References label="背景专题" choices={choices.filter(c => c.ref.startsWith('knowledge:'))}
         selected={entry.knowledge_refs?.map(k=>k.ref) ?? []}
@@ -91,15 +96,15 @@ export function ScenarioForm({ entry, choices, locked, change, onMetric }: {
       <References label="概念" choices={choices.filter(c => c.ref.startsWith('concept:'))} selected={entry.concept_refs ?? []}
         change={concept_refs => update({concept_refs})} />
     </div>
-    {groups.map((group,i) => <section key={i} className="min-w-0 space-y-3 rounded-xl border border-[var(--line)] p-3">
+    {groups.map((group,i) => <Panel key={i} className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <label className="min-w-0">分组名称 {i+1}<input className={field} value={group.name} onChange={e => edit(i,{name:e.target.value})} /></label>
+        <TextField id={`${id}-group-${i}`} label={`分组名称 ${i+1}`} value={group.name} onValue={name => edit(i,{name})} />
         <Order label="分组" items={groups} index={i} change={setGroups} />
       </div>
       <References label={'分组 ' + (i+1) + ' 指标'} choices={metrics} selected={group.metrics}
         change={refs => edit(i,{metrics:refs})} onMetric={onMetric} />
-    </section>)}
-    <button className={button} onClick={() => setGroups([...groups,{name:'',metrics:[]}])}>添加分组</button>
+    </Panel>)}
+    <Button onClick={() => setGroups([...groups,{name:'',metrics:[]}])}>添加分组</Button>
     <References label="概览" choices={metrics.filter(c => grouped.has(c.ref))} selected={entry.overview_metrics ?? []}
       change={overview_metrics => update({overview_metrics})} />
     {entry.overview_metrics?.some(ref => !grouped.has(ref)) &&

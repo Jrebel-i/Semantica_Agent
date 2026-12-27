@@ -15,7 +15,6 @@ export const fieldEditId = (ref: string, key: string) => JSON.stringify([ref, ke
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 
 export function createEmptyDraft(): ReviewDraftState { return {}; }
-export function clearDraft(): ReviewDraftState { return createEmptyDraft(); }
 
 export function setFieldEdit(draft: ReviewDraftState, edit: FieldEdit & ({ path: string } | { filePath: string })): ReviewDraftState {
   const path = 'path' in edit ? edit.path : edit.filePath;
@@ -141,12 +140,6 @@ function materialize(detail: Detail, file: ProposalFileSnapshot | undefined, sta
 export function getEffectiveFilePreview(detail: Detail, draft: ReviewDraftState, filePath: string): Preview {
   const { content, dirty, parseError } = materialize(detail, uniqueFile(detail, filePath), draft[filePath]);
   return { content, dirty, parseError };
-}
-export function getDirtyFilePaths(detail: Detail, draft: ReviewDraftState): string[] {
-  return Object.keys(draft).filter(path => getEffectiveFilePreview(detail, draft, path).dirty);
-}
-export function isDraftDirty(detail: Detail, draft: ReviewDraftState): boolean {
-  return Object.keys(draft).some(path => getEffectiveFilePreview(detail, draft, path).dirty);
 }
 export function buildPatchFilesPayload(detail: Detail, draft: ReviewDraftState):
   { ok: true; files: PatchFiles } | { ok: false; error: string } {

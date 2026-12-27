@@ -63,6 +63,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('selects a build locally and refreshes only the jobs read view', async () => {
+  const latest: BuildItem = { ...published, job_id: 'job_latest', release_id: 'release_latest', c_commit: 'commit_latest' };
+  const fetch = vi.fn().mockImplementation(() => page([latest, published], latest));
+  vi.stubGlobal('fetch', fetch);
+  render(view());
+  expect(await screen.findByRole('table', { name: '构建记录' })).toBeVisible();
+  expect(screen.getByRole('article')).toHaveTextContent('commit_latest');
+  await userEvent.click(screen.getByRole('button', { name: '查看详情 · job_previous' }));
+  expect(screen.getByRole('article')).toHaveTextContent('commit_previous');
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await userEvent.click(screen.getByRole('button', { name: '刷新构建记录' }));
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(fetch.mock.calls[1][0]).toBe(fetch.mock.calls[0][0]);
+  expect(fetch.mock.calls[1][1]?.method ?? 'GET').toBe('GET');
+});
+
+it('focuses an already-loaded active job locally without issuing an extra GET request', async () => {
+  const fetch = vi.fn().mockImplementation(() => page([running, published], published));
+  vi.stubGlobal('fetch', fetch);
+  render(view());
+  expect(await screen.findByRole('table', { name: '构建记录' })).toBeVisible();
+  await userEvent.click(screen.getByRole('button', { name: '查看详情 · job_previous' }));
+  expect(screen.getByRole('article')).toHaveTextContent('commit_previous');
+  await userEvent.click(screen.getByRole('button', { name: /查看进行中的任务/ }));
+  expect(screen.getByRole('article')).toHaveTextContent('commit_a');
+  expect(screen.getByRole('article')).toHaveFocus();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it('shows the unknown impact warning on an unverifiable release', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([published], published, null, false)));
   render(view('dw', 'active', true, 'pipeline', 'warehouse'));
@@ -201,10 +230,10 @@ it('keeps the previous page visible but disables writes on read failures, then r
   render(view());
   await userEvent.click(await screen.findByRole('button', { name: '下一页' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('UNAVAILABLE');
-  expect(screen.getByText(/job_previous/)).toBeVisible();
+  expect(screen.getByRole('rowheader', { name: /job_previous/ })).toBeVisible();
   expect(screen.getByRole('button', { name: '全量构建' })).toBeDisabled();
   await userEvent.click(screen.getByRole('button', { name: /重试/ }));
-  expect(await screen.findByText(/job_old/)).toBeVisible();
+  expect(await screen.findByRole('rowheader', { name: /job_old/ })).toBeVisible();
   expect(fetch.mock.calls[2][0]).toBe('/api/v1/builds/kb/jobs?page=2&page_size=20');
 });
 
@@ -487,18 +516,32 @@ it('ignores late rollback comparisons across projects and clears all versions wh
   expect(fetch).toHaveBeenCalledTimes(4);
 });
 
-it('keeps the confirmed rollback target visible when reloading history fails', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+it('keeps the confirmed rollback target visible and hides stale current badge when reloading history fails', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
     .mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(preview))
     .mockResolvedValueOnce(response(null, 503, 'UNAVAILABLE'));
   vi.stubGlobal('fetch', fetch);
   render(view('dw', 'active', true, 'pipeline', 'warehouse'));
-  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
-  await userEvent.click(await screen.findByRole('button', { name: '确认回滚' }));
+  expect(await screen.findByText('当前生效')).toBeVisible();
+  await userEvent.click(screen.getByRole('button', { name: '对比并回滚' }));
+  await userEvent.click(screen.getByRole('button', { name: '确认回滚' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('UNAVAILABLE');
   expect(screen.getByRole('status')).toHaveTextContent('回滚目标 release_previous · 待回读生效版本');
   expect(screen.queryByText(/当前生效版本|已回滚/)).toBeNull();
+  expect(screen.queryByText('当前生效')).toBeNull();
   expect(screen.getByRole('button', { name: '全量构建' })).toBeDisabled();
+});
+
+it('hides stale current badge after 409 RELEASE_CHANGED when reloading history fails', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
+    .mockResolvedValueOnce(response(null, 409, 'RELEASE_CHANGED'))
+    .mockResolvedValueOnce(response(null, 503, 'UNAVAILABLE'));
+  vi.stubGlobal('fetch', fetch);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  expect(await screen.findByText('当前生效')).toBeVisible();
+  await userEvent.click(screen.getByRole('button', { name: '对比并回滚' }));
+  expect(await screen.findByText(/RELEASE_CHANGED/)).toBeVisible();
+  expect(screen.queryByText('当前生效')).toBeNull();
 });
 
 it('reports storage, integrity and vector reuse per release, including a full build with zero reuse', async () => {

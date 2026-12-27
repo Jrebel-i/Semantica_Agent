@@ -1,3 +1,4 @@
+import { Button } from './ui/Button';
 import { useState } from 'react';
 
 export interface UnifiedDiffViewProps {
@@ -68,9 +69,9 @@ function Fold({ lines }: { lines: Line[] }) {
   return (
     <div className="table-row bg-[var(--tint2)]">
       <span className="table-cell" /><span className="table-cell" /><span className="table-cell" />
-      <button type="button" className="wb-btn font-sans text-[var(--accent)]" onClick={() => setOpen(true)}>
+      <Button variant="ghost" className="font-sans text-[var(--accent)]" onClick={() => setOpen(true)}>
         展开 {lines.length} 行未变更上下文
-      </button>
+      </Button>
     </div>
   );
 }

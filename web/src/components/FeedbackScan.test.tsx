@@ -89,6 +89,11 @@ it.each(['paste','upload'])('sends only the authorized SQL batch via %s, clears 
   const value=JSON.stringify([record]);
   if(mode==='paste') fireEvent.change(textarea,{target:{value}});
   else await user.upload(screen.getByLabelText('上传 JSON 文件'),new File([value],'batch.json',{type:'application/json'}));
+  const preview=screen.getByLabelText('扫描范围预览');
+  expect(preview).toHaveTextContent('2026-12-01T00:00 至 2026-12-13T00:00');
+  expect(preview).toHaveTextContent('上限 36 条');
+  expect(preview).toHaveTextContent('最低频次 1');
+  expect(preview).not.toHaveTextContent(record.sql);
   await user.click(consent);
   await user.click(submit);
   expect(await screen.findByText('扫描 8')).toBeVisible();

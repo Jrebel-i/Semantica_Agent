@@ -1,6 +1,11 @@
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import type {components} from '../api/schema.generated';
 import {RequestGenerationGuard, type ApiRequestOptions, type ApiResult} from '../lib/apiClient';
+import {Button} from './ui/Button';
+import {Notice} from './ui/Notice';
+import {Panel} from './ui/Panel';
+import {StatusBadge} from './ui/StatusBadge';
+import {ChevronDown} from 'lucide-react';
 import {compareRuns, getDiagnostics} from '../lib/evaluationDiagnosticsApi';
 
 type Schema = components['schemas'];
@@ -21,9 +26,7 @@ const diffStatuses = new Set<DiffStatus>([
   'improved', 'regressed', 'unchanged_pass', 'unchanged_fail',
   'case_drifted', 'baseline_only', 'candidate_only', 'unauthorized',
 ]);
-const control = 'rounded-lg border border-[var(--line)] px-3 py-2 hover:bg-[var(--hover)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)]';
-const section = 'space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4';
-const card = 'space-y-1 border-t border-[var(--line)] pt-3';
+const card = 'space-y-2 border-t border-[var(--line)] pt-3';
 const errors: Record<number,string> = {
   401:'登录已失效，请重新登录。', 403:'无权查看评测数据，请核对项目权限。',
   404:'找不到评测运行，请重新选择报告。', 409:'评测尚未完成或条件已变化，请刷新报告后重试。',
@@ -182,19 +185,18 @@ function Load<T>({request, validate, onLoaded, children}:{
   if (response?.request !== request) return <p role="status">正在加载…</p>;
   const {result} = response;
   if (result.ok && validate(result.data)) return <>{children(result.data)}</>;
-  return <div className="flex flex-wrap items-center gap-2">
-    <p role="alert">{errors[result.httpStatus] ?? '无法核对评测数据，请重试。'}{result.requestId && ` request_id: ${result.requestId}`}</p>
-    <button className={control} onClick={()=>{setResponse(undefined);retry(n=>n+1);}}>重试</button>
-  </div>;
+  return <Notice tone="danger" action={<Button size="sm" onClick={()=>{setResponse(undefined);retry(n=>n+1);}}>重试</Button>}>
+    {errors[result.httpStatus] ?? '无法核对评测数据，请重试。'}{result.requestId && ` request_id: ${result.requestId}`}
+  </Notice>;
 }
 
 function Filters<K extends string>({labels,counts,value,select,label}:{
   labels:Record<K,string>; counts:Record<K,number>; value:string; select:(key:string)=>void; label:string;
 }) {
   return <div role="group" aria-label={label} className="flex flex-wrap gap-2">
-    <button className={control} aria-pressed={!value} onClick={()=>select('')}>全部</button>
-    {(Object.entries(labels) as [K, string][]).map(([key,name])=><button key={key} className={control} aria-pressed={value===key}
-      onClick={()=>select(key)}>{name} {counts[key]}</button>)}
+    <Button size="sm" variant={!value?'primary':'secondary'} aria-pressed={!value} onClick={()=>select('')}>全部</Button>
+    {(Object.entries(labels) as [K, string][]).map(([key,name])=><Button key={key} size="sm" variant={value===key?'primary':'secondary'} aria-pressed={value===key}
+      onClick={()=>select(key)}>{name} {counts[key]}</Button>)}
   </div>;
 }
 
@@ -204,8 +206,13 @@ function Failures({data,results}:{data:Schema['Diagnostics']; results:Map<string
   const refs = Object.entries(data.affected_refs);
   const buckets = data.failure_buckets as Record<Category, number>;
   return <>
-    <p>共 {data.total} 题 · 通过 {data.passed} · 不通过 {data.failed} · 执行错误 {data.errors} · 未完成 {data.unfinished}</p>
-    <p className="font-medium">未授权 {data.unauthorized}</p>
+    <div className="flex flex-wrap items-center gap-2 tabular-nums">
+      共 {data.total} 题
+      <StatusBadge tone="green">通过 {data.passed}</StatusBadge>
+      <StatusBadge tone="amber">不通过 {data.failed}</StatusBadge>
+      <StatusBadge tone="danger">执行失败 {data.errors}</StatusBadge>
+      <StatusBadge tone="neutral">未授权 {data.unauthorized}</StatusBadge>
+    </div>
     <Filters label="失败分桶" labels={categories} counts={buckets} value={filter} select={select}/>
     <div className="flex flex-wrap items-center gap-2">影响资产
       {refs.length ? refs.map(([ref,count])=><code key={ref} className="rounded bg-[var(--rail)] px-2 py-1">{ref} · {count}</code>) : '无'}
@@ -215,7 +222,7 @@ function Failures({data,results}:{data:Schema['Diagnostics']; results:Map<string
       const result = results.get(item.case_id);
       return <article className={card} key={item.case_id}>
         <h4 className="font-semibold">{item.case_id} · {item.question}</h4>
-        <p>{categories[item.failure_category]} · {result?.status==='failed'?'执行失败':'已完成 · 不通过'} · 得分 {item.score}</p>
+        <p className={result?.status==='failed'?'font-medium text-[var(--danger)]':'font-medium text-[var(--sub)]'}>{categories[item.failure_category]} · {result?.status==='failed'?'执行失败':'已完成 · 不通过'} · 得分 {item.score}</p>
         {result?.error_code && <p>错误码 <code>{result.error_code}</code></p>}
         <p>缺失引用 · {result?.missing_refs.join('、') || '无'}</p>
         <p>缺失澄清选项 · {result?.missing_choices.join('、') || '无'}</p>
@@ -236,19 +243,22 @@ function bucketOf(item:Difference):FilterKey {
   return item.status==='unchanged_pass' || item.status==='unchanged_fail' ? 'unchanged' : item.status;
 }
 
-function Side({item,side,release}:{item:Difference; side:'baseline'|'candidate'; release:string}) {
+function Side({item,side,release,failed}:{item:Difference; side:'baseline'|'candidate'; release:string; failed:boolean}) {
   const absent = item.status===(side==='baseline'?'candidate_only':'baseline_only');
   const score = item[`${side}_score`];
   const category = item[`${side}_failure_category`];
   return <div className="rounded-lg bg-[var(--rail)] p-3">
     <p className="text-xs text-[var(--muted)]">{side==='baseline'?'基准':'当前'} {release}</p>
     <p>{absent?'无此题':score===null?'未授权':<>
-      {item[`${side}_passed`]?'通过':'未通过'} · 得分 {score}{category && ` · ${categories[category]}`}
+      {failed?'执行失败':item[`${side}_passed`]?'通过':'不通过'} · 得分 {score}{category && ` · ${categories[category]}`}
     </>}</p>
   </div>;
 }
 
-function Comparison({data}:{data:Schema['ComparisonReport']}) {
+function Comparison({data,baseline,report}:{data:Schema['ComparisonReport'];baseline:Schema['EvalReport'];report:Schema['EvalReport']}) {
+  const failedIds=(run:Schema['EvalReport'])=>new Set(run.items.filter(item=>item.status==='failed').map(item=>item.case_id));
+  const baseErrors=failedIds(baseline);
+  const currentErrors=failedIds(report);
   const [filter,select] = useState('');
   const {summary,baseline_run,candidate_run} = data;
   const counts: Record<FilterKey, number> = {
@@ -269,10 +279,10 @@ function Comparison({data}:{data:Schema['ComparisonReport']}) {
     <Filters label="结果变化" labels={changes} counts={counts} value={filter} select={select}/>
     {!rows.length && <p role="status">暂无符合条件的对比结果。</p>}
     {rows.map(({item,change})=><article key={item.case_id} className={card}>
-      <h4 className="font-semibold">{item.case_id} · {changes[change]}</h4>
+      <h4 className="font-semibold">{item.case_id} · <StatusBadge tone={change==='regressed'?'danger':change==='improved'?'green':change==='case_drifted'?'amber':'neutral'}>{changes[change]}</StatusBadge></h4>
       <div className="grid gap-2 sm:grid-cols-2">
-        <Side item={item} side="baseline" release={baseline_run.release_id}/>
-        <Side item={item} side="candidate" release={candidate_run.release_id}/>
+        <Side item={item} side="baseline" release={baseline_run.release_id} failed={baseErrors.has(item.case_id)}/>
+        <Side item={item} side="candidate" release={candidate_run.release_id} failed={currentErrors.has(item.case_id)}/>
       </div>
     </article>)}
   </>;
@@ -289,16 +299,15 @@ function Regression({report,baseline,onUnauthorized,onComparison}:Props & {basel
   useEffect(()=>{
     if (sameReleaseOrRun || incomplete) onComparison?.(null);
   },[sameReleaseOrRun,incomplete,onComparison]);
-  return <section aria-label="发布版本回归对比" className={section}>
-    <h3 className="font-semibold">发布版本回归对比</h3>
+  return <Panel aria-label="发布版本回归对比" title="发布版本回归对比" className="space-y-3">
     {sameReleaseOrRun ?
       <p role="status">请选择不同发布版本的两次运行。</p> :
       incomplete ?
       <p role="status">评测运行尚未完成，请在基准与当前运行均完成后刷新查看服务端回归对比。</p> :
       <Load request={compare} validate={validate} onLoaded={onComparison}>
-        {data=><Comparison data={data}/>}
+        {data=><Comparison data={data} baseline={baseline} report={report}/>}
       </Load>}
-  </section>;
+  </Panel>;
 }
 
 export function EvaluationDiagnosticsPanel({report,baseline,onUnauthorized,onComparison}:Props) {
@@ -313,8 +322,9 @@ export function EvaluationDiagnosticsPanel({report,baseline,onUnauthorized,onCom
   return <>
     {baseline?.project_id===report.project_id &&
       <Regression report={report} baseline={baseline} onUnauthorized={onUnauthorized} onComparison={onComparison}/>}
-    <section aria-label="失败诊断" className={section}>
-      <button className={control} aria-expanded={open} onClick={()=>setOpen(!open)}>失败诊断</button>
+    <Panel aria-label="失败诊断" className="space-y-3">
+      <Button variant="ghost" aria-expanded={open} trailingIcon={<ChevronDown size={16} className={open?'rotate-180':''}/>}
+        onClick={()=>setOpen(!open)}>失败诊断</Button>
       {open && <>
         <p className="text-[var(--muted)]">评测诊断只读，不写入生产 Feedback 或演进队列。</p>
         {isIncomplete(report) ?
@@ -324,6 +334,6 @@ export function EvaluationDiagnosticsPanel({report,baseline,onUnauthorized,onCom
             return <Failures data={data} results={results}/>;
           }}</Load>}
       </>}
-    </section>
+    </Panel>
   </>;
 }

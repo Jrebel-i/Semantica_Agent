@@ -162,10 +162,12 @@ it('disables back navigation synchronously while hashing and aborts if plan expi
     nowSpy.mockReturnValue((scope.expires_at + 1) * 1000);
     return new Uint8Array(businessSqlSha.match(/../g)!.map(b => parseInt(b, 16))).buffer;
   });
+  const timers = vi.spyOn(window, 'setTimeout');
   fireEvent.click(confirm);
   expect(back).toBeDisabled();
   expect(await screen.findByText(/计划已过期/)).toBeVisible();
   expect(fetch).toHaveBeenCalledTimes(2);
+  expect(timers.mock.calls.filter(([, delay]) => (delay ?? 0) < 0)).toEqual([]);
   digest.mockRestore();
 });
 

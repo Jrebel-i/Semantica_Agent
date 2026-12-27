@@ -115,6 +115,8 @@ it('explains quarantined metrics and opens supplemental evidence using the origi
   expect(await screen.findByText(/降级.*重排超时/)).toBeVisible();
   const [first, second] = screen.getAllByRole('article');
   expect(within(first).getByText('净销售额')).toBeVisible();
+  expect(within(first).getByText('语义图谱')).toBeVisible();
+  expect(within(first).getByText('销售额 → 净销售额')).toBeVisible();
   expect(within(first).getByText(/得分 0[.]01639 ·/)).toBeVisible();
   expect(within(first).getByText(/已审业务定义.*待核验/)).toBeVisible();
   expect(within(first).getByText(/绑定字段已移除/)).toBeVisible();

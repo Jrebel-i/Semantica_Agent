@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DistillationProposalDetail, ProposalFileSnapshot } from '../lib/distillationApi';
 import { labelOf } from '../lib/reviewLabels';
-import { fileKey, filesConfirmed, requiresFileReview } from './LayeredCandidateReader';
+import { fileKey, filesConfirmed, isEvidenceOnly, missingReason, requiresFileReview } from '../lib/reviewFileChecks';
+import { Button } from './ui/Button';
 import { UnifiedDiffView } from './UnifiedDiffView';
 import { Notice } from './ui/Notice';
 import { StatusBadge } from './ui/StatusBadge';
@@ -75,9 +76,9 @@ function PreviewStatus({ preview, stale, onRetryPreview, submitting }: {
     return <Notice tone="warning">
       <div className="flex flex-wrap items-center gap-2">
         <span>校验结果与当前修订或交付方式不匹配，请重新校验后再批准</span>
-        <button type="button" className="wb-btn wb-btn-border" disabled={submitting} onClick={onRetryPreview}>
+        <Button disabled={submitting} onClick={onRetryPreview}>
           重新校验
-        </button>
+        </Button>
       </div>
     </Notice>;
   }
@@ -94,21 +95,14 @@ function PreviewStatus({ preview, stale, onRetryPreview, submitting }: {
       <div className="flex flex-wrap items-center gap-2">
         <span>{expired ? '校验预览已过期（超过有效期），请重新校验后再批准' : errorMessage || '校验失败'}</span>
         {!expired && requestId && <small>请求 ID · {requestId}</small>}
-        <button type="button" className="wb-btn wb-btn-border" disabled={submitting} onClick={onRetryPreview}>
+        <Button disabled={submitting} onClick={onRetryPreview}>
           {expired ? '重新校验' : '重试校验'}
-        </button>
+        </Button>
       </div>
     </Notice>;
   }
   if (status === 'ready') return <StatusBadge tone="green">✓ 基准与摘要校验通过</StatusBadge>;
   return <StatusBadge tone="neutral">{status === 'loading' ? '正在校验基准与摘要…' : '等待校验'}</StatusBadge>;
-}
-
-function missingReason(file: ProposalFileSnapshot, duplicatePath: boolean) {
-  if (duplicatePath) return '存在重复文件路径，无法核对确认，请返回修正修订。';
-  if (!file.content_sha256?.trim()) return '缺少内容指纹 (SHA-256)，暂不可核对确认。';
-  if (file.operation === 'delete') return file.diff_text?.trim() ? '' : '缺少删除差异正文，暂不可核对确认。';
-  return file.yaml_content?.trim() ? '' : '缺少完整候选正文，暂不可核对确认。';
 }
 
 function FileCheck({ file, checked, warning, disabled, onToggle }: {
@@ -125,9 +119,9 @@ function FileCheck({ file, checked, warning, disabled, onToggle }: {
       <StatusBadge tone="neutral">{labelOf(layers, file.layer, '层级未标明')}</StatusBadge>
       <StatusBadge tone={deleted ? 'danger' : 'green'}>{labelOf(operations, file.operation)}</StatusBadge>
       <h4 className="min-w-0 flex-auto font-mono text-sm font-semibold">{file.file_path}</h4>
-      {!deleted && <div className="flex rounded-lg bg-[var(--rail)] p-0.5">
+      {!deleted && <div className="wb-segment">
         {['完整正文', '变更差异'].map((label, i) => <button key={label} type="button" aria-pressed={diff === (i === 1)}
-          className="rounded-md px-2 py-1 aria-pressed:bg-[var(--sheet)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)] aria-pressed:shadow-sm"
+          className="wb-segment-btn"
           onClick={() => setDiff(i === 1)}>{label}</button>)}
       </div>}
     </header>
@@ -182,7 +176,7 @@ export function InlineFinalCheck({
   const panelRef = useRef<HTMLElement>(null);
   const confirm = useConfirmShortcut(panelRef);
   const locked = !!disabled || !!submitting;
-  const actualEvidenceOnly = Boolean(detail.evidence_only || detail.impact_summary?.evidence_only) || detail.commit_status === 'evidence_only';
+  const actualEvidenceOnly = isEvidenceOnly(detail);
   const evidenceMismatch = evidenceOnly !== undefined && evidenceOnly !== actualEvidenceOnly;
 
   const effectiveAllowedModes = allowedModes
@@ -226,7 +220,13 @@ export function InlineFinalCheck({
     {evidenceMismatch && <Notice tone="danger">修订类型与仅证据标记不一致，已禁止跳过文件核对，请刷新修订后再批准。</Notice>}
     {!showFileReview ? <Notice>本次为仅证据修订，不会改写 Git 文件内容，批准后直接触发构建发布</Notice> : <>
       <div className="space-y-1 text-xs text-[var(--sub)]">
-        <p aria-live="polite">已核对 {count} / {rows.length} 个文件</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p aria-live="polite">已核对 {count} / {rows.length} 个文件</p>
+          {rows.length > 1 && <Button size="sm" disabled={locked || !rows.some(row => !row.checked && !row.warning)}
+            onClick={() => panelRef.current?.querySelector<HTMLInputElement>('input[type="checkbox"]:enabled:not(:checked)')?.focus()}>
+            定位下一未核对
+          </Button>}
+        </div>
         <progress className="block h-1.5 w-full accent-[var(--accent)]" aria-label="文件核对进度" value={count} max={rows.length || 1} />
       </div>
       {!rows.length && <Notice tone="warning">当前修订暂无可核对文件。</Notice>}
@@ -237,20 +237,20 @@ export function InlineFinalCheck({
     </>}
     {!modeAllowed && <Notice tone="warning">{actualEvidenceOnly ? '仅证据修订只支持「批准并发布」，请核对构建权限。' : '当前交付方式不可用，请核对权限。'}</Notice>}
     <footer className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-3">
-      <button type="button" className="wb-btn wb-btn-border" disabled={submitting} onClick={onCancel}>返回继续修改</button>
-      {allowBatch && onAddToBatch && <button type="button" className="wb-btn text-[var(--sub)]"
-        disabled={!canBatch} onClick={onAddToBatch}>加入批量审校</button>}
+      <Button disabled={submitting} onClick={onCancel}>返回继续修改</Button>
+      {allowBatch && onAddToBatch && <Button variant="ghost" className="text-[var(--sub)]"
+        disabled={!canBatch} onClick={onAddToBatch}>加入批量审校</Button>}
       <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
         {effectiveAllowedModes && (effectiveAllowedModes.length > 1 || (!modeAllowed && effectiveAllowedModes.length === 1)) && <label className="text-xs text-[var(--sub)]">切换交付方式
-          <select className="wb-btn" value={modeAllowed ? selectedMode : ''} disabled={locked || !onChangeMode}
+          <select className="wb-field mt-1 min-h-9" value={modeAllowed ? selectedMode : ''} disabled={locked || !onChangeMode}
             onChange={event => { if (event.target.value) onChangeMode?.(event.target.value as DeliveryModeOption); }}>
             {!modeAllowed && <option value="">请选择可用方式</option>}
             {effectiveAllowedModes.map(({ mode, label }) => <option key={mode} value={mode}>{label}</option>)}
           </select>
         </label>}
-        <button type="button" className="wb-btn wb-btn-primary" ref={confirm} data-review-confirm
+        <Button variant="primary" ref={confirm} data-review-confirm
           data-testid="btn-inline-confirm-approve" aria-keyshortcuts="Control+Enter" disabled={!canConfirm}
-          onClick={onConfirm}>确认{selectedLabel ?? '批准'}</button>
+          onClick={onConfirm}>确认{selectedLabel ?? '批准'}</Button>
       </div>
     </footer>
   </section>;

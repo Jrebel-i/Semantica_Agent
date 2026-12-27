@@ -1,4 +1,9 @@
+import { EmptyState } from './ui/EmptyState';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { Button } from './ui/Button';
 import { useEffect, useId, useState } from 'react';
+import { isEvidenceOnly as evidenceOnlyRevision } from '../lib/reviewFileChecks';
 import { labelOf } from '../lib/reviewLabels';
 import { BusinessValue } from './EvidenceExcerptCard';
 import { SemanticChangeCard } from './SemanticChangeCard';
@@ -78,7 +83,8 @@ function scrollToFile(id: string) {
 
 export function ProposalChangesView(view: ProposalChangesViewProps) {
   const { files, detail, focusFileIndex } = view;
-  const isEvidenceOnly = Boolean(view.evidenceOnly || detail.impact_summary?.evidence_only || detail.commit_status === 'evidence_only');
+  const isEvidenceOnly = view.evidenceOnly || evidenceOnlyRevision(detail);
+  const riskVersion = detail.semantic_diff_facts?.risk_policy_version;
   const prefix = useId();
   const pathCounts = new Map<string, number>();
   for (const f of files) pathCounts.set(f.file_path, (pathCounts.get(f.file_path) ?? 0) + 1);
@@ -103,8 +109,12 @@ export function ProposalChangesView(view: ProposalChangesViewProps) {
   }, [focusId, detail.proposal_id, detail.current_revision]);
 
   return <div className="min-w-0 space-y-4 text-sm text-[var(--ink)] [overflow-wrap:anywhere]">
-    {isEvidenceOnly && <p className="wb-note bg-[var(--tint)]">仅证据修订 · 文件正文无变更</p>}
-    {!files.length ? <p className="wb-empty">当前修订未包含文件变更</p> : <>
+    {isEvidenceOnly && <Notice>仅证据修订 · 文件正文无变更</Notice>}
+    {detail.semantic_diff_status === 'empty' && <Notice>未发现业务语义变化</Notice>}
+    {(typeof riskVersion === 'number' || (typeof riskVersion === 'string' && riskVersion.trim() !== '')) && (
+      <StatusBadge tone="neutral">风险策略 {riskVersion}</StatusBadge>
+    )}
+    {!files.length ? <EmptyState title="当前修订未包含文件变更" /> : <>
       <nav aria-label="本次变更文件" className="space-y-2">
         <h3 className="font-semibold">本次变更文件 <span className="text-[var(--sub)]">共 {files.length} 个文件</span></h3>
         <div className="flex flex-wrap gap-2">
@@ -117,12 +127,12 @@ export function ProposalChangesView(view: ProposalChangesViewProps) {
           </button>)}
         </div>
       </nav>
-      {!isEvidenceOnly && detail.semantic_diff_status === 'unavailable' && <p role="alert" className="wb-note wb-note-amber">业务差异暂不可用，请核对源码差异或完整正文</p>}
-      {entries.map(({ file, index, duplicatePath, id, overlay }) => <section id={id} aria-label={file.file_path}
+      {!isEvidenceOnly && detail.semantic_diff_status === 'unavailable' && <Notice role="alert" tone="warning">业务差异暂不可用，请核对源码差异或完整正文</Notice>}
+      {entries.map(({ file, index, duplicatePath, id, overlay }) => <Panel id={id} aria-label={file.file_path}
         key={`${detail.project_id}:${detail.proposal_id}:${detail.current_revision}:${index}:${file.file_path}`}
-        className="wb-card min-w-0 scroll-mt-4 space-y-3 p-3 sm:p-4">
+        className="scroll-mt-4 space-y-4 focus-within:border-[var(--control-border)]">
         <FileCard view={view} file={file} overlay={overlay} duplicatePath={duplicatePath} isEvidenceOnly={isEvidenceOnly} />
-      </section>)}
+      </Panel>)}
     </>}
   </div>;
 }
@@ -150,8 +160,7 @@ function FileCard(props: FileProps) {
     {mode === '业务差异' ? diffs.map((diff, index) => {
       const fact = records(detail.semantic_diff_facts?.items).find(item => item.file_path === file.file_path && item.ref === diff.ref);
       return <div key={index} className="space-y-3">
-        {/* Keep the shared risk, topic and audit presentation. Each field has its own inline controls below. */}
-        <SemanticChangeCard diff={{ ...diff, field_diffs: [] }} fact={fact} />
+        <SemanticChangeCard diff={diff} fact={fact} />
         {records(diff.field_diffs).map((row, i) => <FieldChange key={i} {...props} diff={diff} row={row} />)}
       </div>;
     }) : <SourceView {...props} mode={mode} />}
@@ -162,7 +171,7 @@ function FileCard(props: FileProps) {
 }
 
 type Row = Record<string, unknown>;
-const inputClass = 'w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-3 focus:border-[var(--accent)]';
+const inputClass = 'wb-field resize-y py-3 leading-relaxed';
 
 function FieldChange({ view, file, overlay, duplicatePath, isEvidenceOnly, diff, row }: FileProps & { diff: Row; row: Row }) {
   const { activeFieldEdit: active, busy, onStartFieldEdit, onUndoFieldEdit } = view;
@@ -183,13 +192,13 @@ function FieldChange({ view, file, overlay, duplicatePath, isEvidenceOnly, diff,
   return <section className="space-y-2 border-t border-[var(--line)] pt-3">
     <div className="flex flex-wrap items-center gap-2">
       <h5 className="mr-auto font-semibold">{label}</h5>
-      {modified && writable && !edit && <button type="button" className="wb-btn wb-btn-border" disabled={busy || !onUndoFieldEdit}
-        onClick={() => onUndoFieldEdit?.(path, ref, field)}>撤销字段修改</button>}
-      {!edit && <button type="button" className="wb-btn wb-btn-border" aria-label={`编辑 ${label}`}
+      {modified && writable && !edit && <Button disabled={busy || !onUndoFieldEdit}
+        onClick={() => onUndoFieldEdit?.(path, ref, field)}>撤销字段修改</Button>}
+      {!edit && <Button aria-label={`编辑 ${label}`}
         disabled={busy || !writable || !anchored || !onStartFieldEdit}
-        onClick={() => onStartFieldEdit?.({ filePath: path, ref, fieldKey: field, label, sha, beforeValue: row.before, savedAfterValue: row.after })}>编辑</button>}
+        onClick={() => onStartFieldEdit?.({ filePath: path, ref, fieldKey: field, label, sha, beforeValue: row.before, savedAfterValue: row.after })}>编辑</Button>}
     </div>
-    <div className="grid min-w-0 gap-2 min-[721px]:grid-cols-2">
+    <div className="grid min-w-0 gap-3 min-[1024px]:grid-cols-2">
       <div className="min-w-0 space-y-2 rounded-lg bg-[var(--diff-del-bg)] p-3 text-[var(--diff-del-fg)]">
         <p className="text-xs font-semibold">变更前</p>
         <BusinessValue field={field} value={valid ? edit.beforeValue : row.before} />
@@ -218,10 +227,10 @@ function FieldEditor({ view, edit, valid }: { view: ProposalChangesViewProps; ed
       {edit.isStructuredJson && <p className="text-xs text-[var(--sub)]">请用合法 JSON 格式编辑</p>}
     </> : <p role="alert" className="wb-note wb-note-amber">摘要不匹配或字段无法唯一定位，请切换源码视图核对</p>}
     <div className="flex flex-wrap justify-end gap-2">
-      {valid && <button type="button" className="wb-btn mr-auto" disabled={busy || !onChangeFieldEditText}
-        onClick={() => onChangeFieldEditText?.(typeof saved === 'string' ? saved : JSON.stringify(saved, null, 2) ?? '')}>恢复原稿</button>}
-      <button type="button" className="wb-btn wb-btn-border" disabled={busy || !onCancelFieldEdit} onClick={onCancelFieldEdit}>取消</button>
-      {valid && <button type="button" className="wb-btn wb-btn-primary" disabled={busy || invalidJson || !onApplyFieldEdit} onClick={onApplyFieldEdit}>应用到草稿</button>}
+      {valid && <Button variant="ghost" className="mr-auto" disabled={busy || !onChangeFieldEditText}
+        onClick={() => onChangeFieldEditText?.(typeof saved === 'string' ? saved : JSON.stringify(saved, null, 2) ?? '')}>恢复原稿</Button>}
+      <Button disabled={busy || !onCancelFieldEdit} onClick={onCancelFieldEdit}>取消</Button>
+      {valid && <Button variant="primary" disabled={busy || invalidJson || !onApplyFieldEdit} onClick={onApplyFieldEdit}>应用到草稿</Button>}
     </div>
   </div>;
 }
@@ -239,10 +248,10 @@ function SourceView({ view, file, overlay, duplicatePath, isEvidenceOnly, mode }
     : undefined;
   return <>
     {writable && <div className="flex flex-wrap gap-2">
-      <button type="button" className="wb-btn wb-btn-border" disabled={busy || !onChangeFileSource} aria-expanded={showEditor}
-        onClick={() => setEditing(!editing)}>{editing ? '收起源码编辑' : '直接编辑源码'}</button>
-      {(editing || overlay?.dirty) && <button type="button" className="wb-btn wb-btn-border" disabled={busy || !overlay?.dirty || !onUndoFileEdit}
-        onClick={() => onUndoFileEdit?.(file.file_path)}>撤销此文件修改</button>}
+      <Button disabled={busy || !onChangeFileSource} aria-expanded={showEditor}
+        onClick={() => setEditing(!editing)}>{editing ? '收起源码编辑' : '直接编辑源码'}</Button>
+      {(editing || overlay?.dirty) && <Button disabled={busy || !overlay?.dirty || !onUndoFileEdit}
+        onClick={() => onUndoFileEdit?.(file.file_path)}>撤销此文件修改</Button>}
     </div>}
     {showEditor && <textarea autoFocus rows={12} spellCheck={false} data-testid="textarea-distill-yaml" aria-label={`源码 ${file.file_path}`}
       className={`${inputClass} font-mono text-[13px]`} disabled={busy || !onChangeFileSource} value={content}

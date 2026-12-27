@@ -1,6 +1,5 @@
-import { waitingLabels } from '../components/DeliveryV2Badge';
 import type { DistillationProposalDetail } from './distillationApi';
-import { COMMIT_STATUS_LABELS, formatShortTime, labelOf, SOURCE_CHANNEL_LABELS } from './reviewLabels';
+import { COMMIT_STATUS_LABELS, formatShortTime, labelOf, SOURCE_CHANNEL_LABELS, waitingLabels } from './reviewLabels';
 
 export type ProposalProjectionExtras = {
   source_kinds?: string[];
@@ -85,7 +84,7 @@ export function resolvePrimaryStatus(p: Proposal, options: {
     const invalid = reason === 'grain_proof_invalid' || reason === 'join_report_invalid';
     return {
       label: '已生效', tone: 'green', step: 'effective', hint: delivery.current_release || undefined,
-      eligibilityNotice: invalid ? `${hint}，暂不可取数。` : delivery.eligibility === 'blocked' ? '取数资格受限，暂不可取数。' : undefined,
+      eligibilityNotice: delivery.eligibility === 'blocked' || invalid ? '取数资格受限，暂不可取数。' : undefined,
     };
   }
   if (reason === 'release_rolled_back') return { label: '已回滚', tone: 'danger', step: 'failed', hint };

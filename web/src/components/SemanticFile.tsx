@@ -1,3 +1,7 @@
+import { PageHeader } from './ui/PageHeader';
+import { Toolbar } from './ui/Toolbar';
+import { Notice } from './ui/Notice';
+import { Button } from './ui/Button';
 import { ArrowRight, ChevronRight, Download, Pencil } from 'lucide-react';
 import { StatusBadge } from './ui/StatusBadge';
 import { useState } from 'react';
@@ -6,13 +10,11 @@ import { TopicPreview } from './KnowledgeTopics';
 import { mappingStatuses } from './MappingLedgerPanel';
 import { downloadText } from './OssieContractPanel';
 import { ScenarioReverse } from './ScenarioPanel';
-import { object, records, sections } from './semanticBrowser';
+import { fileFolder, labels, object, records, sections } from './semanticBrowser';
 
-export const action =
-  'rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold disabled:opacity-50';
 const link = 'text-left font-medium text-[var(--accent)] hover:underline';
 const code =
-  'max-h-[60vh] overflow-auto rounded-[10px] border border-[var(--line)] bg-[var(--rail)] px-4 py-3.5 font-mono text-[12.5px] leading-[1.7] text-[var(--ink)]';
+  'max-h-[60vh] overflow-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] px-4 py-3.5 font-mono text-[13px] leading-[1.7] text-[var(--ink)]';
 export const filename = (path: string) => path.split('/').at(-1);
 type Doc=Record<string,unknown>;
 function mappingFields(doc:Doc, binding:Doc, ontologies:Doc[]) {
@@ -142,13 +144,13 @@ function EntityLinks({
     <section data-testid="asset-dependencies" className="space-y-4 text-sm">
       {e.description && (
         <div className="space-y-1">
-          <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">业务定义</h5>
-          <p className="text-[14.5px] leading-[1.85] text-[var(--ink)]">{e.description}</p>
+          <h5 className="text-[13px] font-semibold text-[var(--muted)]">业务定义</h5>
+          <p className="text-[15px] leading-[1.85] text-[var(--ink)]">{e.description}</p>
         </div>
       )}
 
       {(e.tree_commit_sha || e.definition_sha256) && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[9px] bg-[var(--tint2)] px-3.5 py-2 font-mono text-[11.5px] text-[var(--muted)]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-[var(--tint2)] px-3.5 py-2 font-mono text-[12px] text-[var(--muted)]">
           {e.tree_commit_sha && (
             <span>
               目录提交 · {e.tree_commit_sha}
@@ -160,13 +162,13 @@ function EntityLinks({
       )}
 
       {warehouse && e.entity_kind !== 'knowledge' && !e.sql_eligible && (
-        <div className="rounded-[9px] bg-[var(--warm)] px-3.5 py-2.5 text-[13px] text-[var(--warning)]">
+        <div className="rounded-lg bg-[var(--warm)] px-3.5 py-2.5 text-[13px] text-[var(--warning)]">
           {mappingStatuses[e.binding_status]} · 不可用于自动生成 SQL
         </div>
       )}
 
       {!!e.physical_issues?.length && (
-        <div className="space-y-1 rounded-[9px] bg-[var(--warm)] px-3.5 py-2.5 text-[12.5px] text-[var(--warning)]">
+        <div className="space-y-1 rounded-lg bg-[var(--warm)] px-3.5 py-2.5 text-[13px] text-[var(--warning)]">
           {e.physical_issues.map((issue) => (
             <p key={issue}>{issue}</p>
           ))}
@@ -174,15 +176,15 @@ function EntityLinks({
       )}
 
       {e.entity_kind === 'pending_metric' && (
-        <div className="rounded-[9px] bg-[var(--warm)] px-3.5 py-2.5 text-[13px] text-[var(--warning)]">
+        <div className="rounded-lg bg-[var(--warm)] px-3.5 py-2.5 text-[13px] text-[var(--warning)]">
           待绑定，不能取数 · {String(payload.pending_reason)} · 业务公式 {String(payload.business_formula)}
         </div>
       )}
 
       {e.entity_kind === 'metric' && (
         <div className="space-y-1.5">
-          <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">计算口径</h5>
-          <pre data-testid="detail-metric-sql" className={code}>
+          <h5 className="text-[13px] font-semibold text-[var(--muted)]">计算口径</h5>
+          <pre tabIndex={0} data-testid="detail-metric-sql" className={code}>
             {String(object(payload.expression).sql ?? '')}
           </pre>
         </div>
@@ -190,13 +192,13 @@ function EntityLinks({
 
       {warehouse && !!e.bindings?.length && (
         <div className="space-y-1.5">
-          <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">物理字段绑定</h5>
-          <div className="divide-y divide-[var(--line)] rounded-[10px] border border-[var(--line)] bg-[var(--sheet)]">
+          <h5 className="text-[13px] font-semibold text-[var(--muted)]">物理字段绑定</h5>
+          <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
             {e.bindings.map((b) => (
               <button
                 key={b.binding_ref}
                 type="button"
-                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left font-mono text-[12.5px] text-[var(--accent)] hover:bg-[var(--tint2)]"
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left font-mono text-[13px] text-[var(--accent)] hover:bg-[var(--tint2)]"
                 onClick={() => follow(b.binding_ref)}
               >
                 <span>
@@ -221,17 +223,18 @@ function EntityLinks({
 
       {!!e.dependency_links?.length && (
         <div className="space-y-1.5">
-          <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">依赖指标</h5>
+          <h5 className="text-[13px] font-semibold text-[var(--muted)]">依赖指标</h5>
           <div className="flex flex-wrap gap-2">
             {e.dependency_links.map((d) => (
-              <button
+              <Button
                 key={d.entity_ref}
                 type="button"
-                className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent)] hover:bg-[var(--tint2)]"
+                size="sm"
+                className="max-w-full whitespace-normal text-left"
                 onClick={() => open(d.entity_ref)}
               >
                 {d.display_name} · {d.entity_ref}
-              </button>
+              </Button>
             ))}
           </div>
         </div>
@@ -239,17 +242,18 @@ function EntityLinks({
 
       {!!e.sources?.length && (
         <div className="space-y-1.5">
-          <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">来源</h5>
+          <h5 className="text-[13px] font-semibold text-[var(--muted)]">来源</h5>
           <div className="flex flex-wrap gap-2">
             {e.sources.map((ref) => (
-              <button
+              <Button
                 key={ref}
                 type="button"
-                className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 font-mono text-[12px] text-[var(--accent)] hover:bg-[var(--tint2)]"
+                size="sm"
+                className="max-w-full whitespace-normal text-left"
                 onClick={() => follow(ref)}
               >
                 {ref} →
-              </button>
+              </Button>
             ))}
           </div>
         </div>
@@ -257,17 +261,18 @@ function EntityLinks({
 
       {!!e.reverse_references?.length && (
         <div className="space-y-1.5">
-          <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">反向依赖</h5>
+          <h5 className="text-[13px] font-semibold text-[var(--muted)]">反向依赖</h5>
           <div className="flex flex-wrap gap-2">
             {e.reverse_references.map((d) => (
-              <button
+              <Button
                 key={d.entity_ref}
                 type="button"
-                className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--accent)] hover:bg-[var(--tint2)]"
+                size="sm"
+                className="max-w-full whitespace-normal text-left"
                 onClick={() => follow(d.entity_ref)}
               >
                 {d.display_name} →
-              </button>
+              </Button>
             ))}
           </div>
         </div>
@@ -286,6 +291,7 @@ export function SemanticFile(props: Props) {
   const { file, entry, entity, edit, open, archived, modelReference, editScenario } = props;
   const [source, setSource] = useState(false);
   const doc = file.structured_doc;
+  const folder = fileFolder(file.file_path);
   const markdown = file.file_path.endsWith('.md');
   const valid = file.validation?.valid && !!doc;
   const groups = valid ? sections(doc) : [];
@@ -297,93 +303,97 @@ export function SemanticFile(props: Props) {
 
   return (
     <article className="min-w-0 space-y-4 text-sm leading-relaxed [overflow-wrap:anywhere]">
-      {/* Clean File Header aligned with S18 prototype */}
-      <header className="space-y-2 border-b border-[var(--line)] pb-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">{title(file)}</h3>
-          <div className="wb-segment text-[13px]">
-            {valid && (
-              <button
-                type="button"
-                className="wb-segment-btn aria-pressed:font-semibold"
-                aria-pressed={!source}
-                onClick={() => setSource(false)}
-              >
-                {entry ? '条目摘录' : markdown ? '阅读专题' : '结构视图'}
-              </button>
-            )}
-            <button
-              type="button"
-              className="wb-segment-btn aria-pressed:font-semibold"
-              aria-pressed={source || !valid}
-              onClick={() => setSource(true)}
-            >
-              完整文件源码
-            </button>
-          </div>
+      <header className="space-y-3 border-b border-[var(--line)] pb-4">
+        <PageHeader as="h2" title={title(file)}
+          eyebrow={folder && labels[folder]}
+          badge={<StatusBadge dot tone={valid ? 'green' : file.validation?.valid === false ? 'danger' : 'amber'}>
+            {valid ? '校验通过' : file.validation?.valid === false ? '校验失败' : '校验状态未知'}
+          </StatusBadge>}
+          subtitle={<code className="break-all">{file.file_path}</code>}
+        />
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--sub)]">
+          {!markdown && typeof doc?.version === 'string' && <span>Ossie {doc.version}</span>}
+          <details className="group text-[12px] text-[var(--muted)]">
+            <summary className="inline-flex cursor-pointer list-none items-center gap-1 font-mono hover:text-[var(--sub)] [&::-webkit-details-marker]:hidden">
+              <span>
+                当前文件提交 · {shortCommit} · 模板 v{file.template_version}
+              </span>
+              <ChevronRight size={12.5} className="transition-transform group-open:rotate-90" />
+            </summary>
+            <p className="mt-1.5 break-all rounded-lg bg-[var(--tint2)] px-3 py-2 font-mono text-[12px] text-[var(--sub)]">
+              {file.commit_sha.length > 12 && <>commit_sha · {file.commit_sha} · </>}
+              template_version {file.template_version} · SHA-256 · {file.content_sha256}
+            </p>
+          </details>
         </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <code className="text-[12.5px] text-[var(--muted)]">{file.file_path}</code>
+        <Toolbar actions={
           <div className="flex flex-wrap items-center gap-1.5">
             {valid && !mismatch && entity?.entity_kind === 'scenario' && entry.startsWith('scenario:') && (
-              <button
+              <Button
                 type="button"
-                className="wb-btn !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+                variant="ghost" size="sm"
                 disabled={archived}
                 onClick={editScenario}
               >
                 编辑场景
-              </button>
+              </Button>
             )}
-            <button
+            <Button
               type="button"
-              className="wb-btn !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+              variant="ghost" size="sm"
               onClick={() => downloadText(file.file_path, file.yaml_content)}
             >
               <Download size={13.5} />
               <span>下载当前文件源码</span>
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="wb-btn wb-btn-border !min-h-[30px] !px-2.5 !py-1 !text-[12px]"
+              size="sm"
               data-testid="btn-edit-selected-entity"
               disabled={archived || !!mismatch}
               onClick={edit}
             >
               <Pencil size={13} />
               <span>编辑完整文件草稿</span>
-            </button>
+            </Button>
           </div>
-        </div>
-
-        <details className="group text-[11.5px] text-[var(--muted)]">
-          <summary className="inline-flex cursor-pointer list-none items-center gap-1 font-mono hover:text-[var(--sub)] [&::-webkit-details-marker]:hidden">
-            <span>
-              当前文件提交 · {shortCommit} · v{file.template_version}
-            </span>
-            <ChevronRight size={12.5} className="transition-transform group-open:rotate-90" />
-          </summary>
-          <p className="mt-1.5 break-all rounded-[8px] bg-[var(--tint2)] px-3 py-2 font-mono text-[11px] text-[var(--sub)]">
-            {file.commit_sha.length > 12 && <>commit_sha · {file.commit_sha} · </>}
-            template_version {file.template_version} · SHA-256 · {file.content_sha256}
-          </p>
-        </details>
+        }>
+          <div role="group" aria-label="文件视图" className="wb-segment max-w-full flex-wrap text-[13px]">
+            {valid && (
+              <Button
+                type="button"
+                variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
+                aria-pressed={!source}
+                onClick={() => setSource(false)}
+              >
+                {entry ? '条目摘录' : markdown ? '阅读专题' : '结构视图'}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
+              aria-pressed={source || !valid}
+              onClick={() => setSource(true)}
+            >
+              完整文件源码
+            </Button>
+          </div>
+        </Toolbar>
       </header>
 
       {valid && !!doc.description && !entry && (
-        <p className="text-[14.5px] leading-[1.85] text-[var(--sub)]">{String(doc.description)}</p>
+        <p className="text-[15px] leading-[1.85] text-[var(--sub)]">{String(doc.description)}</p>
       )}
 
       {!valid && (
-        <div role="alert" className="rounded-[10px] bg-[var(--rose)] p-3.5 text-[13px] text-[var(--danger)]">
-          <p className="font-medium">校验失败，已保留完整原文。</p>
+        <Notice tone="danger">
+          <p className="font-medium">{file.validation?.valid === false ? '校验失败' : '无法读取结构'}，已保留完整原文。</p>
           {file.validation?.issues?.map((issue, i) => (
             <p key={i} className="mt-1 text-[12px]">
               <code>{issue.path}</code> · {issue.message}
             </p>
           ))}
-        </div>
+        </Notice>
       )}
 
       {source || !valid ? (
@@ -393,7 +403,7 @@ export function SemanticFile(props: Props) {
       ) : entry ? (
         <>
           {mismatch ? (
-            <p role="alert" className="rounded-[10px] bg-[var(--rose)] p-3.5 text-[13px] text-[var(--danger)]">
+            <p role="alert" className="rounded-xl bg-[var(--rose)] p-3.5 text-[13px] text-[var(--danger)]">
               条目与文件版本不同，请返回并重新选择。
             </p>
           ) : (
@@ -405,26 +415,26 @@ export function SemanticFile(props: Props) {
                   </h4>
                   {selected?.owner && <StatusBadge tone="neutral">{selected.owner}</StatusBadge>}
                 </div>
-                <code className="block text-[12.5px] text-[var(--muted)]">{entry}</code>
+                <code className="block text-[13px] text-[var(--muted)]">{entry}</code>
               </div>
 
               {entity && <EntityLinks {...props} entity={entity} />}
 
               {!!relationships.length && (
                 <div className="space-y-2">
-                  <h5 className="text-[12.5px] font-semibold text-[var(--muted)]">概念关系</h5>
+                  <h5 className="text-[13px] font-semibold text-[var(--muted)]">概念关系</h5>
                   {relationships.map((rel) => (
                     <div
                       key={String(rel.name)}
-                      className="space-y-2 rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] px-4 py-3"
+                      className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] px-4 py-3"
                     >
                       <div className="flex flex-wrap items-center gap-2">
-                        <strong className="text-[13.5px] text-[var(--ink)]">{String(rel.name)}</strong>
+                        <strong className="text-[14px] text-[var(--ink)]">{String(rel.name)}</strong>
                         <ArrowRight size={15} className="text-[var(--muted)]" />
                         {records(rel.roles).map((role, i) => (
                           <span
                             key={i}
-                            className="rounded-md border border-[var(--line)] bg-[var(--tint2)] px-2 py-0.5 text-[12.5px]"
+                            className="rounded-md border border-[var(--line)] bg-[var(--tint2)] px-2 py-0.5 text-[13px]"
                           >
                             {String(role.concept)}
                             {role.name ? ` · ${role.name}` : ''}
@@ -445,14 +455,14 @@ export function SemanticFile(props: Props) {
               )}
 
               <details
-                className="group rounded-[10px] border border-[var(--line)] bg-[var(--sheet)]"
+                className="group rounded-xl border border-[var(--line)] bg-[var(--sheet)]"
                 open={!relationships.length && !!entity?.yaml_content}
               >
-                <summary className="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--accent)] [&::-webkit-details-marker]:hidden">
+                <summary className="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 text-[13px] font-medium text-[var(--accent)] [&::-webkit-details-marker]:hidden">
                   <span>查看条目原文</span>
                   <ChevronRight size={14} className="transition-transform group-open:rotate-90" />
                 </summary>
-                <pre className="max-h-[50vh] overflow-auto border-t border-[var(--line)] bg-[var(--rail)] px-4 py-3 font-mono text-[12px] leading-[1.65] text-[var(--ink)]">
+                <pre tabIndex={0} className="max-h-[50vh] overflow-auto border-t border-[var(--line)] bg-[var(--rail)] px-4 py-3 font-mono text-[12px] leading-[1.65] text-[var(--ink)]">
                   {entity?.yaml_content ?? (selected ? JSON.stringify(selected.value, null, 2) : '未找到条目')}
                 </pre>
               </details>
@@ -473,7 +483,7 @@ export function SemanticFile(props: Props) {
           {(['ontology_ref', 'semantic_model_ref'] as const).some(
             (key) => typeof object(doc[key]).name === 'string',
           ) && (
-            <div className="flex flex-wrap items-center gap-3 rounded-[9px] bg-[var(--tint2)] px-3.5 py-2 text-[12.5px]">
+            <div className="flex flex-wrap items-center gap-3 rounded-lg bg-[var(--tint2)] px-3.5 py-2 text-[13px]">
               {(['ontology_ref', 'semantic_model_ref'] as const).map((key) => {
                 const name = object(doc[key]).name;
                 return (
@@ -526,7 +536,7 @@ export function SemanticFile(props: Props) {
                         key={key}
                         data-location={key}
                         onClick={() => open(key)}
-                        className="docEntry rounded-[8px] transition-colors"
+                        className="docEntry rounded-lg transition-colors"
                       >
                         <span className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex flex-wrap items-baseline gap-1.5">
@@ -536,7 +546,7 @@ export function SemanticFile(props: Props) {
                             )}
                           </div>
                           {ref && (
-                            <code className="block text-[11.5px] text-[var(--muted)]">{ref}</code>
+                            <code className="block text-[12px] text-[var(--muted)]">{ref}</code>
                           )}
                           {hint && (
                             <span className="block text-[13px] leading-relaxed text-[var(--sub)]">

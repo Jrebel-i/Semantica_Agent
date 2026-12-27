@@ -183,6 +183,8 @@ it('on mobile reads one selected file, restores filtered page, focus and scroll 
   expect(requests.map((u) => u.searchParams.get('path'))).toEqual([null, null]);
   await user.click(await screen.findByText('air.ontology.yaml'));
   expect(await screen.findByText('概念定义', { exact: false })).toBeVisible();
+  expect(screen.getByText('校验通过')).toBeVisible();
+  expect(screen.getByRole('group', { name: '文件视图' })).toBeVisible();
   expect(screen.getByText(/file-c1/)).toBeVisible();
   expect(screen.getByText(/tree-c2/)).toBeVisible();
   await user.click(screen.getByText('完整文件源码'));
@@ -728,6 +730,8 @@ it('previews native YAML and form through the same batch API, then submits only 
   fireEvent.change(input, { target: { value: 'SUM(missing)' } });
   await user.click(screen.getByRole('button', { name: '预览校验' }));
   expect(await screen.findByText(/缺少字段/)).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: /定位.*datasets\[0\].metrics\[0\].expression.sql/ }));
+  expect(input).toHaveFocus();
   expect((input as HTMLInputElement).value).toBe('SUM(missing)');
   expect((screen.getByText('保存草稿并送审') as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(input, { target: { value: 'SUM(pay_amount)' } });
@@ -1120,4 +1124,45 @@ it('keeps directory list as return destination after desktop implicit selection 
   expect(backBtn).toHaveTextContent('返回文件列表');
   await user.click(backBtn);
   expect(await screen.findByText('选择文件查看内容')).toBeVisible();
+});
+
+it('shows field locator button when validating an existing file returns empty base_commits with schema issues', async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/validate-batch')) {
+      return ok({
+        valid: false,
+        manifest_version: 'v1',
+        manifest_sha256: '',
+        base_commits: {},
+        issues: [
+          {
+            file_path: air.path,
+            path: 'concepts[0].display_name',
+            message: '概念名称不能为空',
+          },
+        ],
+      });
+    }
+    return ok({
+      current_head: 'c1',
+      folders: [],
+      drafts: [],
+      items: {
+        items: [{ file_path: air.path, content_sha256: airFile.content_sha256, commit_sha: 'c1' }],
+        total: 1,
+        total_pages: 1,
+      },
+      selected_file: airFile,
+    });
+  });
+  render(panel());
+  expect(await screen.findByText(air.path)).toBeVisible();
+  await user.click(screen.getByTestId('btn-edit-selected-entity'));
+  await user.click(screen.getByRole('button', { name: '预览校验' }));
+  expect((await screen.findAllByText(/概念名称不能为空/)).length).toBeGreaterThan(0);
+  const locateBtn = screen.getByRole('button', { name: new RegExp(`定位 ${air.path}.*concepts\\[0\\]\\.display_name`) });
+  expect(locateBtn).toBeVisible();
+  await user.click(locateBtn);
+  expect(screen.getByRole('button', { name: '保存草稿并送审' })).toBeDisabled();
 });

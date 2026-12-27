@@ -1,8 +1,10 @@
+import { IconButton } from './ui/IconButton';
+import { Button } from './ui/Button';
 import type {components} from '../api/schema.generated';
-import {createContext,useCallback,useContext,useEffect,useState,type ReactNode} from 'react';
+import {createContext,useCallback,useContext,useState,type ReactNode} from 'react';
 import type {ApiRequestOptions} from '../lib/apiClient';
 import type {DistillationProposalDetail as Detail} from '../lib/distillationApi';
-import {detectBlockingGate,type ConflictRecord,type PendingItemRecord} from './DistillationReviewTabs';
+import {detectBlockingGate,type ConflictRecord,type PendingItemRecord} from '../lib/reviewGates';
 import type {Binding} from './KnowledgeTopics';
 import { X } from 'lucide-react';
 import { ReviewAuditDetails } from './ReviewAuditDetails';
@@ -14,7 +16,7 @@ import type {ReviewDraftState} from '../lib/reviewDraft';
 import type {BatchChange} from '../lib/semanticsApi';
 import type {ReviewQueueTab} from './ReviewProposalQueue';
 import type { QueueFilter } from './EvolutionInboxQueue';
-import { filesConfirmed, requiresFileReview } from './LayeredCandidateReader';
+import { filesConfirmed, isEvidenceOnly } from '../lib/reviewFileChecks';
 import { useUnsavedChanges } from './UnsavedChanges';
 import type { CaseAction, ResolutionOp } from '../lib/distillationApi';
 
@@ -31,7 +33,7 @@ export function disclosureReady(detail:Detail, disclosed?:boolean){
 
 export function missingApprovalPermission(detail:Detail, hasAssets:boolean){
   if(hasAssets) return '';
-  if(detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only')
+  if (isEvidenceOnly(detail))
     return '批准仅证据修订需要知识资产权限（knowledge:assets）。';
   if(detail.alignment_generated) return '批准自动对齐提案需要知识资产权限（knowledge:assets）。';
   return '';
@@ -64,8 +66,8 @@ function SelectionList({list,approvable,reasons,pending}:{
   list:Selected[]; approvable:Selected[]; reasons:Map<string,string>; pending:boolean;
 }) {
   const {choose}=useReview();
-  const remove=(id:string)=><button type="button" className="wb-icon-btn shrink-0" aria-label={`移出 ${id}`}
-    disabled={pending} onClick={()=>choose(id)}><X size={15} aria-hidden="true" /></button>;
+  const remove=(id:string)=><IconButton size="sm" className="shrink-0" label={`移出 ${id}`}
+    disabled={pending} onClick={()=>choose(id)}><X size={15} aria-hidden="true" /></IconButton>;
   const chips=<ul className="flex max-h-40 flex-wrap gap-1.5 overflow-auto">
     {approvable.map(({detail:d,comment})=><li key={d.proposal_id} className="flex max-w-full items-center gap-2 rounded-full bg-[var(--tint2)] pl-3 text-xs">
       <span className="max-w-56 truncate" title={`${d.title} (${d.proposal_id})`}>{d.title}</span>
@@ -148,14 +150,14 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
     const missing=missingApprovalPermission(detail,canAlign);
     if(missing) reasons.set(detail.proposal_id,missing);
     else if(!filesConfirmed(detail,confirmed)) reasons.set(detail.proposal_id,'请逐文件核对当前修订');
-    else if((detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only') && !canReadBuilds) reasons.set(detail.proposal_id,'仅证据修订需要构建权限');
+    else if (isEvidenceOnly(detail) && !canReadBuilds) reasons.set(detail.proposal_id,'仅证据修订需要构建权限');
     else if(!disclosureReady(detail,disclosed)) reasons.set(detail.proposal_id,'请单独核对专题披露范围');
     else if(gate.blocked) reasons.set(detail.proposal_id,gate.message);
   }
   const approvable=reviewable.filter(row=>!reasons.has(row.detail.proposal_id));
   const rejectable=reviewable.filter(({comment})=>comment.trim());
   const targets=action==='approve'?approvable:rejectable;
-  const needsPublish=targets.some(({detail})=>detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only');
+  const needsPublish = targets.some(({ detail }) => isEvidenceOnly(detail));
   const items=targets.map(({detail:d,comment,disclosed})=>({proposal_id:d.proposal_id,action:action ?? 'approve',
     ...(disclosed && action==='approve'?{disclosure:'confirmed' as const}:{}), expected_revision:d.current_revision,
     expected_manifest_sha256:d.manifest_sha256,expected_evidence_sha256:d.evidence_sha256,comment:comment.trim()}));
@@ -183,8 +185,8 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p>跨页已选 {list.length} / 50 项 · 仅处理核对过的保存版本</p>
         <div className="flex flex-wrap gap-2">
-          <button className="wb-btn wb-btn-primary" disabled={pending || !approvable.length} onClick={()=>setAction('approve')}>批量批准</button>
-          <button className="wb-btn wb-btn-danger" disabled={pending || !rejectable.length} onClick={()=>setAction('reject')}>批量驳回</button>
+          <Button variant="primary" disabled={pending || !approvable.length} onClick={()=>setAction('approve')}>批量批准</Button>
+          <Button variant="danger" disabled={pending || !rejectable.length} onClick={()=>setAction('reject')}>批量驳回</Button>
         </div>
       </div>
       <SelectionList list={list} approvable={approvable} reasons={reasons} pending={pending} />
@@ -213,38 +215,10 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
 }
 
 export function SavedFiles({detail}:{detail:Detail}){
-  const unchanged=detail.evidence_only || detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only';
+  const unchanged = isEvidenceOnly(detail);
   return detail.files.map(f=><div key={f.file_path} className="mt-2 space-y-1 text-xs [overflow-wrap:anywhere]">
     <p className="font-mono">{unchanged ? '原文件（无变更）' : labelOf({create:'新增',update:'修订',delete:'删除'},f.operation)} · {f.file_path}</p>
     <p className="text-[var(--sub)]">基准 {f.base_commit ?? '未知'}</p>
     <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-3 font-mono leading-5">{f.operation==='delete'?f.diff_text:f.yaml_content}</pre>
   </div>);
-}
-
-export function ReviewChoice({detail,dirty,comment,disclosed,read}:{detail:Detail;dirty:boolean;comment:string;disclosed:boolean;read:()=>void}){
-  const layered=requiresFileReview(detail);
-  const {selected,choose}=useReview();
-  const id=detail.proposal_id;
-  const row=selected.get(id);
-  const stale=row && (!filesConfirmed(detail,row.confirmed) || (row.disclosed && (!disclosureReady(detail,disclosed) ||
-    JSON.stringify(row.detail.impact_summary?.topic_evidence)!==JSON.stringify(detail.impact_summary?.topic_evidence))) || row.detail.blocking_count!==detail.blocking_count || row.detail.synthesis_blocked!==detail.synthesis_blocked || row.detail.current_revision!==detail.current_revision ||
-    row.detail.evidence_sha256!==detail.evidence_sha256 || row.detail.manifest_sha256!==detail.manifest_sha256);
-  useEffect(()=>{
-    if(dirty || stale || detail.status!=='pending_review') choose(id);
-    else if(row && row.comment!==comment) choose(id,{...row,comment});
-  },[dirty,stale,detail.status,choose,id,row,comment]);
-  if(detail.status!=='pending_review') return null;
-  return <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-    {!layered && <details className="w-full"><summary className="cursor-pointer text-[var(--accent)]">核对整份已保存内容（{detail.files.length} 个文件）</summary>
-      <SavedFiles detail={detail}/>
-    </details>}
-    {layered && <button type="button" className="wb-btn wb-btn-border" disabled={dirty} onClick={read}>逐文件核对</button>}
-    <label className="inline-flex items-center gap-2 py-2 text-[var(--sub)] has-[:checked]:text-[var(--accent)]">
-      <input type="checkbox" className="size-4 shrink-0" checked={!!row} disabled={dirty || (layered && !row) || !detail.evidence_sha256 ||
-        !detail.manifest_sha256 || (!row && selected.size>=50)}
-        onChange={e=>choose(id,e.target.checked && !layered?{detail,comment,disclosed:disclosed && disclosureReady(detail,true)}:undefined)}/>
-      已审阅整份修订，加入批量
-    </label>
-    {dirty && <p role="status">存在未保存的修改，切页将暂存于本次审校。请保存后重新核对。</p>}
-  </div>;
 }

@@ -4,10 +4,18 @@ import {
   Search,
 } from 'lucide-react';
 import { CreateRecordDialog, RecordSelect, SystemRecordDetail, SystemRecordList, useSystemRecords } from './SystemRecords';
+import { Button } from './ui/Button';
+import { PageHeader } from './ui/PageHeader';
+import { Toolbar } from './ui/Toolbar';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { Notice } from './ui/Notice';
+import { SelectField, TextField } from './ui/FormControls';
+import { SystemIdentifier } from './SystemIdentifier';
 import { useOperationAccess } from './useOperationAccess';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { operationFailure, operationText } from './operationLabels';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import {
   fetchJobDetail,
@@ -36,17 +44,10 @@ const STATE_LABELS: Record<JobState, string> = {
   needs_reconcile: '待核对（不自动重发）',
 };
 
-function stateBadgeClass(state: JobState): string {
-  switch (state) {
-    case 'succeeded':
-      return 'bg-[var(--tint)] text-[var(--accent)]';
-    case 'needs_reconcile':
-      return 'bg-amber-500/15 text-amber-800 dark:text-amber-200';
-    case 'failed':
-      return 'bg-red-500/15 text-red-800 dark:text-red-200';
-    default:
-      return 'bg-[var(--rail)] text-[var(--muted)]';
-  }
+function JobStatus({ state }: { state: JobState }) {
+  const tone = state === 'succeeded' ? 'green' : state === 'failed' ? 'danger'
+    : state === 'needs_reconcile' ? 'amber' : 'info';
+  return <StatusBadge dot tone={tone}>{STATE_LABELS[state] ?? '未知'}</StatusBadge>;
 }
 
 export function SystemJobsPanel(props:SystemJobsPanelProps) {
@@ -83,7 +84,9 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
     projectId, deny, label: '任务', idOf: job => job.job_id, readPage,
     readDetail: (id, signal) => fetchJobDetail(id, { projectId, signal }),
   });
-  const { loadPage, openDetail, selectedId, focus } = records;
+  const { loadPage, openDetail, selectedId, focus, currentPage } = records;
+  const visibleJob = useRef(selectedId);
+  useLayoutEffect(() => { visibleJob.current = selectedId; }, [selectedId]);
 
   const handleLookupSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -119,8 +122,11 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
     setRecovering(false);
     if(!res.ok || !res.data) return setRecoveryError(operationFailure(res));
     setRecoveryNotice({ summary: res.data, requestId: res.requestId });
-    void loadPage(1);
-    if (selectedId) void openDetail(selectedId);
+    void loadPage(currentPage.current);
+    // A global scan can outlive a detail view or span a selection switch.
+    // Refresh whichever job is currently visible, and never reopen a dismissed detail.
+    const activeJob = visibleJob.current;
+    if (activeJob) void openDetail(activeJob);
   };
 
   const handleCreateSubmit = async (event: FormEvent) => {
@@ -205,93 +211,37 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
 
   return (
     <section data-testid="system-jobs-panel" className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-[16px] font-semibold">持久化后台任务与故障恢复</h2>
-          <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-            列表范围 · {projectId ?? '全部项目'}。恢复扫描作用于全平台，补投待发送任务、核对超时租约，未知外部结果不自动重发。
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="btn-recover-jobs"
-            disabled={recovering || formSubmitting}
-            onClick={() => void handleRecover()}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-[13px] font-medium hover:bg-[var(--hover)]"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${recovering ? 'animate-spin' : ''}`} />
-            <span>扫描并恢复中断任务</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="btn-open-submit-job"
-            onClick={() => {
-              setFormError(null);
-              setCreateOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-          >
-            <Plus className="h-4 w-4" />
-            <span>提交任务</span>
-          </button>
-        </div>
-      </div>
-
-      {recoveryError && <p role="alert">{recoveryError}</p>}
+      <PageHeader compact as="h2" title="持久化后台任务与故障恢复" subtitle={`列表范围 · ${projectId ?? '全部项目'}`}
+        actions={<Button variant="primary" data-testid="btn-open-submit-job" disabled={recovering}
+          leadingIcon={<Plus size={16} />} onClick={() => { setFormError(null); setCreateOpen(true); }}>提交任务</Button>} />
+      <Panel variant="subtle" title="全平台恢复" description="扫描所有项目，补投待发送任务并核对超时租约。外部结果未知时不会自动重发。"
+        actions={<Button data-testid="btn-recover-jobs" loading={recovering} disabled={formSubmitting}
+          leadingIcon={<RefreshCw size={16} />} onClick={() => void handleRecover()}>
+          {recovering ? '正在扫描并恢复…' : '扫描并恢复中断任务'}
+        </Button>}>
+      {recoveryError && <Notice tone="danger">{recoveryError}</Notice>}
       {recoveryNotice && (
-        <div
-          role="status"
-          data-testid="recovery-summary-banner"
-          className="rounded-xl border border-[var(--line)] bg-[var(--tint2)] px-4 py-2.5 text-[13px]"
-        >
+        <Notice tone="info" data-testid="recovery-summary-banner">
           <span>
             恢复扫描完成：补投待发送 {recoveryNotice.summary.dispatched_pending} 项，重投超时租约{' '}
             {recoveryNotice.summary.requeued_expired} 项，标记待核对{' '}
             {recoveryNotice.summary.marked_needs_reconcile} 项，标记失败 {recoveryNotice.summary.marked_failed ?? '未知'} 项，内联执行{' '}
             {recoveryNotice.summary.executed_inline} 项。
           </span>
-          {recoveryNotice.requestId && (
-            <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
-              request_id={recoveryNotice.requestId}
-            </span>
-          )}
-        </div>
+          {recoveryNotice.requestId && <dl><SystemIdentifier label="恢复请求号" value={recoveryNotice.requestId} /></dl>}
+        </Notice>
       )}
-
-      <div className="grid gap-5 min-[721px]:grid-cols-2">
-        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden min-[721px]:block' : 'block'}`}>
-          <div className="flex flex-wrap items-center gap-2">
-            <form onSubmit={handleLookupSubmit} className="flex min-w-0 flex-1 items-center gap-2">
-              <div className="relative min-w-0 flex-1">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-                <input
-                  type="search"
-                  ref={focus.filter}
-                  aria-label="按任务编号查询"
-                  value={lookupJobId}
-                  onChange={(e) => setLookupJobId(e.target.value)}
-                  placeholder="输入 job_id 查进度…"
-                  className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] py-1.5 pl-8 pr-3 text-[13px]"
-                />
-              </div>
-              <button
-                type="submit"
-                className="rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-              >
-                查编号
-              </button>
+      </Panel>
+      <div className={`grid gap-4 ${isReadingDetail ? 'lg:grid-cols-[minmax(0,1fr)_minmax(320px,34%)]' : ''}`}>
+        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden lg:block' : ''}`}>
+          <Toolbar>
+            <form onSubmit={handleLookupSubmit} className="flex min-w-0 flex-wrap items-end gap-2">
+              <TextField type="search" id="job-lookup" ref={focus.filter} label="按任务编号查询" mono
+                value={lookupJobId} onValue={setLookupJobId} placeholder="输入 job_id 查进度…" />
+              <Button size="sm" type="submit" leadingIcon={<Search size={15} />}>查编号</Button>
             </form>
-
-            <select
-              aria-label="任务状态筛选"
-              disabled={recovering}
-              value={stateFilter}
-              onChange={(e) => setStateFilter(e.target.value as JobState | '')}
-              className="rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px]"
-            >
+            <SelectField id="job-state" label="任务状态筛选" disabled={recovering} value={stateFilter}
+              onChange={e => setStateFilter(e.target.value as JobState | '')}>
               <option value="">全部状态</option>
               <option value="pending_dispatch">待投递</option>
               <option value="queued">已入队</option>
@@ -299,67 +249,35 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
               <option value="succeeded">已完成</option>
               <option value="needs_reconcile">待核对</option>
               <option value="failed">失败</option>
-            </select>
-          </div>
+            </SelectField>
+          </Toolbar>
 
-          <SystemRecordList records={records} name="jobs" empty={{
+          <SystemRecordList records={records} name="jobs" title={job => operationText(job.job_id)}
+            columns={['任务编号', '执行状态', '类型', '所属项目', '尝试次数', '业务副作用数']} empty={{
             kind: 'empty',
             title: '暂无符合条件的后台任务',
             description: '可点击右上角「提交任务」创建待投递或即时验证任务。',
           }}>
             {job => <>
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate font-mono text-[13px] font-semibold">
-                  {operationText(job.job_id)}
-                </span>
-                <span
-                  className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${stateBadgeClass(
-                    job.state,
-                  )}`}
-                >
-                  {STATE_LABELS[job.state]}
-                </span>
-              </div>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
-                <span>{operationText(job.project_id)} · {operationText(job.kind)}</span>
-                <span>·</span>
-                <span className="font-mono">dedupe={operationText(job.dedupe_key)}</span>
-                <span>·</span>
-                <span>
-                  attempt {job.attempt}/{job.max_attempts}
-                </span>
-                <span>·</span>
-                <span>副作用 {job.business_effect_count}</span>
-              </div>
+              <td><JobStatus state={job.state} /></td>
+              <td className="font-mono">{operationText(job.kind)}</td>
+              <td className="max-w-[12rem] truncate font-mono">{operationText(job.project_id)}</td>
+              <td className="tabular-nums">{job.attempt} / {job.max_attempts}</td>
+              <td className="tabular-nums">{job.business_effect_count}</td>
             </>}
           </SystemRecordList>
         </div>
 
         <SystemRecordDetail records={records} backLabel="返回任务列表"
-          empty="选择左侧任务或按任务编号检索，查看尝试次数、租约截止时间与唯一业务副作用数。">
+          empty="选择任务或按编号查询，查看尝试次数、租约和业务副作用。">
           {job => (
-            <article
-              data-testid="job-detail-card"
-              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
-                <div className="min-w-0">
-                  <h3 className="break-all font-mono text-[16px] font-semibold">
-                    {operationText(job.job_id)}
-                  </h3>
-                  <div className="mt-1 text-[12px] text-[var(--muted)]">
-                    {operationText(job.kind)} · project={operationText(job.project_id)} · dedupe=
-                    {operationText(job.dedupe_key)}
-                  </div>
-                </div>
-                <span
-                  className={`rounded-md px-2.5 py-0.5 text-[12px] font-medium ${stateBadgeClass(
-                    job.state,
-                  )}`}
-                >
-                  {STATE_LABELS[job.state]}
-                </span>
-              </div>
+            <Panel key={job.job_id} data-testid="job-detail-card" title={operationText(job.kind)}
+              className="[overflow-wrap:anywhere]" badge={<JobStatus state={job.state} />}>
+              <dl className="space-y-2 border-b border-[var(--line)] pb-3">
+                <SystemIdentifier label="任务编号" value={job.job_id} />
+                <SystemIdentifier label="项目编号" value={job.project_id} />
+                <SystemIdentifier label="业务幂等键" value={job.dedupe_key} />
+              </dl>
 
               <dl className="mt-4 grid grid-cols-1 gap-3 text-[13px] sm:grid-cols-2">
                 <div>
@@ -389,10 +307,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
               </dl>
 
               {job.error_code && (
-                <div className="mt-4 rounded-xl border border-amber-600/35 bg-amber-500/10 p-3 text-[12px]">
-                  <div className="font-mono font-semibold">{operationText(job.error_code)}</div>
-                  <p className="mt-0.5 text-[var(--muted)]">请按任务编号核对运行事件。</p>
-                </div>
+                <Notice tone="warning" className="mt-4" title={operationText(job.error_code)}>请按任务编号核对运行事件。</Notice>
               )}
 
               {job.result && (
@@ -400,7 +315,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
                   <p className="text-[12px] text-[var(--muted)]">已记录执行结果，详情请在所属业务页面核对。</p>
                 </div>
               )}
-            </article>
+            </Panel>
           )}
         </SystemRecordDetail>
       </div>
@@ -415,16 +330,8 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
           <option value="system.health_audit">system.health_audit · 巡检任务</option>
         </RecordSelect>
 
-        <label className="block text-[13px]">
-          <span className="font-medium">业务幂等键 (dedupe_key)</span>
-          <input
-            type="text"
-            value={formDedupeKey}
-            onChange={(e) => setFormDedupeKey(e.target.value)}
-            placeholder="例如：build-2026-12-14-01"
-            className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-          />
-        </label>
+        <TextField id="job-dedupe" label="业务幂等键 (dedupe_key)" mono value={formDedupeKey}
+          onValue={setFormDedupeKey} placeholder="例如：build-2026-12-14-01" />
 
         <RecordSelect label="投递模式" value={formDispatchMode}
           onChange={(e) => setFormDispatchMode(e.target.value as SubmitJobInput['dispatch_mode'])}>

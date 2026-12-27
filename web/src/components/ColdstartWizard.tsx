@@ -5,6 +5,13 @@ import { listBuilds, type BuildPage } from '../lib/buildsApi';
 import { confirmGrains, fetchZoneBCatalogTree, listTemplates, loadGrains, loadTable, startColdstart } from '../lib/coldstartApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { isValidGrainResult, type GrainAction, type GrainDeclarationItem, type ZoneBCatalogTableEntry } from '../lib/warehouseApi';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { SelectField, TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { Toolbar } from './ui/Toolbar';
 import { FeedbackScan } from './FeedbackScan';
 import { ColumnEditor, GroupPreview, grainErrorReasons } from './ZoneBGrainPanel';
 
@@ -109,8 +116,6 @@ function templateSummary(page: Schema['TemplatePage']) {
   }
   return { items, page: page.page, total: page.total, total_pages: page.total_pages };
 }
-const fieldBase = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] px-3 py-2 disabled:opacity-50';
-const field = fieldBase + ' bg-[var(--paper)]';
 const line = 'flex flex-wrap items-center gap-2';
 const link = 'text-[var(--accent)] underline underline-offset-4';
 const note = 'text-sm text-[var(--muted)]';
@@ -119,7 +124,8 @@ const facets = { catalog_name: 'Catalog', database_name: '数据库', layer: '�
 type Facet = keyof typeof facets;
 const facetKeys = Object.keys(facets) as Facet[];
 
-const selectable = (selected: boolean) => selected ? fieldBase + ' bg-[var(--tint)]' : field;
+const selectable = (selected: boolean) => 'min-w-0 whitespace-normal ' + (selected
+  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)] ring-1 ring-[var(--accent)]' : '');
 function describeLayer(table: Pick<CatalogRow, 'table_name' | 'table_layer'>) {
   if (table.table_layer?.trim()) return table.table_layer;
   const prefix = /^(ods|dwd|dws|dim|ads|dwm|stg)_/i.exec(table.table_name)?.[1];
@@ -237,7 +243,7 @@ function ScopePreview({ id, batch, tables, active, refresh, onUnauthorized, busy
       {tables.map(t => {
         const evidence = proof(t.grain);
         return <div key={t.table_fqn} className={line + ' py-2'}>
-        <button className={link} aria-expanded={name === t.table_fqn} onClick={() => inspect(name === t.table_fqn ? '' : t.table_fqn)}>{t.table_fqn}</button>
+        <Button variant="ghost" className="max-w-full whitespace-normal text-left font-mono text-[var(--accent)] underline" aria-expanded={name === t.table_fqn} onClick={() => inspect(name === t.table_fqn ? '' : t.table_fqn)}>{t.table_fqn}</Button>
         <span className={note}>{t.layer} · {evidence ? `${evidence.label} ${evidence.columns.join(', ')}` : t.grain ? '待核对' : '粒度未知'} {t.table_comment}</span>
       </div>;
       })}
@@ -246,7 +252,7 @@ function ScopePreview({ id, batch, tables, active, refresh, onUnauthorized, busy
       <TableDetail key={name} id={id} batch={batch} name={name} onUnauthorized={onUnauthorized}
         grain={active ? tables.find(t => t.table_fqn === name)?.grain : undefined} confirm={confirm}/>
     </fieldset>}
-    {notice && <p role="status">{notice}</p>}
+    {notice && <Notice>{notice}</Notice>}
     {active && <fieldset className="min-w-0" disabled={busy}>
       <GroupPreview rows={tables.flatMap(t => t.grain ? [t.grain] : [])} topicFor={fqn => topics.get(fqn)!} inspect={inspect} confirm={confirm}/>
     </fieldset>}
@@ -301,22 +307,22 @@ function Release({ project, onUnauthorized, summary }: Pick<Props, 'project' | '
     if (!result.ok || !result.data || !validJob(result.data)) return setNotice('无法确认 R0 提交结果，请核对发布状态。');
     setNotice(`R0 已提交 · ${result.data.job_id} · ${result.data.status}。`);
   }
-  return <div className="space-y-2 rounded-xl bg-[var(--rail)] p-3">
-    <div className={line}>
+  return <Panel variant="subtle" className="space-y-3">
+    <Toolbar actions={<Button size="sm" disabled={busy} onClick={() => setRevision(n => n + 1)}>刷新发布状态</Button>}>
       <strong>当前发布 · {history ? history.current?.release_id ?? (history.active_job_id ? '正在构建' : '尚未发布') : '待核对'}</strong>
-      {history?.active_job_id && <span>构建中 · {history.active_job_id}</span>}
-      <button className={link} disabled={busy} onClick={() => setRevision(n => n + 1)}>刷新发布状态</button>
-    </div>
+      {history?.active_job_id && <StatusBadge tone="info" className="whitespace-normal">构建中 · {history.active_job_id}</StatusBadge>}
+    </Toolbar>
     {!summary && <>
       <p className={note}>首次发布要求 A、C 区为空。R0 使用已导入的完整 B 区，主题筛选只限定本次建模范围。无需先确认全仓粒度。</p>
-      <button className="wb-btn wb-btn-primary" disabled={disabled} onClick={publish}>触发 R0 纯 B 区冷启动发布</button>
+      <Button variant="primary" disabled={disabled} onClick={publish}>触发 R0 纯 B 区冷启动发布</Button>
     </>}
-    {readError && <p role="alert">{readError}</p>}
-    {notice && <p role="status">{notice}</p>}
-  </div>;
+    {readError && <Notice tone="danger">{readError}</Notice>}
+    {notice && <Notice tone={notice.startsWith('R0 已提交') ? 'success' : 'warning'}>{notice}</Notice>}
+  </Panel>;
 }
 
 function Templates({ project, onDenied, onUnauthorized, summary }: Pick<Props, 'project' | 'onDenied' | 'onUnauthorized'> & { summary: boolean }) {
+  const [frequency, setFrequency] = useState('1');
   const [query, setQuery] = useState({ page: 1, min_frequency: 1 });
   const [data, setData] = useState<ReturnType<typeof templateSummary>>(null);
   const [error, setError] = useState(false);
@@ -336,20 +342,19 @@ function Templates({ project, onDenied, onUnauthorized, summary }: Pick<Props, '
     return () => requests.abort();
   }, [project.project_id, query, summary, onDenied, onUnauthorized]);
   return <section className="space-y-3">
-    <div className={line}>
+    <Toolbar actions={<Button size="sm" onClick={() => setQuery({ ...query })}>刷新模板</Button>}>
       <h4 className="font-semibold">已发现模板 {data?.total ?? '—'}</h4>
-      {!summary && <form className={line} onSubmit={e => {
+      {!summary && <form className="flex flex-wrap items-end gap-2" onSubmit={e => {
         e.preventDefault();
-        setQuery({ page: 1, min_frequency: Number(new FormData(e.currentTarget).get('frequency')) });
+        setQuery({ page: 1, min_frequency: Number(frequency) });
       }}>
-        <label>模板频次下限 <input className={field + ' w-24'} type="number" required min={1} defaultValue={1} name="frequency"/></label>
-        <button className={field}>筛选模板</button>
+        <TextField id="template-frequency" label="模板频次下限" type="number" required min={1} value={frequency} onValue={setFrequency} className="w-24" />
+        <Button type="submit" size="sm">筛选模板</Button>
       </form>}
-      <button className={link} onClick={() => setQuery({ ...query })}>刷新模板</button>
-    </div>
-    {error ? <p role="alert">模板读取失败，请重试。</p> : !data && <p>正在读取模板…</p>}
+    </Toolbar>
+    {error ? <Notice tone="danger">模板读取失败，请重试。</Notice> : !data && <p role="status">正在读取模板…</p>}
     {!summary && data && <>
-      {!data.items.length && <p className={note}>当前发布下暂无符合条件的模板。</p>}
+      {!data.items.length && <EmptyState title="当前发布下暂无符合条件的模板。"/>}
       {data.items.map(t => <article key={t.template_id} className="space-y-1 rounded-xl border border-[var(--line)] p-3">
         <h5 className="font-medium">频次 {t.frequency} · {t.tables.join('、')}</h5>
         <p>字段 · {t.columns.join('、') || '无'}</p>
@@ -359,9 +364,9 @@ function Templates({ project, onDenied, onUnauthorized, summary }: Pick<Props, '
         {t.b3_evidence_unavailable && <p className="font-medium text-[var(--danger)]">B3 证据不可用，已降级。请人工核对加工逻辑后再聚合。</p>}
       </article>)}
       {data.total_pages > 1 && <div className={line}>
-        <button className={field} disabled={data.page <= 1} onClick={() => setQuery({ ...query, page: data.page - 1 })}>模板上一页</button>
+        <Button size="sm" disabled={data.page <= 1} onClick={() => setQuery({ ...query, page: data.page - 1 })}>模板上一页</Button>
         {data.page} / {data.total_pages}
-        <button className={field} disabled={data.page >= data.total_pages} onClick={() => setQuery({ ...query, page: data.page + 1 })}>模板下一页</button>
+        <Button size="sm" disabled={data.page >= data.total_pages} onClick={() => setQuery({ ...query, page: data.page + 1 })}>模板下一页</Button>
       </div>}
     </>}
   </section>;
@@ -392,27 +397,30 @@ function Wizard(props: Props) {
   const projectId = project.project_id;
   const semantics = buildWorkbenchPath({ projectId, view: 'knowledge', subView: 'semantics' });
   return <section className="min-w-0 space-y-4 text-[var(--ink)] [overflow-wrap:anywhere]">
+    <div className={line}>
+      <StatusBadge tone="info" aria-live="polite">第 {step + 1} / {steps.length} 步</StatusBadge>
+      <progress className="h-2 min-w-0 flex-1 accent-[var(--accent)]" aria-label="冷启动步骤" aria-valuetext={steps[step]} max={steps.length} value={step + 1}/>
+    </div>
     <nav aria-label="冷启动步骤" className="grid gap-2 md:grid-cols-3">
-      {steps.map((label, i) => <button key={i} aria-current={step === i ? 'step' : undefined}
-        className={selectable(step === i) + (step === i ? ' font-semibold text-[var(--accent)] ring-1 ring-[var(--accent)]' : '')}
-        onClick={() => setStep(i)}>{i + 1} · {label}</button>)}
+      {steps.map((label, i) => <Button key={label} aria-current={step === i ? 'step' : undefined}
+        className={selectable(step === i)} onClick={() => setStep(i)}>{i + 1} · {label}</Button>)}
     </nav>
     {!active && <p>{project.status === 'archived' ? '归档项目' : '当前项目'}只读，暂不提供粒度声明和模板，无法发布或扫描。</p>}
     {!canReadBuilds && <p>无权查看构建状态或触发 R0。</p>}
     {!canReadKnowledge ? <p>无权查看 B 区目录和粒度，请检查知识资产权限。</p> : <>
     {loading ? <p>正在读取 B 区范围…</p> : <p className={note}>主题范围 {scope.length} / {tables.length} 张表
       {active && !message && ` · D2 已确认 ${confirmed} 张 · B1 原始粒度 ${eligible.length - confirmed} 张`}</p>}
-    {message && <p role={message.startsWith('暂无') ? 'status' : 'alert'}>{message}</p>}
+    {message && <Notice tone={message.startsWith('暂无') ? 'info' : 'danger'}>{message}</Notice>}
     <div hidden={step !== 0} className="space-y-3">
       <h3 className="font-semibold">选择首批主题表</h3>
       <p className={note}>建议先选同一业务主题的 10–20 张核心表。候选粒度仅供参考，确认前请核对列语义。粒度声明不能替代 JOIN 唯一性证明。如需优先聚焦高频核心表，可先在第二步发现模板后按高频表筛选。</p>
-      <fieldset disabled={writing} className={line + ' min-w-0'}>
-        {facetKeys.map(k => <label key={k}>{facets[k]} <select className={field} value={filter[k]} onChange={e => setFilter({ ...filter, [k]: e.target.value })}>
+      <fieldset disabled={writing} className="grid min-w-0 items-end gap-3 sm:grid-cols-2 xl:grid-cols-[repeat(4,minmax(0,1fr))_auto]">
+        {facetKeys.map(k => <SelectField key={k} id={`scope-${k}`} label={facets[k]} value={filter[k]} onChange={e => setFilter({ ...filter, [k]: e.target.value })}>
           <option value="">全部</option>
           {Array.from(new Set(tables.map(t => t[k]))).sort().map(v => <option key={v}>{v}</option>)}
-        </select></label>)}
-        <input aria-label="表关键词" className={field} placeholder="表名或注释" value={filter.keyword} onChange={e => setFilter({ ...filter, keyword: e.target.value })}/>
-        <button className={link} disabled={loading} onClick={refresh}>刷新范围</button>
+        </SelectField>)}
+        <TextField id="scope-keyword" label="表关键词" placeholder="表名或注释" value={filter.keyword} onValue={keyword => setFilter({ ...filter, keyword })}/>
+        <Button size="sm" disabled={loading} onClick={refresh}>刷新范围</Button>
       </fieldset>
       <ScopePreview key={JSON.stringify([filter, batch])} id={projectId} batch={batch} tables={scope} active={active} refresh={refresh}
         busy={writing} setBusy={setWriting} onUnauthorized={onUnauthorized}/>
@@ -420,17 +428,17 @@ function Wizard(props: Props) {
     </>}
     {canReadBuilds && <div hidden={step === 1}><Release project={project} onUnauthorized={onUnauthorized} summary={step === 2}/></div>}
     {step === 1 && <>
-      <div className={line}>
-        <button className={selectable(sql)} aria-pressed={sql} onClick={() => setSql(true)}>上传或粘贴历史 SQL</button>
-        <button className={selectable(!sql)} aria-pressed={!sql} onClick={() => setSql(false)}>暂无历史 SQL · 按表引导</button>
-      </div>
+      <Toolbar role="group" aria-label="线索采集方式">
+        <Button className={selectable(sql)} aria-pressed={sql} onClick={() => setSql(true)}>上传或粘贴历史 SQL</Button>
+        <Button className={selectable(!sql)} aria-pressed={!sql} onClick={() => setSql(false)}>暂无历史 SQL · 按表引导</Button>
+      </Toolbar>
       {sql ? <>
         <FeedbackScan channel="coldstart" project={project} canScan={canScan} onUnauthorized={onUnauthorized} onDenied={onDenied}
           onScanned={() => { setRevision(n => n + 1); onScanned(); }}/>
         {active && <Templates key={revision} project={project} onDenied={onDenied} onUnauthorized={onUnauthorized} summary={false}/>}
       </> : canReadKnowledge && active && <div className="space-y-3">
         <h3 className="font-semibold">按已有粒度建立指标草稿</h3>
-        {!loading && !eligible.length && <button className={link} onClick={() => setStep(0)}>返回第一步确认粒度</button>}
+        {!loading && !eligible.length && <Button onClick={() => setStep(0)}>返回第一步确认粒度</Button>}
         <p>先选已有业务域，或在本体模型中新建真实业务本体。按下列粒度定义指标、聚合方式与物理映射，再提交审校。</p>
         <a className={link} href={semantics + '?tab=ontology'}>新建/查看首个业务本体</a>
         {eligible.map(({ name, evidence }) => <div key={name} className={line}>
@@ -448,9 +456,8 @@ function Wizard(props: Props) {
         {canReadBuilds && <a className={link} href={buildWorkbenchPath({ projectId, view: 'builds', subView: 'pipeline' })}>查看发布构建</a>}
       </div>
     </>}
-    <div className={line}>
-      {step > 0 && <button className={field} onClick={() => setStep(step - 1)}>上一步</button>}
-      {step < 2 && <button className="wb-btn wb-btn-primary" onClick={() => setStep(step + 1)}>下一步</button>}
-    </div>
+    <Toolbar className="border-t border-[var(--line)] pt-3" actions={step < 2 && <Button variant="primary" onClick={() => setStep(step + 1)}>下一步</Button>}>
+      {step > 0 && <Button onClick={() => setStep(step - 1)}>上一步</Button>}
+    </Toolbar>
   </section>;
 }

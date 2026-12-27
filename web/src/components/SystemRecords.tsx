@@ -1,4 +1,9 @@
-import { ArrowLeft, ChevronLeft, ChevronRight, Play } from 'lucide-react';
+import { ArrowLeft, Play } from 'lucide-react';
+import { useId } from 'react';
+import { Button } from './ui/Button';
+import { SelectField } from './ui/FormControls';
+import { PageControls } from './ui/PageControls';
+import { TableContainer } from './ui/TableContainer';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { AccessibleModal } from './AccessibleModal';
@@ -31,7 +36,9 @@ export function useSystemRecords<T extends Row, D extends T = T>({
   const scroll = useRef<HTMLDivElement>(null);
   const savedTop = useRef(0);
 
+  const currentPage = useRef(1);
   const loadPage = useCallback(async (page: number) => {
+    currentPage.current = page;
     const { signal } = pages.next();
     setList({ kind: 'loading' });
     const result = await readPage(page, signal);
@@ -39,6 +46,11 @@ export function useSystemRecords<T extends Row, D extends T = T>({
     const data = result.data;
     if (result.ok && data && Array.isArray(data.items) &&
         data.items.every(row => !projectId || row.project_id === projectId)) {
+      if (!data.items.length && page > 1 && data.total_pages < page) {
+        void loadPage(Math.max(1, data.total_pages));
+        return;
+      }
+      currentPage.current = data.page;
       setList({ kind: 'ready', data });
     } else {
       setList({ kind: 'error', requestId: result.requestId, onRetry: () => void loadPage(page),
@@ -50,7 +62,16 @@ export function useSystemRecords<T extends Row, D extends T = T>({
     details.abort();
     select(null);
     setDetail(null);
-  }, [details]);
+    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+      const origin = focus.origin.current;
+      focus.origin.current = null;
+      if (origin?.isConnected) {
+        queueMicrotask(() => {
+          if (origin.isConnected) origin.focus();
+        });
+      }
+    }
+  }, [details, focus.origin]);
 
   useEffect(() => {
     back();
@@ -64,6 +85,7 @@ export function useSystemRecords<T extends Row, D extends T = T>({
   }, [selectedId]);
 
   async function openDetail(id: string) {
+    if (focus.origin.current?.getAttribute('data-row-id') !== id) focus.origin.current = null;
     if (scroll.current) savedTop.current = scroll.current.scrollTop;
     select(id);
     const { signal } = details.next();
@@ -78,12 +100,14 @@ export function useSystemRecords<T extends Row, D extends T = T>({
         requestId: result.requestId, onRetry: () => void openDetail(id) });
     }
   }
-  return { list, detail, selectedId, focus, scroll, loadPage, openDetail, back, idOf };
+  return { list, detail, selectedId, focus, scroll, currentPage, loadPage, openDetail, back, idOf };
 }
 
 type Records<T extends Row, D extends T> = ReturnType<typeof useSystemRecords<T, D>>;
 
-export function SystemRecordList<T extends Row, D extends T>({ records, name, empty, children }: {
+export function SystemRecordList<T extends Row, D extends T>({ records, name, empty, columns, title, children }: {
+  columns: string[];
+  title: (row: T) => string;
   records: Records<T, D>;
   name: 'jobs' | 'events';
   empty: Extract<RequestViewState, { kind: 'empty' }>;
@@ -93,31 +117,27 @@ export function SystemRecordList<T extends Row, D extends T>({ records, name, em
   if (list.kind !== 'ready') return <RequestStateView state={list} />;
   const { items, total, page, total_pages } = list.data;
   if (!items.length) return <RequestStateView state={empty} />;
-  const button = 'inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2.5 py-1 text-[12px] hover:bg-[var(--hover)]';
-  return <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)]">
-    <div className="flex items-center justify-between border-b border-[var(--line)] px-4 py-2.5 text-[12px] text-[var(--muted)]">
-      <span data-testid={name + '-total-count'}>共 {total} {name === 'jobs' ? '个任务' : '条（服务端统计）'}</span>
-      <span className="font-mono">第 {page} / {total_pages} 页</span>
+  const label = name === 'jobs' ? '后台任务' : '运行事件';
+  return <div className="space-y-3">
+    <div data-testid={name + '-total-count'} className="text-[13px] text-[var(--sub)]">
+      共 {total} {name === 'jobs' ? '个任务' : '条（服务端统计）'}
     </div>
-    <div ref={scroll} data-testid={name + '-list-scroll'} className="max-h-[360px] divide-y divide-[var(--line)] overflow-y-auto">
-      {items.map(row => {
+    <TableContainer stickyHeader ref={scroll} aria-label={label} data-testid={name + '-list-scroll'} className="max-h-[55vh]">
+      <table className="whitespace-nowrap">
+        <thead><tr>{columns.map(col => <th key={col} scope="col">{col}</th>)}</tr></thead>
+        <tbody>{items.map(row => {
         const id = idOf(row);
         const active = selectedId === id;
-        return <button key={id} type="button" data-row-id={id} aria-current={active ? 'true' : undefined}
-          onClick={e => { focus.origin.current = e.currentTarget; void openDetail(id); }}
-          className={`block w-full px-4 py-3 text-left transition-colors ${active ? 'bg-[var(--tint2)]' : 'hover:bg-[var(--hover)]'}`}>
+        return <tr key={id} className={active ? 'bg-[var(--tint)]' : ''}>
+          <td><Button variant="ghost" size="sm" data-row-id={id} aria-current={active || undefined}
+            onClick={e => { focus.origin.current = e.currentTarget; void openDetail(id); }}>
+            <span className={`max-w-[14rem] truncate font-semibold text-[var(--accent)] underline underline-offset-4 ${name === 'jobs' ? 'font-mono' : ''}`}>{title(row)}</span>
+          </Button></td>
           {children(row)}
-        </button>;
-      })}
-    </div>
-    <div className="flex items-center justify-between border-t border-[var(--line)] px-4 py-2.5">
-      <button type="button" disabled={page <= 1} onClick={() => void loadPage(page - 1)} className={button}>
-        <ChevronLeft className="h-3.5 w-3.5" /><span>上一页</span>
-      </button>
-      <button type="button" disabled={page >= total_pages} onClick={() => void loadPage(page + 1)} className={button}>
-        <span>下一页</span><ChevronRight className="h-3.5 w-3.5" />
-      </button>
-    </div>
+        </tr>;
+      })}</tbody></table>
+    </TableContainer>
+    <PageControls page={page} totalPages={total_pages} prefix={name} setPage={update => void loadPage(update(page))} />
   </div>;
 }
 
@@ -128,14 +148,10 @@ export function SystemRecordDetail<T extends Row, D extends T>({ records, backLa
   children: (item: D) => ReactNode;
 }) {
   const { detail, focus, back } = records;
-  return <div className={`min-w-0 ${detail ? 'block' : 'hidden min-[721px]:block'}`}>
-    {detail && <button type="button" ref={focus.back} onClick={back}
-      className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] hover:underline min-[721px]:hidden">
-      <ArrowLeft className="h-3.5 w-3.5" /><span>{backLabel}</span>
-    </button>}
-    {!detail ? <div className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-8 text-center text-[13px] text-[var(--muted)]">
-      {empty}
-    </div> : detail.kind === 'ready' ? children(detail.data) : <RequestStateView state={detail} />}
+  if (!detail) return <p className="text-[13px] text-[var(--muted)]">{empty}</p>;
+  return <div className="min-w-0 space-y-3">
+    <Button size="sm" ref={focus.back} onClick={back} leadingIcon={<ArrowLeft size={16} />}>{backLabel}</Button>
+    {detail.kind === 'ready' ? children(detail.data) : <RequestStateView state={detail} />}
   </div>;
 }
 
@@ -145,12 +161,7 @@ export function RecordSelect({ label, ...select }: {
   onChange: React.ChangeEventHandler<HTMLSelectElement>;
   children: ReactNode;
 }) {
-  return (
-    <label className="block text-[13px]">
-      <span className="font-medium">{label}</span>
-      <select {...select} className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-2 text-[13px]" />
-    </label>
-  );
+  return <SelectField id={useId()} label={label} {...select} />;
 }
 
 export function CreateRecordDialog({ kind, projectId, open, submitting, error, submit, cancel, children }: {
@@ -166,7 +177,6 @@ export function CreateRecordDialog({ kind, projectId, open, submitting, error, s
   const job = kind === 'job';
   const prefix = job ? 'submit-job' : 'create-event';
   const scope = projectId ?? 'platform';
-  const button = 'rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]';
   const action = submitting ? '提交中…' : job ? '创建任务' : '提交保存';
   return (
     <AccessibleModal open={open} title={job ? '提交持久化后台任务' : '记录运维事件'}
@@ -178,13 +188,8 @@ export function CreateRecordDialog({ kind, projectId, open, submitting, error, s
         {error && <SubmissionErrorView error={error} testId={`${prefix}-error`} />}
         {children}
         <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
-          <button type="button" onClick={cancel}
-            className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[13px] hover:bg-[var(--hover)]">
-            取消
-          </button>
-          <button type="submit" disabled={submitting} className={job ? 'inline-flex items-center gap-1.5 ' + button : button}>
-            {job ? <><Play className="h-3.5 w-3.5" /><span>{action}</span></> : action}
-          </button>
+          <Button onClick={cancel} disabled={submitting}>取消</Button>
+          <Button variant="primary" type="submit" loading={submitting} leadingIcon={job && <Play size={16} />}>{action}</Button>
         </div>
       </form>
     </AccessibleModal>

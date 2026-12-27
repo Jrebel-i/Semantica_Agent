@@ -19,13 +19,14 @@ function rejected(value:Validation|null){
   return [failed.length?failed.join('、')+'未通过':'校验未通过',...errors].join(' · ');
 }
 
-export function useMessageQuery(path:string,projectId:string){
+export function useMessageQuery(path:string,projectId:string,bound?:boolean){
   const {onUnauthorized,runs}=useChatSessions();
   const guard=useRef(new RequestGenerationGuard());
   const [plan,setPlan]=useState<Plan|null>(null);
   const [rows,setRows]=useState<Execution[]>([]);
   const [busy,setBusy]=useState(true);
   const [notice,setNotice]=useState('');
+  const [credentialBlocked,setCredentialBlocked]=useState(false);
   const [refresh,setRefresh]=useState(false);
   const [uncertain,setUncertain]=useState<string|null>(null);
   const active=rows.some(inFlight);
@@ -62,7 +63,11 @@ export function useMessageQuery(path:string,projectId:string){
     }else setUncertain(null);
   }
   useEffect(()=>{
+    setCredentialBlocked(false);
+  },[bound]);
+  useEffect(()=>{
     const requests=guard.current;
+    setCredentialBlocked(false);
     void load();
     return ()=>requests.abort();
   },[path,projectId]);
@@ -90,6 +95,7 @@ export function useMessageQuery(path:string,projectId:string){
     const res=await request<Execution>('execute-query',{version,sha256});
     if(!res) return;
     if(res.ok && res.data?.query_exec_id && res.data.version===version){
+      setCredentialBlocked(false);
       setRows([res.data,...rows]);
     }else if(res.code==='QUERY_TARGET_INVALID'){
       setPlan(null);
@@ -97,6 +103,7 @@ export function useMessageQuery(path:string,projectId:string){
     }else if(res.code==='QUERY_PLAN_STALE' || res.code==='QUERY_RELEASE_CHANGED'){
       setNotice(planConflict(res.code));
     }else if(res.httpStatus===412){
+      setCredentialBlocked(true);
       setNotice('请绑定个人只读取数凭据后，再重新打开会话。');
     }else{
       setRefresh(true);
@@ -105,5 +112,5 @@ export function useMessageQuery(path:string,projectId:string){
       setNotice('提交结果未知，请稍后刷新状态，切勿重复取数。');
     }
   }
-  return {plan,rows,busy,active,notice,refresh,load,revalidate,execute};
+  return {plan,rows,busy,active,notice,credentialBlocked,refresh,load,revalidate,execute};
 }

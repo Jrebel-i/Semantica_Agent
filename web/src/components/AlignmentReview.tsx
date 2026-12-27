@@ -4,7 +4,15 @@ import { apiRequest, RequestGenerationGuard, type ApiRequestOptions } from '../l
 import { readBuildDiff } from '../lib/buildsApi';
 import { getDistillationItem } from '../lib/distillationApi';
 import { sanitizeWorkbenchSearch } from '../lib/routes';
-import { field, useReview } from './ReviewBatch';
+import { useReview } from './ReviewBatch';
+import { Button } from './ui/Button';
+import { EmptyState } from './ui/EmptyState';
+import { TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
+import { StatusBadge } from './ui/StatusBadge';
+import { TableContainer } from './ui/TableContainer';
+import { Toolbar } from './ui/Toolbar';
 
 type Props = {
   projectId: string;
@@ -16,7 +24,10 @@ type Props = {
 };
 type Report = components['schemas']['AlignmentReport'];
 type Repair = { proposal_id: string; target: string };
-type Progress = { proposal: string; approval: string; commit: string; verification: string; recovery: string };
+type Progress = {
+  proposal: string; target: string; reasons: string[]; recovered: boolean;
+  approval: string; commit: string; verification: string; recovery: string;
+};
 
 export function AlignmentReview({ projectId, readOnly, search = '', canReadBuilds, onUnauthorized, render }: Props) {
   const { deny } = useReview();
@@ -102,10 +113,10 @@ export function AlignmentReview({ projectId, readOnly, search = '', canReadBuild
       active.c_commit === (delivery.build_commit || detail.committed_sha) && active.b_version === batch &&
       active.integrity === 'verified' && page.impacts_verified === true;
     const impact = page.impacts?.find(item => item.ref === ref);
-    const recovered = verified && impact?.status === 'recovered' && impact.causes.length > 0 &&
+    const recovered = verified === true && impact?.status === 'recovered' && impact.causes.length > 0 &&
       impact.causes.every(cause => cause.recovery_basis);
     setProgress({
-      proposal,
+      proposal, target: ref, recovered, reasons: origin.disabled[ref] ?? [],
       approval: detail.status === 'approved' ? `已批准 · 修订 ${detail.current_revision}` : detail.status === 'rejected' ? '已驳回' : '待审校',
       commit: detail.committed_sha || '未提交',
       verification: verified ? `通过 · 发布 ${active.release_id}` : delivery?.state === 'failed' ? '构建失败' : '尚未核实生效',
@@ -120,55 +131,62 @@ export function AlignmentReview({ projectId, readOnly, search = '', canReadBuild
   }, [projectId]);
   return <>
     {linked && <p className="mb-3 text-sm [overflow-wrap:anywhere]">来源候选 · {job ?? '未知构建'} / {batch ?? '未知批次'} {entity}</p>}
-    <section hidden={!!id} className="mb-3 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-sm [overflow-wrap:anywhere]">
-      <h2 className="font-semibold">B-C 双向对齐</h2>
-      {report && !matches && <p role="alert">来源报告仅供历史追溯。预期批次 {batch ?? '未知'}，当前对齐批次 {report.b_version ?? '未核实'}。请返回快照差异核对最新候选。</p>}
-      {matches && report?.b_version && <p>对齐批次 · {report.b_version}</p>}
-      <p>缺少表关联证明、依据已撤回或定义受损时禁止取数。批准和提交后还须重验发布与恢复依据。</p>
+    <Panel hidden={!!id} title="B-C 双向对齐" className="mb-3 space-y-3 text-[14px] [overflow-wrap:anywhere]"
+      badge={matches && report?.b_version && <StatusBadge className="whitespace-normal" tone="info">对齐批次 · {report.b_version}</StatusBadge>}>
+      {report && !matches && <Notice tone="danger">来源报告仅供历史追溯。预期批次 {batch ?? '未知'}，当前对齐批次 {report.b_version ?? '未核实'}。请返回快照差异核对最新候选。</Notice>}
+      <Notice tone="warning">缺少表关联证明、依据已撤回或定义受损时禁止取数。批准和提交后还须重验发布与恢复依据。</Notice>
       <p>按证据优先级分批核对。离线关联和上游过滤仅作证据，不能直接套用到在线 SQL。</p>
-      <div className="flex flex-wrap items-center gap-2">
+      <Toolbar className="items-end [&>div]:items-end" actions={<Button disabled={busy} onClick={() => void load()}>刷新对齐结果</Button>}>
         {!readOnly && matches && <>
-          <label>本批目标上限 <input className={field + ' w-20'} type="number" min={1} max={100} value={limit}
-            onChange={e => setLimit(e.target.value)} /></label>
-          <button className={field} disabled={!valid || busy} onClick={() => void load(true)}>
+          <TextField id="alignment-limit" label="本批目标上限" size="medium" type="number" min={1} max={100} value={limit}
+            onValue={setLimit} error={!valid && '每批请选择 1–100 个目标。'} />
+          <Button variant="primary" disabled={!valid || busy} onClick={() => void load(true)}>
             {report?.remaining ? '继续扫描' : '扫描对齐目标'}
-          </button>
-          {!valid && <span role="alert">每批请选择 1–100 个目标。</span>}
+          </Button>
         </>}
-        <button className={field} disabled={busy} onClick={() => void load()}>刷新对齐结果</button>
-      </div>
-      {error && <p role="alert">{error}</p>}
+      </Toolbar>
+      {error && <Notice tone="danger">{error}</Notice>}
       {busy && <p role="status">正在核对对齐进度…</p>}
       {matches && report && <p role="status">本批处理 {report.processed} · 剩余 {report.remaining} · 失败 {report.failed}</p>}
-      <div className="max-h-[55vh] space-y-2 overflow-y-auto">
-        {matches && report?.items?.map((row, i) => <article key={i} className="grid gap-3 rounded-xl bg-[var(--tint)] p-3 lg:grid-cols-2">
-          <div className="min-w-0">
-            <h3 className="font-medium">{row.direction === 'term_to_b' ? '授权术语找 B' : 'B2/B3 反查 C'} · {row.target}</h3>
-            {row.evidence.map((text, k) => <p key={k} className="whitespace-pre-wrap">{text}</p>)}
-          </div>
-          <div className="min-w-0 space-y-1">
-            <p>{row.reason}</p>
-            {[row.previous_proposal_id, row.proposal_id].map((ref, n) => ref && <button key={n} className={field} disabled={busy}
+      {matches && !busy && !error && report?.items?.length === 0 && <EmptyState title="本批暂无对齐目标"/>}
+      {matches && !!report?.items?.length && <TableContainer aria-label="对齐目标与证据" stickyHeader className="max-h-[55vh]">
+        <table className="min-w-[600px] table-fixed">
+          <thead><tr><th scope="col">目标与原因</th><th scope="col" className="w-2/5">关联证据</th><th scope="col">提案与修复</th></tr></thead>
+          <tbody>{report.items.map((row, i) => <tr key={row.proposal_id ?? `${row.direction}-${row.target}-${i}`} className="align-top">
+          <th scope="row" className="space-y-2 font-normal">
+            <StatusBadge tone="neutral">{row.direction === 'term_to_b' ? '授权术语找 B' : 'B2/B3 反查 C'}</StatusBadge>
+            <p className="font-mono font-semibold">{row.target}</p>
+            <p className="text-[var(--sub)]">{row.reason}</p>
+          </th>
+          <td>{row.evidence.length ? <ol className="list-decimal space-y-2 pl-4">
+            {row.evidence.map((text, k) => <li key={k} className="whitespace-pre-wrap">{text}</li>)}
+          </ol> : '暂无关联证据'}</td>
+          <td><div className="flex flex-wrap gap-2">
+            {[row.previous_proposal_id, row.proposal_id].map((ref, n) => ref && <Button key={n} size="sm" className="max-w-full whitespace-normal" disabled={busy}
               onClick={e => {
                 if (n && linked) setRepair({ proposal_id: ref, target: row.target });
                 trigger.current = e.currentTarget;
                 setId(ref);
-              }}>{n ? '核对提案 ' : '上次提案 '}{ref}</button>)}
-            {!row.proposal_id && <p>本次未生成提案</p>}
-            {linked && canReadBuilds && row.proposal_id && <button className={field} disabled={busy}
-              onClick={() => void readProgress({ proposal_id: row.proposal_id!, target: row.target })}>回读修复进度</button>}
-          </div>
-        </article>)}
-      </div>
+              }}>{n ? '核对提案 ' : '上次提案 '}{ref}</Button>)}
+            {!row.proposal_id && <StatusBadge tone="neutral">本次未生成提案</StatusBadge>}
+            {linked && canReadBuilds && row.proposal_id && <Button size="sm" disabled={busy}
+              onClick={() => void readProgress({ proposal_id: row.proposal_id!, target: row.target })}>回读修复进度</Button>}
+          </div></td>
+          </tr>)}</tbody>
+        </table>
+      </TableContainer>}
       {matches && canReadBuilds && repair && !report?.items?.some(row => row.proposal_id === repair.proposal_id) &&
-        <button className={field} disabled={busy} onClick={() => void readProgress(repair)}>回读修复进度</button>}
-      {matches && progress && <ol aria-label="修复进度">
-        <li>提案 · {progress.proposal}</li>
+        <Button disabled={busy} onClick={() => void readProgress(repair)}>回读修复进度</Button>}
+      {matches && progress && <ol aria-label="修复进度" className="grid gap-2 rounded-xl bg-[var(--tint2)] p-4 text-[13px] sm:grid-cols-2">
+        <li className="font-semibold sm:col-span-2">受影响定义 · <code>{progress.target}</code></li>
+        {!!progress.reasons.length && <li className="sm:col-span-2">来源批次停用原因 · {progress.reasons.join('、')}</li>}
+        <li className="sm:col-span-2">提案 · {progress.proposal}</li>
         <li>审批 · {progress.approval}</li><li>提交 · {progress.commit}</li>
-        <li>重验 · {progress.verification}</li><li>恢复 · {progress.recovery}</li>
+        <li>重验 · {progress.verification}</li>
+        <li className={progress.recovered ? 'font-semibold text-[var(--success)]' : 'font-semibold text-[var(--danger)]'}>恢复 · {progress.recovery}</li>
       </ol>}
-    </section>
-    {id && <button className={field} ref={back} onClick={() => { setId(''); void load(); }}>返回对齐结果</button>}
+    </Panel>
+    {id && <Button ref={back} onClick={() => { setId(''); void load(); }}>返回对齐结果</Button>}
     {matches && (!linked || id) && <div key={id || round}>{render(id || undefined)}</div>}
   </>;
 }
