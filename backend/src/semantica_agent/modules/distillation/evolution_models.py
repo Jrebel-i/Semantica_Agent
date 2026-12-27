@@ -81,6 +81,9 @@ class ProjectEvolutionPolicy(Base):
     auto_alignment_actor_user_id: Mapped[str | None] = mapped_column(sa.String(64))
     auto_alignment_daily_cap: Mapped[int] = mapped_column(server_default="10")
     tier0_auto_enabled: Mapped[bool] = mapped_column(server_default=sa.false())
+    allow_mcp_knowledge_contributions: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=False, server_default=sa.false()
+    )
     daily_llm_call_budget: Mapped[int] = mapped_column(server_default="200")
     budget_timezone: Mapped[str] = mapped_column(sa.String(64), server_default="Asia/Shanghai")
     policy_version: Mapped[int] = mapped_column(server_default="1")

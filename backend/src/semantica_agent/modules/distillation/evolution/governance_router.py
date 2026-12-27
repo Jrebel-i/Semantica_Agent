@@ -36,6 +36,7 @@ class PolicyInput(BaseModel):
     auto_alignment_actor_user_id: str | None = Field(default=None, min_length=1, max_length=64)
     auto_alignment_daily_cap: int = Field(default=10, ge=0, le=10000)
     tier0_auto_enabled: bool = False
+    allow_mcp_knowledge_contributions: bool = False
 
 
 class PolicyData(PolicyInput):
@@ -106,15 +107,27 @@ def put_policy(request: Request, project_id: str, payload: PolicyInput) -> ApiEn
             ProjectEvolutionPolicy, project_id, with_for_update=True, populate_existing=True
         )
         if row is None:
-            row = ProjectEvolutionPolicy(project_id=project_id, **payload.model_dump())
+            # GET exposes the default policy as version 1 before the first write.
+            row = ProjectEvolutionPolicy(
+                project_id=project_id,
+                policy_version=PolicyData().policy_version,
+                **payload.model_dump(),
+            )
         else:
             for field, value in payload.model_dump(exclude_unset=True).items():
                 setattr(row, field, value)
-            row.policy_version += 1
+        row.policy_version += 1
         if row.auto_alignment_enabled and not row.auto_alignment_actor_user_id:
             raise AppError.invalid("AUTO_ALIGNMENT_ACTOR_REQUIRED", "启用自动对齐必须指定执行人")
-        # Revocation must never prevent a maintainer from disabling the job.
-        if row.auto_alignment_enabled or payload.auto_alignment_actor_user_id:
+        # Revocation must never prevent a maintainer from disabling auto-alignment
+        # or independently disabling MCP knowledge contributions.
+        disabling_mcp_only = (
+            payload.model_fields_set == {"allow_mcp_knowledge_contributions"}
+            and not payload.allow_mcp_knowledge_contributions
+        )
+        if not disabling_mcp_only and (
+            row.auto_alignment_enabled or payload.auto_alignment_actor_user_id
+        ):
             service.check_actor(db, project_id, row.auto_alignment_actor_user_id, assets=True)
         row.updated_by_user_id = uid
         row.updated_at = _utc_now()
