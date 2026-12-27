@@ -1,5 +1,9 @@
 import { useId, useState } from 'react';
 import type { BuildPage } from '../lib/buildsApi';
+import { ChevronDown } from 'lucide-react';
+import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
+import { Panel } from './ui/Panel';
 import { StatusBadge } from './ui/StatusBadge';
 
 const categories = new Map([
@@ -22,11 +26,10 @@ const unknown = ['影响范围未知', '请核实未识别的原因代码并联�
 export function AssetImpacts({ items, verified }: { items: BuildPage['impacts']; verified?: BuildPage['impacts_verified'] }) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const prefix = useId();
-  if (verified === false) return <p role="alert">当前发布清单摘要无法核验，影响状态未知</p>;
+  if (verified === false) return <Notice tone="danger">当前发布清单摘要无法核验，影响状态未知</Notice>;
   if (!items?.length) return null;
   return (
-    <section aria-label="资产影响" className="space-y-2 [overflow-wrap:anywhere]">
-      <h3 className="font-semibold">资产影响 · {items.length}</h3>
+    <Panel variant="section" title={`资产影响 · ${items.length}`} aria-label="资产影响" className="space-y-2 [overflow-wrap:anywhere]">
       {items.map((asset, index) => {
         const remaining = asset.causes.filter(c => !c.recovery_basis?.trim()).length;
         const recovered = asset.status === 'recovered' && remaining === 0 && asset.causes.length > 0;
@@ -34,12 +37,15 @@ export function AssetImpacts({ items, verified }: { items: BuildPage['impacts'];
         const open = expanded === asset.ref;
         const id = `${prefix}-${index}`;
         return (
-          <article key={asset.ref} className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3">
-            <button type="button" className="w-full cursor-pointer text-left font-medium" aria-expanded={open}
+          <article key={asset.ref} className="wb-card p-3">
+            <Button variant="ghost" className="w-full flex-wrap justify-start whitespace-normal text-left" aria-expanded={open}
               aria-controls={id} onClick={() => setExpanded(open ? null : asset.ref)}>
-              {asset.ref} · {label} · {remaining} 项未解除 / 共 {asset.causes.length} 项
-            </button>
-            {!recovered && <p className="text-[var(--sub)]">{remaining ? `仍有 ${remaining} 项原因未解除` : '恢复状态尚未核实'}，暂禁止恢复取数</p>}
+              <StatusBadge className="min-w-0 whitespace-normal" tone={recovered ? 'green' : 'danger'}>
+                {asset.ref} · {label} · {remaining} 项未解除 / 共 {asset.causes.length} 项
+              </StatusBadge>
+              <ChevronDown aria-hidden size={16} className={`ml-auto ${open ? 'rotate-180' : ''}`} />
+            </Button>
+            {!recovered && <Notice role="note" tone="warning">{remaining ? `仍有 ${remaining} 项原因未解除` : '恢复状态尚未核实'}，暂禁止恢复取数</Notice>}
             <ul id={id} hidden={!open} className="divide-y divide-[var(--line)]">
               {open && asset.causes.map(cause => {
                 const [category, action] = categories.get(cause.cause_code) ?? unknown;
@@ -60,6 +66,6 @@ export function AssetImpacts({ items, verified }: { items: BuildPage['impacts'];
           </article>
         );
       })}
-    </section>
+    </Panel>
   );
 }

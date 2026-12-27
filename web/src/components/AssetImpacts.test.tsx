@@ -46,7 +46,7 @@ it('keeps the remaining cause visible after a reviewed column repair', async () 
     ],
   }]} />);
   const user = userEvent.setup();
-  const summary = screen.getByText(/metric:air__rate · 禁止取数 · 1 项未解除/);
+  const summary = screen.getByRole('button', { name: /metric:air__rate · 禁止取数 · 1 项未解除/ });
   summary.focus();
   await user.keyboard('{Enter}');
   expect(screen.getByText('已解除 · 缺列')).toBeVisible();

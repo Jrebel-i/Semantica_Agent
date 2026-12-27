@@ -18,13 +18,13 @@ import { DocumentPolicy, policyLabel } from './DocumentPolicy';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 
-const secondary = 'wb-btn wb-btn-border disabled:opacity-50';
-const primary = 'wb-btn wb-btn-primary disabled:opacity-50';
-const stages: Record<string, string> = {
-  queued: '排队中', graph: '写入图索引', vectors: '写入向量索引',
-  missing_index: '索引缺失，需重新构建',
-  verify: '完整性校验', published: '已发布', failed: '构建失败',
-};
+import { BuildHistoryTable, BuildStage } from './BuildHistoryTable';
+import { Button } from './ui/Button';
+import { TextField } from './ui/FormControls';
+import { Notice } from './ui/Notice';
+import { PageControls } from './ui/PageControls';
+import { Panel } from './ui/Panel';
+import { Toolbar } from './ui/Toolbar';
 
 const rollbackErrors: Partial<Record<string, string>> = {
   BUILD_QUEUE_LOCKED: '项目已有构建任务，请等待任务完成。',
@@ -116,6 +116,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   const [notice, setNotice] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [rollbackError, setRollbackError] = useState('');
+  const [rollbackUnverified, setRollbackUnverified] = useState(false);
   const [preview, setPreview] = useState<RollbackPreview | null>(null);
   const [mode, setMode] = useState<BuildMode>('full');
   const [reason, setReason] = useState<string | null>(null);
@@ -126,6 +127,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   const [needsFull, setNeedsFull] = useState(false);
   const [validation, setValidation] = useState('');
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const target = useRef<HTMLElement>(null);
   const guard = useRef(new RequestGenerationGuard());
   const [request, setRequest] = useState({ page: 1 });
@@ -149,6 +151,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
     setNotice('');
     setValidation('');
     setRollbackError('');
+    setRollbackUnverified(false);
     if (result.kind === 'unauthorized') unauthorized.current?.(result);
     // Governance has additional grants. A fresh jobs read independently checks builds:manage.
     if (governance && result.kind === 'forbidden' && !result.message?.includes('builds:manage')) {
@@ -179,6 +182,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
       }
       setProblem(null);
       setHistory(result.data);
+      setRollbackUnverified(false);
       const check = rollbackCheck.current;
       if (check) {
         rollbackCheck.current = null;
@@ -203,7 +207,8 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
   }, [project.project_id, request, warehouse]);
 
   useEffect(() => {
-    if (focusId && target.current) {
+    if (focusId && history?.items.some(job => job.job_id === focusId) && target.current) {
+      setSelectedId(focusId);
       target.current.focus();
       setFocusId(null);
     }
@@ -229,18 +234,22 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
     setNotice('');
     if (accessDenied(result)) return;
     if (!result.ok || !result.data) {
+      const uncertain = Boolean(confirmation && (result.httpStatus < 400 || result.httpStatus >= 500));
       const message = rollbackErrors[result.code] ??
-        (confirmation && (result.httpStatus < 400 || result.httpStatus >= 500)
+        (uncertain
           ? '未能确认回滚结果，请核对当前生效版本。' : result.message);
+      if (uncertain || result.code === 'RELEASE_CHANGED') setRollbackUnverified(true);
       setRollbackError(result.ok ? '未收到完整的版本信息，请重新核对。' : `${message}（${result.code}）`);
     } else if (result.data.current?.release_id !== history.current?.release_id ||
       result.data.target?.release_id !== releaseId) {
+      setRollbackUnverified(true);
       setRollbackError('版本已变化，请重新对比。');
     } else if (!confirmation) {
       setPreview(result.data);
       return;
     } else {
       rollbackCheck.current = result.data;
+      setRollbackUnverified(true);
       setNotice(`回滚目标 ${releaseId} · 待回读生效版本`);
     }
     setPreview(null);
@@ -313,69 +322,83 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
     <RequestStateView state={problem ?? { kind: 'loading', label: '正在读取构建记录…' }} />
   </section>;
 
+  const fullBuild = <Button disabled={locked} variant={history.current ? 'secondary' : 'primary'}
+    onClick={() => openConfirmation('full')}>全量构建</Button>;
+  const active = history.items.find(item => item.job_id === history.active_job_id);
+  const currentUnverified = !!rollbackCheck.current || rollbackUnverified;
+  const job = history.items.find(item => item.job_id === (focusId ?? selectedId)) ?? active ?? history.items[0];
   return (
-    <section className="space-y-4 text-[13px] [overflow-wrap:anywhere]">
-      <PageHeader title="双轨构建" actions={
-        <>
-          {canGovernDocuments && history.current && project.status === 'active' && (
-            <DocumentPolicy projectId={project.project_id} locked={locked} accessDenied={result => accessDenied(result, true)}
-              onSubmitted={jobId => {
-                setNotice(jobId ? 'A 区候选已提交，发布成功后切换。' : '未能确认提交结果，请先核对构建记录。');
-                setFocusId(jobId ?? null);
-                setChecking(true);
-                setRequest({ page: 1 });
-              }} />
-          )}
-          <button className={secondary} disabled={submitting} onClick={() => { setChecking(true); setRequest({ page: history.page }); }}>
-            <RefreshCw size={14} aria-hidden="true" />刷新构建记录
-          </button>
-          {canColdstart && <button type="button" className={secondary} disabled={locked || !!history.current}
-            onClick={event => { if (event.detail <= 1) void coldstart(); }}>R0 纯 B 区冷启动发布</button>}
-          <button className={secondary} disabled={locked} onClick={() => openConfirmation('full')}>全量构建</button>
-          <button className={primary} disabled={locked || !history.current}
-            onClick={() => openConfirmation('incremental')}>增量构建</button>
-        </>
-      } />
-      <p className="text-[var(--muted)]">仅证据修订可沿用同一提交。请按发布号核对生效内容，候选失败不会替换原发布。</p>
-      {canColdstart && <p className="text-[var(--sub)]">仅限首次发布。A、C 区为空时，可用 R0 仅发布已确认的 B1/B2/B3 与粒度，跳过空 C 区校验。发布成功后即可使用历史 SQL 发现与冷启动。</p>}
-      {history.active_job_id && <p>构建中 · {history.active_job_id} · 候选校验通过后切换</p>}
-      {!rollbackCheck.current && <AssetImpacts items={history.impacts} verified={history.impacts_verified} />}
-      {rollbackError && <p role="alert">{rollbackError}</p>}
-      {notice && <p role="status">{notice}</p>}
-      {problem && <RequestStateView state={problem} />}
-      <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-        {history.current ? (
-          <>
-            <h3 className="font-semibold text-[var(--accent)]">{rollbackCheck.current ? '回滚前版本' : '当前生效版本'} · {history.current.release_id}</h3>
-            <BuildDiagram job={history.current} warehouse={warehouse} />
-          </>
-        ) : <p>暂无生效版本，首次发布请先全量构建。</p>}
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-[15px] font-semibold">构建记录 · {history.total}</h3>
-        {history.active_job_id && (
-          <button className={secondary} onClick={() => {
-            setFocusId(history.active_job_id);
-            setRequest({ page: 1 });
-          }}>查看进行中的任务 · {history.active_job_id}</button>
-        )}
-      </div>
-      {!warehouse && history.report && <BuildImpact report={history.report} />}
-      {history.items.length === 0 && (
-        <EmptyState icon={<Layers size={24} />} title="暂无构建记录"
-          description="首次发布请点击右上角「全量构建」生成图索引与向量索引，通过校验后自动切换为生效版本。" />
-      )}
-      {history.items.map(job => (
-        <article key={job.job_id} ref={focusId === job.job_id ? target : undefined} tabIndex={-1}
-          className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 focus:outline-[var(--accent)]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="font-semibold">{job.mode === 'full' ? '全量' : '增量'} · {job.job_id}</h4>
-            <StatusBadge tone={job.status === 'failed' || job.stage === 'missing_index' ? 'danger' : job.status === 'succeeded' ? 'green' : 'amber'}>
-              {job.status !== 'succeeded' && '候选 · '}
-              {job.status === 'pending_dispatch' ? '等待调度' : stages[job.stage] ?? '等待状态更新'}
-            </StatusBadge>
+    <section className="min-w-0 space-y-5 text-[13px] [overflow-wrap:anywhere]">
+      <PageHeader title="双轨构建" subtitle="仅证据修订可沿用同一提交。请按发布号核对生效内容，候选失败不会替换原发布。"
+        actions={<Button leadingIcon={<RefreshCw size={16} aria-hidden />} disabled={submitting} loading={checking}
+          onClick={() => { setChecking(true); setRequest({ page: history.page }); }}>刷新构建记录</Button>} />
+      <Panel className="space-y-4">
+        <div className="grid gap-4 md:grid-cols-[2fr_1fr_1fr]">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--accent)]">
+              {currentUnverified ? '回滚前版本' : '当前生效版本'} · {history.current?.release_id ?? '尚未发布'}
+            </h2>
+            {!history.current && <p>暂无生效版本，首次发布请先全量构建。</p>}
           </div>
-          <p className="text-[var(--muted)]">{new Date(job.created_at).toLocaleString()} · {job.trigger_reason}</p>
+          <div><p className="mb-1 text-[var(--sub)]">在途任务</p>
+            {history.active_job_id ? <Button size="sm" className="max-w-full whitespace-normal" onClick={() => {
+              setFocusId(history.active_job_id);
+              if (!active) setRequest({ page: 1 });
+            }}>查看进行中的任务 · {history.active_job_id}</Button> : '暂无在途任务'}
+          </div>
+          <div><p className="mb-1 text-[var(--sub)]">候选状态</p>
+            {active ? <BuildStage job={active} /> : <StatusBadge tone="neutral">
+              {history.active_job_id ? '请查看在途任务' : '暂无在途候选'}
+            </StatusBadge>}
+          </div>
+        </div>
+        {history.current && <BuildDiagram job={history.current} warehouse={warehouse} />}
+      </Panel>
+      <div className={`grid gap-4 ${history.current ? 'lg:grid-cols-2' : ''}`}>
+        <Panel title={history.current ? '常规更新' : '首次发布'} description={history.current ? '复用未变向量，重新校验受影响对象。' : '首次全量构建将生成图索引和向量索引。'}>
+          <Toolbar>
+            {!history.current && fullBuild}
+            <Button variant={history.current ? 'primary' : 'secondary'} disabled={locked || !history.current}
+              onClick={() => openConfirmation('incremental')}>增量构建</Button>
+            {canColdstart && !history.current && <Button disabled={locked}
+              onClick={event => { if (event.detail <= 1) void coldstart(); }}>R0 纯 B 区冷启动发布</Button>}
+          </Toolbar>
+          {canColdstart && !history.current && <p className="mt-2 text-[var(--sub)]">仅限首次发布。A、C 区为空时，可用 R0 仅发布已确认的 B1/B2/B3 与粒度，跳过空 C 区校验。发布成功后即可使用历史 SQL 发现与冷启动。</p>}
+        </Panel>
+        {history.current && <Panel title="全量重建与策略" badge={<StatusBadge tone="amber">需核对影响</StatusBadge>}
+          description="校验通过后整版切换。回滚请在构建记录中选择历史版本并核对差异。">
+          <Toolbar>
+            {fullBuild}
+            {canGovernDocuments && project.status === 'active' && (
+              <DocumentPolicy projectId={project.project_id} locked={locked} accessDenied={result => accessDenied(result, true)}
+                onSubmitted={jobId => {
+                  setNotice(jobId ? 'A 区候选已提交，发布成功后切换。' : '未能确认提交结果，请先核对构建记录。');
+                  setFocusId(jobId ?? null);
+                  setChecking(true);
+                  setRequest({ page: 1 });
+                }} />
+            )}
+          </Toolbar>
+        </Panel>}
+      </div>
+      {!currentUnverified && <AssetImpacts items={history.impacts} verified={history.impacts_verified} />}
+      {rollbackError && <Notice tone="danger">{rollbackError}</Notice>}
+      {notice && <Notice>{notice}</Notice>}
+      {problem && <RequestStateView state={problem} />}
+      {!warehouse && history.report && <BuildImpact report={history.report} />}
+      <Panel variant="section" title={`构建记录 · ${history.total}`} className="space-y-3">
+        {!job ? <EmptyState icon={<Layers size={24} />} title="暂无构建记录"
+          description="首次发布请点击「全量构建」，通过校验后自动切换为生效版本。" /> : <>
+          <BuildHistoryTable history={history} selected={job} locked={locked || !!preview}
+            currentUnverified={currentUnverified}
+            onSelect={setFocusId} onCompare={release => void rollback(release)} />
+          <PageControls prefix="build" page={history.page} totalPages={history.total_pages} total={history.total}
+            busy={submitting || checking} setPage={update => { setSelectedId(null); setRequest({ page: update(history.page) }); }} />
+          <article id="build-detail" ref={target} tabIndex={-1} aria-label="构建详情" className="wb-card space-y-3 p-4">
+          <Toolbar>
+            <h3 className="font-semibold">构建详情 · <span>{job.job_id}</span></h3>
+            <BuildStage job={job} />
+          </Toolbar>
           <BuildDiagram job={job} warehouse={warehouse} />
           {canDebug && job.release_id && job.status === 'succeeded' && job.integrity === 'verified' && (
             <Link className="mr-4 inline-block text-[var(--accent)] underline underline-offset-4"
@@ -388,52 +411,34 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
               to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'diff' })
                 + '?job_id=' + encodeURIComponent(job.job_id)}>查看快照差异</Link>
           )}
-          {job.status === 'succeeded' && job.release_id && history.current?.release_id &&
-            job.release_id !== history.current.release_id && (
-              <button className={secondary} disabled={locked || !!preview}
-                onClick={() => void rollback(job.release_id!)}>
-                对比并回滚
-              </button>
-            )}
           {job.status === 'failed' && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-red-700 dark:text-red-300">{job.failure || '未提供失败原因'}</p>
-              {job.document_mode && <p>重试沿用当前生效策略。策略变更需重新进入 A 区治理。</p>}
-              <button className={secondary} disabled={locked || (job.mode === 'incremental' && !history.current)}
+            <Notice role="note" tone="danger" action={
+              <Button disabled={locked || (job.mode === 'incremental' && !history.current)}
                 onClick={() => openConfirmation(job.mode === 'incremental' ? 'incremental' : 'full', job.trigger_reason)}>
                 {job.mode === 'incremental' ? '重试增量构建' : '重试全量构建'}
-              </button>
-            </div>
+              </Button>
+            }>
+              <p>{job.failure || '未提供失败原因'}</p>
+              {job.document_mode && <p>重试沿用当前生效策略。策略变更需重新进入 A 区治理。</p>}
+            </Notice>
           )}
-        </article>
-      ))}
-      {history.total_pages > 1 && (
-        <nav aria-label="构建记录分页" className="flex items-center justify-center gap-3">
-          <button className={secondary} disabled={submitting || history.page <= 1}
-            onClick={() => setRequest({ page: history.page - 1 })}>上一页</button>
-          {history.page} / {history.total_pages}
-          <button className={secondary} disabled={submitting || history.page >= history.total_pages}
-            onClick={() => setRequest({ page: history.page + 1 })}>下一页</button>
-        </nav>
-      )}
+          </article>
+        </>}
+      </Panel>
       {preview && (
-        <AccessibleModal open title="核对回滚版本" maxWidthClass="max-w-3xl"
+        <AccessibleModal open tone="danger" title="核对回滚版本" maxWidthClass="max-w-3xl"
           description="只切换生效版本及同批索引，保留最新来源、Git 历史和草稿。"
           onClose={() => { if (!submitting) setPreview(null); }}>
           <ReleaseComparison preview={preview} warehouse={warehouse} />
-          {policyMismatch && <p role="alert" className="mt-3 text-red-700 dark:text-red-300">
+          {policyMismatch && <Notice tone="danger" className="mt-3">
             A 区模式或召回设置不同，无法直接回滚。请先通过 A 区治理核对并发布策略变更。
-          </p>}
-          {targetUnavailable && (
-            <p role="alert" className="mt-3 text-red-700 dark:text-red-300">
-              回滚目标不可用。请在完整性校验通过后重新对比。
-            </p>
-          )}
+          </Notice>}
+          {targetUnavailable && <Notice tone="danger" className="mt-3">回滚目标不可用。请在完整性校验通过后重新对比。</Notice>}
           <div className="mt-4 flex justify-end gap-2">
-            <button className={secondary} disabled={submitting} onClick={() => setPreview(null)}>取消</button>
-            <button className={primary} disabled={locked || !!targetUnavailable || !!policyMismatch} onClick={() => void rollback(preview.target.release_id, preview)}>
+            <Button disabled={submitting} onClick={() => setPreview(null)}>取消</Button>
+            <Button variant="danger" disabled={locked || !!targetUnavailable || !!policyMismatch} onClick={() => void rollback(preview.target.release_id, preview)}>
               {submitting ? '正在回滚…' : '确认回滚'}
-            </button>
+            </Button>
           </div>
         </AccessibleModal>
       )}
@@ -443,17 +448,14 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           : '以当前生效版本为基准，复用未变向量并重验受影响对象。完整性校验后按策略发布，受损路径可能被隔离。'}
         onClose={editor.dismiss}>
         <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
-          <label className="block">触发原因
-            <input className="mt-2 block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2"
-              maxLength={200} required value={reason ?? ''} disabled={submitting}
-              onChange={event => setReason(event.target.value)} />
-          </label>
-          {validation && <p role="alert">{validation}</p>}
+          <TextField id="build-reason" label="触发原因" size="medium" maxLength={200} required value={reason ?? ''}
+            disabled={submitting} onValue={setReason} />
+          {validation && <Notice tone="danger">{validation}</Notice>}
           {needsFull && mode === 'incremental' &&
-            <button type="button" className={secondary} onClick={() => { setMode('full'); setNeedsFull(false); setValidation(''); }}>切换到全量构建</button>}
+            <Button onClick={() => { setMode('full'); setNeedsFull(false); setValidation(''); }}>切换到全量构建</Button>}
           <div className="flex justify-end gap-2">
-            <button type="button" className={secondary} disabled={submitting} onClick={editor.dismiss}>取消</button>
-            <button className={primary} disabled={locked || !reason?.trim()}>{submitting ? '正在提交…' : '开始构建'}</button>
+            <Button disabled={submitting} onClick={editor.dismiss}>取消</Button>
+            <Button type="submit" variant="primary" disabled={locked || !reason?.trim()}>{submitting ? '正在提交…' : '开始构建'}</Button>
           </div>
         </form>
       </AccessibleModal>
