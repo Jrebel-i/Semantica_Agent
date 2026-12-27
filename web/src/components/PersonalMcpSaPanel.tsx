@@ -8,6 +8,7 @@ import { isValidProjectId } from '../lib/routes';
 import { FormError, SelectField, TextField } from './ui/FormControls';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { RequestGenerationGuard } from '../lib/apiClient';
+import type { components } from '../api/schema.generated';
 import type { SessionData } from '../lib/authApi';
 import {
   createPersonalServiceAccount,
@@ -166,7 +167,8 @@ function Onboarding({project, checks}: {project: OnboardingProject; checks: Chec
       <span>账号{status(checks?.identity)}</span><span>项目{status(checks?.project)}</span><span>范围{status(checks?.scope)}</span>
     </div>
     <h4 className="font-semibold">第二层 · 本机客户端</h4>
-    <p>服务端拒绝带 Origin 的请求，浏览器不可直连 MCP。用 Bash、curl 和 jq 在本机检查协议协商、10 项工具、首搜及 DELETE。首搜无结果表示连接成功，可换词再查。连接失败请检查地址和网络，鉴权失败请检查项目、SA 范围及有效期。</p>
+    <p>在线问数使用 10 项工具。外部 Agent 最多可用 13 项工具，含知识纠错、主动补充与本人回执查询。提交需项目开启知识贡献并由本人显式授权 SA。</p>
+    <p>服务端拒绝带 Origin 的请求，浏览器不可直连 MCP。用 Bash、curl 和 jq 在本机检查协议协商、基础工具、首搜及 DELETE。首搜无结果表示连接成功，可换词再查。连接失败请检查地址和网络，鉴权失败请检查项目、SA 范围及有效期。</p>
     <button className={secondary} onClick={async () => setScriptMessage(await copyToClipboard(script) ? '已复制本机自检脚本。' : '复制失败，请在通用 HTTP 标签手动复制。')}>复制本机自检脚本</button>
     {scriptMessage && <p role="status">{scriptMessage}</p>}
   </div>;
@@ -217,6 +219,7 @@ function ServiceAccounts({
   const [issueProjectId, setIssueProjectId] = useState('');
   const [nameSuffix, setNameSuffix] = useState('');
   const [selectedScope, setSelectedScope] = useState('knowledge_read');
+  const [allowContributions, setAllowContributions] = useState(false);
   const [expiresDays, setExpiresDays] = useState<number>(90);
   const [issueError, setIssueError] = useState<string | null>(null);
   const [issuing, setIssuing] = useState(false);
@@ -457,12 +460,14 @@ function ServiceAccounts({
     setSelectedScope(firstEnabled?.code ?? 'knowledge_read');
     setNameSuffix('');
     setExpiresDays(90);
+    setAllowContributions(false);
     setIssueError(null);
     setIssueOpen(true);
   };
 
   const handleChangeIssueProject = (nextProjId: string) => {
     setIssueProjectId(nextProjId);
+    setAllowContributions(false);
     const nextProj = issuableProjects.find((p) => p.project_id === nextProjId);
     const nextScopes = nextProj?.scopes ?? [];
     const currentStillValid = nextScopes.find(
@@ -495,12 +500,14 @@ function ServiceAccounts({
     const {generation, signal} = issuance.current.next();
     setIssuing(true);
     setIssueError(null);
-    const res = await createPersonalServiceAccount({
+    const payload: components['schemas']['CreateServiceAccountInput'] = {
       project_id: selectedIssueProject.project_id,
       name_suffix: trimmedSuffix,
       scope: selectedScopeMeta.code,
       expires_days: expiresDays,
-    }, signal);
+      allow_knowledge_contributions: allowContributions,
+    };
+    const res = await createPersonalServiceAccount(payload, signal);
     if (!issuance.current.isCurrent(generation)) return;
     setIssuing(false);
     if (res.aborted) return;
@@ -512,7 +519,8 @@ function ServiceAccounts({
     }
     const issued = res.data?.service_account;
     if (!res.ok || !res.data?.client_secret || !issued || !active(issued) || !liveAccess.current(issued) ||
-        issued.project_id !== selectedIssueProject.project_id || issued.scope !== selectedScopeMeta.code) {
+        issued.project_id !== selectedIssueProject.project_id || issued.scope !== selectedScopeMeta.code ||
+        (issued.allow_knowledge_contributions ?? false) !== allowContributions) {
       setIssueError(`${res.code === 'SA_NAME_CONFLICT' ? 'SA_NAME_CONFLICT · 账号已存在，请更换后缀。' : '无法确认签发结果，请检查账号列表。'} 请求号 ${res.requestId ?? '未知'}`);
       return;
     }
@@ -688,6 +696,9 @@ function ServiceAccounts({
                         项目：{accountProjectName(item)}（<span className="font-mono">{item.project_id}</span>）
                       </span>
                       <span>范围：{item.scope_label}</span>
+                      <span className="rounded-full bg-[var(--tint2)] px-2 py-0.5 font-medium">
+                        {item.allow_knowledge_contributions === true ? '允许知识贡献' : '未授权知识贡献'}
+                      </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
@@ -861,6 +872,11 @@ function ServiceAccounts({
             ))}
           </SelectField>
 
+          <label className="flex items-start gap-2 text-[13px]">
+            <input type="checkbox" className="mt-1" checked={allowContributions}
+              onChange={e => setAllowContributions(e.target.checked)} />
+            允许通过外部 MCP 提交知识纠错与补充（会使用项目每日调查额度，所有提交仍须维护者人工审校）
+          </label>
           </fieldset>
           {/* Pre-issue summary check */}
           <div
@@ -878,6 +894,9 @@ function ServiceAccounts({
             <div>
               权限范围：{selectedScopeMeta?.label ?? '-'}（需要权限：
               {(selectedScopeMeta?.required_permissions ?? []).join(', ') || '-'}）
+            </div>
+            <div>
+              知识贡献委托：{allowContributions ? '允许通过外部 MCP 提交纠错与补充（强制人工审校）' : '未授权（仅按上述范围使用）'}
             </div>
             <div>
               有效期：{expiresDays} 天 · 接入端点：

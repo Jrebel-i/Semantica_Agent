@@ -18,7 +18,24 @@ type Props = {
   renderProposal: (id:string, deny:()=>void)=>ReactNode;
 };
 
-const sourceKinds:Record<string,string>={clarification:'已完成澄清',correction:'用户纠错',ticket:'审定工单',sql:'脱敏历史 SQL'};
+const sourceKinds:Record<string,string>={
+  clarification:'已完成澄清',correction:'用户纠错',ticket:'审定工单',sql:'脱敏历史 SQL',
+  web_correction:'Web 用户纠错',mcp_gap:'外部 MCP · 知识缺口',
+  mcp_correction:'外部 MCP · 结构化纠错',mcp_supplement:'外部 MCP · 主动补充',
+};
+const contributionKinds:Record<string,string>={
+  concept:'业务概念',business_rule:'业务规则',metric:'指标口径',mapping:'物理映射',
+};
+
+function FeedbackBadges({item}:{item:Feedback}) {
+  if(!item.source_kind && !item.contribution_kind && !item.requires_manual_review) return null;
+  const badge='rounded-full bg-[var(--tint2)] px-2 py-0.5';
+  return <span className="my-1 flex flex-wrap gap-1 text-xs">
+    {item.source_kind && <span className={badge}>{sourceKinds[item.source_kind] ?? '其他'}</span>}
+    {item.contribution_kind && <span className={badge}>建议类型 · {contributionKinds[item.contribution_kind] ?? '其他'}</span>}
+    {item.requires_manual_review && <span className={badge+' font-medium text-[var(--accent)]'}>强制人工审校</span>}
+  </span>;
+}
 const channelLabels={gaps:'知识缺口',correction:'用户纠错',conversation:'对话演化',coldstart:'冷启动向导'};
 const labels:Record<string,string> = {
   open:'已入队', RESOLVED:'已解决', CONFLICTED:'存在冲突', UNRESOLVED:'未解决',
@@ -134,8 +151,14 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
           onClick={()=>setMobileDetail(false)}>返回问题列表</button>
         <h3 className="font-semibold">{item.question}</h3>
         <p className="text-xs text-[var(--muted)]">{item.item_id} · 发布版本 {item.release_id} · {labels[item.status]} · 触发 {item.trigger_count} 次</p>
+        <FeedbackBadges item={item}/>
         <dl className="space-y-2">
-          {item.source_kind && <Field title="候选来源" value={sourceKinds[item.source_kind] ?? '其他'}/>}
+          <Field title="建议业务域" value={item.domain_key ?? undefined}/>
+          <Field title="适用范围" value={typeof item.scope==='string' ? item.scope :
+            Object.entries(item.scope ?? {}).map(([key,value])=>`${key}：${value}`)}/>
+          <Field title="建议有效期" value={[
+            item.effective_from && `自 ${item.effective_from}`,item.effective_to && `至 ${item.effective_to}`,
+          ].filter(Boolean).join(' ')}/>
           <Field title="来源引用" value={item.source_refs}/>
           <Field title="目标引用" value={item.target_entity_ref}/>
           <Field title={channel==='correction'?'纠错原因':'登记原因'} value={item.reason}/>
@@ -225,6 +248,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
             className={control+' w-full text-left aria-pressed:border-[var(--accent)] '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
             onClick={()=>void inspect(row.item_id)}>
             <span className="block font-medium">{row.question}</span>
+            {(channel==='gaps' || channel==='correction') && <FeedbackBadges item={row}/>}
             <span className="text-xs text-[var(--muted)]">{labels[row.status]} · <span>触发 {row.trigger_count} 次</span></span>
           </button>
           {inline && item?.item_id===row.item_id && <>{detail}{proposal}</>}

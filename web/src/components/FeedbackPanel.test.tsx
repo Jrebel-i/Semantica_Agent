@@ -6,7 +6,7 @@ import {DistillationReviewPanel} from './DistillationReviewPanel';
 
 const project = {project_id:'proj_dw',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
 const gap:components['schemas']['FeedbackItem'] = {
-  channel:'gaps',source_kind:'',item_id:'g1',content_version:1,budget_epoch:0,question:'有效订单如何计算',reason:'信息不全',expected_definition:'',
+  channel:'gaps',source_kind:'',requires_manual_review:false,item_id:'g1',content_version:1,budget_epoch:0,question:'有效订单如何计算',reason:'信息不全',expected_definition:'',
   target_entity_ref:'',release_id:'v2',expert_hint:'',status:'BUDGET_EXHAUSTED',created_at:'2026-12-14T10:00:00Z',
   missing_concepts:['有效订单'],searched_scope:['订单口径'],candidate_b_tables:['orders'],
   budget:{model:'local-gen',version:'4'.repeat(64),window:32000,input_limit:26904,output_reserve:4096,
@@ -17,6 +17,26 @@ function reply(data:unknown,status=200){
   return new Response(JSON.stringify({data,code:status===200?'OK':'ERROR',message:'test',request_id:'r'}),{status});
 }
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+
+it.each([
+  ['correction','mcp_correction','结构化纠错',null,null,'线上订单','线上订单'],
+  ['gaps','mcp_supplement','主动补充','business_rule','业务规则',{地区:'华东',渠道:'线上'},'地区：华东、渠道：线上'],
+  ['gaps','mcp_supplement','主动补充','metric','指标口径','全渠道','全渠道'],
+] as const)('展示外部 MCP %s 来源与建议详情',async(channel,source_kind,source,contribution_kind,kind,scope,scopeText)=>{
+  const user=userEvent.setup();
+  const row={...gap,channel,source_kind,contribution_kind,requires_manual_review:true,domain_key:'订单域',scope,
+    effective_from:'2026-01-01',effective_to:'2026-12-31'};
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/g1')?row:{items:[row],total:1})));
+  render(<DistillationReviewPanel project={project} subView={channel}/>);
+  const card=await screen.findByRole('button',{name:/有效订单如何计算/});
+  expect(card).toHaveTextContent(`外部 MCP · ${source}`);
+  expect(card).toHaveTextContent('强制人工审校');
+  await user.click(card);
+  const detail=await screen.findByRole('article');
+  for(const text of [`外部 MCP · ${source}`,...(kind?[kind]:[]),'强制人工审校','订单域',scopeText,row.effective_from,row.effective_to]) {
+    expect(detail).toHaveTextContent(text);
+  }
+});
 
 it('loads gap evidence and retries once with a hint, keeping evidence on failure',async()=>{
   const user = userEvent.setup();

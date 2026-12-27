@@ -130,10 +130,17 @@ version=$(jq -er 'select(.jsonrpc=="2.0" and .id==1 and .error==null) | .result.
 echo "协议 $version"
 post '{"jsonrpc":"2.0","method":"notifications/initialized"}' 202
 post '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' 200
-jq -e --argjson expected '${JSON.stringify(standardTools)}' '
-  .jsonrpc=="2.0" and .id==2 and .error==null and (.result.tools | type=="array") and
-  (.result.tools | map(.name) | sort) == ($expected | sort)' "$tmp/body" >/dev/null || { echo '工具发现失败，预期 10 项标准工具'; exit 1; }
-echo '2 · 已发现 10 项工具'
+tool_count=$(jq -er --argjson expected '${JSON.stringify(standardTools)}' '
+  select(.jsonrpc=="2.0" and .id==2 and .error==null and (.result.tools | type=="array")) |
+  (.result.tools | map(.name)) as $names |
+  select(($names | length) == ($names | unique | length)) |
+  ($names | sort) as $sorted |
+  ($expected | sort) as $base |
+  (($expected + ["get_feedback_status"]) | sort) as $with_status |
+  (($expected + ["get_feedback_status","submit_knowledge_correction","submit_knowledge_supplement"]) | sort) as $full |
+  select($sorted == $base or $sorted == $with_status or $sorted == $full) |
+  ($names | length)' "$tmp/body") || { echo '工具发现失败，预期 10 项标准工具或合法扩展目录'; exit 1; }
+echo "2 · 已发现 $tool_count 项工具"
 post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_knowledge","arguments":{"query":"有效订单","top_k":8}}}' 200
 jq -er --arg project '${projectId}' --arg kind '${projectType}' '
   select(.jsonrpc=="2.0" and .id==3 and .error==null and (.result.isError // false)==false) | .result.structuredContent |

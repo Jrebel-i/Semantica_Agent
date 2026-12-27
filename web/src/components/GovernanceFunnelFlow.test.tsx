@@ -31,6 +31,39 @@ afterEach(() => vi.unstubAllGlobals());
 const click = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }));
 const change = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
 
+it.each([undefined,true])('读取外部 MCP 贡献策略并仅保存切换项，原值 %s', async initial => {
+  const writes: unknown[] = [];
+  start((path, method, body) => {
+    if (path !== 'governance/policy') return;
+    if (method === 'PUT') writes.push(body);
+    return ok({ ...policy, allow_mcp_knowledge_contributions: initial, ...Object(body), policy_version: 1 + writes.length });
+  });
+  await click('治理策略');
+  const toggle = await screen.findByLabelText(/允许外部 MCP 主动提交知识纠错与补充/);
+  expect(toggle).toHaveProperty('checked', initial ?? false);
+  fireEvent.click(toggle);
+  await click('保存治理策略');
+  await screen.findByText('治理策略已保存');
+  expect(writes).toEqual([{ allow_mcp_knowledge_contributions: !initial }]);
+  expect(toggle).toHaveProperty('checked', !initial);
+});
+
+it('治理策略保存返回相反的外部贡献开关值时拒绝假成功并保留草稿', async () => {
+  start((path, method) => {
+    if (path !== 'governance/policy') return;
+    if (method === 'PUT') return ok({ ...policy, allow_mcp_knowledge_contributions: true, policy_version: 2 });
+    return ok({ ...policy, allow_mcp_knowledge_contributions: true, policy_version: 1 });
+  });
+  await click('治理策略');
+  const toggle = await screen.findByLabelText(/允许外部 MCP 主动提交知识纠错与补充/);
+  expect(toggle).toHaveProperty('checked', true);
+  fireEvent.click(toggle);
+  await click('保存治理策略');
+  expect(await screen.findByRole('alert')).toHaveTextContent('INVALID_RESPONSE');
+  expect(screen.queryByText('治理策略已保存')).toBeNull();
+  expect(toggle).toHaveProperty('checked', false);
+});
+
 it('在工作台读取策略，独立开启 L0 并仅提交策略输入字段', async () => {
   const writes: unknown[] = [];
   start((path, method, body) => {
