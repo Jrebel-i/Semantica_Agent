@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache
 from hashlib import sha256
 from itertools import batched
@@ -16,8 +16,10 @@ from sqlalchemy.orm import Mapped, load_only, mapped_column
 
 from semantica_agent.core import llm_protocol
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.structured_output import ProtocolErrorInfo
 from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.documents.migrator import ProtocolRejectedError
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.request_budget import BudgetError
 from semantica_agent.semantic_audit import planning
@@ -26,7 +28,7 @@ from semantica_agent.semantic_audit.diagnostics import (
     format_diagnostic_fields,
 )
 
-from . import budget_ledger, semantic_extract, semantic_reduce
+from . import budget_ledger, semantic_extract, semantic_reduce, synthesis
 from .evidence_identity import Rule, parse_statement
 from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
@@ -118,8 +120,59 @@ def _continues_validation_retry(attempts, index):
     )
 
 
+def _continues_protocol(attempts, index):
+    return (
+        index > 0
+        and attempts[index - 1].get("version") == attempts[index].get("version")
+        and attempts[index - 1].get("outcome") == "protocol_rejected"
+        and attempts[index].get("protocol_parent") == attempts[index - 1].get("request")
+    )
+
+
+def _validate_protocol_chain(attempts):
+    parent = None
+    for index, entry in enumerate(attempts):
+        if not isinstance(entry, dict):
+            raise invalid()
+        if parent and (entry.get("version"), entry.get("tier")) != (
+            parent["version"],
+            parent.get("tier"),
+        ):
+            parent = None
+        checksum = entry.get("escalation_request_sha256" if "tier" in entry else "request_sha256")
+        if parent and checksum != parent["fallback_sha256"]:
+            raise invalid()
+        if parent and attempts[index - 1] is parent:
+            if (
+                not _continues_protocol(attempts, index)
+                or entry.get("count_map_batch") is not False
+            ):
+                raise invalid()
+        elif "protocol_parent" in entry:
+            raise invalid()
+        if entry.get("outcome") == "protocol_rejected":
+            if (
+                parent
+                or not entry.get("request")
+                or not entry.get("fenced_dispatch")
+                or entry.get("budget_error")
+                or entry.get("reconciled")
+                or not ProtocolErrorInfo(
+                    "unsupported_parameter", entry.get("parameter")
+                ).downgrade_eligible
+                or not entry.get("fallback_sha256")
+                or type(entry.get("version")) is not int
+                or not checksum
+                or entry["fallback_sha256"] == checksum
+            ):
+                raise invalid()
+            parent = entry
+    return parent
+
+
 def _charged_attempts(stage, attempts):
     """A replay has the same map charges during recovery and per-node validation."""
+    _validate_protocol_chain(attempts)
     seen = set()
     for index, entry in enumerate(attempts):
         if not isinstance(entry, dict) or "job" not in entry:
@@ -140,6 +193,7 @@ def _charged_attempts(stage, attempts):
                 and not counted
                 and not _continues_escalation(attempts, index)
                 and not _continues_validation_retry(attempts, index)
+                and not _continues_protocol(attempts, index)
             ):
                 raise invalid()
             seen.add(version)
@@ -175,7 +229,7 @@ def _recorded_outcome(row, spec):
             raise invalid()
     marker = row.attempts[-1]
     kind = marker.get("outcome")
-    if kind == "escalate_validation":
+    if kind in ("escalate_validation", "protocol_rejected"):
         if (
             row.state != "rejected"
             or row.result != {}
@@ -198,6 +252,7 @@ def _recorded_outcome(row, spec):
                 1
                 for a in row.attempts
                 if a.get("version") == marker.get("version")
+                and a.get("outcome") != "protocol_rejected"
                 and not a.get("reconciled")
                 and not a.get("budget_error")
             )
@@ -455,6 +510,7 @@ def _validate_record_receipts(
         return 0
     if not isinstance(attempts, list) or not isinstance(request_ids, list):
         raise invalid()
+    _validate_protocol_chain(attempts)
     used = 0
     pending_parent = None
     seen_tokens = set()
@@ -466,6 +522,10 @@ def _validate_record_receipts(
             if not isinstance(token, str) or not token.strip() or token in seen_tokens:
                 raise invalid()
             seen_tokens.add(token)
+            if "request_sha256" in attempt and attempt.get("request_id") != request_id(
+                run.run_id, token, stage
+            ):
+                raise invalid()
         if pending_parent is not None:
             if not _continues_escalation(attempts, index):
                 raise invalid()
@@ -477,6 +537,8 @@ def _validate_record_receipts(
             and attempt.get("parent_request") == "direct_repair"
             and not any(a.get("version") == attempt.get("version") for a in attempts[:index])
         ):
+            used += 1
+        elif attempt.get("tier") == "escalation" and _continues_protocol(attempts, index):
             used += 1
         elif "tier" in attempt or "parent_request" in attempt:
             raise invalid()
@@ -797,6 +859,7 @@ def reconcile(db, run, *, ack, bounded: bool = False):
             pending = record.attempts and record.attempts[-1].get("outcome") in {
                 "escalate_validation",
                 "retry_validation",
+                "protocol_rejected",
             }
             record.state = "rejected" if pending or _version_attempts(record, run) else "retry"
             record.request_ids = _restored_unsent_request_ids(
@@ -852,6 +915,26 @@ def configuration(
                 model=m.model,
                 version=m.version,
                 budget=m.window.version,
+                **(
+                    {
+                        "protocol": m.protocol,
+                        "anthropic_version": m.anthropic_version,
+                        "auth_mode": m.auth_mode,
+                        "thinking": {
+                            family: asdict(synthesis.stage_thinking_policy(m, family, stage2=True))
+                            for family in (
+                                "extract",
+                                "repair",
+                                "inventory",
+                                "audit",
+                                "verify",
+                                "reduce",
+                            )
+                        },
+                    }
+                    if synthesis.configured(m)
+                    else {}
+                ),
                 **({"disable_thinking": True} if getattr(m, "disable_thinking", False) else {}),
             )
             for m in models
@@ -877,6 +960,8 @@ def configuration(
         )
         if policy.escalation:
             config["escalation"] = policy.escalation.config_fingerprint
+            if policy.escalation.structured_output_profile:
+                config["escalation_output"] = asdict(policy.escalation.structured_output_profile)
         if partition_caps == "default":
             config["partition_caps"] = dict(semantic_verify.DEFAULT_PARTITION_CAPS)
         elif partition_caps is not None:
@@ -920,7 +1005,11 @@ def verify_run_origin(db, run, user_id, *, latest=False):
 
 def _version_attempts(row, run):
     return sum(
-        1 for a in row.attempts if a.get("version") == run.version and not a.get("reconciled")
+        1
+        for a in row.attempts
+        if a.get("version") == run.version
+        and not a.get("reconciled")
+        and a.get("outcome") != "protocol_rejected"
     )
 
 
@@ -1265,13 +1354,14 @@ class Journal:
         validate_prior=None,
         can_inherit: Callable[[dict], bool] | None = None,
         node_spec=None,
-        fallback_request=None,
-        fallback_fits=False,
+        escalation_body=None,
+        protocol_attempt=None,
         **metadata,
     ):
         stage = key[1]
         dispatch = {}
-        esc = self.calls.policy.escalation if fallback_request is not None else None
+        wire_fields = {}
+        esc = self.calls.policy.escalation if escalation_body else None
         cached_result = None
         with self.factory.begin() as db:
             run = self.lock(db)
@@ -1291,10 +1381,20 @@ class Journal:
                         and all(getattr(prior, k) == v for k, v in metadata.items())
                     )
                     split = None
-                    if prior and node_spec:
+                    reusable = prior and (
+                        prior.state == "verified"
+                        or (
+                            prior.state == "rejected"
+                            and prior.attempts
+                            and prior.attempts[-1].get("outcome") == "split"
+                        )
+                    )
+                    if reusable and matches and protocol_attempt:
+                        protocol_attempt(prior.attempts)
+                    if reusable and node_spec:
                         if not matches:
                             raise invalid()
-                        self._validate_tiers(db, parent, prior, esc, fallback_request)
+                        self._validate_tiers(db, parent, prior, esc, escalation_body)
                         split = _recorded_outcome(prior, node_spec)
                     if split and split.kind == "split":
                         inherited = dict(
@@ -1354,8 +1454,22 @@ class Journal:
             if row:
                 if row.inputs != inputs or any(getattr(row, k) != v for k, v in metadata.items()):
                     raise invalid()
+                if protocol_attempt:
+                    wire_fields = protocol_attempt(row.attempts)
+                    if (
+                        "protocol_parent" in wire_fields
+                        and row.attempts[-1].get("outcome") == "protocol_rejected"
+                    ):
+                        count_map_batch = False
+                        if wire_fields.get("tier") == "escalation":
+                            if (
+                                self._run_escalation_count(db, run, limit=esc.stage2_run_cap)
+                                >= esc.stage2_run_cap
+                            ):
+                                raise InvalidResponse("Escalation limit reached")
+                            dispatch = wire_fields
                 if node_spec:
-                    self._validate_tiers(db, run, row, esc, fallback_request)
+                    self._validate_tiers(db, run, row, esc, escalation_body)
                 outcome = _recorded_outcome(row, node_spec) if node_spec else None
                 if row.state == "verified" or (outcome and outcome.kind == "split"):
                     if self.job and any(a.get("job") == self.job.job_id for a in row.attempts):
@@ -1422,13 +1536,15 @@ class Journal:
                                 raise invalid()
                             count_map_batch = False
                             dispatch = self._fallback_fields(
-                                esc, fallback_request, row.attempts[-1]
+                                esc, escalation_body(), row.attempts[-1]
                             )
-                        elif attempts >= 2:
+                        elif attempts >= 2 and not dispatch:
                             raise InvalidResponse("模型响应未通过校验")
                         if attempts == 1:
                             count_map_batch = False
                 else:
+                    if protocol_attempt:
+                        wire_fields = protocol_attempt([])
                     row = BatchRecord(run_id=key[0], attempts=[], **batch)
                     db.add(row)
                 if (
@@ -1437,15 +1553,14 @@ class Journal:
                     and stage == "repair"
                     and metadata.get("role") == "primary"
                     and esc
-                    and fallback_request is not None
-                    and fallback_fits
                     and not any(a.get("version") == run.version for a in row.attempts)
                     and self._run_escalation_count(db, run, limit=esc.stage2_run_cap)
                     < esc.stage2_run_cap
+                    and escalation_body() is not None
                 ):
                     count_map_batch = False
                     dispatch = self._fallback_fields(
-                        esc, fallback_request, {"request": "direct_repair"}
+                        esc, escalation_body(), {"request": "direct_repair"}
                     )
                 if count_map_batch:
                     with self._state_lock:
@@ -1463,7 +1578,8 @@ class Journal:
                         request=token,
                         count_map_batch=count_map_batch,
                         fenced_dispatch=True,
-                        **dispatch,
+                        **(dispatch or wire_fields),
+                        **(dict(request_id=ids[0]) if wire_fields and not dispatch else {}),
                     ),
                 ]
         if cached_result is not None:
@@ -1484,13 +1600,21 @@ class Journal:
             output_reserved=esc.window.output_reserve,
         )
 
-    def _validate_tiers(self, db, run, row, esc, request):
+    def _validate_tiers(self, db, run, row, esc, escalation_body):
         _validate_record_receipts(
             db, run, row.stage, row.digest, row.state, row.request_ids, row.attempts
         )
         parent = None
         versions = set()
         for index, attempt in enumerate(row.attempts):
+            if attempt.get("tier") == "escalation" and _continues_protocol(row.attempts, index):
+                if (
+                    not esc
+                    or not esc.structured_output_profile
+                    or attempt.get("version") not in versions
+                ):
+                    raise invalid()
+                continue
             if (
                 not parent
                 and attempt.get("tier") == "escalation"
@@ -1499,9 +1623,9 @@ class Journal:
             ):
                 parent = {"request": "direct_repair"}
             if parent:
-                if not esc or request is None:
+                if not esc or escalation_body() is None:
                     raise invalid()
-                expected = self._fallback_fields(esc, request, parent)
+                expected = self._fallback_fields(esc, escalation_body(), parent)
                 if (
                     not expected.items() <= attempt.items()
                     or attempt.get("count_map_batch") is not False
@@ -1513,7 +1637,7 @@ class Journal:
             if attempt.get("outcome") == "escalate_validation":
                 if (
                     not esc
-                    or request is None
+                    or escalation_body() is None
                     or index == 0
                     or (
                         row.attempts[index - 1].get("outcome") != "retry_validation"
@@ -1562,7 +1686,8 @@ class Journal:
                     or _version_attempts(row, run) > 1
                     or (
                         len(row.attempts) > 1
-                        and row.attempts[-2].get("outcome") == "retry_validation"
+                        and row.attempts[-2].get("outcome")
+                        in ("retry_validation", "protocol_rejected")
                     )
                 )
                 else "retry"
@@ -1597,7 +1722,8 @@ class Journal:
         node_spec=None,
         capacity_reason=None,
         sensitive=False,
-        fallback_fits=True,
+        escalation_body=None,
+        protocol_failure=None,
     ):
         from .synthesis_worker import (
             Paused,
@@ -1637,7 +1763,7 @@ class Journal:
             esc = self.calls.policy.escalation if exhausted else None
             escalate = bool(
                 esc
-                and fallback_fits
+                and escalation_body
                 and capacity_reason is None
                 and not sensitive
                 and error_reason not in {"physical_leak", "sensitive_content"}
@@ -1650,8 +1776,12 @@ class Journal:
                 )
                 and self._run_escalation_count(db, run, limit=esc.stage2_run_cap)
                 < esc.stage2_run_cap
+                and escalation_body() is not None
             )
-            if escalate:
+            if protocol_failure:
+                attempt_patch.update(protocol_failure)
+                escalate = False
+            elif escalate:
                 attempt_patch.update(
                     outcome="escalate_validation",
                     escalation_model=esc.model,
@@ -1738,6 +1868,8 @@ class Journal:
         grounded_collector=None,
         _parallel=False,
         node_spec=None,
+        predicted_visible=0,
+        prediction_inputs=None,
     ):
         run = self.calls.run
         self.calls.preflight_request(model_spec, stage, request_bytes)
@@ -1771,19 +1903,120 @@ class Journal:
             ),
         )
 
-        fallback_request = None
-        fallback_fits = False
         esc = self.calls.policy.escalation if node_spec else None
-        if esc and esc.stage2_run_cap and role == "primary" and stage in {"extract", "repair"}:
-            info = llm_protocol.inspect_request("openai_chat", request_bytes)
-            fallback_request = esc.prepare(
-                info["system_prompt"], info["user_content"], esc.window.output_reserve
-            ).body_bytes
+        if not (
+            esc and esc.stage2_run_cap and role == "primary" and stage in {"extract", "repair"}
+        ):
+            esc = None
+
+        @cache
+        def escalation_packet():
+            from .semantic_verify import Stage2ExtractWireV3
+
+            info = llm_protocol.inspect_request(model_spec.protocol, request_bytes)
             try:
-                esc.window.check_synthesis(fallback_request)
-                fallback_fits = True
-            except BudgetError:
-                fallback_fits = False
+                packet, _ = esc.prepare_semantic(
+                    info["system_prompt"],
+                    info["user_content"],
+                    esc.window.output_reserve,
+                    Stage2ExtractWireV3,
+                )
+                esc.window.check_synthesis(packet.body_bytes)
+            except ValueError:
+                # Optional provider projection or input budget is incompatible.
+                return None
+            return packet
+
+        def escalation_body():
+            packet = escalation_packet()
+            return packet.body_bytes if packet else None
+
+        active_model, active_body = model_spec, request_bytes
+        original_hash = sha256(request_bytes).hexdigest()
+        profile = getattr(model_spec, "structured_output_profile", None)
+        active_esc, active_esc_body = esc, None
+        prepared_fallbacks = {}
+        prediction = prediction_inputs if prediction_inputs is not None else predicted_visible
+
+        def downgrade(info, escalated):
+            from .semantic_verify import escalation_fallback
+            from .semantic_verify import fallback_request as prepare_fallback
+
+            key = (info.parameter, escalated)
+            if key not in prepared_fallbacks:
+                prepared_fallbacks[key] = (
+                    escalation_fallback(
+                        model_spec, stage, esc, escalation_packet(), info, prediction
+                    )
+                    if escalated
+                    else prepare_fallback(model_spec, stage, request_bytes, info, prediction)
+                )
+            return prepared_fallbacks[key]
+
+        def protocol_attempt(attempts):
+            nonlocal active_model, active_body, active_esc, active_esc_body
+            parent = _validate_protocol_chain(attempts)
+            # Rebuild each version's original and downgraded wire identities. Validation
+            # retries reuse the downgraded body, but only its first send links the rejection.
+            expected = original_hash
+            fallback = fields = None
+            version = None
+            for index, entry in enumerate(attempts):
+                if entry.get("version") != version:
+                    version = entry.get("version")
+                    expected = original_hash
+                escalated = entry.get("tier") == "escalation"
+                if not escalated and "request" in entry and entry.get("request_sha256") != expected:
+                    raise invalid()
+                if entry.get("outcome") != "protocol_rejected":
+                    continue
+                if not (
+                    esc and esc.structured_output_profile and escalation_packet()
+                    if escalated
+                    else profile
+                ):
+                    raise invalid()
+                fallback = downgrade(
+                    ProtocolErrorInfo("unsupported_parameter", entry["parameter"]), escalated
+                )
+                if not fallback or sha256(fallback[1]).hexdigest() != entry["fallback_sha256"]:
+                    raise invalid()
+                if escalated:
+                    if not entry.get("parent_request"):
+                        raise invalid()
+                    fields = self._fallback_fields(
+                        esc, fallback[1], {"request": entry["parent_request"]}
+                    )
+                    fields["protocol_parent"] = entry["request"]
+                    if (
+                        index + 1 < len(attempts)
+                        and attempts[index + 1].get("version") == version
+                        and not fields.items() <= attempts[index + 1].items()
+                    ):
+                        raise invalid()
+                else:
+                    expected = entry["fallback_sha256"]
+            if attempts and attempts[-1].get("outcome") == "protocol_stop":
+                raise InvalidResponse("Protocol rejected")
+            if not parent or parent["version"] != run.version:
+                active_model, active_body = model_spec, request_bytes
+                active_esc, active_esc_body = esc, None
+                return dict(request_sha256=original_hash)
+            if not fallback:
+                raise invalid()
+            if parent.get("tier") == "escalation":
+                if not fields:
+                    raise invalid()
+                active_esc = replace(esc, structured_output_profile=fallback[0])
+                active_esc_body = fallback[1]
+                return fields
+            active_model = replace(model_spec, structured_output_profile=fallback[0])
+            active_body = fallback[1]
+            fields = dict(request_sha256=parent["fallback_sha256"])
+            if attempts[-1] is parent:
+                fields["protocol_parent"] = parent["request"]
+            return fields
+
         retry_error = None
         while True:
             token = uuid4().hex
@@ -1822,8 +2055,10 @@ class Journal:
                 validate_prior=validate_prior,
                 can_inherit=can_inherit,
                 node_spec=node_spec,
-                fallback_request=fallback_request,
-                fallback_fits=fallback_fits,
+                escalation_body=escalation_body if esc else None,
+                protocol_attempt=protocol_attempt
+                if synthesis.configured(model_spec) or (esc and esc.structured_output_profile)
+                else None,
                 **metadata,
             )
             dispatch = cached == "escalate" and esc is not None
@@ -1834,7 +2069,9 @@ class Journal:
             received = False
             metrics = {}
             attempt_grounded = set()
-            options = {"escalation": esc} if dispatch else {}
+            if dispatch and active_esc_body is None:
+                active_esc_body = escalation_body()
+            options = {"escalation": active_esc} if dispatch else {}
             if node_spec:
                 options["split_capacity"] = True
                 if node_spec.harvest:
@@ -1845,9 +2082,9 @@ class Journal:
 
             try:
                 result, received = self.calls.invoke_request(
-                    model_spec,
+                    active_model if not dispatch else model_spec,
                     stage,
-                    fallback_request if dispatch else request_bytes,
+                    active_esc_body if dispatch else active_body,
                     key=req_id,
                     batches=int(count_map_batch),
                     admit=admit,
@@ -1861,6 +2098,39 @@ class Journal:
                         validated = validate(result)
                     if validated is not None:
                         result = validated
+            except ProtocolRejectedError as exc:
+                failure = dict(outcome="protocol_stop")
+                try:
+                    if (dispatch and esc.structured_output_profile and active_esc is esc) or (
+                        not dispatch and profile and active_body is request_bytes
+                    ):
+                        fallback = downgrade(exc.info, dispatch)
+                        if fallback and fallback[1] != (
+                            active_esc_body if dispatch else request_bytes
+                        ):
+                            self.calls.preflight_request(
+                                model_spec
+                                if dispatch
+                                else replace(model_spec, structured_output_profile=fallback[0]),
+                                stage,
+                                fallback[1],
+                                escalation=replace(esc, structured_output_profile=fallback[0])
+                                if dispatch
+                                else None,
+                            )
+                            failure = dict(
+                                outcome="protocol_rejected",
+                                parameter=exc.info.parameter,
+                                fallback_sha256=sha256(fallback[1]).hexdigest(),
+                            )
+                finally:
+                    self._complete(
+                        key, token, {}, valid=False, pause=not _parallel, protocol_failure=failure
+                    )
+                if failure["outcome"] == "protocol_stop":
+                    raise InvalidResponse("Protocol rejected") from None
+                count_map_batch = False
+                continue
             except _AdmitPauseRequested:
                 self._abort_unsent(
                     key,
@@ -1932,7 +2202,7 @@ class Journal:
                         metrics=metrics,
                         node_spec=node_spec,
                         sensitive=isinstance(exc, PolicyRejectionResponse),
-                        fallback_fits=fallback_fits,
+                        escalation_body=escalation_body if esc else None,
                         capacity_reason=exc.reason
                         if isinstance(exc, OutputCapacityError)
                         else None,

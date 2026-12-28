@@ -6,6 +6,7 @@ import logging
 import re
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from functools import wraps
 from socket import SHUT_RDWR
 from threading import Event, Timer
 from time import monotonic
@@ -26,13 +27,21 @@ from semantica_agent.core.llm_protocol import (
     parse_envelope_object,
     safe_utf8_byte_len,
 )
+from semantica_agent.core.structured_output import DecoderSpec, StructuredOutputProfile
 from semantica_agent.db.engine import database_session
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PLATFORM_LLM_SK,
     _validate_approved_gateway,
     resolve_credential_secret,
 )
-from semantica_agent.modules.documents.migrator import DualModelCallError, _extract_json_object
+from semantica_agent.modules.documents.migrator import (
+    DualModelCallError,
+    _extract_json_object,
+    protocol_rejection,
+)
+from semantica_agent.modules.documents.migrator import (
+    ProtocolRejectedError as ProtocolRejectedError,
+)
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.semantics.ledger import bind_concept
@@ -120,6 +129,38 @@ class PolicyRejectionResponse(synthesis.InvalidResponse):
     pass
 
 
+def _chat_output_limit(request):
+    try:
+        return inspect_request("openai_chat", request, include_prompt_mode=True)[
+            "max_output_tokens"
+        ]
+    except ValueError:
+        # Legacy accounting callers supply just the reserved limit, without chat messages.
+        envelope = parse_envelope_object(request)
+        limit = envelope.get("max_tokens")
+        if set(envelope) == {"max_tokens"} and type(limit) is int and limit > 0:
+            return limit
+        raise
+
+
+def _accept_tool_response(method):
+    """Preserve the public chat adapter signature for existing clients."""
+
+    @wraps(method)
+    def invoke(self, *, decoder: DecoderSpec | None = None, expected_tool_name=None, **kwargs):
+        if (decoder and decoder.expected_tool_name) or expected_tool_name:
+            return self.complete_protocol(
+                **kwargs,
+                protocol="openai_chat",
+                decoder=decoder,
+                expected_tool_name=expected_tool_name,
+                response_byte_limit=getattr(self, "_response_byte_limit", None),
+            )
+        return method(self, **kwargs)
+
+    return invoke
+
+
 class HttpInvestigator:
     """Only the configured gateway receives Platform SK. Never follow redirects."""
 
@@ -136,9 +177,21 @@ class HttpInvestigator:
         self.harvest = harvest
         self.split_capacity = split_capacity
         self.semantic = semantic
+        self.allow_protocol_downgrade = False
         self.metrics = metrics
         self.attempt = attempt
         self.wire_limit = wire_limit
+
+    def _check_status(self, response):
+        if response.status in (408, 504):
+            raise TimeoutError
+        if self.semantic and self.allow_protocol_downgrade:
+            if rejection := protocol_rejection(response.status, response):
+                raise rejection
+        if 400 <= response.status < 500:
+            raise _RequestRejected
+        if response.status != 200:
+            raise ValueError
 
     def _harvest_complete(self, doc):
         if self.harvest is None:
@@ -192,12 +245,15 @@ class HttpInvestigator:
             return
         if self.metrics is not None:
             self.metrics.update(extract_usage_metrics(envelope_usage, wire_bytes=len(raw)))
+        overrun = (
+            envelope_usage.get("prompt_tokens", 0) > len(request)
+            or envelope_usage.get("completion_tokens", 0) > max_tokens
+        )
+        if overrun_only and not overrun:
+            return
+        if overrun and not self.attempt:
+            raise synthesis.ResponseBudgetError("模型输出超出预留上限")
         if self.attempt:
-            if overrun_only and not (
-                envelope_usage.get("prompt_tokens", 0) > len(request)
-                or envelope_usage.get("completion_tokens", 0) > max_tokens
-            ):
-                return
             try:
                 self.attempt.account(synthesis.Answer({}, envelope_usage), len(request), max_tokens)
             except BudgetError as budget_exc:
@@ -217,8 +273,10 @@ class HttpInvestigator:
         response_byte_limit=None,
         connection_factory=None,
         anthropic_version=None,
+        decoder: DecoderSpec | None = None,
+        expected_tool_name=None,
     ):
-        request_info = inspect_request(protocol, request)
+        request_info = inspect_request(protocol, request, include_prompt_mode=True)
         max_tokens = request_info["max_output_tokens"]
         endpoint_path = (
             "/v1/messages"
@@ -262,10 +320,7 @@ class HttpInvestigator:
             with _deadline(conn, timeout):
                 conn.request("POST", parsed.path, request, headers=prepared_headers)
                 with conn.getresponse() as response:
-                    if response.status in (408, 504):
-                        raise TimeoutError
-                    if response.status != 200:
-                        raise ValueError
+                    self._check_status(response)
                     raw = response.read(self.wire_limit + 1)
                     if len(raw) > self.wire_limit:
                         self._harvest_raw_envelope(protocol, raw, semantic=True)
@@ -281,7 +336,11 @@ class HttpInvestigator:
             conn.close()
         harvested_raw = self._harvest_raw_envelope(protocol, raw, semantic=True)
         try:
-            decoded = decode_response(protocol, raw)
+            decoded = (
+                decoder.decode(raw)
+                if decoder
+                else decode_response(protocol, raw, expected_tool_name=expected_tool_name)
+            )
         except ValueError as exc:
             self._account_raw_usage(protocol, raw, request, max_tokens)
             if is_policy_refusal_envelope(protocol, raw):
@@ -337,6 +396,7 @@ class HttpInvestigator:
             raise synthesis.InvalidResponse("模型内容不是有效 JSON 对象")
         return synthesis.Answer(parsed_content, usage)
 
+    @_accept_tool_response
     def complete(self, *, base_url, model, api_key, request, timeout):
         url = urlsplit(base_url)
         if (
@@ -368,17 +428,12 @@ class HttpInvestigator:
                     },
                 )
                 with conn.getresponse() as response:
-                    if response.status in (408, 504):
-                        raise TimeoutError
-                    if 400 <= response.status < 500:
-                        raise _RequestRejected
-                    if response.status != 200:
-                        raise ValueError
+                    self._check_status(response)
                     raw = response.read(self.wire_limit + 1)
                     if len(raw) > self.wire_limit:
                         self._harvest_raw_envelope("openai_chat", raw, semantic=self.semantic)
                         try:
-                            wire_max_tokens = json.loads(request).get("max_tokens")
+                            wire_max_tokens = _chat_output_limit(request)
                         except (ValueError, AttributeError):
                             wire_max_tokens = None
                         if type(wire_max_tokens) is int and wire_max_tokens > 0:
@@ -426,7 +481,7 @@ class HttpInvestigator:
                         self._check_content_byte_limit(raw_content, content_byte_limit)
                         raise synthesis.InvalidResponse("网关用量字段无效")
                     usage = usage or {}
-                    max_tokens = json.loads(request)["max_tokens"]
+                    max_tokens = _chat_output_limit(request)
                     effective_usage = (
                         extract_usage_from_envelope("openai_chat", raw, input_bound=len(request))
                         or {}
@@ -539,6 +594,14 @@ class _Platform:
     window: ModelBudget
     disable_thinking: bool = False
     wire_limit: int = 65_536
+    role: str = "primary"
+    supports_disable_thinking: bool = False
+    adaptive_thinking: bool = False
+    use_max_completion_tokens: bool = False
+    structured_output_profile: StructuredOutputProfile | None = None
+    protocol: str = "openai_chat"
+    anthropic_version: str | None = None
+    auth_mode: str = "bearer"
 
 
 def _platform(engine, settings, *, verify=False, stage2=False):

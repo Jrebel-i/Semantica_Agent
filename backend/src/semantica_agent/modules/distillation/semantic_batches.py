@@ -6,6 +6,11 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from semantica_agent.core import llm_protocol
+from semantica_agent.core.structured_output import (
+    ProtocolErrorInfo,
+    canonical_schema_json,
+    project_provider_schema,
+)
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.operations.model_policy import (
     ResolvedModelPolicy,
@@ -132,6 +137,14 @@ def _platforms(policy):
             spec.window,
             spec.disable_thinking,
             spec.wire_limit,
+            spec.role,
+            spec.supports_disable_thinking,
+            spec.adaptive_thinking,
+            spec.use_max_completion_tokens,
+            spec.structured_output_profile,
+            spec.protocol,
+            spec.anthropic_version,
+            spec.auth_mode,
         )
 
     return tuple(map(platform_for, (policy.primary, *policy.verifiers)))
@@ -209,13 +222,46 @@ class Calls:
             window = escalation.window
             try:
                 info = llm_protocol.inspect_request(escalation.protocol, request)
+                base = self.policy.escalation
                 if (
-                    escalation != self.policy.escalation
-                    or stage not in {"extract", "repair"}
+                    not base
+                    or replace(escalation, structured_output_profile=base.structured_output_profile)
+                    != base
+                ):
+                    raise ValueError
+                if base.structured_output_profile:
+                    from .semantic_verify import Stage2ExtractWireV3
+
+                    args = (
+                        info["system_prompt"],
+                        info["user_content"],
+                        window.output_reserve,
+                        Stage2ExtractWireV3,
+                    )
+                    expected, _ = base.prepare_semantic(*args)
+                    if escalation != base:
+                        profile = escalation.structured_output_profile
+                        if (
+                            not profile
+                            or base.structured_output_profile.after_rejection(
+                                ProtocolErrorInfo(
+                                    "unsupported_parameter", profile.rejected_parameter
+                                ),
+                                request=expected,
+                            )
+                            != profile
+                        ):
+                            raise ValueError
+                        expected, _ = escalation.prepare_semantic(*args)
+                    if request != expected.body_bytes:
+                        raise ValueError
+                elif escalation != base or info["reasoning_effort"] != escalation.reasoning_effort:
+                    raise ValueError
+                if (
+                    stage not in {"extract", "repair"}
                     or model != self.models[0]
                     or info["model"] != escalation.model
                     or info["max_output_tokens"] != window.output_reserve
-                    or info["reasoning_effort"] != escalation.reasoning_effort
                 ):
                     raise ValueError
                 investigation._check_data(json.loads(info["user_content"]), self.policy.key)
@@ -227,7 +273,13 @@ class Calls:
                 window.response_byte_limit,
             )
         window = model.window
-        if stage.startswith(("inv_", "audit_", "red_audit_")) and window.configured_audit:
+        if (stage.startswith(("inv_", "audit_", "red_audit_")) and window.configured_audit) or (
+            synthesis.configured(model)
+            and (
+                synthesis.stage_family(stage) in ("inventory", "audit", "verify")
+                or stage.startswith("red_audit_")
+            )
+        ):
             length = len(request)
             if not 0 < length <= window.audit_input_limit:
                 raise BudgetError("审计请求超出后台模型可用输入")
@@ -237,17 +289,52 @@ class Calls:
             length = window.check_synthesis(request)
             reserve = window.output_reserve
             byte_limit = window.response_byte_limit
-        envelope = json.loads(request)
-        expected_thinking = (
-            {"type": "disabled"} if getattr(model, "disable_thinking", False) else None
-        )
-        if (envelope["model"], envelope["max_tokens"], envelope.get("thinking")) != (
-            model.model,
-            reserve,
-            expected_thinking,
-        ):
-            raise BudgetError("请求与模型配置不一致")
-        investigation._check_data(json.loads(envelope["messages"][-1]["content"]), model.key)
+        try:
+            protocol = getattr(model, "protocol", "openai_chat")
+            info = llm_protocol.inspect_request(protocol, request, include_prompt_mode=True)
+            envelope = llm_protocol.parse_envelope_object(request)
+            expected_thinking = (
+                {"type": "disabled"} if getattr(model, "disable_thinking", False) else None
+            )
+            if synthesis.configured(model):
+                options = synthesis.stage_options(model, stage)
+                expected_thinking = (
+                    {"type": options["thinking_mode"]}
+                    if options["thinking_mode"]
+                    and (
+                        protocol == "anthropic_messages"
+                        or (protocol == "openai_chat" and options["thinking_mode"] == "disabled")
+                    )
+                    else None
+                )
+                profile = options["profile"]
+                schema = llm_protocol.validate_output_fields(
+                    protocol,
+                    envelope,
+                    profile.preferred_mode,
+                    profile.schema_name,
+                    profile.tool_name,
+                )
+                if schema is not None:
+                    from .semantic_verify import stage_schema
+
+                    expected = project_provider_schema(stage_schema(stage), protocol=protocol)
+                    if canonical_schema_json(schema) != canonical_schema_json(expected):
+                        raise ValueError("stage schema mismatch")
+                if (
+                    info["reasoning_effort"] != options["reasoning_effort"]
+                    or ("max_completion_tokens" in envelope) != options["use_max_completion_tokens"]
+                ):
+                    raise ValueError
+            if (info["model"], info["max_output_tokens"], envelope.get("thinking")) != (
+                model.model,
+                reserve,
+                expected_thinking,
+            ):
+                raise ValueError
+            investigation._check_data(json.loads(info["user_content"]), model.key)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BudgetError("请求与模型配置不一致") from exc
         return length, reserve, byte_limit
 
     def __call__(self, stage, request):
@@ -350,17 +437,27 @@ class Calls:
                     )
                     if self.client is None and not escalation:
                         client._response_byte_limit = byte_limit
-                    if escalation:
+                    target = escalation or model
+                    profile = getattr(target, "structured_output_profile", None)
+                    if self.client is None:
+                        client.allow_protocol_downgrade = bool(semantic and profile)
+                    tool = (
+                        dict(expected_tool_name=profile.tool_name)
+                        if profile and profile.preferred_mode == "forced_tool"
+                        else {}
+                    )
+                    if escalation or getattr(target, "protocol", "openai_chat") != "openai_chat":
                         response = client.complete_protocol(
-                            base_url=escalation.base_url,
-                            protocol=escalation.protocol,
-                            model=escalation.model,
+                            base_url=target.base_url if escalation else model.url,
+                            protocol=target.protocol,
+                            model=target.model,
                             api_key=self.policy.key,
                             request=request,
                             timeout=timeout,
-                            auth_mode=escalation.auth_mode,
-                            anthropic_version=escalation.anthropic_version,
+                            auth_mode=target.auth_mode,
+                            anthropic_version=target.anthropic_version,
                             response_byte_limit=byte_limit,
+                            **tool,
                         )
                     else:
                         response = client.complete(
@@ -369,6 +466,7 @@ class Calls:
                             api_key=model.key,
                             request=request,
                             timeout=timeout,
+                            **tool,
                         )
                     received = True
                     if metrics is not None and isinstance(response, synthesis.Answer):

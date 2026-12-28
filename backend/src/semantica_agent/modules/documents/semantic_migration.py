@@ -1,13 +1,19 @@
 import json
 from collections import Counter, defaultdict
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import cache, partial
 from hashlib import sha256
 from itertools import chain, combinations, product
 from typing import Any, Literal
 
-from semantica_agent.modules.operations.model_policy import ModelSpec, ResolvedModelPolicy
+from semantica_agent.core.structured_output import ProtocolErrorInfo
+from semantica_agent.modules.operations.model_policy import (
+    ModelSpec,
+    ResolvedModelPolicy,
+    check_output_budget_split,
+    stage_thinking_policy,
+)
 from semantica_agent.request_budget import BudgetError
 from semantica_agent.semantic_audit.contracts import (
     AuditDefect,
@@ -65,7 +71,13 @@ from .checkpoints import (
     valid_redaction_tokens,
     validate_restrictions,
 )
-from .migrator import DualModelCallError, HttpPlatformDualModelClient, serialize_semantic_request
+from .migrator import (
+    DualModelCallError,
+    HttpPlatformDualModelClient,
+    ProtocolRejectedError,
+    prepare_semantic_request,
+    serialize_semantic_request,
+)
 from .semantic_extraction import (
     MAPPING_FIELDS,
     REDACTED_MAPPING,
@@ -382,6 +394,24 @@ def _prompt_digest(prompt):
     return sha256(prompt.encode()).hexdigest()
 
 
+def _configured(model):
+    return getattr(model, "protocol", "openai_chat") != "openai_chat" or any(
+        getattr(model, k, None)
+        for k in (
+            "structured_output_profile",
+            "supports_disable_thinking",
+            "adaptive_thinking",
+            "use_max_completion_tokens",
+        )
+    )
+
+
+def _thinking(model, kind, profile=None):
+    return stage_thinking_policy(
+        model, "cross_piece" if kind == "cross_piece_audit" else kind, stage2=False, profile=profile
+    )
+
+
 def plan_digest_v3(
     policy,
     parser_version,
@@ -420,11 +450,15 @@ def plan_digest_v3(
     for model in (policy.primary, *policy.verifiers):
         primary = model.role == "primary"
         kinds = ("extract", "repair") if primary else ("inventory", "audit", "cross_piece_audit")
-        signature = cold_calibration(
-            output_tokens=model.window.output if primary else model.window.audit_output_reserve,
-            disable_thinking=model.disable_thinking,
-        ).signature()
-        calibration.update({f"{model.role}:{kind}": signature for kind in kinds})
+        policies = {kind: _thinking(model, kind) for kind in kinds} if _configured(model) else {}
+        for kind in kinds:
+            selected = policies.get(kind)
+            calibration[f"{model.role}:{kind}"] = cold_calibration(
+                output_tokens=model.window.output if primary else model.window.audit_output_reserve,
+                disable_thinking=selected.thinking_mode == "disabled"
+                if selected
+                else model.disable_thinking,
+            ).signature()
         window = model.window.model_dump()
         if (
             legacy_replacement
@@ -439,6 +473,16 @@ def plan_digest_v3(
                 window=window,
                 disable_thinking=model.disable_thinking,
                 wire_limit=model.wire_limit,
+                **(
+                    {
+                        "thinking": {kind: asdict(value) for kind, value in policies.items()},
+                        "protocol": model.protocol,
+                        "anthropic_version": model.anthropic_version,
+                        "auth_mode": model.auth_mode,
+                    }
+                    if policies
+                    else {}
+                ),
             )
         )
 
@@ -476,6 +520,8 @@ def plan_digest_v3(
         escalation = getattr(policy, "escalation", None)
         if escalation and escalation.stage1_task_cap:
             identity["escalation"] = escalation.config_fingerprint
+            if escalation.structured_output_profile:
+                identity["escalation_output"] = asdict(escalation.structured_output_profile)
     return sha256(canonical_bytes(identity)).hexdigest()
 
 
@@ -516,7 +562,54 @@ def _request(
             params["execution"] = execution
         else:
             params["payload"] = dict(payload, execution=execution)
-    body = serialize_semantic_request(**params)
+    return _prepare_stage(model, kind, stage, params, patch_schema)
+
+
+def _prepare_stage(model, kind, stage, params, patch_schema, profile=None):
+    params = {k: v for k, v in params.items() if k not in ("prepared", "decoder")}
+    audit = params["audit"]
+    options = {}
+    if _configured(model):
+        policy = _thinking(model, kind, profile)
+        payload = params["payload"]
+        schemas = (
+            _KNOWLEDGE_SCHEMAS if payload.get("project_type") == "knowledge_only" else _SCHEMAS
+        )
+        params["disable_thinking"] = policy.thinking_mode == "disabled"
+        options = dict(
+            profile=policy.structured_output_profile,
+            protocol=model.protocol,
+            anthropic_version=model.anthropic_version,
+            auth_mode=model.auth_mode,
+            model_cls=patch_schema or schemas[kind],
+            thinking_mode=policy.thinking_mode,
+            reasoning_effort=policy.reasoning_effort,
+            use_max_completion_tokens=policy.use_max_completion_tokens,
+        )
+        if kind == "cross_piece_audit":
+            rows = [s for p in payload.get("pieces", ()) for s in p["sources"]]
+            prediction = estimate_stage(
+                kind,
+                sources=len(rows),
+                claims=sum(len(s.get("claims", ())) for s in rows),
+                dependency_count=sum(len(s.get("dependencies", ())) for s in rows),
+                reasoning_reserve=policy.reasoning_reserve,
+            )
+        else:
+            prediction = _estimate(kind, payload, policy.reasoning_reserve)
+        try:
+            check_output_budget_split(
+                prediction.visible_tokens, policy.reasoning_reserve, policy.authorized_output_tokens
+            )
+            if profile and prediction.wire_bytes > model.wire_limit:
+                raise ValueError("Fallback exceeds wire budget")
+        except ValueError as exc:
+            raise DualModelCallError(
+                stage=stage, code="MODEL_WINDOW_EXCEEDED", message="预计超过模型输出预算"
+            ) from exc
+    prepared, decoder = prepare_semantic_request(**params, **options)
+    params.update(prepared=prepared, decoder=decoder)
+    body = prepared.body_bytes
 
     def check():
         try:
@@ -527,7 +620,7 @@ def _request(
             ) from exc
 
     check()
-    return params, sha256(body).hexdigest(), check
+    return params, prepared.request_sha256, check
 
 
 def _primary_payload(piece, spans, project_type, *, legacy=False):
@@ -1380,16 +1473,31 @@ def _audit_request(
 
 
 def _prediction_fits(model, kind, group, payload):
-    family = f"stage1_{kind}"
-    capacity = model.window.capacity_for(
-        stage_family=family, wire_limit=model.wire_limit, disable_thinking=model.disable_thinking
+    disabled = (
+        _thinking(model, kind).thinking_mode == "disabled"
+        if _configured(model)
+        else model.disable_thinking
     )
+    capacity = model.window.capacity_for(
+        stage_family=f"stage1_{kind}", wire_limit=model.wire_limit, disable_thinking=disabled
+    )
+    return prediction_fits(_estimate(kind, payload, capacity.reasoning_tokens, group), capacity)
 
-    rows = payload["sources"]
-    prediction = estimate_stage(
-        family,
-        sources=len(group),
-        source_bytes=sum(len(s.text.encode()) for s in group),
+
+def _estimate(kind, payload, reserve, group=None):
+    rows = payload.get("sources", ())
+    source_bytes = (
+        sum(len(s.text.encode()) for s in group)
+        if group is not None
+        else sum(
+            len(("\n".join(t for _, t in row.get("rows", ())) or row.get("text", "")).encode())
+            for row in rows
+        )
+    )
+    return estimate_stage(
+        f"stage1_{kind}",
+        sources=len(group) if group is not None else len(rows),
+        source_bytes=source_bytes,
         claims=len(payload.get("current", {}).get("mentions", ()))
         + sum(len(r.get("claims", ())) for r in rows),
         obligations=sum(len(t["obligations"]) for t in payload.get("targets", ()))
@@ -1399,9 +1507,8 @@ def _prediction_fits(model, kind, group, payload):
         finding_density=sum(
             len(r.get("defects", ())) + len(r.get("repair_hints", ())) for r in rows
         ),
-        reasoning_reserve=capacity.reasoning_tokens,
+        reasoning_reserve=reserve,
     )
-    return prediction_fits(prediction, capacity)
 
 
 def _packed(model, kind, units, prepare, *, legacy=False):
@@ -1462,6 +1569,26 @@ class PieceResult:
     inventories: dict | None = None
     evidence: EvidenceIndex | None = None
     repair_inputs: tuple | None = None
+
+
+def _protocol_dispatch(send, profile, prepared):
+    try:
+        return send()
+    except ProtocolRejectedError as exc:
+        if profile and profile.after_rejection(exc.info, request=prepared):
+            exc.retry_parameter = exc.info.parameter
+        raise
+
+
+def _fallback_profile(profile, prepared, parameter, stage):
+    fallback = profile and profile.after_rejection(
+        ProtocolErrorInfo("unsupported_parameter", parameter), request=prepared
+    )
+    if not fallback:
+        raise DualModelCallError(
+            stage=stage, code="CHECKPOINT_INCOMPLETE", message="Invalid protocol receipt"
+        )
+    return fallback
 
 
 @dataclass
@@ -1605,8 +1732,9 @@ class Runner:
         spans=(),
     ):
         params, digest, check = request
+        kind = next(k for k in _SCHEMAS if stage.startswith(k))
 
-        def call(call_id, *, params=params):
+        def call(call_id, *, params=params, profile=None):
             transport = dict(
                 stage=stage,
                 base_url=self.policy.base_url,
@@ -1623,7 +1751,28 @@ class Runner:
                     return self.client._dispatch_semantic(request=params, **transport)
                 params = params.copy()
                 del params["legacy_no_response_format"]
-            return self.client.call_semantic_stage(**transport, **params)
+            if not _configured(model) and not isinstance(self.client, HttpPlatformDualModelClient):
+                params = {k: v for k, v in params.items() if k not in ("prepared", "decoder")}
+            if _configured(model) and model.protocol != "openai_chat":
+                prepared = params["prepared"]
+                return _protocol_dispatch(
+                    partial(
+                        self.client.call_protocol_stage,
+                        **transport,
+                        **params,
+                        protocol=model.protocol,
+                        auth_mode=model.auth_mode,
+                        anthropic_version=model.anthropic_version,
+                        reasoning_effort=prepared.reasoning_effort,
+                    ),
+                    profile,
+                    prepared,
+                )
+            return _protocol_dispatch(
+                partial(self.client.call_semantic_stage, **transport, **params),
+                profile,
+                params.get("prepared"),
+            )
 
         validated = None
 
@@ -1722,13 +1871,19 @@ class Runner:
 
             return current, request_digest, verify
 
-        def prepare_request(retry_reason=None):
+        def prepare_request(retry_reason=None, *, rejected=None):
             current, request_digest, verify = current_request(retry_reason)
+            profile = getattr(model, "structured_output_profile", None)
+            if rejected:
+                profile = _fallback_profile(profile, current["prepared"], rejected, stage)
+                current, request_digest, verify = _prepare_stage(
+                    model, kind, stage, current, patch_schema, profile
+                )
             return (
                 request_digest,
                 verify,
-                partial(call, params=current),
-                len(serialize_semantic_request(**current)),
+                partial(call, params=current, profile=profile),
+                len(current["prepared"].body_bytes),
             )
 
         sanitize = None
@@ -1761,18 +1916,40 @@ class Runner:
                 and not self.is_legacy_replacement
             ):
 
-                def prepare_escalation(retry_reason=None):
+                def prepare_escalation(retry_reason=None, *, rejected=None):
                     current, _, _ = current_request(retry_reason)
                     payload = current["payload"]
                     execution = current.get("execution")
                     content = (
                         dict(payload, execution=execution) if execution is not None else payload
                     )
-                    prepared = esc.prepare(
+                    schema = patch_schema or (_KNOWLEDGE_SCHEMAS if knowledge else _SCHEMAS)[kind]
+                    args = (
                         current["system_prompt"],
                         json.dumps(content, ensure_ascii=False, separators=(",", ":")),
                         esc.window.output,
+                        schema,
                     )
+                    prepared, decoder = esc.prepare_semantic(*args)
+                    profile = esc.structured_output_profile
+                    if rejected:
+                        profile = _fallback_profile(profile, prepared, rejected, stage)
+                        prepared, decoder = replace(
+                            esc, structured_output_profile=profile
+                        ).prepare_semantic(*args)
+                        capacity = esc.window.capacity_for(
+                            stage_family="stage1_" + kind,
+                            wire_limit=esc.wire_limit,
+                            disable_thinking=rejected != "thinking"
+                            and (esc.disable_thinking or esc.thinking_mode == "disabled"),
+                        )
+                        estimate = _estimate(kind, payload, capacity.reasoning_tokens)
+                        if not prediction_fits(estimate, capacity):
+                            raise DualModelCallError(
+                                stage=stage,
+                                code="MODEL_WINDOW_EXCEEDED",
+                                message="预计超过模型输出预算",
+                            )
                     body = prepared.body_bytes
 
                     def check_window():
@@ -1784,7 +1961,8 @@ class Runner:
                             ) from exc
 
                     def dispatch(call_id):
-                        return self.client.call_protocol_stage(
+                        send = partial(
+                            self.client.call_protocol_stage,
                             stage=stage,
                             call_id=call_id,
                             base_url=esc.base_url,
@@ -1792,19 +1970,21 @@ class Runner:
                             protocol=esc.protocol,
                             model=esc.model,
                             budget=esc.window,
-                            disable_thinking=esc.disable_thinking,
+                            disable_thinking=esc.disable_thinking and rejected != "thinking",
                             audit=False,
                             system_prompt=current["system_prompt"],
                             payload=payload,
                             execution=execution,
                             wire_limit=esc.wire_limit,
                             response_byte_limit=esc.window.response_byte_limit,
-                            reasoning_effort=esc.reasoning_effort,
+                            reasoning_effort=prepared.reasoning_effort,
                             auth_mode=esc.auth_mode,
-                            thinking_mode=esc.thinking_mode,
+                            thinking_mode=None if rejected == "thinking" else esc.thinking_mode,
                             anthropic_version=esc.anthropic_version,
                             prepared=prepared,
+                            **({"decoder": decoder} if decoder else {}),
                         )
+                        return _protocol_dispatch(send, profile, prepared)
 
                     check_window()
                     return sha256(body).hexdigest(), check_window, dispatch, len(body)
@@ -1817,7 +1997,8 @@ class Runner:
                 frozenset(s.source_id for s in node.owned),
                 repair_identity,
             )
-        try:
+
+        def dispatch():
             self.checkpoints.invoke_call(
                 self.number,
                 stage,
@@ -1825,12 +2006,27 @@ class Runner:
                 model.model,
                 digest,
                 check,
-                call,
+                partial(call, params=params),
                 validate_fn=validate_reply,
                 sanitize_fn=sanitize,
                 diagnostics=True,
                 **options,
             )
+
+        try:
+            try:
+                dispatch()
+            except ProtocolRejectedError as exc:
+                profile = getattr(model, "structured_output_profile", None)
+                if isinstance(self.checkpoints, Checkpoints) or not profile:
+                    raise
+                fallback = profile.after_rejection(exc.info, request=params["prepared"])
+                if not fallback:
+                    raise
+                params, digest, check = _prepare_stage(
+                    model, kind, stage, params, patch_schema, fallback
+                )
+                dispatch()
         finally:
             discovered = len(self.rejected_tokens) > before_tokens
             if discovered and isinstance(self.checkpoints, Checkpoints):
@@ -1952,7 +2148,9 @@ class Runner:
                 capacity = model.window.capacity_for(
                     stage_family=kind,
                     wire_limit=model.wire_limit,
-                    disable_thinking=model.disable_thinking,
+                    disable_thinking=_thinking(model, kind).thinking_mode == "disabled"
+                    if _configured(model)
+                    else model.disable_thinking,
                 )
                 prediction = estimate_stage(
                     kind,

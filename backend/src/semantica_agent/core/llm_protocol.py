@@ -210,6 +210,72 @@ def prepare_request(
     )
 
 
+def validate_output_fields(protocol, body, mode, schema_name, tool_name):
+    """Validate the complete structured-output envelope against its selected profile."""
+    formats = {}
+    if "response_format" in body:
+        formats["openai_chat"] = body["response_format"]
+    for field, owner in (("text", "openai_responses"), ("output_config", "anthropic_messages")):
+        container = body.get(field, {})
+        if not isinstance(container, dict):
+            raise ValueError("invalid output configuration")
+        if "format" in container:
+            formats[owner] = container["format"]
+    if mode != "forced_tool" and ("tools" in body or "tool_choice" in body):
+        raise ValueError("unexpected tools")
+    if mode in ("forced_tool", "prompt") and formats:
+        raise ValueError("unexpected output format")
+    if mode == "prompt":
+        return
+    if mode == "forced_tool":
+        tools = body.get("tools")
+        if (
+            not tool_name
+            or not isinstance(tools, list)
+            or len(tools) != 1
+            or not isinstance(tools[0], dict)
+        ):
+            raise ValueError("expected one tool")
+        tool = tools[0]
+        if protocol == "anthropic_messages":
+            choice = {"type": "tool", "name": tool_name}
+            schema = tool.get("input_schema")
+        elif protocol == "openai_chat" and tool.get("type") == "function":
+            choice = {"type": "function", "function": {"name": tool_name}}
+            tool = tool.get("function")
+            if (
+                not isinstance(tool, dict)
+                or tool.get("strict") is not True
+                or body.get("parallel_tool_calls") is not False
+            ):
+                raise ValueError("invalid function")
+            schema = tool.get("parameters")
+        else:
+            raise ValueError("invalid tool protocol")
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            raise ValueError("invalid tool schema")
+        if tool.get("name") != tool_name or body.get("tool_choice") != choice:
+            raise ValueError("tool mismatch")
+    else:
+        fmt = formats.get(protocol)
+        if len(formats) != 1 or not isinstance(fmt, dict) or fmt.get("type") != mode:
+            raise ValueError("format mismatch")
+        if mode == "json_object" and protocol != "anthropic_messages":
+            return
+        if mode != "json_schema":
+            raise ValueError("invalid format")
+        definition = fmt.get("json_schema") if protocol == "openai_chat" else fmt
+        if not isinstance(definition, dict) or (
+            protocol != "anthropic_messages"
+            and (definition.get("strict") is not True or definition.get("name") != schema_name)
+        ):
+            raise ValueError("invalid schema definition")
+        schema = definition.get("schema")
+    if not isinstance(schema, dict) or not schema:
+        raise ValueError("missing schema")
+    return schema
+
+
 def inspect_request(
     protocol: Protocol, raw_bytes: bytes, *, include_prompt_mode: bool = False
 ) -> dict[str, Any]:
@@ -272,6 +338,10 @@ def inspect_request(
         if fmt is not None:
             raise ValueError("ambiguous structured output mode")
         mode = "forced_tool"
+        selected = choice.get("function") if protocol == "openai_chat" else choice
+        if not isinstance(selected, dict) or not isinstance(selected.get("name"), str):
+            raise ValueError("invalid tool choice")
+        validate_output_fields(protocol, body, mode, None, selected["name"])
     # Legacy callers compare the entire prompt-only inspection dictionary.
     return {
         **({"structured_output_mode": mode} if mode != "prompt" or include_prompt_mode else {}),

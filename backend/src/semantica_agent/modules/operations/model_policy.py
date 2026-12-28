@@ -12,7 +12,10 @@ from sqlalchemy.orm import Session, aliased
 from semantica_agent.config import Settings
 from semantica_agent.core import llm_protocol
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.structured_output import StructuredOutputProfile
+from semantica_agent.core.structured_output import (
+    StructuredOutputProfile,
+    prepare_structured_request,
+)
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
@@ -39,6 +42,13 @@ class ModelSpec:
     adaptive_thinking: bool = False
     use_max_completion_tokens: bool = False
     structured_output_profile: StructuredOutputProfile | None = None
+    protocol: llm_protocol.Protocol = "openai_chat"
+    anthropic_version: str | None = None
+    auth_mode: llm_protocol.AuthMode = "bearer"
+
+    def __post_init__(self):
+        if self.protocol == "anthropic_messages" and self.anthropic_version is None:
+            object.__setattr__(self, "anthropic_version", "2023-06-01")
 
 
 StageFamily = Literal["extract", "repair", "inventory", "audit", "verify", "cross_piece", "reduce"]
@@ -70,7 +80,10 @@ def stage_thinking_policy(
     effective_profile = profile if profile is not None else spec.structured_output_profile
     rejected = effective_profile.rejected_parameter if effective_profile is not None else None
     # An explicit deployment override applies unless the gateway rejected `thinking`.
-    was_disabled = spec.disable_thinking or (minimal and spec.supports_disable_thinking)
+    # Responses has no thinking-disable field, so its reasoning reserve stays in force.
+    was_disabled = getattr(spec, "protocol", "openai_chat") != "openai_responses" and (
+        spec.disable_thinking or (minimal and spec.supports_disable_thinking)
+    )
     disabled = False if rejected == "thinking" else was_disabled
     if stage_family == "reduce":
         family = "stage2_extract" if spec.role == "primary" else "stage2_audit"
@@ -150,6 +163,25 @@ class EscalationSpec:
     stage1_task_cap: int
     stage2_run_cap: int
     config_fingerprint: str
+    structured_output_profile: StructuredOutputProfile | None = None
+
+    def prepare_semantic(self, system_prompt, user_content, reserve, schema):
+        if not self.structured_output_profile:
+            return self.prepare(system_prompt, user_content, reserve), None
+        return prepare_structured_request(
+            protocol=self.protocol,
+            model=self.model,
+            system_prompt=system_prompt,
+            user_content=user_content,
+            max_output_tokens=reserve,
+            profile=self.structured_output_profile,
+            model_cls=schema,
+            reasoning_effort=self.reasoning_effort,
+            auth_mode=self.auth_mode,
+            anthropic_version=self.anthropic_version,
+            thinking_mode=self.thinking_mode,
+            disable_thinking=self.disable_thinking,
+        )
 
     def prepare(self, system_prompt, user_content, reserve):
         return llm_protocol.prepare_request(
