@@ -595,7 +595,10 @@ def _has_pending_sync(db, pid):
 
     if not db.scalar(select(Feedback.item_id).where(Feedback.project_id == pid).limit(1)):
         return False
-    return bool(db.execute(_missing(pid).limit(1)).first() or db.scalar(_unbound(pid).limit(1)))
+    return bool(
+        db.scalar(_missing(pid).with_only_columns(Feedback.item_id).order_by(None).limit(1))
+        or db.scalar(_unbound(pid).limit(1))
+    )
 
 
 def synchronize(db, pid, uid, *, project_locked=False):
