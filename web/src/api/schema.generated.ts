@@ -2959,8 +2959,6 @@ export interface components {
         ApiEnvelope_JobDetailItem_: ApiEnvelope<components["schemas"]["JobDetailItem"]>;
         /** ApiEnvelope[LogoutData] */
         ApiEnvelope_LogoutData_: ApiEnvelope<components["schemas"]["LogoutData"]>;
-        /** ApiEnvelope[MappingLedger] */
-        ApiEnvelope_MappingLedger_: ApiEnvelope<components["schemas"]["MappingLedger"]>;
         /** ApiEnvelope[MappingPreview] */
         ApiEnvelope_MappingPreview_: ApiEnvelope<components["schemas"]["MappingPreview"]>;
         /** ApiEnvelope[MigrationPreview] */
@@ -3102,6 +3100,19 @@ export interface components {
         ApiEnvelope_Union_AlignmentJob__NoneType__: ApiEnvelope<components["schemas"]["AlignmentJob"]>;
         /** ApiEnvelope[Union[CliPlan, NoneType]] */
         ApiEnvelope_Union_CliPlan__NoneType__: ApiEnvelope<components["schemas"]["CliPlan"]>;
+        /** ApiEnvelope[Union[PaginatedMappingLedger, MappingLedger]] */
+        ApiEnvelope_Union_PaginatedMappingLedger__MappingLedger__: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: components["schemas"]["PaginatedMappingLedger"] | components["schemas"]["MappingLedger"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[Union[Preview, NoneType]] */
         ApiEnvelope_Union_Preview__NoneType__: ApiEnvelope<components["schemas"]["Preview"]>;
         /** ApiEnvelope[UploadPersonalSkillData] */
@@ -5528,6 +5539,11 @@ export interface components {
             project_type: string;
             /** Total */
             total: number;
+            /**
+             * Total Pages
+             * @default 0
+             */
+            total_pages: number;
         };
         /** EditSQL */
         EditSQL: {
@@ -6992,6 +7008,32 @@ export interface components {
         PaginatedData_ZoneCEntitySummary_: ApiPage<components["schemas"]["ZoneCEntitySummary"]>;
         /** PaginatedData[ZoneCFileSummary] */
         PaginatedData_ZoneCFileSummary_: ApiPage<components["schemas"]["ZoneCFileSummary"]>;
+        /**
+         * PaginatedMappingLedger
+         * @description Paginated MappingLedger preserving full-ledger compatibility when unpaginated.
+         */
+        PaginatedMappingLedger: {
+            /** Batch Id */
+            batch_id: string | null;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Impact Refs */
+            impact_refs: string[];
+            /** Items */
+            items: components["schemas"]["MappingAsset"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Project Id */
+            project_id: string;
+            /** Read Only */
+            read_only: boolean;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /**
          * PatchDraftRequest
          * @description Save an edited draft revision (files and/or evidence/conflicts/rationale).
@@ -9216,6 +9258,8 @@ export interface components {
             page_size: number;
             /** Total */
             total: number;
+            /** Total Pages */
+            total_pages: number;
         };
         /**
          * ServiceAccountScopeOption
@@ -9432,10 +9476,30 @@ export interface components {
             };
             /** Events */
             events: components["schemas"]["SnapshotEvent"][];
+            /**
+             * Page
+             * @default 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @default 20
+             */
+            page_size: number;
             /** Project Id */
             project_id: string;
             /** Snapshot Ref */
             snapshot_ref: string;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+            /**
+             * Total Pages
+             * @default 0
+             */
+            total_pages: number;
         };
         /** SourceExcerpt */
         SourceExcerpt: {
@@ -11205,9 +11269,15 @@ export interface components {
          * @description Multi-hop table/column lineage topology paired with redacted B3 SQL statements.
          */
         ZoneBLineageGraphData: {
-            /** B2 Lineage Json */
+            /**
+             * B2 Lineage Json
+             * @default
+             */
             b2_lineage_json: string;
-            /** B3 Etl Sql */
+            /**
+             * B3 Etl Sql
+             * @default
+             */
             b3_etl_sql: string;
             /** B3 Statements */
             b3_statements?: components["schemas"]["ZoneBB3StatementItem"][];
@@ -11255,6 +11325,11 @@ export interface components {
             root_table_fqn: string;
             /** Tasks */
             tasks?: components["schemas"]["ZoneBTaskProjection"][];
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
         };
         /**
          * ZoneBLineageNode
@@ -11613,8 +11688,28 @@ export interface components {
             current_head?: string | null;
             /** Items */
             items: components["schemas"]["ZoneCCommitRunDetail"][];
+            /**
+             * Page
+             * @default 1
+             */
+            page: number;
+            /**
+             * Page Size
+             * @default 50
+             */
+            page_size: number;
             /** Project Id */
             project_id: string;
+            /**
+             * Total
+             * @default 0
+             */
+            total: number;
+            /**
+             * Total Pages
+             * @default 0
+             */
+            total_pages: number;
         };
         /**
          * ZoneCDatasetView
@@ -12250,6 +12345,7 @@ export interface operations {
                 risk?: string | null;
                 cursor?: number;
                 cause_version?: number;
+                include_details?: boolean;
             };
             header?: never;
             path: {
@@ -12569,6 +12665,8 @@ export interface operations {
         parameters: {
             query?: {
                 project_id?: string | null;
+                run_limit?: number;
+                event_limit?: number;
             };
             header?: never;
             path: {
@@ -13122,6 +13220,15 @@ export interface operations {
                 view?: "actionable" | "waiting_others" | "waiting_system" | "all";
                 source?: string | null;
                 channel?: string | null;
+                status?: string | null;
+                layer?: string | null;
+                search?: string | null;
+                keyword?: string | null;
+                priority?: string | null;
+                next_action?: string | null;
+                requires_action?: boolean | null;
+                updated_since?: string | null;
+                pending_metric?: boolean | null;
                 snapshot_id?: string | null;
                 page?: number;
                 page_size?: number;
@@ -13856,7 +13963,19 @@ export interface operations {
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_ZoneAMigrationTaskItem_"]>;
     };
     list_document_snapshots_api_v1_knowledge__project_id__zone_a_snapshots_get: {
-        parameters: ProjectParameters;
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                include_events?: boolean;
+                include_mentions?: boolean;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
         requestBody?: never;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_SnapshotHistory_"]>;
     };
@@ -13939,6 +14058,8 @@ export interface operations {
                 direction?: string;
                 hops?: number;
                 batch_id?: string | null;
+                include_details?: boolean;
+                max_nodes?: number;
             };
             header?: never;
             path: {
@@ -13967,6 +14088,8 @@ export interface operations {
         parameters: {
             query?: {
                 proposal_id?: string | null;
+                page?: number;
+                page_size?: number;
             };
             header?: never;
             path: {
@@ -13999,6 +14122,7 @@ export interface operations {
                 origin?: string | null;
                 binding_status?: string | null;
                 search?: string | null;
+                file_path?: string | null;
                 entity_ref?: string | null;
                 page?: number;
                 page_size?: number;
@@ -14061,6 +14185,10 @@ export interface operations {
                 batch_id?: string | null;
                 commit_sha?: string | null;
                 entity_ref?: string | null;
+                kind?: string | null;
+                page?: number | null;
+                page_size?: number | null;
+                include_yaml?: boolean;
             };
             header?: never;
             path: {
@@ -14069,7 +14197,7 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
-        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_MappingLedger_"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_Union_PaginatedMappingLedger__MappingLedger__"]>;
     };
     preview_mapping_change_api_v1_knowledge__project_id__zone_c_mapping_ledger_preview_post: {
         parameters: ProjectParameters;
@@ -14383,7 +14511,26 @@ export interface operations {
     system_readiness_api_v1_system_readiness_get: {
         parameters: EmptyParameters;
         requestBody?: never;
-        responses: OkResponses<components["schemas"]["ApiEnvelope_ReadinessData_"]>;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ReadinessData_"];
+                };
+            };
+            /** @description Service Not Ready */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ReadinessData_"];
+                };
+            };
+        };
     };
     system_version_api_v1_system_version_get: {
         parameters: EmptyParameters;
@@ -14484,7 +14631,26 @@ export interface operations {
     readyz_readyz_get: {
         parameters: EmptyParameters;
         requestBody?: never;
-        responses: OkResponses<components["schemas"]["ApiEnvelope_ReadinessData_"]>;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ReadinessData_"];
+                };
+            };
+            /** @description Service Not Ready */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ReadinessData_"];
+                };
+            };
+        };
     };
 }
 

@@ -3149,50 +3149,6 @@
         "title": "ApiEnvelope[LogoutData]",
         "type": "object"
       },
-      "ApiEnvelope_MappingLedger_": {
-        "properties": {
-          "code": {
-            "title": "Code",
-            "type": "string"
-          },
-          "data": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/MappingLedger"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "message": {
-            "title": "Message",
-            "type": "string"
-          },
-          "request_id": {
-            "title": "Request Id",
-            "type": "string"
-          },
-          "trace_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Trace Id"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "request_id"
-        ],
-        "title": "ApiEnvelope[MappingLedger]",
-        "type": "object"
-      },
       "ApiEnvelope_MappingPreview_": {
         "properties": {
           "code": {
@@ -6045,6 +6001,54 @@
           "request_id"
         ],
         "title": "ApiEnvelope[Union[CliPlan, NoneType]]",
+        "type": "object"
+      },
+      "ApiEnvelope_Union_PaginatedMappingLedger__MappingLedger__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedMappingLedger"
+              },
+              {
+                "$ref": "#/components/schemas/MappingLedger"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[Union[PaginatedMappingLedger, MappingLedger]]",
         "type": "object"
       },
       "ApiEnvelope_Union_Preview__NoneType__": {
@@ -14088,6 +14092,11 @@
           "total": {
             "title": "Total",
             "type": "integer"
+          },
+          "total_pages": {
+            "default": 0,
+            "title": "Total Pages",
+            "type": "integer"
           }
         },
         "required": [
@@ -18578,6 +18587,78 @@
           "total_pages"
         ],
         "title": "PaginatedData[ZoneCFileSummary]",
+        "type": "object"
+      },
+      "PaginatedMappingLedger": {
+        "description": "Paginated MappingLedger preserving full-ledger compatibility when unpaginated.",
+        "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "impact_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Impact Refs",
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MappingAsset"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "read_only": {
+            "title": "Read Only",
+            "type": "boolean"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "commit_sha",
+          "batch_id",
+          "read_only",
+          "items",
+          "impact_refs",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedMappingLedger",
         "type": "object"
       },
       "PatchDraftRequest": {
@@ -24526,12 +24607,17 @@
           "total": {
             "title": "Total",
             "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
           }
         },
         "required": [
           "total",
           "page",
-          "page_size"
+          "page_size",
+          "total_pages"
         ],
         "title": "ServiceAccountListData",
         "type": "object"
@@ -25067,6 +25153,16 @@
             "title": "Events",
             "type": "array"
           },
+          "page": {
+            "default": 1,
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "default": 20,
+            "title": "Page Size",
+            "type": "integer"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
@@ -25074,6 +25170,16 @@
           "snapshot_ref": {
             "title": "Snapshot Ref",
             "type": "string"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "default": 0,
+            "title": "Total Pages",
+            "type": "integer"
           }
         },
         "required": [
@@ -29713,10 +29819,12 @@
         "description": "Multi-hop table/column lineage topology paired with redacted B3 SQL statements.",
         "properties": {
           "b2_lineage_json": {
+            "default": "",
             "title": "B2 Lineage Json",
             "type": "string"
           },
           "b3_etl_sql": {
+            "default": "",
             "title": "B3 Etl Sql",
             "type": "string"
           },
@@ -29851,6 +29959,11 @@
             },
             "title": "Tasks",
             "type": "array"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
           }
         },
         "required": [
@@ -29861,8 +29974,6 @@
           "hops",
           "lineage_collected",
           "has_cycle",
-          "b2_lineage_json",
-          "b3_etl_sql",
           "join_proof_disclaimer"
         ],
         "title": "ZoneBLineageGraphData",
@@ -30764,9 +30875,29 @@
             "title": "Items",
             "type": "array"
           },
+          "page": {
+            "default": 1,
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "default": 50,
+            "title": "Page Size",
+            "type": "integer"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "default": 0,
+            "title": "Total Pages",
+            "type": "integer"
           }
         },
         "required": [
@@ -32972,6 +33103,8 @@
             "required": false,
             "schema": {
               "default": 1,
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Page",
               "type": "integer"
             }
@@ -32982,6 +33115,8 @@
             "required": false,
             "schema": {
               "default": 10,
+              "maximum": 100,
+              "minimum": 1,
               "title": "Page Size",
               "type": "integer"
             }
@@ -33340,6 +33475,16 @@
               "minimum": 1,
               "title": "Cause Version",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_details",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Details",
+              "type": "boolean"
             }
           }
         ],
@@ -34680,6 +34825,30 @@
                 }
               ],
               "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "run_limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Run Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "event_limit",
+            "required": false,
+            "schema": {
+              "default": 500,
+              "maximum": 2000,
+              "minimum": 1,
+              "title": "Event Limit",
+              "type": "integer"
             }
           }
         ],
@@ -37081,6 +37250,150 @@
                 }
               ],
               "title": "Channel"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "layer",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Layer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "keyword",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Keyword"
+            }
+          },
+          {
+            "in": "query",
+            "name": "priority",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Priority"
+            }
+          },
+          {
+            "in": "query",
+            "name": "next_action",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next Action"
+            }
+          },
+          {
+            "in": "query",
+            "name": "requires_action",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Requires Action"
+            }
+          },
+          {
+            "in": "query",
+            "name": "updated_since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Updated Since"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pending_metric",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pending Metric"
             }
           },
           {
@@ -40921,6 +41234,50 @@
               "title": "Project Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_events",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Events",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_mentions",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Mentions",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -41464,6 +41821,28 @@
               ],
               "title": "Batch Id"
             }
+          },
+          {
+            "in": "query",
+            "name": "include_details",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Details",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_nodes",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Max Nodes",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -41584,6 +41963,30 @@
                 }
               ],
               "title": "Proposal Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
             }
           }
         ],
@@ -41852,6 +42255,23 @@
                 }
               ],
               "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "file_path",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "File Path"
             }
           },
           {
@@ -42307,6 +42727,70 @@
               ],
               "title": "Entity Ref"
             }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Size"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_yaml",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Yaml",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -42314,7 +42798,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_MappingLedger_"
+                  "$ref": "#/components/schemas/ApiEnvelope_Union_PaginatedMappingLedger__MappingLedger__"
                 }
               }
             },
@@ -42979,6 +43463,8 @@
             "required": false,
             "schema": {
               "default": 1,
+              "maximum": 2147483647,
+              "minimum": 1,
               "title": "Page",
               "type": "integer"
             }
@@ -42989,6 +43475,8 @@
             "required": false,
             "schema": {
               "default": 10,
+              "maximum": 100,
+              "minimum": 1,
               "title": "Page Size",
               "type": "integer"
             }
@@ -44318,6 +44806,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ReadinessData_"
+                }
+              }
+            },
+            "description": "Service Not Ready"
           }
         },
         "summary": "System Readiness",
@@ -44756,6 +45254,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ReadinessData_"
+                }
+              }
+            },
+            "description": "Service Not Ready"
           }
         },
         "summary": "Readyz",
