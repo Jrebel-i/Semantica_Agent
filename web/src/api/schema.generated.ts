@@ -3547,6 +3547,10 @@ export interface components {
              * @default true
              */
             enabled: boolean;
+            /** Expected Skill Id */
+            expected_skill_id?: string | null;
+            /** Expected Version */
+            expected_version?: number | null;
             /** Files */
             files: string[];
             /**
@@ -7248,6 +7252,8 @@ export interface components {
             reserved_prefixes: string[];
             /** Total */
             total: number;
+            /** Version */
+            version: string;
         };
         /** PersonalModel */
         PersonalModel: {
@@ -8180,6 +8186,8 @@ export interface components {
         PutPersonalEnvVarsInput: {
             /** Env Vars */
             env_vars: components["schemas"]["PersonalEnvVarInputItem"][];
+            /** Expected Version */
+            expected_version?: string | null;
         };
         /**
          * PutZoneCFileInput

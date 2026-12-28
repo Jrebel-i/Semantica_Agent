@@ -8293,6 +8293,28 @@
             "title": "Enabled",
             "type": "boolean"
           },
+          "expected_skill_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Skill Id"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
+          },
           "files": {
             "items": {
               "contentMediaType": "application/octet-stream",
@@ -19346,9 +19368,14 @@
           "total": {
             "title": "Total",
             "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
           }
         },
         "required": [
+          "version",
           "items",
           "total",
           "reserved_names",
@@ -21764,6 +21791,17 @@
             },
             "title": "Env Vars",
             "type": "array"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
           }
         },
         "required": [
