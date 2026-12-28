@@ -70,9 +70,20 @@ def reviewed_operand(formula):
 
 
 _UNEXPLAINED_FORMULA = re.compile(
-    r"[（()），,；;：:、+*/\-0-9]|减去|减|加上|加|乘以|乘|扣除|扣|剔除|剔|排除|排|不计|不含|不包|不算|只算|只含|仅|过滤|条件|"
-    r"有效|已支付|已成交|已完成|成功|失败|退款|取消|测试|再|后|看|且|或|"
-    r"\b(?:minus|plus|less|times|exclud(?:e[ds]?|ing)|exclusion|except|without|omit(?:ted|ting)?|only|where|filter|test)\b",
+    r"[（()），,；;：:、+*/\-0-9<>!=]|减去|减|加上|加|乘以|乘|扣除|扣|剔除|剔|排除|排|"
+    r"不(?!适用|限|固定)|非(?!空值)|未(?!核实|解决|绑定|知|指明|提供|明确|确认|声明|限定)|已|"
+    r"只(?!数|均价|成本|价格|单价|重量|规格|装)|仅|(?<![不未期上下权无])限(?!文字说明)|"
+    r"忽略(?!空值)|跳过|略过|舍弃|弃用|屏蔽|抹去|抹掉|作废|去掉|去除|除去|删去|删除|"
+    r"赠品|免单|异常|无效|内部|外部|保留|退货|刷单|虚拟|冲销|红冲|"
+    r"四舍五入|取整|舍入|小数|精度|精确到|"
+    r"过滤|筛选|筛除|条件|须|需|必须|不得|禁止|严禁|"
+    r"大于|小于|等于|超过|低于|高于|不少于|不超过|至少|最多|非零|非空|为(?:正|负|零|真|假|有效|空)|"
+    r"正数|负数|才计入|才统计|才纳入|"
+    r"有效|成功|失败|退款|取消|测试|再|后|看|且|或|"
+    r"\b(?:minus|plus|less|times|exclud(?:e[ds]?|ing)|exclusion|except|without|omit(?:ted|ting)?|"
+    r"skip(?:ped|ping)?|ignore[ds]?|ignoring|drop(?:ped|ping)?|internal|void|cancel(?:led|ed|ing)?|"
+    r"refund(?:ed|s)?|round(?:ed|ing)?|precision|decimal|"
+    r"only|where|filter|test|must|greater|positive|non[- ]?zero|valid|paid|active)\b",
     re.I,
 )
 _FORMULA_ADJUSTMENT = re.compile(
@@ -186,6 +197,73 @@ def _na(value):
     )
 
 
+_OBLIGATION_PATTERNS = {
+    "required_filters": (
+        r"只(?!数|均价|成本|价格|单价|重量|规格|装)|仅|(?<![不未期上下权无])限(?!文字说明)|"
+        r"忽略(?!空值)|跳过|略过|舍弃|弃用|屏蔽|抹去|抹掉|作废|去掉|去除|除去|删去|删除|"
+        r"赠品|免单|异常|无效|内部|外部|退货|刷单|虚拟|冲销|红冲|筛选|筛除|过滤|条件|限定|"
+        r"须|需|必须|不得|禁止|严禁|大于|小于|等于|超过|低于|高于|不少于|不超过|至少|最多|"
+        r"不(?!适用|限|固定)|非(?!空值)|"
+        r"未(?!核实|解决|绑定|知|指明|提供|明确|确认|声明|限定)|已|"
+        r"为(?:正|负|零|真|假|有效|空)|正数|负数|才计入|才统计|才纳入|[<>!=]|"
+        r"\b(?:condition|filter|where|only|must|greater|less|skip(?:ped|ping)?|ignore[ds]?|"
+        r"ignoring|drop(?:ped|ping)?|internal|void|cancel(?:led|ed|ing)?|refund(?:ed|s)?|"
+        r"positive|non[- ]?zero|valid|paid|active)\b"
+    ),
+    "exceptions": (
+        r"除外|剔除|排除|不(?!适用|限|固定)|非(?!空值)|扣除|去除|去掉|除去|删去|删除|"
+        r"忽略(?!空值)|跳过|略过|舍弃|弃用|屏蔽|抹去|抹掉|作废|赠品|免单|异常|无效|"
+        r"内部|外部|退货|刷单|虚拟|冲销|红冲|例外|测试|"
+        r"\b(?:exception|exclud\w*|skip(?:ped|ping)?|ignore[ds]?|ignoring|omit(?:ted|ting)?|"
+        r"internal|void|cancel(?:led|ed|ing)?|refund(?:ed|s)?)\b"
+    ),
+    "time_window": r"每日|每月|每周|近\d+|本月|本年|累计|滚动|自然月|自然日|自然年",
+    "effective_from": r"生效|有效期|effective_from",
+    "effective_to": r"截止|失效|有效期|effective_to",
+    "precision": r"保留.{0,4}位|四舍五入|取整|舍入|小数|精度|精确到|precision|round|decimal",
+    "rounding": r"四舍五入|取整|舍入|round",
+}
+
+
+def _physical_missing_only(reason: str) -> bool:
+    from ..distillation.sql_variant_admission import MISSING_PHYSICAL_CODES
+
+    if all(code in MISSING_PHYSICAL_CODES for code in re.split(r"[、,，;；\s]+", reason)):
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:缺少可核验的物理绑定或执行条件|物理字段未(?:核实|绑定)|"
+            r"(?:尚缺|尚无|缺少)(?:结算|物理|数据)?来源|"
+            r"缺少物理(?:表|列|粒度)(?:[/、](?:物理)?(?:表|列|粒度))*|"
+            r"固定快照缺少(?:所需)?(?:物理绑定|来源表)(?:，保留业务证据待后续绑定|，待补充绑定后方可取数)?|"
+            r"尚未取得完整的物理粒度证明，当前只能解释业务口径)。?",
+            reason,
+        )
+    )
+
+
+def _obligations(original):
+    """Resolve mandatory fields before legacy defaults can mark them inapplicable."""
+    reason = (original.get("pending_reason") or "").strip()
+    required = set()
+    if reason and not _physical_missing_only(reason):
+        required = {
+            key for key, pattern in _OBLIGATION_PATTERNS.items() if re.search(pattern, reason, re.I)
+        } or {"unresolved"}
+    embedded = " ".join(
+        (original.get(field) or "").strip() for field in ("business_formula", "scope")
+    ).strip()
+    if embedded:
+        for key in ("time_window", "effective_from", "effective_to", "precision", "rounding"):
+            if re.search(_OBLIGATION_PATTERNS[key], embedded, re.I):
+                required.add(key)
+    for key in (*_OBLIGATION_PATTERNS, "conditions"):
+        value = original.get(key)
+        if value and value != "不适用" and not _na(value):
+            required.add(key)
+    return required
+
+
 def _condition_requirements(original):
     formula = (original.get("business_formula") or "").strip()
     scope = (original.get("scope") or "").strip()
@@ -196,7 +274,7 @@ def _condition_requirements(original):
         unexplained_formula
         or unexplained_scope
         or re.search(
-            r"排除|剔除|不含|不包[括含]|不计|不纳入|不算|去除|扣除|退款|取消|"
+            _OBLIGATION_PATTERNS["exceptions"] + r"|退款|取消|"
             r"\b(?:exclud(?:e[ds]?|ing)|exclusion|except|without|omit(?:ted|ting)?)\b",
             text,
             re.I,
@@ -206,12 +284,18 @@ def _condition_requirements(original):
         unexplained_formula
         or unexplained_scope
         or re.search(
-            r"仅限|仅统计|仅含|只含|只统计|只算|过滤|有效|已支付|已成交|已完成|\b(?:filter|only\b|where\b)",
+            _OBLIGATION_PATTERNS["required_filters"] + r"|有效|已支付|已成交|已完成",
             text,
             re.I,
         )
     )
-    return {"exceptions": exclusion, "required_filters": exclusion or filtering}
+    mandatory = _obligations(original)
+    return {
+        "exceptions": exclusion or "exceptions" in mandatory,
+        "required_filters": exclusion
+        or filtering
+        or bool({"conditions", "required_filters"} & mandatory),
+    }
 
 
 def equivalence_checks(original, candidate, *, pre_aggregated=False, features=None):
@@ -242,10 +326,17 @@ def equivalence_checks(original, candidate, *, pre_aggregated=False, features=No
     except (TypeError, ValueError):
         valid = False
 
+    mandatory = _obligations(original)
     conditions = _condition_requirements(original)
 
     def condition_matches(key):
         values = original.get(key)
+        if key == "required_filters" and "conditions" in mandatory:
+            obligations = original.get("conditions")
+            if not isinstance(obligations, list) or not obligations or not isinstance(values, list):
+                return False
+            if any(not isinstance(v, str) or not v.strip() or v not in values for v in obligations):
+                return False
         return same(key) and (
             not conditions[key]
             or (
@@ -263,6 +354,7 @@ def equivalence_checks(original, candidate, *, pre_aggregated=False, features=No
     checks = {
         "formula_equivalence": (
             formula
+            and "unresolved" not in mandatory
             and not pre_aggregated
             and original.get("metric_variants", []) == candidate.get("metric_variants", []),
             "公式、表达式和字段来源" if not pre_aggregated else "汇总表不得重复聚合或套用上游过滤",
@@ -270,7 +362,14 @@ def equivalence_checks(original, candidate, *, pre_aggregated=False, features=No
         "unit_equivalence": (same("unit"), "计量单位"),
         "scope_equivalence": (same("scope", "entity"), "业务范围与实体"),
         "time_window_and_validity": (
-            valid and same("time_window", "effective_from", "effective_to"),
+            valid
+            and same("time_window", "effective_from", "effective_to")
+            and (
+                "time_window" not in mandatory
+                or (original["time_window"] != "不适用" and not _na(original["time_window"]))
+            )
+            and ("effective_from" not in mandatory or start is not None)
+            and ("effective_to" not in mandatory or end is not None),
             "统计窗口与有效期",
         ),
         "required_filters_equivalence": (condition_matches("required_filters"), "必选过滤条件"),
@@ -280,7 +379,11 @@ def equivalence_checks(original, candidate, *, pre_aggregated=False, features=No
             "依赖标识及顺序",
         ),
         "null_and_rounding_semantics": (
-            same("null_handling", "rounding", "precision"),
+            same("null_handling", "rounding", "precision")
+            and all(
+                original[key] != "不适用" and not _na(original[key])
+                for key in mandatory & {"precision", "rounding"}
+            ),
             "空值、舍入与精度",
         ),
     }
@@ -334,14 +437,15 @@ def reviewed_expectations(original, entity, bindings):
     # Explicit exclusions are admissible only when neither the reviewed formula nor
     # the supported SQL operation imposes a corresponding transformation.
     text = " ".join(original.get(k) or "" for k in ("business_formula", "scope"))
+    mandatory = _obligations(original)
     for key, pattern in [
         ("time_window", r"每日|每月|每周|近\d+|本月|本年|累计|滚动"),
         ("effective_from", r"生效|起始"),
         ("effective_to", r"截止|失效"),
         ("rounding", r"舍入|取整|四舍五入"),
-        ("precision", r"小数|精度"),
+        ("precision", _OBLIGATION_PATTERNS["precision"]),
     ]:
-        if key not in original and not re.search(pattern, text):
+        if key not in original and key not in mandatory and not re.search(pattern, text):
             expected[key] = dict(
                 status="not_applicable", reason="已审定义未限定，简单聚合未引入此变换"
             )
@@ -510,9 +614,16 @@ def promotion_verified(db, pid, ref, original, payload, revision, view):
     # business dimensions. PostgreSQL releases always require the frozen facts.
     if (
         db.get_bind().dialect.name == "sqlite"
+        and not _obligations(original)
+        and bool(_CLEAN_OPERAND.fullmatch((original.get("business_formula") or "").strip()))
+        and not _UNEXPLAINED_FORMULA.search(original["business_formula"])
         and not original.get("unit")
         and not original.get("scope")
         and not _intent(original["business_formula"])
+        and not any(
+            re.search(pattern, original["business_formula"], re.I)
+            for pattern in _OBLIGATION_PATTERNS.values()
+        )
         and not db.get(ProjectEvolutionPolicy, pid)
     ):
         return True

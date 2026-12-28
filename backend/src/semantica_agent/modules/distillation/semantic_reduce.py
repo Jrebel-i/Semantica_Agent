@@ -23,6 +23,7 @@ from .evidence_identity import (
     verified_aggregate_expression,
 )
 from .formula_syntax import split_top_level_assignment
+from .sql_variant_admission import is_sql_metric_expression
 from .synthesis import serialize
 
 _CONFLICT = "规则存在冲突，需回读双方原文"
@@ -506,7 +507,20 @@ def _formula_references(rule: Rule) -> tuple[str, ...] | None:
     rhs = verified_aggregate_expression(rule)
     valid_rhs = bool(rhs and text.rstrip().endswith(rhs) and normalized.rstrip().endswith(rhs))
     if text.strip() and not valid_rhs:
-        _, expr_rhs = split_top_level_assignment(normalized)
+        lhs, expr_rhs = split_top_level_assignment(normalized)
+        # Qualified columns inside grounded SQL belong to physical proof. Explicit
+        # business references still need independent resolution.
+        if (
+            lhs in (None, rule.target)
+            and text in rule.assertion
+            and normalized == text
+            # A variable followed by a parenthesized number is ambiguous
+            # business arithmetic even though SQLGlot accepts it as a UDF.
+            and not re.fullmatch(r"[A-Za-z]\s+\(\s*[.\d]+\s*\)", expr_rhs)
+            and is_sql_metric_expression(expr_rhs)
+            and "${" not in normalized
+        ):
+            return ()
         if not _valid_arithmetic_rhs(expr_rhs):
             return None
     start = len(normalized.rstrip()) - len(rhs) if valid_rhs else len(normalized)

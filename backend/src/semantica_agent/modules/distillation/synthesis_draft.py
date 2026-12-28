@@ -2,7 +2,6 @@
 
 import json
 from collections import defaultdict
-from copy import deepcopy
 from dataclasses import asdict
 
 from sqlalchemy import select, tuple_
@@ -146,7 +145,10 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
     docs = {
         p: r.structured_doc for p, r in _load_baseline_file_records(db, proposal.project_id).items()
     }
-    topics = verify_review_evidence(revision).get("topic_evidence", [])
+    impact = verify_review_evidence(revision)
+    if actor_user_id is not None and impact.get("review_only_blocker"):
+        raise AppError.conflict("DISTILL_REVIEW_ONLY_BLOCKED", "只审阻断提案禁止直接批准或提交")
+    topics = impact.get("topic_evidence", [])
     if not publication_closed(
         db,
         runs,
@@ -252,12 +254,20 @@ def check_routes(db, proposal, runs, *, actor_user_id=None):
                         raise invalid()
                 elif link.get("topic_binding_required"):
                     raise invalid()
-    if physical_refs and revision.b_snapshot_ref:
+    if physical_refs and not revision.b_snapshot_ref:
+        raise invalid()
+    if physical_refs:
         project = db.get(Project, proposal.project_id)
         if project.project_type == "warehouse":
             analyzed = analyze(
-                db, project, docs, revision.b_snapshot_ref, current_tree=False, include_yaml=False,
-                actor_user_id=actor_user_id, grain_permission="distill:manage",
+                db,
+                project,
+                docs,
+                revision.b_snapshot_ref,
+                current_tree=False,
+                include_yaml=False,
+                actor_user_id=actor_user_id,
+                grain_permission="distill:manage",
             )
             if any(ref not in analyzed or not analyzed[ref].sql_eligible for ref in physical_refs):
                 raise invalid()
@@ -351,7 +361,7 @@ def _document_texts(db, project_id, claims):
             lines[doc, vid] = {
                 n: SourceSpan(doc_id=doc, version_id=vid, start_line=n, end_line=n)
                 for n, (line, entry) in enumerate(zip(text.splitlines(), parsed, strict=False), 1)
-                if "|" in line
+                if line.strip()
                 and isinstance(entry, dict)
                 and entry.get("line_no") == n
                 and entry.get("text") == line
@@ -646,6 +656,7 @@ def _freeze_metric_route(link, assets, variant_refs, bound, anchor):
 
 
 def _record_routes(db, runs, claims, user_id, plan):
+    has_conflict = any(c.destination == "conflict" for c in plan.claims)
     assets = build_assets(plan.docs, include_yaml=False)
     bound = {(binding.knowledge_ref, binding.section_anchor): binding for binding in plan.bindings}
     topics = [binding.model_dump() for binding in bound.values()]
@@ -698,6 +709,9 @@ def _record_routes(db, runs, claims, user_id, plan):
                 _freeze_metric_route(links[-1], assets, plan.sql_variant_refs, bound, row.anchor)
                 if status == "CONFLICTED":
                     row.status = status
+                # A business conflict can isolate dependents without a SQL diagnostic.
+                # Exclude those runs from the same retry as the conflicting definition.
+                if status == "CONFLICTED" or (c.destination == "review_blocker" and has_conflict):
                     run.phase, run.blocker = "blocked", c.reason
             row.rules = links
             row.reason = next(link["reason"] for link in links if link["status"] == row.status)
@@ -798,9 +812,12 @@ def materialize(db, run, *, settings, user_id):
             for r in runs
         ):
             raise invalid()
+    dropped_filter_lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     while runs:
         offending = []
-        result = _materialize(db, live, runs, warehouse, offending, settings, user_id)
+        result = _materialize(
+            db, live, runs, warehouse, offending, settings, user_id, dropped_filter_lines
+        )
         if not offending or not warehouse or live.proposal_id:
             return result
         runs = [r for r in runs if r not in offending]
@@ -811,7 +828,26 @@ def materialize(db, run, *, settings, user_id):
     return None
 
 
-def _materialize(db, live, runs, warehouse, offending, settings, user_id):
+def _record_dropped_filter_lines(dropped_filter_lines, claims, target):
+    if dropped_filter_lines is None:
+        return
+    for claim in claims.values():
+        if claim.statement.target == target and claim.statement.statement_type in (
+            "filter",
+            "exception",
+            "boundary",
+        ):
+            for row in claim.sources:
+                pair = (row.anchor.get("doc_id"), row.anchor.get("version_id"))
+                start_line = row.anchor.get("start_line")
+                end_line = row.anchor.get("end_line") or start_line
+                if all(pair) and isinstance(start_line, int) and isinstance(end_line, int):
+                    dropped_filter_lines[pair].update(range(start_line, end_line + 1))
+
+
+def _materialize(
+    db, live, runs, warehouse, offending, settings, user_id, dropped_filter_lines=None
+):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
         proposal = db.scalar(
@@ -847,14 +883,18 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
     docs = {path: row.structured_doc for path, row in baseline.items()}
     catalog = None
     texts, lines = {}, {}
-    if warehouse and live.frozen.get("b_snapshot_ref"):
+    if warehouse and live.frozen.get("b_snapshot_ref") is not None:
         try:
             catalog = PinnedZoneBCatalog.from_session(
-                db, live.project_id, live.frozen["b_snapshot_ref"],
-                actor_user_id=user_id, grain_permission="distill:manage",
+                db,
+                live.project_id,
+                live.frozen["b_snapshot_ref"],
+                actor_user_id=user_id,
+                grain_permission="distill:manage",
             )
         except ValueError:
             raise invalid() from None
+    if warehouse:
         texts, lines = _document_texts(db, live.project_id, claims)
         claims = _separate_variants(claims, texts)
     planning_run_ids = [r.run_id for r in planning_runs]
@@ -890,6 +930,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
                 peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
                 peer_run.version += 1
                 peer_run.updated_at = _utc_now()
+                _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
                 offending.append(peer_run)
             continue
         safe_labels = {
@@ -916,6 +957,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
             peer_run.version += 1
             peer_run.updated_at = _utc_now()
+            _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
             offending.append(peer_run)
         else:
             public_labels[peer_run.target] = canonical_label
@@ -951,6 +993,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
             document_lines=lines,
             excluded_spans=excluded,
             restricted_identifiers=restricted,
+            dropped_filter_lines=dropped_filter_lines,
         )
         for ont_path, ont_doc in draft_ontology:
             candidate_plan.include_draft(ont_path, ont_doc)
@@ -985,6 +1028,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
                 )
                 peer.version += 1
                 peer.updated_at = _utc_now()
+                _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
                 offending.append(peer)
             return None
 
@@ -993,11 +1037,11 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
         return None
     plan, changes = built
     final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
-    if not plan.review_blockers and any(
+    if not plan.blocked_targets and any(
         final_excluded.get(t, set()) - initial_excluded.get(t, set()) for t in final_excluded
     ):
         claims = _claims(db, planning_runs)
-        if warehouse and live.frozen.get("b_snapshot_ref"):
+        if warehouse:
             claims = _separate_variants(claims, texts)
         built = _run_build(claims, final_excluded)
         if built is None:
@@ -1005,24 +1049,23 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
         plan, changes = built
         final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
     if plan.review_blockers:
-        if warehouse and not live.proposal_id and 0 < len(plan.blocked_targets) < len(runs):
-            for peer in runs:
-                if peer.target in plan.blocked_targets:
-                    peer.phase = "blocked"
-                    peer.blocker = next(
-                        (
-                            c.reason[:256]
-                            for c in plan.claims
-                            if c.statement.target == peer.target
-                            and c.destination == "review_blocker"
-                        ),
-                        "目标规划未通过",
-                    )
-                    peer.version += 1
-                    peer.updated_at = _utc_now()
-                    offending.append(peer)
-            if offending:
-                return None
+        blocked_runs = [peer for peer in runs if peer.target in plan.blocked_targets]
+        if warehouse and not live.proposal_id and 0 < len(blocked_runs) < len(runs):
+            for peer in blocked_runs:
+                _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
+                peer.phase = "blocked"
+                peer.blocker = next(
+                    (
+                        c.reason[:256]
+                        for c in plan.claims
+                        if c.statement.target == peer.target and c.destination == "review_blocker"
+                    ),
+                    "目标规划未通过",
+                )
+                peer.version += 1
+                peer.updated_at = _utc_now()
+                offending.append(peer)
+            return None
         first = plan.review_blockers[0]
         for claim in claims.values():
             if claim.destination in (
@@ -1037,13 +1080,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
                     "review_blocker", "", f"[{first['code']}] 同批存在阻断项：{first['message']}"
                 )
                 claim.paragraph = claim.paragraph_sha256 = ""
-        plan.docs = deepcopy(plan.before)
-        plan.bindings.clear()
-        plan.unassigned.clear()
-        plan.physical.clear()
-        plan.sql_variant_refs.clear()
-        plan.unbound_variant_refs.clear()
-        plan.field_pairs.clear()
+        plan.reset_outputs()
         changes = []
     _prune_excluded_fresh_bindings(plan, final_excluded)
     reused_refs: list[str] = []
@@ -1081,6 +1118,7 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
                 routes.rollback()
         if 0 < len(conflicts) < len(runs):
             for peer, reason in conflicts:
+                _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
                 peer.phase, peer.blocker = "blocked", reason[:256]
                 peer.version += 1
                 peer.updated_at = _utc_now()
@@ -1116,6 +1154,8 @@ def _materialize(db, live, runs, warehouse, offending, settings, user_id):
                     for link in row.rules
                 ]
     if plan.physical:
+        if catalog is None:
+            raise invalid()
         assets = analyze(
             db,
             project,

@@ -542,7 +542,6 @@ def test_materialize_native_candidate_and_manual_approval(warehouse, sources):
     "code,document",
     [
         ("GRAIN_UNPROVEN", DOCUMENT.replace("- EventID", "按事件")),
-        ("MULTI_SOURCE_UNSUPPORTED", DOCUMENT.replace("- `", "- demo.other\n- `")),
         ("FILTER_REJECTED", DOCUMENT.replace("category = 'A' |", "category = 'A'; |")),
     ],
 )
@@ -587,8 +586,15 @@ def test_review_only_stays_blocked_and_can_be_rejected(warehouse, sources, code,
         assert db.scalar(select(ZoneCFile)) is None
 
 
-def test_metadata_missing_physical_binding_creates_pending_metric(warehouse, sources):
-    context = setup_release(warehouse, DOCUMENT.replace("demo.events", "demo.absent"))
+@pytest.mark.parametrize(
+    "document",
+    [
+        DOCUMENT.replace("demo.events", "demo.absent"),
+        DOCUMENT.replace("- `", "- demo.other\n- `"),
+    ],
+)
+def test_metadata_missing_physical_binding_creates_pending_metric(warehouse, sources, document):
+    context = setup_release(warehouse, document)
     item = propose(warehouse, context)
     assert item["files"]
     assert not item["impact_summary"].get("review_only_blocker")
@@ -665,7 +671,9 @@ def test_blocker_digest_and_rejected_duplicate(warehouse, sources):
     assert duplicate.value.code == "DISTILL_DUPLICATE_REJECTED_EVIDENCE"
 
 
-@pytest.mark.parametrize("change", ["source", "field", "grain"])
+@pytest.mark.parametrize(
+    "change", ["source", "field", "grain", "sql", "unit", "required_filters", "dataset"]
+)
 def test_edited_physical_identity_cannot_be_approved(warehouse, sources, change):
     client = warehouse[0]
     item = propose(warehouse, setup_release(warehouse))
@@ -680,8 +688,20 @@ def test_edited_physical_identity_cannot_be_approved(warehouse, sources, change)
             elif change == "field":
                 field = next(f for f in dataset["fields"] if f["name"] == "category")
                 field["expression"]["sql"] = "EventID"
-            else:
+            elif change == "grain":
                 dataset["nonportable_extensions"][0]["data"]["grain"] = ["category"]
+            elif change == "sql":
+                dataset["metrics"][0]["expression"]["sql"] = "AVG(amount)"
+            elif change == "dataset":
+                from copy import deepcopy
+
+                other = deepcopy(dataset)
+                other["name"] = "other_events"
+                other["metrics"] = [dataset["metrics"].pop(0)]
+                edit["structured_doc"]["datasets"].append(other)
+            else:
+                ext = dataset["metrics"][0]["nonportable_extensions"][0]["data"]
+                ext[change] = "万元" if change == "unit" else ["amount > 0"]
         else:
             edit["yaml_content"] = file["yaml_content"]
         files.append(edit)
@@ -691,6 +711,7 @@ def test_edited_physical_identity_cannot_be_approved(warehouse, sources, change)
     assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED", (
         response.text
     )
+    assert not data(client.get(path.removesuffix("/draft")))["decisions"]
 
 
 def test_unchanged_variant_rechecks_pinned_eligibility(warehouse, sources):
@@ -758,13 +779,13 @@ def test_invalid_partition_metadata_is_not_an_empty_partition_list():
         dict(precision="两位小数"),
     ],
 )
-def test_restricted_variants_require_review(restriction):
+def test_uncompiled_restrictions_require_pending_metric(restriction):
     parent = claim()
     parent.statement = parent.statement.model_copy(update=restriction)
     plan = _pinned_document_plan({}, [parent], DOCUMENT)
-    assert plan.build() == [] and parent.destination == "review_blocker"
-    assert plan.review_blockers[0]["code"] == "UNSUPPORTED_RESTRICTIONS"
-    assert plan.review_blockers[0]["location"] == "restrictions"
+    assert plan.build() and parent.destination == "pending_metrics"
+    assert not plan.review_blockers and not plan.physical
+    assert plan.assets[parent.ref].payload["knowledge_refs"]
 
 
 SINGLE_TABLE = f"## 涉及表\n- {TABLE}\n## 粒度\n- EventID\n"
@@ -834,6 +855,10 @@ def test_aggregate_shorthand_requires_unique_document_formula(change):
         value = ["额外限制"] if change in ("conditions", "exceptions") else "不同"
         meta.statement = meta.statement.model_copy(update={change: value})
     plan = _pinned_document_plan({}, claims, SINGLE_TABLE)
+    if change == "unsupported":
+        assert plan.build() and not plan.physical
+        assert {c.destination for c in claims} == {"pending_metrics"}
+        return
     assert plan.build() == []
     assert plan.review_blockers and not plan.docs and not plan.bindings
     assert {c.destination for c in claims} == {"review_blocker"}
@@ -1254,7 +1279,7 @@ def test_note_without_verified_span_stays_in_metric_description():
 
 @pytest.mark.parametrize("rebind", [False, True])
 def test_document_note_uses_its_own_line_without_filter_claim(warehouse, sources, rebind):
-    note = "| | 限自然月核算 |"
+    note = "| | 按业务范围汇总 |"
     context = setup_release(warehouse, DOCUMENT.replace(FILTER, note))
     item = propose(warehouse, context)
     (span,) = item["impact_summary"]["topic_evidence"][0]["source_evidence_refs"]
@@ -1388,34 +1413,34 @@ def _mapped_docs():
     return docs
 
 
-def test_equivalent_wrappers_plan_one_metric_against_existing_mapping():
+def test_equivalent_wrappers_keep_uncompiled_precision_pending():
     docs = _mapped_docs()
     fields = dict(business_domain="demo", precision="整数", grain="eventid")
     wrapper = _metric_claim(text="| 聚合方式 | `SUM(amount)` |", formula="SUM(amount)", **fields)
     assignment = _metric_claim(text="合计 = SUM(amount)", **fields)
     plan = NativePlan(docs, [wrapper, assignment], True)
     plan.build()
-    assert wrapper.destination == assignment.destination == "metric"
+    assert wrapper.destination == assignment.destination == "pending_metrics"
     assert wrapper.ref == assignment.ref and wrapper.ref
-    dataset = plan.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]
-    (metric,) = dataset["metrics"]
-    assert metric["expression"] == {"sql": "SUM(amount)"}
-    assert metric["description"].startswith("合计 = SUM(amount)")
+    assert not plan.physical and plan.assets[wrapper.ref].payload["knowledge_refs"]
+    assert (
+        plan.docs["semantic_models/demo.semantic_model.yaml"]
+        == docs["semantic_models/demo.semantic_model.yaml"]
+    )
     assert not list(validate_tree(plan.docs, "warehouse"))
 
 
-def test_cross_document_assignments_construct_one_mapped_metric():
+def test_cross_document_assignments_share_pending_precision_obligation():
     fields = dict(business_domain="demo", precision="整数", grain="eventid")
     first = _metric_claim(text="合计=SUM(amount)", **fields)
     second = _metric_claim(text="合计 = SUM(amount)", **fields)
     second.sources[0].anchor["doc_id"] = "b"
     plan = NativePlan(_mapped_docs(), [first, second], True)
     plan.build()
-    assert first.destination == second.destination == "metric"
+    assert first.destination == second.destination == "pending_metrics"
     assert first.ref == second.ref and first.ref
-    dataset = plan.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]
-    (metric,) = dataset["metrics"]
-    assert metric["expression"] == {"sql": "SUM(amount)"}
+    assert not plan.physical and plan.assets[first.ref].payload["knowledge_refs"]
+    assert all({s.doc_id for s in b.source_evidence_refs} == {"a", "b"} for b in plan.bindings)
     assert not list(validate_tree(plan.docs, "warehouse"))
 
 
@@ -1495,9 +1520,12 @@ def test_mixed_physical_evidence_separates_omitted_empty_and_conflicting_items()
         ]
         for group in ([legacy, empty, verified], [verified, empty, legacy]):
             candidates, _ = document_variants(group, DOCUMENT, {}, {})
-            assert [c.claim for c in candidates] == [verified, legacy]
-            assert candidates[0].ambiguous == (table != TABLE)
-            assert candidates[0].evidence.source_tables == [TABLE]
+            by_target = {c.claim.statement.target: c for c in candidates}
+            assert len(candidates) == 3
+            assert by_target["无证据"].evidence.source_tables == []
+            assert by_target["旧版"].evidence.source_tables == [TABLE, "demo.events"]
+            assert by_target["已核验"].ambiguous == (table != TABLE)
+            assert by_target["已核验"].evidence.source_tables == [TABLE]
 
 
 @pytest.mark.parametrize(
@@ -1594,8 +1622,8 @@ def test_sibling_restrictions_and_cross_doc_target_isolation():
         update={"exceptions": ["测试单除外"]}
     )
     plan = _pinned_document_plan({}, [claim(), filter_with_exc], DOCUMENT)
-    assert plan.build() == []
-    assert [b["code"] for b in plan.review_blockers] == ["UNSUPPORTED_RESTRICTIONS"]
+    assert plan.build() and not plan.review_blockers
+    assert filter_with_exc.destination == "pending_metrics" and not plan.physical
 
     single = f"## 涉及表\n- {TABLE}\n## 粒度\n- EventID\n"
     where = single + "## WHERE 过滤条件\n| 条件 | 说明 |\n|---|---|\n" + FILTER + "\n"
@@ -1609,8 +1637,9 @@ def test_sibling_restrictions_and_cross_doc_target_isolation():
         zone_b_catalog=pinned(),
         document_texts={("a", "v1"): where, ("b", "v1"): single},
     )
-    assert cross_plan.build() == []
-    assert not cross_plan.docs and not cross_plan.physical and not cross_plan.bindings
+    assert cross_plan.build() and cross_plan.physical == {sales.ref}
+    assert sales.destination == "metric" and refunds.destination == "review_blocker"
+    assert not cross_plan.bindings
     assert refunds_filter.destination == "review_blocker"
     assert [b["code"] for b in cross_plan.review_blockers] == ["BUSINESS_RULE_UNSUPPORTED"]
     from semantica_agent.modules.distillation.sql_variant_plan import document_variants
@@ -1946,11 +1975,11 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         SINGLE_TABLE + "## WHERE 过滤条件\n| 说明 | 备注 |\n|---|---|\n| 限制条件 | 默认筛选 |\n",
     ):
         note_only_plan = _pinned_document_plan({}, [_metric_claim()], bad_note_doc)
-        assert (
-            note_only_plan.build() == []
-            and note_only_plan.review_blockers
-            and not note_only_plan.docs
-        )
+        if "Amount AND Category" in bad_note_doc:
+            assert note_only_plan.build() == [] and note_only_plan.review_blockers
+        else:
+            assert note_only_plan.build() and note_only_plan.unbound_variant_refs
+            assert not note_only_plan.physical
 
     for bad_doc in (
         fullwidth.replace("ｆｉｌｔｅｒ", "未知表头"),
@@ -1969,7 +1998,12 @@ def test_fullwidth_filter_header_preserves_mandatory_filter_and_unknown_header_b
         SINGLE_TABLE + "## WHERE 过滤条件\n    Amount > 50\n---\n",
     ):
         blocked = _pinned_document_plan({}, [_metric_claim()], bad_doc)
-        assert blocked.build() == [] and blocked.review_blockers and not blocked.docs
+        if "未知表头" in bad_doc:
+            assert blocked.build() == [] and blocked.review_blockers
+            assert blocked.review_blockers[0]["code"] == "FILTER_REJECTED"
+        else:
+            assert blocked.build() and blocked.unbound_variant_refs
+        assert not blocked.physical
 
 
 @pytest.mark.parametrize(

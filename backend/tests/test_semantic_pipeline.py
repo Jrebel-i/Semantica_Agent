@@ -205,7 +205,16 @@ def test_independent_extract_and_native_plan_block_unicode_multiline_and_omitted
         src["mentions"][0]["effective_to"] = None
         return src, ans
 
-    # Baseline: clean unrestricted formula passes extract and reaches NativePlan.formal().
+    # Precision has source evidence but is not compiled into executable SQL.
+    from types import SimpleNamespace
+
+    def pending(source, statement):
+        claim = Claim(statement, [SimpleNamespace(anchor=source["anchor"])])
+        plan = NativePlan(eligible_docs(), [claim], warehouse=True)
+        assert plan.build() and claim.destination == "pending_metrics"
+        assert not plan.physical and plan.assets[claim.ref].payload["knowledge_refs"]
+        return claim.reason
+
     src_ok, ans_ok = unbounded_formula(
         "有效订单 = SUM(amount)\n单位元，按订单，精度2",
         formula="有效订单 = SUM(amount)",
@@ -215,9 +224,7 @@ def test_independent_extract_and_native_plan_block_unicode_multiline_and_omitted
     )
     verified, issues = _extract(Batch([src_ok], b"m", b"v"), TARGET, lambda s, r: ans_ok)
     assert verified[src_ok["id"]] and not issues
-    claim_ok = Claim(verified[src_ok["id"]][0])
-    NativePlan(eligible_docs(), [claim_ok], warehouse=True).build()
-    assert claim_ok.destination == "metric"
+    assert "精度" in pending(src_ok, verified[src_ok["id"]][0])
 
     # P1-1: Unicode whitespace, invisible format chars, and fullwidth aggregates fail closed.
     for expr in (
@@ -233,8 +240,8 @@ def test_independent_extract_and_native_plan_block_unicode_multiline_and_omitted
         assert not verified and issues[src["id"]], expr
         rule = Rule(**ans["formulas_and_grains"][0]["rule"])
         plan = NativePlan(eligible_docs(), [Claim(rule)], warehouse=True)
-        with pytest.raises(ValueError):
-            plan.build()
+        assert not plan.build() and not plan.physical, expr
+        assert plan.review_blockers[0]["code"] == "FORMULA_REJECTED", expr
 
     # P1-2: Multiline & comma SQL continuations never reach NativePlan.formal().
     for text in (
@@ -311,10 +318,7 @@ def test_independent_extract_and_native_plan_block_unicode_multiline_and_omitted
             Batch([src_keep], b"m", b"v"), TARGET, lambda s, r, a=ans_keep: a
         )
         assert verified[src_keep["id"]] and not issues, restriction
-        with pytest.raises(ValueError):
-            NativePlan(
-                eligible_docs(), [Claim(verified[src_keep["id"]][0])], warehouse=True
-            ).build()
+        assert "强制条件" in pending(src_keep, verified[src_keep["id"]][0])
 
     # P1-2: Triple-backtick inline restrictions cannot be dropped as code fence delimiters.
     src_tick, ans_tick = unbounded_formula(
