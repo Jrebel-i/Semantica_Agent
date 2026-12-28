@@ -1607,6 +1607,7 @@ def _semantic_plan_changed(settings, policy, task, version, project_type) -> boo
             version.parser_version,
             version.content_sha256,
             project_type,
+            file_format=version.file_format,
             frozen_replacement_digest=task.batch_plan_sha256 if replacement else None,
         )
     except DualModelCallError as exc:
@@ -1621,6 +1622,7 @@ def _semantic_plan_changed(settings, policy, task, version, project_type) -> boo
                         version.parser_version,
                         version.content_sha256,
                         project_type,
+                        file_format=version.file_format,
                     )
                 except DualModelCallError as plan_exc:
                     raise AppError.conflict(
@@ -2060,6 +2062,7 @@ def execute_zone_a_migration_task(
         attempt = task.attempt_count
         content_sha256 = version.content_sha256
         parser_version = version.parser_version
+        file_format = version.file_format
         normalized_text = version.normalized_text
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
@@ -2432,6 +2435,7 @@ def execute_zone_a_migration_task(
                     parser_version,
                     content_sha256,
                     project_type,
+                    file_format=file_format,
                     frozen_replacement_digest=frozen_digest if legacy_replacement else None,
                 )
                 checkpoints = Checkpoints(
@@ -2453,6 +2457,7 @@ def execute_zone_a_migration_task(
                     version_id=version_id,
                     defer_final_scrub=True,
                     replacement_wire=replacement_wire,
+                    file_format=file_format,
                 )
             else:
                 raise DualModelCallError(
