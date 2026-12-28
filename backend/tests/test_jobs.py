@@ -473,7 +473,8 @@ def test_recovery_keeps_unsent_job_recoverable_after_broker_failure(
             assert claim_job(engine, job.job_id, now=now - timedelta(minutes=5))
 
         def unavailable(job_id: str) -> None:
-            assert get_job_detail(engine, job_id).state == "pending_dispatch"
+            # The reservation is committed before broker I/O and reversed on failure.
+            assert get_job_detail(engine, job_id).state == "queued"
             raise ConnectionError("broker unavailable")
 
         with pytest.raises(ConnectionError):

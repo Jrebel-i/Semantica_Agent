@@ -1,9 +1,12 @@
 """FastAPI routes for background job submission, status lookup, and recovery."""
 
+import logging
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from semantica_agent.config import Settings
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
@@ -28,6 +31,24 @@ from semantica_agent.modules.jobs.usecases import (
     submit_job,
 )
 from semantica_agent.modules.projects.usecases import require_project_access
+
+
+@dataclass
+class _BrokerDelivery:
+    settings: Settings
+    failed: int = 0
+
+    def __call__(self, job_id: str) -> bool:
+        try:
+            dispatch_job_via_celery(self.settings, job_id)
+        except Exception as exc:
+            self.failed += 1
+            logging.getLogger(__name__).warning(
+                "Broker delivery failed for job %s (%s)", job_id, type(exc).__name__
+            )
+            return False
+        return True
+
 
 router = APIRouter(
     prefix="/api/v1/system/jobs", tags=["jobs"], dependencies=[Depends(require_platform_session)]
@@ -105,7 +126,7 @@ def post_job(
         dispatch_pending_job(
             engine,
             created.job_id,
-            lambda jid: dispatch_job_via_celery(settings, jid),
+            _BrokerDelivery(settings),
             settings=settings,
         )
 
@@ -119,6 +140,7 @@ def post_recover_jobs(
     payload: RecoverJobsInput | None = None,
 ) -> ApiEnvelope[RecoverySummary]:
     """Scan pending_dispatch and expired-lease jobs and recover safely."""
+    # Recovers bounded batches of pending jobs, stale queued deliveries, and expired leases.
     engine = request.app.state.engine
     settings = request.app.state.settings
     opts = payload or RecoverJobsInput()
@@ -142,10 +164,17 @@ def post_recover_jobs(
         summary = scan_and_recover_jobs(engine, run_inline, settings=settings)
         summary = summary.model_copy(update={"executed_inline": executed})
     else:
-        summary = scan_and_recover_jobs(
-            engine,
-            lambda jid: dispatch_job_via_celery(settings, jid),
-            settings=settings,
-        )
+        broker = _BrokerDelivery(settings)
+        summary = scan_and_recover_jobs(engine, broker, settings=settings)
+        if broker.failed:
+            message = f"Broker delivery failures: {broker.failed}"
+            if not summary.recovered_job_ids:
+                raise AppError(
+                    status_code=503,
+                    code="BROKER_UNAVAILABLE",
+                    message=message,
+                    data={**summary.model_dump(), "failed_dispatches": broker.failed},
+                )
+            return reply(request, summary, f"Recovered jobs. {message}")
 
     return reply(request, summary, "recovered")

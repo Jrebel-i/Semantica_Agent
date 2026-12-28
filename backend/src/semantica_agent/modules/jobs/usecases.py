@@ -317,35 +317,135 @@ def dispatch_pending_job(
     settings: Settings | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Dispatch only the job_id to broker and conditionally mark pending_dispatch -> queued."""
-    ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
+    """Reserve a pending job before sending its ID to the broker."""
+    with create_session_factory(engine)() as session:
         row = session.get(BackgroundJob, job_id)
         if not row or row.state != "pending_dispatch":
             return False
+    return _dispatch_pending(engine, row, dispatcher, settings, now)
+
+
+def _dispatch_pending(
+    engine: Engine,
+    row: BackgroundJob,
+    dispatcher: JobDispatcher,
+    settings: Settings | None,
+    now: datetime | None,
+    *,
+    defer_verify: list[tuple[str, int, datetime]] | None = None,
+) -> bool:
     if row.kind in BUSINESS_KINDS:
         from semantica_agent.modules.jobs.business import ready
 
         if not ready(engine, row, settings):
             return False
 
-    # Inline workers claim directly from pending; a process crash cannot lose a queued list.
-    if dispatcher(job_id) is False:
-        return False
-
-    with session_factory() as session:
-        session.execute(
-            update(BackgroundJob)
-            .where(
-                BackgroundJob.job_id == job_id,
-                BackgroundJob.state == "pending_dispatch",
-                BackgroundJob.attempt == row.attempt,
+    dispatch_token = f"disp_{uuid4().hex[:16]}"
+    factory = create_session_factory(engine)
+    attempt = update(BackgroundJob).filter_by(job_id=row.job_id, attempt=row.attempt)
+    with factory.begin() as session:
+        if engine.dialect.name == "postgresql":
+            # Acquire the PostgreSQL row lock before sampling time so lock wait never
+            # consumes the queued delivery timeout window (and without emitting a SELECT).
+            locked = session.execute(
+                attempt.filter_by(state="pending_dispatch").values(lease_token=dispatch_token)
             )
-            .values(state="queued", dispatched_at=ts, updated_at=ts)
+            if locked.rowcount != 1:
+                return False
+            ts = _utc_now(now)
+            reserve = attempt.filter_by(
+                state="pending_dispatch", lease_token=dispatch_token
+            ).values(
+                state="queued",
+                dispatched_at=ts,
+                lease_until=None,
+                updated_at=ts,
+            )
+            if session.execute(reserve).rowcount != 1:
+                return False
+        else:
+            begin_sqlite_write(session)
+            ts = _utc_now(now)
+            reserve = attempt.filter_by(state="pending_dispatch").values(
+                state="queued",
+                dispatched_at=ts,
+                lease_token=dispatch_token,
+                lease_until=None,
+                updated_at=ts,
+            )
+            if session.execute(reserve).rowcount != 1:
+                return False
+
+    # Commit before I/O. A crash here is recovered by the queued timeout. A late
+    # refusal must never undo a worker claim or a subsequent delivery, and a slow
+    # delivery whose reservation was already reclaimed must not claim success.
+    accepted = False
+    rollback_token = "redeliver" if row.kind not in BUSINESS_KINDS else None
+    try:
+        accepted = dispatcher(row.job_id) is not False
+    finally:
+        if not accepted:
+            with factory.begin() as session:
+                session.execute(
+                    attempt.filter_by(
+                        state="queued", dispatched_at=ts, lease_token=dispatch_token
+                    ).values(
+                        state="pending_dispatch",
+                        dispatched_at=None,
+                        lease_token=rollback_token,
+                        lease_until=None,
+                        updated_at=_utc_now(now),
+                    )
+                )
+    if not accepted:
+        return False
+    with factory.begin() as session:
+        clear = session.execute(
+            attempt.filter_by(state="queued", dispatched_at=ts, lease_token=dispatch_token).values(
+                lease_token=None, lease_until=None
+            )
         )
-        session.commit()
-        return True
+        if clear.rowcount == 1:
+            return True
+        if defer_verify is not None:
+            defer_verify.append((row.job_id, row.attempt, ts))
+            return False
+        current = session.get(BackgroundJob, row.job_id)
+        return bool(
+            current is not None
+            and current.attempt > row.attempt
+            and current.dispatched_at is not None
+            and as_utc(current.dispatched_at) == ts
+        )
+
+
+def _verify_claimed_dispatches(
+    session_factory, unconfirmed: list[tuple[str, int, datetime]]
+) -> list[str]:
+    """Batch-verify dispatches whose marker was already replaced by a fast worker claim."""
+    if not unconfirmed:
+        return []
+    wanted = {
+        jid: (expected_attempt, reserved_ts) for jid, expected_attempt, reserved_ts in unconfirmed
+    }
+    with session_factory() as session:
+        rows = session.execute(
+            select(BackgroundJob.job_id, BackgroundJob.attempt, BackgroundJob.dispatched_at).where(
+                BackgroundJob.job_id.in_(list(wanted))
+            )
+        ).all()
+    by_id = {jid: (att, d_at) for jid, att, d_at in rows}
+    confirmed: list[str] = []
+    for jid, expected_attempt, reserved_ts in unconfirmed:
+        found = by_id.get(jid)
+        if (
+            found is not None
+            and found[0] > expected_attempt
+            and found[1] is not None
+            and as_utc(found[1]) == reserved_ts
+        ):
+            confirmed.append(jid)
+    return confirmed
 
 
 def claim_job(
@@ -365,7 +465,10 @@ def claim_job(
             .where(
                 BackgroundJob.job_id == job_id,
                 or_(
-                    BackgroundJob.state.in_(("pending_dispatch", "queued")),
+                    and_(
+                        BackgroundJob.state.in_(("pending_dispatch", "queued")),
+                        BackgroundJob.attempt < BackgroundJob.max_attempts,
+                    ),
                     and_(
                         BackgroundJob.state == "running",
                         BackgroundJob.lease_until <= ts,
@@ -645,6 +748,7 @@ def run_claimed_job(
                             BackgroundJob.job_id == job_id,
                             BackgroundJob.state == "queued",
                             BackgroundJob.attempt == row.attempt,
+                            BackgroundJob.dispatched_at == row.dispatched_at,
                         )
                         .values(state="pending_dispatch", dispatched_at=None, updated_at=now_fn())
                     )
@@ -828,8 +932,12 @@ def scan_and_recover_jobs(
     include_business: bool = True,
     job_filter: ColumnElement[bool] | None = None,
     now: datetime | None = None,
+    queued_timeout_seconds: int = 300,
+    limit: int = 100,
 ) -> RecoverySummary:
-    """Recover pending_dispatch and expired running jobs without re-sending unknown ones."""
+    """Recover one bounded batch. Only worker claims consume execution attempts."""
+    if limit < 1 or queued_timeout_seconds < 1:
+        raise ValueError("Recovery limit and queued timeout must be positive")
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
     dispatched_pending = 0
@@ -841,65 +949,270 @@ def scan_and_recover_jobs(
     allowed = true() if include_business else BackgroundJob.kind.not_in(BUSINESS_KINDS)
     if job_filter is not None:
         allowed = and_(allowed, job_filter)
-    # Unconfigured business jobs never pass business.ready. Expired leases still
-    # need recovery, so only narrow the pending dispatch query.
-    pending = allowed
+    expired = and_(allowed, BackgroundJob.state == "running", BackgroundJob.lease_until <= ts)
+    # Unbound build events (including queued merged_into records) belong to
+    # builds.events.drain. They must neither consume batch slots nor be reset.
+    if include_business:
+        from semantica_agent.modules.builds.models import Build
+
+        allowed = and_(
+            allowed,
+            or_(BackgroundJob.kind != "s07_build", BackgroundJob.job_id.in_(select(Build.job_id))),
+        )
+    pending = and_(allowed, BackgroundJob.state == "pending_dispatch")
     if include_business and settings is None:
         pending = and_(pending, BackgroundJob.kind.not_in(BUSINESS_KINDS))
-    expired = and_(allowed, BackgroundJob.state == "running", BackgroundJob.lease_until <= ts)
+    stale_queue = and_(
+        allowed,
+        BackgroundJob.state == "queued",
+        BackgroundJob.dispatched_at <= ts - timedelta(seconds=queued_timeout_seconds),
+    )
+    # Prioritize expired running leases and stale queued deliveries so pending_dispatch
+    # bursts (ready or unready) can never starve recovery or hold project locks indefinitely.
     with session_factory() as session:
-        pending_ids = session.scalars(
-            select(BackgroundJob.job_id).where(pending, BackgroundJob.state == "pending_dispatch")
-        ).all()
-        expired_rows = session.execute(
-            select(
-                BackgroundJob.job_id,
-                BackgroundJob.kind,
-                BackgroundJob.idempotent,
-                BackgroundJob.attempt,
-                BackgroundJob.max_attempts,
-                BackgroundJob.user_id,
-                BackgroundJob.project_id,
-                BackgroundJob.input_version,
-                BackgroundJob.dedupe_key,
-                case((BackgroundJob.kind == "synthesis", BackgroundJob.payload_json)).label(
-                    "payload_json"
-                ),
-            ).where(expired)
-        ).all()
+        expired_rows = list(
+            session.scalars(
+                select(BackgroundJob)
+                .options(defer(BackgroundJob.result_json))
+                .where(or_(expired, stale_queue))
+                .order_by(BackgroundJob.updated_at, BackgroundJob.job_id)
+                .limit(limit)
+            )
+        )
 
-    reset = (
+    pending_budget = limit - len(expired_rows)
+    pending_rows: list[BackgroundJob] = []
+    if pending_budget > 0:
+        cursor: tuple[datetime, str] | None = None
+        scanned = 0
+        skipped_unready_ids: list[str] = []
+        last_scanned_ts = ts
+        max_scan = max(pending_budget * 20, 2000)
+
+        def _pending_ready(row: BackgroundJob) -> bool:
+            if row.kind not in BUSINESS_KINDS:
+                return True
+            from semantica_agent.modules.jobs.business import ready
+
+            return ready(engine, row, settings)
+
+        while len(pending_rows) < pending_budget and scanned < max_scan:
+            page_stmt = (
+                select(BackgroundJob)
+                .options(defer(BackgroundJob.result_json))
+                .where(pending)
+                .order_by(BackgroundJob.updated_at, BackgroundJob.job_id)
+                .limit(pending_budget)
+            )
+            if cursor is not None:
+                c_ts, c_id = cursor
+                page_stmt = page_stmt.where(
+                    or_(
+                        BackgroundJob.updated_at > c_ts,
+                        and_(BackgroundJob.updated_at == c_ts, BackgroundJob.job_id > c_id),
+                    )
+                )
+            with session_factory() as session:
+                page = list(session.scalars(page_stmt))
+            if not page:
+                break
+            scanned += len(page)
+            for row in page:
+                if _pending_ready(row):
+                    pending_rows.append(row)
+                    if len(pending_rows) >= pending_budget:
+                        break
+                else:
+                    skipped_unready_ids.append(row.job_id)
+            last_scanned_ts = max(last_scanned_ts, as_utc(page[-1].updated_at))
+            cursor = (page[-1].updated_at, page[-1].job_id)
+            if len(page) < pending_budget:
+                break
+
+        # Persist cross-process rotation only when unready rows hit max_scan, so separate
+        # periodic CronJob processes advance past >max_scan unready rows on the next tick.
+        if skipped_unready_ids and len(pending_rows) < pending_budget and scanned >= max_scan:
+            rotated_ts = last_scanned_ts + timedelta(milliseconds=1)
+            with session_factory.begin() as session:
+                for chunk in batched(skipped_unready_ids, 500):
+                    session.execute(
+                        update(BackgroundJob)
+                        .where(
+                            BackgroundJob.job_id.in_(list(chunk)),
+                            BackgroundJob.state == "pending_dispatch",
+                        )
+                        .values(updated_at=rotated_ts)
+                        .execution_options(synchronize_session=False)
+                    )
+
+    clear_lease = (
         update(BackgroundJob)
-        .where(expired)
         .values(lease_token=None, lease_until=None, updated_at=ts)
         .execution_options(synchronize_session=False)
     )
+    reset = clear_lease.where(expired)
+
+    def unknown_outcome(row: BackgroundJob) -> bool:
+        return row.state == "running" and not row.idempotent
+
+    def finalize_exhausted_row(row: BackgroundJob) -> None:
+        nonlocal marked_failed
+        queued = row.state == "queued"
+        if queued:
+            transition = clear_lease.where(stale_queue).filter_by(
+                job_id=row.job_id,
+                attempt=row.attempt,
+                dispatched_at=row.dispatched_at,
+                idempotent=row.idempotent,
+            )
+            # An unclaimed message cannot have produced a worker effect.
+            if not row.idempotent and row.attempt > 0:
+                reconcile_ids.extend(_reconcile_unknown(engine, transition, [row]))
+                return
+        else:
+            transition = reset.filter_by(job_id=row.job_id, attempt=row.attempt, idempotent=True)
+        is_budget_job = (
+            not queued
+            and row.kind in ("feedback.draft", "distillation.regenerate")
+            and bool(row.project_id)
+        )
+        with session_factory() as session:
+            if is_budget_job:
+                from semantica_agent.modules.projects.models import Project
+
+                session.execute(
+                    select(Project.project_id)
+                    .where(Project.project_id == row.project_id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+            if row.kind == "zone_c_commit":
+                from semantica_agent.modules.jobs.business import sync_commit_failure
+
+                code = "COMMIT_OUTCOME_UNKNOWN"
+                message = "Commit lease expired before Git outcome was recorded"
+                res = session.execute(
+                    transition.values(
+                        state="needs_reconcile", error_code=code, error_message=message
+                    )
+                )
+                if res.rowcount == 1:
+                    sync_commit_failure(session, row, "needs_reconcile", code, message, ts)
+                    session.commit()
+                    reconcile_ids.append(row.job_id)
+                return
+            terminal_run = None
+            if row.kind == "synthesis":
+                from semantica_agent.modules.distillation.synthesis_worker import (
+                    exhausted,
+                    on_terminal,
+                )
+
+                # Run before job, as in the interactive pause and worker paths.
+                terminal_run = exhausted(session, row, ts, settings=settings)
+            res = session.execute(
+                transition.values(
+                    state="failed",
+                    error_code="MAX_ATTEMPTS_EXCEEDED",
+                    error_message="Exceeded maximum retry attempts after delivery timeout"
+                    if queued
+                    else "Exceeded maximum retry attempts after lease expiration",
+                )
+            )
+            if res.rowcount != 1:
+                session.rollback()
+                return
+            if terminal_run is not None:
+                on_terminal(
+                    session, terminal_run, settings, terminal_run.user_id, inline_worker=False
+                )
+            if row.kind == "query.execute":
+                from semantica_agent.modules.query.execution import Execution, audit
+
+                execution = session.scalar(
+                    select(Execution).where(Execution.job_id == row.job_id).with_for_update()
+                )
+                if execution and execution.status in ("queued", "submitting", "polling"):
+                    execution.status = "unknown" if execution.status == "submitting" else "failed"
+                    execution.error_code = (
+                        "QUERY_SUBMIT_UNKNOWN"
+                        if execution.status == "unknown"
+                        else "QUERY_RECOVERY_EXHAUSTED"
+                    )
+                    execution.updated_at = ts
+                    audit(session, execution, "fail", execution.status)
+            if row.kind == "feedback.draft":
+                from semantica_agent.modules.distillation.feedback import Feedback
+
+                session.execute(
+                    update(Feedback)
+                    .where(Feedback.job_id == row.job_id, Feedback.status == "open")
+                    .values(status="SOURCE_UNAVAILABLE")
+                )
+            if is_budget_job:
+                from semantica_agent.modules.distillation.evolution_policy import (
+                    reconcile_reclaimed_job_budget,
+                )
+
+                reconcile_reclaimed_job_budget(
+                    session, row.project_id, job_id=row.job_id, attempt=row.attempt
+                )
+            session.commit()
+            marked_failed += 1
 
     def deliver(jid: str) -> bool | None:
         try:
             return dispatcher(jid)
         except Exception:
-            # A broker outage must not strand unknown external outcomes. Do not
-            # send anything else. The conditional write skips prior winners.
-            _reconcile_unknown(engine, reset, (r for r in expired_rows if not r.idempotent))
+            # A broker outage must not strand unknown external outcomes OR exhausted
+            # terminal transitions (which require zero broker I/O). Do not send anything
+            # else; conditional writes safely skip prior winners.
+            _reconcile_unknown(engine, reset, filter(unknown_outcome, expired_rows))
+            for row in expired_rows:
+                if not unknown_outcome(row) and (
+                    row.attempt >= row.max_attempts
+                    or (row.state == "queued" and not row.idempotent and row.attempt > 0)
+                ):
+                    finalize_exhausted_row(row)
             raise
 
-    for job_id in pending_ids:
-        if dispatch_pending_job(engine, job_id, deliver, now=ts, settings=settings):
+    pending_unconfirmed: list[tuple[str, int, datetime]] = []
+    for row in pending_rows:
+        if _dispatch_pending(engine, row, deliver, settings, now, defer_verify=pending_unconfirmed):
             dispatched_pending += 1
-            recovered_ids.append(job_id)
+            recovered_ids.append(row.job_id)
+    for jid in _verify_claimed_dispatches(session_factory, pending_unconfirmed):
+        dispatched_pending += 1
+        recovered_ids.append(jid)
 
     # Preserve scan order around callbacks. Only adjacent non-idempotent jobs can
     # be reconciled together without crossing a dispatch or terminal side effect.
-    for idempotent, rows in groupby(expired_rows, key=lambda row: row.idempotent):
-        if not idempotent:
+    expired_unconfirmed: list[tuple[str, int, datetime]] = []
+    for unknown, rows in groupby(expired_rows, key=unknown_outcome):
+        if unknown:
             reconcile_ids.extend(_reconcile_unknown(engine, reset, rows))
             continue
 
         for row in rows:
-            transition = reset.filter_by(job_id=row.job_id, attempt=row.attempt, idempotent=True)
-            is_budget_job = row.kind in ("feedback.draft", "distillation.regenerate") and bool(
-                row.project_id
+            queued = row.state == "queued"
+            if queued:
+                transition = clear_lease.where(stale_queue).filter_by(
+                    job_id=row.job_id,
+                    attempt=row.attempt,
+                    dispatched_at=row.dispatched_at,
+                    idempotent=row.idempotent,
+                )
+                # An unclaimed message cannot have produced a worker effect.
+                if not row.idempotent and row.attempt > 0:
+                    reconcile_ids.extend(_reconcile_unknown(engine, transition, [row]))
+                    continue
+            else:
+                transition = reset.filter_by(
+                    job_id=row.job_id, attempt=row.attempt, idempotent=True
+                )
+            is_budget_job = (
+                not queued
+                and row.kind in ("feedback.draft", "distillation.regenerate")
+                and bool(row.project_id)
             )
             if row.attempt < row.max_attempts:
                 with session_factory.begin() as session:
@@ -911,9 +1224,15 @@ def scan_and_recover_jobs(
                             .where(Project.project_id == row.project_id)
                             .with_for_update()
                         ).scalar_one_or_none()
-                    res = session.execute(
-                        transition.values(state="pending_dispatch", dispatched_at=None)
-                    )
+                    reset_values: dict[str, Any] = {
+                        "state": "pending_dispatch",
+                        "dispatched_at": None,
+                    }
+                    if queued and row.kind not in BUSINESS_KINDS:
+                        # Mark reclaimed non-business deliveries so periodic recovery still
+                        # picks them up even if redelivery crashes or fails on broker outage.
+                        reset_values["lease_token"] = "redeliver"
+                    res = session.execute(transition.values(**reset_values))
                     if res.rowcount != 1:
                         continue
                     if is_budget_job:
@@ -924,93 +1243,17 @@ def scan_and_recover_jobs(
                         reconcile_reclaimed_job_budget(
                             session, row.project_id, job_id=row.job_id, attempt=row.attempt
                         )
-                if dispatch_pending_job(engine, row.job_id, deliver, now=ts, settings=settings):
+                if _dispatch_pending(
+                    engine, row, deliver, settings, now, defer_verify=expired_unconfirmed
+                ):
                     requeued_expired += 1
                     recovered_ids.append(row.job_id)
                 continue
 
-            with session_factory() as session:
-                if is_budget_job:
-                    from semantica_agent.modules.projects.models import Project
-
-                    session.execute(
-                        select(Project.project_id)
-                        .where(Project.project_id == row.project_id)
-                        .with_for_update()
-                    ).scalar_one_or_none()
-                if row.kind == "zone_c_commit":
-                    from semantica_agent.modules.jobs.business import sync_commit_failure
-
-                    code = "COMMIT_OUTCOME_UNKNOWN"
-                    message = "Commit lease expired before Git outcome was recorded"
-                    res = session.execute(
-                        transition.values(
-                            state="needs_reconcile", error_code=code, error_message=message
-                        )
-                    )
-                    if res.rowcount == 1:
-                        sync_commit_failure(session, row, "needs_reconcile", code, message, ts)
-                        session.commit()
-                        reconcile_ids.append(row.job_id)
-                    continue
-                terminal_run = None
-                if row.kind == "synthesis":
-                    from semantica_agent.modules.distillation.synthesis_worker import (
-                        exhausted,
-                        on_terminal,
-                    )
-
-                    # Run before job, as in the interactive pause and worker paths.
-                    terminal_run = exhausted(session, row, ts, settings=settings)
-                res = session.execute(
-                    transition.values(
-                        state="failed",
-                        error_code="MAX_ATTEMPTS_EXCEEDED",
-                        error_message="Exceeded maximum retry attempts after lease expiration",
-                    )
-                )
-                if res.rowcount != 1:
-                    session.rollback()
-                    continue
-                if terminal_run is not None:
-                    on_terminal(
-                        session, terminal_run, settings, terminal_run.user_id, inline_worker=False
-                    )
-                if row.kind == "query.execute":
-                    from semantica_agent.modules.query.execution import Execution, audit
-
-                    execution = session.scalar(
-                        select(Execution).where(Execution.job_id == row.job_id).with_for_update()
-                    )
-                    if execution and execution.status in ("queued", "submitting", "polling"):
-                        execution.status = (
-                            "unknown" if execution.status == "submitting" else "failed"
-                        )
-                        execution.error_code = (
-                            "QUERY_SUBMIT_UNKNOWN"
-                            if execution.status == "unknown"
-                            else "QUERY_RECOVERY_EXHAUSTED"
-                        )
-                        execution.updated_at = ts
-                        audit(session, execution, "fail", execution.status)
-                if row.kind == "feedback.draft":
-                    from semantica_agent.modules.distillation.feedback import Feedback
-
-                    session.execute(
-                        update(Feedback)
-                        .where(Feedback.job_id == row.job_id, Feedback.status == "open")
-                        .values(status="SOURCE_UNAVAILABLE")
-                    )
-                if is_budget_job:
-                    from semantica_agent.modules.distillation.evolution_policy import (
-                        reconcile_reclaimed_job_budget,
-                    )
-
-                    reconcile_reclaimed_job_budget(
-                        session, row.project_id, job_id=row.job_id, attempt=row.attempt
-                    )
-                session.commit()
-                marked_failed += 1
+            finalize_exhausted_row(row)
+    for jid in _verify_claimed_dispatches(session_factory, expired_unconfirmed):
+        requeued_expired += 1
+        recovered_ids.append(jid)
 
     return RecoverySummary(
         dispatched_pending=dispatched_pending,
