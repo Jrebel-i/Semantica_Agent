@@ -12,16 +12,43 @@ from semantica_agent.modules.mcp.models import McpSession
 KIND = "business_purpose"
 UNKNOWN = "请先由本人澄清业务指标或另起独立物理核查，当前仅检查 SQL。"
 _IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
+_PHYSICAL_FILTER_HEADER = re.compile(r"(?:(?:条件|筛选|过滤)\s*[:：]|(?i:WHERE)(?=\s|$))\s*")
+_PHYSICAL_FILTER_SPLIT = re.compile(r"[;；\n|]+")
 
 
-def physical_scope(question):
-    match = re.fullmatch(
-        rf"独立物理核查\s+({_IDENTIFIER}\.{_IDENTIFIER}\.{_IDENTIFIER})\s+({_IDENTIFIER}(?:\s*[,，]\s*{_IDENTIFIER})*)",
-        question.strip(),
+def _has_physical_filter_body(tail):
+    for segment in _PHYSICAL_FILTER_SPLIT.split(tail):
+        body = segment.strip()
+        while body and (header := _PHYSICAL_FILTER_HEADER.match(body)):
+            body = body[header.end() :].strip()
+        if body:
+            return True
+    return False
+
+
+def physical_scope(question, *, allow_filters=True):
+    text = question.strip().replace("\r\n", "\n").replace("\r", "\n")
+    tail_pattern = (
+        r"(?:[ \t]*(?:[;；\n|]\s*(?P<delim_tail>.*)"
+        r"|(?:[,，][ \t]*|[ \t]+)(?P<prefix_tail>(?:条件|筛选|过滤)\s*[:：].*|(?i:WHERE)\s+.*)))?"
+        if allow_filters
+        else ""
     )
-    if match:
-        return dict(table=match[1], columns=sorted(set(re.split(r"\s*[,，]\s*", match[2]))))
-    return None
+    match = re.fullmatch(
+        rf"独立物理核查\s+({_IDENTIFIER}\.{_IDENTIFIER}\.{_IDENTIFIER})\s+"
+        rf"({_IDENTIFIER}(?:\s*[,，]\s*{_IDENTIFIER})*){tail_pattern}",
+        text,
+        re.DOTALL,
+    )
+    if not match:
+        return None
+    if allow_filters:
+        tail = match.group("delim_tail")
+        if tail is None:
+            tail = match.group("prefix_tail")
+        if tail is not None and not _has_physical_filter_body(tail):
+            return None
+    return dict(table=match[1], columns=sorted(set(re.split(r"\s*[,，]\s*", match[2]))))
 
 
 def turn_scope(plan):
