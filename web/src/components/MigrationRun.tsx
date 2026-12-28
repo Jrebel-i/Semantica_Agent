@@ -4,7 +4,8 @@ import { Button } from './ui/Button';
 import { Notice } from './ui/Notice';
 import {useEffect,useState} from 'react';
 import {phase,RunProgress} from './MigrationProgress';
-import {MigrationEvidence} from './MigrationEvidence';
+import {clearEvidenceDrafts,MigrationEvidence,useHasDirtyEvidenceDrafts} from './MigrationEvidence';
+import {useUnsavedChanges} from './UnsavedChanges';
 import {useMigration,type Access,type Run,type Schema} from './useMigration';
 
 const actions:Record<string,string>={pause:'暂停',resume:'继续原任务',reanalyze:'用最新版重新分析',cancel:'取消执行'};
@@ -14,6 +15,9 @@ export function MigrationRun({access,id,onChange}:Props){
   const [confirm,setConfirm]=useState('');
   const [ack,setAck]=useState(false);
   const {busy,error,setError,send}=useMigration(access);
+  const hasDirtyDrafts=useHasDirtyEvidenceDrafts(access.projectId,id);
+  useUnsavedChanges(hasDirtyDrafts);
+  useEffect(()=>()=>clearEvidenceDrafts(access.projectId,id),[access.projectId,id]);
   const path='runs/'+encodeURIComponent(id);
   async function refresh(){
     setConfirm('');
@@ -34,11 +38,14 @@ export function MigrationRun({access,id,onChange}:Props){
   },[run,busy,error,confirm]);
   async function act(action:string){
     if(!run || busy || !run.available_actions.includes(action)) return;
+    if(['reanalyze','cancel','resume'].includes(action) && hasDirtyDrafts &&
+      !window.confirm(`当前有未保存的排除理由草稿，${actions[action]}将放弃未保存内容，继续吗？`)) return;
     const result=await send<Schema['SynthesisControlResult']>(path+'/'+action,{
       expected_version:run.version,idempotency_key:crypto.randomUUID(),retry_uncertain:action==='resume' && ack,
     });
     setConfirm('');
     if(!result) return;
+    if(['reanalyze','cancel','resume'].includes(action)) clearEvidenceDrafts(access.projectId,id);
     if(action==='reanalyze' && result.previous_id===id) onChange(result.synthesis_run_id);
     else await refresh();
   }
@@ -68,7 +75,7 @@ export function MigrationRun({access,id,onChange}:Props){
           href={'/p/'+encodeURIComponent(access.projectId)+'/distillation/all?proposal='+encodeURIComponent(run.proposal_id)}>
           核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
       </Panel>
-      {!error && <MigrationEvidence access={access} run={run} path={path} refresh={refresh} key={run.version}/>}
+      {!error && <MigrationEvidence access={access} run={run} path={path} refresh={refresh} disabled={busy} key={run.synthesis_run_id}/>}
     </>}
   </>;
 }

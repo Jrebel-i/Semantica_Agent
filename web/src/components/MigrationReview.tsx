@@ -2,6 +2,7 @@ import { Button } from './ui/Button';
 import { Notice } from './ui/Notice';
 import {useState} from 'react';
 import {AccessibleModal} from './AccessibleModal';
+import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
 import {MigrationRun} from './MigrationRun';
 import {Pager,phase,RunProgress} from './MigrationProgress';
 import {useMigrationPage,type Access,type Schema} from './useMigration';
@@ -65,7 +66,11 @@ function ReviewPage({access,proposal,revision}:{access:Access;proposal:string;re
       {run.phase==='blocked' && <p>{nextStep(run)}</p>}
       <Button className="max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" onClick={()=>setExecution(run.synthesis_run_id)}>查看{run.target}的执行详情</Button>
     </section>)}
-    <AccessibleModal open={!!execution} title="跨篇执行详情" onClose={()=>{setExecution('');refresh();}} maxWidthClass="max-w-3xl">
+    <AccessibleModal open={!!execution} title="跨篇执行详情" onClose={()=>{
+      if(!confirmDiscardEvidenceDrafts('当前有未保存的排除理由草稿，关闭弹窗将放弃未保存内容，继续吗？',access.projectId,execution)) return;
+      setExecution('');
+      refresh();
+    }} maxWidthClass="max-w-3xl">
       {execution && <MigrationRun key={execution} access={access} id={execution} onChange={setExecution}/>}
     </AccessibleModal>
     <div className="grid gap-3 md:grid-cols-2">
