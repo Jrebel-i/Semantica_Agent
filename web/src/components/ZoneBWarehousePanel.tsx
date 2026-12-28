@@ -27,15 +27,18 @@ import {
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
 import {
+  fetchGrainDeclarations,
   fetchZoneBCatalogTree,
   fetchZoneBTableDetail,
+  isValidGrainPage,
+  type GrainDeclarationItem,
   type ZoneBCatalogTreeData,
   type ZoneBTableDetailData,
 } from '../lib/warehouseApi';
 import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
-import { ZoneBGrainPanel } from './ZoneBGrainPanel';
+import { validateGrainColumns, ZoneBGrainPanel } from './ZoneBGrainPanel';
 import { ZoneBSamplePanel } from './ZoneBSamplePanel';
 import { ZoneBDiagnostics, ZoneBLineagePanel, type LineageControls } from './ZoneBLineagePanel';
 
@@ -69,6 +72,50 @@ function renderPartitionCell(status: 'partition' | 'non_partition' | 'unknown') 
     return <StatusBadge tone="amber">未知分区</StatusBadge>;
   }
   return <span className="text-[12px] text-[var(--muted)]">非分区</span>;
+}
+
+function ManualGrainBadge({ detail }: { detail: ZoneBTableDetailData }) {
+  const guard = useRef(new RequestGenerationGuard());
+  const [row, setRow] = useState<GrainDeclarationItem>();
+
+  useEffect(() => {
+    const current = guard.current;
+    const { generation, signal } = current.next();
+    setRow(undefined);
+    void (async () => {
+      for (let page = 1; ; page += 1) {
+        const res = await fetchGrainDeclarations(
+          detail.project_id,
+          { database: detail.database_name, table_name: detail.table_name, page, page_size: 200 },
+          signal,
+        );
+        if (!current.isCurrent(generation) || !res.ok || !isValidGrainPage(res.data)) return;
+        const match = res.data.items.find(item => item.table_fqn === detail.table_fqn);
+        if (match) {
+          if (match.batch_id === detail.batch_id && match.schema_core_hash === detail.schema_core_hash) {
+            setRow(match);
+          }
+          return;
+        }
+        if (page >= res.data.total_pages) return;
+      }
+    })();
+    return () => current.abort();
+  }, [detail]);
+
+  switch (row?.state) {
+    case 'CONFIRMED': {
+      const columns = row.columns.map(name => name.trim());
+      if (validateGrainColumns(columns).ok) {
+        return <span>已确认人工粒度 · <code>{columns.join(', ')}</code></span>;
+      }
+      break;
+    }
+    case 'UNCONFIRMED': return <span>人工粒度待确认</span>;
+    case 'REVOKED': return <span>人工粒度已撤销</span>;
+    case 'INVALID': return <span>人工粒度已损坏</span>;
+  }
+  return <span>人工粒度状态待核对</span>;
 }
 
 export function ZoneBWarehousePanel(props: ZoneBWarehousePanelProps) {
@@ -737,7 +784,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
                   <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--sub)]">
                     {detailData.grain_candidates?.length ? (
                       <span>B1 原生粒度（只读不可覆盖） · <code>{detailData.grain_candidates.join(', ')}</code></span>
-                    ) : <span>人工粒度状态待核对</span>}
+                    ) : <ManualGrainBadge key={detailData.table_fqn} detail={detailData} />}
                     <Button ref={grainTableBtnRef} variant="ghost" size="sm" className="text-[var(--accent)]" onClick={() => openGrain('table')}>
                       查看本表粒度
                     </Button>

@@ -164,7 +164,9 @@ it('disables returning to catalog while a grain write is in flight and restores 
     .mockResolvedValueOnce(okResponse('tree', tree))
     .mockResolvedValueOnce(okResponse('detail', table))
     .mockResolvedValueOnce(page([orders]))
+    .mockResolvedValueOnce(page([orders]))
     .mockReturnValueOnce(pendingWrite.promise)
+    .mockResolvedValueOnce(page([confirmed]))
     .mockResolvedValueOnce(page([confirmed]));
   vi.stubGlobal('fetch', fetch);
   render(<ZoneBWarehousePanel project={project} />);
@@ -389,6 +391,7 @@ it('exits single-table grain view on 403 without remounting or firing a full-tab
   const fetch = vi.fn()
     .mockResolvedValueOnce(okResponse('tree', tree))
     .mockResolvedValueOnce(okResponse('detail', table))
+    .mockResolvedValueOnce(page([orders]))
     .mockResolvedValueOnce(jsonResponse({ code: 'ACCESS_DENIED', message: '无权访问粒度', request_id: 'deny-single' }, 403));
   vi.stubGlobal('fetch', fetch);
   render(<ZoneBWarehousePanel project={project} />);
@@ -396,8 +399,8 @@ it('exits single-table grain view on 403 without remounting or firing a full-tab
   await screen.findByTestId('state-forbidden');
   expect(screen.getByText(/deny-single/)).toBeTruthy();
   expect(screen.queryByText(orders.table_fqn)).toBeNull();
-  // Exactly 3 requests: catalog-tree, table-detail, single-table grain GET. Zero fallback full-table GET.
-  expect(fetch).toHaveBeenCalledTimes(3);
+  // Catalog, detail, badge and explicit single-table GET. Zero fallback full-table GET.
+  expect(fetch).toHaveBeenCalledTimes(4);
 });
 
 it('invokes onDenied and clears warehouse data on non-JSON 403 write response', async () => {
@@ -411,6 +414,7 @@ it('invokes onDenied and clears warehouse data on non-JSON 403 write response', 
     .mockResolvedValueOnce(okResponse('tree', tree))
     .mockResolvedValueOnce(okResponse('detail', table))
     .mockResolvedValueOnce(page([orders]))
+    .mockResolvedValueOnce(page([orders]))
     .mockResolvedValueOnce(new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'Content-Type': 'text/html', 'X-Request-Id': 'gw-403' } }));
   vi.stubGlobal('fetch', fetch);
   render(<ZoneBWarehousePanel project={project} />);
@@ -420,7 +424,7 @@ it('invokes onDenied and clears warehouse data on non-JSON 403 write response', 
   await screen.findByTestId('state-forbidden');
   expect(screen.getByText(/gw-403/)).toBeTruthy();
   expect(screen.queryByText(orders.table_fqn)).toBeNull();
-  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(fetch).toHaveBeenCalledTimes(5);
 });
 
 it('cancels an in-flight write on project change and ignores its late 401', async () => {
@@ -448,12 +452,14 @@ it('checks exact table, batch and known columns before displaying a single decla
   const tree = { project_id: 'proj_dw', batch_id: orders.batch_id, total_tables: 1,
     catalogs: [{ catalog_name: 'hive', databases: [{ database_name: 'air_dw', tables: [table] }] }] };
   const fetch = vi.fn().mockResolvedValueOnce(okResponse('tree', tree)).mockResolvedValueOnce(okResponse('detail', table))
+    .mockResolvedValueOnce(page([orders]))
     .mockResolvedValueOnce(page([{ ...orders, table_fqn: 'other.air_dw.orders' }, { ...orders, batch_id: 'changed' }]))
-    .mockResolvedValueOnce(page([other, orders]));
+    .mockResolvedValueOnce(page([other, orders]))
+    .mockResolvedValueOnce(page([]));
   vi.stubGlobal('fetch', fetch);
   render(<ZoneBWarehousePanel project={project} />);
   fireEvent.click(await screen.findByText('查看本表粒度'));
-  expect(fetch.mock.calls[2][0]).toContain('database=air_dw&table_name=orders');
+  expect(fetch.mock.calls[3][0]).toContain('database=air_dw&table_name=orders');
   await screen.findByText(/当前表与目录快照不匹配/);
   expect(screen.queryByText('确认粒度')).toBeNull();
   fireEvent.click(button('重试加载'));
