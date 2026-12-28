@@ -1222,22 +1222,29 @@ def _call_is_active(task: ZoneAMigrationTask, now: datetime, *, timeout_seconds:
     )
 
 
+def _needs_overrun_lookup(row: ZoneAMigrationTask, *, active: bool) -> bool:
+    return (
+        row.status == "failed"
+        and row.error_code == "MODEL_USAGE_OVERRUN"
+        and not row.stale_ignored
+        and (row.outstanding_call_id is None or active)
+    )
+
+
 def _serialize_task(
-    row: ZoneAMigrationTask, *, timeout_seconds: int = 180
+    row: ZoneAMigrationTask,
+    *,
+    timeout_seconds: int = 180,
+    overrun_calls: dict[str, str] | None = None,
+    now: datetime | None = None,
 ) -> ZoneAMigrationTaskItem:
     completed = _safe_json_obj(row.completed_stages_json, [])
     verification = _safe_json_obj(row.verification_payload_json, {})
-    outstanding = (
-        None
-        if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
-        else row.outstanding_call_id
-    )
-    if (
-        outstanding is None
-        and row.status == "failed"
-        and row.error_code == "MODEL_USAGE_OVERRUN"
-        and not row.stale_ignored
-    ):
+    is_active = _call_is_active(row, _utc_now(now), timeout_seconds=timeout_seconds)
+    outstanding = None if is_active else row.outstanding_call_id
+    if outstanding is None and overrun_calls is not None:
+        outstanding = overrun_calls.get(row.task_id)
+    elif outstanding is None and _needs_overrun_lookup(row, active=is_active):
         sess = object_session(row)
         if sess is not None:
             unreconciled = _unreconciled_overrun_call_ids(sess, row.project_id, row.task_id)
@@ -1297,7 +1304,22 @@ def list_zone_a_migration_tasks(
         )
         total, rows = scalar_page(session, stmt, (page - 1) * page_size, page_size)
         timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
-        items = [_serialize_task(r, timeout_seconds=timeout_seconds) for r in rows]
+        page_now = _utc_now()
+        task_ids = {
+            r.task_id
+            for r in rows
+            if _needs_overrun_lookup(
+                r,
+                active=_call_is_active(r, page_now, timeout_seconds=timeout_seconds),
+            )
+        }
+        overrun_calls = _latest_unreconciled_overruns(session, project_id, task_ids)
+        items = [
+            _serialize_task(
+                r, timeout_seconds=timeout_seconds, overrun_calls=overrun_calls, now=page_now
+            )
+            for r in rows
+        ]
     return PaginatedData.page_of(items, total, page, page_size)
 
 
@@ -1441,7 +1463,8 @@ def _frozen_protocol(session, task, settings):
     )
 
 
-def _call_reconciled_exists(project_id: str, task_id: str):
+def _call_reconciled_exists(project_id: str):
+    task_id = ZoneAMigrationCall.task_id
     return (
         select(AuthAuditLog)
         .where(
@@ -1452,7 +1475,8 @@ def _call_reconciled_exists(project_id: str, task_id: str):
                     AuthAuditLog.target_id == task_id,
                     AuthAuditLog.reason_code == ZoneAMigrationCall.call_id,
                 ),
-                AuthAuditLog.reason_code == f"{project_id}:{task_id}:" + ZoneAMigrationCall.call_id,
+                AuthAuditLog.reason_code
+                == project_id + ":" + task_id + ":" + ZoneAMigrationCall.call_id,
             ),
         )
         .exists()
@@ -1465,11 +1489,33 @@ def _has_unreconciled_unknown_calls(
     unknown = (
         select(ZoneAMigrationCall.call_id)
         .filter_by(task_id=task_id, state="unknown")
-        .where(~_call_reconciled_exists(project_id, task_id))
+        .where(~_call_reconciled_exists(project_id))
     )
     if exclude_call_id is not None:
         unknown = unknown.where(ZoneAMigrationCall.call_id != exclude_call_id)
     return bool(session.scalar(select(unknown.exists())))
+
+
+def _latest_unreconciled_overruns(
+    session: Session, project_id: str, task_ids: set[str]
+) -> dict[str, str]:
+    if not task_ids:
+        return {}
+    call = ZoneAMigrationCall
+    rank = func.row_number().over(
+        partition_by=call.task_id, order_by=(call.created_at.desc(), call.call_id.desc())
+    )
+    ranked = (
+        select(call.task_id, call.call_id, rank.label("position"))
+        .where(
+            call.task_id.in_(task_ids),
+            call.error_code == "MODEL_USAGE_OVERRUN",
+            ~_call_reconciled_exists(project_id),
+        )
+        .subquery()
+    )
+    latest = select(ranked.c.task_id, ranked.c.call_id).where(ranked.c.position == 1)
+    return {task_id: call_id for task_id, call_id in session.execute(latest)}
 
 
 def _overrun_calls_query(task_id: str):
@@ -1486,9 +1532,7 @@ def _overrun_call_ids(session: Session, task_id: str) -> list[str]:
 
 def _unreconciled_overrun_call_ids(session: Session, project_id: str, task_id: str) -> list[str]:
     return list(
-        session.scalars(
-            _overrun_calls_query(task_id).where(~_call_reconciled_exists(project_id, task_id))
-        )
+        session.scalars(_overrun_calls_query(task_id).where(~_call_reconciled_exists(project_id)))
     )
 
 

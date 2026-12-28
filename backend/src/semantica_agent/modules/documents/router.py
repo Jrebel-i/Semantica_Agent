@@ -1,10 +1,17 @@
 """FastAPI routes for Zone A folder tree, batch import, versioned reader, and tasks."""
 
+from contextlib import aclosing
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, Query, Request, UploadFile
+import anyio
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.routing import APIRoute
+from python_multipart.multipart import parse_options_header
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
+from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
     get_request_id,
     reply,
@@ -30,9 +37,138 @@ from semantica_agent.modules.documents.usecases import (
     upload_zone_a_documents,
     zone_a_snapshots,
 )
+from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.dependencies import request_identity, require_actor
 
-router = APIRouter(prefix="/api/v1/knowledge/{project_id}/zone-a", tags=["zone-a-documents"])
+_UPLOAD_CHUNK_BYTES = 64 * 1024
+_MAX_BATCH_UPLOAD_MULTIPLIER = 10
+_MAX_REQUEST_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+def _authorize_zone_a_upload(request: Request, project_id: str) -> dict:
+    identity = request_identity(request)
+    require_permission(identity["actor"], "knowledge:assets", project_id=project_id)
+    return identity
+
+
+class _BoundedMultiPartParser(MultiPartParser):
+    """Cap cumulative multipart file bytes before spooling chunks to temp files."""
+
+    def __init__(self, headers, stream, *, max_file_bytes: int):
+        super().__init__(headers, stream)
+        self._max_file_bytes = max_file_bytes
+        self._total_file_bytes = 0
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        if self._current_part.file is not None:
+            self._total_file_bytes += end - start
+            if self._total_file_bytes > self._max_file_bytes:
+                raise AppError(
+                    status_code=413,
+                    code="DOC_TOO_LARGE",
+                    message=f"Request size exceeds {self._max_file_bytes} bytes limit",
+                )
+        super().on_part_data(data, start, end)
+
+
+class _AuthorizedUploadRoute(APIRoute):
+    """Verify identity/permission and cap wire bytes before FastAPI spools multipart bodies."""
+
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def guarded(request: Request):
+            if request.method == "POST" and request.url.path.endswith("/documents"):
+                project_id = request.path_params.get("project_id", "")
+                request.state._zone_a_upload_identity = await run_in_threadpool(
+                    _authorize_zone_a_upload, request, project_id
+                )
+                max_file = request.app.state.settings.zone_a_max_upload_bytes
+                max_request = min(
+                    max_file * _MAX_BATCH_UPLOAD_MULTIPLIER, _MAX_REQUEST_UPLOAD_BYTES
+                )
+                # Bounded overhead for multipart headers/boundaries proportional to batch budget.
+                overhead = min(256 * 1024, max(4 * 1024, max_request // 10))
+                max_body = max_request + overhead
+                content_length = request.headers.get("content-length")
+                if content_length is not None:
+                    stripped = content_length.strip()
+                    if stripped.isdigit() and int(stripped) > max_body:
+                        raise AppError(
+                            status_code=413,
+                            code="DOC_TOO_LARGE",
+                            message=f"Request size exceeds {max_request} bytes limit",
+                        )
+                orig_receive = request._receive
+                received = 0
+                over_limit = False
+
+                async def bounded_receive():
+                    nonlocal received, over_limit
+                    message = await orig_receive()
+                    if message.get("type") == "http.request":
+                        received += len(message.get("body", b""))
+                        if received > max_body:
+                            over_limit = True
+                            raise AppError(
+                                status_code=413,
+                                code="DOC_TOO_LARGE",
+                                message=f"Request size exceeds {max_request} bytes limit",
+                            )
+                    return message
+
+                request._receive = bounded_receive
+                try:
+                    content_type, _ = parse_options_header(request.headers.get("Content-Type"))
+                    if content_type == b"multipart/form-data":
+                        try:
+                            async with aclosing(request.stream()) as stream:
+                                parser = _BoundedMultiPartParser(
+                                    request.headers, stream, max_file_bytes=max_request
+                                )
+                                request._form = await parser.parse()
+                        except MultiPartException as exc:
+                            if over_limit:
+                                raise AppError(
+                                    status_code=413,
+                                    code="DOC_TOO_LARGE",
+                                    message=f"Request size exceeds {max_request} bytes limit",
+                                ) from None
+                            raise HTTPException(status_code=400, detail=exc.message) from exc
+                    response = await original(request)
+                    if over_limit:
+                        raise AppError(
+                            status_code=413,
+                            code="DOC_TOO_LARGE",
+                            message=f"Request size exceeds {max_request} bytes limit",
+                        )
+                    return response
+                except Exception:
+                    if over_limit:
+                        raise AppError(
+                            status_code=413,
+                            code="DOC_TOO_LARGE",
+                            message=f"Request size exceeds {max_request} bytes limit",
+                        ) from None
+                    raise
+                finally:
+                    form = getattr(request, "_form", None)
+                    if form is not None:
+                        with anyio.CancelScope(shield=True):
+                            try:
+                                await form.close()
+                            except Exception:
+                                pass
+            return await original(request)
+
+        return guarded
+
+
+router = APIRouter(
+    prefix="/api/v1/knowledge/{project_id}/zone-a",
+    tags=["zone-a-documents"],
+    route_class=_AuthorizedUploadRoute,
+)
 
 
 @router.get("/tree")
@@ -73,6 +209,61 @@ def post_knowledge_zone_a_folder(
     return reply(request, data, "created")
 
 
+async def _read_uploads(
+    files: list[UploadFile],
+    *,
+    max_file_bytes: int,
+    max_request_bytes: int,
+) -> list[tuple[str, bytes]]:
+    """Read uploaded files in bounded chunks with separate per-file and per-request limits."""
+    declared_total = 0
+    for file in files:
+        if file.size is not None:
+            declared_total += file.size
+            if declared_total > max_request_bytes:
+                raise AppError(
+                    status_code=413,
+                    code="DOC_TOO_LARGE",
+                    message=f"Request size exceeds {max_request_bytes} bytes limit",
+                )
+
+    remaining_request = max_request_bytes
+    uploads: list[tuple[str, bytes]] = []
+    for file in files:
+        file_read = 0
+        chunks: list[bytes] = []
+        while True:
+            per_file_room = max_file_bytes - file_read + 1
+            read_size = min(_UPLOAD_CHUNK_BYTES, per_file_room, remaining_request + 1)
+            chunk = await file.read(read_size)
+            if not chunk:
+                break
+            remaining_request -= len(chunk)
+            if remaining_request < 0:
+                raise AppError(
+                    status_code=413,
+                    code="DOC_TOO_LARGE",
+                    message=f"Request size exceeds {max_request_bytes} bytes limit",
+                )
+            chunks.append(chunk)
+            file_read += len(chunk)
+            if file_read > max_file_bytes:
+                # Account for any remaining unread bytes of an oversized file in the batch budget.
+                if file.size is not None and file.size > file_read:
+                    remaining_request -= file.size - file_read
+                    if remaining_request < 0:
+                        raise AppError(
+                            status_code=413,
+                            code="DOC_TOO_LARGE",
+                            message=f"Request size exceeds {max_request_bytes} bytes limit",
+                        )
+                # Stop reading this file at max_file_bytes + 1 so upload_zone_a_documents
+                # records per-item DOC_TOO_LARGE without buffering the rest of the stream.
+                break
+        uploads.append((file.filename or "", b"".join(chunks)))
+    return uploads
+
+
 @router.post("/documents")
 async def post_knowledge_zone_a_documents(
     request: Request,
@@ -81,14 +272,35 @@ async def post_knowledge_zone_a_documents(
     folder_path: Annotated[str, Form()] = "",
 ) -> ApiEnvelope[ZoneABatchUploadData]:
     """Batch upload Markdown, PDF, or Word documents into a Zone A directory."""
-    identity = request_identity(request)
-    files_data: list[tuple[str, bytes]] = []
-    for f in files:
-        raw = await f.read()
-        files_data.append((f.filename or "", raw))
     state = request.app.state
-    data = upload_zone_a_documents(
-        state.engine, state.settings, project_id, files_data, folder_path=folder_path, **identity
+    max_file_bytes = state.settings.zone_a_max_upload_bytes
+    max_request_bytes = min(
+        max_file_bytes * _MAX_BATCH_UPLOAD_MULTIPLIER, _MAX_REQUEST_UPLOAD_BYTES
+    )
+    try:
+        identity = getattr(request.state, "_zone_a_upload_identity", None)
+        if identity is None:
+            identity = await run_in_threadpool(_authorize_zone_a_upload, request, project_id)
+        files_data = await _read_uploads(
+            files,
+            max_file_bytes=max_file_bytes,
+            max_request_bytes=max_request_bytes,
+        )
+    finally:
+        with anyio.CancelScope(shield=True):
+            for file in files:
+                try:
+                    await file.close()
+                except Exception:
+                    pass
+    data = await run_in_threadpool(
+        upload_zone_a_documents,
+        state.engine,
+        state.settings,
+        project_id,
+        files_data,
+        folder_path=folder_path,
+        **identity,
     )
     return reply(request, data, "processed")
 
