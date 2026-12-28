@@ -6,6 +6,7 @@ import {MigrationTasks} from './MigrationTasks';
 import {useLayoutEffect,useRef,useState} from 'react';
 import {ModelPolicy,PlatformModels,usePlatformModels} from './MigrationModels';
 import {AccessibleModal} from './AccessibleModal';
+import {clearEvidenceDrafts,confirmDiscardEvidenceDrafts} from './MigrationEvidence';
 import {useMigration,type Access,type Schema} from './useMigration';
 
 type Props=Omit<Access,'onDenied'> & {
@@ -30,6 +31,7 @@ export function KnowledgeMigration(props:Props){
   const title=props.proposal?'跨篇归并':'知识迁移';
   function close(){
     if(dirtyModels.current && !window.confirm('平台模型修改尚未保存，确认放弃修改并关闭？')) return;
+    if(!confirmDiscardEvidenceDrafts('当前有未保存的排除理由草稿，关闭弹窗将放弃未保存内容，继续吗？',props.projectId)) return;
     setOpen(false);
     if(!denied) props.onReview?.();
   }
@@ -38,6 +40,7 @@ export function KnowledgeMigration(props:Props){
       <Workspace key={JSON.stringify([props.projectId,props.platformAdmin,props.documents,props.folder,props.proposal?.proposal_id,props.proposal?.current_revision])}
         {...props} dirtyModels={props.inline?.dirty ?? dirtyModels} pending={pending} onDenied={result=>{
           pending.clear();
+          clearEvidenceDrafts(props.projectId);
           setDenied(true);
           props.onAccessLost?.(result);
         }}/>}

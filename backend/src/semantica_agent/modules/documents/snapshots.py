@@ -5,11 +5,17 @@ import json
 from datetime import datetime
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
+from semantica_agent.core.envelope import page_count
 from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import read_snapshot as open_read_snapshot
+from semantica_agent.db.engine import scalar_page
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import SessionData
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.projects.usecases import require_knowledge_project
 from semantica_agent.semantic_audit.quarantine import (
     spans_overlap,
     stage1_defect_codes,
@@ -47,6 +53,10 @@ class SnapshotHistory(BaseModel):
     snapshot_ref: str
     active_versions: dict[str, str]
     events: list[SnapshotEvent]
+    page: int = 1
+    page_size: int = 20
+    total: int = 0
+    total_pages: int = 0
 
 
 def _invalid():
@@ -179,6 +189,17 @@ def _validate_partial(task, audited, mentions, lines):
                 raise _invalid()
 
 
+def _serialize_mention(row: ZoneAConceptMention) -> dict:
+    item = {
+        c.name: getattr(row, c.name)
+        for c in ZoneAConceptMention.__table__.columns
+        if c.name != "created_at"
+        and not (c.name in {"start_offset", "end_offset"} and getattr(row, c.name) is None)
+    }
+    item["unresolved_terms"] = json.loads(item.pop("unresolved_terms_json"))
+    return item
+
+
 def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
     task = session.get(ZoneAMigrationTask, task_id)
     if (
@@ -204,24 +225,18 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
         or not {"generated", "verified"}.issubset(json.loads(task.completed_stages_json))
     ):
         raise _invalid()
-    mentions = []
-    for row in session.scalars(
-        select(ZoneAConceptMention)
-        .where(
-            ZoneAConceptMention.project_id == project_id,
-            ZoneAConceptMention.doc_id == task.doc_id,
-            ZoneAConceptMention.version_id == version.version_id,
+    mentions = [
+        _serialize_mention(row)
+        for row in session.scalars(
+            select(ZoneAConceptMention)
+            .where(
+                ZoneAConceptMention.project_id == project_id,
+                ZoneAConceptMention.doc_id == task.doc_id,
+                ZoneAConceptMention.version_id == version.version_id,
+            )
+            .order_by(ZoneAConceptMention.mention_id)
         )
-        .order_by(ZoneAConceptMention.mention_id)
-    ):
-        item = {
-            c.name: getattr(row, c.name)
-            for c in ZoneAConceptMention.__table__.columns
-            if c.name != "created_at"
-            and not (c.name in {"start_offset", "end_offset"} and getattr(row, c.name) is None)
-        }
-        item["unresolved_terms"] = json.loads(item.pop("unresolved_terms_json"))
-        mentions.append(item)
+    ]
 
     if len(mentions) != len(audited["verified_mentions"]):
         raise _invalid()
@@ -487,41 +502,185 @@ def require_current_evidence(
     return {doc: version for doc, version, _ in active}
 
 
-def history(session: Session, project_id: str) -> SnapshotHistory:
-    events = []
-    query = (
-        select(ZoneASnapshotEvent)
-        .where(ZoneASnapshotEvent.project_id == project_id)
-        .order_by(ZoneASnapshotEvent.event_id)
-    )
-    rows = list(session.scalars(query))
+def history(
+    session: Session,
+    project_id: str,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    include_events: bool = True,
+    include_mentions: bool = True,
+) -> SnapshotHistory:
     active = _active(session, project_id)
-    last = rows[-1].event_id if rows else 0
-    if last != _last_event(session, project_id):
-        raise _stale()
-    for event in rows:
-        data = verified_payload(
-            session, project_id, event.doc_id, event.version_id, event.snapshot_sha256
+    if not include_events:
+        total, last = session.execute(
+            select(
+                func.count(ZoneASnapshotEvent.event_id),
+                func.coalesce(func.max(ZoneASnapshotEvent.event_id), 0),
+            ).where(ZoneASnapshotEvent.project_id == project_id)
+        ).one()
+        return SnapshotHistory(
+            project_id=project_id,
+            snapshot_ref=_snapshot_ref(project_id, last, active),
+            active_versions={doc: version for doc, version, _ in active},
+            events=[],
+            page=page,
+            page_size=page_size,
+            total=total,
+            total_pages=page_count(total, page_size),
         )
-        events.append(
-            SnapshotEvent(
-                event_id=event.event_id,
-                kind=event.kind,
-                doc_id=event.doc_id,
-                version_id=event.version_id,
-                snapshot_sha256=event.snapshot_sha256,
-                created_at=event.created_at,
-                parser_version=data["parser_version"],
-                content_sha256=data["content_sha256"],
-                mentions=data["mentions"],
+
+    last = _last_event(session, project_id)
+    events: list[SnapshotEvent] = []
+    if last == 0:
+        total = 0
+    else:
+        query = (
+            select(ZoneASnapshotEvent)
+            .where(
+                ZoneASnapshotEvent.project_id == project_id,
+                ZoneASnapshotEvent.event_id <= last,
             )
+            .order_by(ZoneASnapshotEvent.event_id)
         )
+        total, rows = scalar_page(session, query, (page - 1) * page_size, page_size)
+        if rows:
+            version_ids = {event.version_id for event in rows}
+            ver_rows = session.execute(
+                select(
+                    ZoneADocumentVersion.doc_id,
+                    ZoneADocumentVersion.version_id,
+                    ZoneADocumentVersion.snapshot_sha256,
+                    ZoneADocumentVersion.parser_version,
+                    ZoneADocumentVersion.content_sha256,
+                ).where(
+                    ZoneADocumentVersion.project_id == project_id,
+                    ZoneADocumentVersion.version_id.in_(version_ids),
+                )
+            ).all()
+            versions_by_key = {
+                (row.doc_id, row.version_id): (
+                    row.snapshot_sha256,
+                    row.parser_version,
+                    row.content_sha256,
+                )
+                for row in ver_rows
+            }
+            verified_keys = {
+                (event.doc_id, event.version_id)
+                for event in rows
+                if (meta := versions_by_key.get((event.doc_id, event.version_id))) is not None
+                and meta[0] is not None
+                and meta[0] == event.snapshot_sha256
+            }
+            mentions_by_key: dict[tuple[str, str], list[dict]] = {}
+            corrupt_mention_keys: set[tuple[str, str]] = set()
+            if include_mentions and verified_keys:
+                verified_version_ids = {version_id for _, version_id in verified_keys}
+                mention_rows = session.scalars(
+                    select(ZoneAConceptMention)
+                    .where(
+                        ZoneAConceptMention.project_id == project_id,
+                        ZoneAConceptMention.version_id.in_(verified_version_ids),
+                    )
+                    .order_by(ZoneAConceptMention.version_id, ZoneAConceptMention.mention_id)
+                ).all()
+                expected_by_key = {key: versions_by_key[key][1] for key in verified_keys}
+                verified_docs_by_version: dict[str, set[str]] = {}
+                for doc_id, version_id in verified_keys:
+                    verified_docs_by_version.setdefault(version_id, set()).add(doc_id)
+                for row in mention_rows:
+                    key = (row.doc_id, row.version_id)
+                    expected_parser = expected_by_key.get(key)
+                    if expected_parser is None:
+                        for verified_doc_id in verified_docs_by_version.get(row.version_id, ()):
+                            corrupt_mention_keys.add((verified_doc_id, row.version_id))
+                        continue
+                    if row.parser_version != expected_parser:
+                        corrupt_mention_keys.add(key)
+                        continue
+                    try:
+                        serialized = _serialize_mention(row)
+                    except (TypeError, ValueError):
+                        corrupt_mention_keys.add(key)
+                        continue
+                    mentions_by_key.setdefault(key, []).append(serialized)
+
+            fallback_cache: dict[tuple[str, str, str], dict] = {}
+            for event in rows:
+                key = (event.doc_id, event.version_id)
+                version_meta = versions_by_key.get(key)
+                can_use_db = (
+                    version_meta is not None
+                    and version_meta[0] is not None
+                    and version_meta[0] == event.snapshot_sha256
+                    and key in verified_keys
+                    and (not include_mentions or key not in corrupt_mention_keys)
+                )
+                if can_use_db:
+                    assert version_meta is not None
+                    _, parser_version, content_sha256 = version_meta
+                    mentions = mentions_by_key.get(key, []) if include_mentions else []
+                else:
+                    cache_key = (event.snapshot_sha256, event.doc_id, event.version_id)
+                    if cache_key not in fallback_cache:
+                        fallback_cache[cache_key] = verified_payload(
+                            session,
+                            project_id,
+                            event.doc_id,
+                            event.version_id,
+                            event.snapshot_sha256,
+                        )
+                    data = fallback_cache[cache_key]
+                    parser_version = data["parser_version"]
+                    content_sha256 = data["content_sha256"]
+                    mentions = data["mentions"] if include_mentions else []
+                events.append(
+                    SnapshotEvent(
+                        event_id=event.event_id,
+                        kind=event.kind,
+                        doc_id=event.doc_id,
+                        version_id=event.version_id,
+                        snapshot_sha256=event.snapshot_sha256,
+                        created_at=event.created_at,
+                        parser_version=parser_version,
+                        content_sha256=content_sha256,
+                        mentions=mentions,
+                    )
+                )
     return SnapshotHistory(
         project_id=project_id,
         snapshot_ref=_snapshot_ref(project_id, last, active),
         active_versions={doc: version for doc, version, _ in active},
         events=events,
+        page=page,
+        page_size=page_size,
+        total=total,
+        total_pages=page_count(total, page_size),
     )
+
+
+def list_snapshot_history(
+    engine: Engine,
+    project_id: str,
+    *,
+    actor: SessionData,
+    page: int = 1,
+    page_size: int = 20,
+    include_events: bool = True,
+    include_mentions: bool = True,
+) -> SnapshotHistory:
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    with open_read_snapshot(engine) as session:
+        require_knowledge_project(session, project_id, require_writable=False)
+        return history(
+            session,
+            project_id,
+            page=page,
+            page_size=page_size,
+            include_events=include_events,
+            include_mentions=include_mentions,
+        )
 
 
 def resolve_snapshot_ref(session: Session, project_id: str, snapshot_ref: str | None) -> str:

@@ -67,6 +67,7 @@ import {
 } from './zoneATree';
 import { isMarkdownDocument } from './zoneAMarkdown';
 import { ZoneAMarkdownView } from './ZoneAMarkdownView';
+import { clearEvidenceDrafts, confirmDiscardEvidenceDrafts } from './MigrationEvidence';
 
 const STATUS_FILTERS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'ALL', label: '全部' },
@@ -246,7 +247,10 @@ export function ZoneADocumentsPanel(props: ZoneADocumentsPanelProps) {
 
 function DocumentAccess(props: ZoneADocumentsPanelProps) {
   const [denied, setDenied] = useState(false);
-  const revoke = useCallback(() => setDenied(true), []);
+  const revoke = useCallback(() => {
+    clearEvidenceDrafts(props.project.project_id);
+    setDenied(true);
+  }, [props.project.project_id]);
   if (denied) return <p role="alert">文档访问权限已变化，请重新核对项目授权。</p>;
   return <ProjectDocuments {...props} revoke={revoke} />;
 }
@@ -310,6 +314,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const documentsPanel = useRef<HTMLDivElement>(null);
   function selectDocumentTab(next: string) {
     if (next !== documentTab && dirtyModels.current && !window.confirm('平台模型修改尚未保存，确认放弃修改并关闭？')) return false;
+    if (next !== documentTab && documentTab === 'migration' &&
+      !confirmDiscardEvidenceDrafts('当前有未保存的排除理由草稿，切换标签页将放弃未保存内容，继续吗？', projectId)) return false;
     if (next !== documentTab) {
       setStartAtScope(false);
       if (next === 'migration') savedScrollTopRef.current = listContainerRef.current?.scrollTop ?? 0;
@@ -332,6 +338,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const [newFolderInput, setNewFolderInput] = useState('');
   const [folderModalError, setFolderModalError] = useState<string | null>(null);
   const [folderSubmitting, setFolderSubmitting] = useState(false);
+  const folderSubmittingRef = useRef(false);
 
   // Upload modal
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
@@ -344,17 +351,21 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const treeGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
   const actionGuardRef = useRef(new RequestGenerationGuard());
+  const folderModalGuardRef = useRef(new RequestGenerationGuard());
   const firstHighlightedLine = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const tree = treeGuardRef.current;
     const detail = detailGuardRef.current;
     const action = actionGuardRef.current;
+    const folderModal = folderModalGuardRef.current;
     const folderGuards = folderGuardsRef.current;
     return () => {
+      folderSubmittingRef.current = false;
       tree.abort();
       detail.abort();
       action.abort();
+      folderModal.abort();
       for (const guard of folderGuards.values()) {
         guard.abort();
       }
@@ -804,24 +815,54 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     return false;
   }
 
+  const openFolderModal = () => {
+    folderModalGuardRef.current.next();
+    folderSubmittingRef.current = false;
+    setFolderSubmitting(false);
+    setNewFolderInput(selectedFolder ? `${selectedFolder}/` : '');
+    setFolderModalError(null);
+    setFolderModalOpen(true);
+  };
+
+  const closeFolderModal = () => {
+    if (folderSubmittingRef.current || folderSubmitting) return;
+    folderModalGuardRef.current.abort();
+    setFolderModalOpen(false);
+  };
+
   const handleCreateFolderSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (folderSubmittingRef.current || folderSubmitting) return;
     if (!newFolderInput.trim()) {
       setFolderModalError('请输入目录路径，例如 air/core_rules');
       return;
     }
+    folderSubmittingRef.current = true;
+    const { generation } = folderModalGuardRef.current.next();
     setFolderSubmitting(true);
     setFolderModalError(null);
-    const res = await createZoneAFolder(projectId, newFolderInput);
-    setFolderSubmitting(false);
-    if (!acceptSubmission(res, setFolderModalOpen, setFolderModalError)) return;
-    const createdPath = res.data.path;
-    setFolderModalOpen(false);
-    setNewFolderInput('');
-    setSelectedFolder(createdPath);
-    setPage(1);
-    setExpandedFolders((prev) => ({ ...prev, ...expandPathMap([createdPath]) }));
-    refreshTree();
+    try {
+      const res = await createZoneAFolder(projectId, newFolderInput);
+      if (!folderModalGuardRef.current.isCurrent(generation)) {
+        if (res.ok && res.data) refreshTree();
+        return;
+      }
+      folderSubmittingRef.current = false;
+      setFolderSubmitting(false);
+      if (!acceptSubmission(res, setFolderModalOpen, setFolderModalError)) return;
+      const createdPath = res.data.path;
+      setFolderModalOpen(false);
+      setNewFolderInput('');
+      setSelectedFolder(createdPath);
+      setPage(1);
+      setExpandedFolders((prev) => ({ ...prev, ...expandPathMap([createdPath]) }));
+      refreshTree();
+    } finally {
+      if (folderModalGuardRef.current.isCurrent(generation)) {
+        folderSubmittingRef.current = false;
+        setFolderSubmitting(false);
+      }
+    }
   };
 
   const handleUploadSubmit = async (e: FormEvent) => {
@@ -1189,11 +1230,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           <Button
             disabled={isArchived}
             data-testid="btn-open-create-folder"
-            onClick={() => {
-              setNewFolderInput(selectedFolder ? `${selectedFolder}/` : '');
-              setFolderModalError(null);
-              setFolderModalOpen(true);
-            }}
+            onClick={openFolderModal}
           >
             <FolderPlus className="h-3.5 w-3.5" />
             <span>新建目录</span>
@@ -1803,18 +1840,19 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
         open={folderModalOpen}
         title="新建 A 区目录"
         description="支持使用斜杠创建多级嵌套目录（例如 air/rules/core）。"
-        onClose={() => !folderSubmitting && setFolderModalOpen(false)}
+        onClose={closeFolderModal}
       >
         <form onSubmit={(e) => void handleCreateFolderSubmit(e)} className="space-y-3">
           <FormError message={folderModalError} />
           <TextField
             id="new-folder-path" data-testid="input-new-folder-path" label="目录路径" size="large" mono
+            disabled={folderSubmitting}
             value={newFolderInput} onValue={setNewFolderInput}
             placeholder="例如 air/出票规则"
           />
           <FormActions
-            submitId="btn-submit-create-folder" onCancel={() => setFolderModalOpen(false)}
-            submitDisabled={folderSubmitting}
+            submitId="btn-submit-create-folder" onCancel={closeFolderModal}
+            pending={folderSubmitting}
           >
             创建目录
           </FormActions>

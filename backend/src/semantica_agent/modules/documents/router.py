@@ -16,7 +16,11 @@ from semantica_agent.core.request_context import (
     get_request_id,
     reply,
 )
-from semantica_agent.modules.documents.snapshots import ConfirmSnapshot, SnapshotHistory
+from semantica_agent.modules.documents.snapshots import (
+    ConfirmSnapshot,
+    SnapshotHistory,
+    list_snapshot_history,
+)
 from semantica_agent.modules.documents.usecases import (
     CreateFolderInput,
     UpdateDocumentFlagsInput,
@@ -35,7 +39,6 @@ from semantica_agent.modules.documents.usecases import (
     retry_zone_a_migration_task,
     update_zone_a_document_flags,
     upload_zone_a_documents,
-    zone_a_snapshots,
 )
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.dependencies import request_identity, require_actor
@@ -427,6 +430,21 @@ def confirm_document_snapshot(
 
 
 @router.get("/snapshots")
-def list_document_snapshots(request: Request, project_id: str) -> ApiEnvelope[SnapshotHistory]:
-    data = zone_a_snapshots(request.app.state.engine, project_id, actor=require_actor(request))
+def list_document_snapshots(
+    request: Request,
+    project_id: str,
+    page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    include_events: Annotated[bool, Query()] = True,
+    include_mentions: Annotated[bool, Query()] = True,
+) -> ApiEnvelope[SnapshotHistory]:
+    data = list_snapshot_history(
+        request.app.state.engine,
+        project_id,
+        actor=require_actor(request),
+        page=page,
+        page_size=page_size,
+        include_events=include_events,
+        include_mentions=include_mentions,
+    )
     return reply(request, data)

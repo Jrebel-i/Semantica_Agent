@@ -6,6 +6,7 @@ import { Notice } from './ui/Notice';
 import {useEffect,useRef,useState} from 'react';
 import {ModelRecord} from './MigrationModels';
 import {useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
+import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
 import {MigrationRun} from './MigrationRun';
 
 import {Pager,phase} from './MigrationProgress';
@@ -21,6 +22,7 @@ export function MigrationTasks({access,initial,back,selectBaseline}:Props){
   useEffect(()=>{top.current?.focus();},[task,run]);
   function goBack(){
     if(run){
+      if(!confirmDiscardEvidenceDrafts('当前有未保存的排除理由草稿，返回概念列表将放弃未保存内容，继续吗？',access.projectId,run)) return;
       setRestore(run);
       setRun('');
     }else if(task){
