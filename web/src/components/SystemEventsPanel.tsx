@@ -11,6 +11,7 @@ import { operationText } from './operationLabels';
 import { useOperationAccess } from './useOperationAccess';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { useCallback, useState, type FormEvent } from 'react';
+import type { ValidationFieldError } from '../lib/apiClient';
 import {
   createSystemEvent,
   fetchSystemEventDetail,
@@ -38,6 +39,10 @@ const SEVERITY_LABELS: Record<EventSeverity, string> = {
   warning: '警告',
   error: '异常',
 };
+
+const EVENT_TITLE_MIN_LENGTH = 3;
+const EVENT_TITLE_MAX_LENGTH = 160;
+const EVENT_DETAIL_MAX_LENGTH = 2000;
 
 export function SystemEventsPanel(props:SystemEventsPanelProps) {
   return <EventScope key={props.projectId} {...props}/>;
@@ -73,6 +78,45 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
   const handleCreateSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (formSubmitting) return;
+    const trimmedTitle = formTitle.trim();
+    const trimmedDetail = formDetail.trim();
+    const titleLen = [...trimmedTitle].length;
+    const detailLen = [...trimmedDetail].length;
+    const clientFieldErrors: ValidationFieldError[] = [];
+    if (titleLen === 0) {
+      clientFieldErrors.push({ loc: ['title'], msg: '事件标题不能为空', type: 'required' });
+    } else if (titleLen < EVENT_TITLE_MIN_LENGTH) {
+      clientFieldErrors.push({
+        loc: ['title'],
+        msg: `事件标题至少 ${EVENT_TITLE_MIN_LENGTH} 个字符`,
+        type: 'too_short',
+      });
+    } else if (titleLen > EVENT_TITLE_MAX_LENGTH) {
+      clientFieldErrors.push({
+        loc: ['title'],
+        msg: `事件标题最多 ${EVENT_TITLE_MAX_LENGTH} 个字符`,
+        type: 'too_long',
+      });
+    }
+    if (detailLen === 0) {
+      clientFieldErrors.push({ loc: ['detail'], msg: '详细说明不能为空', type: 'required' });
+    } else if (detailLen > EVENT_DETAIL_MAX_LENGTH) {
+      clientFieldErrors.push({
+        loc: ['detail'],
+        msg: `详细说明最多 ${EVENT_DETAIL_MAX_LENGTH} 个字符`,
+        type: 'too_long',
+      });
+    }
+    if (clientFieldErrors.length > 0) {
+      setFormError({
+        code: 'VALIDATION_ERROR',
+        message: '请核对事件标题、类别与详细说明。',
+        requestId: null,
+        fieldErrors: clientFieldErrors,
+      });
+      return;
+    }
+
     setFormSubmitting(true);
     setFormError(null);
     const res = await createSystemEvent(
@@ -103,9 +147,12 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
       code: res.code,
       message: '请核对事件标题、类别与详细说明。',
       requestId: res.requestId,
-      fieldErrors: [],
+      fieldErrors: res.fieldErrors ?? [],
     });
   };
+
+  const fieldError = (fieldName: string) =>
+    formError?.fieldErrors.find((item) => item.loc.at(-1) === fieldName)?.msg;
 
   if(denied) return <RequestStateView state={denied}/>;
   const isReadingDetail = selectedId !== null;
@@ -179,26 +226,31 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
         kind="event" projectId={projectId} open={createOpen} submitting={formSubmitting}
         error={formError} submit={handleCreateSubmit} cancel={() => setCreateOpen(false)}
       >
-        <div className="grid gap-3 sm:grid-cols-2">
-          <RecordSelect label="事件分类" value={formCategory}
-            onChange={(e) => setFormCategory(e.target.value as EventCategory)}>
-            <option value="note">运维记录</option>
-            <option value="healthcheck">探针检查</option>
-            <option value="migration">迁移</option>
-          </RecordSelect>
+        <fieldset disabled={formSubmitting} className="space-y-3.5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <RecordSelect label="事件分类" value={formCategory}
+              onChange={(e) => setFormCategory(e.target.value as EventCategory)}>
+              <option value="note">运维记录</option>
+              <option value="healthcheck">探针检查</option>
+              <option value="migration">迁移</option>
+            </RecordSelect>
 
-          <RecordSelect label="严重级别" value={formSeverity}
-            onChange={(e) => setFormSeverity(e.target.value as EventSeverity)}>
-            <option value="info">信息</option>
-            <option value="warning">警告</option>
-            <option value="error">异常</option>
-          </RecordSelect>
-        </div>
+            <RecordSelect label="严重级别" value={formSeverity}
+              onChange={(e) => setFormSeverity(e.target.value as EventSeverity)}>
+              <option value="info">信息</option>
+              <option value="warning">警告</option>
+              <option value="error">异常</option>
+            </RecordSelect>
+          </div>
 
-        <TextField id="event-title" label="事件标题（至少 3 个字符）" value={formTitle} onValue={setFormTitle}
-          placeholder="例如：验证空库迁移与分页统计" />
-        <TextareaField id="event-description" rows={3} label="详细说明" value={formDetail} onValue={setFormDetail}
-          placeholder="填写非敏感的操作说明或验证结果" />
+          <TextField id="event-title" label="事件标题（3-160 个字符）" required
+            disabled={formSubmitting} error={fieldError('title')} value={formTitle} onValue={setFormTitle}
+            placeholder="例如：验证空库迁移与分页统计" />
+          <TextareaField id="event-description" rows={3} label="详细说明" hint="必填，最多 2000 个字符" required
+            disabled={formSubmitting} error={fieldError('detail')}
+            value={formDetail} onValue={setFormDetail}
+            placeholder="填写非敏感的操作说明或验证结果" />
+        </fieldset>
       </CreateRecordDialog>
     </section>
   );

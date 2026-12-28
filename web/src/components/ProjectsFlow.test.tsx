@@ -342,6 +342,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     await waitFor(() => expect(screen.getByTestId('project-card-dw_alpha')).toHaveTextContent('数仓测试甲改'));
     expect(editPayload).toEqual({ name: '数仓测试甲改', description: '业务说明' });
     await user.click(screen.getByTestId('btn-archive-project-dw_alpha'));
+    await user.click(screen.getByTestId('btn-confirm-archive-project'));
     await waitFor(() => {
       expect(screen.getByTestId('project-status-dw_alpha')).toHaveTextContent('已归档');
     });

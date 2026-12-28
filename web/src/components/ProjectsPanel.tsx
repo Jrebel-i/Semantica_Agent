@@ -87,6 +87,7 @@ export function ProjectsPanel({
     requestId: string | null;
   } | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [archiveConfirmProject, setArchiveConfirmProject] = useState<ProjectItem | null>(null);
   const [actionBanner, setActionBanner] = useState<{
     kind: 'ok' | 'error';
     text: string;
@@ -372,7 +373,7 @@ export function ProjectsPanel({
                     <div className="border-l border-[var(--line)] pl-2">
                       <Button variant="danger" size="sm" data-testid={`btn-archive-project-${id}`}
                         disabled={busy} loading={pending} leadingIcon={<Archive size={16} />}
-                        onClick={() => void handleTransitionStatus(id, 'archived')}>归档</Button>
+                        onClick={() => setArchiveConfirmProject(project)}>归档</Button>
                     </div>
                   </>}
                   {canManageProjects && (status === 'init_failed' || status === 'provisioning') && (
@@ -440,6 +441,28 @@ export function ProjectsPanel({
         </form>
       </AccessibleModal>
       {exit.confirmation}
+      <AccessibleModal
+        open={canManageProjects && !!archiveConfirmProject}
+        tone="danger"
+        testId="archive-project-confirm-modal"
+        title="确认归档项目"
+        description={archiveConfirmProject
+          ? `项目 ${archiveConfirmProject.name} (${archiveConfirmProject.project_id}) 归档后将转为只读，暂停所有新写入与构建操作。`
+          : undefined}
+        onClose={() => { if (!actionBusyId) setArchiveConfirmProject(null); }}
+        footer={<>
+          <Button data-initial-focus data-testid="btn-cancel-archive-project" disabled={!!actionBusyId}
+            onClick={() => setArchiveConfirmProject(null)}>取消</Button>
+          <Button variant="danger" data-testid="btn-confirm-archive-project" disabled={!!actionBusyId}
+            onClick={() => {
+              const target = archiveConfirmProject;
+              setArchiveConfirmProject(null);
+              if (target) void handleTransitionStatus(target.project_id, 'archived');
+            }}>确认归档</Button>
+        </>}
+      >
+        <Notice tone="warning">归档后可再通过「恢复项目」重新核查权限与存储隔离所有权。</Notice>
+      </AccessibleModal>
     </section>
   );
 }
