@@ -50,19 +50,35 @@ def _readiness_response(request: Request) -> JSONResponse:
     )
 
 
+_READINESS_503_RESPONSE = {
+    503: {
+        "model": ApiEnvelope[ReadinessData],
+        "description": "Service Not Ready",
+    }
+}
+
+
 @router.get("/healthz")
 def healthz(request: Request) -> ApiEnvelope[HealthData]:
     """Liveness probe: remains 200 OK even while database dependencies recover."""
     return reply(request, get_health_info(request.app.state.settings), "alive")
 
 
-@router.get("/readyz", response_model=ApiEnvelope[ReadinessData])
+@router.get(
+    "/readyz",
+    response_model=ApiEnvelope[ReadinessData],
+    responses=_READINESS_503_RESPONSE,
+)
 def readyz(request: Request) -> JSONResponse:
     """Readiness probe: returns 503 when database or migration head is unavailable."""
     return _readiness_response(request)
 
 
-@router.get("/api/v1/system/readiness", response_model=ApiEnvelope[ReadinessData])
+@router.get(
+    "/api/v1/system/readiness",
+    response_model=ApiEnvelope[ReadinessData],
+    responses=_READINESS_503_RESPONSE,
+)
 def system_readiness(request: Request) -> JSONResponse:
     """Workbench-facing readiness endpoint inside /api/v1 namespace."""
     return _readiness_response(request)

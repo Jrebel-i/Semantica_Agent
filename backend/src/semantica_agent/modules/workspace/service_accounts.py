@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, case, func, select
 from sqlalchemy.exc import IntegrityError
 
-from semantica_agent.core.envelope import project_row, strip_text
+from semantica_agent.core.envelope import page_count, project_row, strip_text
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import generate_request_id
 from semantica_agent.db.engine import (
@@ -193,6 +193,7 @@ class ServiceAccountListData(BaseModel):
     total: int
     page: int
     page_size: int
+    total_pages: int
     issuable_projects: list[IssuableProjectOption] = Field(default_factory=list)
 
 
@@ -439,6 +440,7 @@ def list_service_accounts(
         total=total,
         page=page,
         page_size=page_size,
+        total_pages=page_count(total, page_size),
         issuable_projects=_build_issuable_projects(actor, has_dtb_dev_key=has_dtb),
     )
 

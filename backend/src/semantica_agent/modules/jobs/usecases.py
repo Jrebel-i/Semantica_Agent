@@ -12,9 +12,14 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import (
+    ARRAY,
     ColumnElement,
+    DateTime,
     Engine,
+    Integer,
+    String,
     and_,
+    bindparam,
     case,
     func,
     or_,
@@ -898,6 +903,28 @@ def _scanned_attempts(keys: list[tuple[str, int]], postgres: bool):
     return tuple_(BackgroundJob.job_id, BackgroundJob.attempt).in_(keys)
 
 
+def _scanned_pending_generations(keys: list[tuple[str, int, datetime]], postgres: bool):
+    """Keep scanned job IDs paired with their attempt and updated_at generation."""
+    if postgres:
+        return text(
+            "(background_jobs.job_id, background_jobs.attempt, background_jobs.updated_at) "
+            "IN (SELECT * FROM unnest(:scanned_ids, :scanned_attempts, :scanned_updated_at))"
+        ).bindparams(
+            bindparam("scanned_ids", value=[jid for jid, _, _ in keys], type_=ARRAY(String)),
+            bindparam(
+                "scanned_attempts",
+                value=[attempt for _, attempt, _ in keys],
+                type_=ARRAY(Integer),
+            ),
+            bindparam(
+                "scanned_updated_at",
+                value=[as_utc(updated_at) for _, _, updated_at in keys],
+                type_=ARRAY(DateTime(timezone=True)),
+            ),
+        )
+    return tuple_(BackgroundJob.job_id, BackgroundJob.attempt, BackgroundJob.updated_at).in_(keys)
+
+
 def _reconcile_unknown(engine: Engine, reset, rows) -> list[str]:
     session_factory = create_session_factory(engine)
     reconcile_ids = []
@@ -985,7 +1012,7 @@ def scan_and_recover_jobs(
     if pending_budget > 0:
         cursor: tuple[datetime, str] | None = None
         scanned = 0
-        skipped_unready_ids: list[str] = []
+        skipped_unready: list[tuple[str, int, datetime]] = []
         last_scanned_ts = ts
         max_scan = max(pending_budget * 20, 2000)
 
@@ -997,12 +1024,13 @@ def scan_and_recover_jobs(
             return ready(engine, row, settings)
 
         while len(pending_rows) < pending_budget and scanned < max_scan:
+            page_size = min(200, max_scan - scanned)
             page_stmt = (
                 select(BackgroundJob)
                 .options(defer(BackgroundJob.result_json))
                 .where(pending)
                 .order_by(BackgroundJob.updated_at, BackgroundJob.job_id)
-                .limit(pending_budget)
+                .limit(page_size)
             )
             if cursor is not None:
                 c_ts, c_id = cursor
@@ -1023,23 +1051,25 @@ def scan_and_recover_jobs(
                     if len(pending_rows) >= pending_budget:
                         break
                 else:
-                    skipped_unready_ids.append(row.job_id)
+                    skipped_unready.append((row.job_id, row.attempt, row.updated_at))
             last_scanned_ts = max(last_scanned_ts, as_utc(page[-1].updated_at))
             cursor = (page[-1].updated_at, page[-1].job_id)
-            if len(page) < pending_budget:
+            if len(page) < page_size:
                 break
 
         # Persist cross-process rotation only when unready rows hit max_scan, so separate
         # periodic CronJob processes advance past >max_scan unready rows on the next tick.
-        if skipped_unready_ids and len(pending_rows) < pending_budget and scanned >= max_scan:
+        if skipped_unready and len(pending_rows) < pending_budget and scanned >= max_scan:
             rotated_ts = last_scanned_ts + timedelta(milliseconds=1)
+            postgres = engine.dialect.name == "postgresql"
             with session_factory.begin() as session:
-                for chunk in batched(skipped_unready_ids, 500):
+                for chunk in batched(skipped_unready, 4096 if postgres else 300):
+                    keys = list(chunk)
                     session.execute(
                         update(BackgroundJob)
                         .where(
-                            BackgroundJob.job_id.in_(list(chunk)),
                             BackgroundJob.state == "pending_dispatch",
+                            _scanned_pending_generations(keys, postgres),
                         )
                         .values(updated_at=rotated_ts)
                         .execution_options(synchronize_session=False)

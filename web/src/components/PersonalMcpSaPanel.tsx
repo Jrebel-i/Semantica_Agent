@@ -295,6 +295,15 @@ function ServiceAccounts({
       return;
     }
     if (res.ok && res.data && Array.isArray(res.data.issuable_projects)) {
+      const nextTotalPages = Math.max(1, Math.ceil(res.data.total / pageSize));
+      if (page > nextTotalPages) {
+        setPage(nextTotalPages);
+        return;
+      }
+      if (page > 1 && (res.data.items?.length ?? 0) === 0) {
+        setPage((p) => Math.max(1, p - 1));
+        return;
+      }
       setData(res.data);
       return;
     }

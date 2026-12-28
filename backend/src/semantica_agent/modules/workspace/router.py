@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from semantica_agent.core.envelope import ApiEnvelope
@@ -194,8 +194,8 @@ def get_me_service_accounts(
     project_id: str | None = None,
     search: str | None = None,
     status: ServiceAccountStatusFilter = "all",
-    page: int = 1,
-    page_size: int = 10,
+    page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 10,
 ) -> ApiEnvelope[ServiceAccountListData]:
     """List paginated MCP service accounts owned strictly by the authenticated caller."""
     actor = require_actor(request, view="projects")
