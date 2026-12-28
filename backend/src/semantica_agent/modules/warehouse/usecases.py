@@ -15,8 +15,8 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, event, func, insert, select, update
-from sqlalchemy.orm import load_only
+from sqlalchemy import Engine, event, func, insert, or_, select, update
+from sqlalchemy.orm import defer, load_only
 
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import project_row, strip_text
@@ -47,6 +47,7 @@ from semantica_agent.modules.warehouse.gateway import (
     normalize_scope_entries,
 )
 from semantica_agent.modules.warehouse.lineage_parser import (
+    _mark_visible_cycles,
     build_lineage_graph_view,
     edge_fields,
     parse_zone_b_lineage,
@@ -419,6 +420,7 @@ class DtbPullOverviewData(BaseModel):
     total: int
     page: int
     page_size: int
+    total_pages: int = 0
     active_batch_id: str | None = None
     latest_succeeded_batch_id: str | None = None
 
@@ -621,9 +623,11 @@ def get_dtb_pull_overview(
 ) -> DtbPullOverviewData:
     """Return project DTB pull schedule config and paginated batch history."""
     require_permission(actor, "builds:manage", project_id=project_id)
+    if page < 1 or page > 2_147_483_647:
+        raise _validation_error("page must be between 1 and 2147483647")
+    if page_size < 1 or page_size > 100:
+        raise _validation_error("page_size must be between 1 and 100")
     ts = _utc_now(now)
-    norm_page = max(1, page)
-    norm_size = min(max(1, page_size), 100)
 
     with database_session(
         engine, "Database dependency unavailable while loading DTB pull overview"
@@ -637,10 +641,11 @@ def get_dtb_pull_overview(
             publication.lock_project(session, project_id)
             proj = _require_warehouse_project(session, project_id)
             cfg = _ensure_default_config(session, project_id, settings=settings, ts=ts)
-        rows = _history_page(session, cfg, norm_page, norm_size)
+        rows = _history_page(session, cfg, page, page_size)
         session.commit()
 
     total, active_batch, latest_ok, pull_masked, _ = rows[0]
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     return DtbPullOverviewData(
         project_id=proj.project_id,
         project_name=proj.name,
@@ -654,8 +659,9 @@ def get_dtb_pull_overview(
         ),
         items=[_serialize_batch(batch) for *_, batch in rows if batch is not None],
         total=total,
-        page=norm_page,
-        page_size=norm_size,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
         active_batch_id=active_batch,
         latest_succeeded_batch_id=latest_ok,
     )
@@ -1862,8 +1868,9 @@ class ZoneBLineageGraphData(BaseModel):
     tasks: list[ZoneBTaskProjection] = Field(default_factory=list)
     b3_statements: list[ZoneBB3StatementItem] = Field(default_factory=list)
     diagnostics: list[dict[str, Any]] = Field(default_factory=list)
-    b2_lineage_json: str
-    b3_etl_sql: str
+    b2_lineage_json: str = ""
+    b3_etl_sql: str = ""
+    truncated: bool = False
     join_proof_disclaimer: str
     personal_key_required: bool = False
 
@@ -1904,7 +1911,8 @@ def get_zone_b_catalog_tree(
     norm_policy = (query_policy or "").strip().lower() or None
     if norm_policy is not None and norm_policy not in {"queryable", "lineage_only"}:
         raise _validation_error("query_policy filter must be 'queryable' or 'lineage_only'")
-    search_needle = (q or "").strip().lower()
+    raw_search = (q or "").strip()
+    search_needle = raw_search.lower()
 
     with database_session(engine) as session:
         _require_warehouse_project(session, project_id)
@@ -1922,8 +1930,20 @@ def get_zone_b_catalog_tree(
             )
 
         table = ZoneBTableSnapshot
-        rows = session.execute(
-            select(
+        policy_counts = dict(
+            session.execute(
+                select(table.query_policy, func.count())
+                .filter_by(project_id=project_id, batch_id=target_batch.batch_id)
+                .group_by(table.query_policy)
+            ).all()
+        )
+        total_tables = sum(policy_counts.values())
+        queryable_total = policy_counts.get("queryable", 0)
+        lineage_total = policy_counts.get("lineage_only", 0)
+        if total_tables == 0:
+            rows = []
+        else:
+            stmt = select(
                 table.table_fqn,
                 table.catalog_name,
                 table.database_name,
@@ -1937,18 +1957,52 @@ def get_zone_b_catalog_tree(
                 table.unknown_seq_columns_json,
                 table.field_diffs_json,
                 table.diagnostics_json,
+            ).filter_by(project_id=project_id, batch_id=target_batch.batch_id)
+            if norm_policy is not None:
+                stmt = stmt.where(table.query_policy == norm_policy)
+            has_non_ascii_cased = any(
+                ord(ch) > 127 and ch.lower() != ch.upper() for ch in raw_search
             )
-            .filter_by(project_id=project_id, batch_id=target_batch.batch_id)
-            .order_by(table.catalog_name, table.database_name, table.table_name)
-        ).all()
-
-    queryable_total = sum(1 for r in rows if r.query_policy == "queryable")
-    lineage_total = sum(1 for r in rows if r.query_policy == "lineage_only")
+            if search_needle and not has_non_ascii_cased:
+                col_needles = list(
+                    dict.fromkeys(
+                        [
+                            search_needle,
+                            json.dumps(search_needle, ensure_ascii=False)[1:-1].lower(),
+                            json.dumps(search_needle, ensure_ascii=True)[1:-1].lower(),
+                        ]
+                    )
+                )
+                search_conds = [
+                    func.lower(table.table_fqn).contains(search_needle, autoescape=True),
+                    func.lower(table.table_comment).contains(search_needle, autoescape=True),
+                    *(
+                        func.lower(table.columns_json).contains(needle, autoescape=True)
+                        for needle in col_needles
+                    ),
+                ]
+                # Guard the two Unicode codepoints whose .lower() emits ASCII / combining dot:
+                # U+212A ('k') and U+0130 ('i\u0307').
+                for triggers, uni_ch, uni_esc in (
+                    (("k",), "\u212a", "\\u212a"),
+                    (("i", "\u0307"), "\u0130", "\\u0130"),
+                ):
+                    if any(t in search_needle for t in triggers):
+                        search_conds.extend(
+                            [
+                                table.table_fqn.contains(uni_ch, autoescape=True),
+                                table.table_comment.contains(uni_ch, autoescape=True),
+                                table.columns_json.contains(uni_ch, autoescape=True),
+                                func.lower(table.columns_json).contains(uni_esc, autoescape=True),
+                            ]
+                        )
+                stmt = stmt.where(or_(*search_conds))
+            rows = session.execute(
+                stmt.order_by(table.catalog_name, table.database_name, table.table_name)
+            ).all()
 
     cat_map: dict[str, dict[str, list[ZoneBCatalogTableEntry]]] = {}
     for row in rows:
-        if norm_policy is not None and row.query_policy != norm_policy:
-            continue
         cols = _safe_json_loads(row.columns_json, [])
         if search_needle:
             col_hit = any(
@@ -1967,10 +2021,10 @@ def get_zone_b_catalog_tree(
             ZoneBCatalogTableEntry,
             row,
             column_count=len(cols),
-            partition_count=len(_safe_json_loads(row.partition_columns_json, [])),
-            unknown_seq_count=len(_safe_json_loads(row.unknown_seq_columns_json, [])),
-            diff_count=len(_safe_json_loads(row.field_diffs_json, [])),
-            diagnostic_count=len(_safe_json_loads(row.diagnostics_json, [])),
+            partition_count=_json_len(row.partition_columns_json),
+            unknown_seq_count=_json_len(row.unknown_seq_columns_json),
+            diff_count=_json_len(row.field_diffs_json),
+            diagnostic_count=_json_len(row.diagnostics_json),
         )
         cat_map.setdefault(row.catalog_name, {}).setdefault(row.database_name, []).append(entry)
 
@@ -1993,7 +2047,7 @@ def get_zone_b_catalog_tree(
         project_id=project_id,
         batch_id=target_batch.batch_id,
         snapshot_at_utc=_format_utc(target_batch.finished_at or target_batch.created_at),
-        total_tables=len(rows),
+        total_tables=total_tables,
         queryable_count=queryable_total,
         lineage_only_count=lineage_total,
         personal_key_required=False,
@@ -2012,23 +2066,35 @@ def _validated_fqn(table_fqn: str) -> str:
     return cleaned_fqn
 
 
-def _require_snapshot_table(session, project_id, batch_id, fqn):
+def _require_snapshot_table(session, project_id, batch_id, fqn, *, defer_raw_bodies: bool = False):
     target = _resolve_target_succeeded_batch(session, project_id, batch_id)
     if target is None:
         raise AppError.not_found(
             "ZONE_B_TABLE_NOT_FOUND",
             f"No succeeded Zone B snapshot exists for project '{project_id}'",
         )
-    row = session.scalar(
-        select(ZoneBTableSnapshot).filter_by(
-            project_id=project_id, batch_id=target.batch_id, table_fqn=fqn
-        )
+    stmt = select(ZoneBTableSnapshot).filter_by(
+        project_id=project_id, batch_id=target.batch_id, table_fqn=fqn
     )
+    if defer_raw_bodies:
+        stmt = stmt.options(
+            defer(ZoneBTableSnapshot.b1_ossie_yaml),
+            defer(ZoneBTableSnapshot.b2_lineage_json),
+            defer(ZoneBTableSnapshot.b3_etl_sql),
+        )
+    row = session.scalar(stmt)
     if row is None:
         raise AppError.not_found(
             "ZONE_B_TABLE_NOT_FOUND", f"Table '{fqn}' was not found in snapshot '{target.batch_id}'"
         )
     return row
+
+
+def _json_len(raw: str | None) -> int:
+    if not raw or raw == "[]":
+        return 0
+    val = _safe_json_loads(raw, [])
+    return len(val) if isinstance(val, list) else 0
 
 
 def _json_objects(raw):
@@ -2095,7 +2161,7 @@ def get_zone_b_table_detail(
     )
 
 
-def _task_fields(row):
+def _task_fields(row, *, include_sql: bool = False):
     computed = dict(
         upstream_task_ids=_json_strings(row.upstream_task_ids_json),
         unresolved_variables=_json_strings(row.unresolved_variables_json),
@@ -2111,7 +2177,9 @@ def _task_fields(row):
     )
     for name in ZoneBTaskProjection.model_fields:
         if name not in computed:
-            computed[name] = getattr(row, name)
+            computed[name] = (
+                "" if (name == "b3_redacted_sql" and not include_sql) else getattr(row, name)
+            )
     # The graph collects statements separately from its task summaries.
     computed["b3_statements"] = _json_objects(row.b3_statements_json)
     return computed
@@ -2127,6 +2195,8 @@ def get_zone_b_lineage_graph(
     direction: str = "both",
     hops: int = 2,
     batch_id: str | None = None,
+    include_details: bool = False,
+    max_nodes: int = 200,
 ) -> ZoneBLineageGraphData:
     """Query 1-5 hop B2 lineage graph and redacted B3 ETL SQL for a table or specific column."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
@@ -2136,11 +2206,15 @@ def get_zone_b_lineage_graph(
         raise _validation_error("direction must be one of 'upstream', 'downstream', or 'both'")
     if hops < 1 or hops > 5:
         raise _validation_error("hops must be between 1 and 5 inclusive")
+    if max_nodes < 1 or max_nodes > 500:
+        raise _validation_error("max_nodes must be between 1 and 500 inclusive")
     norm_col = (column_name or "").strip() or None
 
     with database_session(engine) as session:
         _require_warehouse_project(session, project_id)
-        root_row = _require_snapshot_table(session, project_id, batch_id, cleaned_fqn)
+        root_row = _require_snapshot_table(
+            session, project_id, batch_id, cleaned_fqn, defer_raw_bodies=not include_details
+        )
         scope = dict(project_id=project_id, batch_id=root_row.batch_id)
         table = ZoneBTableSnapshot
         if norm_col is not None and not any(
@@ -2158,6 +2232,8 @@ def get_zone_b_lineage_graph(
         edge, task = ZoneBLineageEdge, ZoneBTaskSnapshot
         edge_query = select(edge).filter_by(**scope)
         task_query = select(task).filter_by(**scope)
+        if not include_details:
+            task_query = task_query.options(defer(task.b3_redacted_sql))
         metadata = select(table.table_fqn, table.table_layer, table.query_policy).filter_by(**scope)
         if not norm_col:
             edge_query = edge_query.where(edge.edge_level == "table")
@@ -2177,12 +2253,23 @@ def get_zone_b_lineage_graph(
             if root_row.output_task_id:
                 needed |= task.task_id == root_row.output_task_id.strip()
             task_query = task_query.where(needed)
+            edge_rows = session.scalars(edge_query).all()
+        else:
+            edge_rows = session.scalars(edge_query).all()
+            referenced_task_ids = {er.snapshot_task_id for er in edge_rows if er.snapshot_task_id}
+            needed = task.output_table_fqn == cleaned_fqn
+            if referenced_task_ids:
+                needed |= task.snapshot_task_id.in_(referenced_task_ids)
+            if root_row.output_task_id:
+                needed |= task.task_id == root_row.output_task_id.strip()
+            task_query = task_query.where(needed)
         tables_meta = {r.table_fqn: r for r in session.execute(metadata).mappings()}
         task_rows = session.scalars(task_query).all()
-        edge_rows = session.scalars(edge_query).all()
 
     task_key_by_snapshot_id = {t.snapshot_task_id: t.task_identity_key for t in task_rows}
-    tasks_by_key = {t.task_identity_key: _task_fields(t) for t in task_rows}
+    tasks_by_key = {
+        t.task_identity_key: _task_fields(t, include_sql=include_details) for t in task_rows
+    }
     edge_dicts = [
         dict(
             **edge_fields(er),
@@ -2201,14 +2288,80 @@ def get_zone_b_lineage_graph(
         tables_by_fqn=tables_meta,
         root_output_task_id=root_row.output_task_id,
     )
+    truncated = len(graph["nodes"]) > max_nodes
+    dropped_diag_sigs: set[str] = set()
+    kept_diag_sigs: set[str] = set()
+    if truncated:
+        root_node_id = f"{cleaned_fqn}::{norm_col}" if norm_col else cleaned_fqn
+        ordered_nodes = sorted(
+            graph["nodes"],
+            key=lambda n: (
+                0 if n["node_id"] == root_node_id else 1,
+                n["hop_distance"],
+                n["node_id"],
+            ),
+        )
+        kept_nodes = ordered_nodes[:max_nodes]
+        kept_ids = {n["node_id"] for n in kept_nodes}
+        kept_edges = [
+            e
+            for e in graph["edges"]
+            if e["source_node_id"] in kept_ids and e["target_node_id"] in kept_ids
+        ]
+        for edge_item in kept_edges:
+            edge_item["is_cycle_edge"] = edge_item["source_node_id"] == edge_item["target_node_id"]
+        recomputed_cycles = _mark_visible_cycles(kept_edges)
+        kept_task_keys = {e["task_identity_key"] for e in kept_edges if e.get("task_identity_key")}
+        kept_tasks = [
+            t
+            for t in graph["tasks"]
+            if t["task_identity_key"] in kept_task_keys
+            or t.get("output_table_fqn") == cleaned_fqn
+            or (root_row.output_task_id and t.get("task_id") == root_row.output_task_id.strip())
+        ]
+        kept_task_key_set = {t["task_identity_key"] for t in kept_tasks}
+        dropped_diag_sigs = {
+            json.dumps(d, sort_keys=True, ensure_ascii=False)
+            for t in graph["tasks"]
+            if t["task_identity_key"] not in kept_task_key_set
+            for d in t.get("diagnostics", [])
+            if isinstance(d, dict)
+        }
+        kept_diag_sigs = {
+            json.dumps(d, sort_keys=True, ensure_ascii=False)
+            for t in kept_tasks
+            for d in t.get("diagnostics", [])
+            if isinstance(d, dict)
+        }
+        graph["nodes"] = sorted(kept_nodes, key=lambda n: (n["hop_distance"], n["node_id"]))
+        graph["edges"] = kept_edges
+        graph["cycles"] = recomputed_cycles
+        graph["has_cycle"] = bool(recomputed_cycles)
+        graph["tasks"] = kept_tasks
+        graph["b3_statements"] = [
+            s for t in kept_tasks for s in t.get("b3_statements", []) if isinstance(s, dict)
+        ]
+        graph["diagnostics"] = unique_diagnostics(
+            d for t in kept_tasks for d in t.get("diagnostics", []) if isinstance(d, dict)
+        )
 
-    graph["diagnostics"] = unique_diagnostics(
-        _json_objects(root_row.lineage_diagnostics_json) + graph["diagnostics"]
+    excluded_root_diags = dropped_diag_sigs - kept_diag_sigs
+    root_diags = [
+        d
+        for d in _json_objects(root_row.lineage_diagnostics_json)
+        if not truncated
+        or json.dumps(d, sort_keys=True, ensure_ascii=False) not in excluded_root_diags
+    ]
+    graph["diagnostics"] = unique_diagnostics(root_diags + graph["diagnostics"])
+    raw_overrides: dict[str, Any] = (
+        {} if include_details else {"b2_lineage_json": "", "b3_etl_sql": ""}
     )
     return project_row(
         ZoneBLineageGraphData,
         root_row,
         **graph,
+        **raw_overrides,
+        truncated=truncated,
         root_table_fqn=cleaned_fqn,
         root_column=norm_col,
         direction=norm_dir,

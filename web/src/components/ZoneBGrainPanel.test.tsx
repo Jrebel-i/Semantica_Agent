@@ -468,8 +468,14 @@ it('checks exact table, batch and known columns before displaying a single decla
   change('粒度列', 'missing_col');
   expect(screen.getByText('未知物理列：missing_col')).toBeTruthy();
   expect(button('确认粒度')).toBeDisabled();
-  fireEvent.click(button('返回数仓目录'));
-  expect(button('查看本表粒度')).toHaveFocus();
+  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    fireEvent.click(button('返回数仓目录'));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(button('查看本表粒度')).toHaveFocus();
+  } finally {
+    confirmSpy.mockRestore();
+  }
 });
 
 it('preserves revoke reason on item failure, supports Escape cancel, and submits valid revoke', async () => {

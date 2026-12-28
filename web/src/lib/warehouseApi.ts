@@ -12,7 +12,9 @@ export type ZoneBCatalogDatabaseNode = components['schemas']['ZoneBCatalogDataba
 export type ZoneBCatalogTableEntry = components['schemas']['ZoneBCatalogTableEntry'];
 export type ZoneBTableDetailData = components['schemas']['ZoneBTableDetailData'];
 export type ZoneBColumnDetail = components['schemas']['ZoneBColumnDetail'];
-export type ZoneBLineageGraphData = components['schemas']['ZoneBLineageGraphData'];
+export type ZoneBLineageGraphData = components['schemas']['ZoneBLineageGraphData'] & {
+  truncated?: boolean;
+};
 export type ZoneBLineageNode = components['schemas']['ZoneBLineageNode'];
 export type ZoneBLineageEdgeItem = components['schemas']['ZoneBLineageEdgeItem'];
 export type ZoneBTaskProjection = components['schemas']['ZoneBTaskProjection'];
@@ -107,6 +109,8 @@ export async function fetchZoneBLineageGraph(
     direction?: 'upstream' | 'downstream' | 'both';
     hops?: number;
     batchId?: string;
+    maxNodes?: number;
+    includeDetails?: boolean;
   },
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneBLineageGraphData>> {
@@ -115,6 +119,9 @@ export async function fetchZoneBLineageGraph(
     direction: params?.direction,
     hops: params?.hops === undefined ? undefined : String(params.hops),
     batch_id: params?.batchId,
+    max_nodes: params?.maxNodes === undefined ? undefined : String(params.maxNodes),
+    include_details:
+      params?.includeDetails === undefined ? undefined : String(params.includeDetails),
   });
   return apiGet<ZoneBLineageGraphData>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/tables/${encodeURIComponent(tableFqn)}/lineage-graph${suffix}`,

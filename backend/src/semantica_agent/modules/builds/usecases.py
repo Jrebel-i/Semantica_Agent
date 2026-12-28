@@ -3,7 +3,7 @@
 import json
 
 from sqlalchemy import Engine, func, select
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session, defer, undefer
 
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import project_row
@@ -78,13 +78,18 @@ def _item(build: Build, job: BackgroundJob) -> BuildItem:
     )
 
 
-def _history(pid: str):
-    return (
+def _history(pid: str, *, include_manifest: bool = False, include_report: bool = False):
+    stmt = (
         select(Build, BackgroundJob)
         .join(BackgroundJob)
         .options(defer(BackgroundJob.payload_json), defer(BackgroundJob.result_json))
         .where(Build.project_id == pid)
     )
+    if include_manifest:
+        stmt = stmt.options(undefer(Build.manifest))
+    if include_report:
+        stmt = stmt.options(undefer(Build.report_json))
+    return stmt
 
 
 def list_builds(
@@ -99,11 +104,12 @@ def list_builds(
     risk: str | None = None,
     cursor: int = 0,
     cause_version: int = 2,
+    include_details: bool = True,
 ) -> BuildPage:
     with impact_snapshot(engine) as session:
         project = project_for(session, pid, actor)
         current = session.execute(
-            _history(pid).join(
+            _history(pid, include_manifest=include_details).join(
                 CurrentRelease,
                 (CurrentRelease.project_id == pid)
                 & (Build.release_id == CurrentRelease.release_id),
@@ -116,22 +122,36 @@ def list_builds(
         offset = (page - 1) * size
         query = _history(pid).order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
         rows = session.execute(query.offset(offset).limit(size)).all() if offset < total else []
-        if job_id:
-            target = session.execute(query.where(Build.job_id == job_id)).first()
-        elif rows and offset == 0:
-            target = rows[0]
-        else:
-            target = session.execute(query.limit(1)).first() if total else None
-        if job_id and not target:
-            raise AppError.not_found("BUILD_NOT_FOUND", "未找到指定构建")
+        target = None
+        if include_details:
+            if job_id:
+                target = session.execute(
+                    _history(pid, include_report=True).where(Build.job_id == job_id)
+                ).first()
+            elif total:
+                target = session.execute(
+                    _history(pid, include_report=True)
+                    .order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
+                    .limit(1)
+                ).first()
+            if job_id and not target:
+                raise AppError.not_found("BUILD_NOT_FOUND", "未找到指定构建")
+        elif job_id:
+            exists = session.scalar(
+                select(Build.job_id).where(Build.project_id == pid, Build.job_id == job_id)
+            )
+            if not exists:
+                raise AppError.not_found("BUILD_NOT_FOUND", "未找到指定构建")
         from .schemas import AssetImpact
         from .views import runtime_impacts
         from .visibility import effective_recall
 
         affected = []
         version = current[0].release_id if current else None
-        verified = not current or current[0].published_digest == digest(current[0].manifest)
-        if current and verified:
+        verified = (not current) or (
+            include_details and current[0].published_digest == digest(current[0].manifest)
+        )
+        if include_details and current and verified:
             view = json.loads(current[0].manifest)
             pinned = version if current[0].stage == "published" else None
             impacts = runtime_impacts(
@@ -158,7 +178,7 @@ def list_builds(
         return BuildPage.page_of(
             impacts_verified=verified,
             impacts=affected,
-            report=report_for(target, version, risk, cursor),
+            report=report_for(target, version, risk, cursor) if include_details else None,
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,

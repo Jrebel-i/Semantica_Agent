@@ -43,20 +43,24 @@ def _valid(columns, available):
     )
 
 
+_SQL_GRAIN_HINT_RE = re.compile(r"\b(?:group|row_number|merge)\b", re.I)
+
+
 def _names(table):
     return {c["column_name"] for c in json.loads(table.columns_json)}
 
 
-def infer_grain_candidates(table_snapshot, b3_tasks=()) -> list[list[str]]:
+def infer_grain_candidates(table_snapshot, b3_tasks=(), *, columns=None) -> list[list[str]]:
     """Suggestions only. Reject partial matches, expressions and unknown output names."""
-    names = _names(table_snapshot)
+    cols = json.loads(table_snapshot.columns_json) if columns is None else columns
+    names = {c["column_name"] for c in cols}
     result = []
 
     def suggest(columns):
         if _valid(columns, names) and columns not in result:
             result.append(columns)
 
-    for c in json.loads(table_snapshot.columns_json):
+    for c in cols:
         name = c["column_name"]
         if re.search(r"(?:^|_)(id|key|no|code)$", name, re.I) or re.search(
             r"主键|唯一|primary key|unique", c.get("column_comment") or c.get("comment") or "", re.I
@@ -70,7 +74,9 @@ def infer_grain_candidates(table_snapshot, b3_tasks=()) -> list[list[str]]:
             texts.append(task.get("b3_redacted_sql") or task.get("sql"))
         else:
             texts.append(task.b3_redacted_sql)
-    for sql in filter(None, texts):
+    for sql in dict.fromkeys(filter(None, texts)):
+        if not _SQL_GRAIN_HINT_RE.search(sql):
+            continue
         try:
             trees = sqlglot.parse(sql, read="spark")
         except (SqlglotError, RecursionError):
@@ -163,10 +169,11 @@ def _result(row):
     )
 
 
-def _verified_columns(row, table):
+def _verified_columns(row, table, *, available_names=None):
     try:
         columns = json.loads(row.grain_columns_json)
-        if _valid(columns, _names(table)) and _digest(row, columns) == row.grain_digest:
+        names = _names(table) if available_names is None else available_names
+        if _valid(columns, names) and _digest(row, columns) == row.grain_digest:
             return columns
     except (TypeError, ValueError, KeyError, RecursionError):
         return None
@@ -311,7 +318,16 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
         .subquery()
     )
     query = (
-        select(table, Declaration)
+        select(
+            table.table_fqn,
+            table.database_name,
+            table.table_name,
+            table.schema_core_hash,
+            table.columns_json,
+            table.grain_candidates_json,
+            table.b3_etl_sql,
+            Declaration,
+        )
         .select_from(table)
         .outerjoin(
             ranked,
@@ -340,28 +356,33 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
             ]
             match = Declaration.declaration_id.in_(invalid)
             query = query.where(match if state == "INVALID" else ~match)
-    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    total = db.scalar(query.with_only_columns(func.count())) or 0
     offset = (page - 1) * page_size
     pagination = dict(
         page=page,
         page_size=page_size,
         total=total,
-        total_pages=(total + page_size - 1) // page_size,
+        total_pages=(total + page_size - 1) // page_size if total > 0 else 0,
     )
     if offset >= total:
         return dict(items=[], **pagination)
     rows = db.execute(query.order_by(table.table_fqn).offset(offset).limit(page_size)).all()
     tasks = defaultdict(list)
-    for task in db.scalars(
-        select(ZoneBTaskSnapshot)
-        .filter_by(project_id=project_id, batch_id=batch.batch_id)
-        .where(ZoneBTaskSnapshot.output_table_fqn.in_([t.table_fqn for t, _ in rows]))
-    ):
-        tasks[task.output_table_fqn].append(task)
+    if rows:
+        for output_fqn, b3_sql in db.execute(
+            select(ZoneBTaskSnapshot.output_table_fqn, ZoneBTaskSnapshot.b3_redacted_sql)
+            .filter_by(project_id=project_id, batch_id=batch.batch_id)
+            .where(ZoneBTaskSnapshot.output_table_fqn.in_([t.table_fqn for t in rows]))
+        ):
+            if b3_sql:
+                tasks[output_fqn].append(b3_sql)
     items = []
-    for t, row in rows:
+    for t in rows:
+        row = t[-1]
+        cols = json.loads(t.columns_json)
+        names = {c["column_name"] for c in cols}
         item = _result(row) if row else dict(table_fqn=t.table_fqn, state="UNCONFIRMED")
-        columns = _verified_columns(row, t) if row else []
+        columns = _verified_columns(row, t, available_names=names) if row else []
         if columns is None:
             item.update(state="INVALID", error_code="GRAIN_DECLARATION_INVALID")
         items.append(
@@ -373,7 +394,9 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
                 database_name=t.database_name,
                 table_name=t.table_name,
                 raw_grain_candidates=json.loads(t.grain_candidates_json),
-                inferred_grain_candidates=infer_grain_candidates(t, tasks[t.table_fqn]),
+                inferred_grain_candidates=infer_grain_candidates(
+                    t, tasks[t.table_fqn], columns=cols
+                ),
                 columns=columns or [],
             )
         )
