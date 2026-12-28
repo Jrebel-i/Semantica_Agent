@@ -69,7 +69,11 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
   const [published, setPublished] = useState(false);
   const [editor, setEditor] = useState<'new' | 'file'>();
   const panelId = useId();
-  const [scenarioEdit, setScenarioEdit] = useState<{ scenario_ref: string }>();
+  const [scenarioEdit, setScenarioEdit] = useState<{
+    selection: { scenario_ref: string };
+    ownerPath: string;
+    commit: string;
+  }>();
   const scenes = useRef<HTMLDivElement>(null);
   const index = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLElement>(null);
@@ -612,7 +616,11 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                       entry={entry}
                       edit={() => setEditor('file')}
                       ledger={openLedger}
-                      editScenario={() => setScenarioEdit({ scenario_ref: entry })}
+                      editScenario={() => setScenarioEdit({
+                        selection: { scenario_ref: entry },
+                        ownerPath: file.file_path,
+                        commit: entity?.tree_commit_sha || files.data?.current_head || '',
+                      })}
                       modelReference={(folder, name) =>
                         visit(
                           {
@@ -642,12 +650,10 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
           </>
         )}
       </WorkbenchTabs>
-      {scenarioEdit && file && !archived && !denied && (
+      {scenarioEdit && !archived && !denied && (
         <ScenarioEditor
           {...common}
-          selection={scenarioEdit}
-          ownerPath={file.file_path}
-          commit={entity?.tree_commit_sha || files.data?.current_head || ''}
+          {...scenarioEdit}
           onClose={() => setScenarioEdit(undefined)}
           onMetric={(ref) => visit({ entry: ref, path: '' }, '编辑场景')}
         />

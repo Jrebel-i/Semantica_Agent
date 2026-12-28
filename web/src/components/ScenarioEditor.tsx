@@ -29,6 +29,7 @@ const empty = withEntries({},[blank]);
 export function ScenarioEditor(props: Props) {
   const { projectId, selection, commit, snapshot, onClose, onUnauthorized } = props;
   const [data,setData] = useState<ScenarioEditorData>();
+  const savedProposal = useRef(selection.proposal_id);
   const [reload,setReload] = useState<ScenarioSelection>(selection);
   const [path,setPath] = useState('');
   const [doc,setDoc] = useState(empty);
@@ -48,7 +49,8 @@ export function ScenarioEditor(props: Props) {
     const controller = new AbortController();
     active.current = controller;
     setBusy(true);
-    void fetchScenarioEditor(projectId,reload,controller.signal).then(res => {
+    const target = savedProposal.current ? { proposal_id: savedProposal.current } : reload;
+    void fetchScenarioEditor(projectId,target,controller.signal).then(res => {
       if (controller.signal.aborted) return;
       setBusy(false);
       if (res.kind === 'unauthorized') onUnauthorized?.(res);
@@ -57,7 +59,11 @@ export function ScenarioEditor(props: Props) {
         setError(res.message || '场景加载失败');
         return;
       }
-      if (reload === selection && !reload.proposal_id && ((commit && loaded.base_commit !== commit) ||
+      if (target.proposal_id && loaded.proposal_id !== target.proposal_id) {
+        setError('返回的场景草稿与所选提案不符');
+        return;
+      }
+      if (target === selection && !target.proposal_id && ((commit && loaded.base_commit !== commit) ||
           (snapshot && loaded.a_snapshot_ref !== snapshot) || (props.ownerPath && loaded.file_path!==props.ownerPath) ||
           (selection.scenario_ref && loaded.scenario_ref!==selection.scenario_ref))) {
         setError('目录基准已变化，请刷新页面后重新打开');
@@ -212,6 +218,8 @@ export function ScenarioEditor(props: Props) {
       return;
     }
     const saved = res.data;
+    if (!saved.proposal_id || !saved.revision) return setError('场景草稿回执不完整，请核实保存结果');
+    savedProposal.current = saved.proposal_id;
     setData({...data,proposal_id:saved.proposal_id,revision:saved.revision,scenario_ref:ref,operation});
     setDirty(false);
     setError('');
@@ -262,7 +270,8 @@ export function ScenarioEditor(props: Props) {
       </div>
       <Button disabled={busy} onClick={() => {
         if (window.confirm('放弃当前输入并加载最新修订？')) {
-          setReload(conflict.proposal_id ? {proposal_id:conflict.proposal_id} : data?.operation === 'update' ? {scenario_ref:data.scenario_ref} : {});
+          const proposalId = savedProposal.current || conflict.proposal_id || data?.proposal_id;
+          setReload(proposalId ? {proposal_id:proposalId} : data?.operation === 'update' ? {scenario_ref:data.scenario_ref} : {});
         }
       }}>重载最新修订</Button>
     </Panel>}

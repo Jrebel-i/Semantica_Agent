@@ -17,7 +17,9 @@ _EXPLAIN_VERB = re.compile(
 )
 _NEGATED_EXPLAIN = re.compile(r"不(?:用|需要|要|必)(?:再)?(?:解释|说明|介绍)")
 _EXPLAIN_HEAD = re.compile(rf"{_EXPLAIN_NOUN}(?:[呢吗呀啊吧])?$")
-_METADATA_QUESTION = re.compile(r"(?:支持按?哪些维度(?:拆解|分组)?|适用范围(?:是什么|有哪些))$")
+_METADATA_QUESTION = re.compile(
+    r"(?:支持按?哪些维度(?:拆解|分组|分析)?|适用范围(?:是什么|有哪些))$"
+)
 _EXPLANATION_LIMIT = re.compile(
     r"仅(?:做|限|需)?(?:知识|口径|定义)?(?:解答|解释|说明)"
     r"|不(?:用|需要|要|必)(?:执行|生成|进行|做)?(?:取数|查询|查数|sql)"
@@ -48,7 +50,64 @@ _CLAUSE_SPLIT = re.compile(
     r"并且|(?<![合兼吞归一相])并(?![行购列举网入发])|同时|顺便|以及|然后|另外|还有"
     r"|[。？！?!，,;；]|\.(?![a-z0-9])|(?<![a-z0-9])\."
 )
+_RULE_BACKREF = re.compile(
+    r"(?:按照?|基于|根据)(?:原|现行|默认|统一|官方|统计|计算|业务|当前|已有)?(?:口径|定义|规则|公式|原则)下?"
+    r"(?=$|[，,。？！?!；;\s]|进行|查询|统计|汇总|计算|查看|看下|看一下|查下|查一下|分析|拆解|分组|取数|查数|列出|展示|导出)"
+    r"|(?:按照?|基于|根据)(?:原|现行|默认|统一|官方|财务|业务|统计)标准下?"
+    r"(?=$|[，,。？！?!；;\s]|进行|查询|统计|汇总|计算|查看|看下|看一下|查下|查一下|分析|拆解|分组|取数|查数|列出|展示|导出)"
+)
+_GROUP_CLAUSE_SPLIT = re.compile(
+    r"(?:[，,]\s*)?(?:并且|(?<![合兼吞归一相])并(?![行购列举网入发])|同时|顺便|然后|另外|还有|接着)"
+    r"|[，,]\s*再"
+    r"|[。？！?!；;\n]"
+)
+_GROUP_START = re.compile(r"按照?")
+_GROUP_VERB = re.compile(r"(?:进行)?(?:统计|汇总|拆解|分组|分析)")
+_DIM_JOIN_TAIL = re.compile(r"(?:[、]|以及|和|及|与)\s*$")
+_COMMA_TAIL = re.compile(r"[，,]\s*$")
+_NEXT_DIM_VERB = re.compile(r"^[^。？！?!；;\n按]{1,12}?(?:进行)?(?:统计|汇总|拆解|分组|分析)")
 _GROUP_DIM_SPLIT = re.compile(r"[、,，]|以及|和|及|与")
+
+
+def _extract_group_dimensions(query: str) -> tuple[bool, list[str]]:
+    """Extract all explicitly requested grouping dimensions across every clause."""
+    found = False
+    parts: list[str] = []
+    cleaned = _RULE_BACKREF.sub(" ", query)
+    for clause in _GROUP_CLAUSE_SPLIT.split(cleaned):
+        if not clause.strip():
+            continue
+        cursor = 0
+        while match := _GROUP_START.search(clause, cursor):
+            dim_start = match.end()
+            next_start = _GROUP_START.search(clause, dim_start)
+            limit = min(len(clause), dim_start + 64)
+            if next_start is not None:
+                limit = min(limit, next_start.start())
+            chosen_verb = None
+            for verb in _GROUP_VERB.finditer(clause, dim_start, limit):
+                raw_dim = clause[dim_start : verb.start()]
+                if not raw_dim.strip():
+                    continue
+                if _DIM_JOIN_TAIL.search(raw_dim):
+                    continue
+                if _COMMA_TAIL.search(raw_dim) and _NEXT_DIM_VERB.match(clause[verb.end() : limit]):
+                    continue
+                chosen_verb = verb
+                break
+            if chosen_verb is None:
+                cursor = dim_start
+                continue
+            found = True
+            raw_dim = _COMMA_TAIL.sub("", clause[dim_start : chosen_verb.start()])
+            for part in _GROUP_DIM_SPLIT.split(raw_dim):
+                norm = re.sub(r"^按照?", "", part.strip()).casefold()
+                if norm:
+                    parts.append(norm)
+            cursor = chosen_verb.end()
+    return found, parts
+
+
 _POLITE_FILLER = re.compile(r"^(?:请问|你好|您好|麻烦问一下|麻烦问下|麻烦|请教一下|请教)$")
 
 
@@ -446,12 +505,10 @@ def assess(state, ctx, result, kind, question):
     disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
     metric_disputed = {ref for ref in disputed if ref.startswith("metric:")}
     # An explicit grouping must be accounted for before offering a metric alone.
-    group_by = re.search(r"按([^。？！?!\n]{1,64}?)(?:统计|汇总)", query)
-    group_parts = (
-        [p.strip().casefold() for p in _GROUP_DIM_SPLIT.split(group_by[1]) if p.strip()]
-        if group_by
-        else []
-    )
+    # Strip narrow rule/definition back-references (e.g. "按原口径") without touching
+    # dimension names such as "支付方式" or "标准舱位", split clauses on true boundaries,
+    # then validate every grouping clause in the query.
+    group_by, group_parts = _extract_group_dimensions(query)
     metrics = {ref for ref in matched if ref.startswith("metric:")}
     definitions = (
         list(_definitions(view, folded)) if "A" in zones and release.a_recall_enabled else []

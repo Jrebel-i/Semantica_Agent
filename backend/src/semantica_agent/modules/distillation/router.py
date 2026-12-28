@@ -161,6 +161,7 @@ def post_distillation_proposal(
         project_id=project_id,
         actor=actor,
         payload=payload,
+        client_request_id=request.headers.get("Idempotency-Key"),
         request_id=get_request_id(request),
     )
     return reply(request, detail, "proposal_created")

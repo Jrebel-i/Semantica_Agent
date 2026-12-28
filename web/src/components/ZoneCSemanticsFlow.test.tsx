@@ -27,6 +27,19 @@ afterEach(() => {
 function ok(data: unknown) {
   return Response.json({ code: 'OK', request_id: 'adp', message: 'success', data });
 }
+const proposalReceipt = (proposal_id: string) =>
+  ok({
+    proposal_id,
+    project_id: project.project_id,
+    source: 'manual',
+    status: 'pending_review',
+    title: '原生模型修订',
+    summary: '',
+    current_revision: 1,
+    files: [],
+    revisions: [{ revision: 1, summary_note: '' }],
+    decisions: [],
+  });
 const empty = () => ok({ items: { items: [], total: 0 }, folders: [] });
 
 function mockDownload(url: string) {
@@ -333,7 +346,7 @@ it.each([true, false])(
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       if (url.endsWith('/proposals')) {
         proposals.push(JSON.parse(String(init.body)));
-        return ok({ proposal_id: 'recovered' });
+        return proposalReceipt('recovered');
       }
       if (url.endsWith('/validate-batch')) {
         advanced = true;
@@ -519,7 +532,7 @@ it('groups full-repository hits, preserves a pending formula and previews promot
               },
       });
     posts.push(JSON.parse(String(init.body)));
-    if (url.endsWith('/proposals')) return ok({ proposal_id: 'margin-1' });
+    if (url.endsWith('/proposals')) return proposalReceipt('margin-1');
     return ok({
       valid: true,
       manifest_sha256: 'promotion',
@@ -632,7 +645,7 @@ it('previews a standalone topic without activating links or parsing YAML', async
         manifest_sha256: 'hash',
         files_summary: [{ file_path: path, normalized_yaml: text, diff_text: '+核对支付日期。' }],
       });
-    if (url.endsWith('/proposals')) return ok({ proposal_id: 'flow-proposal' });
+    if (url.endsWith('/proposals')) return proposalReceipt('flow-proposal');
     return empty();
   });
   const { container } = render(panel());
@@ -718,7 +731,7 @@ it('previews native YAML and form through the same batch API, then submits only 
         })),
       });
     }
-    if (url.endsWith('/proposals')) return ok({ proposal_id: 'adp-1', revision: 1 });
+    if (url.endsWith('/proposals')) return proposalReceipt('adp-1');
     return empty();
   });
   render(panel());
@@ -762,7 +775,7 @@ it('shows scoped GMV, segment and roles and saves unproved expansion for review'
   ];
   let pending = false;
   vi.stubGlobal('fetch', async (url: string) => {
-    if (url.endsWith('/proposals')) return ok({ proposal_id: 'pending-rate', revision: 1 });
+    if (url.endsWith('/proposals')) return proposalReceipt('pending-rate');
     if (!url.endsWith('/validate-batch')) return empty();
     return ok({
       ...preview,
@@ -971,7 +984,7 @@ it('caps the revision title without truncating the approved model display name',
     }
     if (url.endsWith('/proposals')) {
       submissions.push(JSON.parse(String(init.body)));
-      return ok({ proposal_id: 'revision-1' });
+      return proposalReceipt('revision-1');
     }
     return empty();
   });
@@ -1054,7 +1067,7 @@ it.each([
     }
     if (url.endsWith('/proposals')) {
       submissions.push(JSON.parse(String(init?.body)));
-      return ok({ proposal_id: 'move-1' });
+      return proposalReceipt('move-1');
     }
     return empty();
   });

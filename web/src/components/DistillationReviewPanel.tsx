@@ -54,6 +54,8 @@ import type { components } from '../api/schema.generated';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import {
   createDistillationProposal,
+  pendingProposalMessage,
+  proposalReceiptPending,
   decideDistillationItem,
   getDistillationItem,
   getEvolutionCase,
@@ -281,6 +283,13 @@ function ProposalReviewPanel({
   const [clarificationDraft, setClarificationDraft] = useState<Record<string, string>>({});
 
   const [createOpen, setCreateOpen] = useState<boolean>(false);
+  const createRequestId = useRef<string | null>(null);
+  function closeCreate() {
+    if (submitting) return;
+    createRequestId.current = null;
+    setCreateOpen(false);
+    setActionError(null);
+  }
   const [newSource, setNewSource] = useState<'manual' | 'b_zone_alignment' | 'unassigned'>(canAlign ? 'manual' : 'b_zone_alignment');
   const [pendingMetric, setPendingMetric] = useState({
     ref: '',
@@ -969,11 +978,12 @@ function ProposalReviewPanel({
   };
 
   const handleCreateProposal = async () => {
-    if (!canAlign && newSource !== 'b_zone_alignment') return;
+    if (submitting || (!canAlign && newSource !== 'b_zone_alignment')) return;
+    createRequestId.current ??= crypto.randomUUID();
     setSubmitting(true);
     setActionError(null);
     const fieldPairs =
-      newOldField.trim() && newNewField.trim()
+      newSource === 'b_zone_alignment' && newOldField.trim() && newNewField.trim()
         ? [
             {
               old_field: newOldField.trim(),
@@ -1007,12 +1017,22 @@ function ProposalReviewPanel({
                 yaml_content: newYaml,
               },
             ],
-            field_pairs: fieldPairs,
+            ...(newSource === 'b_zone_alignment' && { field_pairs: fieldPairs }),
             decision_rationale: '',
           },
-      signal
+      signal,
+      createRequestId.current
     );
+    if (signal.aborted) return;
+    if (proposalReceiptPending(res, project.project_id)) {
+      setSubmitting(false);
+      setActionError(toErrorState({ ...res, code: 'PROPOSAL_PENDING', message: pendingProposalMessage }));
+      return;
+    }
     if (!acceptRevision(signal, res, 'create')) return;
+    createRequestId.current = null;
+    setNewOldField('');
+    setNewNewField('');
     setCurrentRow(undefined);
     setCreateOpen(false);
     setNewTitle('');
@@ -2326,10 +2346,13 @@ function ProposalReviewPanel({
         open={createOpen}
         title="新建手工或 B 区对齐审校提案"
         description="提交后会进行整树 3 层语义校验并冻结基准与 manifest_sha256，不会直接写入 Zone C。"
-        onClose={() => setCreateOpen(false)}
+        onClose={closeCreate}
         testId="modal-create-distill-proposal"
       >
-        <div className="space-y-3 text-[12px]">
+        <fieldset disabled={submitting} className="min-w-0 space-y-3 text-[12px]" onChangeCapture={() => {
+          createRequestId.current = null;
+          setActionError(null);
+        }}>
           {actionError && <RequestStateView state={actionError} />}
           <div className="grid gap-2 sm:grid-cols-2">
             <label>
@@ -2337,7 +2360,11 @@ function ProposalReviewPanel({
               <select
                 data-testid="create-proposal-source"
                 value={newSource}
-                onChange={(e) => setNewSource(e.target.value as typeof newSource)}
+                onChange={(e) => {
+                  setNewSource(e.target.value as typeof newSource);
+                  setNewOldField('');
+                  setNewNewField('');
+                }}
                 className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
               >
                 {canAlign && project.type === 'warehouse' && <option value="unassigned">待归属本体</option>}
@@ -2431,7 +2458,7 @@ function ProposalReviewPanel({
             </>
           )}
           <div className="flex justify-end gap-2 pt-2">
-            <Button onClick={() => setCreateOpen(false)}>
+            <Button onClick={closeCreate}>
               取消
             </Button>
             <Button
@@ -2443,7 +2470,7 @@ function ProposalReviewPanel({
               提交提案
             </Button>
           </div>
-        </div>
+        </fieldset>
       </AccessibleModal>
     </section>
   );
