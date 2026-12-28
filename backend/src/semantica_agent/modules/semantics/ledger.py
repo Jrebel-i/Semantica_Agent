@@ -1,6 +1,7 @@
 """Read fixed Zone C and B1 versions together and prepare review-only edits."""
 
 import json
+from collections import defaultdict
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -9,26 +10,46 @@ from typing import Any
 from sqlalchemy import Engine, func, select, tuple_
 from sqlalchemy.orm import Session
 
+from semantica_agent.core.envelope import page_count
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import read_snapshot
 from semantica_agent.modules.builds.impacts import commit_blocks, impact_snapshot
-from semantica_agent.modules.distillation.models import DistillationRevision
+from semantica_agent.modules.distillation.models import DistillationDecision, DistillationRevision
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.grain import load_grain_declarations, resolve_grain_proof
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.publication import latest_success
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 from .baselines import current_files as _current_files
 from .baselines import load_documents, parse_file
 from .dependencies import impact_refs, link_dependencies
-from .join_proofs import approved_proof, report_for, scope
+from .join_proofs import approved_proof, prefetch_join_approvals, report_for, scope
 from .mapping_types import MappingAsset, MappingChange, MappingLedger, MappingPreview, build_assets
 from .models import ZoneCCommit, ZoneCFile
 from .physical import check_physical
-from .usecases import _require_zone_c_project, _resolve_git_adapter
-from .validator import load_zone_c, validate_zone_c_document
+from .usecases import (
+    _engine_cache_key,
+    _require_zone_c_project,
+    _resolve_git_adapter,
+    _SnapshotCache,
+)
+from .validator import load_zone_c, render_canonical_yaml, validate_zone_c_document
+
+_LEDGER_TREE_CACHE: _SnapshotCache[tuple[object, ...], dict[str, str]] = _SnapshotCache(
+    maxsize=64, ttl_seconds=300.0
+)
+
+
+class PaginatedMappingLedger(MappingLedger):
+    """Paginated MappingLedger preserving full-ledger compatibility when unpaginated."""
+
+    page: int
+    page_size: int
+    total: int
+    total_pages: int
 
 
 def _not_found():
@@ -124,6 +145,7 @@ def analyze(
     batch_id: str | None,
     *,
     include_yaml: bool = True,
+    include_impact: bool | None = None,
     current_tree: bool = True,
     reviewing: set[str] | None = None,
     grain_proofs=None,
@@ -147,6 +169,34 @@ def analyze(
     if project.project_type == "warehouse":
         if batch_id:
             batch = session.get(DtbPullBatch, batch_id)
+            joins_with_digest = [
+                i
+                for i in items.values()
+                if i.kind == "join" and i.payload.get("quality_report_sha256")
+            ]
+            latest_join_batch = None
+            revoked_digests: set[str] = set()
+            approved_by_path: dict[
+                str, list[tuple[ZoneCCommit, DistillationRevision, DistillationDecision]]
+            ] = defaultdict(list)
+            if batch and joins_with_digest:
+                latest_join_batch = latest_success(session, project.project_id, summary=True)
+                digests = {i.payload["quality_report_sha256"] for i in joins_with_digest}
+                revoked_digests = set(
+                    session.scalars(
+                        select(DistillationDecision.evidence_sha256).where(
+                            DistillationDecision.project_id == project.project_id,
+                            DistillationDecision.action == "revoke_join",
+                            DistillationDecision.evidence_sha256.in_(digests),
+                        )
+                    )
+                )
+                need_approval_paths = {
+                    i.file_path for i in joins_with_digest if not (reviewing and i.ref in reviewing)
+                }
+                approved_by_path = prefetch_join_approvals(
+                    session, project.project_id, batch_id, need_approval_paths
+                )
 
             def verify_join(item):
                 item.join_scope = scope(batch, item, items)
@@ -155,11 +205,19 @@ def analyze(
                     if not digest:
                         side = "两侧" if item.payload["cardinality"] == "OneToOne" else "右侧"
                         raise ValueError(f"B1 缺少{side}关联键唯一性证明，待核验")
-                    report = report_for(session, item.join_scope, digest)
+                    report = report_for(
+                        session,
+                        item.join_scope,
+                        digest,
+                        latest_batch=latest_join_batch,
+                        revoked_digests=revoked_digests,
+                    )
                     if reviewing and item.ref in reviewing:
                         item.join_proof = dict(report, report_sha256=digest)
                     else:
-                        item.join_proof = approved_proof(session, item, report)
+                        item.join_proof = approved_proof(
+                            session, item, report, prefetched_rows=approved_by_path
+                        )
                     item.sql_eligible = True
                 except ValueError as exc:
                     item.status = "unverified"
@@ -210,7 +268,9 @@ def analyze(
                     continue
                 item.status = "unverified"
                 item.issues.append("暂无成功的 B1 快照")
-    link_dependencies(items, include_impact=include_yaml)
+    link_dependencies(
+        items, include_impact=include_yaml if include_impact is None else include_impact
+    )
     return items
 
 
@@ -269,8 +329,13 @@ def read_ledger(
     commit_sha: str | None,
     entity_ref: str | None,
     git_root: Path | None,
+    kind: str | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
+    include_yaml: bool = True,
 ) -> MappingLedger:
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    is_paginated = page is not None or page_size is not None
     with impact_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         if project.project_type != "warehouse":
@@ -291,7 +356,19 @@ def read_ledger(
             )
             if not known:
                 raise _not_found()
-            raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(known)
+            tree_key = (
+                _engine_cache_key(engine),
+                str(git_root or ""),
+                project.git_repo_url or "",
+                project_id,
+                known,
+            )
+            raw = _LEDGER_TREE_CACHE.get(tree_key)
+            if raw is None:
+                raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(
+                    known
+                )
+                _LEDGER_TREE_CACHE.set(tree_key, dict(raw))
             docs = {path: parse_file(project_id, path, text) for path, text in raw.items()}
         version = batch.batch_id if batch else None
         items = analyze(
@@ -299,6 +376,8 @@ def read_ledger(
             project,
             docs,
             version,
+            include_yaml=include_yaml and not is_paginated,
+            include_impact=True,
             current_tree=target == head and batch == latest,
             actor_user_id=actor.user.user_id,
             grain_permission="knowledge:assets",
@@ -310,12 +389,11 @@ def read_ledger(
             items.pop(ref, None)
         for ref, asset in items.items():
             if hidden and asset.kind != "knowledge":
-                from .validator import render_canonical_yaml
-
                 clean_links(asset.payload, hidden)
                 asset.sources = [ref for ref in asset.sources if ref not in hidden]
                 asset.reverse_refs = [ref for ref in asset.reverse_refs if ref not in hidden]
-                asset.yaml_content = render_canonical_yaml(asset.payload)
+                if include_yaml and not is_paginated:
+                    asset.yaml_content = render_canonical_yaml(asset.payload)
             if ref in blocked:
                 asset.sql_eligible = False
                 asset.issues.extend(blocked[ref])
@@ -326,16 +404,47 @@ def read_ledger(
         ):
             raise _not_found()
         historical = target != head or batch != latest
-        if historical or project.status != "active" or not batch:
+        read_only = historical or project.status != "active" or not batch
+        if read_only:
             for item in items.values():
                 item.sql_eligible = False
+        impacts_out = impact_refs(items, entity_ref) if entity_ref else []
+        result_items = list(items.values())
+        if kind:
+            result_items = [item for item in result_items if item.kind == kind]
+        if is_paginated:
+            resolved_page = page or 1
+            resolved_size = page_size or 50
+            total = len(result_items)
+            start = (resolved_page - 1) * resolved_size
+            sliced = [] if start >= total else result_items[start : start + resolved_size]
+            if include_yaml:
+                for asset in sliced:
+                    if not asset.yaml_content:
+                        asset.yaml_content = (
+                            asset.payload["markdown"]
+                            if asset.kind == "knowledge"
+                            else render_canonical_yaml(asset.payload)
+                        )
+            return PaginatedMappingLedger(
+                project_id=project_id,
+                commit_sha=target,
+                batch_id=version,
+                read_only=read_only,
+                items=sliced,
+                impact_refs=impacts_out,
+                page=resolved_page,
+                page_size=resolved_size,
+                total=total,
+                total_pages=page_count(total, resolved_size),
+            )
         return MappingLedger(
             project_id=project_id,
             commit_sha=target,
             batch_id=version,
-            read_only=historical or project.status != "active" or not batch,
-            items=list(items.values()),
-            impact_refs=impact_refs(items, entity_ref) if entity_ref else [],
+            read_only=read_only,
+            items=result_items,
+            impact_refs=impacts_out,
         )
 
 

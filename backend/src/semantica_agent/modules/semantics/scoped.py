@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
 
 import sqlglot
@@ -15,7 +16,8 @@ DIALECTS = ("doris", "presto")
 _ROOTS = (exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count)
 
 
-def parse(text, dialect, path):
+@lru_cache(maxsize=1024)
+def _parse_cached(text: str, dialect: str) -> tuple[exp.Expression | None, str | None]:
     try:
         nodes = sqlglot.parse(text, read=dialect)
         if (
@@ -27,10 +29,20 @@ def parse(text, dialect, path):
                 try:
                     check_function_token(node, text, dialect, logical=True)
                 except ValueError as exc:
-                    raise Invalid(path, f"{dialect} · {exc}") from exc
-            return nodes[0]
+                    return None, f"{dialect} · {exc}"
+            return nodes[0], None
     except (sqlglot.errors.SqlglotError, RecursionError):
         pass
+    return None, f"{dialect} 表达式无法核验"
+
+
+def parse(text, dialect, path):
+    if isinstance(text, str) and isinstance(dialect, str):
+        cached, err = _parse_cached(text, dialect)
+        if err is not None:
+            raise Invalid(path, err)
+        if cached is not None:
+            return cached.copy()
     raise Invalid(path, f"{dialect} 表达式无法核验")
 
 

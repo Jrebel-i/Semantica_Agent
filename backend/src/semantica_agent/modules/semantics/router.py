@@ -28,6 +28,9 @@ from semantica_agent.modules.semantics.usecases import (
     ZoneCDraftSummary,
     ZoneCEntitiesData,
     ZoneCFilesData,
+    _engine_cache_key,
+    _manifest_digest,
+    _SnapshotCache,
     commit_approved_revision,
     create_zone_c_draft,
     get_zone_c_entities,
@@ -41,10 +44,14 @@ from semantica_agent.modules.semantics.usecases import (
 
 from . import ossie
 from .catalog import ScenarioCatalog, browse
+from .ledger import PaginatedMappingLedger
 from .mapping_types import MappingChange, MappingLedger, MappingPreview
 from .scenario_drafts import ScenarioEditorData, editor_data
 
 router = APIRouter(prefix="/api/v1/knowledge/{project_id}", tags=["zone-c-semantics"])
+_PUBLISHED_CATALOG_CACHE: _SnapshotCache[
+    tuple[object, ...], tuple[list["PublishedAsset"], list["PublishedEvidence"]]
+] = _SnapshotCache(maxsize=128, ttl_seconds=300.0)
 
 
 @router.get("/zone-c/files")
@@ -123,18 +130,44 @@ def published_catalog(
         for key in ("build_contract_version", "evidence_sha256", "evidence_manifest")
     ):
         raise AppError.conflict("EVIDENCE_MANIFEST_MISSING", "此发布缺少已审证据清单，请重新构建")
-    items = [
-        PublishedAsset(
-            entity_ref=node["id"],
-            file_path=node["file_path"],
-            display_name=node["name"],
-            definition=node["payload"],
+    cache_key = (
+        _engine_cache_key(state.engine),
+        project_id,
+        view.release_id,
+        view.manifest["c_commit"],
+        _manifest_digest(view.manifest),
+    )
+    cached_catalog = _PUBLISHED_CATALOG_CACHE.get(cache_key)
+    if cached_catalog is not None:
+        cached_items, cached_manifest = cached_catalog
+        items = [item.model_copy(deep=True) for item in cached_items]
+        evidence_manifest = [ev.model_copy(deep=True) for ev in cached_manifest]
+    else:
+        items = [
+            PublishedAsset(
+                entity_ref=node["id"],
+                file_path=node["file_path"],
+                display_name=node["name"],
+                definition=node["payload"],
+            )
+            for node in view.manifest["graph"]
+            if node["zone"] == "C"
+            and node["kind"]
+            in {"concept", "metric", "binding", "scenario", "pending_metric", "knowledge"}
+        ]
+        visible = {n["id"] for n in view.manifest["graph"] if n["zone"] == "C"}
+        evidence_manifest = [
+            PublishedEvidence.model_validate(r)
+            for r in view.manifest["evidence_manifest"]
+            if r["entity_ref"] in visible
+        ]
+        _PUBLISHED_CATALOG_CACHE.set(
+            cache_key,
+            (
+                [item.model_copy(deep=True) for item in items],
+                [ev.model_copy(deep=True) for ev in evidence_manifest],
+            ),
         )
-        for node in view.manifest["graph"]
-        if node["zone"] == "C"
-        and node["kind"]
-        in {"concept", "metric", "binding", "scenario", "pending_metric", "knowledge"}
-    ]
     from semantica_agent.db.engine import create_session_factory
     from semantica_agent.modules.distillation.approved_evidence import evidence_base
     from semantica_agent.modules.iam.authz import get_project_effective_permissions
@@ -146,18 +179,13 @@ def published_catalog(
     ):
         with create_session_factory(state.engine)() as db:
             token = evidence_base(db, project_id, view.release_id, view.manifest["c_commit"])
-    visible = {n["id"] for n in view.manifest["graph"] if n["zone"] == "C"}
     return reply(
         request,
         PublishedCatalog(
             build_contract_version=view.manifest["build_contract_version"],
             evidence_sha256=view.manifest["evidence_sha256"],
             evidence_base_sha256=token,
-            evidence_manifest=[
-                PublishedEvidence.model_validate(r)
-                for r in view.manifest["evidence_manifest"]
-                if r["entity_ref"] in visible
-            ],
+            evidence_manifest=evidence_manifest,
             release_id=view.release_id,
             commit_sha=view.manifest["c_commit"],
             items=items,
@@ -173,6 +201,7 @@ def get_knowledge_zone_c_entities(
     origin: Annotated[str | None, Query(max_length=32)] = None,
     binding_status: Annotated[str | None, Query(max_length=32)] = None,
     search: Annotated[str | None, Query(max_length=120)] = None,
+    file_path: Annotated[str | None, Query(max_length=256)] = None,
     entity_ref: Annotated[str | None, Query(max_length=192)] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
@@ -187,6 +216,7 @@ def get_knowledge_zone_c_entities(
         origin=origin,
         binding_status=binding_status,
         search=search,
+        file_path=file_path,
         entity_ref=entity_ref,
         page=page,
         page_size=page_size,
@@ -270,6 +300,8 @@ def get_knowledge_zone_c_commits(
     request: Request,
     project_id: str,
     proposal_id: Annotated[str | None, Query(max_length=64)] = None,
+    page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ApiEnvelope[ZoneCCommitRunsData]:
     """List Zone C atomic commit runs and current Git HEAD for a project."""
     actor = require_actor(request)
@@ -278,6 +310,8 @@ def get_knowledge_zone_c_commits(
         project_id,
         actor=actor,
         proposal_id=proposal_id,
+        page=page,
+        page_size=page_size,
     )
     return reply(request, data)
 
@@ -327,7 +361,11 @@ def read_mapping_ledger(
     batch_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     commit_sha: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     entity_ref: Annotated[str | None, Query(min_length=1, max_length=320)] = None,
-) -> ApiEnvelope[MappingLedger]:
+    kind: Annotated[str | None, Query(min_length=1, max_length=32)] = None,
+    page: Annotated[int | None, Query(ge=1, le=2_147_483_647)] = None,
+    page_size: Annotated[int | None, Query(ge=1, le=200)] = None,
+    include_yaml: bool = True,
+) -> ApiEnvelope[PaginatedMappingLedger | MappingLedger]:
     """Read the complete mapping graph for a project-scoped pair of versions."""
     from .ledger import read_ledger
 
@@ -339,6 +377,10 @@ def read_mapping_ledger(
         commit_sha=commit_sha,
         entity_ref=entity_ref,
         git_root=request.app.state.settings.resolved_zone_c_git_root,
+        kind=kind,
+        page=page,
+        page_size=page_size,
+        include_yaml=include_yaml,
     )
     return reply(request, data)
 
