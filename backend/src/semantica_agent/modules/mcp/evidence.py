@@ -116,7 +116,12 @@ def search(state, actor, context, args):
     hits = []
     from semantica_agent.modules.query.targets import physical_scope
 
-    physical = physical_scope(query) if actor.project_type == "warehouse" else None
+    allow_filters = not (getattr(context, "sa_id", None) or getattr(actor, "sa_id", None))
+    physical = (
+        physical_scope(query, allow_filters=allow_filters)
+        if actor.project_type == "warehouse"
+        else None
+    )
     if physical:
         zones = [z for z in zones if z == "B"]
     if zones:

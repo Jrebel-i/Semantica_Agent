@@ -2,6 +2,7 @@
 
 import secrets
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from native_adp_helpers import data
@@ -9,13 +10,16 @@ from native_query_helpers import chat_path
 from native_search_helpers import SALES
 from sqlalchemy import select
 from test_chat_runs import BODY, events
-from test_native_scoped_metrics import SELECT, roles
+from test_native_scoped_metrics import GMV, SELECT, roles
 from test_query_business_target import NOTICE, plan, publish
 from test_query_sample import KEY
 from test_zone_b_publication import warehouse as warehouse
 
+from semantica_agent.modules.chat import choices
 from semantica_agent.modules.chat.models import ChatRun
 from semantica_agent.modules.jobs.usecases import run_claimed_job
+from semantica_agent.modules.mcp import clarifications, evidence
+from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.query import worker
 from semantica_agent.modules.query.execution import Execution
 from semantica_agent.modules.query.plans import QueryPlan
@@ -196,3 +200,74 @@ def test_changed_filter_invalidates_same_turn_confirmation(warehouse, physical_c
     with factory() as db:
         assert db.scalar(select(Execution)) is None
     assert calls == []
+
+
+def test_external_mcp_search_knowledge_keeps_legacy_physical_scope(warehouse, monkeypatch):
+    client, gateway, factory, _ = warehouse
+    gateway.tables_rows[0]["partition_column_list"] = ["day_num"]
+    publish(warehouse, roles())
+    seen = []
+    real_search = evidence.ranking.search
+
+    def spy_search(*args, **kwargs):
+        request = args[4]
+        seen.append((request.query, list(request.zones)))
+        return real_search(*args, **kwargs)
+
+    monkeypatch.setattr(evidence.ranking, "search", spy_search)
+    with factory() as db:
+        user_id = db.get(Project, "proj_dw").created_by
+    filter_query = f"{PREFIX} paid_cny；{FILTER}"
+    c_zone_query = f"{PREFIX} paid_cny；GMV"
+
+    # External MCP SA session: allow_filters=False keeps zones=["C"] and legacy remember/assess
+    # behavior (neither B-only override nor "无法核验所请求的物理表列" block).
+    mcp_ctx = SimpleNamespace(
+        project_id="proj_dw",
+        user_id=user_id,
+        sa_id="sa_ext_1",
+        release_id=None,
+        backend=None,
+        evidence={},
+        decision=None,
+        active_clarification=None,
+    )
+    mcp_actor = SimpleNamespace(project_type="warehouse", sa_id="sa_ext_1")
+    c_result, _ = evidence.search(
+        client.app.state, mcp_actor, mcp_ctx, dict(query=c_zone_query, zones=["C"])
+    )
+    assert seen == [(c_zone_query, ["C"])]
+    assert any(hit["entity_ref"] == GMV for hit in c_result["c_zone_hits"])
+    extra = clarifications.remember(client.app.state, mcp_ctx, c_result, "warehouse", c_zone_query)
+    assert "无法核验所请求的物理表列" not in extra
+    assert not mcp_ctx.decision["blocked"]
+    assert mcp_ctx.decision["selected_refs"] == [GMV]
+    assert mcp_ctx.decision["can_generate_sql"]
+
+    # Also confirm filter_query on SA with zones=["C"] does not hit the physical-scope block.
+    mcp_ctx.decision = None
+    f_result, _ = evidence.search(
+        client.app.state, mcp_actor, mcp_ctx, dict(query=filter_query, zones=["C"])
+    )
+    assert seen[-1] == (filter_query, ["C"])
+    extra_filter = clarifications.remember(
+        client.app.state, mcp_ctx, f_result, "warehouse", filter_query
+    )
+    assert extra_filter != "无法核验所请求的物理表列。"
+
+    # Web chat search (no sa_id): allow_filters=True resolves physical scope in search & assess.
+    web_ctx = SimpleNamespace(
+        project_id="proj_dw",
+        user_id=user_id,
+        release_id=None,
+        backend=None,
+        evidence={},
+    )
+    web_actor = SimpleNamespace(project_type="warehouse")
+    result, _ = evidence.search(
+        client.app.state, web_actor, web_ctx, dict(query=filter_query, zones=["B", "C"])
+    )
+    assert seen[-1] == (SALES, ["B"])
+    assert [t["table_fqn"] for t in result["b_zone_tables"]] == [SALES]
+    web_decision = choices.assess(client.app.state, web_ctx, result, "warehouse", filter_query)
+    assert web_decision.can_generate_sql and web_decision.reason is None

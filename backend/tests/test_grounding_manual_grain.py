@@ -12,6 +12,7 @@ from test_query_business_target import plan
 from test_query_business_target import queries as queries
 from test_zone_b_publication import warehouse as warehouse
 
+from semantica_agent.modules.chat.choices import assess
 from semantica_agent.modules.chat.grounding import sql_context
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.projects.models import Project
@@ -373,3 +374,55 @@ def test_invalid_proof_and_native_grain_conflict(published):
     original["grain_proofs"][TABLE]["columns"] = ["client_os"]
     assert evidence.effective_grain(original, node) == ["order_no"]
     assert sql_context(original, [GMV], QUESTION)
+
+
+def test_choices_grounding_and_s09_end_to_end_on_manual_grain_table(warehouse, published):
+    _, uid, *_ = published
+    client = warehouse[0]
+    actor = SimpleNamespace(project_type="warehouse")
+    for question in ("按客户端系统统计 GMV", "按 client_os 统计 GMV"):
+        ctx = SimpleNamespace(
+            project_id=PID, user_id=uid, release_id=None, backend=None, evidence={}
+        )
+        result, _ = evidence.search(client.app.state, actor, ctx, dict(query=question))
+        # Simulate a pre-populated empty-grain B-zone hit so choices._include_physical must
+        # backfill it through the shared effective_grain() validator.
+        result["b_zone_tables"] = [dict(table_fqn=TABLE, grain="")]
+        decision = assess(client.app.state, ctx, result, "warehouse", question)
+        assert decision.can_generate_sql, (question, decision)
+        assert set(decision.selected_refs) == {GMV, OS_BINDING}, (question, decision)
+        assert result["b_zone_tables"] == [dict(table_fqn=TABLE, grain="order_no")]
+        view = ctx._choice_search[0].manifest
+        context = sql_context(view, decision.selected_refs, question)
+        assert context and context["datasets"][DATASET]["fields"] == {
+            "order_code": "order_no",
+            "os_type": "client_os",
+            "pay_amount": "paid_cny",
+        }
+        checked, _ = validate(
+            view,
+            f"SELECT client_os, SUM(paid_cny) AS gmv FROM {TABLE} GROUP BY client_os",
+            "Doris",
+            set(decision.selected_refs),
+        )
+        assert checked["valid"], checked
+
+    # Invalid grain proofs must NOT be backfilled by choices._include_physical().
+    for bad_proof in ({"columns": ["order_no", "order_no"]}, {"table_fqn": "hive.other.wrong"}):
+        ctx = SimpleNamespace(
+            project_id=PID, user_id=uid, release_id=None, backend=None, evidence={}
+        )
+        result, _ = evidence.search(
+            client.app.state, actor, ctx, dict(query="按客户端系统统计 GMV")
+        )
+        release_obj, zones, query_text = ctx._choice_search
+        bad_view = deepcopy(release_obj.manifest)
+        bad_view["grain_proofs"][TABLE].update(bad_proof)
+        ctx._choice_search = (
+            SimpleNamespace(**{**release_obj.__dict__, "manifest": bad_view}),
+            zones,
+            query_text,
+        )
+        result["b_zone_tables"] = [dict(table_fqn=TABLE, grain="")]
+        assess(client.app.state, ctx, result, "warehouse", "按客户端系统统计 GMV")
+        assert result["b_zone_tables"] == [dict(table_fqn=TABLE, grain="")], bad_proof

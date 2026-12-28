@@ -384,7 +384,9 @@ def assess(state, ctx, result, kind, question):
     view = release.manifest
     if query != question.strip() or view["policy"]["project_type"] != kind:
         raise evidence.unavailable()
-    if kind == "warehouse" and (scope := physical_scope(query)):
+    if kind == "warehouse" and (
+        scope := physical_scope(query, allow_filters=not getattr(ctx, "sa_id", None))
+    ):
         # Only ChatRun.content can authorize a physical scope in S09.
         if "B" in zones and any(t["table_fqn"] == scope["table"] for t in result["b_zone_tables"]):
             return Decision()
@@ -602,18 +604,7 @@ def _include_physical(ctx, result, view, mapping, selected, zones):
                 continue
             node = nodes["table:" + table]
             b = node["payload"]
-            grain = b.get("grain_candidates") or []
-            proof = view.get("grain_proofs", {}).get(table)
-            if (
-                not grain
-                and proof
-                and proof.get("source") == "verified_declaration"
-                and proof.get("columns")
-                and node.get("schema_core_hash")
-                and proof.get("schema_core_hash") == node["schema_core_hash"]
-            ):
-                grain = proof["columns"]
-            grain_text = "、".join(grain)
+            grain_text = "、".join(evidence.effective_grain(view, node))
             existing = next(
                 (t for t in result["b_zone_tables"] if t["table_fqn"] == table),
                 None,
