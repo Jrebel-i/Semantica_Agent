@@ -14,6 +14,7 @@ import {ShareMessage} from './ChatShares';
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { TextFeed } from './useChatRuns';
 import { isPaused, type Turn } from '../lib/chatRun';
+import { ChatMarkdownView } from './ChatMarkdownView';
 import { AccessibleModal } from './AccessibleModal';
 
 const failures = new Map([
@@ -38,7 +39,7 @@ function StreamingText({feed}:{feed:TextFeed}) {
     render(feed.latest.answer);
     return ()=>{delete feed.render};
   },[feed]);
-  return answer;
+  return <ChatMarkdownView content={answer} />;
 }
 
 const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archived,showEvidence,round,rows,refresh}:
@@ -65,7 +66,7 @@ const ChatTurn=memo(function ChatTurn({turn,live,warehouse,readOnly,bound,archiv
         </div>)}
       </div>
     </details>
-    <p className="whitespace-pre-wrap text-base leading-7">{live?<StreamingText feed={live}/>:turn.answer}</p>
+    {live ? <StreamingText feed={live} /> : <ChatMarkdownView content={turn.answer} />}
     {turn.gapId && <Notice>已登记知识缺口 {turn.gapId}</Notice>}
     {turn.gapReason && <Notice tone="danger">{turn.gapReason}</Notice>}
     {warehouse && turn.status==='completed' && turn.sql && !turn.is_evaluation && !turn.gapId && !turn.awaitingClarification &&
