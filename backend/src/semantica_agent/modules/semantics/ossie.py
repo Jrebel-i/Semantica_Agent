@@ -1,6 +1,7 @@
 """Filter a sealed native Ossie tree without reconstructing documents from graph nodes."""
 
 from collections import defaultdict
+from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
 from typing import Literal
@@ -18,8 +19,20 @@ from semantica_agent.modules.projects.models import Project
 from . import native
 from .dependencies import downstream, index_dependencies
 from .mapping_types import build_assets
-from .usecases import _resolve_git_adapter
+from .usecases import (
+    _engine_cache_key,
+    _manifest_digest,
+    _resolve_git_adapter,
+    _SnapshotCache,
+)
 from .validator import StrictYamlError, load_zone_c
+
+_OSSIE_TREE_CACHE: _SnapshotCache[tuple[object, ...], dict[str, dict]] = _SnapshotCache(
+    maxsize=64, ttl_seconds=300.0
+)
+_OSSIE_EXPORT_CACHE: _SnapshotCache[tuple[object, ...], tuple["OssieReport", bytes]] = (
+    _SnapshotCache(maxsize=64, ttl_seconds=300.0)
+)
 
 Scope = Literal["bundle", "ontology", "semantic", "mapping"]
 SCOPES = {
@@ -73,16 +86,30 @@ def _invalid():
     return AppError.conflict("OSSIE_MODEL_INVALID", "发布文件、引用或 Ossie 校验不通过")
 
 
-def _published_tree(engine, settings, view):
+def _published_tree(engine, settings, view, *, project=None):
     manifest = view.manifest
-    with database_session(engine) as session:
-        repo = _resolve_git_adapter(
-            engine,
-            session.get(Project, view.project_id),
-            zone_c_git_root=settings.resolved_zone_c_git_root,
-        )
+    commit = manifest["c_commit"]
+    if project is None:
+        with database_session(engine) as session:
+            project = session.get(Project, view.project_id)
+    git_url = (project.git_repo_url if project else "") or ""
+    repo = _resolve_git_adapter(
+        engine,
+        project,
+        zone_c_git_root=settings.resolved_zone_c_git_root,
+    )
+    tree_key = (
+        _engine_cache_key(engine),
+        str(settings.resolved_zone_c_git_root or ""),
+        git_url,
+        view.project_id,
+        commit,
+        _manifest_digest(manifest.get("c_file_sha256", {})),
+    )
+    cached_docs = _OSSIE_TREE_CACHE.get(tree_key)
+    if cached_docs is not None:
+        return deepcopy(cached_docs)
     try:
-        commit = manifest["c_commit"]
         raw = {} if commit == "empty_tree" else repo.read_tree(commit)
         if {p: sha256(text.encode()).hexdigest() for p, text in raw.items()} != manifest.get(
             "c_file_sha256", {}
@@ -93,6 +120,7 @@ def _published_tree(engine, settings, view):
         raise AppError.unavailable("RELEASE_UNAVAILABLE", "无法核验固定发布文件") from exc
     if next(native.validate_tree(docs, "warehouse"), None):
         raise _invalid()
+    _OSSIE_TREE_CACHE.set(tree_key, deepcopy(docs))
     return docs
 
 
@@ -313,8 +341,25 @@ def export(engine, settings, view: ReleaseView, scope: Scope):
             raise RuntimeError("incompatible validator")
     except (RuntimeError, OSError, ValueError) as exc:
         raise AppError.unavailable("OSSIE_VALIDATOR_UNAVAILABLE", "目标校验器不可用") from exc
-    docs = _published_tree(engine, settings, view)
     manifest = view.manifest
+    with database_session(engine) as session:
+        project = session.get(Project, view.project_id)
+    git_url = (project.git_repo_url if project else "") or ""
+    export_key = (
+        _engine_cache_key(engine),
+        str(settings.resolved_zone_c_git_root or ""),
+        git_url,
+        view.project_id,
+        view.release_id,
+        manifest["c_commit"],
+        _manifest_digest(manifest),
+        scope,
+    )
+    cached_export = _OSSIE_EXPORT_CACHE.get(export_key)
+    if cached_export is not None:
+        cached_report, cached_zip = cached_export
+        return cached_report.model_copy(deep=True), cached_zip
+    docs = _published_tree(engine, settings, view, project=project)
     items = build_assets(docs, include_yaml=False)
     losses = _losses(items, manifest)
     selected = _select(docs, items, losses, scope)
@@ -362,4 +407,6 @@ def export(engine, settings, view: ReleaseView, scope: Scope):
     with ZipFile(buffer, "w") as archive:
         for path, content in contents.items():
             archive.writestr(ZipInfo(path), content, compress_type=ZIP_DEFLATED)
-    return report, buffer.getvalue()
+    payload = buffer.getvalue()
+    _OSSIE_EXPORT_CACHE.set(export_key, (report.model_copy(deep=True), payload))
+    return report, payload

@@ -5,16 +5,18 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from time import monotonic
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, case, delete, select, update
+from sqlalchemy import Engine, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.envelope import PaginatedData, page_count, project_row, strip_text
@@ -393,6 +395,57 @@ class ZoneCCommitRunsData(BaseModel):
     project_id: str
     current_head: str | None = None
     items: list[ZoneCCommitRunDetail]
+    page: int = 1
+    page_size: int = 50
+    total: int = 0
+    total_pages: int = 0
+
+
+class _SnapshotCache[K, V]:
+    """Thread-safe bounded LRU+TTL cache keyed strictly by immutable snapshot identity."""
+
+    def __init__(self, *, maxsize: int = 128, ttl_seconds: float = 300.0) -> None:
+        self._maxsize = maxsize
+        self._ttl_seconds = ttl_seconds
+        self._lock = Lock()
+        self._entries: OrderedDict[K, tuple[float, V]] = OrderedDict()
+
+    def get(self, key: K) -> V | None:
+        now = monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if now >= expires_at:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return value
+
+    def set(self, key: K, value: V) -> None:
+        expires_at = monotonic() + self._ttl_seconds
+        with self._lock:
+            self._entries[key] = (expires_at, value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def _engine_cache_key(engine: Engine) -> tuple[str, int]:
+    """Bind cache entries to both database URL and Engine instance identity."""
+    return (str(engine.url), id(engine))
+
+
+def _manifest_digest(manifest: dict[str, Any]) -> str:
+    """Compute a deterministic digest of an effective (possibly runtime-restricted) manifest."""
+    return hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
 
 
 class ZoneCBatchFileInput(BaseModel):
@@ -533,13 +586,7 @@ def _summary_page(rows, page, page_size, model, *, status=None):
         if status:
             fields["binding_status"] = status(row)
         items.append(project_row(model, row, **fields))
-    return PaginatedData(
-        items=items,
-        total=len(rows),
-        page=page,
-        page_size=page_size,
-        total_pages=max(1, page_count(len(rows), page_size)),
-    )
+    return PaginatedData.page_of(items, len(rows), page, page_size)
 
 
 def _draft_to_summary(row: ZoneCDraft) -> ZoneCDraftSummary:
@@ -766,6 +813,32 @@ def get_zone_c_files(
         )
 
 
+def _escape_like(term: str) -> str:
+    return term.replace("/", "//").replace("%", "/%").replace("_", "/_")
+
+
+def _is_payload_deprecated(payload_json: str) -> bool:
+    if '"deprecated"' not in payload_json:
+        return False
+    try:
+        return "deprecated" in json.loads(payload_json)
+    except (TypeError, ValueError):
+        return False
+
+
+def _has_non_ascii_cased(text: str) -> bool:
+    return any(ord(ch) > 127 and ch.lower() != ch.upper() for ch in text)
+
+
+def _matches_entity_search(row: Any, q_lower: str) -> bool:
+    return (
+        q_lower in row.entity_ref.lower()
+        or q_lower in row.display_name.lower()
+        or q_lower in row.description.lower()
+        or q_lower in row.file_path.lower()
+    )
+
+
 def get_zone_c_entities(
     engine: Engine,
     project_id: str,
@@ -775,6 +848,7 @@ def get_zone_c_entities(
     origin: str | None = None,
     binding_status: str | None = None,
     search: str | None = None,
+    file_path: str | None = None,
     entity_ref: str | None = None,
     page: int = 1,
     page_size: int = 10,
@@ -786,82 +860,233 @@ def get_zone_c_entities(
     from .dependencies import impact_refs
     from .ledger import analyze
 
+    entity_kind = (entity_kind or "").strip() or None
+    origin = (origin or "").strip() or None
+    binding_status = (binding_status or "").strip() or None
+    file_path = (file_path or "").strip() or None
+    raw_search = (search or "").strip()
+    q_lower = raw_search.lower()
+
     with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         entity = ZoneCEntity
-        detail = []
-        if entity_ref:
-            detail.append(
-                case((entity.entity_ref == entity_ref, entity.payload_json)).label("payload_json")
-            )
-        all_entities = _catalog_rows(
-            session, project_id, entity, ZoneCEntitySummary, entity.entity_ref, *detail
-        )
-        all_files = session.execute(
-            select(ZoneCFile.file_path, ZoneCFile.layer, ZoneCFile.yaml_content).filter_by(
-                project_id=project_id
-            )
-        )
-        file_by_path = {f.file_path: f for f in all_files}
-
-        batch = (
-            _resolve_target_succeeded_batch(session, project_id, None)
-            if project.project_type == "warehouse"
-            else None
-        )
-        batch_id = batch.batch_id if batch else None
-        graph = analyze(
-            session,
-            project,
-            {
-                p: parse_file(project_id, p, f.yaml_content)
-                for p, f in file_by_path.items()
-                if project.project_type == "warehouse" or f.layer in {"ontology", "knowledge"}
-            },
-            batch_id,
-            include_yaml=False,
-            actor_user_id=actor.user.user_id,
-            grain_permission="knowledge:assets",
-        )
-
-        mapping_summary = _mapping_summary(graph) if project.project_type == "warehouse" else None
-
-        def status(row) -> str:
-            asset = graph.get(row.entity_ref)
-            if asset and "deprecated" in asset.payload:
-                return "deprecated"
-            if project.project_type == "warehouse" and asset and asset.status != "valid":
-                return asset.status
-            return row.binding_status
-
-        if project.project_type == "knowledge_only":
-            all_entities = [e for e in all_entities if e.layer in {"ontology", "knowledge"}]
-        kinds = {"metric", "pending_metric"} if entity_kind == "metric" else {entity_kind}
-        q = (search or "").strip().lower()
-        filtered = [
-            e
-            for e in all_entities
-            if (not entity_kind or e.entity_kind in kinds)
-            and (not origin or e.origin == origin)
-            and (not binding_status or status(e) == binding_status)
-            and (
-                not q
-                or q in e.entity_ref.lower()
-                or q in e.display_name.lower()
-                or q in e.description.lower()
-                or q in e.file_path.lower()
-            )
+        is_warehouse = project.project_type == "warehouse"
+        summary_fields = [
+            getattr(entity, name)
+            for name in ZoneCEntitySummary.model_fields
+            if name != "updated_at_utc"
         ]
 
-        selected_detail: ZoneCEntityDetail | None = None
+        conditions = [entity.project_id == project_id]
+        if not is_warehouse:
+            conditions.append(entity.layer.in_(("ontology", "knowledge")))
+        if entity_kind:
+            if entity_kind == "metric":
+                conditions.append(entity.entity_kind.in_(("metric", "pending_metric")))
+            else:
+                conditions.append(entity.entity_kind == entity_kind)
+        if origin:
+            conditions.append(entity.origin == origin)
+        if file_path:
+            conditions.append(entity.file_path == file_path)
+
+        has_nul = "\x00" in raw_search
+        has_non_ascii_case = bool(raw_search and _has_non_ascii_cased(raw_search))
+        use_python_search = bool(
+            raw_search
+            and (
+                has_nul
+                or has_non_ascii_case
+                or "k" in q_lower
+                or "i" in q_lower
+                or "\u0307" in q_lower
+            )
+        )
+        if raw_search and not use_python_search:
+            search_pat = f"%{_escape_like(raw_search)}%"
+            conditions.append(
+                or_(
+                    *(
+                        col.ilike(search_pat, escape="/")
+                        for col in (
+                            entity.entity_ref,
+                            entity.display_name,
+                            entity.description,
+                            entity.file_path,
+                        )
+                    )
+                )
+            )
+
+        selected_row = None
         if entity_ref:
-            ent_by_ref = {e.entity_ref: e for e in all_entities}
-            ent = ent_by_ref.get(entity_ref)
-            if ent is None:
+            detail_conds = [entity.project_id == project_id, entity.entity_ref == entity_ref]
+            if not is_warehouse:
+                detail_conds.append(entity.layer.in_(("ontology", "knowledge")))
+            selected_row = session.execute(
+                select(*summary_fields, entity.updated_at, entity.payload_json).where(*detail_conds)
+            ).first()
+            if selected_row is None:
                 raise AppError.not_found(
                     "SEMANTIC_ENTITY_NOT_FOUND",
                     f"Entity '{entity_ref}' not found in project '{project_id}'",
                 )
+
+        offset = (page - 1) * page_size
+        candidate_rows = None
+        if binding_status is None and not use_python_search:
+            total = session.scalar(select(func.count()).select_from(entity).where(*conditions)) or 0
+            if total == 0 or offset >= total:
+                page_rows = []
+            else:
+                page_rows = session.execute(
+                    select(*summary_fields, entity.updated_at, entity.payload_json)
+                    .where(*conditions)
+                    .order_by(entity.entity_ref)
+                    .offset(offset)
+                    .limit(page_size)
+                ).all()
+        elif binding_status is None and use_python_search:
+            light_rows = session.execute(
+                select(*summary_fields).where(*conditions).order_by(entity.entity_ref)
+            ).all()
+            matched_rows = [r for r in light_rows if _matches_entity_search(r, q_lower)]
+            total = len(matched_rows)
+            if total == 0 or offset >= total:
+                page_rows = []
+            else:
+                page_refs = [r.entity_ref for r in matched_rows[offset : offset + page_size]]
+                page_rows = session.execute(
+                    select(*summary_fields, entity.updated_at, entity.payload_json)
+                    .where(entity.project_id == project_id, entity.entity_ref.in_(page_refs))
+                    .order_by(entity.entity_ref)
+                ).all()
+        else:
+            candidate_rows = session.execute(
+                select(*summary_fields, entity.updated_at, entity.payload_json)
+                .where(*conditions)
+                .order_by(entity.entity_ref)
+            ).all()
+            if use_python_search:
+                candidate_rows = [r for r in candidate_rows if _matches_entity_search(r, q_lower)]
+            total = len(candidate_rows)
+            page_rows = candidate_rows
+
+        need_full_graph = bool(
+            selected_row is not None
+            or (
+                is_warehouse
+                and (
+                    binding_status is not None
+                    or any(row.entity_kind not in {"rule", "knowledge"} for row in page_rows)
+                )
+            )
+        )
+
+        file_by_path: dict[str, Any] = {}
+        batch = None
+        batch_id: str | None = None
+        graph: dict[str, MappingAsset] = {}
+        mapping_summary: ZoneCMappingSummary | None = None
+
+        if need_full_graph:
+            file_stmt = select(
+                ZoneCFile.file_path, ZoneCFile.layer, ZoneCFile.yaml_content
+            ).filter_by(project_id=project_id)
+            if not is_warehouse:
+                file_stmt = file_stmt.where(ZoneCFile.layer == "ontology")
+            else:
+                file_stmt = file_stmt.where(ZoneCFile.layer != "knowledge")
+            file_by_path = {f.file_path: f for f in session.execute(file_stmt)}
+            if selected_row is not None and selected_row.layer == "knowledge":
+                sel_file = session.execute(
+                    select(ZoneCFile.file_path, ZoneCFile.layer, ZoneCFile.yaml_content).where(
+                        ZoneCFile.project_id == project_id,
+                        ZoneCFile.file_path == selected_row.file_path,
+                    )
+                ).first()
+                if sel_file is not None:
+                    file_by_path[sel_file.file_path] = sel_file
+
+            docs: dict[str, dict[str, Any]] = {
+                p: parse_file(project_id, p, f.yaml_content)
+                for p, f in file_by_path.items()
+                if is_warehouse or f.layer == "ontology"
+            }
+            topic_rows = session.execute(
+                select(
+                    ZoneCEntity.file_path, ZoneCEntity.entity_ref, ZoneCEntity.display_name
+                ).where(
+                    ZoneCEntity.project_id == project_id,
+                    ZoneCEntity.layer == "knowledge",
+                )
+            ).all()
+            for topic_row in topic_rows:
+                if topic_row.file_path not in docs:
+                    docs[topic_row.file_path] = {
+                        "ref": topic_row.entity_ref,
+                        "display_name": topic_row.display_name,
+                        "markdown": "",
+                    }
+            if is_warehouse:
+                batch = _resolve_target_succeeded_batch(session, project_id, None)
+                batch_id = batch.batch_id if batch else None
+            graph = analyze(
+                session,
+                project,
+                docs,
+                batch_id,
+                include_yaml=False,
+                actor_user_id=actor.user.user_id,
+                grain_permission="knowledge:assets",
+            )
+            if is_warehouse:
+                mapping_summary = _mapping_summary(graph)
+        elif is_warehouse:
+            sm_files = session.execute(
+                select(ZoneCFile.file_path, ZoneCFile.layer, ZoneCFile.yaml_content).where(
+                    ZoneCFile.project_id == project_id,
+                    ZoneCFile.layer.in_(("semantic", "mapping")),
+                )
+            )
+            sm_assets = build_assets(
+                {
+                    f.file_path: parse_file(project_id, f.file_path, f.yaml_content)
+                    for f in sm_files
+                },
+                include_yaml=False,
+            )
+            mapping_summary = _mapping_summary(sm_assets)
+
+        def status(row) -> str:
+            if graph:
+                asset = graph.get(row.entity_ref)
+                if asset and "deprecated" in asset.payload:
+                    return "deprecated"
+                if is_warehouse and asset and asset.status != "valid":
+                    return asset.status
+            elif _is_payload_deprecated(row.payload_json):
+                return "deprecated"
+            return row.binding_status
+
+        if binding_status is not None:
+            filtered = [r for r in (candidate_rows or []) if status(r) == binding_status]
+            total = len(filtered)
+            page_rows = [] if offset >= total else filtered[offset : offset + page_size]
+
+        summary_items = [
+            project_row(
+                ZoneCEntitySummary,
+                row,
+                updated_at_utc=_format_utc(row.updated_at),
+                binding_status=status(row),
+            )
+            for row in page_rows
+        ]
+
+        selected_detail: ZoneCEntityDetail | None = None
+        if selected_row is not None:
+            ent = selected_row
             payload = json.loads(ent.payload_json)
             src_file = file_by_path.get(ent.file_path)
             ent_yaml = (
@@ -872,6 +1097,20 @@ def get_zone_c_entities(
                 ent_bindings = [
                     b for b in mapping_summary.bindings if b.concept_ref == ent.entity_ref
                 ]
+
+            asset = graph.get(ent.entity_ref)
+            dep_refs = list(payload.get("depends_on_metrics", []))
+            rev_refs = list(asset.reverse_refs) if asset else []
+            needed_refs = {r for r in (*dep_refs, *rev_refs) if r in graph}
+            ent_by_ref: dict[str, Any] = {}
+            if needed_refs:
+                ref_rows = session.execute(
+                    select(*summary_fields, entity.updated_at, entity.payload_json).where(
+                        entity.project_id == project_id,
+                        entity.entity_ref.in_(needed_refs),
+                    )
+                ).all()
+                ent_by_ref = {r.entity_ref: r for r in ref_rows}
 
             def links(refs: list[str]) -> list[ZoneCDependencyLink]:
                 result = []
@@ -890,9 +1129,8 @@ def get_zone_c_entities(
                         )
                 return result
 
-            asset = graph.get(ent.entity_ref)
-            dep_links = links(payload.get("depends_on_metrics", []))
-            reverse_refs = links(asset.reverse_refs) if asset else []
+            dep_links = links(dep_refs)
+            reverse_refs = links(rev_refs)
             selected_detail = project_row(
                 ZoneCEntityDetail,
                 ent,
@@ -904,9 +1142,7 @@ def get_zone_c_entities(
                 sql_eligible=bool(
                     asset and asset.sql_eligible and batch and project.status == "active"
                 ),
-                physical_issues=asset.issues
-                if asset and project.project_type == "warehouse"
-                else [],
+                physical_issues=asset.issues if asset and is_warehouse else [],
                 structured_payload=payload,
                 yaml_content=ent_yaml,
                 source_file_yaml=src_file.yaml_content if src_file else ent_yaml,
@@ -919,7 +1155,7 @@ def get_zone_c_entities(
         return ZoneCEntitiesData(
             project_id=project_id,
             project_type=project.project_type,
-            items=_summary_page(filtered, page, page_size, ZoneCEntitySummary, status=status),
+            items=PaginatedData.page_of(summary_items, total, page, page_size),
             selected_entity=selected_detail,
             mapping_summary=mapping_summary,
         )
@@ -2161,21 +2397,37 @@ def list_zone_c_commits(
     *,
     actor: SessionData,
     proposal_id: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
 ) -> ZoneCCommitRunsData:
     """List Zone C commit runs and current Git HEAD for a project."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
     with read_snapshot(engine) as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
-        stmt = (
-            select(ZoneCCommitRun)
-            .where(ZoneCCommitRun.project_id == project_id)
-            .order_by(ZoneCCommitRun.created_at.desc(), ZoneCCommitRun.commit_run_id.desc())
+        conditions = [ZoneCCommitRun.project_id == project_id]
+        if proposal_id and proposal_id.strip():
+            conditions.append(ZoneCCommitRun.proposal_id == proposal_id.strip())
+        total = (
+            session.scalar(select(func.count()).select_from(ZoneCCommitRun).where(*conditions)) or 0
         )
-        if proposal_id:
-            stmt = stmt.where(ZoneCCommitRun.proposal_id == proposal_id.strip())
-        runs = list(session.scalars(stmt).all())
+        offset = (page - 1) * page_size
+        if total == 0 or offset >= total:
+            runs = []
+        else:
+            stmt = (
+                select(ZoneCCommitRun)
+                .where(*conditions)
+                .order_by(ZoneCCommitRun.created_at.desc(), ZoneCCommitRun.commit_run_id.desc())
+                .offset(offset)
+                .limit(page_size)
+            )
+            runs = list(session.scalars(stmt).all())
         return ZoneCCommitRunsData(
             project_id=project_id,
             current_head=project.git_head,
             items=[_commit_run_to_detail(r) for r in runs],
+            page=page,
+            page_size=page_size,
+            total=total,
+            total_pages=page_count(total, page_size),
         )

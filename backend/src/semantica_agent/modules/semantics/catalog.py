@@ -19,7 +19,16 @@ from .baselines import parse_file
 from .mapping_types import MappingAsset, build_assets
 from .models import ZoneCCommit
 from .native import KnowledgeRef
-from .usecases import _require_zone_c_project, _resolve_git_adapter
+from .usecases import (
+    _engine_cache_key,
+    _require_zone_c_project,
+    _resolve_git_adapter,
+    _SnapshotCache,
+)
+
+_SCENARIO_ASSETS_CACHE: _SnapshotCache[tuple[object, ...], dict[str, MappingAsset]] = (
+    _SnapshotCache(maxsize=128, ttl_seconds=300.0)
+)
 
 
 class ScenarioTarget(BaseModel):
@@ -159,7 +168,7 @@ def browse(
         project = _require_zone_c_project(session, project_id, require_writable=False)
         head = project.git_head or "empty_tree"
         sha = commit_sha or head
-        raw = {}
+        assets: dict[str, MappingAsset] = {}
         if sha != "empty_tree" or sha != head:
             known = session.scalar(
                 select(ZoneCCommit.commit_sha).where(
@@ -168,11 +177,28 @@ def browse(
             )
             if not known:
                 raise _missing()
-            raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(known)
-        assets = build_assets(
-            {path: parse_file(project_id, path, text) for path, text in raw.items()},
-            include_yaml=False,
-        )
+            cache_key = (
+                _engine_cache_key(engine),
+                str(git_root or ""),
+                project.git_repo_url or "",
+                project_id,
+                known,
+            )
+            cached_assets = _SCENARIO_ASSETS_CACHE.get(cache_key)
+            if cached_assets is not None:
+                assets = {ref: asset.model_copy(deep=True) for ref, asset in cached_assets.items()}
+            else:
+                raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(
+                    known
+                )
+                assets = build_assets(
+                    {path: parse_file(project_id, path, text) for path, text in raw.items()},
+                    include_yaml=False,
+                )
+                _SCENARIO_ASSETS_CACHE.set(
+                    cache_key,
+                    {ref: asset.model_copy(deep=True) for ref, asset in assets.items()},
+                )
         entries = [
             v.payload
             for v in assets.values()
