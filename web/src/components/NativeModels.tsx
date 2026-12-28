@@ -10,7 +10,7 @@ import { RevisionConflict } from './RevisionConflict';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
-import { createDistillationProposal } from '../lib/distillationApi';
+import { createDistillationProposal, pendingProposalMessage, proposalReceiptPending } from '../lib/distillationApi';
 import {
   fetchZoneCFiles,
   previewRevision,
@@ -287,6 +287,10 @@ export function NativeEditor({
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
+  const submission = useRef<{
+    id: string;
+    payload: Parameters<typeof createDistillationProposal>[1];
+  } | null>(null);
   const [extraPath, setExtraPath] = useState('');
   const [baseline, setBaseline] = useState(files);
   const filesChanged = files !== baseline && JSON.stringify(files) !== JSON.stringify(baseline);
@@ -306,6 +310,7 @@ export function NativeEditor({
   function moveTopic() {
     if (!detail || !detail.file_path.endsWith('.md') || isMovedTopic) return;
     const current = files[0];
+    submission.current = null;
     setIssues(undefined);
     setPreview(null);
     setMessage('');
@@ -336,6 +341,7 @@ export function NativeEditor({
       setMessage(res.message || '未找到目标文件');
       return;
     }
+    submission.current = null;
     setIssues(undefined);
     setPreview(null);
     setExtraPath('');
@@ -344,6 +350,7 @@ export function NativeEditor({
     setFiles([...files, { file_path: target, operation: 'update', yaml_content: content }]);
   }
   function addFile(item: BatchChange) {
+    submission.current = null;
     setIssues(undefined);
     setMessage('');
     setPreview(null);
@@ -353,6 +360,7 @@ export function NativeEditor({
   function removeFile(index:number) {
     const file=files[index];
     if (!window.confirm(`从本次草稿移除 ${file.file_path} 并放弃该文件的修改？`)) return;
+    submission.current = null;
     setIssues(undefined);
     setFiles(files.filter((_,i)=>i!==index));
     if (file.operation==='update') {
@@ -365,16 +373,21 @@ export function NativeEditor({
     setMessage('');
   }
   function update(i: number, patch: Partial<BatchChange>) {
+    const current = files[i];
+    const nextFile = { ...current, ...patch };
+    const changed = JSON.stringify(current) !== JSON.stringify(nextFile);
+    if (changed) {
+      submission.current = null;
+      setPreview(null);
+    }
     setIssues(undefined);
     setConflict(undefined);
-    setFiles(files.map((f, j) => (i === j ? { ...f, ...patch } : f)));
-    setPreview(null);
+    setFiles(files.map((f, j) => (i === j ? nextFile : f)));
     setMessage('');
   }
   function importYaml(index: number, file: File) {
     const { generation } = guard.next();
     setBusy(true);
-    setPreview(null);
     const reader = new FileReader();
     reader.onloadend = () => {
       if (!guard.isCurrent(generation)) return;
@@ -447,21 +460,33 @@ export function NativeEditor({
     if (!preview?.manifest_sha256 || busy || sent) return;
     const { generation, signal } = guard.next();
     setBusy(true);
-    const res = await createDistillationProposal(
-      projectId,
-      {
+    const pendingSubmission = submission.current ?? {
+      id: crypto.randomUUID(),
+      payload: {
         title: detail ? ('修订 ' + detail.display_name).slice(0, 256) : '导入 Ossie 原生模型',
-        source: 'manual',
+        source: 'manual' as const,
         summary: '',
         decision_rationale: '',
         files,
         preview_manifest_sha256: preview.manifest_sha256,
       },
+    };
+    submission.current = pendingSubmission;
+    const res = await createDistillationProposal(
+      projectId,
+      pendingSubmission.payload,
       signal,
+      pendingSubmission.id,
     );
     if (!guard.isCurrent(generation)) return;
+    if (proposalReceiptPending(res, projectId)) {
+      setBusy(false);
+      setMessage(pendingProposalMessage);
+      return;
+    }
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
     if (!res.ok || !res.data) {
+      submission.current = null;
       setPreview(null);
       if (res.httpStatus===409) {
         setConflict({...preview,files_summary:[]});
@@ -471,6 +496,7 @@ export function NativeEditor({
       return;
     }
     setBusy(false);
+    submission.current = null;
     setSent(true);
     setMessage('草稿已送审 · ' + res.data.proposal_id + ' · 尚未发布');
   }

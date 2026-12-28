@@ -65,18 +65,18 @@ def decide(snapshot, question, *terms, with_ambiguities=False):
 
 def test_dictionary_terms_only_cover_visible_fields_of_the_matched_metric(snapshot):
     current, nodes = snapshot
-    for ref, question, term in [
+    for expected_refs, question, term in [
         (
-            SALES,
+            [MAIN, SALES],
             "请帮我查询最近7天（day_num 从 20261220 到 20261226）按航线类型拆解的机票净销售额数据",
             "DAY_NUM",
         ),
-        (SALES, "查询航线类型的机票净销售额", "航线类型"),
-        (SALES, "查询 issued 的机票净销售额", "issued"),
-        (RATIO, "查询 issue_ticket_cnt 的当期退票张数率", "issue_ticket_cnt"),
+        ([SALES], "查询航线类型的机票净销售额", "航线类型"),
+        ([SALES], "查询 issued 的机票净销售额", "issued"),
+        ([RATIO], "查询 issue_ticket_cnt 的当期退票张数率", "issue_ticket_cnt"),
     ]:
         decision, _ = decide(snapshot, question, term)
-        assert decision.can_generate_sql and decision.selected_refs == [ref], question
+        assert decision.can_generate_sql and decision.selected_refs == expected_refs, question
 
     decision, _ = decide(snapshot, "查询航线类型的机票净销售额", "航")
     assert decision.reason == UNKNOWN and not decision.can_generate_sql

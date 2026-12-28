@@ -38,7 +38,7 @@ from semantica_agent.modules.iam.authz import (
     compute_effective_project_permissions,
     require_permission,
 )
-from semantica_agent.modules.iam.models import IamRole, IamUser
+from semantica_agent.modules.iam.models import AuthAuditLog, IamRole, IamUser
 from semantica_agent.modules.iam.usecases import (
     SessionData,
     _format_utc,
@@ -2506,6 +2506,33 @@ def _create_frozen_proposal_record(
     )
 
 
+def _proposal_idempotency_digest(payload: CreateProposalRequest) -> str:
+    """Compute a stable SHA-256 digest over client-supplied fields, ignoring random default IDs."""
+    raw = payload.model_dump(mode="json", exclude_unset=True)
+    for field_name, id_key in (
+        ("evidence_items", "evidence_id"),
+        ("pending_items", "item_id"),
+        ("conflicts", "conflict_id"),
+    ):
+        models = getattr(payload, field_name, None)
+        dumped = raw.get(field_name)
+        if isinstance(models, list) and isinstance(dumped, list):
+            for model_item, item_dict in zip(models, dumped, strict=False):
+                if isinstance(item_dict, dict) and id_key not in model_item.model_fields_set:
+                    item_dict.pop(id_key, None)
+    canonical = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+_VALID_PROPOSAL_RECEIPT_PERMS = frozenset(
+    {
+        "knowledge:assets",
+        "distill:manage",
+        "distill:manage,knowledge:assets",
+    }
+)
+
+
 def create_distillation_proposal(
     engine: Engine,
     *,
@@ -2513,43 +2540,158 @@ def create_distillation_proposal(
     actor: SessionData,
     payload: CreateProposalRequest,
     request_id: str,
+    client_request_id: str | None = None,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
     """Create a multi-file review proposal with frozen snapshots and evidence."""
+    receipt_id = None
+    digest = ""
+    if client_request_id is not None:
+        if not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", client_request_id):
+            raise AppError.invalid("INVALID_IDEMPOTENCY_KEY", "送审请求标识无效")
+        scope = json.dumps([project_id, actor.user.user_id, client_request_id])
+        receipt_id = "proposal_" + hashlib.sha256(scope.encode()).hexdigest()[:55]
+        digest = _proposal_idempotency_digest(payload)
     permission = "knowledge:assets" if payload.source == "manual" else "distill:manage"
-    grants = require_permission(actor, permission, project_id=project_id)
+    require_permission(actor, permission, project_id=project_id)
     clustering.sync_before_review(engine, project_id, actor)
     ts = _utc_now(now)
     with create_session_factory(engine).begin() as session:
+        if payload.unassigned_metric and engine.dialect.name == "sqlite":
+            session.execute(text("BEGIN IMMEDIATE"))
+        actor = lock_revision_actor(session, project_id, actor, permission)
+        grants = require_permission(actor, permission, project_id=project_id)
+        required_perms: set[str] = {permission}
         if payload.unassigned_metric:
             require_permission(actor, "distill:manage", project_id=project_id)
-            if engine.dialect.name == "sqlite":
-                session.execute(text("BEGIN IMMEDIATE"))
-        actor = lock_revision_actor(session, project_id, actor, permission)
-        clustering.ensure_current(session, project_id, actor)
+            required_perms.add("distill:manage")
+        if payload.topic_bindings or payload.evidence_release_id:
+            require_permission(actor, "distill:manage", project_id=project_id)
+            require_permission(actor, "knowledge:assets", project_id=project_id)
+            required_perms.update({"distill:manage", "knowledge:assets"})
         if payload.evidence_base_sha256 and not payload.evidence_release_id:
             raise approved_evidence.stale()
         project = _require_zone_c_project(session, project_id, require_writable=True)
-        if payload.evidence_release_id:
-            payload.files = approved_evidence.release_files(session, project, actor, payload)
-        if payload.unassigned_metric:
-            session.refresh(project, with_for_update=True)
-            return _unassigned(session, project, actor, payload, request_id, ts)
-        if not payload.files:
-            raise AppError.invalid("DISTILL_EMPTY_FILES", "请选择文件或待归属指标")
-        if payload.topic_bindings:
-            require_permission(actor, "distill:manage", project_id=project_id)
-            require_permission(actor, "knowledge:assets", project_id=project_id)
-        result = _register_draft(
-            session, project, actor, payload, request_id, ts, grain_permission=permission
-        )
-        if (
-            not {"admin:platform", "distill:manage"}.intersection(grants)
-            and "topic_evidence" in result.impact_summary
-        ):
+        # The project write lock covers both the receipt lookup and the proposal insert.
+        receipt = session.get(AuthAuditLog, receipt_id) if receipt_id else None
+        can_manage = bool({"admin:platform", "distill:manage"}.intersection(grants))
+        if receipt:
+            if receipt.reason_code != digest:
+                raise AppError.conflict("IDEMPOTENCY_KEY_REUSED", "送审请求标识已用于其他内容")
+            # Re-verify every permission that the original operation required (including
+            # dual-permission file-based re-attestation / approved-evidence reuse).
+            # Fail closed on any missing, empty-segment, unknown, or insufficient permission set.
+            if receipt.legacy_key not in _VALID_PROPOSAL_RECEIPT_PERMS:
+                raise AppError.forbidden(
+                    "IAM_PERMISSION_DENIED", "送审回执权限范围缺失，请重新提交"
+                )
+            stored_perms = set(receipt.legacy_key.split(","))
+            if not required_perms.issubset(stored_perms):
+                raise AppError.forbidden(
+                    "IAM_PERMISSION_DENIED", "送审回执权限范围不足，请重新提交"
+                )
+            for req_perm in sorted(stored_perms):
+                require_permission(actor, req_perm, project_id=project_id)
+            proposal = _require_proposal(session, project_id, receipt.target_id)
+            if can_manage:
+                result = _build_proposal_detail(
+                    session, proposal, viewer=actor, grain_permission=permission
+                )
+            else:
+                # Replaying with creation-only permission returns only the initial creation
+                # receipt (payload + revision 1) without disclosing later edits or reviews.
+                initial_rev = session.scalar(
+                    select(DistillationRevision).filter_by(
+                        proposal_id=proposal.proposal_id, revision=1
+                    )
+                )
+                if initial_rev is None:
+                    raise AppError.not_found(
+                        "DISTILL_REVISION_NOT_FOUND", "Proposal revision not found"
+                    )
+                result = _build_proposal_detail(
+                    session,
+                    proposal,
+                    initial_rev,
+                    viewer=actor,
+                    grain_permission=permission,
+                ).model_copy(
+                    update={
+                        "title": payload.title,
+                        "summary": payload.summary,
+                        "status": "pending_review",
+                        "current_revision": 1,
+                        "approved_revision": None,
+                        "approved_by_username": None,
+                        "approved_at": None,
+                        "rejected_revision": None,
+                        "rejected_by_username": None,
+                        "rejected_reason": None,
+                        "rejected_at": None,
+                        "commit_status": None,
+                        "committed_sha": None,
+                        "committed_revision": None,
+                        "committed_at": None,
+                        "commit_job_id": None,
+                        "build_job_id": None,
+                        "commit_error_code": None,
+                        "commit_error_message": None,
+                        "commit_conflict_details": None,
+                        "delivery_summary": None,
+                        "delivery": None,
+                        "updated_at": _format_utc(proposal.created_at),
+                        "revisions": _build_initial_revisions(initial_rev),
+                        "decisions": [],
+                    }
+                )
+        else:
+            clustering.ensure_current(session, project_id, actor)
+            if payload.evidence_release_id:
+                payload = payload.model_copy(
+                    update={
+                        "files": approved_evidence.release_files(session, project, actor, payload)
+                    }
+                )
+            if payload.unassigned_metric:
+                session.refresh(project, with_for_update=True)
+                result = _unassigned(session, project, actor, payload, request_id, ts)
+            elif payload.files:
+                result = _register_draft(
+                    session,
+                    project,
+                    actor,
+                    payload,
+                    request_id,
+                    ts,
+                    grain_permission=permission,
+                    required_perms=required_perms,
+                )
+            else:
+                raise AppError.invalid("DISTILL_EMPTY_FILES", "请选择文件或待归属指标")
+            if receipt_id:
+                session.add(
+                    AuthAuditLog(
+                        audit_id=receipt_id,
+                        legacy_key=",".join(sorted(required_perms)),
+                        action="distillation_proposal_receipt",
+                        outcome="success",
+                        project_id=project_id,
+                        target_id=result.proposal_id,
+                        reason_code=digest,
+                        actor_user_id=actor.user.user_id,
+                        actor_username=actor.user.username,
+                        request_id=request_id,
+                        created_at=ts,
+                    )
+                )
+        if not can_manage and "topic_evidence" in result.impact_summary:
             # A writer can submit a topic without access to the restricted review ledger.
             result.impact_summary.pop("topic_evidence")
         return result
+
+
+def _build_initial_revisions(initial_rev: DistillationRevision) -> list[ProposalRevisionSummary]:
+    return [_history_record(ProposalRevisionSummary, initial_rev)]
 
 
 def _pending_definition(metric):
@@ -2746,7 +2888,15 @@ def _expansion_requirements(impact):
 
 
 def _register_draft(
-    session, project, actor, payload, request_id, ts, *, grain_permission: str = "distill:manage"
+    session,
+    project,
+    actor,
+    payload,
+    request_id,
+    ts,
+    *,
+    grain_permission: str = "distill:manage",
+    required_perms: set[str] | None = None,
 ):
     """Register a validated draft in the caller's existing transaction."""
     if (
@@ -2798,6 +2948,8 @@ def _register_draft(
             head = project.git_head
             actor = lock_revision_actor(session, project.project_id, actor, "knowledge:assets")
             require_permission(actor, "knowledge:assets", project_id=project.project_id)
+            if required_perms is not None:
+                required_perms.add("knowledge:assets")
             session.refresh(project)
             _require_zone_c_project(session, project.project_id, require_writable=True)
             if project.git_head != head:
@@ -2806,6 +2958,8 @@ def _register_draft(
                 approved_evidence.check_release(session, project, payload)
             if payload.topic_bindings or payload.evidence_release_id:
                 require_permission(actor, "distill:manage", project_id=project.project_id)
+                if required_perms is not None:
+                    required_perms.add("distill:manage")
             approved_evidence.check_parents(session, project, prepared_files, impact_summary)
     freeze_topics(
         session, project.project_id, prepared_files, impact_summary, payload.topic_bindings, 1
@@ -2822,6 +2976,9 @@ def _register_draft(
         payload.conflicts,
         payload.topic_bindings,
     )
+    if duplicate or impact_summary.get("evidence_only"):
+        if required_perms is not None:
+            required_perms.update({"distill:manage", "knowledge:assets"})
     if duplicate:
         return _build_proposal_detail(
             session, duplicate, viewer=actor, grain_permission=grain_permission

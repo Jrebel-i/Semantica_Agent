@@ -19,7 +19,12 @@ from semantica_agent.core.request_context import (
     reply,
     resolve_project_scope,
 )
-from semantica_agent.db.engine import create_session_factory, database_session, scalar_page
+from semantica_agent.db.engine import (
+    create_session_factory,
+    database_session,
+    read_snapshot,
+    scalar_page,
+)
 from semantica_agent.modules.builds.impacts import impact_snapshot
 from semantica_agent.modules.builds.pg_retention import pin_release
 from semantica_agent.modules.builds.views import read_release
@@ -399,7 +404,7 @@ def list_chat_sessions(
     page_size: int = Query(20, ge=1, le=100),
 ) -> ApiEnvelope[PaginatedData[ChatSessionItem]]:
     actor = require_actor(request, project_id=project_id)
-    with database_session(request.app.state.engine) as db:
+    with read_snapshot(request.app.state.engine) as db:
         _project(db, actor, project_id)
         query = select(ChatSession).where(
             ChatSession.owner_user_id == actor.user.user_id,
