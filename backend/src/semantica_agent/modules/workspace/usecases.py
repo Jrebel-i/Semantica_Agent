@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
@@ -14,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 
 from semantica_agent.config import Settings
-from semantica_agent.core.envelope import project_row, strip_text
+from semantica_agent.core.envelope import as_utc, project_row, strip_text
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import (
     begin_read_snapshot,
@@ -149,6 +150,7 @@ class PutPersonalEnvVarsInput(BaseModel):
     """Payload for PUT /api/v1/me/env-vars."""
 
     env_vars: list[PersonalEnvVarInputItem]
+    expected_version: str | None = None
 
 
 class PersonalEnvVarItem(BaseModel):
@@ -166,6 +168,7 @@ class PersonalEnvVarItem(BaseModel):
 class PersonalEnvVarsData(BaseModel):
     """Response payload for GET/PUT /api/v1/me/env-vars."""
 
+    version: str
     items: list[PersonalEnvVarItem]
     total: int
     reserved_names: list[str]
@@ -324,6 +327,7 @@ def create_personal_skill(
     engine: Engine,
     payload: CreatePersonalSkillInput,
     *,
+    settings: Settings,
     actor: SessionData,
     request_id: str,
     now: datetime | None = None,
@@ -331,7 +335,9 @@ def create_personal_skill(
     """Create a new personal Skill online from `SKILL.md` text."""
     require_permission(actor, "personal:workspace")
     name = validate_skill_name(payload.name)
-    entries, total_bytes, sha256 = build_single_skill_md_entry(payload.content)
+    entries, total_bytes, sha256 = build_single_skill_md_entry(
+        payload.content, max_bytes=settings.skill_max_file_bytes
+    )
     ts = _utc_now(now)
     package = ParsedSkillPackage(
         name=name,
@@ -352,6 +358,8 @@ def upload_personal_skill_package(
     *,
     uploaded_items: list[tuple[str, bytes]],
     conflict_strategy: ConflictStrategy,
+    expected_skill_id: str | None = None,
+    expected_version: int | None = None,
     custom_name: str | None,
     preview_only: bool,
     enabled: bool,
@@ -373,6 +381,13 @@ def upload_personal_skill_package(
         uid = actor.user.user_id
         overwrite = not preview_only and conflict_strategy == "overwrite"
         existing, suggested = _inspect_skill(session, uid, pkg.name, overwrite=overwrite)
+        if overwrite and (expected_skill_id is not None or expected_version is not None):
+            if (
+                existing is None
+                or existing.skill_id != expected_skill_id
+                or existing.version != expected_version
+            ):
+                raise AppError.conflict("SKILL_VERSION_CONFLICT", "Skill changed since preview")
         preview = project_row(
             SkillUploadPreviewData,
             pkg,
@@ -431,6 +446,7 @@ def update_personal_skill(
     skill_id: str,
     payload: UpdatePersonalSkillInput,
     *,
+    settings: Settings,
     actor: SessionData,
     request_id: str,
     now: datetime | None = None,
@@ -438,12 +454,16 @@ def update_personal_skill(
     """Update a caller-owned Skill's `SKILL.md`, description, or `enabled` state."""
     require_permission(actor, "personal:workspace")
     ts = _utc_now(now)
+    new_entries = None
+    if payload.content is not None:
+        new_entries, _, _ = build_single_skill_md_entry(
+            payload.content, max_bytes=settings.skill_max_file_bytes
+        )
     with database_session(engine) as session:
         skill = _owned_skill(session, actor.user.user_id, skill_id)
         if payload.description is not None:
             skill.description = payload.description
-        if payload.content is not None:
-            new_entries, _, _ = build_single_skill_md_entry(payload.content)
+        if new_entries is not None:
             existing_files = [
                 f
                 for f in json.loads(skill.files_json or "[]")
@@ -511,7 +531,18 @@ def _env_rows(session: Session, uid: str):
     )
 
 
+def _env_version(rows: Iterable[PersonalEnvVar]) -> str:
+    # Both callers consume the same key-ordered query, including for an empty set.
+    digest = hashlib.sha256()
+    for row in rows:
+        value = row.ciphertext_b64 if row.is_secret else row.plain_value
+        record = (row.env_var_id, row.key, row.is_secret, as_utc(row.updated_at).isoformat(), value)
+        digest.update(json.dumps(record).encode())
+    return digest.hexdigest()
+
+
 def _env_vars_response(session: Session, uid: str) -> PersonalEnvVarsData:
+    rows = _env_rows(session, uid).all()
     items = [
         PersonalEnvVarItem(
             env_var_id=r.env_var_id,
@@ -522,9 +553,10 @@ def _env_vars_response(session: Session, uid: str) -> PersonalEnvVarsData:
             has_value=bool(r.ciphertext_b64) if r.is_secret else (r.plain_value is not None),
             updated_at_utc=_format_utc(r.updated_at),
         )
-        for r in _env_rows(session, uid)
+        for r in rows
     ]
     return PersonalEnvVarsData(
+        version=_env_version(rows),
         items=items,
         total=len(items),
         reserved_names=sorted(RESERVED_ENV_NAMES),
@@ -577,6 +609,12 @@ def put_personal_env_vars(
         if not begin_sqlite_write(session):
             session.scalar(select(IamUser.user_id).where(IamUser.user_id == uid).with_for_update())
         by_key = {r.key: r for r in _env_rows(session, uid)}
+        if payload.expected_version is not None and payload.expected_version != _env_version(
+            by_key.values()
+        ):
+            raise AppError.conflict(
+                "ENV_VARS_VERSION_CONFLICT", "Environment variables changed since read"
+            )
         for key, raw_val, is_secret in normalized_inputs:
             row = by_key.pop(key, None)
             if is_secret and not raw_val:

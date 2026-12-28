@@ -7,7 +7,7 @@ export type SkillFileEntryModel = components['schemas']['SkillFileEntryModel'];
 export type UploadPersonalSkillData = components['schemas']['UploadPersonalSkillData'];
 export type SkillUploadPreviewData = components['schemas']['SkillUploadPreviewData'];
 export type DeletePersonalSkillData = components['schemas']['DeletePersonalSkillData'];
-export type PersonalEnvVarsData = components['schemas']['PersonalEnvVarsData'];
+export type PersonalEnvVarsData = components['schemas']['PersonalEnvVarsData'] & { version: string };
 export type PersonalEnvVarItem = components['schemas']['PersonalEnvVarItem'];
 export type ServiceAccountItem = components['schemas']['ServiceAccountItem'];
 export type ServiceAccountListData = components['schemas']['ServiceAccountListData'];
@@ -36,6 +36,8 @@ export async function uploadPersonalSkillPackage(payload: {
   files: File[];
   conflictStrategy?: 'error' | 'overwrite' | 'rename';
   customName?: string | null;
+  expectedSkillId?: string;
+  expectedVersion?: number;
   previewOnly?: boolean;
   enabled?: boolean;
 }): Promise<ApiResult<UploadPersonalSkillData>> {
@@ -47,6 +49,8 @@ export async function uploadPersonalSkillPackage(payload: {
     form.append('relative_paths', relPath);
   }
   form.set('conflict_strategy', payload.conflictStrategy ?? 'error');
+  if (payload.expectedSkillId) form.set('expected_skill_id', payload.expectedSkillId);
+  if (payload.expectedVersion !== undefined) form.set('expected_version', String(payload.expectedVersion));
   if (payload.customName) {
     form.set('custom_name', payload.customName);
   }
@@ -90,8 +94,11 @@ export async function fetchPersonalEnvVars(
 
 export async function savePersonalEnvVars(
   envVars: Array<{ key: string; value?: string | null; secret: boolean }>,
+  expectedVersion?: string,
 ): Promise<ApiResult<PersonalEnvVarsData>> {
-  return apiWrite<PersonalEnvVarsData>('PUT', '/api/v1/me/env-vars', { env_vars: envVars });
+  return apiWrite<PersonalEnvVarsData>('PUT', '/api/v1/me/env-vars', {
+    env_vars: envVars, expected_version: expectedVersion,
+  });
 }
 
 export async function fetchPersonalServiceAccounts(

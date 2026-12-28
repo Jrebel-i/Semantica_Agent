@@ -5,6 +5,7 @@ import {
   fetchPersonalEnvVars,
   savePersonalEnvVars,
   type PersonalEnvVarItem,
+  type PersonalEnvVarsData,
 } from '../lib/workspaceApi';
 import { Button } from './ui/Button';
 import { Panel } from './ui/Panel';
@@ -24,14 +25,63 @@ function unchangedVariable({ key, value, secret }: PersonalEnvVarItem) {
   return { key, value: secret ? undefined : value, secret };
 }
 
+function isValidEnvVarsSnapshot(
+  data: unknown,
+  expectedKeys?: ReadonlySet<string>,
+): data is PersonalEnvVarsData {
+  if (!data || typeof data !== 'object') return false;
+  const snap = data as Partial<PersonalEnvVarsData>;
+  if (
+    typeof snap.version !== 'string' ||
+    snap.version.trim().length === 0 ||
+    !Array.isArray(snap.items) ||
+    typeof snap.total !== 'number' ||
+    !Number.isInteger(snap.total) ||
+    snap.total !== snap.items.length
+  ) {
+    return false;
+  }
+  const seenUpper = new Set<string>();
+  const exactKeys = new Set<string>();
+  for (const it of snap.items) {
+    if (
+      !it ||
+      typeof it !== 'object' ||
+      typeof it.env_var_id !== 'string' ||
+      it.env_var_id.trim().length === 0 ||
+      typeof it.key !== 'string' ||
+      it.key.trim().length === 0 ||
+      typeof it.secret !== 'boolean' ||
+      (!it.secret && typeof it.value !== 'string')
+    ) {
+      return false;
+    }
+    const upper = it.key.trim().toUpperCase();
+    if (seenUpper.has(upper)) return false;
+    seenUpper.add(upper);
+    exactKeys.add(it.key);
+  }
+  if (expectedKeys) {
+    if (exactKeys.size !== expectedKeys.size) return false;
+    for (const k of expectedKeys) {
+      if (!exactKeys.has(k)) return false;
+    }
+  }
+  return true;
+}
+
 export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelProps) {
-  const [items, setItems] = useState<PersonalEnvVarItem[]>([]);
-  const [reservedPrefixes, setReservedPrefixes] = useState<string[]>([]);
+  const [snapshot, setSnapshot] = useState<PersonalEnvVarsData | null>(null);
+  const items = snapshot?.items ?? [];
+  const reservedPrefixes = snapshot?.reserved_prefixes ?? [];
+  const [conflict, setConflict] = useState(false);
+  const [conflictRequestId, setConflictRequestId] = useState<string | null>(null);
   const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   // Add / Edit Modal
   const [formOpen, setFormOpen] = useState(false);
-  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [target, setTarget] = useState<PersonalEnvVarItem | null>(null);
+  const editingKey = target?.key ?? null;
   const [keyInput, setKeyInput] = useState('');
   const [valueInput, setValueInput] = useState('');
   const [secretInput, setSecretInput] = useState(true);
@@ -41,7 +91,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
   const [deleteTarget, setDeleteTarget] = useState<PersonalEnvVarItem | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const editing = items.find(item => item.key === editingKey);
+  const editing = items.find(item => item.env_var_id === target?.env_var_id);
   const dirty = formOpen && (!!valueInput || keyInput !== (editingKey ?? '') || secretInput !== (editing?.secret ?? true));
   useUnsavedChanges(dirty);
   function requestClose() {
@@ -59,26 +109,44 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
     setLoading(true);
     setLoadError(null);
     const res = await fetchPersonalEnvVars(signal);
-    if (!guardRef.current.isCurrent(generation) || res.aborted) {
+    if (!guardRef.current.isCurrent(generation)) {
       return;
     }
     setLoading(false);
+    if (res.aborted) {
+      setLoadError({
+        ...toErrorState(res),
+        code: res.code || 'ENV_VAR_LOAD_ABORTED',
+        message: res.message || '刷新环境变量列表已中断，请重试。',
+      });
+      return;
+    }
     if (reportUnauthorized(res, onUnauthorized)) return;
-    if (!res.ok || !res.data || !Array.isArray(res.data.items)) {
+    if (!res.ok) {
       setLoadError({ ...toErrorState(res), code: res.code || 'ENV_VAR_LOAD_FAILED',
         message: res.message || '无法加载个人环境变量' });
       return;
     }
-    setItems(res.data.items);
-    setReservedPrefixes(res.data.reserved_prefixes ?? []);
+    if (!isValidEnvVarsSnapshot(res.data)) {
+      setConflict(true);
+      setConflictRequestId(res.requestId);
+      setKeyError(`环境变量快照不完整或版本缺失，草稿已保留。请刷新列表后再保存。请求号 ${res.requestId ?? '未知'}`);
+      return;
+    }
+    setSnapshot(res.data);
+    setConflict(false);
+    setConflictRequestId(null);
+    setKeyError(null);
   }, [onUnauthorized]);
 
   useEffect(() => {
+    const guard = guardRef.current;
     void loadEnvVars();
+    return () => guard.abort();
   }, [loadEnvVars]);
 
   function openForm(item?: PersonalEnvVarItem) {
-    setEditingKey(item?.key ?? null);
+    setTarget(item ?? null);
     setKeyInput(item?.key ?? '');
     setValueInput('');
     setSecretInput(item?.secret ?? true);
@@ -88,6 +156,16 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
 
   const handleSaveEnvVar = async (e: FormEvent) => {
     e.preventDefault();
+    if (conflict || loading || submitting) return;
+    if (!isValidEnvVarsSnapshot(snapshot)) {
+      setConflict(true);
+      setKeyError('环境变量版本缺失，草稿已保留。请刷新列表后再保存。');
+      return;
+    }
+    if (target && (!editing || (editing.secret && !secretInput))) {
+      setKeyError('原变量已删除、重建或改为敏感变量，请核对后重新编辑。草稿已保留。');
+      return;
+    }
     const cleanedKey = keyInput.trim();
     if (!cleanedKey) {
       setKeyError('请输入变量名。');
@@ -115,18 +193,34 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
     });
     if (!editingKey) nextPayload.push({ key: cleanedKey, value: valueInput, secret: secretInput });
 
+    const expectedKeys = new Set(nextPayload.map((item) => item.key));
     setSubmitting(true);
     setKeyError(null);
-    const res = await savePersonalEnvVars(nextPayload);
+    const res = await savePersonalEnvVars(nextPayload, snapshot.version);
     setSubmitting(false);
 
     if (reportUnauthorized(res, onUnauthorized)) return;
+    if (res.ok && !isValidEnvVarsSnapshot(res.data, expectedKeys)) {
+      setConflict(true);
+      setConflictRequestId(res.requestId);
+      setKeyError(
+        `保存响应快照不完整，草稿与原列表已保留。请刷新列表核对后再操作。请求号 ${res.requestId ?? '未知'}`,
+      );
+      return;
+    }
     if (!res.ok || !res.data) {
-      // Preserve form inputs and display reserved/duplicate error in-place at key field
+      if (res.httpStatus === 409) {
+        setConflict(true);
+        setConflictRequestId(res.requestId);
+        setKeyError(
+          `环境变量已变化，草稿已保留。请刷新列表并核对后再保存。请求号 ${res.requestId ?? '未知'}`,
+        );
+        return;
+      }
       setKeyError(`${res.code} · 保存失败，请检查名称和新值。请求号 ${res.requestId ?? '未知'}`);
       return;
     }
-    setItems(res.data.items);
+    setSnapshot(res.data);
     closeForm();
     setBanner({
       kind: 'ok',
@@ -137,34 +231,52 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) {
+    if (!deleteTarget || !isValidEnvVarsSnapshot(snapshot) || conflict || submitting || loading) {
       return;
     }
     const remaining = items.filter((it) => it.key !== deleteTarget.key).map(unchangedVariable);
+    const expectedKeys = new Set(remaining.map((item) => item.key));
     setSubmitting(true);
-    const res = await savePersonalEnvVars(remaining);
+    const res = await savePersonalEnvVars(remaining, snapshot.version);
     setSubmitting(false);
     if (reportUnauthorized(res, onUnauthorized)) return;
+    if (res.ok && !isValidEnvVarsSnapshot(res.data, expectedKeys)) {
+      setConflict(true);
+      setConflictRequestId(res.requestId);
+      setDeleteTarget(null);
+      return;
+    }
     if (!res.ok || !res.data) {
-      setBanner({ kind: 'error', text: `${res.code}: ${res.message}` });
+      if (res.httpStatus === 409) {
+        setConflict(true);
+        setConflictRequestId(res.requestId);
+      } else {
+        setBanner({ kind: 'error', text: `${res.code}: ${res.message}（请求号 ${res.requestId ?? '未知'}）` });
+      }
       setDeleteTarget(null);
       return;
     }
     const deletedKey = deleteTarget.key;
     setDeleteTarget(null);
-    setItems(res.data.items);
+    setSnapshot(res.data);
     setBanner({ kind: 'ok', text: `已移除环境变量「${deletedKey}」，新会话生效。` });
   };
 
+  const refresh = <Button disabled={loading} onClick={() => void loadEnvVars()}>刷新变量列表</Button>;
   return (
     <Panel variant="section" data-testid="personal-env-vars-section" className="space-y-4" title="个人环境变量配置"
       description={<>仅显示名称和状态。敏感值加密保存，修改在新会话生效。系统保留前缀包括 <code>{reservedPrefixes.slice(0, 4).join(', ') || 'SEMANTICA_, AUTH_'}</code>，禁止覆盖 PATH 和鉴权变量。</>}
       actions={<Button variant="primary" leadingIcon={<Plus size={16} />} data-testid="btn-open-add-env"
-        disabled={loading || !!loadError} onClick={() => openForm()}>新增变量</Button>}>
+        disabled={loading || !!loadError || conflict} onClick={() => openForm()}>新增变量</Button>}>
 
       <ActionBanner banner={banner} testId="env-action-banner" icon />
 
-      {loading ? (
+      {conflict && !formOpen ? (
+        <div role="alert">
+          环境变量已变化，请刷新列表后重试。{conflictRequestId ? ` 请求号 ${conflictRequestId}` : ''}{' '}
+          {refresh}
+        </div>
+      ) : loading ? (
         <RequestStateView state={{ kind: 'loading', label: '正在加载环境变量…' }} />
       ) : loadError ? (
         <RequestStateView state={{ ...loadError, onRetry: () => void loadEnvVars() }} />
@@ -239,7 +351,9 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
             placeholder={editingKey && secretInput ? '留空保持原值，或输入新敏感值替换' : '输入变量值'}
           />
 
-          <FormActions submitId="btn-submit-env-var" onCancel={requestClose} pending={submitting} padding="pt-1">
+          {conflict && <div role="alert">{loadError && '刷新失败，请重试。'}{refresh}</div>}
+          <FormActions submitId="btn-submit-env-var" onCancel={requestClose} pending={submitting}
+            submitDisabled={submitting || loading || conflict} padding="pt-1">
             {submitting ? '保存中…' : '保存变量'}
           </FormActions>
         </form>

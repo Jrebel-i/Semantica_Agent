@@ -139,13 +139,15 @@ def extract_skill_metadata(skill_md: str, *, fallback_name: str = "") -> tuple[s
             fm_text = "\n".join(lines[1:end_idx])
             try:
                 fm_data = yaml.safe_load(fm_text)
-                if isinstance(fm_data, dict):
-                    if isinstance(fm_data.get("name"), str):
-                        name = fm_data["name"].strip()
-                    if isinstance(fm_data.get("description"), str):
-                        description = fm_data["description"].strip()
-            except yaml.YAMLError:
-                pass
+            except (yaml.YAMLError, ValueError, AttributeError, TypeError) as exc:
+                raise AppError.invalid(
+                    "SKILL_INVALID_PACKAGE", "Invalid SKILL.md YAML metadata"
+                ) from exc
+            if isinstance(fm_data, dict):
+                if isinstance(fm_data.get("name"), str):
+                    name = fm_data["name"].strip()
+                if isinstance(fm_data.get("description"), str):
+                    description = fm_data["description"].strip()
 
     if not name and fallback_name:
         name = fallback_name
@@ -161,11 +163,15 @@ def extract_skill_metadata(skill_md: str, *, fallback_name: str = "") -> tuple[s
     return name, description[:500]
 
 
-def build_single_skill_md_entry(skill_md_content: str) -> tuple[list[SkillFileEntry], int, str]:
+def build_single_skill_md_entry(
+    skill_md_content: str, *, max_bytes: int = Settings.model_fields["skill_max_file_bytes"].default
+) -> tuple[list[SkillFileEntry], int, str]:
     """Build normalized file list and digest for online-edited single `SKILL.md` skills."""
+    raw = skill_md_content.encode("utf-8")
+    if len(raw) > max_bytes:
+        raise AppError.invalid("SKILL_SIZE_LIMIT_EXCEEDED", "SKILL.md exceeds max file byte limit")
     if not skill_md_content.strip():
         raise AppError.invalid("SKILL_INVALID_PACKAGE", "SKILL.md content cannot be empty")
-    raw = skill_md_content.encode("utf-8")
     entry = _build_entry("SKILL.md", raw, skill_md_content)
     digest = hashlib.sha256(f"SKILL.md:{entry.sha256}".encode()).hexdigest()
     return [entry], len(raw), digest

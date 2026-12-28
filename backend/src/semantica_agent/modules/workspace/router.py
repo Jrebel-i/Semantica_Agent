@@ -3,8 +3,10 @@
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from semantica_agent.core.envelope import ApiEnvelope
+from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
     extract_bearer_token,
     reply,
@@ -67,7 +69,10 @@ def post_me_skills(
 ) -> ApiEnvelope[PersonalSkillItem]:
     """Create a personal Skill online from `SKILL.md` text."""
     data = create_personal_skill(
-        request.app.state.engine, payload, **request_identity(request, view="platform")
+        request.app.state.engine,
+        payload,
+        settings=request.app.state.settings,
+        **request_identity(request, view="platform"),
     )
     return reply(request, data, "created")
 
@@ -79,24 +84,50 @@ async def post_me_skills_upload(
     relative_paths: Annotated[list[str] | None, Form()] = None,
     conflict_strategy: Annotated[ConflictStrategy, Form()] = "error",
     custom_name: Annotated[str | None, Form()] = None,
+    expected_skill_id: Annotated[str | None, Form()] = None,
+    expected_version: Annotated[int | None, Form()] = None,
     preview_only: Annotated[bool, Form()] = False,
     enabled: Annotated[bool, Form()] = True,
 ) -> ApiEnvelope[UploadPersonalSkillData]:
     """Preview or upload a single `SKILL.md`, directory upload, or `.zip` Skill package."""
-    identity = request_identity(request, view="platform")
-    uploaded_items: list[tuple[str, bytes]] = []
-    for idx, upload in enumerate(files):
-        rel = (
-            relative_paths[idx]
-            if relative_paths is not None and idx < len(relative_paths) and relative_paths[idx]
-            else (upload.filename or "SKILL.md")
-        )
-        uploaded_items.append((rel, await upload.read()))
-
     state = request.app.state
-    data = upload_personal_skill_package(
+    settings = state.settings
+    uploaded_items: list[tuple[str, bytes]] = []
+    remaining = settings.skill_max_upload_bytes
+    try:
+        identity = await run_in_threadpool(request_identity, request, view="platform")
+        first_rel = relative_paths[0] if relative_paths else None
+        single_zip = len(files) == 1 and (
+            (first_rel or files[0].filename or "").strip().lower().endswith(".zip")
+        )
+        for idx, upload in enumerate(files):
+            rel = relative_paths[idx] if relative_paths and idx < len(relative_paths) else None
+            content = bytearray()
+            file_limit = (
+                settings.skill_max_upload_bytes if single_zip else settings.skill_max_file_bytes
+            )
+            while True:
+                budget = min(file_limit - len(content), remaining)
+                chunk = await upload.read(min(64 * 1024, budget + 1))
+                if not chunk:
+                    break
+                if len(chunk) > budget:
+                    raise AppError.invalid(
+                        "SKILL_SIZE_LIMIT_EXCEEDED", "Skill upload exceeds byte limit"
+                    )
+                content.extend(chunk)
+                remaining -= len(chunk)
+            uploaded_items.append((rel or upload.filename or "SKILL.md", bytes(content)))
+    finally:
+        for upload in files:
+            await upload.close()
+
+    data = await run_in_threadpool(
+        upload_personal_skill_package,
         state.engine,
-        state.settings,
+        settings,
+        expected_skill_id=expected_skill_id,
+        expected_version=expected_version,
         uploaded_items=uploaded_items,
         conflict_strategy=conflict_strategy,
         custom_name=custom_name,
@@ -115,7 +146,11 @@ def patch_me_skill(
 ) -> ApiEnvelope[PersonalSkillItem]:
     """Update personal Skill content, description, or enabled state."""
     data = update_personal_skill(
-        request.app.state.engine, skill_id, payload, **request_identity(request, view="platform")
+        request.app.state.engine,
+        skill_id,
+        payload,
+        settings=request.app.state.settings,
+        **request_identity(request, view="platform"),
     )
     return reply(request, data, "updated")
 
