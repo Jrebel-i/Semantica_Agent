@@ -341,9 +341,16 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
             match = Declaration.declaration_id.in_(invalid)
             query = query.where(match if state == "INVALID" else ~match)
     total = db.scalar(select(func.count()).select_from(query.subquery()))
-    rows = db.execute(
-        query.order_by(table.table_fqn).offset((page - 1) * page_size).limit(page_size)
-    ).all()
+    offset = (page - 1) * page_size
+    pagination = dict(
+        page=page,
+        page_size=page_size,
+        total=total,
+        total_pages=(total + page_size - 1) // page_size,
+    )
+    if offset >= total:
+        return dict(items=[], **pagination)
+    rows = db.execute(query.order_by(table.table_fqn).offset(offset).limit(page_size)).all()
     tasks = defaultdict(list)
     for task in db.scalars(
         select(ZoneBTaskSnapshot)
@@ -370,13 +377,7 @@ def list_grain_declarations(db, *, project_id, actor, database, table_name, stat
                 columns=columns or [],
             )
         )
-    return dict(
-        items=items,
-        page=page,
-        page_size=page_size,
-        total=total,
-        total_pages=(total + page_size - 1) // page_size,
-    )
+    return dict(items=items, **pagination)
 
 
 def resolve_grain_proof(
