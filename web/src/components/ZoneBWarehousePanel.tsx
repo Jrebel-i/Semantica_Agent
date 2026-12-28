@@ -77,11 +77,14 @@ function renderPartitionCell(status: 'partition' | 'non_partition' | 'unknown') 
 function ManualGrainBadge({ detail }: { detail: ZoneBTableDetailData }) {
   const guard = useRef(new RequestGenerationGuard());
   const [row, setRow] = useState<GrainDeclarationItem>();
+  const [grainLoadError, setGrainLoadError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
 
   useEffect(() => {
     const current = guard.current;
     const { generation, signal } = current.next();
     setRow(undefined);
+    setGrainLoadError(null);
     void (async () => {
       for (let page = 1; ; page += 1) {
         const res = await fetchGrainDeclarations(
@@ -89,7 +92,16 @@ function ManualGrainBadge({ detail }: { detail: ZoneBTableDetailData }) {
           { database: detail.database_name, table_name: detail.table_name, page, page_size: 200 },
           signal,
         );
-        if (!current.isCurrent(generation) || !res.ok || !isValidGrainPage(res.data)) return;
+        if (!current.isCurrent(generation) || res.aborted) return;
+        if (!res.ok || !isValidGrainPage(res.data)) {
+          const reqSuffix = res.requestId ? ` · request_id: ${res.requestId}` : '';
+          setGrainLoadError(
+            res.ok
+              ? `人工粒度加载失败（响应异常）${reqSuffix}`
+              : `人工粒度加载失败（${res.code || `HTTP ${res.httpStatus}`}）${reqSuffix}`,
+          );
+          return;
+        }
         const match = res.data.items.find(item => item.table_fqn === detail.table_fqn);
         if (match) {
           if (match.batch_id === detail.batch_id && match.schema_core_hash === detail.schema_core_hash) {
@@ -101,7 +113,24 @@ function ManualGrainBadge({ detail }: { detail: ZoneBTableDetailData }) {
       }
     })();
     return () => current.abort();
-  }, [detail]);
+  }, [detail, retrySeq]);
+
+  if (grainLoadError) {
+    return (
+      <span data-testid="grain-load-error" className="inline-flex flex-wrap items-center gap-1.5">
+        <span>人工粒度状态待核对</span>
+        <span className="text-[var(--danger)]">· {grainLoadError}</span>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="text-[var(--accent)]"
+          onClick={() => setRetrySeq(seq => seq + 1)}
+        >
+          重试加载粒度
+        </Button>
+      </span>
+    );
+  }
 
   switch (row?.state) {
     case 'CONFIRMED': {
@@ -125,6 +154,7 @@ export function ZoneBWarehousePanel(props: ZoneBWarehousePanelProps) {
 function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelProps) {
   const [grainView, setGrainView] = useState<'all' | 'table' | null>(null);
   const [grainWriting, setGrainWriting] = useState(false);
+  const [grainDirty, setGrainDirty] = useState(false);
   const grainReturnTarget = useRef<'all' | 'table' | null>(null);
   const grainAllBtnRef = useRef<HTMLButtonElement>(null);
   const grainTableBtnRef = useRef<HTMLButtonElement>(null);
@@ -187,6 +217,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
     setTreeLoading(false);
     setCopyStatus(null);
     setGrainWriting(false);
+    setGrainDirty(false);
     setGrainView(null);
     setTreeError(toErrorState(res));
     if (res.httpStatus === 401) unauthorized.current?.(res);
@@ -403,7 +434,14 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
             disabled={grainWriting}
             onClick={() => {
               if (grainWriting) return;
+              if (
+                grainDirty &&
+                !window.confirm('当前有未提交的粒度草稿，确认放弃并返回数仓目录吗？')
+              ) {
+                return;
+              }
               grainReturnTarget.current = grainView;
+              setGrainDirty(false);
               setGrainView(null);
               if (!treeData || !detailData) void loadTree(project.project_id, searchText, policyFilter);
             }}
@@ -417,6 +455,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
           onUnauthorized={onUnauthorized}
           onDenied={denyWarehouse}
           onWritingChange={setGrainWriting}
+          onDirtyChange={setGrainDirty}
         />
       </section>
     );

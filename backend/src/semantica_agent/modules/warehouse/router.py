@@ -135,8 +135,8 @@ def grain_write(request: Request, project_id: str, payload: GrainAction) -> ApiE
 def get_project_dtb_pull(
     request: Request,
     project_id: str,
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1, le=2_147_483_647),
+    page_size: int = Query(10, ge=1, le=100),
 ) -> ApiEnvelope[DtbPullOverviewData]:
     """Read DTB pull schedule config and paginated batch history for a warehouse project."""
     actor = require_actor(request)
@@ -257,6 +257,8 @@ def get_project_zone_b_lineage_graph(
     direction: str = "both",
     hops: int = 2,
     batch_id: str | None = None,
+    include_details: bool = False,
+    max_nodes: int = Query(200, ge=1, le=500),
 ) -> ApiEnvelope[ZoneBLineageGraphData]:
     """Traverse 1..5 hop B2 table/column lineage and return redacted B3 ETL SQL fragments."""
     actor = require_actor(request)
@@ -269,6 +271,8 @@ def get_project_zone_b_lineage_graph(
         direction=direction,
         hops=hops,
         batch_id=batch_id,
+        include_details=include_details,
+        max_nodes=max_nodes,
     )
     return reply(request, data)
 

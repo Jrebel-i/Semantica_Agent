@@ -37,6 +37,7 @@ def history(
     risk: Annotated[str | None, Query(pattern="^L[123]$")] = None,
     cursor: Annotated[int, Query(ge=0)] = 0,
     cause_version: Annotated[int, Query(ge=1, le=2)] = 1,
+    include_details: bool = True,
 ) -> ApiEnvelope[BuildPage]:
 
     return reply(
@@ -52,6 +53,7 @@ def history(
             risk=risk,
             cursor=cursor,
             cause_version=cause_version,
+            include_details=include_details,
         ),
     )
 

@@ -8,6 +8,7 @@ import { EmptyState } from './ui/EmptyState';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
+import { useUnsavedChanges } from './UnsavedChanges';
 import {
   fetchGrainDeclarations, isValidGrainPage, isValidGrainResult, writeGrainDeclarations,
   type GrainAction, type GrainDeclarationItem, type GrainPage, type GrainQuery, type GrainResult,
@@ -20,6 +21,7 @@ interface Props {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
   onDenied?: (result: ApiResult<unknown>) => void;
   onWritingChange?: (writing: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const states: Record<GrainState, string> = {
@@ -270,7 +272,7 @@ export function ZoneBGrainPanel(props: Props) {
   );
 }
 
-function Declarations({ project, target, onUnauthorized, onDenied, onWritingChange }: Props) {
+function Declarations({ project, target, onUnauthorized, onDenied, onWritingChange, onDirtyChange }: Props) {
   const [query, setQuery] = useState<GrainQuery>(() => target ? {
     ...initial, database: target.database_name, table_name: target.table_name, page_size: 200,
   } : initial);
@@ -286,9 +288,14 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
   const [writing, setWriting] = useState(false);
   const lock = useRef<AbortController | null>(null);
   const guard = useRef(new RequestGenerationGuard());
-  const callbacks = useRef({ onDenied, onUnauthorized, onWritingChange });
-  callbacks.current = { onDenied, onUnauthorized, onWritingChange };
+  const callbacks = useRef({ onDenied, onUnauthorized, onWritingChange, onDirtyChange });
+  callbacks.current = { onDenied, onUnauthorized, onWritingChange, onDirtyChange };
   const active = project.status === 'active' && !archivedLock;
+  const hasDirtyDrafts = !denied && !archivedLock && (
+    Object.values(drafts).some(value => value.length > 0) ||
+    Object.values(revokeDrafts).some(value => value.length > 0)
+  );
+  useUnsavedChanges(hasDirtyDrafts);
 
   const singleAvailableColumns = single?.columns?.length
     ? new Set(single.columns.map(col => col.column_name))
@@ -298,9 +305,14 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
     callbacks.current.onWritingChange?.(writing);
   }, [writing]);
 
+  useEffect(() => {
+    callbacks.current.onDirtyChange?.(hasDirtyDrafts);
+  }, [hasDirtyDrafts]);
+
   useEffect(() => () => {
     lock.current?.abort();
     callbacks.current.onWritingChange?.(false);
+    callbacks.current.onDirtyChange?.(false);
   }, []);
 
   function fail(res: ApiResult<unknown>) {
@@ -327,6 +339,13 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
 
   function reload(next: GrainQuery = query, reset = false) {
     if (archivedLock) return;
+    if (
+      reset &&
+      hasDirtyDrafts &&
+      !window.confirm('当前有未提交的粒度草稿，确认放弃并重置吗？')
+    ) {
+      return;
+    }
     guard.current.abort();
     setPage(null);
     setError(undefined);
@@ -466,7 +485,7 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
   }
 
   function filter(change: Partial<GrainQuery>) {
-    reload({ ...query, ...change, page: 1 }, true);
+    reload({ ...query, ...change, page: 1 });
   }
   const rows = page?.items ?? [];
 
@@ -516,7 +535,7 @@ function Declarations({ project, target, onUnauthorized, onDenied, onWritingChan
       {page && !rows.length && <EmptyState title="暂无匹配表，请清除筛选或核对已交付的数仓批次。" />}
       {page && !single && <Toolbar actions={
         <PageControls prefix="zone-b-grain" page={page.page} totalPages={page.total_pages} busy={writing}
-          setPage={update => reload({ ...query, page: update(page.page) }, true)} />
+          setPage={update => reload({ ...query, page: update(page.page) })} />
       }>
         <StatusBadge tone="neutral">共 {page.total} 表</StatusBadge>
       </Toolbar>}

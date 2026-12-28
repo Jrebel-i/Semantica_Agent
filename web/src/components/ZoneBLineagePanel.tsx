@@ -73,6 +73,7 @@ export function ZoneBLineagePanel({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<ErrorBannerState | null>(null);
   const [graph, setGraph] = useState<ZoneBLineageGraphData | null>(null);
+  const [maxNodes, setMaxNodes] = useState<number | undefined>(undefined);
 
   useEffect(() => {
     if (graph && !loading) onGraphReady();
@@ -86,6 +87,7 @@ export function ZoneBLineagePanel({
       dir: 'upstream' | 'downstream' | 'both',
       hopCount: number,
       targetBatchId: string,
+      nodeLimit?: number,
     ) => {
       onInvalidate();
       const { generation, signal } = guardRef.current.next();
@@ -100,6 +102,7 @@ export function ZoneBLineagePanel({
           direction: dir,
           hops: hopCount,
           batchId: targetBatchId || undefined,
+          maxNodes: nodeLimit,
         },
         signal,
       );
@@ -126,18 +129,22 @@ export function ZoneBLineagePanel({
   );
 
   useEffect(() => {
-    void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId);
+    setMaxNodes(undefined);
+  }, [projectId, tableFqn, selectedColumn, direction, hops, batchId]);
+
+  useEffect(() => {
+    void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId, maxNodes);
     const activeGuard = guardRef.current;
     return () => {
       activeGuard.abort();
     };
-  }, [projectId, tableFqn, selectedColumn, direction, hops, batchId, loadGraph]);
+  }, [projectId, tableFqn, selectedColumn, direction, hops, batchId, maxNodes, loadGraph]);
 
   return (
     <div data-testid="zone-b-lineage-tab" className="space-y-4">
       <Toolbar className="rounded-xl bg-[var(--tint2)] p-3 text-[13px]" actions={
         <Button data-testid="btn-refresh-lineage" size="sm" leadingIcon={<RefreshCw size={16} aria-hidden />}
-          onClick={() => void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId)}>
+          onClick={() => void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId, maxNodes)}>
           刷新血缘
         </Button>
       }>
@@ -202,7 +209,7 @@ export function ZoneBLineagePanel({
               ? {
                   ...error,
                   onRetry: () =>
-                    void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId),
+                    void loadGraph(projectId, tableFqn, selectedColumn, direction, hops, batchId, maxNodes),
                 }
               : error
           }
@@ -219,6 +226,28 @@ export function ZoneBLineagePanel({
           {!graph.lineage_collected && (
             <Notice tone="warning" data-testid="zone-b-lineage-disabled-banner">
               该批次拉取已关闭血缘采集（include_lineage=false），未收集 B2/B3 任务加工依赖。
+            </Notice>
+          )}
+
+          {graph.truncated && (
+            <Notice
+              tone="warning"
+              data-testid="lineage-truncated-notice"
+              action={
+                (maxNodes ?? 200) < 500 ? (
+                  <Button
+                    size="sm"
+                    onClick={() => setMaxNodes(500)}
+                  >
+                    扩大上限至 500 节点
+                  </Button>
+                ) : undefined
+              }
+            >
+              当前血缘图节点较多，已按节点上限截断显示（当前 {graph.nodes?.length ?? 0} 节点）。
+              {(maxNodes ?? 200) < 500
+                ? `可扩大上限至 500 节点或缩小追溯跳数（当前 ${hops} 跳）。`
+                : `已达最大上限（500 节点），请缩小追溯跳数（当前 ${hops} 跳）或按单字段聚焦查看。`}
             </Notice>
           )}
 
