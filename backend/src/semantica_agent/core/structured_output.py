@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel
@@ -190,6 +192,57 @@ def project_provider_schema(
     return schema
 
 
+def canonical_schema_json(schema: dict[str, Any]) -> str:
+    return json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def schema_is_closed_object(schema: dict[str, Any]) -> bool:
+    """Reject untyped/open objects and numeric 0/1 substitutions for booleans."""
+
+    def check(node: Any, defs: dict[str, Any], depth: int = 0) -> bool:
+        if depth > 32 or not isinstance(node, dict):
+            return False
+        if "$ref" in node:
+            ref = node["$ref"]
+            return isinstance(ref, str) and ref.startswith("#/$defs/") and ref[8:] in defs
+        if "anyOf" in node:
+            branches = node["anyOf"]
+            return (
+                isinstance(branches, list)
+                and bool(branches)
+                and all(check(b, defs, depth + 1) for b in branches)
+            )
+        kind = node.get("type")
+        if kind == "object":
+            props = node.get("properties")
+            req = node.get("required")
+            if (
+                node.get("additionalProperties") is not False
+                or not isinstance(props, dict)
+                or not isinstance(req, list)
+                or req != list(props)
+            ):
+                return False
+            return all(check(child, defs, depth + 1) for child in props.values())
+        if kind == "array":
+            return check(node.get("items"), defs, depth + 1)
+        if isinstance(kind, list):
+            return bool(kind) and all(
+                t in ("integer", "number", "string", "boolean", "null") for t in kind
+            )
+        return kind in ("integer", "number", "string", "boolean", "null")
+
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        return False
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return False
+    defs = schema.get("$defs", {})
+    if not isinstance(defs, dict):
+        return False
+    return all(check(d, defs, 1) for d in defs.values()) and check(schema, defs, 0)
+
+
 @dataclass(frozen=True)
 class DecoderSpec:
     protocol: wire.Protocol
@@ -197,6 +250,7 @@ class DecoderSpec:
     schema_name: str
     schema_version: str
     expected_tool_name: str | None
+    schema_sha256: str | None = None
 
     def decode(self, raw_wire_bytes: bytes) -> wire.DecodedLlmResponse:
         return wire.decode_response(
@@ -255,7 +309,14 @@ def prepare_structured_request(
         schema=schema,
         tool_name=tool,
     )
-    return prepared, DecoderSpec(protocol, mode, profile.schema_name, profile.schema_version, tool)
+    schema_digest = (
+        sha256(canonical_schema_json(schema).encode("utf-8")).hexdigest()
+        if schema is not None
+        else None
+    )
+    return prepared, DecoderSpec(
+        protocol, mode, profile.schema_name, profile.schema_version, tool, schema_digest
+    )
 
 
 _PARAMETERS = (

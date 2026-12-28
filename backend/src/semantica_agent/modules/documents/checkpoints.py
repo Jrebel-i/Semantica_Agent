@@ -28,7 +28,7 @@ from semantica_agent.semantic_audit.planning import (
 from semantica_agent.semantic_audit.wire import GROUNDING_VERSION, canonical_bytes
 
 from .batches import EMPTY, Model, Piece, Record
-from .migrator import DualModelCallError, valid_mention
+from .migrator import DualModelCallError, ProtocolRejectedError, valid_mention
 from .models import (
     ZoneADocument,
     ZoneADocumentVersion,
@@ -559,6 +559,13 @@ class SplitNode(Exception):
 
 class Superseded(Exception):
     """The task was retried or completed while this worker was running."""
+
+
+@dataclass(frozen=True)
+class _ProtocolRetry:
+    call_id: str
+    parameter: str
+    escalated: bool
 
 
 class _NeedsPrewarm(Exception):
@@ -1282,6 +1289,7 @@ class Checkpoints:
         prior_retries: list | None = None,
         escalation_spec=None,
     ):
+        protocol = None
         pending = pending_reason = None
         if task.outstanding_call_id:
             raise Superseded
@@ -1395,6 +1403,7 @@ class Checkpoints:
                     reservation, check, _ = _prepare_with_retry_reason(prepare_request, reason)
                 if (
                     found
+                    or data.get("protocol_parent") != reservation.get("protocol_parent")
                     or not set(data.get("_blocked_sources", ())) <= node_call.allowed_sources
                     or row.request_sha256 != reservation["request_sha256"]
                     or (row.batch_number, row.stage, row.role, row.model_name)
@@ -1411,6 +1420,22 @@ class Checkpoints:
                     continue
                 if tracked_chain and data.get("_prior_retries") != retry_chain:
                     raise ValueError
+                if "rejected_parameter" in data:
+                    if (
+                        (protocol and protocol.escalated == fallback)
+                        or kind != "terminal"
+                        or row.state != "failed"
+                        or row.error_code != "MIGRATION_MODEL_HTTP_ERROR"
+                        or not data["rejected_parameter"]
+                    ):
+                        raise ValueError("INVALID_PROTOCOL_REJECTION")
+                    # Earlier validation receipts retain their original reservation. Only
+                    # subsequent sends on this tier can use the linked fallback.
+                    protocol = _ProtocolRetry(row.call_id, data["rejected_parameter"], fallback)
+                    prepare_request = partial(prepare_request, protocol=protocol)
+                    if fallback:
+                        pending = data["parent_call_id"]
+                    continue
                 if kind == "success" and row.state == "succeeded" and row.error_code is None:
                     found = row, data
                 elif row.state != "failed" or not row.error_code:
@@ -1619,6 +1644,18 @@ class Checkpoints:
         if prior_retries is not None:
             prior_retries[:] = retry_chain
         if pending:
+            if (
+                protocol
+                and protocol.escalated
+                and not self._can_escalate(
+                    session, reservation, escalation_spec.stage1_task_cap, continuation=True
+                )
+            ):
+                error = DualModelCallError(
+                    stage=stage, code="MIGRATION_BUDGET_EXHAUSTED", message="升级模型调用预算已用尽"
+                )
+                error.call_id = protocol.call_id
+                raise error
             reservation, check, _ = prepare_request(retry_reason=pending_reason, parent=pending)
         else:
             direct_entry = None
@@ -1662,7 +1699,7 @@ class Checkpoints:
         if _can_split(exc) and (children := node_call.children()):
             marker.update(kind="split", children=children, capacity_reason=exc.capacity_reason)
 
-    def _can_escalate(self, session, marker, cap, exc_code=None):
+    def _can_escalate(self, session, marker, cap, exc_code=None, *, continuation=False):
         pending = set()
         used = 0
         had_node_retry = False
@@ -1695,7 +1732,8 @@ class Checkpoints:
                 pending.discard(saved["parent_call_id"])
                 used += 1
                 if (
-                    saved["task_attempt"] == self.attempt
+                    not continuation
+                    and saved["task_attempt"] == self.attempt
                     and saved["node_digest"] == marker["node_digest"]
                 ):
                     return False
@@ -1833,21 +1871,26 @@ class Checkpoints:
                 raise _NeedsPrewarm(children=True)
             return children_cache
 
-        selected_reason = selected_parent = None
+        selected_reason = selected_parent = selected_protocol = None
 
-        def prepare(*, locked=False, defer_error=False, retry_reason=None, parent=None):
-            nonlocal selected_reason, selected_parent
+        def prepare(
+            *, locked=False, defer_error=False, retry_reason=None, parent=None, protocol=None
+        ):
+            nonlocal selected_reason, selected_parent, selected_protocol
+            if protocol and protocol.escalated != bool(parent):
+                protocol = None
             if locked:
-                selected_reason, selected_parent = retry_reason, parent
+                selected_reason, selected_parent, selected_protocol = retry_reason, parent, protocol
             count = len(tokens_state or ())
-            cache_key = count, retry_reason, parent
+            cache_key = count, retry_reason, parent, protocol
             if cache_key not in prepared:
                 if locked:
                     raise _NeedsPrewarm(tokens=tuple(tokens_state or ()))
                 try:
-                    digest, check, call, size = _prepare_with_retry_reason(
-                        prepare_escalation if parent else prepare_request, retry_reason
-                    )
+                    build = prepare_escalation if parent else prepare_request
+                    if protocol:
+                        build = partial(build, rejected=protocol.parameter)
+                    digest, check, call, size = _prepare_with_retry_reason(build, retry_reason)
                     esc = escalation_spec if parent else None
                     reservation = node_call.reservation(
                         self.digest, digest, self.attempt, size, escalation=esc, parent=parent
@@ -1855,6 +1898,8 @@ class Checkpoints:
                     reservation.update(
                         stage=stage, role=role, model=esc.model if esc else model, batch=number
                     )
+                    if protocol:
+                        reservation["protocol_parent"] = protocol.call_id
                     prepared[cache_key] = reservation, check, call
                 except DualModelCallError as exc:
                     if not defer_error or exc.code != "MODEL_WINDOW_EXCEEDED":
@@ -1927,7 +1972,9 @@ class Checkpoints:
                     )
                     if cached is None:
                         reservation, _, call = locked_prepare(
-                            retry_reason=selected_reason, parent=selected_parent
+                            retry_reason=selected_reason,
+                            parent=selected_parent,
+                            protocol=selected_protocol,
                         )
                         prior = task.stage
                         task.stage = _active_stage(stage)
@@ -1954,6 +2001,7 @@ class Checkpoints:
                                 defer_error=True,
                                 retry_reason=selected_reason,
                                 parent=selected_parent,
+                                protocol=selected_protocol,
                             )
                             is None
                         ):
@@ -2062,7 +2110,7 @@ class Checkpoints:
                         and self._retry_node(*retry_args, escalation=escalation_spec)
                     ):
                         continue
-                raise self._failure(
+                failure = self._failure(
                     call_id,
                     stage,
                     exc,
@@ -2072,7 +2120,10 @@ class Checkpoints:
                     new_tokens=new_tokens,
                     blocked_state=new_blocked,
                     prior_retries=prior_retries,
-                ) from None
+                )
+                if isinstance(failure, ProtocolRejectedError) and failure.retry_parameter:
+                    continue
+                raise failure from None
             ledger_error = None
             with self.factory.begin() as session:
                 task = self.lock(session)
@@ -2129,6 +2180,8 @@ class Checkpoints:
         payload = {}
         if diagnostics and not legacy and exc.code != "MODEL_RESULT_UNKNOWN":
             payload = {"diagnostic": _diagnostic(exc)}
+            if isinstance(exc, ProtocolRejectedError) and exc.retry_parameter:
+                payload["rejected_parameter"] = exc.retry_parameter
             if exc.code == "MIGRATION_MODEL_INVALID_JSON":
                 payload["invalid_json_retry_attempt"] = self.attempt
         encoded = json.dumps(payload) if payload and not node_call else None

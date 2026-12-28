@@ -2,8 +2,17 @@
 
 import json
 from contextlib import contextmanager
+from dataclasses import replace
 from threading import Lock
 
+from semantica_agent.core.structured_output import (
+    StructuredOutputProfile,
+    prepare_structured_request,
+)
+from semantica_agent.modules.operations.model_policy import (
+    check_output_budget_split,
+    stage_thinking_policy,
+)
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
 
@@ -27,34 +36,120 @@ class PreDispatchError(BudgetError):
     """A request failed deterministic preflight or reservation before dispatch."""
 
 
-def serialize(
+def configured(model):
+    return getattr(model, "protocol", "openai_chat") != "openai_chat" or any(
+        getattr(model, k, None)
+        for k in (
+            "structured_output_profile",
+            "supports_disable_thinking",
+            "adaptive_thinking",
+            "use_max_completion_tokens",
+        )
+    )
+
+
+def stage_family(stage):
+    if stage.startswith("inv_"):
+        return "inventory"
+    if stage.startswith("audit_"):
+        return "audit"
+    if stage.startswith("red_audit_"):
+        return "reduce"
+    return stage
+
+
+def stage_options(model, stage, *, profile=None, visible=0):
+    policy = stage_thinking_policy(model, stage_family(stage), stage2=True, profile=profile)
+    try:
+        check_output_budget_split(
+            visible, policy.reasoning_reserve, policy.authorized_output_tokens
+        )
+    except ValueError as exc:
+        raise BudgetError("预计输出超过模型容量") from exc
+    protocol = getattr(model, "protocol", "openai_chat")
+    return dict(
+        protocol=protocol,
+        anthropic_version=getattr(model, "anthropic_version", None),
+        auth_mode=getattr(model, "auth_mode", "bearer"),
+        profile=policy.structured_output_profile
+        or StructuredOutputProfile(
+            preferred_mode="prompt" if protocol != "openai_chat" else "json_object",
+            schema_name="semantic",
+            schema_version="v3",
+        ),
+        thinking_mode=policy.thinking_mode,
+        reasoning_effort=policy.reasoning_effort,
+        use_max_completion_tokens=protocol == "openai_chat" and policy.use_max_completion_tokens,
+    )
+
+
+def prepare(
     window: ModelBudget,
     model: str,
     system: str,
     data: dict,
     *,
-    disable_thinking: bool = False,
-    audit: bool = False,
-) -> bytes:
-    body = dict(
-        model=model,
-        **({} if window.omit_temperature else {"temperature": 0}),
-        max_tokens=window.audit_output_reserve if audit else window.output_reserve,
-        response_format={"type": "json_object"},
-        messages=[
-            dict(role="system", content=system),
-            dict(role="user", content=json.dumps(data, ensure_ascii=False)),
-        ],
+    disable_thinking=False,
+    audit=False,
+    profile=None,
+    model_cls=None,
+    protocol="openai_chat",
+    thinking_mode=None,
+    reasoning_effort=None,
+    use_max_completion_tokens=False,
+    anthropic_version=None,
+    auth_mode=None,
+):
+    legacy = (
+        profile is None
+        and protocol == "openai_chat"
+        and not (thinking_mode or reasoning_effort or use_max_completion_tokens)
     )
-    if disable_thinking:
-        body["thinking"] = {"type": "disabled"}
-    request = json.dumps(body, ensure_ascii=False).encode()
+    prepared, decoder = prepare_structured_request(
+        protocol=protocol,
+        model=model,
+        system_prompt=system,
+        user_content=json.dumps(data, ensure_ascii=False),
+        max_output_tokens=window.audit_output_reserve if audit else window.output_reserve,
+        profile=profile
+        or StructuredOutputProfile(
+            preferred_mode="json_object" if protocol == "openai_chat" else "prompt",
+            schema_name="semantic",
+            schema_version="v3",
+        ),
+        model_cls=model_cls,
+        temperature=0,
+        disable_thinking=disable_thinking,
+        thinking_mode=thinking_mode,
+        reasoning_effort=reasoning_effort,
+        use_max_completion_tokens=use_max_completion_tokens,
+        anthropic_version=anthropic_version,
+        auth_mode=auth_mode,
+    )
+    if legacy or (window.omit_temperature and protocol == "openai_chat"):
+        body = json.loads(prepared.body_bytes)
+        if window.omit_temperature:
+            body.pop("temperature", None)
+        if legacy:
+            body["messages"] = body.pop("messages")
+            if "thinking" in body:
+                body["thinking"] = body.pop("thinking")
+        prepared = replace(
+            prepared,
+            body_bytes=json.dumps(
+                body, ensure_ascii=False, **({} if legacy else {"separators": (",", ":")})
+            ).encode(),
+        )
     if audit:
-        if len(request) > window.audit_input_limit:
+        if len(prepared.body_bytes) > window.audit_input_limit:
             raise BudgetError("审计请求超出后台模型可用输入")
     else:
-        window.check_synthesis(request)
-    return request
+        window.check_synthesis(prepared.body_bytes)
+    return prepared, decoder
+
+
+def serialize(window: ModelBudget, model: str, system: str, data: dict, **options) -> bytes:
+    return prepare(window, model, system, data, **options)[0].body_bytes
 
 
 class Round:
