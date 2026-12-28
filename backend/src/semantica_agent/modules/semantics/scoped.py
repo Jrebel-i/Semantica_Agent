@@ -80,6 +80,9 @@ def predicate(text, fields, path, *, window=False):
 
 def _check_unqualified_column(node, declared, path):
     node = node.unnest()
+    # Physical operands retain their qualifiers until pinned source resolution.
+    if declared is None and isinstance(node, exp.Column):
+        return
     if (
         not isinstance(node, exp.Column)
         or len(node.parts) != 1
@@ -203,11 +206,46 @@ def _check_aggregate_node(node, declared, path):
     _check_aggregate_arg(node.this, declared, path)
 
 
-def _canonical_ast(node):
-    for division in node.find_all(exp.Div):
-        division.set("typed", True)
-        division.set("safe", False)
-    return node.sql(dialect="postgres")
+def _known_integer(node):
+    """Recognize integral results independent of the physical column types."""
+    node = node.unnest()
+    if isinstance(node, exp.Count):
+        return True
+    if isinstance(node, exp.Literal):
+        return node.is_int
+    if isinstance(node, (exp.Neg, exp.Sum, exp.Min, exp.Max, exp.Round, exp.Nullif)):
+        return _known_integer(node.this)
+    if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.Coalesce)):
+        return all(_known_integer(child) for child in node.iter_expressions())
+    if isinstance(node, exp.Case):
+        return _known_integer(node.args["default"]) and all(
+            _known_integer(branch.args["true"]) for branch in node.args["ifs"]
+        )
+    return False
+
+
+def _check_division(division):
+    # Physical column types still need verification against the pinned schema.
+    divisor = division.expression.unnest()
+    literal = divisor.this if isinstance(divisor, exp.Neg) else divisor
+    if isinstance(literal, exp.Literal) and literal.is_number:
+        if not re.search(r"[1-9]", literal.this):
+            raise ValueError("除数不得为零")
+    elif not isinstance(divisor, exp.Nullif) or not _is_zero_literal(divisor.expression):
+        raise ValueError("除数须显式使用 NULLIF(..., 0)")
+    if _known_integer(division.this) and _known_integer(divisor):
+        raise ValueError("整数除法在 Doris 与 Presto 下语义不同")
+
+
+def _canonical_ast(node, *, require_division_guard: bool = False):
+    comparison = node.copy()
+    for division in comparison.find_all(exp.Div):
+        if require_division_guard:
+            _check_division(division)
+        # Compare syntax without transpiling or changing the source AST.
+        division.args.pop("typed", None)
+        division.args.pop("safe", None)
+    return comparison.dump()
 
 
 def validate_logical_aggregate(text, fields, path):
@@ -221,7 +259,12 @@ def _validate_dataset_lexical(text, path):
     if unicodedata.normalize("NFKC", text) != text:
         raise Invalid(path, "逻辑聚合不得使用兼容字符")
     if any(
-        unicodedata.category(char) in {"Cf", "Cc", "Mn"} and char not in "\t\r\n" for char in text
+        (
+            unicodedata.category(char) in {"Cf", "Cc", "Mn", "Cs", "Co", "Cn", "Zl", "Zp"}
+            or char in "\u115f\u1160\u17b4\u17b5\u2800"
+        )
+        and char not in "\t\r\n"
+        for char in text
     ):
         raise Invalid(path, "逻辑聚合不得包含隐形或控制字符")
     quote = False
@@ -240,6 +283,8 @@ def _validate_dataset_lexical(text, path):
             continue
         if char == "'":
             quote = True
+        elif not char.isascii():
+            raise Invalid(path, "逻辑聚合字符串外仅支持 ASCII 字符")
         elif char in {'"', "`"}:
             raise Invalid(path, "逻辑聚合不得使用引号或反引号标识符")
         elif text.startswith(("--", "/*", "*/"), index) or char == ";":
@@ -249,12 +294,21 @@ def _validate_dataset_lexical(text, path):
         raise Invalid(path, "逻辑聚合字符串未闭合")
 
 
-def _validate_dataset_metric_expression(text, fields, path, *, single=False):
-    from semantica_agent.modules.distillation.formula_syntax import dataset_operands
+def _parse_dataset_metric_expression(
+    text, fields, path, *, single=False, require_division_guard: bool = False
+):
+    from semantica_agent.modules.distillation.formula_syntax import (
+        _bounded_dataset_tokens,
+        _check_dataset_operands,
+    )
 
     _validate_dataset_lexical(text, path)
-    declared = {name for name in fields if isinstance(name, str)}
-    canonical = set()
+    try:
+        tokens = _bounded_dataset_tokens(text)
+    except ValueError as exc:
+        raise Invalid(path, "指标包含不支持的表达式") from exc
+    declared = None if fields is None else {name for name in fields if isinstance(name, str)}
+    previous = None
     for dialect in DIALECTS:
         node = parse(text, dialect, path)
         if single and not isinstance(node, _ROOTS):
@@ -262,8 +316,11 @@ def _validate_dataset_metric_expression(text, fields, path, *, single=False):
         if node.find(exp.Distinct, exp.Window, exp.Filter):
             raise Invalid(path, "逻辑聚合不支持 DISTINCT、窗口或 FILTER")
         try:
-            operands = dataset_operands(text, node)
-            canonical.add(_canonical_ast(node))
+            operands = _check_dataset_operands(tokens, node, executable=True)
+            canonical = (
+                _canonical_ast(node, require_division_guard=require_division_guard),
+                operands,
+            )
         except (ValueError, RecursionError, OverflowError) as exc:
             raise Invalid(path, "指标包含不支持的表达式") from exc
         aggregates = list(node.find_all(*_ROOTS))
@@ -271,8 +328,16 @@ def _validate_dataset_metric_expression(text, fields, path, *, single=False):
             raise Invalid(path, "缺少合法聚合输入")
         for aggregate in aggregates:
             _check_aggregate_node(aggregate, declared, path)
-    if len(canonical) != 1:
-        raise Invalid(path, "指标在不同方言下解析不一致")
+        if previous is not None and previous != canonical:
+            raise Invalid(path, "指标在不同方言下解析不一致")
+        previous = canonical
+    return node, operands
+
+
+def _validate_dataset_metric_expression(text, fields, path, *, single=False):
+    if fields is None:
+        raise Invalid(path, "缺少数据集逻辑字段")
+    _, operands = _parse_dataset_metric_expression(text, fields, path, single=single)
     return operands if single else set()
 
 

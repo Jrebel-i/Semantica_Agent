@@ -13,7 +13,8 @@ import urllib.request
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import wraps
 from socket import SHUT_RDWR
 from threading import Event, Thread, Timer
 from time import monotonic
@@ -25,6 +26,7 @@ from sqlglot import exp
 
 from semantica_agent.core.llm_protocol import (
     PreparedLlmRequest,
+    ToolResponseError,
     decode_response,
     extract_raw_text_from_envelope,
     extract_usage_from_envelope,
@@ -35,6 +37,17 @@ from semantica_agent.core.llm_protocol import (
     parse_envelope_object,
     prepare_request,
     safe_utf8_byte_len,
+    validate_output_fields,
+)
+from semantica_agent.core.structured_output import (
+    _ERROR_LIMIT,
+    DecoderSpec,
+    ProtocolErrorInfo,
+    StructuredOutputProfile,
+    canonical_schema_json,
+    classify_protocol_error,
+    prepare_structured_request,
+    schema_is_closed_object,
 )
 from semantica_agent.request_budget import ModelBudget
 from semantica_agent.semantic_audit.diagnostics import (
@@ -756,7 +769,7 @@ def _extract_json_object(raw_text: str, *, stage: str, semantic: bool = False) -
     return parsed
 
 
-def serialize_semantic_request(
+def prepare_semantic_request(
     *,
     model: str,
     budget: ModelBudget,
@@ -766,24 +779,155 @@ def serialize_semantic_request(
     audit: bool = False,
     execution: dict | None = None,
     legacy_no_response_format: bool = False,
-) -> bytes:
+    profile=None,
+    model_cls=None,
+    protocol="openai_chat",
+    thinking_mode=None,
+    reasoning_effort=None,
+    use_max_completion_tokens=False,
+    anthropic_version=None,
+    auth_mode=None,
+):
     if execution is not None:
         payload = dict(payload, execution=execution)
-    body = dict(
-        model=model,
-        **({} if budget.omit_temperature else {"temperature": 0}),
-        max_tokens=budget.audit_output_limit if audit else budget.output,
-        **({} if legacy_no_response_format else {"response_format": {"type": "json_object"}}),
-        messages=[
-            dict(role="system", content=system_prompt),
-            dict(
-                role="user", content=json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            ),
-        ],
+    legacy = (
+        profile is None
+        and protocol == "openai_chat"
+        and not (thinking_mode or reasoning_effort or use_max_completion_tokens)
     )
-    if disable_thinking:
-        body["thinking"] = {"type": "disabled"}
-    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+    profile = profile or StructuredOutputProfile(
+        preferred_mode="prompt"
+        if legacy_no_response_format or protocol != "openai_chat"
+        else "json_object",
+        schema_name="semantic",
+        schema_version="v3",
+    )
+    prepared, decoder = prepare_structured_request(
+        protocol=protocol,
+        model=model,
+        system_prompt=system_prompt,
+        user_content=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        max_output_tokens=budget.audit_output_limit if audit else budget.output,
+        profile=profile,
+        model_cls=model_cls,
+        temperature=0,
+        disable_thinking=disable_thinking,
+        thinking_mode=thinking_mode,
+        reasoning_effort=reasoning_effort,
+        use_max_completion_tokens=use_max_completion_tokens,
+        anthropic_version=anthropic_version,
+        auth_mode=auth_mode,
+    )
+    if legacy or (budget.omit_temperature and protocol == "openai_chat"):
+        # Frozen plans hash the original key order, including response_format before messages.
+        body = json.loads(prepared.body_bytes)
+        if budget.omit_temperature:
+            body.pop("temperature", None)
+        if legacy:
+            body["messages"] = body.pop("messages")
+            if "thinking" in body:
+                body["thinking"] = body.pop("thinking")
+        prepared = replace(
+            prepared,
+            body_bytes=json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(),
+        )
+    return prepared, decoder
+
+
+def serialize_semantic_request(*, prepared=None, decoder=None, **kwargs) -> bytes:
+    return (prepared or prepare_semantic_request(**kwargs)[0]).body_bytes
+
+
+class ProtocolRejectedError(DualModelCallError):
+    def __init__(self, info: ProtocolErrorInfo, *, stage="protocol"):
+        super().__init__(
+            stage=stage, code="MIGRATION_MODEL_HTTP_ERROR", message="Unsupported request parameter"
+        )
+        self.info = info
+        self.retry_parameter = None
+
+
+def protocol_rejection(status, response, stage="protocol"):
+    if status in (400, 422):
+        try:
+            raw = response.read(_ERROR_LIMIT + 1)
+            if len(raw) > _ERROR_LIMIT:
+                return None
+            headers = getattr(response, "headers", None)
+            if hasattr(headers, "get_all"):
+                raw_lengths = headers.get_all("Content-Length") or []
+            elif isinstance(headers, dict):
+                raw_lengths = [
+                    v
+                    for k, v in headers.items()
+                    if isinstance(k, str) and k.lower() == "content-length"
+                ]
+            else:
+                raw_lengths = []
+            if len(raw_lengths) > 1:
+                return None
+            if len(raw_lengths) == 1:
+                entry = raw_lengths[0]
+                if not isinstance(entry, str) or "," in entry:
+                    return None
+                part = entry.strip(" \t")
+                if (
+                    not part
+                    or len(part) > 9
+                    or not part.isascii()
+                    or not part.isdigit()
+                    or int(part) != len(raw)
+                ):
+                    return None
+            remaining = getattr(response, "length", None)
+            if isinstance(remaining, int) and remaining > 0:
+                return None
+            info = classify_protocol_error(status, raw)
+        except (OSError, http.client.HTTPException, ValueError):
+            return None
+        if info.downgrade_eligible:
+            return ProtocolRejectedError(info, stage=stage)
+    return None
+
+
+def _inspect_prepared(prepared, decoder, protocol, model, limit):
+    info = inspect_request(protocol, prepared.body_bytes, include_prompt_mode=True)
+    if decoder:
+        schema = validate_output_fields(
+            protocol,
+            parse_envelope_object(prepared.body_bytes),
+            decoder.mode,
+            decoder.schema_name,
+            decoder.expected_tool_name,
+        )
+        if decoder.mode in ("json_schema", "forced_tool"):
+            if schema is None or not schema_is_closed_object(schema):
+                raise ValueError("prepared request schema is invalid")
+            if (
+                decoder.schema_sha256 is not None
+                and hashlib.sha256(canonical_schema_json(schema).encode("utf-8")).hexdigest()
+                != decoder.schema_sha256
+            ):
+                raise ValueError("prepared request schema digest mismatch")
+
+    if (
+        prepared.protocol != protocol
+        or prepared.model != model
+        or info["model"] != model
+        or info["max_output_tokens"] != limit
+        or prepared.max_output_tokens != limit
+        or info["reasoning_effort"] != prepared.reasoning_effort
+        or (
+            decoder
+            and (decoder.protocol != protocol or decoder.mode != info["structured_output_mode"])
+        )
+        or (
+            info["structured_output_mode"] == "forced_tool"
+            and not (decoder and decoder.expected_tool_name)
+        )
+    ):
+        raise ValueError("prepared request does not match protocol, model, auth, or output budget")
+    return info
 
 
 def _safe_extra_headers(extra_headers: dict[str, str] | None) -> dict[str, str]:
@@ -963,12 +1107,38 @@ class _ResponseAudit:
         )
 
 
+def _accept_prepared(method):
+    """Keep the legacy client interface for adapters that bind its public signature."""
+
+    @wraps(method)
+    def invoke(self, *, prepared=None, decoder=None, **kwargs):
+        if prepared is None and decoder is None:
+            return method(self, **kwargs)
+        request = {key: kwargs.pop(key) for key in ("model", "budget", "system_prompt", "payload")}
+        request.update(
+            audit=kwargs.pop("audit", False),
+            disable_thinking=kwargs.pop("disable_thinking", False),
+            execution=kwargs.pop("execution", None),
+            prepared=prepared,
+            decoder=decoder,
+        )
+        return self._dispatch_semantic(
+            request=request,
+            wire_limit=kwargs.pop("wire_limit", None),
+            response_byte_limit=kwargs.pop("response_byte_limit", None),
+            **kwargs,
+        )
+
+    return invoke
+
+
 class HttpPlatformDualModelClient:
     """OpenAI-compatible `/chat/completions` client exclusively using Platform SK."""
 
     def __init__(self, *, timeout_seconds: float = 90.0) -> None:
         self._timeout = timeout_seconds
 
+    @_accept_prepared
     def call_semantic_stage(
         self,
         *,
@@ -1021,6 +1191,8 @@ class HttpPlatformDualModelClient:
             body,
             budget.audit_output_limit if audit else budget.output,
             semantic=True,
+            prepared=request.get("prepared"),
+            decoder=request.get("decoder"),
             model=request["model"],
             wire_limit=wire_limit,
             response_byte_limit=response_byte_limit,
@@ -1050,6 +1222,7 @@ class HttpPlatformDualModelClient:
         execution: dict | None = None,
         connection_factory=None,
         prepared: PreparedLlmRequest | None = None,
+        decoder: DecoderSpec | None = None,
     ) -> dict[str, Any]:
         wire_limit, response_byte_limit = _transport_limits(
             budget, audit, wire_limit, response_byte_limit, strict=True
@@ -1081,17 +1254,11 @@ class HttpPlatformDualModelClient:
                 if protocol == "anthropic_messages"
                 else ("/responses" if protocol == "openai_responses" else "/chat/completions")
             )
-            info = inspect_request(protocol, prepared.body_bytes)
+            _inspect_prepared(prepared, decoder, protocol, model, expected_output)
             if (
-                prepared.protocol != protocol
-                or prepared.model != model
-                or prepared.endpoint_path != expected_path
+                prepared.endpoint_path != expected_path
                 or prepared.auth_mode != effective_auth
-                or prepared.max_output_tokens != expected_output
                 or prepared.reasoning_effort != reasoning_effort
-                or info["model"] != model
-                or info["max_output_tokens"] != expected_output
-                or info["reasoning_effort"] != reasoning_effort
             ):
                 raise ValueError(
                     "prepared request does not match protocol, model, auth, or output budget"
@@ -1126,7 +1293,9 @@ class HttpPlatformDualModelClient:
                 conn.request("POST", parsed.path, prepared.body_bytes, headers=headers)
                 with conn.getresponse() as response:
                     if response.status != 200:
-                        raise _gateway_http_error(stage, response.status)
+                        raise protocol_rejection(
+                            response.status, response, stage
+                        ) or _gateway_http_error(stage, response.status)
                     raw_bytes = response.read(wire_limit + 1)
                     audit_state.check_wire(raw_bytes, wire_limit)
         except (OSError, http.client.HTTPException, TimeoutError, ValueError) as exc:
@@ -1138,7 +1307,7 @@ class HttpPlatformDualModelClient:
         finally:
             conn.close()
         try:
-            decoded = decode_response(protocol, raw_bytes)
+            decoded = decoder.decode(raw_bytes) if decoder else decode_response(protocol, raw_bytes)
             usage = {
                 "prompt_tokens": decoded.input_tokens,
                 "completion_tokens": decoded.output_tokens,
@@ -1152,6 +1321,11 @@ class HttpPlatformDualModelClient:
             if decoded.truncated:
                 raise audit_state.limit("finish_length")
             reply = _extract_json_object(decoded.raw_text, stage=stage, semantic=True)
+        except ToolResponseError as exc:
+            audit_state.check_envelope(raw_bytes, cause=exc)
+            raise DualModelCallError(
+                stage=stage, code="MIGRATION_MODEL_INVALID_JSON", message="Invalid tool response"
+            ) from None
         except ValueError as exc:
             audit_state.check_envelope(raw_bytes, cause=exc)
             if is_truncated_envelope(protocol, raw_bytes):
@@ -1193,7 +1367,14 @@ class HttpPlatformDualModelClient:
         model=None,
         wire_limit=65_536,
         response_byte_limit=65_536,
+        prepared=None,
+        decoder=None,
     ):
+        if prepared:
+            _inspect_prepared(prepared, decoder, "openai_chat", model, max_tokens)
+            if prepared.body_bytes != req_body:
+                raise ValueError("prepared body mismatch")
+            req_body = prepared.body_bytes
         audit_state = _ResponseAudit(
             stage, call_id, model, max_tokens, len(req_body), semantic=semantic
         )
@@ -1211,6 +1392,11 @@ class HttpPlatformDualModelClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if isinstance(status, int) and status != 200:
+                    raise (
+                        semantic and protocol_rejection(status, resp, stage)
+                    ) or _gateway_http_error(stage, status)
                 content_length = (
                     (getattr(resp, "headers", {}).get("Content-Length") or "").strip()
                     if semantic
@@ -1239,13 +1425,20 @@ class HttpPlatformDualModelClient:
                 stage=stage, code="MIGRATION_MODEL_INVALID_RESPONSE", message="响应编码无效"
             ) from exc
         except urllib.error.HTTPError as exc:
-            raise _gateway_http_error(stage, exc.code) from exc
+            failure = (
+                semantic and protocol_rejection(exc.code, exc, stage)
+            ) or _gateway_http_error(stage, exc.code)
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise DualModelCallError(
                 stage=stage,
                 code="MIGRATION_MODEL_UNREACHABLE",
                 message=f"Platform model gateway unreachable during {stage}: {type(exc).__name__}",
             ) from exc
+
+        else:
+            failure = None
+        if failure:
+            raise failure
 
         try:
             outer = parse_envelope_object(raw_bytes) if semantic else json.loads(raw_resp)
@@ -1281,7 +1474,17 @@ class HttpPlatformDualModelClient:
                     raise ValueError("Model refused completion")
             if limited:
                 raise audit_state.limit("finish_length")
-            if finish not in (None, "stop"):
+            if decoder and decoder.expected_tool_name:
+                try:
+                    content = decoder.decode(raw_bytes).raw_text
+                except ValueError:
+                    raise DualModelCallError(
+                        stage=stage,
+                        code="MIGRATION_MODEL_INVALID_JSON",
+                        message="Invalid tool response",
+                    ) from None
+                content_bytes = safe_utf8_byte_len(content)
+            elif finish not in (None, "stop"):
                 raise ValueError("Incomplete model output")
             if semantic:
                 if content_bytes is None:

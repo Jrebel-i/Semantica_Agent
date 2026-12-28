@@ -1211,8 +1211,7 @@ def test_disagreement_preserves_both_originals(warehouse, sources, a, b):
     assert not run["proposal_id"]
 
 
-@pytest.mark.parametrize("edit", [None, "sql", "unit", "required_filters", "dataset"])
-def test_verified_logical_mapping_and_metric_change_together(warehouse, sources, edit):
+def test_verified_logical_mapping_and_pending_precision_change_together(warehouse, sources):
     import yaml
     from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, commit_adp, native_files
 
@@ -1240,44 +1239,16 @@ def test_verified_logical_mapping_and_metric_change_together(warehouse, sources,
     assert all(r["phase"] == "merged" for r in runs), runs
     item = data(client.get(REVIEW + "/items/" + runs[0]["proposal_id"]))
     files = {f["file_path"]: f["structured_doc"] for f in item["files"]}
-    assert set(files) >= {MODEL, MAPPING, ONTOLOGY} and len(files) == 4
+    assert set(files) >= {MAPPING, ONTOLOGY} and MODEL not in files
+    (pending,) = files[ONTOLOGY]["annotations"]["semantica"]["pending_metrics"]
+    assert "精度" in pending["pending_reason"] and pending["knowledge_refs"]
     assert files[ONTOLOGY]["ontology"][0] == docs[ONTOLOGY]["ontology"][0]
     assert files[MAPPING]["concept_mappings"][0] == docs[MAPPING]["concept_mappings"][0]
     assert (
         files[MAPPING]["concept_mappings"][1]["object_mappings"][0]["expression"]
         == "orders.os_type"
     )
-    assert files[MODEL]["datasets"][0]["metrics"][0] == ds["metrics"][0]
-    assert files[MODEL]["datasets"][0]["metrics"][1]["expression"]["sql"] == "SUM(pay_amount)"
-    if edit is None:
-        data(decide(client, item))
-        return
-    changes = [{k: f[k] for k in ("file_path", "operation", "yaml_content")} for f in item["files"]]
-    model = next(f for f in changes if f["file_path"] == MODEL)
-    doc = yaml.safe_load(model.pop("yaml_content"))
-    model["structured_doc"] = doc
-    metric = doc["datasets"][0]["metrics"][1]
-    ext = metric["nonportable_extensions"][0]["data"]
-    if edit == "sql":
-        metric["expression"]["sql"] = "AVG(pay_amount)"
-    elif edit == "dataset":
-        from copy import deepcopy
-
-        ds = deepcopy(doc["datasets"][0])
-        ds["name"] = "other_orders"
-        ds["metrics"] = [doc["datasets"][0]["metrics"].pop()]
-        doc["datasets"].append(ds)
-    elif edit == "unit":
-        ext["unit"] = "万元"
-    else:
-        ext["required_filters"] = ["pay_amount > 0"]
-    path = REVIEW + "/items/" + item["proposal_id"]
-    edited = data(client.patch(path + "/draft", json=dict(expected_revision=1, files=changes)))
-    response = decide(client, edited)
-    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED", (
-        response.text[:300]
-    )
-    assert not data(client.get(path))["decisions"]
+    data(decide(client, item))
 
 
 def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
@@ -1659,7 +1630,7 @@ def test_formula_nested_equality_preserves_operands_and_existing_metric_identity
 @pytest.mark.parametrize(
     "sql", ["SUM(amount_cny)", "SUM(CASE WHEN group_code = 'G1' THEN amount_cny ELSE 0 END)"]
 )
-def test_formula_unbound_physical_sql_cannot_create_pending_asset(sql):
+def test_formula_unbound_physical_sql_without_spans_requires_review(sql):
     from test_semantic_extract import TARGET, formula_batch
 
     from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
@@ -1669,15 +1640,14 @@ def test_formula_unbound_physical_sql_cannot_create_pending_asset(sql):
     assert not issues
     claim = Claim(rules[source["id"]][0])
     plan = NativePlan({}, [claim], True)
-    with pytest.raises(ValueError, match="物理字段"):
-        plan.build()
-    assert not plan.unassigned and not plan.docs and not claim.destination
+    assert not plan.build() and plan.review_blockers[0]["code"] == "EVIDENCE_MISSING"
+    assert not plan.unassigned and not plan.docs and claim.destination == "review_blocker"
 
 
-@pytest.mark.parametrize(
-    "peer, blocker", [("g1", "物理字段"), ("amount", "物理字段"), ("status", "指标依赖的有效期")]
-)
-def test_formula_same_batch_only_checks_periods_of_exact_sql_operands(peer, blocker):
+@pytest.mark.parametrize("peer", ["g1", "amount", "status"])
+def test_sql_literals_and_columns_do_not_reference_business_periods(peer):
+    from types import SimpleNamespace
+
     from test_semantic_extract import CASE_SQL, TARGET, formula_batch
 
     from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
@@ -1686,7 +1656,10 @@ def test_formula_same_batch_only_checks_periods_of_exact_sql_operands(peer, bloc
     rules, issues = validate_extract(TARGET, [source], answer)
     assert not issues
     rule = rules[source["id"]][0]
-    current = Claim(rule.model_copy(update=dict(target="Current", object="Current")))
+    current = Claim(
+        rule.model_copy(update=dict(target="Current", object="Current")),
+        [SimpleNamespace(anchor=source["anchor"])],
+    )
     earlier = Claim(
         rule.model_copy(
             update=dict(
@@ -1700,13 +1673,13 @@ def test_formula_same_batch_only_checks_periods_of_exact_sql_operands(peer, bloc
         )
     )
     plan = NativePlan({}, [current, earlier], True)
-    with pytest.raises(ValueError, match=blocker):
-        plan.build()
-    assert not current.destination and not plan.unassigned
+    assert plan.build() and not plan.review_blockers
+    assert current.destination == earlier.destination == "pending_metrics"
+    assert not plan.assets[current.ref].payload["depends_on_metrics"]
 
 
 @pytest.mark.parametrize("column", ["pay_amount", "unbound_total"])
-def test_missing_sql_field_stays_blocked_without_fake_dataset(warehouse, sources, column):
+def test_missing_sql_field_stays_pending_without_fake_dataset(warehouse, sources, column):
     from native_adp_helpers import commit_adp, native_files
 
     client = warehouse[0]
@@ -1715,9 +1688,11 @@ def test_missing_sql_field_stays_blocked_without_fake_dataset(warehouse, sources
     commit_adp(client, native_files()[:1])
     build_release(client)
     (run,) = migrate(client, "sql")
-    assert run["phase"] == "blocked" and not run["proposal_id"] and "物理" in run["blocker"], run
-    with warehouse[2]() as db:
-        assert not db.scalar(select(DistillationProposal).filter_by(source="migration"))
+    assert run["phase"] == "merged" and run["coverage"]["destinations"] == {"pending_metrics": 1}
+    item = data(client.get(REVIEW + "/items/" + run["proposal_id"]))
+    paths = [f["file_path"] for f in item["files"]]
+    assert any(p.startswith("knowledge/") for p in paths)
+    assert not any(p.startswith("semantic_models/") for p in paths)
 
 
 def test_effective_periods_coexist_and_overlapping_variants_keep_both_sides():
@@ -1772,7 +1747,7 @@ def test_effective_periods_coexist_and_overlapping_variants_keep_both_sides():
 
 
 @pytest.mark.parametrize("suffix", ("manual", "retained_v2"))
-def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_ids(
+def test_manual_metric_with_uncompiled_precision_blocks_scenario_but_reuses_rule(
     warehouse, sources, suffix
 ):
     import yaml
@@ -1824,18 +1799,18 @@ def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_i
     )
     build_release(client)
     runs = migrate(client, "manual")
-    assert len(runs) == 3 and all(
-        r["coverage"]["destinations"] == {"reuse": 1} and not r["proposal_id"] for r in runs
-    ), [(r["target"], r["blocker"]) for r in runs]
-    refs = {
-        link["target_ref"]
-        for run in runs
-        for row in data(
-            client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence")
-        )["items"]
-        for link in row["rules"]
+    by_target = {r["target"]: r for r in runs}
+    assert "METRIC_CONFLICT" in by_target["GMV"]["blocker"]
+    assert "依赖指标" in by_target["大盘"]["blocker"]
+    assert not any(r["proposal_id"] for r in runs)
+    reused = by_target["订单编号"]
+    assert reused["coverage"]["destinations"] == {"reuse": 1}
+    evidence = data(
+        client.get(REVIEW + "/synthesis-runs/" + reused["synthesis_run_id"] + "/evidence")
+    )
+    assert {link["target_ref"] for row in evidence["items"] for link in row["rules"]} == {
+        f"rule:air__{suffix}"
     }
-    assert refs == {f"rule:air__{suffix}", f"scenario:air__{suffix}", "metric:air__gmv"}
 
 
 def test_review_round2_guards_statements_identity_and_non_overlapping_concept_rules():

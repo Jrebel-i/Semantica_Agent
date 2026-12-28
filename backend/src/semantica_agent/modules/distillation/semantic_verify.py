@@ -1,10 +1,12 @@
 """Stage 2 verification over authorized, immutable evidence spans."""
 
+import json
 import re
 import sys
 import unicodedata
 from collections import defaultdict, deque
 from collections.abc import Iterator
+from dataclasses import replace
 from functools import cache, lru_cache, partial
 from hashlib import sha256
 from itertools import chain, zip_longest
@@ -65,6 +67,7 @@ from semantica_agent.semantic_audit.wire import (
 )
 
 from . import semantic_extract as legacy
+from . import synthesis
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
 from .formula_syntax import (
     aggregate_in_prose,
@@ -80,7 +83,6 @@ from .semantic_wire import (
     normalize_extract,
     repair_payload,
 )
-from .synthesis import serialize
 from .synthesis_records import CallOutcome, NodeCallSpec, digest
 
 PROTOCOL_V3 = "verify-v3"
@@ -1447,16 +1449,105 @@ def _schema_text(schema):
     return canonical_bytes(schema.model_json_schema()).decode()
 
 
-def request(model, prompt, payload, schema, *, audit=False):
+def request(model, prompt, payload, schema, *, audit=False, stage=None):
     system = prompt + "\n" + _schema_text(schema)
-    return serialize(
+    options = dict(disable_thinking=model.disable_thinking)
+    if synthesis.configured(model):
+        family = stage or {
+            _EXTRACT: "extract",
+            _REPAIR: "repair",
+            _INVENTORY: "inventory",
+            _AUDIT: "audit",
+            _RELATION: "reduce",
+        }.get(prompt, "verify" if audit else "extract")
+        audit = audit or family in ("verify", "inventory", "audit")
+        visible = 32 + 220 * len(payload.get("pairs", ())) if family == "reduce" else 0
+        options = synthesis.stage_options(model, family, visible=visible)
+        options["model_cls"] = schema
+    return synthesis.serialize(model.window, model.model, system, payload, audit=audit, **options)
+
+
+def escalation_fallback(model, stage, escalation, original, error, prediction):
+    from semantica_agent.core.llm_protocol import inspect_request
+
+    fallback = escalation.structured_output_profile.after_rejection(error, request=original)
+    if not fallback:
+        return None
+    active = replace(escalation, structured_output_profile=fallback)
+    info = inspect_request(active.protocol, original.body_bytes)
+    effective = replace(
+        model,
+        window=active.window,
+        wire_limit=active.wire_limit,
+        protocol=active.protocol,
+        disable_thinking=active.disable_thinking or active.thinking_mode == "disabled",
+        supports_disable_thinking=False,
+        structured_output_profile=fallback,
+    )
+    if isinstance(prediction, dict):
+        _validate_prediction(effective, stage, prediction)
+    else:
+        synthesis.stage_options(effective, stage, visible=prediction)
+    prepared, _ = active.prepare_semantic(
+        info["system_prompt"],
+        info["user_content"],
+        active.window.output_reserve,
+        Stage2ExtractWireV3,
+    )
+    return fallback, prepared.body_bytes
+
+
+def stage_schema(stage):
+    return {
+        "inventory": InventoryWireV3,
+        "audit": AuditWireV3,
+        "verify": AuditWireV3,
+        "reduce": ReduceRelationResponse,
+    }.get(synthesis.stage_family(stage), Stage2ExtractWireV3)
+
+
+def fallback_request(model, stage, body, error, visible):
+    from semantica_agent.core.llm_protocol import PreparedLlmRequest, inspect_request
+
+    profile = model.structured_output_profile
+    protocol = model.protocol
+    info = inspect_request(protocol, body, include_prompt_mode=True)
+    original = PreparedLlmRequest(
+        protocol,
+        {
+            "openai_chat": "/chat/completions",
+            "openai_responses": "/responses",
+            "anthropic_messages": "/v1/messages",
+        }[protocol],
+        body,
+        model.auth_mode,
+        {},
+        model.model,
+        info["max_output_tokens"],
+        info["reasoning_effort"],
+    )
+    fallback = profile.after_rejection(error, request=original)
+    if fallback is None:
+        return None
+    family = synthesis.stage_family(stage)
+    if isinstance(visible, dict):
+        visible = _validate_prediction(
+            replace(model, structured_output_profile=fallback), family, visible
+        )
+    schema = stage_schema(family)
+    payload = json.loads(info["user_content"])
+    if family == "reduce":
+        visible = 32 + 220 * len(payload.get("pairs", ()))
+    prepared, _ = synthesis.prepare(
         model.window,
         model.model,
-        system,
+        info["system_prompt"],
         payload,
-        disable_thinking=model.disable_thinking,
-        audit=audit,
+        audit=family in ("inventory", "audit", "verify") or stage.startswith("red_audit_"),
+        model_cls=schema,
+        **synthesis.stage_options(model, stage, profile=fallback, visible=visible),
     )
+    return fallback, prepared.body_bytes
 
 
 def _wire(sources, *, blind=False):
@@ -1484,20 +1575,16 @@ def calibration(model, stage):
         if stage in ("extract", "repair")
         else model.window.audit_output_reserve
     )
-    return planning.cold_calibration(output_tokens=output, disable_thinking=model.disable_thinking)
+    disabled = (
+        synthesis.stage_options(model, stage)["thinking_mode"] == "disabled"
+        if synthesis.configured(model)
+        else model.disable_thinking
+    )
+    return planning.cold_calibration(output_tokens=output, disable_thinking=disabled)
 
 
 def _check_prediction(model, stage, group, *, candidate=None, inventory=(), decision=None):
-    if len(group) == 1:
-        return
-    family = "stage2_" + stage
-    capacity = model.window.capacity_for(
-        stage_family=family, wire_limit=model.wire_limit, disable_thinking=model.disable_thinking
-    )
-    profile = calibration(model, stage)
-    estimate = planning.estimate_stage(
-        family,
-        calibration=profile,
+    inputs = dict(
         sources=len(group),
         source_bytes=sum(len(s["text"].encode()) for s in group),
         mentions=sum(len(s["mentions"]) for s in group),
@@ -1508,10 +1595,35 @@ def _check_prediction(model, stage, group, *, candidate=None, inventory=(), deci
         )
         if decision
         else 0,
-        reasoning_reserve=capacity.reasoning_tokens,
     )
+    # S16 permits a singleton to exceed predictions on its initial attempt.
+    # Keep its inputs so a protocol downgrade can revalidate the full capacity.
+    if len(group) > 1:
+        _validate_prediction(model, stage, inputs)
+    return inputs
+
+
+def _validate_prediction(model, stage, inputs):
+    configured = synthesis.configured(model)
+    family = "stage2_" + stage
+    capacity = model.window.capacity_for(
+        stage_family=family,
+        wire_limit=model.wire_limit,
+        disable_thinking=(
+            synthesis.stage_options(model, stage)["thinking_mode"] == "disabled"
+            if configured
+            else model.disable_thinking
+        ),
+    )
+    profile = calibration(model, stage)
+    estimate = planning.estimate_stage(
+        family, calibration=profile, reasoning_reserve=capacity.reasoning_tokens, **inputs
+    )
+    if configured:
+        synthesis.stage_options(model, stage, visible=estimate.visible_tokens)
     if not planning.prediction_fits(estimate, capacity, calibration=profile):
         raise BudgetError("预计输出超过模型容量")
+    return estimate.visible_tokens
 
 
 def _spec(journal, group, call, *, parent=None, path="", harvest=None):
@@ -1712,6 +1824,14 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
                 validate_cached=cached,
             )
 
+            if synthesis.configured(model):
+                call["prediction_inputs"] = _check_prediction(
+                    model,
+                    "inventory" if blind else "audit",
+                    group,
+                    candidate=part,
+                    inventory=[own[k] for k in keys if k in own],
+                )
             return _spec(journal, group, call, parent=parent, path=path)
 
         builders[role] = build
@@ -2036,8 +2156,13 @@ def _primary_tree(
 
     def build(group, *, parent=None, path=""):
         keys = [s["id"] for s in group]
+        escalation = getattr(getattr(journal.calls, "policy", None), "escalation", None)
+        configured = synthesis.configured(primary) or getattr(
+            escalation, "structured_output_profile", None
+        )
+        if repair or configured:
+            prediction_inputs = _check_prediction(primary, stage, group, decision=decision)
         if repair:
-            _check_prediction(primary, stage, group, decision=decision)
             prior = candidate.subset(keys)
             payload = dict(
                 target=target,
@@ -2082,6 +2207,7 @@ def _primary_tree(
             request_bytes=packet,
             inputs=keys,
             model_spec=primary,
+            **(dict(prediction_inputs=prediction_inputs) if configured else {}),
             role="primary",
             protocol_version=PROTOCOL_V3,
             group_digest=digest(keys),

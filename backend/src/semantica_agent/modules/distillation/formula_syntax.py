@@ -1,4 +1,4 @@
-"""Recognize verbatim aggregate evidence. This does not authorize native execution."""
+"""Recognize aggregate evidence and validate bounded executable dataset syntax."""
 
 import re
 import unicodedata
@@ -6,7 +6,12 @@ import unicodedata
 import sqlglot
 from sqlglot import exp
 
-from semantica_agent.modules.semantics.scoped import DIALECTS, _is_zero_literal, parse
+from semantica_agent.modules.semantics.scoped import (
+    DIALECTS,
+    _is_zero_literal,
+    _parse_dataset_metric_expression,
+    parse,
+)
 from semantica_agent.semantic_audit.grounding import (
     split_top_level_assignment as split_top_level_assignment,
 )
@@ -19,6 +24,8 @@ _ROOTS = (exp.Sum, exp.Count, exp.Avg, exp.Min, exp.Max)
 _ARITHMETIC = {exp.Add: "+", exp.Sub: "-", exp.Mul: "*", exp.Div: "/"}
 _COMPARISONS = {exp.EQ: "=", exp.NEQ: "<>", exp.LT: "<", exp.LTE: "<=", exp.GT: ">", exp.GTE: ">="}
 _TOKEN = re.compile(r"'(?:''|[^'\\])*'|[a-zA-Z_]\w*|\d+(?:\.\d+)?|<>|!=|<=|>=|\S", re.ASCII)
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DATASET_SYMBOL = re.compile(r"[0-9]+(?:\.[0-9]+)?|<>|!=|<=|>=|[(),.+*/=<>-]")
 _MAX_DEPTH = 32
 _MAX_NODES = 256
 
@@ -76,11 +83,12 @@ def aggregate_in_prose(expression: str) -> str | None:
 class _Aggregate:
     """Consume the source alongside the AST. SQLGlot can insert THEN or drop a final comma."""
 
-    def __init__(self, tokens, *, allow_nonzero_else: bool = False):
+    def __init__(self, tokens, *, allow_nonzero_else: bool = False, require_ascii: bool = False):
         self.tokens = iter(tokens)
         self.current = next(self.tokens, None)
         self.columns = set()
         self.allow_nonzero_else = allow_nonzero_else
+        self.require_ascii = require_ascii
 
     def take(self, expected):
         if self.current != expected:
@@ -138,7 +146,11 @@ class _Aggregate:
         elif not outer and isinstance(node, exp.Column):
             parts = []
             for part in node.parts:
-                if not isinstance(part, exp.Identifier) or part.quoted:
+                if (
+                    not isinstance(part, exp.Identifier)
+                    or part.quoted
+                    or (self.require_ascii and not _IDENTIFIER.fullmatch(part.name))
+                ):
                     raise ValueError
                 if parts:
                     self.take(".")
@@ -257,31 +269,49 @@ def expression_tokens(expression: str) -> list[str]:
     ]
 
 
-def dataset_operands(expression, root):
+def _bounded_dataset_tokens(expression):
     if (
         len(expression) > 2000
         or any(not ch.isascii() and ch.isspace() for ch in expression)
+        or "\u2800" in expression
         or _has_invisible_format(expression)
     ):
         raise ValueError
-    tokens = expression_tokens(expression)
+    tokens = []
     depth = 0
-    for token in tokens:
+    for token in _TOKEN.findall(expression):
+        if _IDENTIFIER.fullmatch(token):
+            token = token.upper()
+        elif token == "!=":
+            token = "<>"
+        elif not token.startswith("'") and not _DATASET_SYMBOL.fullmatch(token):
+            raise ValueError
+        tokens.append(token)
         depth += (token == "(") - (token == ")")
         if not 0 <= depth <= _MAX_DEPTH or token in (";", "'"):
             raise ValueError
     if depth:
         raise ValueError
+    return tokens
+
+
+def _check_dataset_operands(tokens, root, *, executable):
     nodes = 0
     for current in root.walk():
         nodes += 1
         if nodes >= _MAX_NODES or current.depth > _MAX_DEPTH:
             raise ValueError
-    checker = _Aggregate(tokens)
+    checker = _Aggregate(tokens, allow_nonzero_else=False, require_ascii=executable)
+    if executable:
+        return checker.check_outer(root)
     checker.value(root, outer=True)
     if checker.current is not None or not checker.columns:
         raise ValueError
     return frozenset(checker.columns)
+
+
+def dataset_operands(expression, root):
+    return _check_dataset_operands(_bounded_dataset_tokens(expression), root, executable=False)
 
 
 def _aggregate_operands(
@@ -339,6 +369,32 @@ def aggregate_operands(expression: str) -> frozenset[str]:
 def verbatim_aggregate_operands(expression: str) -> frozenset[str]:
     """Return column identities for bounded Stage 2 aggregate evidence."""
     return _aggregate_operands(expression, allow_nonzero_else=True, allow_outer=True)
+
+
+def parse_executable_dataset_expression(
+    expression: str,
+) -> tuple[exp.Expression, frozenset[str]] | None:
+    """Return the unmodified Presto tree and physical operands after both dialect checks.
+
+    Source binding and physical type proof require the pinned schema.
+    """
+    try:
+        node, columns = _parse_dataset_metric_expression(
+            expression, None, "formula", require_division_guard=True
+        )
+    except (ValueError, RecursionError, OverflowError, sqlglot.errors.SqlglotError):
+        return None
+    qualifiers = {name.rsplit(".", 1)[0] for name in columns if "." in name}
+    longest = max(qualifiers, key=len, default="")
+    if any(name != longest and not longest.endswith("." + name) for name in qualifiers):
+        return None
+    return node, columns
+
+
+def executable_dataset_operands(expression: str) -> frozenset[str]:
+    """Recognize strict aggregate branches with outer arithmetic and rounding."""
+    parsed = parse_executable_dataset_expression(expression)
+    return parsed[1] if parsed is not None else frozenset()
 
 
 def valid_verbatim_aggregate(expression: str) -> bool:
