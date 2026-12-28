@@ -576,7 +576,7 @@ def latest_migration_call(session: Session, task_id: str) -> ZoneAMigrationCall 
     )
 
 
-def _is_replacement_task(task: ZoneAMigrationTask | None) -> bool:
+def is_replacement_task(task: ZoneAMigrationTask | None) -> bool:
     if not task or not task.batch_plan_sha256 or not task.batches:
         return False
     try:
@@ -588,7 +588,34 @@ def _is_replacement_task(task: ZoneAMigrationTask | None) -> bool:
 
 def is_frozen_replacement(factory: sessionmaker, task_id: str) -> bool:
     with factory() as session:
-        return _is_replacement_task(session.get(ZoneAMigrationTask, task_id))
+        return is_replacement_task(session.get(ZoneAMigrationTask, task_id))
+
+
+def semantic_execution(repair_protocol, partial_quarantine_enabled):
+    execution = dict(EXECUTION_V3, repair=repair_protocol)
+    if partial_quarantine_enabled:
+        execution["partial_quarantine_enabled"] = True
+    return execution
+
+
+def _batch_anchor(piece, execution):
+    data = piece.anchor()
+    if execution:
+        data["_execution"] = execution
+    return data
+
+
+def frozen_batches_match(task, pieces, generate_model, verify_model, *, semantic, execution):
+    if semantic and (task.generate_model, task.verify_model) != (generate_model, verify_model):
+        return False
+    try:
+        return len(pieces) == len(task.batches) and all(
+            row.number == n
+            and json.loads(row.anchor_json) == _batch_anchor(pieces[n - 1], execution)
+            for n, row in enumerate(task.batches, 1)
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _incomplete_ledger(stage="redact", call_id=None):
@@ -929,15 +956,13 @@ class Checkpoints:
     def select_frozen_repair(self, legacy_digest):
         with self.factory() as session:
             task = session.get(ZoneAMigrationTask, self.task_id)
-            if _is_replacement_task(task):
+            if is_replacement_task(task):
                 version = session.get(ZoneADocumentVersion, task.version_id)
                 self.digest = legacy_digest(version.parser_version, version.content_sha256)
                 self.repair_protocol = "replacement-v1"
 
     def freeze_semantic_v3(self, pieces, generate_model, verify_model):
-        execution = dict(EXECUTION_V3, repair=self.repair_protocol)
-        if self.partial_quarantine_enabled:
-            execution["partial_quarantine_enabled"] = True
+        execution = semantic_execution(self.repair_protocol, self.partial_quarantine_enabled)
         self._freeze(
             pieces,
             generate_model,
@@ -1053,12 +1078,6 @@ class Checkpoints:
         self._reconcile_ledgers(session, ledger_updates, full_expected=full_expected)
 
     def _freeze(self, pieces, generate_model, verify_model, *, semantic, execution=None):
-        def anchor(piece):
-            data = piece.anchor()
-            if execution:
-                data["_execution"] = execution
-            return data
-
         with self.factory.begin() as session:
             task = self.lock(session)
             task.status = "migrating"
@@ -1068,16 +1087,13 @@ class Checkpoints:
             if doc.latest_version_id == task.version_id:
                 doc.migration_status = "migrating"
             if task.batch_plan_sha256:
-                try:
-                    matches = len(pieces) == len(task.batches) and all(
-                        row.number == n and json.loads(row.anchor_json) == anchor(pieces[n - 1])
-                        for n, row in enumerate(task.batches, 1)
-                    )
-                except (TypeError, ValueError):
-                    matches = False
-                if not matches or (
-                    semantic
-                    and (task.generate_model, task.verify_model) != (generate_model, verify_model)
+                if not frozen_batches_match(
+                    task,
+                    pieces,
+                    generate_model,
+                    verify_model,
+                    semantic=semantic,
+                    execution=execution,
                 ):
                     raise DualModelCallError(
                         stage="plan",
@@ -1101,7 +1117,7 @@ class Checkpoints:
             task.batches = [
                 ZoneAMigrationBatch(
                     number=n,
-                    anchor_json=json.dumps(anchor(piece)),
+                    anchor_json=json.dumps(_batch_anchor(piece, execution)),
                     stage="generated" if legacy else "pending",
                     generated_json=legacy,
                 )

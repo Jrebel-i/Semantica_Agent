@@ -1,11 +1,15 @@
 import json
+import os
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from decimal import Decimal
 from hashlib import sha256
 from http.client import IncompleteRead
 from io import BytesIO
 from itertools import product
 from secrets import token_hex
+from threading import Barrier
 from urllib.error import HTTPError
 
 import pytest
@@ -14,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_document_snapshots import ZONE, confirm
 from test_operations_admin import _seed_user
+from test_postgres_projects import pg as pg
 
 from semantica_agent.app import create_app
 from semantica_agent.modules.documents.migrator import (
@@ -21,7 +26,13 @@ from semantica_agent.modules.documents.migrator import (
     HttpPlatformDualModelClient,
     serialize_semantic_request,
 )
-from semantica_agent.modules.documents.models import ZoneAMigrationCall, ZoneAMigrationTask
+from semantica_agent.modules.documents.models import (
+    ZoneADocument,
+    ZoneADocumentVersion,
+    ZoneAMigrationCall,
+    ZoneAMigrationTask,
+)
+from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.request_budget import ModelBudget
 
 MODELS = tuple(f"role-{i}" for i in range(3))
@@ -264,27 +275,32 @@ class Gateway:
 @pytest.fixture
 def env(migrated_settings_factory):
     settings, _ = migrated_settings_factory()
-    settings.stage1_verification_protocol = "semantic_v2"
-    settings.platform_model_budgets = dict.fromkeys(MODELS, BUDGET)
     admin = _seed_user(settings, user_id="admin", username="admin", role_id="admin")
     with TestClient(create_app(settings), headers=admin) as client:
-        gateway = Gateway()
-        client.app.state.zone_a_migration_client = gateway
-        res = client.post(
-            "/api/v1/projects",
-            json=dict(id="proj_kb", name="Example", type="knowledge_only", initial_members=[]),
-        )
-        assert res.status_code == 201, res.text
-        res = client.put(
-            "/api/v1/admin/platform-sk",
-            json=dict(
-                default_distill_model=MODELS[0],
-                default_verify_model=MODELS[1],
-                api_key=token_hex(24),
-            ),
-        )
-        assert res.status_code == 200, res.text
-        yield client, settings, gateway
+        yield semantic_environment(client)
+
+
+def semantic_environment(client):
+    settings = client.app.state.settings
+    settings.stage1_verification_protocol = "semantic_v2"
+    settings.platform_model_budgets = dict.fromkeys(MODELS, BUDGET)
+    gateway = Gateway()
+    client.app.state.zone_a_migration_client = gateway
+    res = client.post(
+        "/api/v1/projects",
+        json=dict(id="proj_kb", name="Example", type="knowledge_only", initial_members=[]),
+    )
+    assert res.status_code == 201, res.text
+    res = client.put(
+        "/api/v1/admin/platform-sk",
+        json=dict(
+            default_distill_model=MODELS[0],
+            default_verify_model=MODELS[1],
+            api_key=token_hex(24),
+        ),
+    )
+    assert res.status_code == 200, res.text
+    return client, settings, gateway
 
 
 def second(client):
@@ -1809,6 +1825,320 @@ def test_late_failure_cannot_erase_other_call(env, monkeypatch, state):
             )
 
 
+def failed_semantic_task(env, monkeypatch, *, replacement=False):
+    from semantica_agent.modules.documents import semantic_migration
+
+    client, settings, gateway = env
+    settings.zone_a_partial_quarantine_enabled = False
+    original = gateway.call_semantic_stage
+
+    def fail_audit(*, stage, **kwargs):
+        if stage == "audit_w1":
+            raise DualModelCallError(stage=stage, code="MIGRATION_MODEL_HTTP_ERROR", message="400")
+        return original(stage=stage, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway, "call_semantic_stage", fail_audit)
+        if replacement:
+            patch.setitem(semantic_migration.EXECUTION_V3, "repair", "replacement-v1")
+        task, _ = run(env)
+    assert task["error_code"] == "MIGRATION_MODEL_HTTP_ERROR"
+    return task
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "quarantine",
+        "model_policy",
+        "endpoint",
+        "escalation",
+        "execution",
+        "unchanged",
+        "replacement",
+        "legacy_resume",
+    ],
+)
+def test_failed_semantic_retry_uses_compatible_plan_once(env, monkeypatch, change):
+    client, settings, _ = env
+    task = failed_semantic_task(env, monkeypatch, replacement=change == "replacement")
+    tid = task["task_id"]
+    receipts = (
+        select(ZoneAMigrationCall.__table__)
+        .filter_by(task_id=tid)
+        .order_by(ZoneAMigrationCall.call_id)
+    )
+    with Session(client.app.state.engine) as db:
+        digest = db.get(ZoneAMigrationTask, tid).batch_plan_sha256
+        before = db.execute(receipts).all()
+        assert digest and {r.state for r in before} == {"succeeded", "failed"}
+
+    if change == "quarantine":
+        settings.zone_a_partial_quarantine_enabled = True
+    elif change == "model_policy":
+        settings.zone_a_disable_thinking_models = {MODELS[1]}
+    elif change == "endpoint":
+        settings.approved_litellm_base_urls = "https://new.example.test/v1"
+        with Session(client.app.state.engine) as db, db.begin():
+            config = db.get(PlatformModelConfig, "default")
+            config.base_url = settings.approved_litellm_base_urls
+            config.version += 1
+    elif change == "escalation":
+        settings.llm_escalation_model = MODELS[2]
+        settings.llm_escalation_protocol = "openai_chat"
+        settings.llm_escalation_stage1_task_cap = 1
+    elif change == "legacy_resume":
+        settings.stage1_verification_protocol = "legacy"
+    elif change == "execution":
+        with Session(client.app.state.engine) as db, db.begin():
+            batch = db.get(ZoneAMigrationTask, tid).batches[0]
+            anchor = json.loads(batch.anchor_json)
+            anchor["_execution"]["repair"] = "obsolete"
+            batch.anchor_json = json.dumps(anchor)
+    retry = client.post(f"{ZONE}/migration-tasks/{tid}/retry").json()["data"]
+    fresh = change in {"quarantine", "model_policy", "execution", "endpoint", "escalation"}
+    assert (retry["task_id"] != tid) == fresh
+    assert retry["attempt_count"] == task["attempt_count"] + 1
+    with Session(client.app.state.engine) as db:
+        old = db.get(ZoneAMigrationTask, tid)
+        assert old.stale_ignored == fresh and old.batch_plan_sha256 == digest
+        assert db.execute(receipts).all() == before
+        assert set(db.scalars(select(ZoneAMigrationTask.task_id))) == {tid, retry["task_id"]}
+
+    done = client.post(f"{ZONE}/migration-tasks/{retry['task_id']}/run").json()["data"]
+    assert done["stage"] == "staged_candidate", done
+    with Session(client.app.state.engine) as db:
+        current = db.get(ZoneAMigrationTask, retry["task_id"])
+        assert (current.batch_plan_sha256 != digest) == (fresh and change != "execution")
+        execution = json.loads(current.batches[0].anchor_json)["_execution"]
+        assert execution.get("partial_quarantine_enabled", False) == (change == "quarantine")
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "is_frozen",
+        "is_deprecated",
+        "latest_task_id",
+        "latest_version_id",
+        "published_version_id",
+        "snapshot_sha256",
+    ],
+)
+def test_retry_requires_current_writable_unpublished_version(env, monkeypatch, state, changed):
+    client, settings, _ = env
+    task = failed_semantic_task(env, monkeypatch)
+    tid = task["task_id"]
+    settings.zone_a_partial_quarantine_enabled = changed
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        doc = db.get(ZoneADocument, row.doc_id)
+        if state == "snapshot_sha256":
+            db.get(ZoneADocumentVersion, row.version_id).snapshot_sha256 = "a" * 64
+        elif state == "published_version_id":
+            doc.published_version_id = row.version_id
+        else:
+            setattr(doc, state, True if state.startswith("is_") else "superseded")
+    response = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert response.status_code == 409 and response.json()["code"] == "TASK_NOT_RETRYABLE"
+    with Session(client.app.state.engine) as db:
+        row = db.scalars(select(ZoneAMigrationTask)).one()
+        assert not row.stale_ignored and row.attempt_count == task["attempt_count"]
+
+
+def test_changed_semantic_retry_requires_semantic_deployment(env, monkeypatch):
+    client, settings, _ = env
+    tid = failed_semantic_task(env, monkeypatch)["task_id"]
+    settings.zone_a_partial_quarantine_enabled = True
+    settings.stage1_verification_protocol = "legacy"
+    response = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert response.status_code == 409 and response.json()["code"] == "TASK_NOT_RETRYABLE"
+    with Session(client.app.state.engine) as db:
+        row = db.scalars(select(ZoneAMigrationTask)).one()
+        assert row.task_id == tid and not row.stale_ignored and row.status == "failed"
+
+
+def test_pending_orphan_requires_reconciliation_before_repair(env):
+    client, _, gateway = env
+    gateway.mode = "timeout"
+    task, _ = run(env)
+    tid, cid = task["task_id"], task["outstanding_call_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        row.status, row.stage, row.job_id = "pending", "queued", None
+        row.attempt_count += 1
+    url = f"{ZONE}/migration-tasks/{tid}/retry"
+    blocked = client.post(url)
+    assert blocked.status_code == 409 and blocked.json()["code"] == "MODEL_RESULT_UNKNOWN"
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, tid)
+        assert row.job_id is None and row.outstanding_call_id == cid
+    assert client.post(url, params=dict(reconciled_call_id=cid)).status_code == 200
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, tid)
+        assert row.job_id and row.outstanding_call_id is None
+
+
+@pytest.mark.parametrize("mutation", ["policy", "attempt", "anchor"])
+def test_retry_revalidates_after_unlocked_planning(env, monkeypatch, mutation):
+    from sqlalchemy import event
+
+    from semantica_agent.modules.documents import semantic_migration
+
+    client, _, _ = env
+    tid = failed_semantic_task(env, monkeypatch)["task_id"]
+    prepare = semantic_migration.prepare_task_plan
+    engine = client.app.state.engine
+    active = set()
+
+    @event.listens_for(engine, "checkout")
+    def checkout(connection, *_):
+        assert not active
+        active.add(connection)
+
+    @event.listens_for(engine, "checkin")
+    def checkin(connection, *_):
+        active.discard(connection)
+
+    def concurrent_change(*args, **kwargs):
+        assert not active
+        result = prepare(*args, **kwargs)
+        with Session(engine) as db, db.begin():
+            if mutation == "policy":
+                db.get(PlatformModelConfig, "default").version += 1
+            elif mutation == "attempt":
+                db.get(ZoneAMigrationTask, tid).attempt_count += 1
+            else:
+                db.get(ZoneAMigrationTask, tid).batches[0].anchor_json = "{}"
+        return result
+
+    monkeypatch.setattr(semantic_migration, "prepare_task_plan", concurrent_change)
+    response = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert response.status_code == 409
+    with Session(engine) as db:
+        row = db.scalars(select(ZoneAMigrationTask)).one()
+        assert row.status == "failed" and not row.stale_ignored
+
+
+@pytest.mark.skipif(
+    not os.getenv("SEMANTICA_TEST_PG_BIN"), reason="requires isolated PostgreSQL tools"
+)
+def test_concurrent_retries_commit_one_replacement(pg, monkeypatch):
+    from semantica_agent.modules.documents import semantic_migration
+
+    environment = semantic_environment(pg[0])
+    client, settings, _ = environment
+    tid = failed_semantic_task(environment, monkeypatch)["task_id"]
+    settings.zone_a_partial_quarantine_enabled = True
+    prepared = Barrier(2, timeout=15)
+    prepare = semantic_migration.prepare_task_plan
+
+    def overlap(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        prepared.wait()
+        return result
+
+    monkeypatch.setattr(semantic_migration, "prepare_task_plan", overlap)
+    url = f"{ZONE}/migration-tasks/{tid}/retry"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        responses = list(workers.map(client.post, [url, url]))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    with Session(client.app.state.engine) as db:
+        old = db.get(ZoneAMigrationTask, tid)
+        fresh = db.scalars(select(ZoneAMigrationTask).filter_by(status="pending")).one()
+        assert old.stale_ignored and fresh.attempt_count == old.attempt_count + 1
+        assert db.get(ZoneADocument, old.doc_id).latest_task_id == fresh.task_id
+
+
+@pytest.mark.parametrize(
+    "protocol", ["stage1-semantic-v2", "stage1-semantic-v3", "invalid", "unmarked"]
+)
+def test_failed_generation_preserves_historical_plan(env, monkeypatch, protocol):
+    client, settings, _ = _legacy_gateway(env)
+    url = upload(client, "Sales are recorded.")
+    tid = _stop_before_first_call(monkeypatch, client, url + "/run", "invoke")["task_id"]
+    settings.stage1_verification_protocol = "semantic_v2"
+    with Session(client.app.state.engine) as db, db.begin():
+        task = db.get(ZoneAMigrationTask, tid)
+        digest = task.batch_plan_sha256
+        assert digest and not db.scalar(select(ZoneAMigrationCall))
+        task.status, task.failure_stage = "failed", "generate"
+        task.error_code = "INVALID_MENTION"
+        batch = task.batches[0]
+        batch.stage = "generate_failed"
+        anchor = json.loads(batch.anchor_json)
+        if protocol != "unmarked":
+            anchor["_execution"] = {"protocol": protocol}
+        batch.anchor_json = saved = json.dumps(anchor)
+    response = client.post(url + "/retry")
+    assert response.status_code == 200 and response.json()["data"]["task_id"] != tid
+    with Session(client.app.state.engine) as db:
+        old = db.get(ZoneAMigrationTask, tid)
+        assert old.stale_ignored and old.batch_plan_sha256 == digest
+        assert old.batches[0].anchor_json == saved and old.batches[0].stage == "generate_failed"
+
+
+def test_legacy_invalid_mention_replans_without_erasing_checkpoint(env, monkeypatch):
+    client, _, gateway = _legacy_gateway(env)
+
+    def invalid(**kwargs):
+        raise DualModelCallError(stage="generate", code="INVALID_MENTION", message="invalid")
+
+    monkeypatch.setattr(gateway, "generate_structured_candidates", invalid)
+    task, _ = run(env)
+    assert task["error_code"] == "INVALID_MENTION"
+    tid = task["task_id"]
+    with Session(client.app.state.engine) as db:
+        old = db.get(ZoneAMigrationTask, tid)
+        digest = old.batch_plan_sha256
+        anchor = old.batches[0].anchor_json
+        calls = db.execute(select(ZoneAMigrationCall.__table__)).all()
+        assert calls and digest
+    response = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert response.status_code == 200 and response.json()["data"]["task_id"] != tid
+    with Session(client.app.state.engine) as db:
+        old = db.get(ZoneAMigrationTask, tid)
+        assert old.stale_ignored and old.batch_plan_sha256 == digest
+        assert old.batches[0].anchor_json == anchor and old.batches[0].stage == "generate_failed"
+        assert db.execute(select(ZoneAMigrationCall.__table__)).all() == calls
+
+
+def test_unchanged_replacement_budget_cannot_restart(env, monkeypatch):
+    client, _, _ = env
+    tid = failed_semantic_task(env, monkeypatch, replacement=True)["task_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        db.get(ZoneAMigrationTask, tid).error_code = "MIGRATION_BUDGET_EXHAUSTED"
+    response = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert response.status_code == 409 and response.json()["code"] == "TASK_NOT_RETRYABLE"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_changed_plan_requires_reconciliation_before_fresh_retry(env, interrupted):
+    client, settings, gateway = env
+    gateway.mode = "timeout"
+    task, _ = run(env)
+    tid = task["task_id"]
+    call_id = task["outstanding_call_id"]
+    assert call_id
+    if interrupted:
+        with Session(client.app.state.engine) as db, db.begin():
+            row = db.get(ZoneAMigrationTask, tid)
+            row.status, row.stage, row.error_code = "migrating", "generating", None
+            row.updated_at -= timedelta(days=1)
+            db.get(ZoneAMigrationCall, call_id).state = "sent"
+    settings.zone_a_partial_quarantine_enabled = True
+    url = f"{ZONE}/migration-tasks/{tid}/retry"
+    blocked = client.post(url)
+    assert blocked.status_code == 409 and blocked.json()["code"] == "MODEL_RESULT_UNKNOWN"
+    with Session(client.app.state.engine) as db:
+        old = db.get(ZoneAMigrationTask, tid)
+        assert old.outstanding_call_id == call_id and not old.stale_ignored
+        assert list(db.scalars(select(ZoneAMigrationTask.task_id))) == [tid]
+    retry = client.post(url, params=dict(reconciled_call_id=call_id)).json()["data"]
+    assert retry["task_id"] != tid
+
+
 def test_semantic_window_replan_preserves_receipts(env):
     client, settings, g = env
     settings.platform_model_budgets[MODELS[1]] = BUDGET.model_copy(
@@ -1945,3 +2275,109 @@ def test_legacy_output_limit_does_not_replan_to_semantic(env, generate_failed):
     assert retried["task_id"] == tid
     done = client.post(url + "/run").json()["data"]
     assert done["stage"] == "staged_candidate" and len(gateway.verify_calls) == 2
+
+
+@pytest.mark.parametrize("bad_json", ["{malformed", "[[]]", "[" * 10000 + "]" * 10000])
+def test_corrupted_completed_stages_refuses_destructive_legacy_reset(env, bad_json):
+    client, _, _, task = _legacy_verify_failure(env)
+    tid = task["task_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        row.error_code = "MIGRATION_MODEL_OUTPUT_LIMIT"
+        row.failure_stage = "generate"
+        row.completed_stages_json = bad_json
+        row.outstanding_call_id = None
+        row.batches[0].stage = "generate_failed"
+        row.batches[0].generated_json = None
+        original_digest = row.batch_plan_sha256
+    res = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert res.status_code == 409 and res.json()["code"] == "TASK_NOT_RETRYABLE"
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, tid)
+        assert row.batch_plan_sha256 == original_digest
+        assert row.completed_stages_json == bad_json
+        assert len(row.batches) == 1
+
+
+def test_corrupted_completed_stages_blocks_legacy_window_replacement(env):
+    client, settings, _, task = _legacy_verify_failure(env)
+    settings.stage1_verification_protocol = "legacy"
+    tid = task["task_id"]
+    deep_json = "[" * 10000 + "]" * 10000
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        row.error_code = "MODEL_WINDOW_EXCEEDED"
+        row.failure_stage = "verify"
+        row.completed_stages_json = deep_json
+        row.outstanding_call_id = None
+        original_digest = row.batch_plan_sha256
+    res = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert res.status_code == 409 and res.json()["code"] == "TASK_NOT_RETRYABLE"
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, tid)
+        assert row.batch_plan_sha256 == original_digest
+        assert row.completed_stages_json == deep_json
+
+
+def test_corrupted_completed_stages_blocks_pending_orphan_repair(env):
+    from semantica_agent.modules.jobs.models import BackgroundJob
+
+    client, _, _ = env
+    url = upload(client, "revenue = price - cost")
+    tid = url.split("/")[-1]
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        if row.job_id:
+            job = db.get(BackgroundJob, row.job_id)
+            if job is not None:
+                db.delete(job)
+            row.job_id = None
+        row.completed_stages_json = "{malformed"
+    res = client.post(f"{url}/retry")
+    assert res.status_code == 409 and res.json()["code"] == "TASK_NOT_RETRYABLE"
+    with Session(client.app.state.engine) as db:
+        row = db.get(ZoneAMigrationTask, tid)
+        assert row.job_id is None
+        assert row.completed_stages_json == "{malformed"
+
+
+def test_concurrent_policy_change_to_unbudgeted_model_returns_409(env, monkeypatch):
+    from semantica_agent.modules.documents import usecases as doc_usecases
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    client, _, g = env
+    g.mode = "bad_quote"
+    task, _ = run(env)
+    tid = task["task_id"]
+    real_resolve = doc_usecases.resolve_model_policy
+
+    def race_resolve(*args, **kwargs):
+        with Session(client.app.state.engine) as db, db.begin():
+            cfg = db.get(PlatformModelConfig, "default")
+            cfg.default_distill_model = "unbudgeted-model"
+            cfg.version += 1
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(doc_usecases, "resolve_model_policy", race_resolve)
+    res = client.post(f"{ZONE}/migration-tasks/{tid}/retry")
+    assert res.status_code == 409
+    assert res.json()["code"] == "TASK_NOT_RETRYABLE"
+
+
+def test_exhausted_replacement_task_cannot_supersede_when_no_plan_fits(env, monkeypatch):
+    from semantica_agent.modules.documents import semantic_migration as sm
+
+    client, settings, _ = env
+    settings.stage1_max_reserved_input_tokens = 1024
+    settings.zone_a_partial_quarantine_enabled = False
+    with monkeypatch.context() as sub:
+        sub.setitem(sm.EXECUTION_V3, "repair", "replacement-v1")
+        task, _ = run(env)
+    assert task["error_code"] == "MIGRATION_BUDGET_EXHAUSTED"
+    tid = task["task_id"]
+    url = f"{ZONE}/migration-tasks/{tid}/retry"
+    assert client.post(url).status_code == 409
+    settings.platform_model_budgets[MODELS[0]] = BUDGET.model_copy(update=dict(window=8501))
+    assert client.post(url).status_code == 409
+    with Session(client.app.state.engine) as db:
+        assert not db.get(ZoneAMigrationTask, tid).stale_ignored
