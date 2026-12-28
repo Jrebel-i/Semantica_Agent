@@ -4,6 +4,7 @@ import {
   Search,
 } from 'lucide-react';
 import { CreateRecordDialog, RecordSelect, SystemRecordDetail, SystemRecordList, useSystemRecords } from './SystemRecords';
+import { AccessibleModal } from './AccessibleModal';
 import { Button } from './ui/Button';
 import { PageHeader } from './ui/PageHeader';
 import { Toolbar } from './ui/Toolbar';
@@ -57,6 +58,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
   const [stateFilter, setStateFilter] = useState<JobState | ''>('');
   const [lookupJobId, setLookupJobId] = useState('');
   const [recovering, setRecovering] = useState(false);
+  const [recoverConfirmOpen, setRecoverConfirmOpen] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState<{
     summary: RecoverySummary;
     requestId: string | null;
@@ -216,7 +218,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
           leadingIcon={<Plus size={16} />} onClick={() => { setFormError(null); setCreateOpen(true); }}>提交任务</Button>} />
       <Panel variant="subtle" title="全平台恢复" description="扫描所有项目，补投待发送任务并核对超时租约。外部结果未知时不会自动重发。"
         actions={<Button data-testid="btn-recover-jobs" loading={recovering} disabled={formSubmitting}
-          leadingIcon={<RefreshCw size={16} />} onClick={() => void handleRecover()}>
+          leadingIcon={<RefreshCw size={16} />} onClick={() => setRecoverConfirmOpen(true)}>
           {recovering ? '正在扫描并恢复…' : '扫描并恢复中断任务'}
         </Button>}>
       {recoveryError && <Notice tone="danger">{recoveryError}</Notice>}
@@ -348,6 +350,25 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
           <span>允许在租约超时后自动重试（非幂等任务超时将转待核对）</span>
         </label>
       </CreateRecordDialog>
+
+      <AccessibleModal
+        open={recoverConfirmOpen}
+        testId="recover-jobs-confirm-modal"
+        title="确认执行全平台任务恢复扫描"
+        description="将扫描所有项目的后台任务队列，补投待发送任务并核对超时租约。外部结果未知的任务不会自动重发。"
+        onClose={() => { if (!recovering) setRecoverConfirmOpen(false); }}
+        footer={<>
+          <Button data-initial-focus data-testid="btn-cancel-recover-jobs" disabled={recovering}
+            onClick={() => setRecoverConfirmOpen(false)}>取消</Button>
+          <Button variant="primary" data-testid="btn-confirm-recover-jobs" disabled={recovering || formSubmitting}
+            onClick={() => {
+              setRecoverConfirmOpen(false);
+              void handleRecover();
+            }}>确认扫描并恢复</Button>
+        </>}
+      >
+        <Notice tone="info">全平台恢复会影响所有活跃项目下的待投递或超时任务，确认立即执行扫描吗？</Notice>
+      </AccessibleModal>
     </section>
   );
 }

@@ -353,9 +353,11 @@ describe('audit ledger',()=>{
     await screen.findByText('job-1');
     expect(screen.getByRole('tabpanel')).toHaveTextContent('全平台');
     await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByTestId('btn-confirm-recover-jobs'));
     expect(await screen.findByRole('alert')).toHaveTextContent('req-recovery');
     expect(screen.queryByText(/hidden-marker/)).toBeNull();
     await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByTestId('btn-confirm-recover-jobs'));
     await screen.findByText(/没有待恢复/);
     expect(calls).toEqual(['GET','GET','POST','GET']);
     tab.focus();

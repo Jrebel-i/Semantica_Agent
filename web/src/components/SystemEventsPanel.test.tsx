@@ -278,14 +278,14 @@ describe('SystemEventsPanel', () => {
     await user.click(screen.getByTestId('btn-open-create-event'));
     const titleInput = screen.getByLabelText(/事件标题/);
     const detailInput = screen.getByLabelText('详细说明');
-    await user.type(titleInput, 'ab');
+    await user.type(titleInput, '待后端校验标题');
     await user.type(detailInput, '保留的详细说明');
     await user.click(screen.getByRole('button', { name: '提交保存' }));
 
     await waitFor(() => {
       expect(screen.getByTestId('create-event-error')).toHaveTextContent('req_post_422');
     });
-    expect(titleInput).toHaveValue('ab');
+    expect(titleInput).toHaveValue('待后端校验标题');
     expect(detailInput).toHaveValue('保留的详细说明');
 
     await user.clear(titleInput);

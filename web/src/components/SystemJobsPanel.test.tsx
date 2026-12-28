@@ -22,6 +22,7 @@ describe('SystemJobsPanel', () => {
     await user.click(await screen.findByText('job-1'));
     await screen.findByTestId('job-detail-card');
     await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByTestId('btn-confirm-recover-jobs'));
     await user.click(screen.getByText('返回任务列表'));
     recovery.resolve(okResponse('recover', { dispatched_pending: 1, requeued_expired: 0, marked_needs_reconcile: 0,
       marked_failed: 0, executed_inline: 1, recovered_job_ids: ['job-1'], reconcile_job_ids: [] }));
@@ -49,6 +50,7 @@ describe('SystemJobsPanel', () => {
     await user.click(await screen.findByText('job-a'));
     await screen.findByTestId('job-detail-card');
     await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByTestId('btn-confirm-recover-jobs'));
     await user.click(screen.getByText('job-b'));
     await waitFor(() => expect(screen.getByTestId('job-detail-card')).toHaveTextContent('待投递'));
     recovered = true;
@@ -77,6 +79,7 @@ describe('SystemJobsPanel', () => {
     render(<SystemJobsPanel projectId="air" />);
     await screen.findByText('job-b');
     await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByTestId('btn-confirm-recover-jobs'));
     await user.click(screen.getByText('job-b'));
     await waitFor(() => expect(screen.getByTestId('job-detail-card')).toHaveTextContent('待投递'));
     recovered = true;
@@ -212,6 +215,7 @@ describe('SystemJobsPanel', () => {
 
     // Recover interrupted jobs.
     await user.click(screen.getByTestId('btn-recover-jobs'));
+    await user.click(screen.getByTestId('btn-confirm-recover-jobs'));
     await waitFor(() => {
       expect(screen.getByTestId('recovery-summary-banner')).toHaveTextContent('补投待发送 1 项');
     });
