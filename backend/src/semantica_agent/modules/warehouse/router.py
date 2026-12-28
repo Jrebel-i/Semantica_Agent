@@ -63,16 +63,31 @@ class GrainAction(BaseModel):
 
 @router.get("/knowledge/{project_id}/zone-b/grain-declarations")
 def grain_list(
-    request: Request, project_id: str, database: str | None = None,
-    table_name: str | None = None, state: str | None = None,
-    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
+    request: Request,
+    project_id: str,
+    database: str | None = None,
+    table_name: str | None = None,
+    state: str | None = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
 ) -> ApiEnvelope[dict]:
     actor = require_actor(request)
+    if page > 2_147_483_647:
+        raise AppError.invalid("VALIDATION_ERROR", "page must not exceed 2147483647")
     with create_session_factory(request.app.state.engine).begin() as db:
-        return reply(request, list_grain_declarations(
-            db, project_id=project_id, actor=actor, database=database, table_name=table_name,
-            state=state, page=page, page_size=page_size,
-        ))
+        return reply(
+            request,
+            list_grain_declarations(
+                db,
+                project_id=project_id,
+                actor=actor,
+                database=database,
+                table_name=table_name,
+                state=state,
+                page=page,
+                page_size=page_size,
+            ),
+        )
 
 
 @router.post("/knowledge/{project_id}/zone-b/grain-declarations")
@@ -81,7 +96,9 @@ def grain_write(request: Request, project_id: str, payload: GrainAction) -> ApiE
     with create_session_factory(request.app.state.engine).begin() as db:
         if payload.action == "confirm":
             results = confirm_grain_declarations(
-                db, project_id=project_id, actor=actor,
+                db,
+                project_id=project_id,
+                actor=actor,
                 items=[i.model_dump() for i in payload.items],
                 expected_batch_id=payload.expected_batch_id,
             )
@@ -96,11 +113,17 @@ def grain_write(request: Request, project_id: str, payload: GrainAction) -> ApiE
                     continue
                 seen.add(item.table_fqn)
                 try:
-                    results.append(revoke_grain_declaration(
-                        db, project_id=project_id, actor=actor, declaration_id=item.declaration_id,
-                        reason=item.reason or payload.reason, expected=item.model_dump(),
-                        expected_batch_id=payload.expected_batch_id,
-                    ))
+                    results.append(
+                        revoke_grain_declaration(
+                            db,
+                            project_id=project_id,
+                            actor=actor,
+                            declaration_id=item.declaration_id,
+                            reason=item.reason or payload.reason,
+                            expected=item.model_dump(),
+                            expected_batch_id=payload.expected_batch_id,
+                        )
+                    )
                 except AppError as exc:
                     if exc.code not in {"GRAIN_SNAPSHOT_CHANGED", "GRAIN_REVOKE_INVALID"}:
                         raise

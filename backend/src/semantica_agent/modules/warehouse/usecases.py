@@ -152,7 +152,7 @@ def validate_timezone(tz_name: str) -> ZoneInfo:
     cleaned = tz_name.strip()
     try:
         return ZoneInfo(cleaned)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError) as exc:
         raise _validation_error(f"Unknown timezone '{tz_name}'") from exc
 
 
@@ -901,10 +901,11 @@ def _advance_dtb_pull_batch(
     gateway_client: DtbGatewayClient,
     *,
     batch_id: str,
-    agent_key: str,
+    agent_key: str | None,
     actor: SessionData,
     request_id: str,
     now: datetime | None = None,
+    close_expired_only: bool = False,
 ) -> DtbPullBatchItem:
     # Serialize resumes without keeping a database transaction open across the gateway.
     factory = create_session_factory(engine)
@@ -938,6 +939,7 @@ def _advance_dtb_pull_batch(
             actor=actor,
             request_id=request_id,
             now=now,
+            close_expired_only=close_expired_only,
         )
     finally:
         with factory.begin() as session:
@@ -955,10 +957,11 @@ def _execute_pull(
     *,
     execution_id: str,
     batch_id: str,
-    agent_key: str,
+    agent_key: str | None,
     actor: SessionData,
     request_id: str,
     now: datetime | None = None,
+    close_expired_only: bool = False,
 ) -> DtbPullBatchItem:
     """Execute submit -> persist key -> poll -> download -> integrity checks cleanly."""
     ts = _utc_now(now)
@@ -1026,6 +1029,36 @@ def _execute_pull(
             )
             return _serialize_batch(batch)
 
+        deadline = _as_utc(batch.deadline_at)
+
+        def remaining() -> float:
+            return (deadline - _utc_now(now)).total_seconds()
+
+        def request_client() -> DtbGatewayClient | None:
+            seconds = remaining()
+            if seconds <= 0:
+                return None
+            if hasattr(gateway_client, "with_timeout"):
+                return gateway_client.with_timeout(seconds)
+            return gateway_client
+
+        def expired(stage: str) -> DtbPullBatchItem:
+            return failed(
+                stage,
+                "deadline_exceeded",
+                "DTB_PULL_DEADLINE_EXCEEDED",
+                f"DTB pull exceeded batch deadline at {stage}",
+            )
+
+        if remaining() <= 0:
+            return expired(batch.current_stage)
+
+        if close_expired_only:
+            return _serialize_batch(batch)
+
+        if agent_key is None:
+            agent_key = _project_pull_key(engine, settings, batch.project_id).secret
+
         # Both templates use the same persistent submit/poll/download protocol.
         # Tables must pass their additional scope checks before task submission.
         source = settings.dtb_gateway_default_data_source
@@ -1044,14 +1077,18 @@ def _execute_pull(
                 key = batch.task_query_key
 
             if key is None:
+                sql = build_sql(whitelist, data_source=source)
                 batch.current_stage = f"submit_{kind}"
                 batch.updated_at = ts if tables else _utc_now(now)
                 session.commit()
+                client = request_client()
+                if client is None:
+                    return expired(batch.current_stage)
                 try:
-                    submitted = gateway_client.submit_async_query(
+                    submitted = client.submit_async_query(
                         agent_key=agent_key,
                         template_id=f"metadata_{kind}_v1",
-                        sql=build_sql(whitelist, data_source=source),
+                        sql=sql,
                         env_id=settings.dtb_gateway_env,
                         data_source=source,
                         default_limit=0,
@@ -1059,6 +1096,8 @@ def _execute_pull(
                 except DtbGatewayError as exc:
                     stamp = ts if tables else _utc_now(now)
                     if exc.category != "submit_unknown":
+                        if remaining() <= 0:
+                            return expired(batch.current_stage)
                         return failed(
                             batch.current_stage,
                             exc.category,
@@ -1100,16 +1139,14 @@ def _execute_pull(
                 if idx:
                     renew_lease()
                     session.commit()
-                if _utc_now(now) > _as_utc(batch.deadline_at):
-                    return failed(
-                        "poll",
-                        "deadline_exceeded",
-                        "DTB_PULL_DEADLINE_EXCEEDED",
-                        f"DTB pull exceeded batch deadline while polling {kind}",
-                    )
+                client = request_client()
+                if client is None:
+                    return expired("poll")
                 try:
-                    poll = gateway_client.poll_query_result(agent_key=agent_key, query_key=key)
+                    poll = client.poll_query_result(agent_key=agent_key, query_key=key)
                 except DtbGatewayError as exc:
+                    if remaining() <= 0:
+                        return expired("poll")
                     if exc.category != "poll_transient":
                         return failed("poll", exc.category, exc.code, exc.message)
                     batch.error_code = exc.code
@@ -1121,8 +1158,13 @@ def _execute_pull(
                     idx + 1 < settings.dtb_pull_max_sync_polls
                     and settings.dtb_pull_poll_interval_seconds > 0
                 ):
-                    time.sleep(settings.dtb_pull_poll_interval_seconds)
+                    delay = min(settings.dtb_pull_poll_interval_seconds, remaining())
+                    if delay <= 0:
+                        return expired("poll")
+                    time.sleep(delay)
 
+            if remaining() <= 0:
+                return expired("poll")
             if poll is None or not poll.completed:
                 batch.status = "polling"
                 batch.current_stage = f"poll_{kind}"
@@ -1134,13 +1176,20 @@ def _execute_pull(
             batch.current_stage = f"download_{kind}"
             batch.updated_at = _utc_now(now)
             session.commit()
+            client = request_client()
+            if client is None:
+                return expired("download")
             try:
-                artifact = gateway_client.download_query_artifact(
+                artifact = client.download_query_artifact(
                     agent_key=agent_key, query_key=key, fmt="json"
                 )
             except DtbGatewayError as exc:
+                if remaining() <= 0:
+                    return expired("download")
                 return failed("download", exc.category, exc.code, exc.message)
 
+            if remaining() <= 0:
+                return expired("download")
             if not artifact.content_bytes or (
                 hashlib.sha256(artifact.content_bytes).hexdigest() != artifact.sha256
             ):
@@ -1341,6 +1390,9 @@ def _execute_pull(
                 exc.message if deletion else "批次清单核验失败",
                 timestamp=end_ts,
             )
+        if remaining() <= 0:
+            return expired("stage_snapshot")
+
         session.add_all(tables)
         cfg.baseline_pending = False
         cfg.approved_scope_hash = cfg.scope_hash
@@ -1520,6 +1572,7 @@ def resume_dtb_pull_batch(
     request_id: str,
     expected_config_at: datetime | None = None,
     now: datetime | None = None,
+    close_expired_only: bool = False,
 ) -> DtbPullBatchItem:
     """Resume polling using persisted query keys or explicitly reconcile an unknown submit."""
     require_permission(actor, "builds:manage", project_id=project_id)
@@ -1577,16 +1630,16 @@ def resume_dtb_pull_batch(
             session.commit()
             return _serialize_batch(batch)
 
-    resolved_key = _project_pull_key(engine, settings, project_id)
     return _advance_dtb_pull_batch(
         engine,
         settings,
         gateway_client,
         batch_id=batch_id,
-        agent_key=resolved_key.secret,
+        agent_key=None,
         actor=actor,
         request_id=request_id,
         now=now,
+        close_expired_only=close_expired_only,
     )
 
 

@@ -52,13 +52,18 @@ def run_due_pulls(
     with sessions() as session:
         # Fetch only the batch identifiers needed for recovery, never raw exports.
         configs = session.execute(
-            select(DtbPullConfig, DtbPullBatch.batch_id, DtbPullBatch.triggered_by_user_id)
+            select(
+                DtbPullConfig,
+                DtbPullBatch.batch_id,
+                DtbPullBatch.triggered_by_user_id,
+                DtbPullBatch.deadline_at,
+            )
             .join(Project, Project.project_id == DtbPullConfig.project_id)
             .outerjoin(
                 DtbPullBatch,
                 and_(
                     DtbPullBatch.project_id == DtbPullConfig.project_id,
-                    DtbPullBatch.trigger_mode == "scheduled",
+                    DtbPullBatch.trigger_mode.in_(("manual", "scheduled")),
                     DtbPullBatch.scope_hash == DtbPullConfig.scope_hash,
                     # Submission markers without a persisted key are reconciled, never re-submitted.
                     DtbPullBatch.status.in_(("submitted", "polling", "downloading")),
@@ -69,15 +74,18 @@ def run_due_pulls(
                 Project.status == "active",
                 Project.project_type == "warehouse",
             )
-            .order_by(DtbPullConfig.project_id)
+            .order_by(DtbPullBatch.deadline_at.asc().nulls_last(), DtbPullConfig.project_id)
         ).all()
 
     failures = 0
-    for cfg, pending_id, initiator in configs:
+    for cfg, pending_id, initiator, deadline in configs:
         project_id = cfg.project_id
         request_id = f"dtb_schedule_{uuid4().hex}"
         try:
-            slot = latest_due_slot(cfg, _utc_now(now))
+            scan_time = _utc_now(now)
+            # Leave the due slot unclaimed until the expired batch has been closed.
+            expired = deadline is not None and _as_utc(deadline) <= scan_time
+            slot = None if expired else latest_due_slot(cfg, scan_time)
             if pending_id is None and slot is None:
                 continue
             with sessions() as session:
@@ -88,7 +96,11 @@ def run_due_pulls(
                     project_id=project_id,
                 )
                 require_permission(actor, "builds:manage", project_id=project_id)
-                if initiator and initiator != cfg.updated_by_user_id:
+                if pending_id and expired:
+                    # Closing an expired batch makes zero external calls; use the authorized
+                    # scheduler identity so a revoked manual initiator cannot wedge the schedule.
+                    resume_actor = actor
+                elif initiator and initiator != cfg.updated_by_user_id:
                     resume_actor = resolve_job_actor(
                         session, user_id=initiator, job_id=request_id, project_id=project_id
                     )
@@ -120,6 +132,7 @@ def run_due_pulls(
                     request_id=request_id,
                     now=now,
                     expected_config_at=cfg.updated_at,
+                    close_expired_only=expired,
                 )
             if batch.status in {"failed", "needs_reconcile"}:
                 logger.error(
