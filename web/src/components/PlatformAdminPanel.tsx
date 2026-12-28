@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Sliders,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { isPlatformAdmin } from '../lib/rbac';
 import type { SessionData } from '../lib/authApi';
 import { useOperationAccess } from './useOperationAccess';
@@ -98,6 +98,12 @@ function PlatformConfiguration({
   const [editAccessSecret, setEditAccessSecret] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [savingInfra, setSavingInfra] = useState(false);
+  const [confirmPlatformSkAction, setConfirmPlatformSkAction] = useState<'clear' | 'replace' | null>(null);
+  const [confirmInfraSecretAction, setConfirmInfraSecretAction] = useState<'clear' | 'replace' | null>(null);
+  const platformSkFormRef = useRef<HTMLFormElement | null>(null);
+  const infraFormRef = useRef<HTMLFormElement | null>(null);
+  const pendingPlatformSkFocusRestoreRef = useRef(false);
+  const pendingInfraFocusRestoreRef = useRef(false);
 
   const guardRef = useRef(new RequestGenerationGuard());
 
@@ -105,7 +111,12 @@ function PlatformConfiguration({
   useUnsavedChanges(!denied && !!(oldPassword || newPassword || confirmPassword || platformSecretAction!=='keep' ||
     (platformConfig && (baseUrl!==platformConfig.base_url || distillModel!==null || verifyModel!==null || secondaryVerifyModel!==null))));
   const infraExit = useDraftDismissal(!denied && !!editingService && !!(editEndpoint || editParamsJson!=='{}' || editSecretAction!=='keep'),savingInfra,()=>{
-    setEditingService(null);setEditAccessSecret('');setEditEndpoint('');setEditParamsJson('{}');
+    setConfirmInfraSecretAction(null);
+    setEditingService(null);
+    setEditAccessSecret('');
+    setEditEndpoint('');
+    setEditParamsJson('{}');
+    setEditSecretAction('keep');
   });
 
   const syncPlatformForm = useCallback((cfg: PlatformSkConfigData) => {
@@ -166,6 +177,51 @@ function PlatformConfiguration({
     };
   }, [loadAll]);
 
+  useLayoutEffect(() => {
+    if (savingPlatformSk || !pendingPlatformSkFocusRestoreRef.current) return;
+    pendingPlatformSkFocusRestoreRef.current = false;
+    if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body && active !== document.documentElement) {
+      return;
+    }
+    const btn = platformSkFormRef.current?.querySelector<HTMLElement>(
+      '[data-testid="btn-save-platform-sk"]',
+    );
+    if (btn && btn.isConnected && !btn.matches(':disabled')) {
+      btn.focus();
+    }
+  }, [savingPlatformSk]);
+
+  useLayoutEffect(() => {
+    if (savingInfra || !pendingInfraFocusRestoreRef.current) return;
+    pendingInfraFocusRestoreRef.current = false;
+    if (!editingService) return;
+    const editDialog = infraFormRef.current?.closest<HTMLElement>('[role="dialog"][aria-modal="true"]');
+    const openModals = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+    if (!editDialog || openModals.length !== 1 || openModals[0] !== editDialog) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      active &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      active !== editDialog &&
+      (!editDialog.contains(active) || active.matches('input, select, textarea'))
+    ) {
+      return;
+    }
+    const target =
+      infraFormRef.current?.querySelector<HTMLElement>(
+        '[data-testid="btn-submit-infra-save"]',
+      ) ??
+      infraFormRef.current?.querySelector<HTMLElement>(
+        'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
+      );
+    if (target && target.isConnected && !target.matches(':disabled')) {
+      target.focus();
+    }
+  }, [savingInfra, editingService]);
+
   const [refreshingInfra,setRefreshingInfra]=useState(false);
   const [passwordBanner, setPasswordBanner] = useState<typeof banner>(null);
   const [infraBanner, setInfraBanner] = useState<typeof banner>(null);
@@ -225,13 +281,12 @@ function PlatformConfiguration({
     }
   };
 
-  const handleSavePlatformSk = async (event: FormEvent) => {
-    event.preventDefault();
+  const getValidatedPlatformSlots = () => {
+    if (!platformConfig) return null;
     if (platformSecretAction === 'replace' && !platformApiKey.trim()) {
       setBanner({ kind: 'error', text: '选择替换密钥时请输入新的 Platform SK。' });
-      return;
+      return null;
     }
-    if(savingPlatformSk || !platformConfig) return;
     const slots = {
       default_distill_model: (distillModel ?? platformConfig.default_distill_model ?? '').trim(),
       default_verify_model: (verifyModel ?? platformConfig.default_verify_model ?? '').trim(),
@@ -240,8 +295,15 @@ function PlatformConfiguration({
     const problem = modelSlotError(slots);
     if (problem) {
       setBanner({ kind: 'error', text: problem });
-      return;
+      return null;
     }
+    return slots;
+  };
+
+  const executeSavePlatformSk = async () => {
+    if (savingPlatformSk || !platformConfig) return;
+    const slots = getValidatedPlatformSlots();
+    if (!slots) return;
     const epoch=++configGeneration.current;
     setSavingPlatformSk(true);
     setBanner(null);
@@ -279,7 +341,20 @@ function PlatformConfiguration({
     });
   };
 
+  const handleSavePlatformSk = async (event: FormEvent) => {
+    event.preventDefault();
+    if (savingPlatformSk || !platformConfig) return;
+    const slots = getValidatedPlatformSlots();
+    if (!slots) return;
+    if (platformSecretAction === 'clear' || (platformSecretAction === 'replace' && platformConfig.bound)) {
+      setConfirmPlatformSkAction(platformSecretAction);
+      return;
+    }
+    await executeSavePlatformSk();
+  };
+
   const openEditInfraModal = (svc: InfraServiceItem) => {
+    setConfirmInfraSecretAction(null);
     setEditingService(svc);
     setEditEndpoint('');
     setEditParamsJson('{}');
@@ -288,9 +363,7 @@ function PlatformConfiguration({
     setEditError(null);
   };
 
-  const handleSaveInfraService = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!editingService || savingInfra) return;
+  const validateInfraInputs = (): Record<string, unknown> | null => {
     let parsedParams: Record<string, unknown> = {};
     try {
       const raw = JSON.parse(editParamsJson);
@@ -298,16 +371,23 @@ function PlatformConfiguration({
         parsedParams = raw as Record<string, unknown>;
       } else {
         setEditError('服务参数必须是 JSON 对象。');
-        return;
+        return null;
       }
     } catch {
       setEditError('服务参数 JSON 语法无效，请检查格式。');
-      return;
+      return null;
     }
     if (editSecretAction === 'replace' && !editAccessSecret.trim()) {
       setEditError('选择替换凭据时请输入新的服务密钥。');
-      return;
+      return null;
     }
+    return parsedParams;
+  };
+
+  const executeSaveInfraService = async () => {
+    if (!editingService || savingInfra) return;
+    const parsedParams = validateInfraInputs();
+    if (!parsedParams) return;
 
     setSavingInfra(true);
     setEditError(null);
@@ -330,6 +410,7 @@ function PlatformConfiguration({
     setEditingService(null);
     setEditEndpoint('');
     setEditParamsJson('{}');
+    setEditSecretAction('keep');
     setProbeBanner(null);
     if (updated.service_id === 'embedding') {
       const refreshed = await fetchInfraServices();
@@ -341,8 +422,22 @@ function PlatformConfiguration({
     );
     setInfraBanner({
       kind: 'ok',
-      text: `${updated.display_name} 已通过候选连通验证并保存（v${updated.version}）。`,
+      text: updated.endpoint?.trim()
+        ? `${updated.display_name} 已通过候选连通验证并保存（v${updated.version}）。`
+        : `${updated.display_name} 配置已保存（v${updated.version}，当前未配置端点，未执行连通探测）。`,
     });
+  };
+
+  const handleSaveInfraService = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!editingService || savingInfra) return;
+    const parsedParams = validateInfraInputs();
+    if (!parsedParams) return;
+    if (editSecretAction === 'clear' || (editSecretAction === 'replace' && editingService.secret_bound)) {
+      setConfirmInfraSecretAction(editSecretAction);
+      return;
+    }
+    await executeSaveInfraService();
   };
 
   const handleProbeInfra = async (svc: InfraServiceItem) => {
@@ -375,10 +470,12 @@ function PlatformConfiguration({
   }} />;
 
   const approvedGateways = platformConfig?.approved_base_urls ?? [];
+  const hasEffectiveInfraEndpoint = Boolean(
+    editEndpoint.trim() || editingService?.endpoint?.trim(),
+  );
 
   return (
     <div data-testid="platform-admin-panel" className="space-y-6 [overflow-wrap:anywhere] [&_select]:max-w-full [&_div]:min-w-0">
-      {infraExit.confirmation}
       <PageHeader as="h2" compact title="平台与基础设施" badge={<StatusBadge tone="info">全平台</StatusBadge>}
         subtitle="平台默认模型和预算适用于所有项目的后台任务。个人问数与评测使用个人设置中的模型和凭据。" />
       <nav aria-label="平台配置快速目录" className="border-b border-[var(--line)] pb-2">
@@ -394,7 +491,7 @@ function PlatformConfiguration({
         badge={<StatusBadge dot tone={platformConfig?.bound ? 'green' : 'amber'} data-testid="platform-sk-bound-badge">
           {platformConfig?.bound ? '已绑定' : '未绑定 Platform SK'}</StatusBadge>}
         actions={<code>v{platformConfig?.version}</code>}>
-      <form data-testid="platform-sk-section" onSubmit={e => void handleSavePlatformSk(e)} className="space-y-4">
+      <form ref={platformSkFormRef} data-testid="platform-sk-section" onSubmit={e => void handleSavePlatformSk(e)} className="space-y-4">
         <fieldset disabled={savingPlatformSk} className="grid min-w-0 gap-4 sm:grid-cols-2">
           <SelectField
             id="plat-base-url" data-testid="select-platform-gateway" label="批准的网关地址" mono
@@ -622,11 +719,15 @@ function PlatformConfiguration({
       <AccessibleModal
         open={editingService !== null}
         title={editingService ? `配置 ${editingService.display_name}` : '编辑基础设施'}
-        description="提交后服务端先执行隔离候选验证，验证失败自动回退保留原配置，修改普通字段不清空已加密密钥。"
+        description={
+          hasEffectiveInfraEndpoint
+            ? '提交后服务端先执行隔离候选验证，验证失败自动回退保留原配置，修改普通字段不清空已加密密钥。'
+            : '当前未配置服务端点，提交后不会执行连通性探测；修改普通字段不清空已加密密钥。'
+        }
         testId="infra-edit-modal"
         onClose={infraExit.dismiss}
       >
-        <form onSubmit={(e) => void handleSaveInfraService(e)} className="space-y-3.5">
+        <form ref={infraFormRef} onSubmit={(e) => void handleSaveInfraService(e)} className="space-y-3.5">
           <TextField
             id="infra-edit-endpoint" data-testid="input-infra-endpoint"
             label="服务 Endpoint URL（禁止在 URL 中嵌入账号密码）" mono roomy
@@ -669,6 +770,104 @@ function PlatformConfiguration({
           </FormActions>
         </form>
       </AccessibleModal>
+
+      <AccessibleModal
+        open={confirmPlatformSkAction !== null}
+        tone="danger"
+        title={confirmPlatformSkAction === 'clear' ? '确认清除 Platform SK？' : '确认替换 Platform SK？'}
+        description={
+          confirmPlatformSkAction === 'clear'
+            ? '清除后全平台后台任务将无法使用 Platform SK，直到重新绑定新密钥。'
+            : '替换后将立即覆盖当前已绑定的 Platform SK，请确认新密钥在目标网关可用。'
+        }
+        testId="confirm-platform-sk-modal"
+        onClose={() => {
+          if (!savingPlatformSk) setConfirmPlatformSkAction(null);
+        }}
+        footer={
+          <>
+            <Button
+              data-initial-focus
+              disabled={savingPlatformSk}
+              data-testid="btn-cancel-confirm-platform-sk"
+              onClick={() => setConfirmPlatformSkAction(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              loading={savingPlatformSk}
+              data-testid="btn-confirm-platform-sk"
+              onClick={() => {
+                pendingPlatformSkFocusRestoreRef.current = true;
+                setConfirmPlatformSkAction(null);
+                void executeSavePlatformSk();
+              }}
+            >
+              {confirmPlatformSkAction === 'clear' ? '确认清除' : '确认替换'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-[var(--sub)]">
+          {confirmPlatformSkAction === 'clear'
+            ? '此操作仅清除平台后台任务的加密密钥，不影响个人问数凭据。'
+            : '提交后服务端将使用 AES-GCM 加密保存新密钥并递增配置版本。'}
+        </p>
+      </AccessibleModal>
+
+      <AccessibleModal
+        open={confirmInfraSecretAction !== null && editingService !== null}
+        tone="danger"
+        title={confirmInfraSecretAction === 'clear' ? '确认清除服务密钥？' : '确认替换服务密钥？'}
+        description={
+          confirmInfraSecretAction === 'clear'
+            ? `清除后 ${editingService?.display_name ?? '该服务'} 将不再携带已绑定的访问凭据。`
+            : hasEffectiveInfraEndpoint
+              ? `替换后将先使用新密钥对 ${editingService?.display_name ?? '该服务'} 执行隔离候选连通性验证，验证通过后再替换原密钥。`
+              : `${editingService?.display_name ?? '该服务'} 当前未配置端点，不会执行连通性探测，确认后将直接替换已保存密钥。`
+        }
+        testId="confirm-infra-secret-modal"
+        onClose={() => {
+          if (!savingInfra) setConfirmInfraSecretAction(null);
+        }}
+        footer={
+          <>
+            <Button
+              data-initial-focus
+              disabled={savingInfra}
+              data-testid="btn-cancel-confirm-infra-secret"
+              onClick={() => setConfirmInfraSecretAction(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              loading={savingInfra}
+              data-testid="btn-confirm-infra-secret"
+              onClick={() => {
+                pendingInfraFocusRestoreRef.current = true;
+                setConfirmInfraSecretAction(null);
+                void executeSaveInfraService();
+              }}
+            >
+              {confirmInfraSecretAction === 'clear' ? '确认清除' : '确认替换'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-[var(--sub)]">
+          {confirmInfraSecretAction === 'clear'
+            ? hasEffectiveInfraEndpoint
+              ? '若目标服务要求鉴权，候选验证或后续健康检查将失败。'
+              : '当前未配置服务端点，确认后将直接清除已保存密钥，不会执行连通性探测。'
+            : hasEffectiveInfraEndpoint
+              ? '仅在隔离候选连通性验证通过后，新密钥才会生效并覆盖原配置。'
+              : '由于当前未配置服务端点，提交后不会发起连通性探测，新密钥将直接保存并覆盖原密钥。'}
+        </p>
+      </AccessibleModal>
+
+      {infraExit.confirmation}
     </div>
   );
 }
