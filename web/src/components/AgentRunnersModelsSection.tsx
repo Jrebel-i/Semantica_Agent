@@ -341,7 +341,6 @@ export function AgentRunnersModelsSection({
   return (
     <div className="space-y-6">
       {/* 1. Agent Runners Registry & Startup/Handshake Readiness */}
-      {exit.confirmation}
       <Panel id="platform-runners" tabIndex={-1} data-testid="agent-runners-section" className="scroll-mt-4 space-y-3"
         title="Agent 运行器注册与就绪状态" description="核对生效版本与候选版本。候选验证失败时，原有可用版本继续提供服务。"
         actions={<Button variant="primary" data-testid="btn-open-register-runner" onClick={openRegisterModal}
@@ -670,6 +669,7 @@ export function AgentRunnersModelsSection({
           </FormActions>
         </form>
       </AccessibleModal>
+      {exit.confirmation}
     </div>
   );
 }
