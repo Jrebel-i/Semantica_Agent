@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
+from ipaddress import ip_address
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -550,13 +552,48 @@ def _infra_spec(service_id: str) -> _InfraServiceSpec:
     return spec
 
 
+def _validate_infra_host(host: str) -> None:
+    if ":" in host or re.fullmatch(r"[0-9.]+", host):
+        if "%" in host:
+            addr_part, scope_part = host.split("%", 1)
+            # RFC 6874 URI ZoneID: percent-encoded '%25' followed by unreserved chars only.
+            if not re.fullmatch(r"25[A-Za-z0-9._~-]+", scope_part):
+                raise ValueError("Invalid IPv6 zone identifier")
+            parsed_ip = ip_address(addr_part)
+            if parsed_ip.version != 6:
+                raise ValueError("Zone identifier is only valid for IPv6 addresses")
+            return
+        ip_address(host)
+        return
+    domain = host.removesuffix(".").encode("idna").decode("ascii")
+    if len(domain) > 253 or not all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?", label)
+        for label in domain.split(".")
+    ):
+        raise ValueError("Invalid DNS hostname")
+
+
 def validate_infra_endpoint(service_id: str, endpoint: str, settings: Settings) -> str:
     """Validate endpoint URL scheme, forbid embedded credentials, and check host allowlist."""
     spec = _infra_spec(service_id)
     cleaned = endpoint.strip()
     if not cleaned:
         return ""
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        host = parsed.hostname
+        port = parsed.port
+        if not host or port == 0 or any(c.isspace() or ord(c) < 32 for c in cleaned):
+            raise ValueError
+        _validate_infra_host(host)
+        # urlparse can ignore trailing text after ']' and accepts an empty port.
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        raw_host = authority.rsplit(":", 1)[0] if port is not None else authority
+        expected = f"[{host}]" if ":" in host else host
+        if raw_host.lower() != expected.lower():
+            raise ValueError
+    except ValueError as exc:
+        raise AppError.invalid("VALIDATION_ERROR", "Invalid endpoint hostname or port") from exc
     scheme = parsed.scheme.lower()
     if scheme not in spec.allowed_schemes:
         allowed = ", ".join(spec.allowed_schemes)
@@ -564,17 +601,20 @@ def validate_infra_endpoint(service_id: str, endpoint: str, settings: Settings) 
             "VALIDATION_ERROR",
             f"Unsupported scheme '{scheme}' for '{service_id}'. Allowed: {allowed}",
         )
-    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+    if (
+        parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise AppError.invalid(
             "VALIDATION_ERROR", "Endpoint URL must not contain credentials, query or fragment"
         )
-    if not parsed.hostname:
-        raise AppError.invalid("VALIDATION_ERROR", "Endpoint must include a valid hostname")
     patterns = settings.parsed_infra_allowed_host_patterns
-    if patterns and not _host_matches_allowlist(parsed.hostname, patterns):
+    if patterns and not _host_matches_allowlist(host, patterns):
         raise AppError.forbidden(
             "INFRA_TARGET_NOT_ALLOWED",
-            f"Host '{parsed.hostname}' is outside infra_allowed_host_patterns",
+            f"Host '{host}' is outside infra_allowed_host_patterns",
         )
     return cleaned
 
@@ -932,6 +972,7 @@ def run_infra_service_healthcheck(
         session.commit()
 
     secret_val: str | None = None
+    endpoint = validate_infra_endpoint(service_id, endpoint, settings) if endpoint.strip() else ""
     if not endpoint:
         probe = InfraProbeResult(ok=False, status="unconfigured")
     elif invalid:
