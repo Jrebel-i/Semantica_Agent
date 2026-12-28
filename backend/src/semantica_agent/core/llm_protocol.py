@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 Protocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
+StructuredOutputMode = Literal["json_schema", "forced_tool", "json_object", "prompt"]
 AuthMode = Literal["bearer", "x_api_key"]
 
 
@@ -21,6 +23,10 @@ class PreparedLlmRequest:
     model: str
     max_output_tokens: int
     reasoning_effort: str | None
+
+    @property
+    def request_sha256(self) -> str:
+        return sha256(self.body_bytes).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,47 @@ def _body_bytes(body: dict[str, Any]) -> bytes:
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _output_fields(
+    protocol: Protocol,
+    mode: StructuredOutputMode,
+    schema_name: str | None,
+    schema: dict[str, Any] | None,
+    tool_name: str | None,
+) -> dict[str, Any]:
+    if mode == "prompt":
+        return {}
+    if mode in ("forced_tool", "json_schema") and not schema:
+        raise ValueError("structured output requires a schema")
+    if mode == "forced_tool":
+        if not tool_name or protocol == "openai_responses":
+            raise ValueError("forced tool needs a name and a compatible protocol")
+        if protocol == "anthropic_messages":
+            return {
+                "tools": [{"name": tool_name, "input_schema": schema}],
+                "tool_choice": {"type": "tool", "name": tool_name},
+            }
+        function = {"name": tool_name, "parameters": schema, "strict": True}
+        return {
+            "tools": [{"type": "function", "function": function}],
+            "tool_choice": {"type": "function", "function": {"name": tool_name}},
+            "parallel_tool_calls": False,
+        }
+    fmt: dict[str, Any] = {"type": mode}
+    if mode == "json_schema":
+        if protocol == "anthropic_messages":
+            return {"output_config": {"format": {**fmt, "schema": schema}}}
+        if not schema_name:
+            raise ValueError("missing schema name")
+        definition = {"name": schema_name, "strict": True, "schema": schema}
+        if protocol == "openai_chat":
+            fmt["json_schema"] = definition
+        else:
+            fmt.update(definition)
+    elif mode != "json_object" or protocol == "anthropic_messages":
+        raise ValueError("unsupported structured output mode")
+    return {"text": {"format": fmt}} if protocol == "openai_responses" else {"response_format": fmt}
+
+
 def prepare_request(
     *,
     protocol: Protocol,
@@ -72,22 +119,31 @@ def prepare_request(
     thinking_mode: Literal["adaptive", "disabled"] | None = None,
     disable_thinking: bool = False,
     json_object_mode: bool = False,
+    structured_output_mode: StructuredOutputMode | None = None,
+    schema_name: str | None = None,
+    schema: dict[str, Any] | None = None,
+    tool_name: str | None = None,
+    use_max_completion_tokens: bool = False,
 ) -> PreparedLlmRequest:
+    mode = structured_output_mode
+    if mode is None:
+        mode = "json_object" if json_object_mode and protocol == "openai_chat" else "prompt"
+    fields = _output_fields(protocol, mode, schema_name, schema, tool_name)
     selected_auth = auth_mode or "bearer"
     if selected_auth not in ("bearer", "x_api_key"):
         raise ValueError("unsupported auth mode")
     if protocol == "openai_chat":
+        token_field = "max_completion_tokens" if use_max_completion_tokens else "max_tokens"
         body: dict[str, Any] = {
             "model": model,
             **({"temperature": temperature} if reasoning_effort is None else {}),
-            "max_tokens": max_output_tokens,
+            token_field: max_output_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
-        if json_object_mode:
-            body["response_format"] = {"type": "json_object"}
+        body.update(fields)
         if reasoning_effort is not None:
             body["reasoning_effort"] = reasoning_effort
         if disable_thinking:
@@ -108,6 +164,7 @@ def prepare_request(
             "instructions": system_prompt,
             "input": user_content,
             "max_output_tokens": max_output_tokens,
+            **fields,
         }
         if reasoning_effort is not None:
             body["reasoning"] = {"effort": reasoning_effort}
@@ -130,14 +187,17 @@ def prepare_request(
         "system": system_prompt,
         "messages": [{"role": "user", "content": user_content}],
         "max_tokens": max_output_tokens,
+        **fields,
     }
     selected_thinking = "disabled" if disable_thinking else thinking_mode
     if selected_thinking == "adaptive":
         body["thinking"] = {"type": "adaptive"}
-        if reasoning_effort is not None:
-            body["output_config"] = {"effort": reasoning_effort}
     elif selected_thinking == "disabled":
         body["thinking"] = {"type": "disabled"}
+    if selected_thinking == "disabled":
+        reasoning_effort = None
+    if reasoning_effort is not None:
+        body.setdefault("output_config", {})["effort"] = reasoning_effort
     return PreparedLlmRequest(
         protocol=protocol,
         endpoint_path="/v1/messages",
@@ -150,7 +210,9 @@ def prepare_request(
     )
 
 
-def inspect_request(protocol: Protocol, raw_bytes: bytes) -> dict[str, Any]:
+def inspect_request(
+    protocol: Protocol, raw_bytes: bytes, *, include_prompt_mode: bool = False
+) -> dict[str, Any]:
     body = _loads(raw_bytes)
     if not isinstance(body, dict):
         raise ValueError("request must be an object")
@@ -169,12 +231,17 @@ def inspect_request(protocol: Protocol, raw_bytes: bytes) -> dict[str, Any]:
                 user_values.append(item.get("content"))
         system = system_values[0] if system_values else ""
         user = user_values[-1] if user_values else None
-        max_tokens = body.get("max_tokens")
+        if "max_tokens" in body and "max_completion_tokens" in body:
+            raise ValueError("ambiguous chat output limit")
+        max_tokens = body.get("max_completion_tokens", body.get("max_tokens"))
+        fmt = body.get("response_format")
         effort = body.get("reasoning_effort")
     elif protocol == "openai_responses":
         system = body.get("instructions", "")
         user = body.get("input")
         max_tokens = body.get("max_output_tokens")
+        text = body.get("text")
+        fmt = text.get("format") if isinstance(text, dict) else None
         reasoning = body.get("reasoning")
         effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
     elif protocol == "anthropic_messages":
@@ -185,6 +252,7 @@ def inspect_request(protocol: Protocol, raw_bytes: bytes) -> dict[str, Any]:
         user = messages[-1].get("content")
         max_tokens = body.get("max_tokens")
         output_config = body.get("output_config")
+        fmt = output_config.get("format") if isinstance(output_config, dict) else None
         effort = output_config.get("effort") if isinstance(output_config, dict) else None
     else:
         raise ValueError("unsupported LLM protocol")
@@ -194,7 +262,19 @@ def inspect_request(protocol: Protocol, raw_bytes: bytes) -> dict[str, Any]:
         raise ValueError("max output tokens missing")
     if effort is not None and not isinstance(effort, str):
         raise ValueError("reasoning effort invalid")
+    mode = "prompt"
+    if fmt is not None:
+        if not isinstance(fmt, dict) or fmt.get("type") not in ("json_object", "json_schema"):
+            raise ValueError("invalid structured output format")
+        mode = fmt["type"]
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
+        if fmt is not None:
+            raise ValueError("ambiguous structured output mode")
+        mode = "forced_tool"
+    # Legacy callers compare the entire prompt-only inspection dictionary.
     return {
+        **({"structured_output_mode": mode} if mode != "prompt" or include_prompt_mode else {}),
         "model": body.get("model"),
         "max_output_tokens": max_tokens,
         "reasoning_effort": effort,
@@ -494,17 +574,55 @@ def extract_usage_from_envelope(
     return recovered or None
 
 
-def decode_response(protocol: Protocol, raw_wire_bytes: bytes) -> DecodedLlmResponse:
+class ToolResponseError(ValueError):
+    code = "INVALID_TOOL_RESPONSE"
+
+
+def _tool_text(calls: Any, expected: str, *, chat: bool) -> str:
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        raise ToolResponseError("expected exactly one tool call")
+    call = calls[0]
+    if call.get("type") != ("function" if chat else "tool_use"):
+        raise ToolResponseError("invalid tool call type")
+    function = call.get("function") if chat else call
+    if not expected.strip() or not isinstance(function, dict) or function.get("name") != expected:
+        raise ToolResponseError("unexpected tool name")
+    args = function.get("arguments" if chat else "input")
+    try:
+        if chat and not isinstance(args, str):
+            raise ValueError
+        raw = args if chat else None
+        if raw is not None:
+            args = _loads(raw.encode("utf-8"))
+        if not isinstance(args, dict):
+            raise ValueError
+        compact = json.dumps(args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        if safe_utf8_byte_len(compact) is None:
+            raise ValueError
+        # Preserve Chat whitespace and escapes for content-byte accounting.
+        return raw if raw is not None else compact
+    except (ValueError, RecursionError):
+        raise ToolResponseError("expected JSON object arguments") from None
+
+
+def decode_response(
+    protocol: Protocol, raw_wire_bytes: bytes, *, expected_tool_name: str | None = None
+) -> DecodedLlmResponse:
     body = _loads(raw_wire_bytes)
     if not isinstance(body, dict):
         raise ValueError("response must be an object")
+    if expected_tool_name is not None and protocol == "openai_responses":
+        raise ToolResponseError("forced tools unsupported for responses")
     if protocol == "openai_chat":
         choices = body.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise ValueError("chat choices missing")
         choice = choices[0]
         finish = choice.get("finish_reason")
-        if not isinstance(finish, str) or finish not in {"stop", "length"}:
+        if expected_tool_name is not None:
+            if finish != "tool_calls":
+                raise ToolResponseError("incomplete chat tool call")
+        elif not isinstance(finish, str) or finish not in {"stop", "length"}:
             raise ValueError("chat response has invalid finish reason")
         message = choice.get("message")
         if not isinstance(message, dict):
@@ -514,11 +632,15 @@ def decode_response(protocol: Protocol, raw_wire_bytes: bytes) -> DecodedLlmResp
         if message.get("refusal") is not None:
             raise ValueError("chat response refused")
         tool_calls = message.get("tool_calls")
-        if tool_calls is not None and (not isinstance(tool_calls, list) or tool_calls):
-            raise ValueError("chat response contains tool calls")
         if message.get("function_call") is not None:
             raise ValueError("chat response contains function call")
         text = message.get("content")
+        if expected_tool_name is not None:
+            if text not in (None, ""):
+                raise ToolResponseError("mixed chat text and tool call")
+            text = _tool_text(tool_calls, expected_tool_name, chat=True)
+        elif tool_calls is not None and (not isinstance(tool_calls, list) or tool_calls):
+            raise ValueError("chat response contains tool calls")
         if text is None and finish == "length":
             text = ""
         if not isinstance(text, str):
@@ -598,12 +720,17 @@ def decode_response(protocol: Protocol, raw_wire_bytes: bytes) -> DecodedLlmResp
     if "role" in body and body.get("role") != "assistant":
         raise ValueError("messages response is not assistant output")
     stop = body.get("stop_reason")
-    if not isinstance(stop, str) or stop not in {"end_turn", "stop_sequence", "max_tokens"}:
-        raise ValueError("messages response has invalid stop reason")
     blocks = body.get("content")
+    chunks: list[str] = []
+    if expected_tool_name is not None:
+        if stop != "tool_use":
+            raise ToolResponseError("incomplete messages tool call")
+        chunks.append(_tool_text(blocks, expected_tool_name, chat=False))
+        blocks = []
+    elif not isinstance(stop, str) or stop not in {"end_turn", "stop_sequence", "max_tokens"}:
+        raise ValueError("messages response has invalid stop reason")
     if not isinstance(blocks, list):
         raise ValueError("messages content missing")
-    chunks: list[str] = []
     for block in blocks:
         if not isinstance(block, dict):
             raise ValueError("messages content block is invalid")
