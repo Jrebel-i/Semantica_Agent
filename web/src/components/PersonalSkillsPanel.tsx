@@ -421,7 +421,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
 
   const saveSkill = async (e: FormEvent, target: PersonalSkillItem | 'create' | null) => {
     e.preventDefault();
-    if (target === null) return;
+    if (target === null || submitting) return;
     const creating = target === 'create';
     const setError = creating ? setCreateError : setEditError;
     const startedToggleVersion = !creating
@@ -643,18 +643,20 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
         <form data-testid={`${id}-modal`} onSubmit={e => void saveSkill(e, creating ? 'create' : editTarget)}
           className="space-y-3">
           <FormError message={creating ? createError : editError} testId={creating ? 'skill-create-error' : undefined} strong />
-          {creating ? (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <TextField
-                id="skill-create-name" data-testid="input-skill-create-name" label="技能名称" size="medium" mono
-                required value={createName} onValue={setCreateName}
-                placeholder="例如 airline-refund-helper"
-              />
-              {description}
-            </div>
-          ) : description}
-          <TextareaField id={`${id}-content`} data-testid={`textarea-${id}-content`} label="SKILL.md 正文"
-            mono roomy rows={creating ? 8 : 9} required value={creating ? createContent : editContent} onValue={setContent} />
+          <fieldset disabled={submitting} className="min-w-0 space-y-3">
+            {creating ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <TextField
+                  id="skill-create-name" data-testid="input-skill-create-name" label="技能名称" size="medium" mono
+                  required value={createName} onValue={setCreateName}
+                  placeholder="例如 airline-refund-helper"
+                />
+                {description}
+              </div>
+            ) : description}
+            <TextareaField id={`${id}-content`} data-testid={`textarea-${id}-content`} label="SKILL.md 正文"
+              mono roomy rows={creating ? 8 : 9} required value={creating ? createContent : editContent} onValue={setContent} />
+          </fieldset>
           <FormActions submitId={`btn-submit-${kind}-skill`} onCancel={cancel} pending={submitting}>
             {creating ? (submitting ? '创建中…' : '创建技能') : (submitting ? '保存中…' : '保存修改')}
           </FormActions>

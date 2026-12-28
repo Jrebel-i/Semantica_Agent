@@ -322,34 +322,36 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
           onSubmit={(e) => void handleSaveEnvVar(e)}
           className="space-y-3.5"
         >
-          <TextField
-            id="env-key-input" data-testid="input-env-key" label="变量名 (Key)" size="medium" mono
-            value={keyInput} onValue={setKeyInput}
-            placeholder="例如 CUSTOM_REPORT_TAG"
-            error={keyError && <span data-testid="env-key-error">{keyError}</span>}
-          />
-
-          <label className="flex items-center gap-2 text-[13px]">
-            <input
-              type="checkbox"
-              data-testid="checkbox-env-secret"
-              checked={secretInput}
-              disabled={!!editing?.secret}
-              onChange={(e) => setSecretInput(e.target.checked)}
+          <fieldset disabled={submitting} className="min-w-0 space-y-3.5">
+            <TextField
+              id="env-key-input" data-testid="input-env-key" label="变量名 (Key)" size="medium" mono
+              value={keyInput} onValue={setKeyInput}
+              placeholder="例如 CUSTOM_REPORT_TAG"
+              error={keyError && <span data-testid="env-key-error">{keyError}</span>}
             />
-            <span className="inline-flex items-center gap-1">
-              <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
-              <span>标记为敏感变量（AES-GCM 加密，不回显明文）</span>
-            </span>
-          </label>
 
-          <TextField
-            id="env-value-input" data-testid="input-env-value"
-            label={editingKey && secretInput ? '新变量值（留空保持原加密值不变）' : '变量值'} size="medium" mono
-            type={secretInput ? 'password' : 'text'} autoComplete="off" value={valueInput}
-            onValue={setValueInput}
-            placeholder={editingKey && secretInput ? '留空保持原值，或输入新敏感值替换' : '输入变量值'}
-          />
+            <label className="flex items-center gap-2 text-[13px]">
+              <input
+                type="checkbox"
+                data-testid="checkbox-env-secret"
+                checked={secretInput}
+                disabled={!!editing?.secret}
+                onChange={(e) => setSecretInput(e.target.checked)}
+              />
+              <span className="inline-flex items-center gap-1">
+                <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>标记为敏感变量（AES-GCM 加密，不回显明文）</span>
+              </span>
+            </label>
+
+            <TextField
+              id="env-value-input" data-testid="input-env-value"
+              label={editingKey && secretInput ? '新变量值（留空保持原加密值不变）' : '变量值'} size="medium" mono
+              type={secretInput ? 'password' : 'text'} autoComplete="off" value={valueInput}
+              onValue={setValueInput}
+              placeholder={editingKey && secretInput ? '留空保持原值，或输入新敏感值替换' : '输入变量值'}
+            />
+          </fieldset>
 
           {conflict && <div role="alert">{loadError && '刷新失败，请重试。'}{refresh}</div>}
           <FormActions submitId="btn-submit-env-var" onCancel={requestClose} pending={submitting}
