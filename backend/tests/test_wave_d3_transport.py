@@ -467,7 +467,7 @@ def test_stage2_usage_overrun_rejected_envelope_accounting_and_harvest_before_re
         )
     assert harvested == [{"physical": "col_a"}]
     assert metrics["prompt_tokens"] == 5300
-    assert list(attempt._actual.values()) == [{"input_tokens": 5300, "output_tokens": 8}]
+    assert attempt.last_model_actual == {"input_tokens": 5300, "output_tokens": 8}
 
     empty_stop = json.dumps(
         {
@@ -494,7 +494,7 @@ def test_stage2_usage_overrun_rejected_envelope_accounting_and_harvest_before_re
             protocol="openai_chat",
             connection_factory=lambda h, p, timeout: _FakeConnection(empty_stop),
         )
-    assert list(attempt2._actual.values()) == [{"input_tokens": 7, "output_tokens": 11}]
+    assert attempt2.last_model_actual == {"input_tokens": 7, "output_tokens": 11}
 
 
 def test_zero_byte_limits_and_reasoning_only_truncation_and_deadline_enforced(budget, monkeypatch):
@@ -922,7 +922,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             connection_factory=lambda h, p, timeout: _FakeConnection(overrun_raw),
         )
     assert harvested == [{"physical_evidence": [{"dimensions": ["OverCol"]}]}]
-    assert list(attempt._actual.values()) == [{"input_tokens": 5, "output_tokens": 129}]
+    assert attempt.last_model_actual == {"input_tokens": 5, "output_tokens": 129}
 
     trunc_attempt = synthesis.Attempt("run-trunc-wire", None)
     with (
@@ -940,7 +940,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             connection_factory=lambda h, p, timeout: _FakeConnection(overrun_raw),
         )
     assert cap_exc.value.reason == "wire_bytes"
-    assert trunc_attempt._actual == {}
+    assert trunc_attempt.last_model_actual == {}
 
     for usage in (
         {"prompt_tokens": 2, "completion_tokens": 3},
@@ -1059,7 +1059,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
             ).complete(
                 **_stage2_request_fields(chat_req.body_bytes),
             )
-        assert list(primary_overrun._actual.values()) == [{"input_tokens": 5, "output_tokens": 129}]
+        assert primary_overrun.last_model_actual == {"input_tokens": 5, "output_tokens": 129}
 
         primary_amb_harvest = []
         primary_amb_raw = json.dumps(
@@ -1124,7 +1124,7 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
                 extra_headers=anth_req.extra_headers,
                 connection_factory=lambda h, p, timeout, r=partial_anth_raw: _FakeConnection(r),
             )
-        assert anth_attempt._actual == {}
+        assert anth_attempt.last_model_actual == {}
 
     for over_usage in (
         {"input_tokens": "bad", "cache_read_input_tokens": 5000, "output_tokens": 2},
@@ -1155,9 +1155,10 @@ def test_stage2_oversized_overrun_ambiguous_choices_and_malformed_types():
                     r
                 ),
             )
-        assert list(anth_over_attempt._actual.values()) == [
-            {"input_tokens": over_usage["cache_read_input_tokens"], "output_tokens": 2}
-        ]
+        assert anth_over_attempt.last_model_actual == {
+            "input_tokens": over_usage["cache_read_input_tokens"],
+            "output_tokens": 2,
+        }
 
     from semantica_agent.core.llm_protocol import extract_usage_from_envelope
 

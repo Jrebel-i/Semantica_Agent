@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, aliased
 from semantica_agent.config import Settings
 from semantica_agent.core import llm_protocol
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.structured_output import StructuredOutputProfile
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
@@ -34,6 +35,92 @@ class ModelSpec:
     window: ModelBudget
     disable_thinking: bool
     wire_limit: int
+    supports_disable_thinking: bool = False
+    adaptive_thinking: bool = False
+    use_max_completion_tokens: bool = False
+    structured_output_profile: StructuredOutputProfile | None = None
+
+
+StageFamily = Literal["extract", "repair", "inventory", "audit", "verify", "cross_piece", "reduce"]
+
+
+@dataclass(frozen=True)
+class StageThinkingPolicy:
+    thinking_mode: Literal["disabled", "adaptive"] | None
+    reasoning_effort: Literal["low", "medium"] | None
+    authorized_output_tokens: int
+    reasoning_reserve: int
+    structured_output_profile: StructuredOutputProfile | None
+    use_max_completion_tokens: bool
+
+
+def stage_thinking_policy(
+    spec: ModelSpec,
+    stage_family: StageFamily,
+    *,
+    stage2: bool = False,
+    profile: StructuredOutputProfile | None = None,
+) -> StageThinkingPolicy:
+    if stage_family in ("extract", "repair", "inventory"):
+        minimal = True
+    elif stage_family in ("audit", "verify", "cross_piece", "reduce"):
+        minimal = False
+    else:
+        raise ValueError("unknown stage family")
+    effective_profile = profile if profile is not None else spec.structured_output_profile
+    rejected = effective_profile.rejected_parameter if effective_profile is not None else None
+    # An explicit deployment override applies unless the gateway rejected `thinking`.
+    was_disabled = spec.disable_thinking or (minimal and spec.supports_disable_thinking)
+    disabled = False if rejected == "thinking" else was_disabled
+    if stage_family == "reduce":
+        family = "stage2_extract" if spec.role == "primary" else "stage2_audit"
+    elif stage_family == "cross_piece":
+        family = "cross_piece_audit"
+    elif stage_family == "verify":
+        family = "stage2_audit"
+    else:
+        family = f"stage{2 if stage2 else 1}_{stage_family}"
+    capacity = spec.window.capacity_for(
+        stage_family=family, wire_limit=spec.wire_limit, disable_thinking=disabled
+    )
+    thinking_mode: Literal["disabled", "adaptive"] | None = (
+        None
+        if rejected == "thinking"
+        else "disabled"
+        if disabled
+        else "adaptive"
+        if spec.adaptive_thinking
+        else None
+    )
+    reasoning_effort: Literal["low", "medium"] | None = (
+        None
+        if was_disabled or rejected in ("reasoning_effort", "output_config", "output_config.format")
+        else "low"
+        if minimal
+        else "medium"
+    )
+    return StageThinkingPolicy(
+        thinking_mode=thinking_mode,
+        reasoning_effort=reasoning_effort,
+        authorized_output_tokens=capacity.output_tokens,
+        reasoning_reserve=capacity.reasoning_tokens,
+        structured_output_profile=effective_profile,
+        use_max_completion_tokens=(
+            False if rejected == "max_completion_tokens" else spec.use_max_completion_tokens
+        ),
+    )
+
+
+def check_output_budget_split(
+    predicted_visible_tokens: int, reasoning_reserve: int, authorized_output_tokens: int
+) -> None:
+    if any(
+        type(value) is not int or value < 0
+        for value in (predicted_visible_tokens, reasoning_reserve, authorized_output_tokens)
+    ):
+        raise ValueError("invalid output token budget")
+    if predicted_visible_tokens + reasoning_reserve > authorized_output_tokens:
+        raise ValueError("visible output and reasoning exceed authorized output tokens")
 
 
 class VerificationPolicyData(BaseModel):
