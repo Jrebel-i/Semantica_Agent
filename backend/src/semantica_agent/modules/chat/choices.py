@@ -11,13 +11,17 @@ from semantica_agent.modules.query.targets import UNKNOWN, physical_scope, refus
 from semantica_agent.modules.retrieval.catalog import _active
 from semantica_agent.modules.retrieval.postgres import contains_term
 
-_EXPLAIN_NOUN = (
-    r"(?:统计|计算|业务)?(?:口径|定义|方法|规则|公式|方式|逻辑|过程|原理|步骤|含义)"
-)
+_EXPLAIN_NOUN = r"(?:统计|计算|业务)?(?:口径|定义|方法|规则|公式|方式|逻辑|过程|原理|步骤|含义)"
 _EXPLAIN_VERB = re.compile(
     r"(?:如何|怎么|怎样)(?:计算|算|统计|理解)|解释|说明|什么意思|是什么|介绍|区别|差异"
 )
+_NEGATED_EXPLAIN = re.compile(r"不(?:用|需要|要|必)(?:再)?(?:解释|说明|介绍)")
 _EXPLAIN_HEAD = re.compile(rf"{_EXPLAIN_NOUN}(?:[呢吗呀啊吧])?$")
+_METADATA_QUESTION = re.compile(r"(?:支持按?哪些维度(?:拆解|分组)?|适用范围(?:是什么|有哪些))$")
+_EXPLANATION_LIMIT = re.compile(
+    r"仅(?:做|限|需)?(?:知识|口径|定义)?(?:解答|解释|说明)"
+    r"|不(?:用|需要|要|必)(?:执行|生成|进行|做)?(?:取数|查询|查数|sql)"
+)
 _EXPLAIN = re.compile(rf"{_EXPLAIN_VERB.pattern}|{_EXPLAIN_NOUN}")
 _PREP_BACKREF = re.compile(
     rf"(?:按|按照|基于|根据)[^，,。？！?!]{{0,8}}?{_EXPLAIN_NOUN}下?"
@@ -31,7 +35,7 @@ _QUERY_DEFINITION = re.compile(
     r"(?:是什么|什么意思)?|是什么|什么意思))$"
 )
 _DATA_REQUESTS = re.compile(
-    r"sql|取数|查询|统计|计算|汇总|多少|几[个张笔单次条家]|排名|明细|导出|列出|给出|展示|报出"
+    r"sql|取数|查数|查询|统计|计算|汇总|多少|几[个张笔单次条家]|排名|明细|导出|列出|给出|展示|报出"
     r"|汇报|输出|返回|数值|数据|实际(?:金额|数值|值|结果|销量|收入|数量|数据)"
     r"|真实(?:金额|数值|数据)|具体(?:数值|金额|数据)|查一下|查下|看下|看一下|算一下|算下"
     r"|拉一下|拉取|(?:上|本|这|前|去|今|明|下)个?(?:周|星期|礼拜|月|季度?|年|天|日)"
@@ -44,37 +48,36 @@ _CLAUSE_SPLIT = re.compile(
     r"并且|(?<![合兼吞归一相])并(?![行购列举网入发])|同时|顺便|以及|然后|另外|还有"
     r"|[。？！?!，,;；]|\.(?![a-z0-9])|(?<![a-z0-9])\."
 )
+_GROUP_DIM_SPLIT = re.compile(r"[、,，]|以及|和|及|与")
 _POLITE_FILLER = re.compile(r"^(?:请问|你好|您好|麻烦问一下|麻烦问下|麻烦|请教一下|请教)$")
 
 
 def _explain_clause(clause):
     """A verbless clause asks for a definition only when the definition noun is its head."""
+    if _NEGATED_EXPLAIN.search(clause):
+        return False
+    if match := _QUERY_DEFINITION.match(clause):
+        clause = match.group(1)
     cleaned = _PREP_BACKREF.sub(" ", clause)
-    ok = bool(_EXPLAIN_VERB.search(cleaned) or _EXPLAIN_HEAD.search(cleaned))
-    return ok, cleaned
+    if _METADATA_QUESTION.search(cleaned):
+        remainder = _EXPLAIN.sub(" ", _METADATA_QUESTION.sub(" ", cleaned))
+        return not _DATA_REQUESTS.search(remainder)
+    if not (_EXPLAIN_VERB.search(cleaned) or _EXPLAIN_HEAD.search(cleaned)):
+        return False
+    return not _DATA_REQUESTS.search(_EXPLAIN.sub(" ", cleaned))
 
 
 def explanation_only(question):
     text = re.sub(r"\s+", "", question.casefold()).rstrip("？?。！!，,；;.")
     text = _LEADING_POLITE.sub("", text)
-    # Only a single-clause definition lookup consumes a leading 查询.
-    if match := _QUERY_DEFINITION.match(text):
-        text = match.group(1)
-    clauses = [c for c in _CLAUSE_SPLIT.split(text) if c]
-    if not clauses:
-        return False
-    cleaned_parts = []
-    for clause in clauses:
-        if _POLITE_FILLER.match(clause):
+    has_question = False
+    for clause in _CLAUSE_SPLIT.split(text):
+        if not clause or _POLITE_FILLER.match(clause) or _EXPLANATION_LIMIT.fullmatch(clause):
             continue
-        ok, cleaned = _explain_clause(clause)
-        if not ok:
+        if not _explain_clause(clause):
             return False
-        cleaned_parts.append(cleaned)
-    if not cleaned_parts:
-        return False
-    remainder, count = _EXPLAIN.subn(" ", " ".join(cleaned_parts))
-    return bool(count) and not _DATA_REQUESTS.search(remainder)
+        has_question = True
+    return has_question
 
 
 @dataclass
@@ -289,6 +292,87 @@ def _explanation(ctx, result, view, query):
     )
 
 
+def _metric_fields(mapping, metrics):
+    """Exact mapped field/column/comment terms of matched metrics' own datasets."""
+    datasets = set()
+    pending = list(metrics)
+    seen = set()
+    while pending:
+        ref = pending.pop()
+        if ref in seen or ref not in mapping.items or not ref.startswith("metric:"):
+            continue
+        seen.add(ref)
+        data = mapping.items[ref]["payload"]
+        pending.extend(data.get("expression_dependencies", []))
+        if data.get("dataset"):
+            datasets.add("dataset:" + data["dataset"])
+
+    rows = []
+    for dataset in datasets:
+        if dataset not in mapping.items:
+            continue
+        ds_name = dataset.removeprefix("dataset:")
+        table = mapping.items[dataset]["table_ref"]
+        if dataset not in mapping.datasets[table]:
+            continue
+        prefix = "field:" + ds_name + "."
+        for column in mapping.nodes["table:" + table]["payload"]["columns"]:
+            name = column["name"]
+            origin = table, name
+            for ref in mapping.fields.get(origin, ()):
+                if ref.startswith(prefix) and dataset in mapping.items[ref]["sources"]:
+                    logical = ref.removeprefix(prefix).casefold()
+                    comment = (column.get("comment") or "").strip().casefold()
+                    rows.append((logical, name.casefold(), comment))
+    return rows
+
+
+def _bound_dimension_terms(mapping, metrics):
+    """Map unambiguous, role-safe field/column/comment terms to their binding ref."""
+    if not metrics or any(ref not in mapping.items for ref in metrics):
+        return {}
+    try:
+        allowed = set.intersection(
+            *(evidence.metric_bindings(ref, mapping.nodes, mapping.items) for ref in metrics)
+        )
+    except (ValueError, KeyError):
+        return {}
+    if not allowed:
+        return {}
+    by_origin = defaultdict(list)
+    binding_origins = {}
+    for ref in sorted(allowed):
+        data = mapping.items[ref]["payload"]
+        ds = data["dataset"]
+        if "dataset:" + ds not in mapping.items:
+            continue
+        keys = list(dict.fromkeys([data["field"], *(data.get("composite_keys") or ())]))
+        try:
+            origins = [(key, mapping.origin(ds, key, record=False)) for key in keys]
+        except (ValueError, KeyError):
+            continue
+        binding_origins[ref] = origins
+        for _, origin in origins:
+            by_origin[origin].append(ref)
+    by_term = defaultdict(set)
+    for ref, origins in binding_origins.items():
+        data = mapping.items[ref]["payload"]
+        if data.get("role_alias"):
+            continue
+        if any(len(by_origin[origin]) != 1 for _, origin in origins):
+            continue
+        for key, (table, col_name) in origins:
+            by_term[key.casefold()].add(ref)
+            by_term[col_name.casefold()].add(ref)
+            for col in mapping.nodes["table:" + table]["payload"]["columns"]:
+                if col["name"] == col_name:
+                    comment = (col.get("comment") or "").strip().casefold()
+                    if len(comment) >= 2:
+                        by_term[comment].add(ref)
+                    break
+    return {term: next(iter(refs)) for term, refs in by_term.items() if len(refs) == 1}
+
+
 def assess(state, ctx, result, kind, question):
     if not hasattr(ctx, "_choice_search"):
         if not _has_hits(result):
@@ -357,32 +441,52 @@ def assess(state, ctx, result, kind, question):
         if any(query == t["table_fqn"] for t in result["b_zone_tables"]):
             return Decision()
         return _unbound(ctx, result, release, query)
+    disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
+    metric_disputed = {ref for ref in disputed if ref.startswith("metric:")}
     # An explicit grouping must be accounted for before offering a metric alone.
-    group_by = re.search(r"按([^，。]{1,64}?)(?:统计|汇总)", query)
-    if (
-        group_by
-        and not groups
-        and any(r.startswith("metric:") for r in matched)
-        and not any(
-            nodes[r]["kind"] in {"concept", "segment"} and term in group_by[1].casefold()
-            for r, term in matched.items()
-        )
-    ):
-        return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
-    # A valid dimension does not establish the requested business definition.
-    if "A" in zones and release.a_recall_enabled:
-        for term, mention in _definitions(view, folded):
-            if not any(
-                term in label.casefold() or mention["mention_id"] in nodes[ref]["sources"]
-                for ref, label in matched.items()
+    group_by = re.search(r"按([^。？！?!\n]{1,64}?)(?:统计|汇总)", query)
+    group_parts = (
+        [p.strip().casefold() for p in _GROUP_DIM_SPLIT.split(group_by[1]) if p.strip()]
+        if group_by
+        else []
+    )
+    metrics = {ref for ref in matched if ref.startswith("metric:")}
+    definitions = (
+        list(_definitions(view, folded)) if "A" in zones and release.a_recall_enabled else []
+    )
+    grouped_bindings = set()
+    if group_by and not metric_disputed and metrics:
+        if not group_parts:
+            return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+        bound_terms = _bound_dimension_terms(mapping, metrics)
+        for dimension in group_parts:
+            if any(
+                nodes[r]["kind"] in {"concept", "segment"} and term in dimension
+                for r, term in matched.items()
             ):
-                return _unbound(ctx, result, release, query)
+                continue
+            if binding_ref := bound_terms.get(dimension):
+                grouped_bindings.add(binding_ref)
+                continue
+            return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+    # A valid dimension does not establish the requested business definition.
+    fields = _metric_fields(mapping, metrics) if definitions else []
+    for term, mention in definitions:
+        if any(
+            term in label.casefold() or mention["mention_id"] in nodes[ref]["sources"]
+            for ref, label in matched.items()
+        ):
+            continue
+        if not any(
+            term in (logical, name) or (bool(comment) and term == comment)
+            for logical, name, comment in fields
+        ):
+            return _unbound(ctx, result, release, query)
     if any(nodes[ref]["payload"].get("metric_variants") for ref in matched):
         return Decision(
             reason="该指标包含未明确的版本，尚无唯一可核验公式。", can_generate_sql=False
         )
     bindings = _bindings(mapping, view, query, matched)
-    disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
     if any(not m.strong and ref not in disputed for ref, m in matches.items()):
         return Decision(reason="请先澄清业务范围。", can_generate_sql=False)
     # Incomplete ambiguity evidence must never turn same-name metrics into a
@@ -393,7 +497,7 @@ def assess(state, ctx, result, kind, question):
             meanings[term.casefold()].add(ref)
     if any(len(refs) > 1 and not refs <= disputed for refs in meanings.values()):
         return Decision(reason="同名指标候选不完整，请先澄清适用范围。", can_generate_sql=False)
-    selected = set()
+    selected = set(grouped_bindings)
     for ref in matched:
         _cite(ctx, result, ref, nodes[ref])
         if ref in disputed:
@@ -418,7 +522,7 @@ def assess(state, ctx, result, kind, question):
         for ref in selected | {r for r in disputed if r.startswith("metric:")}
     ):
         return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
-    _include_physical(ctx, result, mapping, selected, zones)
+    _include_physical(ctx, result, view, mapping, selected, zones)
     if not groups:
         return Decision(selected_refs=sorted(selected) or None)
     group = groups[0]
@@ -434,8 +538,20 @@ def assess(state, ctx, result, kind, question):
             if len(matches) != 1:
                 return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
             bound = matches[0]
-        _include_physical(ctx, result, mapping, {bound}, zones)
-        options.append(_option(row, nodes[ref], selected | {bound}))
+        option_selected = selected | {bound}
+        if group_by and metric_disputed and group_parts:
+            option_metrics = {r for r in option_selected if r.startswith("metric:")}
+            option_terms = _bound_dimension_terms(mapping, option_metrics)
+            for dimension in group_parts:
+                if any(
+                    nodes[r]["kind"] in {"concept", "segment"} and term in dimension
+                    for r, term in matched.items()
+                ):
+                    continue
+                if binding_ref := option_terms.get(dimension):
+                    option_selected.add(binding_ref)
+        _include_physical(ctx, result, view, mapping, option_selected - selected, zones)
+        options.append(_option(row, nodes[ref], option_selected))
     if len({o["key"] for o in options}) != len(options):
         return Decision(reason="口径标识不唯一，请限定数据集。", can_generate_sql=False)
     return Decision(
@@ -468,7 +584,7 @@ def _bindings(mapping, view, query, matched):
     return bindings
 
 
-def _include_physical(ctx, result, mapping, selected, zones):
+def _include_physical(ctx, result, view, mapping, selected, zones):
     nodes = mapping.nodes
     for ref in sorted(selected):
         _cite(ctx, result, ref, nodes[ref])
@@ -482,16 +598,35 @@ def _include_physical(ctx, result, mapping, selected, zones):
             fields = evidence.metric_fields(nodes[ref], nodes, None)
             tables.update(fields.get("base_table_refs", []))
         for table in sorted(tables):
-            if not mapping.datasets.get(table) or any(
-                t["table_fqn"] == table for t in result["b_zone_tables"]
-            ):
+            if not mapping.datasets.get(table):
                 continue
-            b = nodes["table:" + table]["payload"]
+            node = nodes["table:" + table]
+            b = node["payload"]
+            grain = b.get("grain_candidates") or []
+            proof = view.get("grain_proofs", {}).get(table)
+            if (
+                not grain
+                and proof
+                and proof.get("source") == "verified_declaration"
+                and proof.get("columns")
+                and node.get("schema_core_hash")
+                and proof.get("schema_core_hash") == node["schema_core_hash"]
+            ):
+                grain = proof["columns"]
+            grain_text = "、".join(grain)
+            existing = next(
+                (t for t in result["b_zone_tables"] if t["table_fqn"] == table),
+                None,
+            )
+            if existing is not None:
+                if not existing.get("grain") and grain_text:
+                    existing["grain"] = grain_text
+                continue
             result["b_zone_tables"].append(
                 dict(
                     table_fqn=table,
                     layer=b["table_layer"],
-                    grain="、".join(b.get("grain_candidates", [])),
+                    grain=grain_text,
                     partition_columns=b["partition_columns"],
                     score=0.0,
                 )
