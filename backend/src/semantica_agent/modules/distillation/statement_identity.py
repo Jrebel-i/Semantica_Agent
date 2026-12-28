@@ -104,7 +104,7 @@ def window(asset):
         else (p.get("description") or "").split("\n")[-1]
     )
     parts = (scope or "").split(" · ")
-    if len(parts) != 7:
+    if len(parts) < 7:
         return None, None
     try:
         return tuple(

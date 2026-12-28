@@ -28,7 +28,12 @@ from semantica_agent.modules.semantics.scoped import _check_dataset_expression
 from semantica_agent.modules.semantics.scoped import predicate as scoped_predicate
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
 
-from .formula_syntax import aggregate_operands, expression_tokens, split_top_level_assignment
+from .formula_syntax import (
+    aggregate_operands,
+    executable_dataset_operands,
+    expression_tokens,
+    split_top_level_assignment,
+)
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SLUG_PART = re.compile(r"[^a-z0-9]+")
@@ -213,8 +218,13 @@ class PinnedZoneBCatalog(_Pinned):
 
     @classmethod
     def from_session(
-        cls, db: Session, project_id: str, b_snapshot_ref: str, *,
-        actor_user_id: str | None = None, grain_permission: str = "distill:manage",
+        cls,
+        db: Session,
+        project_id: str,
+        b_snapshot_ref: str,
+        *,
+        actor_user_id: str | None = None,
+        grain_permission: str = "distill:manage",
     ) -> Self:
         """Load only the requested imported batch and project, with no writes."""
         with db.no_autoflush:
@@ -281,39 +291,55 @@ class PinnedZoneBCatalog(_Pinned):
                         "the requested B snapshot does not match the current DTB baseline"
                     )
 
-            rows = db.execute(
-                select(
-                    ZoneBTableSnapshot.table_fqn,
-                    ZoneBTableSnapshot.columns_json,
-                    ZoneBTableSnapshot.partition_columns_json,
-                    ZoneBTableSnapshot.schema_core_hash,
-                    ZoneBTableSnapshot.grain_candidates_json,
-                    ZoneBTableSnapshot.query_policy,
-                    ZoneBTableSnapshot.project_id,
-                    ZoneBTableSnapshot.batch_id,
+            rows = (
+                db.execute(
+                    select(
+                        ZoneBTableSnapshot.table_fqn,
+                        ZoneBTableSnapshot.columns_json,
+                        ZoneBTableSnapshot.partition_columns_json,
+                        ZoneBTableSnapshot.schema_core_hash,
+                        ZoneBTableSnapshot.grain_candidates_json,
+                        ZoneBTableSnapshot.query_policy,
+                        ZoneBTableSnapshot.project_id,
+                        ZoneBTableSnapshot.batch_id,
+                    )
+                    .where(
+                        ZoneBTableSnapshot.project_id == project_id,
+                        ZoneBTableSnapshot.batch_id == b_snapshot_ref,
+                    )
+                    .order_by(ZoneBTableSnapshot.table_fqn)
                 )
-                .where(
-                    ZoneBTableSnapshot.project_id == project_id,
-                    ZoneBTableSnapshot.batch_id == b_snapshot_ref,
-                )
-                .order_by(ZoneBTableSnapshot.table_fqn)
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
             from ..warehouse.grain import load_grain_declarations, resolve_grain_proof
 
-            missing = [r["table_fqn"] for r in rows if r["query_policy"] == "queryable"
-                       and json.loads(r["grain_candidates_json"]) == []]
+            missing = [
+                r["table_fqn"]
+                for r in rows
+                if r["query_policy"] == "queryable" and json.loads(r["grain_candidates_json"]) == []
+            ]
             declarations = load_grain_declarations(
-                db, project_id, b_snapshot_ref, batch_scope_hash, missing,
-                actor_user_id=actor_user_id, permission=grain_permission,
+                db,
+                project_id,
+                b_snapshot_ref,
+                batch_scope_hash,
+                missing,
+                actor_user_id=actor_user_id,
+                permission=grain_permission,
             )
             effective = []
             for row in rows:
                 raw = json.loads(row["grain_candidates_json"])
                 if raw == [] and row["query_policy"] == "queryable":
                     proof = resolve_grain_proof(
-                        db, project_id=project_id, batch_id=b_snapshot_ref,
-                        scope_hash=batch_scope_hash, schema_core_hash=row["schema_core_hash"],
-                        table_fqn=row["table_fqn"], raw_grain_candidates=raw,
+                        db,
+                        project_id=project_id,
+                        batch_id=b_snapshot_ref,
+                        scope_hash=batch_scope_hash,
+                        schema_core_hash=row["schema_core_hash"],
+                        table_fqn=row["table_fqn"],
+                        raw_grain_candidates=raw,
                         declarations=declarations,
                     )
                     if proof:
@@ -440,8 +466,12 @@ class SqlVariantProofResult(_StrictModel):
         return self.admitted is not None and not self.blockers
 
 
-def variant_filter_suffix(required_filters: Sequence[str] | None = None) -> str:
-    filters = tuple(sorted(_canonical_filter(value) for value in (required_filters or ())))
+def variant_filter_suffix(
+    required_filters: Sequence[str] | None = None,
+    *,
+    canonicalize: bool = True,
+) -> str:
+    filters = _canonical_filter_list(required_filters, canonicalize=canonicalize)
     if not filters:
         return ""
     digest = hashlib.sha256(json.dumps(filters, ensure_ascii=True).encode()).hexdigest()[:16]
@@ -451,8 +481,10 @@ def variant_filter_suffix(required_filters: Sequence[str] | None = None) -> str:
 def variant_scope_suffix(
     required_filters: Sequence[str] | None,
     variant_scope: str,
+    *,
+    canonicalize: bool = True,
 ) -> str:
-    filters = tuple(sorted(_canonical_filter(value) for value in (required_filters or ())))
+    filters = _canonical_filter_list(required_filters, canonicalize=canonicalize)
     qualifier = json.dumps([filters, variant_scope], ensure_ascii=True)
     return "_s" + hashlib.sha256(qualifier.encode()).hexdigest()[:20]
 
@@ -464,6 +496,7 @@ def stable_variant_metric_ref(
     *,
     variant_scope: str | None = None,
     opaque: bool = False,
+    canonicalize: bool = True,
 ) -> str:
     """Return a deterministic Ossie metric ref that keeps filter variants separate."""
     if opaque:
@@ -471,9 +504,9 @@ def stable_variant_metric_ref(
     else:
         domain_slug = _slug_with_digest(domain, prefix="d", max_length=40, digest_length=12)
     suffix = (
-        variant_scope_suffix(required_filters, variant_scope)
+        variant_scope_suffix(required_filters, variant_scope, canonicalize=canonicalize)
         if variant_scope
-        else variant_filter_suffix(required_filters)
+        else variant_filter_suffix(required_filters, canonicalize=canonicalize)
     )
     if opaque:
         metric_slug = "m_" + hashlib.sha256(metric_name.encode("utf-8")).hexdigest()[:12]
@@ -485,6 +518,28 @@ def stable_variant_metric_ref(
             digest_length=12,
         )
     return f"metric:{domain_slug}__{metric_slug}{suffix}"
+
+
+def is_sql_metric_expression(expression: str) -> bool:
+    """Recognize SQL for routing, without granting execution eligibility."""
+    if len(expression) > 16384 or "${" in expression or "(" not in expression:
+        return False
+    try:
+        _reject_unsafe_sql_text(expression, max_depth=64)
+        node = sqlglot.parse_one(expression, read="presto")
+    except (ValueError, sqlglot.errors.SqlglotError, RecursionError):
+        return False
+    if not isinstance(node, (exp.Condition, exp.Subquery, exp.Filter, exp.WithinGroup, exp.Tuple)):
+        return False
+    found = False
+    for index, part in enumerate(node.walk()):
+        if index >= 1024 or part.depth > 64 or isinstance(part, (exp.DDL, exp.DML, exp.Command)):
+            return False
+        if isinstance(part, (exp.Identifier, exp.Anonymous)) and not part.name.isascii():
+            return False
+        if isinstance(part, (exp.Func, exp.Window)):
+            found = True
+    return found
 
 
 def _prepare_formula(expression: str) -> tuple[str, exp.Expression]:
@@ -505,10 +560,12 @@ def _prepare_formula(expression: str) -> tuple[str, exp.Expression]:
     ):
         raise ValueError("invalid formula syntax")
     if not isinstance(
-        node.unnest(),
+        node if isinstance(node, exp.Subquery) else node.unnest(),
         (
             exp.Func,
             exp.Window,
+            exp.WithinGroup,
+            exp.Subquery,
             exp.Filter,
             exp.Column,
             exp.Literal,
@@ -737,7 +794,10 @@ def prove_sql_variant(
 
     def check_qualifiers(node: exp.Expression, location: str) -> bool:
         valid = True
-        for qualifier in sorted(_column_qualifiers(node)):
+        qualifiers = _column_qualifiers(node)
+        for source_node in node.find_all(exp.Table):
+            qualifiers.add(".".join(part.name.casefold() for part in source_node.parts))
+        for qualifier in sorted(qualifiers):
             matches = {ref for ref in references if _qualifier_matches(qualifier, ref)}
             resolution = None
             if _table_parts(qualifier):
@@ -779,7 +839,9 @@ def prove_sql_variant(
         if check_qualifiers(formula_node, "formula"):
             formula_cols = [(column, "formula") for column in _columns_from_node(formula_node)]
             checked_columns.extend(formula_cols)
-            if formula_node.find(exp.Distinct) or not aggregate_operands(formula_sql):
+            if formula_node.find(exp.Distinct, exp.Subquery) or not executable_dataset_operands(
+                formula_sql
+            ):
                 failures.append(
                     AdmissionBlocker(
                         code="FORMULA_UNSUPPORTED",
@@ -878,7 +940,8 @@ def prove_sql_variant(
                     and any(
                         _qualifier_matches(q, pinned.table_fqn) for q in _column_qualifiers(node)
                     )
-                ) or (not node.table and owners_by_grain.get(id(node)) == [pinned.table_fqn])
+                )
+                or (not node.table and owners_by_grain.get(id(node)) == [pinned.table_fqn])
             ]
             failures.extend(_table_blockers(pinned, attributable, require_grain=False))
             for column, loc in checked_columns:
@@ -1175,12 +1238,99 @@ def _slug_with_digest(
     return f"{stem}_{digest}"
 
 
-def _canonical_filter(value: str) -> str:
+def _legacy_canonical_filter(value: str) -> str:
     text = str(value).strip()
     try:
         return sqlglot.parse_one(text, read="presto").sql(dialect="presto")
     except (sqlglot.errors.SqlglotError, RecursionError):
         return text
+
+
+def _strip_redundant_parens(node: exp.Expression) -> exp.Expression:
+    if not isinstance(node, exp.Paren):
+        return node
+    inner = node.this
+    if isinstance(inner, exp.Paren):
+        return inner
+    parent = node.parent
+    if parent is None:
+        return inner
+    if isinstance(parent, (exp.And, exp.Or)) and not (
+        isinstance(inner, exp.Or) and isinstance(parent, exp.And)
+    ):
+        return inner
+    if isinstance(inner, (exp.Column, exp.Literal, exp.Identifier, exp.Null, exp.Boolean)):
+        return inner
+    return node
+
+
+def _flatten_and(node: exp.Expression) -> list[exp.Expression]:
+    node = _unwrap_parens(node)
+    if isinstance(node, exp.And):
+        return _flatten_and(node.this) + _flatten_and(node.expression)
+    return [node]
+
+
+def _flatten_or(node: exp.Expression) -> list[exp.Expression]:
+    node = _unwrap_parens(node)
+    if isinstance(node, exp.Or):
+        return _flatten_or(node.this) + _flatten_or(node.expression)
+    return [node]
+
+
+def _unwrap_parens(node: exp.Expression) -> exp.Expression:
+    rendered = node.sql(dialect="presto")
+    while True:
+        nxt = node.transform(_strip_redundant_parens, copy=True)
+        nxt_rendered = nxt.sql(dialect="presto")
+        if nxt_rendered == rendered:
+            return node
+        node, rendered = nxt, nxt_rendered
+
+
+def _canonicalize_predicate_node(node: exp.Expression) -> str:
+    node = _unwrap_parens(node)
+    if isinstance(node, exp.Or):
+        disjuncts = sorted({_canonicalize_predicate_node(part) for part in _flatten_or(node)})
+        return " OR ".join(disjuncts)
+    if isinstance(node, exp.And):
+        conjuncts = sorted({_canonicalize_predicate_node(part) for part in _flatten_and(node)})
+        rendered = [
+            f"({c})" if " OR " in c and not (c.startswith("(") and c.endswith(")")) else c
+            for c in conjuncts
+        ]
+        return " AND ".join(rendered)
+    return node.sql(dialect="presto")
+
+
+def _canonical_filter(value: str) -> str:
+    text = str(value).strip()
+    try:
+        node = sqlglot.parse_one(text, read="presto")
+        return _canonicalize_predicate_node(node)
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return text
+
+
+def _canonical_filter_list(
+    required_filters: Sequence[str] | None,
+    *,
+    canonicalize: bool = True,
+) -> tuple[str, ...]:
+    if not required_filters:
+        return ()
+    if not canonicalize:
+        return tuple(sorted(_legacy_canonical_filter(value) for value in required_filters))
+    parts: list[str] = []
+    for value in required_filters:
+        text = str(value).strip()
+        try:
+            node = sqlglot.parse_one(text, read="presto")
+            for conjunct in _flatten_and(node):
+                parts.append(_canonicalize_predicate_node(conjunct))
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            parts.append(text)
+    return tuple(sorted(set(parts)))
 
 
 def _parse_single_sql(text: str, *, formula: bool = False) -> exp.Expression:
@@ -1195,8 +1345,20 @@ def _parse_single_sql(text: str, *, formula: bool = False) -> exp.Expression:
     except (sqlglot.errors.SqlglotError, RecursionError) as exc:
         raise ValueError("SQL expression cannot be parsed") from exc
     node = parsed[0]
-    canonical = _dialect_shape(node)
-    if any(_dialect_shape(other) != canonical for other in parsed[1:]):
+
+    # VARIANCE denotes population or sample variance depending on the dialect.
+    # It is never executable. Compare only its operands for pending evidence.
+    def shape(tree):
+        if formula and tree.find(exp.VariancePop, exp.Variance):
+            tree = tree.transform(
+                lambda n: (
+                    exp.Variance(**n.args) if isinstance(n, (exp.VariancePop, exp.Variance)) else n
+                )
+            )
+        return _dialect_shape(tree)
+
+    canonical = shape(node)
+    if any(shape(other) != canonical for other in parsed[1:]):
         raise ValueError("SQL expression has ambiguous dialect semantics")
     if any(current.comments for current in node.walk()):
         raise ValueError("SQL comments are not admitted")
@@ -1204,7 +1366,15 @@ def _parse_single_sql(text: str, *, formula: bool = False) -> exp.Expression:
         not formula and node.find(exp.Window)
     ):
         raise ValueError("SQL expression contains an unsafe construct")
-    if node.find(exp.Subquery, exp.Select, exp.Union):
+    if node.find(exp.Subquery, exp.Select, exp.Union) and not (
+        formula
+        and not isinstance(node, exp.Select)
+        and not node.find(exp.Union, exp.Into, exp.Lock)
+        and all(
+            len(query.expressions) == 1 and query.expressions[0].find(exp.AggFunc)
+            for query in node.find_all(exp.Select)
+        )
+    ):
         raise ValueError("subqueries and query statements are not admitted")
     return parsed[1]
 
@@ -1241,7 +1411,7 @@ def _is_invisible_ignorable(char: str) -> bool:
     )
 
 
-def _reject_unsafe_sql_text(text: str) -> None:
+def _reject_unsafe_sql_text(text: str, *, max_depth: int | None = None) -> None:
     if unicodedata.normalize("NFKC", text) != text:
         raise ValueError("SQL compatibility characters are not admitted")
     for char in text:
@@ -1255,6 +1425,7 @@ def _reject_unsafe_sql_text(text: str) -> None:
     if any(token in text for token in ("--", "/*", "*/")) or ";" in text:
         raise ValueError("SQL comments and delimiters are not admitted")
     quote_open = False
+    depth = 0
     index = 0
     while index < len(text):
         char = text[index]
@@ -1272,6 +1443,10 @@ def _reject_unsafe_sql_text(text: str) -> None:
             quote_open = True
             index += 1
             continue
+        if max_depth is not None:
+            depth += (char == "(") - (char == ")")
+            if depth > max_depth:
+                raise ValueError("SQL expression is too deeply nested")
         if char == "#":
             raise ValueError("SQL comments are not admitted")
         if char in {";", '"', "`", "\\"}:
@@ -1362,8 +1537,7 @@ def _resolved_field_collision(
             return AdmissionBlocker(
                 code="LOGICAL_FIELD_COLLISION",
                 message=(
-                    f"physical columns {first!r} and {second!r} "
-                    f"{action} the same logical field"
+                    f"physical columns {first!r} and {second!r} {action} the same logical field"
                 ),
                 location="logical_field_map",
             )

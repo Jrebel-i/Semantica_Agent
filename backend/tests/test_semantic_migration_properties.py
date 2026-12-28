@@ -216,7 +216,7 @@ def test_pending_business_formula_preserves_the_sentence_and_reuses_only_exact_c
         assert not matches(unsafe.assertion, unsafe, allow_business_equation=True)
 
 
-def test_unproven_sql_cannot_become_a_pending_formula_by_adding_prose():
+def test_unproven_sql_cannot_leak_into_a_pending_formula_by_adding_prose():
     # 2da9efb / S17. Neither a trailing caption nor an empty evidence list proves binding.
     physical = ("SUM(pay_amount)", "AVG(Amount)", "orders.paid")
     for rhs, tail, owner, explicit in product(
@@ -234,7 +234,12 @@ def test_unproven_sql_cannot_become_a_pending_formula_by_adding_prose():
         claim = Claim(metric, [source])
         docs = _pending_owner() if owner else {}
         plan = NativePlan(docs, [claim], True)
-        if rhs in physical:
+        if rhs in ("SUM(pay_amount)", "AVG(Amount)"):
+            assert plan.build() and claim.destination == "pending_metrics"
+            asset = plan.assets[claim.ref]
+            assert not asset.sql_eligible and not plan.physical
+            assert asset.payload["knowledge_refs"] and rhs not in str(plan.docs)
+        elif rhs == "orders.paid":
             with pytest.raises(ValueError, match="物理"):
                 plan.build()
             assert not plan.unassigned and plan.docs == docs and not claim.destination

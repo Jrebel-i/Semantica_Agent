@@ -35,12 +35,13 @@ from semantica_agent.semantic_audit.public_text import (
 from .evidence_identity import (
     Rule,
     equivalent_formula_surfaces,
+    overlaps,
     semantic_fingerprint,
     verified_aggregate_expression,
 )
 from .feedback import digest
 from .formula_syntax import looks_like_aggregate, split_top_level_assignment
-from .sql_variant_admission import SqlVariantEvidence
+from .sql_variant_admission import SqlVariantEvidence, is_sql_metric_expression
 from .topic_evidence import SourceSpan
 
 if TYPE_CHECKING:
@@ -88,6 +89,31 @@ _MANDATORY_NOTE_HINT = re.compile(
     rf"(?:仅|只|仅仅|只能|只限|仅限(?!文字说明)|必须|必需|务必|强制){_SCOPE_VERB}|"
     rf"不得|不能|不可|不应|不允许|禁止|严禁|剔除|排除|过滤掉|筛除|仅限(?!文字说明))"
 )
+_FILTER_ROLE_CLAUSE = re.compile(
+    r"^(?:(?:并非|不是|非)?(?:时间|日期)?(?:筛选|过滤|条件)?(?:值?仅为?|仅为?)?示例|"
+    r"必须执行|必需执行|必须|必需|必选|必填|强制(?:执行)?|默认筛选|默认范围|"
+    r"默认范围\(见示例说明\)|固定筛选|固定条件|业务筛选\(不固定\)|时间筛选\(值仅示例\)|"
+    r"(?:时间|日期)?(?:筛选|过滤|条件)?\((?:值?仅为?示例|示例)\)|"
+    r"\(不固定\)|不固定|参考|展示说明|补充说明|说明|备注|[A-Za-z0-9]+类|"
+    r"按业务范围汇总|仅限文字说明|"
+    r"—|-|无|暂无|\(无\)|（无）|不适用)$"
+)
+
+
+def is_substantive_note_condition(note: str) -> bool:
+    """Fail-closed: any non-role, non-placeholder filter note is a substantive condition."""
+    raw = unicodedata.normalize("NFKC", note.strip())
+    if not raw or _DEFAULT_SCOPE_LABEL.fullmatch(raw):
+        return False
+    if unsafe_public_text(note):
+        return True
+    cleaned = re.sub(r"\s+", "", raw)
+    parts = [part for part in re.split(r"[,，;；、。]+", cleaned) if part]
+    if parts and all(_FILTER_ROLE_CLAUSE.fullmatch(part) for part in parts):
+        return False
+    return True
+
+
 _FIELDS = {"字段", "字段名", "列名", "物理字段", "field", "column"}
 _TABLES = {
     "表",
@@ -545,7 +571,7 @@ def _filter_row(number, header, cells):
     if predicate in ("", "—", "-"):
         if any(
             not _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", note.strip()))
-            and (unsafe_public_text(note) or _MANDATORY_NOTE_HINT.search(note))
+            and (_MANDATORY_NOTE_HINT.search(note) or is_substantive_note_condition(note))
             for note in result.notes
         ):
             result.unrecoverable = True
@@ -623,7 +649,7 @@ def _document_rows(sections):
             and not _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", cleaned))
             and (
                 contains_sql_predicate_or_expression(cleaned)
-                or _MANDATORY_NOTE_HINT.search(cleaned)
+                or is_substantive_note_condition(cleaned)
             )
         ):
             yield VariantRow(number, [line], unrecoverable=True)
@@ -638,6 +664,7 @@ class VariantCandidate:
     evidence: SqlVariantEvidence
     override: bool
     peers: list[Claim] = field(default_factory=list)
+    restrictions: list[Claim] = field(default_factory=list)
     metadata: list[Claim] = field(default_factory=list)
     corroborating: list[Claim] = field(default_factory=list)
     note_spans: dict[str, list[SourceSpan]] = field(default_factory=lambda: defaultdict(list))
@@ -649,7 +676,7 @@ class VariantCandidate:
 
     @property
     def claims(self) -> list[Claim]:
-        return [self.claim, *self.peers, *self.corroborating, *self.metadata]
+        return [self.claim, *self.peers, *self.corroborating, *self.metadata, *self.restrictions]
 
     def add_row(self, row, spans, peer=None):
         self.rows.append((row, spans, peer))
@@ -684,11 +711,10 @@ def _candidate(claim, sections, overrides):
     if not rule.formula:
         return None
     _, expression = split_top_level_assignment(rule.formula)
-    if not looks_like_aggregate(expression):
+    # Keep malformed aggregate attempts on the physical syntax rejection path.
+    if not (is_sql_metric_expression(expression) or looks_like_aggregate(expression)):
         return None
     sources = _tables(sections, expression)
-    if not sources:
-        return None
     grain_columns, explicit_grain_invalid = _grain(sections, rule.grain)
     evidence = SqlVariantEvidence(
         domain=rule.business_domain,
@@ -749,6 +775,19 @@ def variant_siblings(claims, candidates, targets, rows):
             owners = candidates if len(candidates) > 1 else []
         else:
             owners = list(by_target[named.pop()] if named else candidates)
+        norm_scope = " ".join(rule.applicable_scope.split())
+        owners = [
+            c
+            for c in owners
+            if c.claim.statement.business_domain == rule.business_domain
+            and " ".join(c.claim.statement.applicable_scope.split()) == norm_scope
+            and overlaps(
+                rule.effective_from,
+                rule.effective_to,
+                c.claim.statement.effective_from,
+                c.claim.statement.effective_to,
+            )
+        ]
         yield peer, row, owners
 
 
@@ -774,6 +813,15 @@ def _structured_variants(formulas):
     for claim, items in formulas:
         rule = claim.statement
         if not items:
+            _, rhs = split_top_level_assignment(rule.formula or "")
+            if items == [] and is_sql_metric_expression(rhs):
+                evidence = SqlVariantEvidence(
+                    domain=rule.business_domain,
+                    metric_name=rule.target,
+                    formula=rhs,
+                    source_tables=[],
+                )
+                candidates.append(VariantCandidate(claim, evidence, False))
             continue
         item = items[0]
         evidence = SqlVariantEvidence(
@@ -805,7 +853,16 @@ def _structured_variants(formulas):
     return candidates
 
 
-def document_variants(claims, text, lines, overrides, *, all_targets=None, excluded_spans=None):
+def document_variants(
+    claims,
+    text,
+    lines,
+    overrides,
+    *,
+    all_targets=None,
+    excluded_spans=None,
+    dropped_lines=None,
+):
     formulas = [c for c in claims if c.statement.statement_type == "formula"]
     if not formulas:
         return [], []
@@ -850,7 +907,7 @@ def document_variants(claims, text, lines, overrides, *, all_targets=None, exclu
             candidate.metadata.append(claim)
     rows = list(_document_rows(sections))
     ambiguous_peers = []
-    attributed = set()
+    attributed = set(dropped_lines or ())
     from .synthesis_preview import is_span_excluded
 
     for peer, row, owners in variant_siblings(claims, candidates, targets, rows):
@@ -910,7 +967,9 @@ def extract_sql_variant_evidence(
     group = [claim, *(p for p in peer_claims if p is not claim and pairs & source_pairs(p))]
     candidates, _ = document_variants(group, document_text or "", {}, {})
     for candidate in candidates:
-        if candidate.claim is claim or any(c is claim for c in candidate.corroborating):
+        if candidate.evidence.source_tables and (
+            candidate.claim is claim or any(c is claim for c in candidate.corroborating)
+        ):
             return candidate.evidence, candidate.peers
     return None
 
@@ -1021,9 +1080,10 @@ def supported_dimensions(assets, model, dataset, fields):
 
 
 def _public_text(text):
-    if validate_public_content([text]):
-        raise VariantConflict("UNSUPPORTED_RESTRICTIONS", "公开说明含未核实的表达式", "description")
-    return " ".join(text.split())
+    projected = " ".join(text.split())
+    if validate_public_content([text, projected]):
+        raise VariantConflict("PUBLIC_TEXT_UNSAFE", "公开说明含受限内容", "description")
+    return projected
 
 
 def variant_metric(rule, admitted, dimensions, supported_notes):
@@ -1043,9 +1103,10 @@ def variant_metric(rule, admitted, dimensions, supported_notes):
         doc = parse_topic(path, f"# {rule.target}\n\n{grounded}\n")
         topic = path, doc
         data["knowledge_refs"] = [dict(ref=doc["ref"], purpose="explanation")]
-    description = " · ".join(
-        filter(None, (_public_text(rule.object), _public_text(rule.applicable_scope), notes))
+    head = " · ".join(
+        filter(None, (_public_text(rule.object), _public_text(rule.applicable_scope)))
     )
+    description = f"{head}\n{notes}" if (head and notes) else (head or notes)
     return dict(
         name=ref.split("__", 1)[1],
         display_name=rule.target,

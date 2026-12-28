@@ -1045,7 +1045,7 @@ def test_r4_admitted_restrictions_and_restricted_domain_opaque_ref():
         restricted_identifiers={"zone-a/PrivateLabel"},
     )
     assert not plan_adm.build() and plan_adm.review_blockers
-    assert plan_adm.review_blockers[0]["code"] == "UNSUPPORTED_RESTRICTIONS"
+    assert plan_adm.review_blockers[0]["code"] == "PUBLIC_TEXT_UNSAFE"
     assert "privatelabel" not in str(plan_adm.review_blockers).lower()
 
     c_dom = _amount_claim(business_domain="zone-a/PrivateDomain")
@@ -1407,7 +1407,8 @@ def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
     )
     c_m1 = _claim_at(r_m, src)
     p_m1 = NativePlan(mapped, [c_m1], True, restricted_identifiers={"PrivateCol"})
-    assert p_m1.build() and c_m1.destination == "metric"
+    assert p_m1.build() and c_m1.destination == "pending_metrics"
+    assert "精度" in c_m1.reason and "PrivateCol" not in str(p_m1.docs)
     c_m2 = _claim_at(r_m, src)
     p_m2 = NativePlan(p_m1.docs, [c_m2], True, restricted_identifiers={"PrivateCol"})
     assert p_m2.build() == [] and c_m2.destination == "reuse"
@@ -1417,16 +1418,15 @@ def test_r5_grounding_identity_reconciliation_and_dedup_regressions(kb):
     unit_plan = NativePlan(
         mapped, [supported_unit], True, restricted_identifiers={"PrivateCol", "PrivateUnit"}
     )
-    assert unit_plan.build() and supported_unit.destination == "metric"
-    dataset = unit_plan.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]
-    assert dataset["metrics"][-1]["nonportable_extensions"][0]["data"]["unit"] == "PrivateUnit"
+    assert unit_plan.build() and supported_unit.destination == "pending_metrics"
+    assert unit_plan.assets[supported_unit.ref].payload["unit"] == "PrivateUnit"
 
     r_bad_unit = r_m.model_copy(update={"unit": "zone-a/PrivateUnit"})
     c_bu = _claim_at(r_bad_unit, src)
-    with pytest.raises(ValueError):
-        NativePlan(
-            mapped, [c_bu], True, restricted_identifiers={"PrivateCol", "zone-a/PrivateUnit"}
-        ).build()
+    unsafe = NativePlan(
+        mapped, [c_bu], True, restricted_identifiers={"PrivateCol", "zone-a/PrivateUnit"}
+    )
+    assert not unsafe.build() and unsafe.review_blockers[0]["code"] == "PUBLIC_TEXT_UNSAFE"
 
     catalog = _amount_catalog(has_grain=True)
     c_v1 = _amount_claim(display_label="订单合计")
@@ -1556,10 +1556,10 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
     draft_plan.include_draft(ont_path, p_def1.docs[ont_path])
     assert draft_plan.build()
     new_ont = next(doc for p, doc in draft_plan.docs.items() if p.startswith("ontology/"))
-    assert (
-        new_ont["ontology"][0]["annotations"]["semantica"]["ref"]
-        != (p_def1.docs[ont_path]["ontology"][0]["annotations"]["semantica"]["ref"])
-    )
+    # The preserved draft concept must remain distinct from the newly generated one.
+    refs = [c["annotations"]["semantica"]["ref"] for c in new_ont["ontology"]]
+    assert len(set(refs)) == 2
+    assert p_def1.docs[ont_path]["ontology"][0]["annotations"]["semantica"]["ref"] in refs
 
     from copy import deepcopy
 
@@ -1627,13 +1627,10 @@ def test_r6_disclosure_grounding_identity_and_label_invariance_regressions(kb):
 
     mapped = _mapped_docs()
     r_amount_unit = _total_rule(unit="zone-a/Amount")
-    with pytest.raises(ValueError):
-        NativePlan(
-            mapped,
-            [_claim_at(r_amount_unit, src)],
-            True,
-            restricted_identifiers={"zone-a/Amount"},
-        ).build()
+    unsafe = NativePlan(
+        mapped, [_claim_at(r_amount_unit, src)], True, restricted_identifiers={"zone-a/Amount"}
+    )
+    assert not unsafe.build() and unsafe.review_blockers[0]["code"] == "PUBLIC_TEXT_UNSAFE"
 
     client, _ = kb
     target = TARGETS[1]
@@ -1776,8 +1773,10 @@ def test_r7_scoped_ref_fullwidth_grounding_and_same_batch_label_regressions():
     c_pa = _claim_at(r_prose_amt, backed)
     p_pa = NativePlan(mapped, [c_pa], True, restricted_identifiers={"Amount"})
     assert p_pa.build()
-    ds_metrics = p_pa.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]["metrics"]
-    assert "用 Amount 汇总" in ds_metrics[0]["description"]
+    assert c_pa.destination == "pending_metrics" and "精度" in c_pa.reason
+    assert p_pa.assets[c_pa.ref].payload["knowledge_refs"]
+    assert "用 Amount 汇总" in c_pa.statement.assertion
+    assert not p_pa.physical
 
 
 def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
@@ -1889,10 +1888,9 @@ def test_r8_remaining_grounding_identity_and_formal_sql_regressions():
         c_sql = _claim_at(r_sql, backed)
         p_sql = NativePlan(mapped, [c_sql], True, restricted_identifiers={"Amount"})
         assert p_sql.build()
-        desc = p_sql.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]["metrics"][0][
-            "description"
-        ]
-        assert (suffix in desc) == ("zone-a/" not in suffix)
+        assert c_sql.destination == "pending_metrics" and not p_sql.physical
+        assert suffix in c_sql.statement.assertion and suffix not in str(p_sql.docs)
+        assert p_sql.assets[c_sql.ref].payload["knowledge_refs"]
 
 
 def test_r9_grounding_scope_and_dated_scenario_fixes():
@@ -2106,8 +2104,10 @@ def test_r9_grounding_scope_and_dated_scenario_fixes():
     assert p_b_only.build()
     c_a_dup = _claim_at(m_a.model_copy(update={"target": "合计", "display_label": "合计"}), src)
     c_sc_after_b = _claim_at(sc_dated, src)
-    with pytest.raises(ValueError, match="场景引用的指标存在分歧"):
-        NativePlan(p_b_only.docs, [c_a_dup, c_sc_after_b], True).build()
+    conflict = NativePlan(p_b_only.docs, [c_a_dup, c_sc_after_b], True)
+    assert not conflict.build() and conflict.docs == p_b_only.docs
+    assert c_a_dup.destination == "conflict" and c_sc_after_b.destination == "review_blocker"
+    assert conflict.blocked_targets == {"合计", "核对场景"}
 
     p_a_only = order_plan(p_seed.docs, m_a)
     assert p_a_only.build()
