@@ -13,6 +13,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
 from functools import cached_property
+from itertools import pairwise
 from typing import Any, Self
 
 import sqlglot
@@ -27,7 +28,7 @@ from semantica_agent.modules.semantics.scoped import _check_dataset_expression
 from semantica_agent.modules.semantics.scoped import predicate as scoped_predicate
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
 
-from .formula_syntax import aggregate_operands, split_top_level_assignment
+from .formula_syntax import aggregate_operands, expression_tokens, split_top_level_assignment
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SLUG_PART = re.compile(r"[^a-z0-9]+")
@@ -336,13 +337,18 @@ class PinnedZoneBCatalog(_Pinned):
             parts = tuple(table.table_fqn.split("."))
             names.setdefault(parts, []).append(table)
             names.setdefault(parts[1:], []).append(table)
+            names.setdefault(parts[-1:], []).append(table)
         for name in self.excluded_tables:
             parts = _table_parts(name)
-            denied.update((parts, parts[-2:]))
+            denied.update((parts, parts[-2:], parts[-1:]))
         return names, denied
 
     def resolve_table(self, table_ref: str) -> PinnedTableProof | AdmissionBlocker:
-        parts = _table_parts(table_ref)
+        return self._resolve_parts(table_ref, _table_parts(table_ref))
+
+    def _resolve_parts(
+        self, table_ref: str, parts: tuple[str, ...]
+    ) -> PinnedTableProof | AdmissionBlocker:
         tables, denied = self._lookup
         if parts in denied:
             return AdmissionBlocker(
@@ -396,6 +402,10 @@ class PhysicalOutcome(StrEnum):
 
 
 _MISSING_PHYSICAL = {
+    ("SOURCE_UNSPECIFIED", "source_table"),
+    ("SOURCE_LOGICAL_ONLY", "source_table"),
+    ("GRAIN_UNSPECIFIED", "grain"),
+    ("GRAIN_UNPROVEN", "grain"),
     ("TABLE_NOT_FOUND", "source_table"),
     ("COLUMN_NOT_FOUND", "formula"),
     ("COLUMN_NOT_FOUND", "filter"),
@@ -404,12 +414,20 @@ _MISSING_PHYSICAL = {
 }
 
 
+MISSING_PHYSICAL_CODES = frozenset(code for code, _ in _MISSING_PHYSICAL)
+COMPILER_LIMIT_CODES = frozenset({"MULTI_SOURCE_UNSUPPORTED", "FORMULA_UNSUPPORTED"})
+
+
+def is_missing_metadata(blocker: AdmissionBlocker) -> bool:
+    return (blocker.code, blocker.location) in _MISSING_PHYSICAL
+
+
 class SqlVariantProofResult(_StrictModel):
     @property
     def outcome(self) -> PhysicalOutcome:
         if self.is_admitted and not self.blockers:
             return PhysicalOutcome.PROVEN
-        if self.blockers and all((b.code, b.location) in _MISSING_PHYSICAL for b in self.blockers):
+        if self.blockers and all(map(is_missing_metadata, self.blockers)):
             return PhysicalOutcome.MISSING_METADATA
         return PhysicalOutcome.UNSAFE_OR_AMBIGUOUS
 
@@ -469,10 +487,41 @@ def stable_variant_metric_ref(
     return f"metric:{domain_slug}__{metric_slug}{suffix}"
 
 
-def _prepare_formula(expression: str) -> tuple[str, exp.Expression | None]:
+def _prepare_formula(expression: str) -> tuple[str, exp.Expression]:
     _reject_unsafe_sql_text(expression)
-    _, sql = split_top_level_assignment(expression)
-    return sql, _parse_single_sql(sql) if aggregate_operands(sql) else None
+    target, sql = split_top_level_assignment(expression)
+    if target is not None and not _plain_label(target):
+        raise ValueError("invalid formula assignment")
+    node = _parse_single_sql(sql, formula=True)
+    # SQLGlot tolerates empty/trailing commas, bare DISTINCT, and implicit aliases.
+    tokens = expression_tokens(sql)
+    pairs = set(pairwise(tokens))
+    if (
+        pairs & {(",", ")"), ("(", ","), (",", ","), ("DISTINCT", ")")}
+        or tokens.count("WHEN") != tokens.count("THEN")
+        or node.find(exp.Alias)
+        or any(not d.expressions for d in node.find_all(exp.Distinct))
+        or isinstance(node.unnest(), exp.Connector)
+    ):
+        raise ValueError("invalid formula syntax")
+    if not isinstance(
+        node.unnest(),
+        (
+            exp.Func,
+            exp.Window,
+            exp.Filter,
+            exp.Column,
+            exp.Literal,
+            exp.Add,
+            exp.Sub,
+            exp.Mul,
+            exp.Div,
+            exp.Mod,
+            exp.Neg,
+        ),
+    ):
+        raise ValueError("expected a scalar metric expression")
+    return sql, node
 
 
 def _rewrite_columns(
@@ -501,8 +550,8 @@ def rewrite_physical_to_logical(
     """Validate a whitelisted aggregate and remove its single-source qualifiers."""
     if not isinstance(expression, str) or not expression.strip():
         raise ValueError("SQL expression is empty")
-    _, node = _prepare_formula(expression)
-    if node is None:
+    sql, node = _prepare_formula(expression)
+    if not aggregate_operands(sql):
         raise ValueError("formula is not a whitelisted aggregate")
     if node.find(exp.Distinct):
         raise ValueError("DISTINCT is not supported in dataset metrics")
@@ -513,6 +562,108 @@ def rewrite_physical_to_logical(
     return _rewrite_columns(node, _field_aliases(logical_field_map or {}))
 
 
+_SQL_KEYWORDS = frozenset(
+    "select from where join group order by having limit union as on in not and or case when "
+    "drop alter create insert update delete truncate set values into with over partition distinct "
+    "table then else end is null like between exists offset fetch grant revoke merge exec execute "
+    "left right inner outer cross full all asc desc except intersect "
+    "show describe explain use for share lock nowait wait call begin commit rollback pragma "
+    "attach detach replace analyze vacuum copy load unload export import tables databases "
+    "schemas columns indexes status "
+    "abort analyse binlog checkpoint checksum close cluster comment deallocate declare discard do "
+    "flush handler help install kill listen move notify optimize prepare purge reassign refresh "
+    "reindex release rename repair reset resignal savepoint security shutdown signal start "
+    "transaction uninstall unlisten unlock xa".split()
+)
+
+
+def _has_confusable_script(text: str) -> bool:
+    has_latin = any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in text)
+    has_confusable = any(0x0370 <= ord(ch) <= 0x052F or 0x1F00 <= ord(ch) <= 0x1FFF for ch in text)
+    return has_confusable and (has_latin or "." in text)
+
+
+def _is_sql_statement_fragment(name: str) -> bool:
+    if not name.strip():
+        return True
+    for dialect_name in ("", "postgres", "doris", "presto"):
+        dialect = sqlglot.Dialect.get_or_raise(dialect_name)
+        try:
+            tokens = dialect.tokenize(name)
+            parser = dialect.parser(error_level=sqlglot.ErrorLevel.IMMEDIATE)
+            parser._warn_unsupported = lambda: None
+            parsed = parser.parse(tokens, name)
+        except (sqlglot.errors.SqlglotError, RecursionError):
+            return True
+        if len(parsed) != 1 or parsed[0] is None:
+            return True
+        root = parsed[0].unnest()
+        if not isinstance(root, (exp.Column, exp.Alias)):
+            return True
+        if " " in name:
+            try:
+                wrap_sql = f"SELECT 1 FROM {name}"
+                wrap_tokens = dialect.tokenize(wrap_sql)
+                wrap_parser = dialect.parser(error_level=sqlglot.ErrorLevel.IMMEDIATE)
+                wrap_parser._warn_unsupported = lambda: None
+                wrapped_list = wrap_parser.parse(wrap_tokens, wrap_sql)
+            except (sqlglot.errors.SqlglotError, RecursionError):
+                return True
+            if len(wrapped_list) != 1 or not isinstance(wrapped_list[0], exp.Select):
+                return True
+            wrapped = wrapped_list[0]
+            if any(
+                wrapped.args.get(key)
+                for key in (
+                    "locks",
+                    "joins",
+                    "where",
+                    "group",
+                    "order",
+                    "limit",
+                    "having",
+                    "qualify",
+                    "windows",
+                    "laterals",
+                )
+            ):
+                return True
+    return False
+
+
+def _plain_label(name: str) -> bool:
+    if _has_confusable_script(name) or _is_sql_statement_fragment(name):
+        return False
+    return all(
+        word.isidentifier()
+        and word.casefold() not in _SQL_KEYWORDS
+        and all(c == "_" or c.isalnum() or unicodedata.category(c).startswith("M") for c in word)
+        for word in name.split(" ")
+    )
+
+
+def _logical_source(name: str, catalog: PinnedZoneBCatalog) -> bool:
+    if (
+        unicodedata.normalize("NFKC", name) != name
+        or any(map(_is_invisible_ignorable, name))
+        or _has_confusable_script(name)
+    ):
+        return False
+    if "." not in name:
+        return _plain_label(name)
+    parts = name.split(".")
+    if (
+        name.isascii()
+        or len(parts) not in (2, 3)
+        or not all(p.isidentifier() and _plain_label(p) for p in parts)
+        or any(p.isascii() for p in parts)
+    ):
+        return False
+    # Case folding can still map Unicode identifiers to ASCII catalog names.
+    match = catalog.resolve_table(name.casefold())
+    return isinstance(match, AdmissionBlocker) and match.code == "TABLE_NOT_FOUND"
+
+
 def prove_sql_variant(
     evidence: SqlVariantEvidence | Mapping[str, Any],
     catalog: PinnedZoneBCatalog,
@@ -521,59 +672,143 @@ def prove_sql_variant(
     if not isinstance(evidence, SqlVariantEvidence):
         evidence = SqlVariantEvidence.model_validate(evidence)
 
-    sources = evidence.source_tables
-    if not sources or any(not _table_parts(s) or re.search(r"\s", s) for s in sources):
-        return _blocked("SOURCE_REJECTED", "invalid physical source", "source_table")
-    source = max(sources, key=lambda s: s.count("."))
-    if any(not _qualifier_matches(s, source) for s in sources):
-        return _blocked("MULTI_SOURCE_UNSUPPORTED", "expected a single source", "source_tables")
+    failures = []
+    has_logical_source = False
+    sources = []
+    for name in evidence.source_tables:
+        if name.isascii() and _table_parts(name) and not re.search(r"\s", name):
+            sources.append(name)
+        elif _logical_source(name, catalog):
+            has_logical_source = True
+        else:
+            failures.append(
+                AdmissionBlocker(
+                    code="SOURCE_REJECTED",
+                    message="invalid physical source",
+                    location="source_table",
+                )
+            )
+    resolved = [catalog.resolve_table(s) for s in sources]
+    failures.extend(v for v in resolved if isinstance(v, AdmissionBlocker))
+    tables = {v.table_fqn: v for v in resolved if isinstance(v, PinnedTableProof)}
+    source = max(sources, key=lambda s: s.count("."), default=None)
+    if source and any(not _qualifier_matches(s, source) for s in sources):
+        source = None
+        if all(b.code == "TABLE_NOT_FOUND" for b in failures):
+            failures.append(
+                AdmissionBlocker(
+                    code="MULTI_SOURCE_UNSUPPORTED",
+                    message="expected a single source",
+                    location="source_tables",
+                )
+            )
+    elif tables and any(isinstance(v, AdmissionBlocker) for v in resolved):
+        failures.append(
+            AdmissionBlocker(
+                code="TABLE_AMBIGUOUS",
+                message="source resolution is inconsistent",
+                location="source_table",
+            )
+        )
+    table = next(iter(tables.values())) if source and tables else None
+    if not evidence.source_tables or has_logical_source:
+        failures.append(
+            AdmissionBlocker(
+                code="SOURCE_LOGICAL_ONLY" if evidence.source_tables else "SOURCE_UNSPECIFIED",
+                message="physical source not specified",
+                location="source_table",
+            )
+        )
     try:
         aliases = _field_aliases(evidence.logical_field_map)
     except ValueError as exc:
-        return _blocked("LOGICAL_FIELD_COLLISION", str(exc), "logical_field_map")
-    if collision := _resolved_field_collision(aliases, action="map to"):
-        return SqlVariantProofResult(blockers=[collision])
-    resolved = [catalog.resolve_table(s) for s in sources]
-    failures = [v for v in resolved if isinstance(v, AdmissionBlocker)]
-    if failures and (
-        len(failures) != len(resolved) or any(b.code != "TABLE_NOT_FOUND" for b in failures)
-    ):
-        return (
-            _blocked("TABLE_AMBIGUOUS", "source resolution is inconsistent", "source_table")
-            if len(failures) != len(resolved)
-            else SqlVariantProofResult(blockers=failures)
+        failures.append(
+            AdmissionBlocker(
+                code="LOGICAL_FIELD_COLLISION", message=str(exc), location="logical_field_map"
+            )
         )
-    table = None if failures else resolved[0]
-    fqn = table.table_fqn if table else source
+        aliases = {}
+    if collision := _resolved_field_collision(aliases, action="map to"):
+        failures.append(collision)
+    references = [
+        table.table_fqn if isinstance(table, PinnedTableProof) else name
+        for name, table in zip(sources, resolved, strict=True)
+    ]
+
+    def check_qualifiers(node: exp.Expression, location: str) -> bool:
+        valid = True
+        for qualifier in sorted(_column_qualifiers(node)):
+            matches = {ref for ref in references if _qualifier_matches(qualifier, ref)}
+            resolution = None
+            if _table_parts(qualifier):
+                resolution = catalog.resolve_table(qualifier)
+            elif not references and _IDENTIFIER.fullmatch(qualifier):
+                # Bare names can identify policy conflicts but never authorize execution.
+                resolution = catalog._resolve_parts(qualifier, (qualifier,))
+            if isinstance(resolution, AdmissionBlocker) and resolution.code != "TABLE_NOT_FOUND":
+                failures.append(resolution)
+                valid = False
+                continue
+            if not references and isinstance(resolution, PinnedTableProof):
+                tables[resolution.table_fqn] = resolution
+            if references and not matches:
+                failures.append(
+                    AdmissionBlocker(
+                        code="FILTER_REJECTED" if location == "filter" else "TABLE_MISMATCH",
+                        message="column qualifier conflicts with the source table",
+                        location=location,
+                    )
+                )
+                valid = False
+            elif len(matches) > 1:
+                failures.append(
+                    AdmissionBlocker(
+                        code="TABLE_AMBIGUOUS",
+                        message="ambiguous column qualifier",
+                        location=location,
+                    )
+                )
+                valid = False
+        return valid
+
+    required = []
+    checked_columns = []
+    logical_formula = None
     try:
         formula_sql, formula_node = _prepare_formula(evidence.formula)
-        if formula_node is None:
-            return _blocked("FORMULA_UNSUPPORTED", "unsupported aggregate", "formula")
-        formula_qualifiers = _column_qualifiers(formula_node)
-        if any(not _qualifier_matches(qualifier, fqn) for qualifier in formula_qualifiers):
-            return _blocked(
-                "TABLE_MISMATCH",
-                "formula table qualifier conflicts with the pinned source table",
-                "formula",
-            )
-        if formula_node.find(exp.Distinct):
-            raise ValueError("DISTINCT is not supported in dataset metrics")
-        logical_formula = _rewrite_columns(formula_node, aliases)
+        if check_qualifiers(formula_node, "formula"):
+            formula_cols = [(column, "formula") for column in _columns_from_node(formula_node)]
+            checked_columns.extend(formula_cols)
+            if formula_node.find(exp.Distinct) or not aggregate_operands(formula_sql):
+                failures.append(
+                    AdmissionBlocker(
+                        code="FORMULA_UNSUPPORTED",
+                        message="unsupported aggregate",
+                        location="formula",
+                    )
+                )
+            else:
+                logical_formula = _rewrite_columns(formula_node, aliases)
+                required.extend(formula_cols)
     except ValueError as exc:
-        return _blocked("FORMULA_REJECTED", str(exc), "formula")
-
-    required = [(column, "formula") for column in _columns_from_node(formula_node)]
+        failures.append(
+            AdmissionBlocker(code="FORMULA_REJECTED", message=str(exc), location="formula")
+        )
     rewritten_filters = []
     for text in evidence.filter_predicates:
         try:
             node = _parse_single_sql(text)
             _validate_filter_ast(node)
-            if any(not _qualifier_matches(q, fqn) for q in _column_qualifiers(node)):
-                raise ValueError("filter table qualifier does not match the source table")
+            if not check_qualifiers(node, "filter"):
+                continue
             rewritten_filters.append(_rewrite_columns(node, aliases, predicate=True))
-            required.extend((column, "filter") for column in _columns_from_node(node))
+            filter_cols = [(column, "filter") for column in _columns_from_node(node)]
+            required.extend(filter_cols)
+            checked_columns.extend(filter_cols)
         except ValueError as exc:
-            return _blocked("FILTER_REJECTED", str(exc), "filter")
+            failures.append(
+                AdmissionBlocker(code="FILTER_REJECTED", message=str(exc), location="filter")
+            )
     rewritten_filters = list(dict.fromkeys(rewritten_filters))
     declared = {_normalize_identifier(c.name) for c, _ in required}
     dimensions = []
@@ -586,38 +821,110 @@ def prove_sql_variant(
             try:
                 column = _parse_column_reference(name)
             except ValueError as exc:
-                return _blocked(location.upper() + "_REJECTED", str(exc), location)
-            if any(not _qualifier_matches(q, fqn) for q in _column_qualifiers(column)):
-                return _blocked("TABLE_MISMATCH", "foreign column", location)
+                failures.append(
+                    AdmissionBlocker(
+                        code=location.upper() + "_REJECTED", message=str(exc), location=location
+                    )
+                )
+                continue
+            if not check_qualifiers(column, location):
+                continue
             declared.add(_normalize_identifier(column.name))
+            checked_columns.append((column, location))
             if location == "dimension":
                 dimensions.append(column)
             else:
                 grain_nodes.append(column)
     fields = {key: aliases.get(key, key) for key in declared}
     if collision := _resolved_field_collision(fields):
-        return SqlVariantProofResult(blockers=[collision])
+        failures.append(collision)
     logical = set(fields.values())
     if any(not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", name) for name in logical):
-        return _blocked("FIELD_CONFLICT", "invalid logical field", "fields")
+        failures.append(
+            AdmissionBlocker(
+                code="FIELD_CONFLICT", message="invalid logical field", location="fields"
+            )
+        )
     try:
-        _check_dataset_expression(logical_formula, logical, "expression.sql")
+        if logical_formula is not None:
+            _check_dataset_expression(logical_formula, logical, "expression.sql")
     except Invalid as exc:
-        return _blocked("FORMULA_REJECTED", str(exc), "formula")
+        failures.append(
+            AdmissionBlocker(code="FORMULA_REJECTED", message=str(exc), location="formula")
+        )
     for text in rewritten_filters:
         try:
             scoped_predicate(text, logical, "required_filters", window=True)
         except Invalid as exc:
-            return _blocked("FILTER_REJECTED", str(exc), "filter")
+            failures.append(
+                AdmissionBlocker(code="FILTER_REJECTED", message=str(exc), location="filter")
+            )
     if table is None:
-        return SqlVariantProofResult(blockers=failures, rewritten_filters=rewritten_filters)
-    blockers = []
+        unqualified_grains = [node for node in grain_nodes if not node.table]
+        owners_by_grain = {
+            id(node): [
+                pinned.table_fqn
+                for pinned in tables.values()
+                if _normalize_identifier(node.name) in pinned.columns
+            ]
+            for node in unqualified_grains
+        }
+        for pinned in tables.values():
+            attributable = [
+                node
+                for node in grain_nodes
+                if (
+                    node.table
+                    and any(
+                        _qualifier_matches(q, pinned.table_fqn) for q in _column_qualifiers(node)
+                    )
+                ) or (not node.table and owners_by_grain.get(id(node)) == [pinned.table_fqn])
+            ]
+            failures.extend(_table_blockers(pinned, attributable, require_grain=False))
+            for column, loc in checked_columns:
+                if not column.table or any(
+                    _qualifier_matches(q, pinned.table_fqn) for q in _column_qualifiers(column)
+                ):
+                    if (col_blocker := _prove_column(pinned, column, loc)) and (
+                        col_blocker.code != "COLUMN_NOT_FOUND"
+                    ):
+                        failures.append(col_blocker)
+        shared_grains = [
+            node for node in unqualified_grains if len(owners_by_grain.get(id(node), ())) > 1
+        ]
+        if shared_grains:
+            shared_names = {_normalize_identifier(node.name) for node in shared_grains}
+            candidate_tables = [
+                pinned
+                for pinned in tables.values()
+                if shared_names.issubset(pinned.columns) and pinned.grain_candidates
+            ]
+            if candidate_tables and not any(
+                not _table_blockers(pinned, shared_grains, require_grain=False)
+                for pinned in candidate_tables
+            ):
+                failures.append(
+                    AdmissionBlocker(
+                        code="GRAIN_MISMATCH",
+                        message="declared grain does not match any resolved table grain",
+                        location="grain",
+                    )
+                )
+        return SqlVariantProofResult(
+            blockers=_unique_blockers(failures), rewritten_filters=rewritten_filters
+        )
+    blockers = failures
     rewritten_fields = {}
     for column, location in required:
         if blocker := _prove_column(table, column, location):
             blockers.append(blocker)
         key = _normalize_identifier(column.name)
         rewritten_fields[key] = fields[key]
+    for column, location in checked_columns:
+        if (col_blocker := _prove_column(table, column, location)) and (
+            col_blocker.code != "COLUMN_NOT_FOUND"
+        ):
+            blockers.append(col_blocker)
     proven_dimensions = []
     for dimension_node in dimensions:
         blocker = _prove_column(table, dimension_node, "dimension")
@@ -630,72 +937,17 @@ def prove_sql_variant(
         rewritten_fields[physical] = fields[physical]
         proven_dimensions.append(rewritten_fields[physical])
 
-    # Only an empty candidate list means missing metadata. Dropping a malformed
-    # member could turn a composite key into a valid-looking shorter one.
-    candidates = [set(candidate) for candidate in table.grain_candidates]
-    if not candidates:
-        blockers.append(
-            AdmissionBlocker(
-                code="B_GRAIN_MISSING", message="missing pinned grain", location="grain"
-            )
-        )
+    blockers.extend(_table_blockers(table, grain_nodes, require_grain=True))
     grain_physical = [_normalize_identifier(node.name) for node in grain_nodes]
-    if not grain_physical:
-        if candidates:
-            blockers.append(
-                AdmissionBlocker(
-                    code="GRAIN_UNPROVEN",
-                    message="explicit physical grain columns are required",
-                    location="grain",
-                )
-            )
-    else:
-        proven_grain = set()
-        for grain_node in grain_nodes:
-            blocker = _prove_column(table, grain_node, "grain")
-            if blocker:
-                blockers.append(blocker)
-            else:
-                physical = _normalize_identifier(grain_node.name)
-                proven_grain.add(physical)
-                rewritten_fields[physical] = fields[physical]
-        grain_set = set(grain_physical)
-        has_missing_grain_col = any(
-            b.location == "grain" and b.code == "COLUMN_NOT_FOUND" for b in blockers
-        )
-        if candidates and (
-            any(not c or not all(map(_IDENTIFIER.fullmatch, c)) for c in candidates)
-            or (not has_missing_grain_col and grain_set not in candidates)
-            or (
-                has_missing_grain_col
-                and proven_grain
-                and not any(proven_grain <= candidate for candidate in candidates)
-            )
-        ):
-            blockers.append(
-                AdmissionBlocker(
-                    code="GRAIN_MISMATCH",
-                    message=(
-                        "explicit physical grain does not exactly match a pinned grain candidate"
-                    ),
-                    location="grain",
-                )
-            )
-
-    partition_fields = {}
-    for physical in table.partition_columns:
-        if blocker := _prove_column(table, exp.column(physical), "partition"):
-            blockers.append(blocker)
-        else:
-            partition_fields[physical] = aliases.get(physical, physical)
+    rewritten_fields.update((key, fields[key]) for key in grain_physical)
+    partition_fields = {key: aliases.get(key, key) for key in table.partition_columns}
     all_fields = rewritten_fields | partition_fields
-    resolved_collision = _resolved_field_collision(all_fields)
-    if resolved_collision is not None:
-        blockers.append(resolved_collision)
+    if partition_fields and (collision := _resolved_field_collision(all_fields)):
+        blockers.append(collision)
 
     grain = list(dict.fromkeys(fields[column] for column in grain_physical))
     blockers = _unique_blockers(blockers)
-    if blockers:
+    if blockers or logical_formula is None:
         return SqlVariantProofResult(blockers=blockers, rewritten_filters=rewritten_filters)
     metric_ref = stable_variant_metric_ref(
         evidence.domain,
@@ -720,10 +972,78 @@ def prove_sql_variant(
     )
 
 
-def _blocked(code: str, message: str, location: str) -> SqlVariantProofResult:
-    return SqlVariantProofResult(
-        blockers=[AdmissionBlocker(code=code, message=message, location=location)]
-    )
+def _table_blockers(
+    table: PinnedTableProof, grain_nodes: list[exp.Column], *, require_grain: bool
+) -> list[AdmissionBlocker]:
+    blockers = []
+    # Only an empty candidate list means missing metadata. Dropping a malformed
+    # member could turn a composite key into a valid-looking shorter one.
+    candidates = [set(candidate) for candidate in table.grain_candidates]
+    if not candidates:
+        blockers.append(
+            AdmissionBlocker(
+                code="B_GRAIN_MISSING", message="missing pinned grain", location="grain"
+            )
+        )
+    elif any(
+        not candidate
+        or len(candidate) != len(set(candidate))
+        or any(
+            not _IDENTIFIER.fullmatch(key) or table._lookup.get(key) is None for key in candidate
+        )
+        for candidate in table.grain_candidates
+    ):
+        blockers.append(
+            AdmissionBlocker(
+                code="GRAIN_MISMATCH", message="invalid pinned grain", location="grain"
+            )
+        )
+    grain_physical = [_normalize_identifier(node.name) for node in grain_nodes]
+    if not grain_physical:
+        if candidates and require_grain:
+            # Keep the legacy diagnostic first for consumers that display it directly.
+            for code in ("GRAIN_UNPROVEN", "GRAIN_UNSPECIFIED"):
+                blockers.append(
+                    AdmissionBlocker(
+                        code=code,
+                        message="explicit physical grain columns are required",
+                        location="grain",
+                    )
+                )
+    else:
+        proven_grain = set()
+        for grain_node in grain_nodes:
+            blocker = _prove_column(table, grain_node, "grain")
+            if blocker:
+                blockers.append(blocker)
+            else:
+                proven_grain.add(_normalize_identifier(grain_node.name))
+        grain_set = set(grain_physical)
+        has_missing_grain_col = any(
+            b.location == "grain" and b.code == "COLUMN_NOT_FOUND" for b in blockers
+        )
+        if candidates and (
+            (not has_missing_grain_col and grain_set not in candidates)
+            or (
+                has_missing_grain_col
+                and proven_grain
+                and not any(proven_grain <= candidate for candidate in candidates)
+            )
+        ):
+            blockers.append(
+                AdmissionBlocker(
+                    code="GRAIN_MISMATCH",
+                    message=(
+                        "explicit physical grain does not exactly match a pinned grain candidate"
+                    ),
+                    location="grain",
+                )
+            )
+
+    for physical in table.partition_columns:
+        if blocker := _prove_column(table, exp.column(physical), "partition"):
+            blockers.append(blocker)
+    return blockers
 
 
 def _row_value(row: Any, *names: str) -> Any:
@@ -863,7 +1183,7 @@ def _canonical_filter(value: str) -> str:
         return text
 
 
-def _parse_single_sql(text: str) -> exp.Expression:
+def _parse_single_sql(text: str, *, formula: bool = False) -> exp.Expression:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("SQL expression is empty")
     _reject_unsafe_sql_text(text)
@@ -880,7 +1200,9 @@ def _parse_single_sql(text: str) -> exp.Expression:
         raise ValueError("SQL expression has ambiguous dialect semantics")
     if any(current.comments for current in node.walk()):
         raise ValueError("SQL comments are not admitted")
-    if node.find(exp.DDL, exp.DML, exp.Command, exp.Anonymous, exp.Window):
+    if node.find(exp.DDL, exp.DML, exp.Command, exp.Anonymous) or (
+        not formula and node.find(exp.Window)
+    ):
         raise ValueError("SQL expression contains an unsafe construct")
     if node.find(exp.Subquery, exp.Select, exp.Union):
         raise ValueError("subqueries and query statements are not admitted")
@@ -888,12 +1210,15 @@ def _parse_single_sql(text: str) -> exp.Expression:
 
 
 def _dialect_shape(node: exp.Expression):
-    if node.find(exp.Div, exp.Is):
+    if node.find(exp.Div, exp.Is, exp.Ordered):
         node = node.transform(_normalize_dialect_ast)
     return node.dump()
 
 
 def _normalize_dialect_ast(current: exp.Expression) -> exp.Expression:
+    if isinstance(current, exp.Ordered):
+        # Window order defaults vary across dialects. Windows are never compiled.
+        current.args.pop("nulls_first", None)
     if isinstance(current, exp.Div):
         current.set("typed", True)
         current.set("safe", False)
@@ -1033,10 +1358,11 @@ def _resolved_field_collision(
         normalized_logical = logical.casefold()
         previous = logical_sources.get(normalized_logical)
         if previous is not None and previous != physical:
+            first, second = sorted((previous, physical))
             return AdmissionBlocker(
                 code="LOGICAL_FIELD_COLLISION",
                 message=(
-                    f"physical columns {previous!r} and {physical!r} "
+                    f"physical columns {first!r} and {second!r} "
                     f"{action} the same logical field"
                 ),
                 location="logical_field_map",
@@ -1090,4 +1416,5 @@ def _unique_blockers(blockers: list[AdmissionBlocker]) -> list[AdmissionBlocker]
         if key not in seen:
             seen.add(key)
             result.append(blocker)
-    return result
+    # NativePlan displays the first diagnostic. Preserve discovery order within each tier.
+    return sorted(result, key=lambda b: (is_missing_metadata(b), b.code in COMPILER_LIMIT_CODES))

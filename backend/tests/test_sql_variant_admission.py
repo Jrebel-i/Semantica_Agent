@@ -90,7 +90,7 @@ def test_distinct_evidence_cannot_be_rewritten(sql):
     assert not prove_sql_variant(evidence(sql), catalog(columns=["col_a"], grains=[])).is_admitted
 
 
-def test_whitespace_formula_keeps_the_original_endpoint_diagnostics():
+def test_whitespace_formula_is_rejected_before_compiler_checks():
     for blank, reason in (
         (" ", ""),
         ("\t\r\n", ""),
@@ -100,8 +100,8 @@ def test_whitespace_formula_keeps_the_original_endpoint_diagnostics():
         with pytest.raises(ValueError, match="expression is empty"):
             rewrite_physical_to_logical(blank)
         proof = prove_sql_variant(evidence(blank), catalog())
-        assert codes(proof) == ["FORMULA_REJECTED" if reason else "FORMULA_UNSUPPORTED"]
-        assert (reason or "unsupported aggregate") in proof.blockers[0].message
+        assert codes(proof) == ["FORMULA_REJECTED"]
+        assert (reason or "expression is empty") in proof.blockers[0].message
 
 
 @pytest.mark.parametrize(
@@ -155,6 +155,16 @@ def test_sum_case_in_clause_is_admitted_and_rewrites_qualifier():
         "net_profit_amt",
         "order_id",
     }
+
+
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [("", "SOURCE_UNSPECIFIED"), ("订单明细", "SOURCE_LOGICAL_ONLY")],
+)
+def test_missing_physical_source_is_distinct_from_rejected_source(source, code):
+    result = prove_sql_variant(evidence(source_table=source), catalog())
+    assert codes(result) == [code]
+    assert result.outcome.value == "missing_metadata"
 
 
 def test_three_part_and_unique_two_part_table_resolution():
@@ -282,7 +292,7 @@ def test_table_not_found_ambiguous_and_formula_table_mismatch():
 def test_missing_and_case_ambiguous_columns_are_blocked(location, columns, formula, kwargs):
     result = prove_sql_variant(
         evidence(formula, **kwargs),
-        catalog(columns=columns, grains=[["order_id"], ["biz_date"]]),
+        catalog(columns=columns, grains=[["order_id"]]),
     )
 
     expected = (
@@ -404,7 +414,7 @@ def test_multiple_distinct_source_tables_are_p0_blocked():
     )
 
     assert codes(both_resolved) == ["MULTI_SOURCE_UNSUPPORTED"]
-    assert codes(missing_second) == ["MULTI_SOURCE_UNSUPPORTED"]
+    assert codes(missing_second) == ["MULTI_SOURCE_UNSUPPORTED", "TABLE_NOT_FOUND"]
 
 
 @pytest.mark.parametrize(
@@ -424,7 +434,8 @@ def test_formula_injection_comments_subqueries_multistatements_and_unknown_aggre
 
     assert not result.is_admitted
     assert result.blockers[0].location == "formula"
-    assert result.blockers[0].code in {"FORMULA_UNSUPPORTED", "FORMULA_REJECTED"}
+    expected = "FORMULA_UNSUPPORTED" if formula.startswith("MEDIAN") else "FORMULA_REJECTED"
+    assert result.blockers[0].code == expected
 
 
 def test_filter_injection_and_subquery_are_rejected():
@@ -795,7 +806,7 @@ def test_unsafe_formula_text_is_rejected_by_rewrite(expression):
         rewrite_physical_to_logical(expression)
     result = prove_sql_variant(evidence(expression), catalog())
     assert not result.is_admitted
-    assert result.blockers[0].code in {"FORMULA_REJECTED", "FORMULA_UNSUPPORTED"}
+    assert result.blockers[0].code == "FORMULA_REJECTED"
 
 
 def test_from_session_reads_without_autoflush_and_keeps_database_unchanged():
