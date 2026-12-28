@@ -785,10 +785,13 @@ def test_two_dispatches_cannot_overwrite_a_fast_consumer(pg, worker, ack, state)
         delivered.append(job_id)
         jobs.run_claimed_job(worker.engine, job_id, handlers={payload.kind: lambda _: outcome})
 
+    reserved_dispatched_at = []
+
     def delayed(job_id):
-        # Another scanner also sees pending before this callback acknowledges.
-        delivered.append(job_id)
-        assert jobs.dispatch_pending_job(worker.engine, job_id, deliver)
+        # A second dispatcher loses the reservation while the worker can already consume.
+        reserved_dispatched_at.append(jobs.get_job_detail(engine, job_id).dispatched_at_utc)
+        assert not jobs.dispatch_pending_job(worker.engine, job_id, deliver)
+        deliver(job_id)
         if ack == "lost":
             raise ConnectionError
         return ack == "accepted"
@@ -798,9 +801,11 @@ def test_two_dispatches_cannot_overwrite_a_fast_consumer(pg, worker, ack, state)
             jobs.dispatch_pending_job(engine, jid, delayed)
     else:
         assert jobs.dispatch_pending_job(engine, jid, delayed) is (ack == "accepted")
-    assert delivered == [jid, jid]
+    assert delivered == [jid]
     after = jobs.get_job_detail(engine, jid)
-    assert (after.state, after.attempt, after.dispatched_at_utc) == (state, 1, None)
+    assert (after.state, after.attempt) == (state, 1)
+    assert reserved_dispatched_at == [after.dispatched_at_utc]
+    assert after.dispatched_at_utc is not None
     assert after.business_effect_count == int(state == "succeeded")
     if state == "pending_dispatch":
         assert jobs.run_claimed_job(engine, jid) == "succeeded"

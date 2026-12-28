@@ -186,7 +186,7 @@ def test_bulk_recovery_rechecks_each_expired_generation_after_dispatch(
 
     event.listen(engine, "before_cursor_execute", count)
     try:
-        sweep = scan_and_recover_jobs(engine, dispatch, now=EPOCH)
+        sweep = scan_and_recover_jobs(engine, dispatch, now=EPOCH, limit=len(rows) + 1)
     finally:
         event.remove(engine, "before_cursor_execute", count)
     expected = {row["job_id"] for row in rows} - changed.keys()
@@ -325,7 +325,7 @@ def test_two_scanners_only_report_expired_generations_they_won(pg):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
-    from sqlalchemy import insert, select, update
+    from sqlalchemy import event, insert, select, update
 
     from semantica_agent.modules.jobs.models import BackgroundJob as Job
 
@@ -352,9 +352,13 @@ def test_two_scanners_only_report_expired_generations_they_won(pg):
 
     scanned = Barrier(2, action=change_while_dispatching, timeout=15)
 
+    def after_scan(conn, cursor, statement, params, context, many):
+        # Both scanners can read the batch, but only one can reserve the gate.
+        if statement.startswith("SELECT") and "FROM background_jobs" in statement:
+            scanned.wait()
+
     def dispatch(jid):
         if jid == gate.job_id:
-            scanned.wait()
             return False
         assert jid == "external_5"
         return True
@@ -366,11 +370,16 @@ def test_two_scanners_only_report_expired_generations_they_won(pg):
             job_filter=Job.project_id == "outbox",
             include_business=False,
             now=EPOCH,
+            limit=len(rows) + 1,
         )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(scan) for _ in range(2)]
-        results = [future.result(timeout=30) for future in futures]
+    event.listen(engine, "after_cursor_execute", after_scan)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(scan) for _ in range(2)]
+            results = [future.result(timeout=30) for future in futures]
+    finally:
+        event.remove(engine, "after_cursor_execute", after_scan)
     won = [jid for summary in results for jid in summary.reconcile_job_ids]
     assert len(won) == len(set(won)) == len(rows) - 9
     assert set(won) == {row["job_id"] for row in rows[9:]}

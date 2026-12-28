@@ -40,6 +40,14 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
 
 
 def dispatch_job_via_celery(settings: Settings, job_id: str) -> None:
-    """Enqueue only job_id onto Celery/Redis broker."""
+    """Enqueue only job_id onto Celery/Redis broker with bounded producer timeouts."""
     celery = create_celery_app(settings)
-    celery.send_task("semantica.execute_job", args=[job_id])
+    celery.conf.update(
+        broker_connection_timeout=5,
+        broker_transport_options={
+            "socket_connect_timeout": 5,
+            "socket_timeout": 10,
+            "max_retries": 0,
+        },
+    )
+    celery.send_task("semantica.execute_job", args=[job_id], retry=False)
