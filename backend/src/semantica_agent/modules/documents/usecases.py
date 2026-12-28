@@ -73,12 +73,16 @@ from . import (
     snapshots,
 )
 from .checkpoints import (
+    EXECUTION_V3,
     STAGE1_PROTOCOL_V2,
     STAGE1_PROTOCOL_V3,
     Checkpoints,
     Superseded,
+    frozen_batches_match,
     is_frozen_replacement,
+    is_replacement_task,
     latest_migration_call,
+    semantic_execution,
     stage1_limits,
 )
 from .preflight import lint_zone_a_document
@@ -1173,8 +1177,18 @@ def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
         return fallback
     try:
         return json.loads(raw)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return fallback
+
+
+def _parse_completed_stages(raw: str | None) -> list[str]:
+    try:
+        completed = json.loads(raw) if raw is not None else []
+    except (TypeError, ValueError, RecursionError):
+        completed = None
+    if not isinstance(completed, list) or not all(isinstance(stage, str) for stage in completed):
+        raise AppError.conflict("TASK_NOT_RETRYABLE", "历史迁移阶段记录损坏，无法安全重试")
+    return completed
 
 
 def _quarantine_fields(payload: Any) -> dict[str, Any]:
@@ -1377,7 +1391,7 @@ def _window_replacement(session, settings, task, doc, version, project_type):
     except DualModelCallError:
         return None
     if len(pieces) > 1 and digest != task.batch_plan_sha256:
-        return names, pieces, digest
+        return names, [json.dumps(piece.anchor()) for piece in pieces], digest
     return None
 
 
@@ -1508,6 +1522,131 @@ def _reconcile_call(
         task.outstanding_call_id = None
 
 
+def _retry_rows(session, project_id, task_id, *, lock, now, timeout_seconds, reconciled_call_id):
+    project = _require_zone_a_project(session, project_id, require_writable=lock)
+    task = session.get(ZoneAMigrationTask, task_id, with_for_update=lock)
+    if task is None or task.project_id != project_id:
+        raise AppError.not_found(
+            "NOT_FOUND", f"Migration task '{task_id}' not found in project '{project_id}'"
+        )
+    doc = session.get(ZoneADocument, task.doc_id, with_for_update=lock)
+    version = session.get(ZoneADocumentVersion, task.version_id, with_for_update=lock)
+    if version is None:
+        raise AppError.not_found(
+            "DOC_VERSION_NOT_FOUND", "Document version for migration task is missing"
+        )
+    if (
+        not doc
+        or doc.project_id != project_id
+        or version.project_id != project_id
+        or version.doc_id != doc.doc_id
+        or doc.latest_version_id != version.version_id
+        or doc.latest_task_id != task_id
+        or doc.is_frozen
+        or doc.is_deprecated
+        or doc.published_version_id == version.version_id
+        or version.snapshot_sha256
+        or task.candidate_manifest_sha256
+        or task.stale_ignored
+    ):
+        raise AppError.conflict("TASK_NOT_RETRYABLE", "仅可重试当前可写的未发布版本")
+    if _call_is_active(task, now, timeout_seconds=timeout_seconds):
+        raise AppError.conflict("MODEL_CALL_ACTIVE", "模型调用尚在进行")
+    if task.outstanding_call_id is not None and task.outstanding_call_id != reconciled_call_id:
+        if reconciled_call_id is not None:
+            raise AppError.conflict("STALE_RECONCILIATION", "任务已更新，请重新核对")
+        raise AppError.conflict("MODEL_RESULT_UNKNOWN", "请先核对本次网关调用结果，再确认是否重试")
+    return project, task, doc, version
+
+
+def _retry_state(project, task, doc, version):
+    # Compare the immutable parser output directly. Repartitioning belongs outside the locks.
+    return (
+        project.project_type,
+        doc.doc_id,
+        doc.updated_at,
+        doc.migration_status,
+        doc.published_version_id,
+        version.version_id,
+        version.content_sha256,
+        version.parser_version,
+        version.normalized_text,
+        version.lines_json,
+        version.sections_json,
+        version.migration_status,
+        task.status,
+        task.stage,
+        task.attempt_count,
+        task.batch_plan_sha256,
+        task.outstanding_call_id,
+        task.stale_ignored,
+        task.updated_at,
+        task.job_id,
+        task.error_code,
+        task.failure_stage,
+        task.generate_model,
+        task.verify_model,
+        task.completed_stages_json,
+        tuple((b.number, b.stage, b.anchor_json) for b in task.batches),
+    )
+
+
+_BUDGET_ERRORS = {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
+_REPLAN_ERRORS = {"MODEL_WINDOW_EXCEEDED", "MIGRATION_MODEL_OUTPUT_LIMIT", "BATCH_PLAN_CHANGED"}
+
+
+def _semantic_plan_changed(settings, policy, task, version, project_type) -> bool:
+    """Probe the worker's frozen v3 plan without sending requests or changing checkpoints."""
+    replacement = is_replacement_task(task)
+    try:
+        pieces, digest, _ = semantic_migration.prepare_task_plan(
+            settings,
+            policy,
+            json.loads(version.lines_json),
+            json.loads(version.sections_json),
+            version.parser_version,
+            version.content_sha256,
+            project_type,
+            frozen_replacement_digest=task.batch_plan_sha256 if replacement else None,
+        )
+    except DualModelCallError as exc:
+        if exc.code == "BATCH_PLAN_CHANGED":
+            if task.error_code in _BUDGET_ERRORS:
+                try:
+                    _, new_digest = semantic_migration.prepare_plan(
+                        settings,
+                        policy,
+                        json.loads(version.lines_json),
+                        json.loads(version.sections_json),
+                        version.parser_version,
+                        version.content_sha256,
+                        project_type,
+                    )
+                except DualModelCallError as plan_exc:
+                    raise AppError.conflict(
+                        "TASK_NOT_RETRYABLE", "无法生成新的可执行迁移计划"
+                    ) from plan_exc
+                return new_digest != task.batch_plan_sha256
+            return True
+        raise AppError.conflict("TASK_NOT_RETRYABLE", "无法核对当前迁移计划") from exc
+    except json.JSONDecodeError as exc:
+        raise AppError.conflict("TASK_NOT_RETRYABLE", "无法读取迁移来源") from exc
+    if task.error_code in _BUDGET_ERRORS:
+        # Only a different digest can reopen an exhausted budget.
+        return digest != task.batch_plan_sha256
+    return digest != task.batch_plan_sha256 or not frozen_batches_match(
+        task,
+        pieces,
+        policy.primary.model,
+        ",".join(v.model for v in policy.verifiers)[:128],
+        semantic=True,
+        execution=semantic_execution(
+            "replacement-v1" if replacement else EXECUTION_V3["repair"],
+            settings.zone_a_partial_quarantine_enabled,
+        ),
+    )
+
+
 def retry_zone_a_migration_task(
     engine: Engine,
     project_id: str,
@@ -1523,20 +1662,70 @@ def retry_zone_a_migration_task(
     require_permission(actor, "knowledge:assets", project_id=project_id)
     timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
     ts = _utc_now(now)
+    check = dict(now=ts, timeout_seconds=timeout_seconds, reconciled_call_id=reconciled_call_id)
+    selector = settings.stage1_verification_protocol if settings else None
+    semantic_enabled = selector == "semantic_v2"
+    policy_version = select(PlatformModelConfig.version).filter_by(config_id="default")
+    replacement = None
+    with read_snapshot(engine) as session:
+        project, task, doc, version = _retry_rows(session, project_id, task_id, lock=False, **check)
+        _parse_completed_stages(task.completed_stages_json)
+        snapshot = _retry_state(project, task, doc, version)
+        frozen_protocol = _frozen_protocol(session, task, settings)
+        config_version = session.scalar(policy_version)
+        if (
+            task.status == "failed"
+            and task.error_code == "MODEL_WINDOW_EXCEEDED"
+            and task.failure_stage == "verify"
+            and len(task.batches) == 1
+            and frozen_protocol == "legacy"
+            and not semantic_enabled
+        ):
+            replacement = _window_replacement(
+                session, settings, task, doc, version, project.project_type
+            )
+
+    budget_error = task.error_code in _BUDGET_ERRORS
+    semantic_replan_error = task.status == "failed" and task.error_code in _REPLAN_ERRORS
+    interrupted = task.status == "migrating" and task.outstanding_call_id is not None
+    changed = False
+    if (
+        settings
+        and task.batch_plan_sha256
+        and not semantic_replan_error
+        and (
+            (budget_error and semantic_enabled)
+            or (
+                not budget_error
+                and frozen_protocol == STAGE1_PROTOCOL_V3
+                and (task.status == "failed" or interrupted)
+            )
+        )
+    ):
+        try:
+            policy = resolve_model_policy(
+                engine, settings, stage2=False, protocol_version="semantic_v2"
+            )
+        except AppError:
+            with read_snapshot(engine) as check_session:
+                if check_session.scalar(policy_version) != config_version:
+                    raise AppError.conflict(
+                        "TASK_NOT_RETRYABLE", "模型策略已更新，请重新核对"
+                    ) from None
+            raise
+        if policy.config_version != config_version:
+            raise AppError.conflict("TASK_NOT_RETRYABLE", "模型策略已更新，请重新核对")
+        changed = _semantic_plan_changed(settings, policy, task, version, project.project_type)
+
     with database_session(engine) as session:
-        project = _require_zone_a_project(session, project_id, require_writable=True)
-        task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-        if task is None or task.project_id != project_id:
-            raise AppError.not_found(
-                "NOT_FOUND", f"Migration task '{task_id}' not found in project '{project_id}'"
-            )
-        version = session.get(ZoneADocumentVersion, task.version_id)
-        if version is None:
-            raise AppError.not_found(
-                "DOC_VERSION_NOT_FOUND", "Document version for migration task is missing"
-            )
-        if _call_is_active(task, ts, timeout_seconds=timeout_seconds):
-            raise AppError.conflict("MODEL_CALL_ACTIVE", "模型调用尚在进行")
+        project, task, doc, version = _retry_rows(session, project_id, task_id, lock=True, **check)
+        if (
+            snapshot != _retry_state(project, task, doc, version)
+            or frozen_protocol != _frozen_protocol(session, task, settings)
+            or (settings and settings.stage1_verification_protocol != selector)
+            or config_version != session.scalar(policy_version.with_for_update(read=True))
+        ):
+            raise AppError.conflict("TASK_NOT_RETRYABLE", "迁移任务或模型策略已更新，请重新核对")
         overrun_ids = (
             _overrun_call_ids(session, task_id) if task.error_code == "MODEL_USAGE_OVERRUN" else []
         )
@@ -1558,209 +1747,57 @@ def retry_zone_a_migration_task(
             and not reconciling_overrun
         ):
             raise AppError.conflict("STALE_RECONCILIATION", "任务已更新，请重新核对")
+        uncertain = task.outstanding_call_id is not None
+        # The matching ID is checked above. Reconciliation and job creation commit together,
+        # so any subsequent budget or retry refusal rolls both back.
+        if reconciled_call_id is not None:
+            _reconcile_call(
+                session,
+                task,
+                reconciled_call_id,
+                project_id=project_id,
+                actor=actor,
+                request_id=request_id,
+                now=ts,
+            )
+        completed = _parse_completed_stages(task.completed_stages_json)
         if task.status == "pending" and _ensure_migration_job(
             session, task, version, user_id=actor.user.user_id, now=ts, repair=True
         ):
             session.commit()
             return _serialize_task(task, timeout_seconds=timeout_seconds)
-        uncertain = task.outstanding_call_id is not None
-        if uncertain and reconciled_call_id != task.outstanding_call_id:
-            raise AppError.conflict(
-                "MODEL_RESULT_UNKNOWN", "请先核对本次网关调用结果，再确认是否重试"
-            )
         if task.status not in {"failed", "verify_warning"} and not uncertain:
             raise AppError.conflict(
                 "TASK_NOT_RETRYABLE", f"Migration task status '{task.status}' cannot be retried"
             )
-        if task.stale_ignored:
-            raise AppError.conflict("TASK_NOT_RETRYABLE", "请使用最新任务")
-        budget_error = task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
         window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
-        semantic_replan_error = task.status == "failed" and task.error_code in {
-            "MODEL_WINDOW_EXCEEDED",
-            "MIGRATION_MODEL_OUTPUT_LIMIT",
-            "BATCH_PLAN_CHANGED",
-        }
-        reconciling_outstanding = uncertain and reconciled_call_id == task.outstanding_call_id
         other_unreconciled = _has_unreconciled_unknown_calls(
-            session,
-            project_id,
-            task_id,
-            exclude_call_id=reconciled_call_id if reconciling_outstanding else None,
+            session, project_id, task_id, exclude_call_id=reconciled_call_id if uncertain else None
         )
         remaining_unreconciled_overruns = [
-            cid
-            for cid in unreconciled_overruns
-            if not (reconciling_overrun or reconciling_outstanding) or cid != reconciled_call_id
+            cid for cid in unreconciled_overruns if cid != reconciled_call_id
         ]
         overrun_reconciled = (
             task.error_code == "MODEL_USAGE_OVERRUN"
             and not other_unreconciled
             and not remaining_unreconciled_overruns
-            and (reconciling_outstanding or reconciling_overrun or bool(overrun_ids))
+            and (uncertain or reconciling_overrun or bool(overrun_ids))
         )
         if (
             (budget_error or semantic_replan_error)
             and not overrun_reconciled
-            and (uncertain or _has_unreconciled_unknown_calls(session, project_id, task_id))
-        ) or (
-            task.status == "verify_warning"
-            and not uncertain
-            and _has_unreconciled_unknown_calls(session, project_id, task_id)
-        ):
+            and (uncertain or other_unreconciled)
+        ) or (task.status == "verify_warning" and not uncertain and other_unreconciled):
             raise AppError.conflict("MODEL_RESULT_UNKNOWN", "未确认的调用禁止重新规划")
         if budget_error:
-            budget_replan = False
-            if (
-                task.error_code in {"MODEL_USAGE_OVERRUN", "MIGRATION_BUDGET_EXHAUSTED"}
-                and settings is not None
-                and settings.stage1_verification_protocol == "semantic_v2"
-                and task.batch_plan_sha256
-                and (task.error_code != "MODEL_USAGE_OVERRUN" or overrun_reconciled)
-            ):
-                try:
-                    raw_lines = json.loads(version.lines_json)
-                    raw_sections = json.loads(version.sections_json)
-                    policy = resolve_model_policy(
-                        engine, settings, stage2=False, protocol_version="semantic_v2"
-                    )
-                    _, current_digest = semantic_migration.prepare_plan(
-                        settings,
-                        policy,
-                        raw_lines,
-                        raw_sections,
-                        version.parser_version,
-                        version.content_sha256,
-                        project.project_type,
-                    )
-                    budget_replan = current_digest != task.batch_plan_sha256
-                except (AppError, DualModelCallError, TypeError, ValueError):
-                    budget_replan = False
-            if not budget_replan:
+            if not changed or (task.error_code == "MODEL_USAGE_OVERRUN" and not overrun_reconciled):
                 raise AppError.conflict("TASK_NOT_RETRYABLE", "迁移用量超限，当前计划已终止")
             semantic_replan_error = task.status == "failed"
-        frozen_protocol = _frozen_protocol(session, task, settings)
-        if (
-            semantic_replan_error
-            and frozen_protocol == STAGE1_PROTOCOL_V2
-            and (not settings or settings.stage1_verification_protocol != "semantic_v2")
-        ):
-            raise AppError.conflict("TASK_NOT_RETRYABLE", "历史语义任务须启用独立核验后重新规划")
-        semantic_window = semantic_replan_error and (
-            frozen_protocol in (STAGE1_PROTOCOL_V2, STAGE1_PROTOCOL_V3, "invalid")
-            or (
-                frozen_protocol == "unmarked"
-                and task.error_code == "BATCH_PLAN_CHANGED"
-                and bool(settings and settings.stage1_verification_protocol == "semantic_v2")
-            )
-        )
-        window_failure = semantic_window or (
-            window_error and task.failure_stage == "verify" and len(task.batches) == 1
-        )
-        if window_failure or (task.status == "verify_warning" and not uncertain):
-            doc = session.get(ZoneADocument, task.doc_id, with_for_update=True)
-            if window_failure and (
-                not doc
-                or doc.latest_version_id != version.version_id
-                or doc.project_id != project_id
-                or version.doc_id != doc.doc_id
-                or version.project_id != project_id
-                or doc.published_version_id == version.version_id
-            ):
-                raise AppError.conflict("TASK_NOT_RETRYABLE", "版本已变更或已发布")
-            if doc and doc.latest_version_id == version.version_id:
-                if (
-                    doc.latest_task_id != task_id
-                    or doc.is_frozen
-                    or doc.is_deprecated
-                    or version.snapshot_sha256
-                    or task.candidate_manifest_sha256
-                ):
-                    raise AppError.conflict(
-                        "TASK_NOT_RETRYABLE", "仅可重新提取当前可写的未发布警告版本"
-                    )
-                # A warning has two complete receipts. Keep them for audit, and
-                # start a new pair under today's policy only on explicit retry.
-                new_id = f"tsk_{uuid4().hex[:14]}"
-                fresh = ZoneAMigrationTask(
-                    task_id=new_id,
-                    project_id=project_id,
-                    doc_id=doc.doc_id,
-                    version_id=version.version_id,
-                    legacy_baseline=task.legacy_baseline,
-                    dedupe_key=f"zone_a:review:{task_id}",
-                    stage="queued",
-                    status="pending",
-                    attempt_count=task.attempt_count + 1,
-                    created_by=actor.user.user_id,
-                    created_at=ts,
-                    updated_at=ts,
-                )
-                if (
-                    window_failure
-                    and not semantic_window
-                    and not (
-                        settings is not None
-                        and settings.stage1_verification_protocol == "semantic_v2"
-                    )
-                ):
-                    if (
-                        settings is not None
-                        and settings.stage1_verification_protocol == "legacy"
-                        and "stage1_verification_protocol" in settings.model_fields_set
-                    ):
-                        raise AppError.precondition_failed(
-                            "MODEL_POLICY_INVALID", "新任务须启用独立语义核验"
-                        )
-                    replacement = _window_replacement(
-                        session, settings, task, doc, version, project.project_type
-                    )
-                    if not replacement:
-                        raise AppError.conflict(
-                            "TASK_NOT_RETRYABLE", "缺少完整生成记录或无法安全缩小分片"
-                        )
-                    names, pieces, fresh.batch_plan_sha256 = replacement
-                    fresh.generate_model, fresh.verify_model = names
-                    fresh.batches = [
-                        ZoneAMigrationBatch(
-                            number=i, stage="pending", anchor_json=json.dumps(piece.anchor())
-                        )
-                        for i, piece in enumerate(pieces, 1)
-                    ]
-                if reconciling_outstanding or reconciling_overrun:
-                    _reconcile_call(
-                        session,
-                        task,
-                        reconciled_call_id,
-                        project_id=project_id,
-                        actor=actor,
-                        request_id=request_id,
-                        now=ts,
-                    )
-                task.stale_ignored = True
-                task.stage = "stale_ignored"
-                doc.latest_task_id = new_id
-                doc.migration_status = version.migration_status = "pending"
-                doc.updated_at = ts
-                session.add(fresh)
-                session.flush()
-                _ensure_migration_job(session, fresh, version, user_id=actor.user.user_id, now=ts)
-                record_actor_audit(
-                    session,
-                    actor,
-                    action="zone_a_replan",
-                    outcome="retry",
-                    request_id=request_id,
-                    now=ts,
-                    project_id=project_id,
-                    target_id=new_id,
-                    reason_code=task_id,
-                )
-                session.commit()
-                return _serialize_task(fresh, timeout_seconds=timeout_seconds)
-        completed = _safe_json_obj(task.completed_stages_json, [])
-        has_generated = isinstance(completed, list) and "generated" in completed
-        if (
+        elif changed:
+            if other_unreconciled:
+                raise AppError.conflict("MODEL_RESULT_UNKNOWN", "未确认的调用禁止重新规划")
+            semantic_replan_error = True
+        empty_generation = (
             not uncertain
             and task.error_code in {"MIGRATION_MODEL_OUTPUT_LIMIT", "INVALID_MENTION"}
             and task.failure_stage == "generate"
@@ -1772,10 +1809,88 @@ def retry_zone_a_migration_task(
             and task.batches[0].stage == "generate_failed"
             and task.batches[0].generated_json is None
             and task.batches[0].verified_json is None
-        ):
-            if _has_unreconciled_unknown_calls(session, project_id, task_id):
-                raise AppError.conflict("MODEL_RESULT_UNKNOWN", "未确认的调用禁止重新规划")
-            # Only an explicit retry with no reusable work may adopt the new plan.
+        )
+        if empty_generation and other_unreconciled:
+            raise AppError.conflict("MODEL_RESULT_UNKNOWN", "未确认的调用禁止重新规划")
+        legacy_limit = (
+            empty_generation
+            and frozen_protocol == "legacy"
+            and task.error_code == "MIGRATION_MODEL_OUTPUT_LIMIT"
+        )
+        legacy_window = (
+            frozen_protocol == "legacy"
+            and window_error
+            and task.failure_stage == "verify"
+            and len(task.batches) == 1
+        )
+        needs_fresh_task = (
+            (semantic_replan_error and frozen_protocol != "legacy")
+            or (empty_generation and not legacy_limit and frozen_protocol != STAGE1_PROTOCOL_V3)
+            or legacy_window
+            or (task.status == "verify_warning" and not uncertain)
+        )
+        if needs_fresh_task:
+            if frozen_protocol != "legacy" and not semantic_enabled:
+                raise AppError.conflict(
+                    "TASK_NOT_RETRYABLE", "历史语义任务须启用独立核验后重新规划"
+                )
+            if selector == "legacy" and "stage1_verification_protocol" in settings.model_fields_set:
+                raise AppError.precondition_failed(
+                    "MODEL_POLICY_INVALID", "新任务须启用独立语义核验"
+                )
+            # Keep historical checkpoints and receipts attached to their original task.
+            new_id = f"tsk_{uuid4().hex[:14]}"
+            fresh = ZoneAMigrationTask(
+                task_id=new_id,
+                project_id=project_id,
+                doc_id=doc.doc_id,
+                version_id=version.version_id,
+                legacy_baseline=task.legacy_baseline,
+                dedupe_key=f"zone_a:review:{task_id}",
+                stage="queued",
+                status="pending",
+                attempt_count=task.attempt_count + 1,
+                created_by=actor.user.user_id,
+                created_at=ts,
+                updated_at=ts,
+            )
+            if legacy_window and not semantic_enabled:
+                if not replacement:
+                    raise AppError.conflict(
+                        "TASK_NOT_RETRYABLE", "缺少完整生成记录或无法安全缩小分片"
+                    )
+                names, anchors, fresh.batch_plan_sha256 = replacement
+                fresh.generate_model, fresh.verify_model = names
+                fresh.batches = [
+                    ZoneAMigrationBatch(number=i, stage="pending", anchor_json=anchor)
+                    for i, anchor in enumerate(anchors, 1)
+                ]
+            task.stale_ignored = True
+            task.stage = "stale_ignored"
+            doc.latest_task_id = new_id
+            doc.migration_status = version.migration_status = "pending"
+            doc.updated_at = ts
+            session.add(fresh)
+            session.flush()
+            _ensure_migration_job(session, fresh, version, user_id=actor.user.user_id, now=ts)
+            record_actor_audit(
+                session,
+                actor,
+                action="zone_a_replan",
+                outcome="retry",
+                request_id=request_id,
+                now=ts,
+                project_id=project_id,
+                target_id=new_id,
+                reason_code=task_id,
+            )
+            session.commit()
+            return _serialize_task(fresh, timeout_seconds=timeout_seconds)
+        has_generated = isinstance(completed, list) and "generated" in completed
+        if legacy_limit:
+            # Legacy first-generation limits promise an empty retry on the original ID
+            # (test_retry_first_generation_limit_replans_without_partial_results).
+            # Only a confirmed legacy call with no reusable output qualifies.
             record_actor_audit(
                 session,
                 actor,
@@ -1800,16 +1915,6 @@ def retry_zone_a_migration_task(
                 batch.stage = "generated" if batch.generated_json else "pending"
                 if frozen_protocol == "legacy":
                     batch.verified_json = None
-        if uncertain:
-            _reconcile_call(
-                session,
-                task,
-                reconciled_call_id,
-                project_id=project_id,
-                actor=actor,
-                request_id=request_id,
-                now=ts,
-            )
         task.completed_stages_json = json.dumps(["generated"] if has_generated else [])
         task.attempt_count = int(task.attempt_count) + 1
         task.status = "pending"
@@ -1818,10 +1923,8 @@ def retry_zone_a_migration_task(
         task.error_code = None
         task.error_detail = None
         task.updated_at = ts
-        doc = session.get(ZoneADocument, task.doc_id)
-        if doc is not None and doc.latest_version_id == version.version_id:
-            doc.migration_status = "pending"
-            doc.updated_at = ts
+        doc.migration_status = "pending"
+        doc.updated_at = ts
         _ensure_migration_job(session, task, version, user_id=actor.user.user_id, now=ts)
         session.commit()
         return _serialize_task(task, timeout_seconds=timeout_seconds)
@@ -1909,11 +2012,19 @@ def execute_zone_a_migration_task(
 
     with session_factory() as session:
         proj = _require_zone_a_project(session, project_id, require_writable=True)
-        task = session.get(ZoneAMigrationTask, task_id)
+        task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if task is None or task.project_id != project_id:
             raise AppError.not_found(
                 "NOT_FOUND", f"Migration task '{task_id}' not found in project '{project_id}'"
             )
+        # A late delivery can reach a superseded warning even though retry refused to queue it.
+        if task.status == "verify_warning" and not _completed(task):
+            doc = session.get(ZoneADocument, task.doc_id, with_for_update=True)
+            if doc and doc.project_id == project_id and doc.latest_version_id != task.version_id:
+                task.stale_ignored = True
+                task.stage = "stale_ignored"
+                task.updated_at = ts
+                session.commit()
         if (
             _completed(task)
             or task.status in {"failed", "verify_warning"}
