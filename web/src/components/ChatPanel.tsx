@@ -236,7 +236,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
             {warehouse && <details>
               <summary className="cursor-pointer">另起独立物理核查</summary>
               <p className="my-2 font-medium">仅核对物理数据，未核验业务口径</p>
-              <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列。</p>
+              <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列，包括分区和筛选列。可在列名后用「；」附带分区或筛选条件。</p>
               <Button disabled={!!question || !!retrySkills}
                 onClick={()=>{setDraft({...draft,text:'独立物理核查 '}); setSettingsOpen(false); requestAnimationFrame(()=>inputRef.current?.focus());}}>填写物理表列</Button>
             </details>}
