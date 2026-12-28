@@ -1,0 +1,476 @@
+"""Ephemeral syntax hints over immutable, one-based document coordinates."""
+
+import json
+import re
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from itertools import pairwise
+
+from sqlglot import Dialect, ErrorLevel, exp
+from sqlglot.jsonpath import parse as parse_json_path
+from sqlglot.tokens import TokenType as T
+
+from .parser import _MD_HEADING_RE, ParsedLine, ParsedSection
+from .statements import table_cells
+
+_DENSE_FACTOR = 1.25  # One bounded allowance, even for slices overlapping several regions.
+
+
+@dataclass(frozen=True)
+class TableRegion:
+    header_line: int
+    separator_line: int
+    start_line: int
+    end_line: int
+    row_lines: tuple[int, ...]
+    column_count: int
+    heading_lines: tuple[int, ...]
+    density_score: float
+
+
+@dataclass(frozen=True)
+class SqlBlockRegion:
+    fence_start_line: int
+    fence_end_line: int
+    content_start_line: int
+    content_end_line: int
+    dialect: str
+    statement_ranges: tuple[tuple[int, int], ...]
+    referenced_identifiers: tuple[str, ...]
+    heading_lines: tuple[int, ...]
+    density_score: float
+
+
+@dataclass(frozen=True)
+class StructuralIndex:
+    tables: tuple[TableRegion, ...] = ()
+    sql_blocks: tuple[SqlBlockRegion, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.tables and not self.sql_blocks
+
+    def preferred_split_after(self, start_line: int, end_line: int, target_line: int) -> int | None:
+        """Nearest internal cut to the target, preferring the earlier cut on ties."""
+
+        def nearest(cuts):
+            return min(
+                (n for n in cuts if start_line <= n < end_line),
+                key=lambda n: (abs(n - target_line), n),
+                default=None,
+            )
+
+        for table in self.tables:
+            if table.start_line <= target_line <= table.end_line:
+                first = max(start_line, table.separator_line + 1)
+                last = min(end_line - 1, table.end_line)
+                if first <= last:
+                    return min(max(first, target_line), last)
+                return nearest((table.start_line - 1, table.end_line))
+        for block in self.sql_blocks:
+            if block.fence_start_line <= target_line <= block.fence_end_line:
+                if target_line == block.fence_end_line and target_line < end_line:
+                    return target_line
+                cuts = (
+                    end for (_, end), (begin, _) in pairwise(block.statement_ranges) if end < begin
+                )
+                return nearest(cuts) or nearest((block.fence_start_line - 1, block.fence_end_line))
+        return None
+
+    def readonly_context_lines(self, start_line: int, end_line: int) -> list[int]:
+        if end_line < start_line:
+            return []
+        for table in self.tables:
+            if table.start_line < start_line <= table.end_line:
+                context = (*table.heading_lines, table.header_line, table.separator_line)
+                return [n for n in context if n < start_line]
+        for block in self.sql_blocks:
+            if block.fence_start_line < start_line <= block.fence_end_line:
+                return list(block.heading_lines)
+        return []
+
+    def density_factor(self, start_line: int, end_line: int) -> float:
+        factor = 1.0
+        for table in self.tables:
+            if max(start_line, table.separator_line + 1) <= min(end_line, table.end_line):
+                factor = max(factor, table.density_score)
+        for block in self.sql_blocks:
+            if max(start_line, block.content_start_line) <= min(end_line, block.content_end_line):
+                factor = max(factor, block.density_score)
+        return factor
+
+    def fingerprint(self) -> str:
+        if self.is_empty:
+            return ""
+        return sha256(
+            json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+
+def _separator(cells):
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
+
+
+_INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
+_BLOCK_COMMENT_OPEN_RE = re.compile(r"^ {0,3}<!--")
+_STRUCTURAL_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+
+
+def _closes_structural_fence(text, marker):
+    stripped = text.strip(" \t")
+    return (
+        not _INDENTED_CODE.match(text)
+        and len(stripped) >= len(marker)
+        and not stripped.strip(marker[0])
+    )
+
+
+def _table(rows, pos, headings):
+    header = rows[pos]
+    sep = rows[pos + 1]
+    if "|" not in sep.text or "-" not in sep.text or _INDENTED_CODE.match(sep.text):
+        return None, pos + 1
+    delimiters = table_cells(sep.text, strict=True)
+    if not _separator(delimiters):
+        return None, pos + 1
+    cells = table_cells(header.text, strict=True)
+    width = len(delimiters)
+    valid = len(cells) == width and any(cells) and not _separator(cells)
+    valid &= width > 1 or header.text.strip().startswith("|")
+    cursor = pos + 2
+    # Validate the entire run before publishing even its first row.
+    while cursor < len(rows):
+        row = rows[cursor]
+        if (
+            "|" not in row.text
+            or _INDENTED_CODE.match(row.text)
+            or _BLOCK_COMMENT_OPEN_RE.match(row.text)
+            or _STRUCTURAL_FENCE_OPEN_RE.match(row.text)
+            or _MD_HEADING_RE.match(row.text)
+        ):
+            break
+        values = table_cells(row.text, strict=True)
+        if (
+            len(values) != width
+            or _separator(values)
+            or (width == 1 and not row.text.strip().startswith("|"))
+        ):
+            valid = False
+        cursor += 1
+    if not valid or cursor == pos + 2:
+        return None, cursor
+    numbers = tuple(row.line_no for row in rows[pos + 2 : cursor])
+    return TableRegion(
+        header.line_no,
+        sep.line_no,
+        header.line_no,
+        numbers[-1],
+        numbers,
+        width,
+        headings,
+        _DENSE_FACTOR if len(numbers) > 1 else 1.0,
+    ), cursor
+
+
+_SQL_TAGS = frozenset({"sql", "doris", "presto", "trino", "hive", "mysql", "postgres", "duckdb"})
+_MAX_SQL_BYTES = 32 * 1024
+_MAX_NODES = 1024
+_MAX_DEPTH = 32
+
+
+_NEEDS_VALUE = {
+    T.ON,
+    T.WHERE,
+    T.HAVING,
+    T.AND,
+    T.OR,
+    T.COMMA,
+    T.GROUP_BY,
+    T.ORDER_BY,
+    T.IN,
+    T.BETWEEN,
+    T.LIKE,
+    T.IS,
+    T.SET,
+}
+_JOIN_MODIFIERS = {T.LEFT, T.RIGHT, T.FULL, T.INNER, T.CROSS, T.NATURAL}
+_CLAUSE_BOUNDARIES = {
+    T.SEMICOLON,
+    T.R_PAREN,
+    T.COMMA,
+    T.FROM,
+    T.JOIN,
+    T.WHERE,
+    T.HAVING,
+    T.GROUP_BY,
+    T.ORDER_BY,
+    T.LIMIT,
+    T.RETURNING,
+    T.UNION,
+    T.EXCEPT,
+    T.INTERSECT,
+    T.QUALIFY,
+    T.FETCH,
+    T.INTO,
+}
+
+
+def _statement_ranges(tokens, sql, first_line):
+    # Compound keywords can span newlines that SQLGlot misses in its line counter.
+    line_starts = [0, *(i + 1 for i, char in enumerate(sql) if char == "\n")]
+
+    def source_line(offset):
+        return first_line + bisect_right(line_starts, offset) - 1
+
+    ranges = []
+    start = None
+    previous = None
+    depth = 0
+    expect_distinct_on_paren = False
+    distinct_on_depths = []
+    between_depths = []
+    after_distinct_on = False
+    for i, token in enumerate(tokens):
+        kind = token.token_type
+        if after_distinct_on:
+            after_distinct_on = False
+            if kind == T.COMMA:
+                return ()
+        if expect_distinct_on_paren:
+            expect_distinct_on_paren = False
+            if kind == T.L_PAREN:
+                distinct_on_depths.append(depth)
+        # SQLGlot discards some empty slots and dangling ON clauses in the AST.
+        if previous in _NEEDS_VALUE and kind in _CLAUSE_BOUNDARIES:
+            return ()
+        if kind == T.COMMA and previous in (T.SELECT, T.ALL, T.DISTINCT, T.L_PAREN, T.VALUES):
+            return ()
+        if previous == T.ON and kind in _JOIN_MODIFIERS and i + 1 < len(tokens):
+            if tokens[i + 1].token_type in (T.OUTER, T.JOIN):
+                return ()
+        if previous == T.DISTINCT and kind == T.ON:
+            expect_distinct_on_paren = True
+        if kind == T.BETWEEN:
+            between_depths.append(depth)
+        elif kind == T.AND and between_depths and between_depths[-1] == depth:
+            between_depths.pop()
+        elif kind in _CLAUSE_BOUNDARIES and between_depths and between_depths[-1] == depth:
+            return ()
+        if kind == T.L_PAREN:
+            depth += 1
+        elif kind == T.R_PAREN:
+            depth = max(0, depth - 1)
+            if distinct_on_depths and distinct_on_depths[-1] == depth:
+                distinct_on_depths.pop()
+                after_distinct_on = True
+        if kind == T.SEMICOLON:
+            if start is not None:
+                ranges.append((start, source_line(token.end)))
+                start = None
+        elif start is None:
+            start = source_line(token.start)
+        previous = kind
+    if previous in _NEEDS_VALUE or between_depths:
+        return ()
+    if start is not None:
+        ranges.append((start, source_line(tokens[-1].end)))
+    return tuple(ranges)
+
+
+def _incomplete(node):
+    if isinstance(node, (exp.Anonymous, exp.Placeholder, exp.Command)) or node.key == "raw":
+        return True
+    if isinstance(node, exp.Update):
+        return not node.expressions or any(
+            not isinstance(item, exp.EQ) or item.this is None or item.expression is None
+            for item in node.expressions
+        )
+    if isinstance(node, exp.In):
+        return node.this is None or (not node.expressions and node.args.get("query") is None)
+    if isinstance(node, exp.Between):
+        return any(node.args.get(key) is None for key in ("this", "low", "high"))
+    if isinstance(node, (exp.Like, exp.Is)):
+        return node.this is None or node.expression is None
+    if isinstance(node, (exp.Select, exp.Group, exp.Order, exp.Values)):
+        return not node.expressions or any(item is None for item in node.expressions)
+    if isinstance(node, exp.Tuple) and not isinstance(node.parent, (exp.Group, exp.GroupingSets)):
+        return not node.expressions
+    if isinstance(node, (exp.Where, exp.Having)):
+        return node.this is None
+    if isinstance(node, exp.Join):
+        return (
+            node.this is None
+            or ("on" in node.args and node.args["on"] is None)
+            or ("using" in node.args and not node.args["using"])
+        )
+    if isinstance(node, exp.Insert):
+        return node.expression is None and not node.args.get("default")
+    return False
+
+
+def _parse_sql(sql, tag, first_line):
+    dialect = Dialect.get_or_raise("" if tag == "sql" else tag)
+    # SQLGlot 30 catches strict path errors and logs the literal. Let the underlying
+    # parser raise instead, only on the fresh instance returned for this tag.
+    # We only inspect syntax. Skip array index conversion and its INFO diagnostic.
+    dialect.INDEX_OFFSET = 0
+    dialect.STRICT_JSON_PATH_SYNTAX = True
+
+    def strict_path(path):
+        if not isinstance(path, exp.Literal):
+            return path
+        return parse_json_path(f"[{path.name}]" if path.is_number else path.name, dialect)
+
+    dialect.to_json_path = strict_path
+    tokens = dialect.tokenize(sql)
+    ranges = _statement_ranges(tokens, sql, first_line)
+    if not ranges:
+        return None
+    parser = dialect.parser(error_level=ErrorLevel.IMMEDIATE, max_nodes=_MAX_NODES)
+    # SQLGlot otherwise logs the source before returning a Command. Only this
+    # parser instance is private to this scan; never change global log settings.
+    parser._warn_unsupported = lambda: None
+
+    def strict_between(this):
+        if isinstance(this, (exp.Is, exp.NullSafeEQ, exp.NullSafeNEQ)):
+            this = exp.Paren(this=this)
+        symmetric = None
+        if parser._match_text_seq("SYMMETRIC"):
+            symmetric = True
+        elif parser._match_text_seq("ASYMMETRIC"):
+            symmetric = False
+        low = parser._parse_bitwise()
+        if not parser._match(T.AND):
+            parser.raise_error("Expected AND in BETWEEN")
+        high = parser._parse_bitwise()
+        return parser.expression(exp.Between(this=this, low=low, high=high, symmetric=symmetric))
+
+    parser._parse_between = strict_between
+    parsed = parser.parse(tokens, sql)
+    roots = [node for node in parsed if node is not None and not isinstance(node, exp.Semicolon)]
+    if len(roots) != len(ranges):
+        return None
+    identifiers = set()
+    count = 0
+    expressions = 0
+    for root in roots:
+        # Bare words and pairs of words also parse as columns and aliases.
+        if not isinstance(root, (exp.Query, exp.DML, exp.DDL)):
+            return None
+        for node in root.walk():
+            count += 1
+            if count > _MAX_NODES or node.depth > _MAX_DEPTH or _incomplete(node):
+                return None
+            if isinstance(node, exp.Select):
+                expressions += len(node.expressions)
+            elif isinstance(node, exp.Predicate):
+                expressions += 1
+            if isinstance(node, exp.Identifier):
+                identifiers.add(node.name)
+    dense = len(roots) > 1 or expressions > 1
+    return ranges, tuple(sorted(identifiers)), _DENSE_FACTOR if dense else 1.0
+
+
+def _sql_block(rows, begin, end, tag, headings):
+    if tag not in _SQL_TAGS or end <= begin + 1:
+        return None
+    parts = []
+    remaining = _MAX_SQL_BYTES
+    for i in range(begin + 1, end):
+        text = rows[i].text
+        if len(text) > remaining:
+            return None
+        remaining -= len(text.encode()) + bool(parts)
+        if remaining < 0:
+            return None
+        parts.append(text)
+    first = rows[begin + 1].line_no
+    try:
+        result = _parse_sql("\n".join(parts), tag, first)
+    except Exception:
+        # Any dialect/tokenizer failure invalidates only this optional hint.
+        return None
+    if result is None:
+        return None
+    ranges, identifiers, density = result
+    last = rows[end - 1].line_no
+    if any(not first <= start <= finish <= last for start, finish in ranges):
+        return None
+    return SqlBlockRegion(
+        rows[begin].line_no,
+        rows[end].line_no,
+        first,
+        last,
+        tag,
+        ranges,
+        identifiers,
+        headings,
+        density,
+    )
+
+
+def _field(record, key):
+    return record[key] if isinstance(record, Mapping) else getattr(record, key)
+
+
+def build_structural_index(
+    lines: Sequence[Mapping | ParsedLine],
+    sections: Sequence[Mapping | ParsedSection],
+    file_format: str,
+) -> StructuralIndex:
+    """Build document-local hints from contiguous normalized source lines."""
+    if file_format != "markdown":
+        return StructuralIndex()
+    rows = [
+        ParsedLine(row["line_no"], row["text"], row["section_id"])
+        if isinstance(row, Mapping)
+        else row
+        for row in lines
+    ]
+    if any(right.line_no != left.line_no + 1 for left, right in pairwise(rows)):
+        return StructuralIndex()
+    levels = {_field(s, "start_line"): _field(s, "level") for s in sections}
+    path: list[tuple[int, int]] = []
+    tables = []
+    blocks = []
+    pos = 0
+    in_comment = False
+    while pos < len(rows):
+        row = rows[pos]
+        if in_comment or _BLOCK_COMMENT_OPEN_RE.match(row.text):
+            in_comment = "-->" not in row.text
+            pos += 1
+            continue
+        if _INDENTED_CODE.match(row.text):
+            pos += 1
+            continue
+        if match := _STRUCTURAL_FENCE_OPEN_RE.match(row.text):
+            begin = pos
+            marker = match[1]
+            pos += 1
+            while pos < len(rows):
+                if _closes_structural_fence(rows[pos].text, marker):
+                    info = match[2].strip()
+                    tag = info.split(maxsplit=1)[0].lower() if info else ""
+                    block = _sql_block(rows, begin, pos, tag, tuple(n for _, n in path))
+                    if block:
+                        blocks.append(block)
+                    break
+                pos += 1
+            pos += 1
+            continue
+        if _MD_HEADING_RE.match(row.text):
+            # The parser also creates synthetic sections without a Markdown heading.
+            if level := levels.get(row.line_no):
+                while path and path[-1][0] >= level:
+                    path.pop()
+                path.append((level, row.line_no))
+        elif "|" in row.text and pos + 1 < len(rows):
+            table, pos = _table(rows, pos, tuple(n for _, n in path))
+            if table:
+                tables.append(table)
+            continue
+        pos += 1
+    return StructuralIndex(tuple(tables), tuple(blocks))
