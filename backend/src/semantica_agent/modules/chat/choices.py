@@ -300,6 +300,7 @@ def _explanation(ctx, result, view, query):
     refs = {r for r, match in matches.items() if match.strong}
     groups = result["ambiguity_candidates"]
     if groups:
+        result["b_zone_tables"] = []
         if len(groups) != 1 or not 2 <= len(groups[0]["candidates"]) <= 5:
             return Decision(reason="请先限定要解释的业务范围。", can_generate_sql=False)
         group = groups[0]
@@ -432,6 +433,25 @@ def _bound_dimension_terms(mapping, metrics):
     return {term: next(iter(refs)) for term, refs in by_term.items() if len(refs) == 1}
 
 
+def _resolve_group_bindings(mapping, nodes, matched, metrics, group_parts):
+    """Resolve every requested grouping clause against matched entities or metric bindings."""
+    if not group_parts:
+        return None
+    bound_terms = _bound_dimension_terms(mapping, metrics)
+    grouped = set()
+    for dimension in group_parts:
+        if any(
+            nodes[r]["kind"] in {"concept", "segment"} and term in dimension
+            for r, term in matched.items()
+        ):
+            continue
+        if binding_ref := bound_terms.get(dimension):
+            grouped.add(binding_ref)
+            continue
+        return None
+    return grouped
+
+
 def assess(state, ctx, result, kind, question):
     if not hasattr(ctx, "_choice_search"):
         if not _has_hits(result):
@@ -451,6 +471,7 @@ def assess(state, ctx, result, kind, question):
             return Decision()
         return Decision(reason="无法核验所请求的物理表列。", can_generate_sql=False)
     if "C" in zones and (blocked := _quarantine(result, view, query)):
+        result["b_zone_tables"] = []
         return blocked
     if "C" in zones:
         pending = [
@@ -462,6 +483,7 @@ def assess(state, ctx, result, kind, question):
             )
         ]
         if pending:
+            result["b_zone_tables"] = []
             node = max(pending, key=lambda n: (n["id"] in query, len(n["payload"]["display_name"])))
             _cite(ctx, result, node["id"], node)
             return Decision(
@@ -475,9 +497,11 @@ def assess(state, ctx, result, kind, question):
         return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
     groups = result["ambiguity_candidates"]
     if len(groups) > 1 or any(not 2 <= len(g["candidates"]) <= 5 for g in groups):
+        result["b_zone_tables"] = []
         return Decision(reason="存在多组或过多同名口径，请先限定业务范围。", can_generate_sql=False)
     if kind != "warehouse" or not view["b_version"] or "C" not in zones:
         if groups:
+            result["b_zone_tables"] = []
             group = groups[0]
             options = []
             nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
@@ -498,11 +522,15 @@ def assess(state, ctx, result, kind, question):
     matches = evidence.entity_matches(query, nodes)
     matched = {ref: match.term for ref, match in matches.items()}
     if not matched:
+        if groups:
+            result["b_zone_tables"] = []
         # A table search can request static diagnostics only.
         if any(query == t["table_fqn"] for t in result["b_zone_tables"]):
             return Decision()
         return _unbound(ctx, result, release, query)
     disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
+    if groups:
+        result["b_zone_tables"] = []
     metric_disputed = {ref for ref in disputed if ref.startswith("metric:")}
     # An explicit grouping must be accounted for before offering a metric alone.
     # Strip narrow rule/definition back-references (e.g. "按原口径") without touching
@@ -515,19 +543,14 @@ def assess(state, ctx, result, kind, question):
     )
     grouped_bindings = set()
     if group_by and not metric_disputed and metrics:
-        if not group_parts:
+        resolved = _resolve_group_bindings(mapping, nodes, matched, metrics, group_parts)
+        if resolved is None:
+            result["b_zone_tables"] = []
             return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
-        bound_terms = _bound_dimension_terms(mapping, metrics)
-        for dimension in group_parts:
-            if any(
-                nodes[r]["kind"] in {"concept", "segment"} and term in dimension
-                for r, term in matched.items()
-            ):
-                continue
-            if binding_ref := bound_terms.get(dimension):
-                grouped_bindings.add(binding_ref)
-                continue
-            return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+        grouped_bindings = resolved
+    elif group_by and metric_disputed and not group_parts:
+        result["b_zone_tables"] = []
+        return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
     # A valid dimension does not establish the requested business definition.
     fields = _metric_fields(mapping, metrics) if definitions else []
     for term, mention in definitions:
@@ -541,11 +564,12 @@ def assess(state, ctx, result, kind, question):
             for logical, name, comment in fields
         ):
             return _unbound(ctx, result, release, query)
-    if any(nodes[ref]["payload"].get("metric_variants") for ref in matched):
+    if any(nodes[ref]["payload"].get("metric_variants") for ref in matched if ref not in disputed):
+        result["b_zone_tables"] = []
         return Decision(
             reason="该指标包含未明确的版本，尚无唯一可核验公式。", can_generate_sql=False
         )
-    bindings = _bindings(mapping, view, query, matched)
+    bindings = {} if groups else _bindings(mapping, view, query, matched)
     if any(not m.strong and ref not in disputed for ref, m in matches.items()):
         return Decision(reason="请先澄清业务范围。", can_generate_sql=False)
     # Incomplete ambiguity evidence must never turn same-name metrics into a
@@ -562,6 +586,8 @@ def assess(state, ctx, result, kind, question):
         if ref in disputed:
             continue
         if ref.startswith("concept:"):
+            if groups:
+                continue
             if len(bindings.get(ref, [])) != 1:
                 return Decision(
                     reason="当前数据集缺少唯一有效的口径绑定，不能生成 SQL。",
@@ -576,43 +602,80 @@ def assess(state, ctx, result, kind, question):
             execution_notice="当前发布缺少有效的执行映射，仅解释业务定义。",
             can_generate_sql=False,
         )
-    if disputed and any(
-        ref not in mapping.items
-        for ref in selected | {r for r in disputed if r.startswith("metric:")}
-    ):
+    if disputed and any(ref not in mapping.items for ref in selected):
         return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
-    _include_physical(ctx, result, view, mapping, selected, zones)
     if not groups:
+        _include_physical(ctx, result, view, mapping, selected, zones)
         return Decision(selected_refs=sorted(selected) or None)
     group = groups[0]
     options = []
+    executable_refs = set()
+    variant_blocked = False
+    base_matched = {r: term for r, term in matched.items() if r not in disputed}
+    non_disputed_concepts = [r for r in base_matched if r.startswith("concept:")]
     for row in group["candidates"]:
         ref = row["entity_ref"]
+        _cite(ctx, result, ref, nodes[ref])
+        if nodes[ref]["payload"].get("metric_variants"):
+            variant_blocked = True
+            options.append(_option(row, nodes[ref], ()))
+            continue
+        candidate_matched = dict(base_matched)
+        candidate_matched[ref] = matched.get(ref, nodes[ref]["payload"].get("display_name") or ref)
+        candidate_bindings = _bindings(mapping, view, query, candidate_matched)
+        option_selected = set(selected)
+        concept_ok = True
+        for c_ref in non_disputed_concepts:
+            c_matches = candidate_bindings.get(c_ref, [])
+            if len(c_matches) != 1:
+                concept_ok = False
+                break
+            option_selected.add(c_matches[0])
+        if not concept_ok:
+            options.append(_option(row, nodes[ref], ()))
+            continue
         if ref.startswith("metric:"):
+            if ref not in mapping.items:
+                options.append(_option(row, nodes[ref], ()))
+                continue
             bound = ref
         else:
-            matches = [
-                b for b in bindings.get(ref, []) if mapping.items[b]["column"] == row.get("column")
+            col_matches = [
+                b
+                for b in candidate_bindings.get(ref, [])
+                if b in mapping.items
+                and (row.get("column") is None or mapping.items[b]["column"] == row.get("column"))
             ]
-            if len(matches) != 1:
-                return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
-            bound = matches[0]
-        option_selected = selected | {bound}
-        if group_by and metric_disputed and group_parts:
-            option_metrics = {r for r in option_selected if r.startswith("metric:")}
-            option_terms = _bound_dimension_terms(mapping, option_metrics)
-            for dimension in group_parts:
-                if any(
-                    nodes[r]["kind"] in {"concept", "segment"} and term in dimension
-                    for r, term in matched.items()
-                ):
-                    continue
-                if binding_ref := option_terms.get(dimension):
-                    option_selected.add(binding_ref)
-        _include_physical(ctx, result, view, mapping, option_selected - selected, zones)
+            if len(col_matches) != 1:
+                options.append(_option(row, nodes[ref], ()))
+                continue
+            bound = col_matches[0]
+        option_selected.add(bound)
+        option_metrics = {r for r in option_selected if r.startswith("metric:")}
+        if metric_disputed and not option_metrics:
+            options.append(_option(row, nodes[ref], ()))
+            continue
+        if group_by and metric_disputed:
+            option_group_bindings = _resolve_group_bindings(
+                mapping, nodes, candidate_matched, option_metrics, group_parts
+            )
+            if option_group_bindings is None:
+                options.append(_option(row, nodes[ref], ()))
+                continue
+            option_selected |= option_group_bindings
+        executable_refs |= option_selected
         options.append(_option(row, nodes[ref], option_selected))
+    if not any(o["can_generate_sql"] for o in options):
+        if variant_blocked:
+            return Decision(
+                reason="该指标包含未明确的版本，尚无唯一可核验公式。", can_generate_sql=False
+            )
+        if group_by:
+            return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
+        return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
     if len({o["key"] for o in options}) != len(options):
         return Decision(reason="口径标识不唯一，请限定数据集。", can_generate_sql=False)
+    _include_physical(ctx, result, view, mapping, executable_refs, zones)
     return Decision(
         question=f"请选择本次的{group['term']}口径", options=options, can_generate_sql=False
     )

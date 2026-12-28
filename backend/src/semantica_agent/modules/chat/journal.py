@@ -6,7 +6,7 @@ from contextlib import suppress
 from time import monotonic
 
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import defer, load_only
 
 from semantica_agent.core.errors import AppError
@@ -225,7 +225,27 @@ def item(db, run, events=None, *, settings):
     )
 
 
-def history(db, sid, *, settings):
+DEFAULT_RUN_LIMIT = 50
+DEFAULT_EVENT_LIMIT = 500
+MAX_SINGLE_RUN_EVENTS = 2000
+_TERMINAL_EVENTS = {
+    "completed": "run.completed",
+    "failed": "run.failed",
+    "cancelled": "run.cancelled",
+}
+
+
+def history_bounded(
+    db,
+    sid,
+    *,
+    settings,
+    run_limit: int = DEFAULT_RUN_LIMIT,
+    event_limit: int = DEFAULT_EVENT_LIMIT,
+):
+    """Load up to the most recent run_limit runs and event_limit events in chronological order."""
+    if run_limit < 1 or event_limit < 1:
+        raise ValueError("run_limit and event_limit must be positive")
     active = db.scalar(
         select(ChatRun)
         .where(ChatRun.active_slot == sid, ChatRun.expires_at <= _utc_now())
@@ -235,7 +255,7 @@ def history(db, sid, *, settings):
         expire(db, active)
     # A receipt is unique by project and message. Keep the voter condition in the
     # join so missing or foreign tickets cannot remove a run from its history.
-    rows = db.execute(
+    raw_rows = db.execute(
         select(
             ChatRun.run_id,
             ChatRun.message_id,
@@ -258,20 +278,68 @@ def history(db, sid, *, settings):
             & (Ticket.voter_id == ChatRun.user_id),
         )
         .where(ChatRun.session_id == sid, ChatRun.is_evaluation.is_(False))
-        .order_by(ChatRun.created_at, ChatRun.run_id)
+        .order_by(ChatRun.created_at.desc(), ChatRun.run_id.desc())
+        .limit(run_limit + 1)
+    ).all()
+    runs_truncated = len(raw_rows) > run_limit
+    selected_newest_first = raw_rows[:run_limit]
+    if not selected_newest_first:
+        return [], False, False
+    captured_seq = {row.run_id: max(row.seq, 0) for row in selected_newest_first}
+    kept_newest_first = []
+    used_events = 0
+    events_truncated = False
+    for row in selected_newest_first:
+        run_seq = captured_seq[row.run_id]
+        if used_events + run_seq > event_limit:
+            events_truncated = True
+            runs_truncated = True
+            break
+        used_events += run_seq
+        kept_newest_first.append(row)
+    if not kept_newest_first:
+        newest = selected_newest_first[0]
+        newest_seq = captured_seq[newest.run_id]
+        if newest_seq > max(event_limit, MAX_SINGLE_RUN_EVENTS):
+            raise AppError.conflict(
+                "CHAT_HISTORY_TOO_LARGE",
+                "最新轮次事件过多，请单独刷新或新建会话",
+            )
+        kept_newest_first = [newest]
+        has_older = len(selected_newest_first) > 1 or len(raw_rows) > run_limit
+        runs_truncated = has_older
+        events_truncated = has_older
+    runs = {row.run_id: row for row in reversed(kept_newest_first)}
+    fetch_limit = max(event_limit, sum(captured_seq[rid] for rid in runs))
+    event_filters = or_(
+        *[
+            and_(
+                ChatEvent.run_id == rid,
+                ChatEvent.seq >= 1,
+                ChatEvent.seq <= captured_seq[rid],
+            )
+            for rid in runs
+        ]
     )
-    runs = {row.run_id: row for row in rows}
-    if not runs:
-        return []
-    grouped = {rid: [] for rid in runs}
-    for rid, seq, event, data in db.execute(
+    raw_events = db.execute(
         select(ChatEvent.run_id, ChatEvent.seq, ChatEvent.event, ChatEvent.payload)
-        .join(ChatRun)
-        .where(ChatRun.session_id == sid, ChatRun.is_evaluation.is_(False))
+        .where(event_filters)
         .order_by(ChatEvent.run_id, ChatEvent.seq)
-    ):
-        if rid in runs and seq <= runs[rid].seq:
-            grouped[rid].append(RunEvent(event=event, data=data))
+        .limit(fetch_limit + 1)
+    ).all()
+    if len(raw_events) > fetch_limit:
+        events_truncated = True
+    grouped_seqs = {rid: [] for rid in runs}
+    grouped = {rid: [] for rid in runs}
+    for rid, seq, event, data in raw_events[:fetch_limit]:
+        grouped_seqs[rid].append(seq)
+        grouped[rid].append(RunEvent(event=event, data=data))
+    for rid, run in runs.items():
+        if grouped_seqs[rid] != list(range(1, captured_seq[rid] + 1)):
+            raise AppError.conflict("CHAT_HISTORY_INCOMPLETE", "历史记录不完整，请刷新会话")
+        if expected_tail := _TERMINAL_EVENTS.get(run.status):
+            if not grouped[rid] or grouped[rid][-1].event != expected_tail:
+                raise AppError.conflict("CHAT_HISTORY_INCOMPLETE", "历史记录不完整，请刷新会话")
     cache = {}
     result = []
     for run in runs.values():
@@ -280,7 +348,25 @@ def history(db, sid, *, settings):
         if run.ticket_id is not None:
             row.ticket = TicketReceipt(ticket_id=run.ticket_id, status=run.ticket_status)
         result.append(row)
-    return result
+    return result, runs_truncated, events_truncated
+
+
+def history(
+    db,
+    sid,
+    *,
+    settings,
+    run_limit: int = DEFAULT_RUN_LIMIT,
+    event_limit: int = DEFAULT_EVENT_LIMIT,
+):
+    runs, _, _ = history_bounded(
+        db,
+        sid,
+        settings=settings,
+        run_limit=run_limit,
+        event_limit=event_limit,
+    )
+    return runs
 
 
 def subscribe(request, sid, rid, pid, after, authorize, *, heartbeat_seconds=15):

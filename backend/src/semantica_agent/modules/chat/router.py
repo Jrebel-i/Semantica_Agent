@@ -6,7 +6,7 @@ from hashlib import sha256
 from itertools import permutations
 from uuid import uuid4
 
-from fastapi import APIRouter, Query, Request, UploadFile
+from fastapi import APIRouter, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -383,14 +383,28 @@ def create_chat_session(
 
 @router.get("/{session_id}")
 def get_chat_session(
-    request: Request, session_id: str, project_id: str | None = None
+    request: Request,
+    response: Response,
+    session_id: str,
+    project_id: str | None = None,
+    run_limit: int = Query(default=journal.DEFAULT_RUN_LIMIT, ge=1, le=200),
+    event_limit: int = Query(default=journal.DEFAULT_EVENT_LIMIT, ge=1, le=2000),
 ) -> ApiEnvelope[ChatSessionItem]:
     actor = require_actor(request, project_id=project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, actor, session_id, project_id)
         result = ChatSessionItem.model_validate(row)
-        result.runs = journal.history(db, session_id, settings=request.app.state.settings)
+        runs, runs_truncated, events_truncated = journal.history_bounded(
+            db,
+            session_id,
+            settings=request.app.state.settings,
+            run_limit=run_limit,
+            event_limit=event_limit,
+        )
+        result.runs = runs
         result.shares = shares.owned(db, row)
+        response.headers["X-Chat-Runs-Truncated"] = "true" if runs_truncated else "false"
+        response.headers["X-Chat-Events-Truncated"] = "true" if events_truncated else "false"
         return reply(request, result)
 
 

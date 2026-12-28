@@ -3,7 +3,7 @@ import {Link, useNavigate} from 'react-router-dom';
 import {resolvePersonalModel, type PersonalModels} from './usePersonalModels';
 import type {ProjectItem} from '../lib/projectsApi';
 import {apiRequest, RequestGenerationGuard} from '../lib/apiClient';
-import {useEffect, useState, useRef} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {ShareDialog,SummaryText} from './ShareDialog';
 export {ShareDialog,SummaryText};
@@ -51,11 +51,44 @@ export function SharedConversation({id,project,models}:CloneProps & {id:string})
   const projectId = project.project_id;
   const {onUnauthorized} = useChatSessions();
   const [share,setShare] = useState<Share|'loading'|'unavailable'|'retry'>('loading');
+  const [masked,setMasked] = useState(true);
+  const [recheckWarning,setRecheckWarning] = useState(false);
+  const cloneBusyRef = useRef(false);
+  const cloneDirtyRef = useRef(false);
+  const invalidatedRef = useRef(false);
+  const recheckNowRef = useRef<(()=>void)|null>(null);
+  const invalidateShareRef = useRef<(()=>void)|null>(null);
+  const updateCloneState = useCallback((state:{busy:boolean; dirty:boolean})=>{
+    const wasBusy = cloneBusyRef.current;
+    cloneBusyRef.current = state.busy;
+    cloneDirtyRef.current = state.dirty;
+    if (wasBusy && !state.busy && !invalidatedRef.current) recheckNowRef.current?.();
+  },[]);
+  useEffect(()=>{
+    invalidatedRef.current = false;
+  },[projectId,id]);
+  const shareExpiresAt = typeof share==='object' ? share.expires_at : null;
+  useEffect(()=>{
+    if (!shareExpiresAt) return;
+    return expireAt(shareExpiresAt,()=>{
+      if (invalidateShareRef.current) {
+        invalidateShareRef.current();
+      } else {
+        invalidatedRef.current = true;
+        setMasked(true);
+        setRecheckWarning(false);
+        setShare('unavailable');
+      }
+    });
+  },[shareExpiresAt]);
   const checking = share!=='unavailable' && share!=='retry';
   useEffect(()=>{
-    if (!checking) return;
+    if (!checking) {
+      recheckNowRef.current = null;
+      invalidateShareRef.current = null;
+      return;
+    }
     const guard = new RequestGenerationGuard();
-    let stopExpiry = ()=>{};
     let refresh:number;
     let timeout:number|undefined;
     function cancel() {
@@ -63,20 +96,32 @@ export function SharedConversation({id,project,models}:CloneProps & {id:string})
       window.clearTimeout(refresh);
       window.clearTimeout(timeout);
       timeout = undefined;
-      stopExpiry();
     }
     function fail(state:'retry'|'unavailable') {
       cancel();
+      setMasked(true);
+      if (state==='unavailable') {
+        invalidatedRef.current = true;
+        recheckNowRef.current = null;
+      }
+      if (state==='retry' && (cloneBusyRef.current || cloneDirtyRef.current)) {
+        setRecheckWarning(true);
+        refresh = window.setTimeout(check,15000);
+        return;
+      }
+      setRecheckWarning(false);
       setShare(state);
     }
     async function check() {
-      if (document.hidden) return;
+      if (document.hidden || invalidatedRef.current) return;
       window.clearTimeout(refresh);
-      const {signal} = guard.next();
+      setMasked(true);
+      setRecheckWarning(false);
+      const {generation,signal} = guard.next();
       // A stalled recheck cannot extend the last grant, even on repeated focus.
       timeout ??= window.setTimeout(()=>fail('retry'),8000);
       const result = await apiRequest<Share>(sharePath(projectId,id),{signal,cache:'no-store',onUnauthorized});
-      if (signal.aborted) return;
+      if (signal.aborted || !guard.isCurrent(generation) || invalidatedRef.current) return;
       window.clearTimeout(timeout);
       timeout = undefined;
       if (result.httpStatus===0 || result.httpStatus>=500 || result.httpStatus===429) return fail('retry');
@@ -85,19 +130,30 @@ export function SharedConversation({id,project,models}:CloneProps & {id:string})
         return fail('unavailable');
       }
       setShare(row);
-      stopExpiry();
-      stopExpiry = expireAt(row.expires_at,()=>fail('unavailable'));
+      setMasked(false);
+      setRecheckWarning(false);
       refresh = window.setTimeout(check,15000);
     }
     function visible() {
+      if (invalidatedRef.current) return;
       cancel();
-      setShare('loading');
+      setMasked(true);
+      setRecheckWarning(false);
+      if (!cloneBusyRef.current && !cloneDirtyRef.current) setShare('loading');
       if (!document.hidden) void check();
     }
+    recheckNowRef.current = ()=>{
+      if (!document.hidden && !invalidatedRef.current) void check();
+    };
+    invalidateShareRef.current = ()=>{
+      fail('unavailable');
+    };
     void check();
     window.addEventListener('focus',check);
     document.addEventListener('visibilitychange',visible);
     return ()=>{
+      recheckNowRef.current = null;
+      invalidateShareRef.current = null;
       cancel();
       window.removeEventListener('focus',check);
       document.removeEventListener('visibilitychange',visible);
@@ -106,28 +162,53 @@ export function SharedConversation({id,project,models}:CloneProps & {id:string})
 
   if (share==='loading') return <Notice>正在读取分享…</Notice>;
   if (share==='unavailable') return <Notice tone="danger">分享已失效或无权访问。</Notice>;
-  if (share==='retry') return <Notice tone="danger" action={<Button onClick={()=>setShare('loading')}>重新读取分享</Button>}>
+  if (share==='retry') return <Notice tone="danger" action={<Button onClick={()=>{ setMasked(true); setRecheckWarning(false); setShare('loading'); }}>重新读取分享</Button>}>
     暂时无法核验分享，请稍后重试。
   </Notice>;
   return <Panel title="只读分享快照" description={project.name} className="mx-auto w-full max-w-3xl space-y-4 [overflow-wrap:anywhere]">
-    <SummaryText summary={share}/>
-    <p className="text-[var(--muted)]">{new Date(share.expires_at).toLocaleString()} 到期</p>
-    <CloneForm share={share} project={project} models={models} invalidate={()=>setShare('unavailable')}/>
+    {recheckWarning ? <Notice tone="warning" action={<Button size="sm" onClick={()=>recheckNowRef.current?.()}>重新核验分享</Button>}>
+      暂时无法核验分享，已隐藏摘要，请稍后重试。
+    </Notice> : masked ? <Notice>正在核验分享…</Notice> : <>
+      <SummaryText summary={share}/>
+      <p className="text-[var(--muted)]">{new Date(share.expires_at).toLocaleString()} 到期</p>
+    </>}
+    <CloneForm share={share} project={project} models={models} invalidate={()=>{
+      if (invalidateShareRef.current) {
+        invalidateShareRef.current();
+      } else {
+        invalidatedRef.current = true;
+        setMasked(true);
+        setRecheckWarning(false);
+        setShare('unavailable');
+      }
+    }} onStateChange={updateCloneState}/>
   </Panel>;
 }
 
-function CloneForm({project,models,share,invalidate}:CloneProps & {share:Share; invalidate:()=>void}) {
+function CloneForm({project,models,share,invalidate,onStateChange}:CloneProps & {
+  share:Share;
+  invalidate:()=>void;
+  onStateChange?:(state:{busy:boolean; dirty:boolean})=>void;
+}) {
   const navigate = useNavigate();
   const {remember,onUnauthorized} = useChatSessions();
   const guard = useRef(new RequestGenerationGuard());
   const [choice,setChoice] = useState<{agent?:string;model?:string;level?:string}>({});
-  const [dialect,setDialect] = useState(project.default_dialect ?? 'Doris');
+  const defaultDialect = project.default_dialect ?? 'Doris';
+  const [dialect,setDialect] = useState(defaultDialect);
   const [cloning,setCloning] = useState(false);
   const [error,setError] = useState('');
+  const dirty = Boolean(choice.agent || choice.model || choice.level || error) || dialect !== defaultDialect;
+  useLayoutEffect(()=>{
+    onStateChange?.({busy:cloning, dirty});
+  },[cloning, dirty, onStateChange]);
   useEffect(()=>{
     const requests = guard.current;
-    return ()=>requests.abort();
-  },[]);
+    return ()=>{
+      requests.abort();
+      onStateChange?.({busy:false, dirty:false});
+    };
+  },[onStateChange]);
   const {runners,runner,options,model,levels,level,staleLevel} = resolvePersonalModel(models,choice);
   const projectId = project.project_id;
   const warehouse = project.type==='warehouse';
@@ -136,6 +217,7 @@ function CloneForm({project,models,share,invalidate}:CloneProps & {share:Share; 
     if (!runner || !model || staleLevel || cloning || models.pending) return;
     if (Date.parse(share.expires_at)<=Date.now()) return invalidate();
     const {signal} = guard.current.next();
+    onStateChange?.({busy:true, dirty});
     setCloning(true);
     setError('');
     const body:components['schemas']['ChatConfiguration'] = {
