@@ -5,7 +5,7 @@ import { EmptyState } from './ui/EmptyState';
 import { History } from 'lucide-react';
 import {SessionRow} from './SessionRow';
 import { useLocation, useNavigationType } from 'react-router-dom';
-import { useUnsavedChanges } from './UnsavedChanges';
+import { usePageDirty, useUnsavedChanges } from './UnsavedChanges';
 import {useAttachments} from './useAttachments';
 import {useChatRuns} from './useChatRuns';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
@@ -112,6 +112,7 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
       (value.dialect ?? undefined) !== baseline.dialect;
   });
   useUnsavedChanges(hasDirtyDraft, 'project');
+  const pageDirty = usePageDirty();
   const id = current?.session_id ?? '';
   const draft: Draft = drafts[id] ?? { text: '', agent: current?.agent_runner, model: current?.model_id,
     level: current?.thinking_level ?? undefined, dialect: current?.dialect ?? undefined };
@@ -309,6 +310,7 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
     if (isPhysicalCheckTurn(turn)) return;
     const source = {round,release:turn.release};
     if (separate) {
+      if (pageDirty() && !window.confirm('当前页面有未保存的更改，确认离开并创建新会话吗？')) return;
       const {agent_runner,model_id,thinking_level,dialect} = current;
       void request('POST','',{project_id:projectId,title:'新会话',agent_runner,model_id,thinking_level,dialect},
         {text:turn.content,source});

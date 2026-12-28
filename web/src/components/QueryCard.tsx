@@ -4,6 +4,7 @@ import type {Turn} from '../lib/chatRun';
 import type {PlanSummary} from '../lib/queryPlan';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
+import {useUnsavedChanges} from './UnsavedChanges';
 import {useMessageQuery} from './useMessageQuery';
 import {Button} from './ui/Button';
 import {Notice} from './ui/Notice';
@@ -52,6 +53,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
   const query=useMessageQuery(path,projectId,bound);
   const {plan,rows,busy,notice,credentialBlocked,refresh,active}=query;
   const [draft,setDraft]=useState<string|null>(null);
+  const [editBase,setEditBase]=useState<{sql:string; dialect:string}|null>(null);
   const [engine,setEngine]=useState(source.dialect);
   const [copy,setCopy]=useState('');
   const [review,setReview]=useState(false);
@@ -70,19 +72,40 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
   useEffect(()=>{if(editing) editor.current?.focus();},[editing]);
   const sql=plan?.sql ?? source.text;
   const dialect=summary?.dialect ?? source.dialect;
+  const baseline=editBase ?? {sql, dialect};
+  const dirty=editing && (draft!==baseline.sql || engine!==baseline.dialect);
+  useUnsavedChanges(dirty);
   const blocked=busy || readOnly || refresh || active;
   const unknown=rows.some(r=>r.status==='unknown');
   const used=rows.some(r=>r.version===summary?.version);
   const effectiveBound=bound && !credentialBlocked;
   const confirmable=!!plan && !expired && !editing && !blocked && !used && !unknown && !notice && effectiveBound;
+  function startEdit(){
+    setReview(false);
+    setEditBase({sql, dialect});
+    setEngine(dialect);
+    setDraft(sql);
+    setCopy('');
+  }
+  function cancelEdit(){
+    if(busy) return;
+    if(dirty && !window.confirm('放弃未保存的 SQL 修改？')) return;
+    setDraft(null);
+    setEditBase(null);
+    setEngine(dialect);
+    setCopy('');
+    heading.current?.focus();
+  }
   async function validate(){
     const statement=draft ?? sql;
     const selectedEngine=editing?engine:dialect;
     setCopy('');
     if(await query.revalidate(statement,selectedEngine)){
       setDraft(null);
+      setEditBase(null);
       heading.current?.focus();
     }else{
+      setEditBase(prev=>prev ?? {sql:statement, dialect:selectedEngine});
       setEngine(selectedEngine);
       setDraft(statement);
     }
@@ -101,7 +124,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
     {(!summary || editing) && original && <p className="font-medium">{original.request_type==='physical_check'?'仅核对物理数据，未核验业务口径':'原业务指标 · '+original.target_names.join('、')}</p>}
     {!editing && summary && <QueryScope summary={summary}/>}
     {editing ? <>
-      <Notice tone="warning">{draft!==sql || engine!==dialect?'SQL 已修改，旧确认已失效。':'编辑期间无法执行。'}请保留原问题的业务过滤条件，重新校验后再确认。</Notice>
+      <Notice tone="warning">{dirty?'SQL 已修改，旧确认已失效。':'编辑期间无法执行。'}请保留原问题的业务过滤条件，重新校验后再确认。</Notice>
       <label className="flex flex-wrap items-center gap-2 text-[13px] font-medium">SQL 方言
       <select aria-label="校验引擎" disabled={blocked} className="wb-field min-h-9 w-auto" value={engine} onChange={e=>setEngine(e.target.value)}>
         <option>Presto</option><option>Doris</option>
@@ -122,9 +145,11 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
         try{await navigator.clipboard.writeText(draft ?? sql);setCopy('已复制 SQL');}
         catch{setCopy('复制失败，请手动复制。');}
       }}>复制 SQL</Button>
-      {!editing && <Button disabled={blocked} onClick={()=>{
-        setReview(false);setEngine(dialect);setDraft(sql);setCopy('');
-      }}>编辑 SQL</Button>}
+      {!editing ? (
+        <Button disabled={blocked} onClick={startEdit}>编辑 SQL</Button>
+      ) : (
+        <Button disabled={busy} onClick={cancelEdit}>取消编辑</Button>
+      )}
       {!refresh && (editing || !plan || expired || used || notice) && <Button variant="primary" loading={editing && busy}
         disabled={blocked || !(draft ?? sql).trim()} onClick={()=>void validate()}>重新校验</Button>}
       <Button variant={confirmable?'primary':'secondary'} disabled={!confirmable} onClick={()=>setReview(true)}>核对取数计划</Button>

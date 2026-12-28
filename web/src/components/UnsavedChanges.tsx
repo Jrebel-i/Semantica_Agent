@@ -22,6 +22,36 @@ export function usePageDirty() {
   return () => registry ? Array.from(registry.values()).includes('page') : false;
 }
 
+function stateSelection(state: unknown): string | null | undefined {
+  if (!state || typeof state !== 'object') return undefined;
+  return (state as { chatSelection?: string | null }).chatSelection;
+}
+
+export function shouldBlockNavigation(
+  {
+    currentLocation,
+    nextLocation,
+    historyAction,
+  }: {
+    currentLocation: { pathname: string; search: string; state: unknown };
+    nextLocation: { pathname: string; search: string; state: unknown };
+    historyAction: string;
+  },
+  scopes: Iterable<Scope>,
+): boolean {
+  if (nextLocation.pathname === '/login' || nextLocation.pathname === '/login/callback') return false;
+  const sameRoute = nextLocation.pathname === currentLocation.pathname && nextLocation.search === currentLocation.search;
+  const nextSelection = stateSelection(nextLocation.state);
+  const currentSelection = stateSelection(currentLocation.state);
+  const switchesSession = sameRoute && historyAction !== 'POP' && (
+    nextSelection !== undefined || nextSelection !== currentSelection
+  );
+  if (sameRoute && !switchesSession) return false;
+  const leavesProject = parseWorkbenchPath(nextLocation.pathname).projectId !== parseWorkbenchPath(currentLocation.pathname).projectId ||
+    chatShareId(nextLocation.search) !== chatShareId(currentLocation.search);
+  return Array.from(scopes).some(scope => scope === 'page' || leavesProject);
+}
+
 export function UnsavedChanges({ children }: { children: ReactNode }) {
   const registry = useRef(new Map<symbol, Scope>());
   useLayoutEffect(() => {
@@ -33,13 +63,7 @@ export function UnsavedChanges({ children }: { children: ReactNode }) {
     window.addEventListener('beforeunload', preventLoss);
     return () => window.removeEventListener('beforeunload', preventLoss);
   }, []);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
-    if (nextLocation.pathname === '/login' || nextLocation.pathname === '/login/callback') return false;
-    if (nextLocation.pathname === currentLocation.pathname && nextLocation.search === currentLocation.search) return false;
-    const leavesProject = parseWorkbenchPath(nextLocation.pathname).projectId !== parseWorkbenchPath(currentLocation.pathname).projectId ||
-      chatShareId(nextLocation.search) !== chatShareId(currentLocation.search);
-    return Array.from(registry.current.values()).some(scope => scope === 'page' || leavesProject);
-  });
+  const blocker = useBlocker((tx) => shouldBlockNavigation(tx, registry.current.values()));
   return <UnsavedChangesContext.Provider value={registry.current}>
     {children}
     {blocker.state === 'blocked' && <AccessibleModal open title="有未保存的更改" onClose={blocker.reset}>
