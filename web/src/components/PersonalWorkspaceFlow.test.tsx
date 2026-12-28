@@ -223,6 +223,7 @@ describe('PersonalWorkspaceFlow integration', () => {
         }
         if (url.endsWith('/api/v1/me/env-vars') && method === 'GET') {
           return Promise.resolve(okResponse('req_env', {
+            version: 'env_v1',
             items: envVars,
             total: envVars.length,
             reserved_names: ['PATH', 'AUTH_SECRET_KEY'],
@@ -257,6 +258,7 @@ describe('PersonalWorkspaceFlow integration', () => {
             updated_at_utc: '2026-12-14T00:05:00Z',
           }));
           return Promise.resolve(okResponse('req_env_put', {
+            version: 'env_v2',
             items: envVars,
             total: envVars.length,
             reserved_names: ['PATH', 'AUTH_SECRET_KEY'],
