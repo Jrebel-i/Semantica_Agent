@@ -7,7 +7,7 @@ from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
 from semantica_agent.modules.builds.dimensions import binding_literal
-from semantica_agent.modules.mcp.evidence import metric_bindings
+from semantica_agent.modules.mcp.evidence import effective_grain, metric_bindings
 from semantica_agent.modules.query.grain import _proof
 from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.query.targets import physical_scope
@@ -35,7 +35,7 @@ def _table(mapping, table, columns):
     return dict(table_fqn=table, columns=rows, partition_columns=data["partition_columns"])
 
 
-def _datasets(mapping, datasets, needed, joins):
+def _datasets(view, mapping, datasets, needed, joins):
     result = {}
     for name in sorted(datasets):
         ref = "dataset:" + name
@@ -46,7 +46,10 @@ def _datasets(mapping, datasets, needed, joins):
         prefix = f"field:{name}."
         required = needed[name]
         required.update(data["grain"])
-        physical = mapping.nodes["table:" + table]["payload"]
+        node = mapping.nodes["table:" + table]
+        physical = node["payload"]
+        if physical["table_fqn"] != table:
+            raise ValueError
         keys = set(physical["partition_columns"])
         for join in joins:
             if name in join["direction"]:
@@ -70,7 +73,8 @@ def _datasets(mapping, datasets, needed, joins):
                 raise ValueError
             fields[field] = column
         grain = [fields[field] for field in data["grain"]]
-        if set(grain) != set(mapping.nodes["table:" + table]["payload"]["grain_candidates"]):
+        effective = set(effective_grain(view, node))
+        if not effective or set(grain) != effective:
             raise ValueError
         result[name] = dict(
             **_table(mapping, table, set(fields.values())), fields=fields, grain=grain
@@ -136,9 +140,8 @@ def _business(view, selected, question, dialect):
     datasets, sources = set(), set()
     metrics, bindings, segments, values = {}, {}, {}, {}
     checked = _validated_metrics(mapping, roots)
-    allowed = set.intersection(
-        *(metric_bindings(ref, mapping.nodes, mapping.items) for ref in roots)
-    )
+    per_metric_allowed = {ref: metric_bindings(ref, mapping.nodes, mapping.items) for ref in roots}
+    allowed = set.intersection(*per_metric_allowed.values())
     needed = defaultdict(set)
 
     def require_fields(dataset, sql):
@@ -201,23 +204,89 @@ def _business(view, selected, question, dialect):
         or len({mapping.table(d) for d in datasets}) != len(datasets)
     ):
         raise ValueError
+    text = question.casefold()
+    table_columns = {
+        mapping.table(ds): {
+            col["name"]: (col.get("comment") or "").strip()
+            for col in mapping.nodes["table:" + mapping.table(ds)]["payload"]["columns"]
+        }
+        for ds in datasets
+    }
+
+    def valid_binding_origins(ref):
+        data = mapping.payload(ref)
+        ds = data["dataset"]
+        if ds not in datasets:
+            return None
+        table = mapping.table(ds)
+        cols = table_columns[table]
+        prefix = f"field:{ds}."
+        keys = list(dict.fromkeys([data["field"], *(data.get("composite_keys") or ())]))
+        origins = []
+        for key in keys:
+            try:
+                origin = mapping.origin(ds, key, record=False)
+            except (ValueError, KeyError):
+                return None
+            if (
+                origin[0] != table
+                or origin[1] not in cols
+                or prefix + key not in mapping.mapped_fields(origin)
+            ):
+                return None
+            origins.append(origin)
+        return ds, keys, origins
+
+    binding_origins = {}
+    per_metric_by_origin = {}
+    for root, metric_allowed in per_metric_allowed.items():
+        by_origin = defaultdict(list)
+        for ref in sorted(metric_allowed):
+            if ref not in binding_origins:
+                binding_origins[ref] = valid_binding_origins(ref)
+            resolved = binding_origins[ref]
+            if not resolved:
+                continue
+            _, _, origins = resolved
+            for origin in origins:
+                by_origin[origin].append(ref)
+        per_metric_by_origin[root] = by_origin
     for ref in sorted(allowed):
+        resolved = binding_origins.get(ref)
+        if not resolved:
+            continue
+        ds, keys, origins = resolved
+        if any(
+            len(per_metric_by_origin[root][origin]) != 1 for root in roots for origin in origins
+        ):
+            continue
         data = mapping.payload(ref)
         code = binding_literal(mapping.nodes[ref])
-        if (
-            code
-            and data["dataset"] in datasets
-            and contains_term(question.casefold(), code.casefold())
+        if code and contains_term(text, code.casefold()):
+            needed[ds].add(data["field"])
+            values[ref] = dict(dataset=ds, field=data["field"], code=code)
+        # Only project a bound dimension explicitly mentioned by name/column/comment when
+        # it is jointly allowed, unambiguous for every selected metric, and role-safe.
+        if data.get("role_alias") and ref not in selected:
+            continue
+        cols = table_columns[mapping.table(ds)]
+        if any(
+            contains_term(text, label.casefold())
+            for key, origin in zip(keys, origins, strict=True)
+            for label in (
+                key,
+                origin[1],
+                *([cols[origin[1]]] if len(cols.get(origin[1], "")) >= 2 else []),
+            )
         ):
-            needed[data["dataset"]].add(data["field"])
-            values[ref] = dict(dataset=data["dataset"], field=data["field"], code=code)
+            needed[ds].update(keys)
     model = mapping.payload(min(roots))["model"]
     joins = _joins(view, mapping, datasets, sources, model)
     return dict(
         dialect=mapping.dialect,
         selected_refs=sorted(selected),
         metrics=metrics,
-        datasets=_datasets(mapping, datasets, needed, joins),
+        datasets=_datasets(view, mapping, datasets, needed, joins),
         bindings=bindings,
         segments=segments,
         join_proofs=joins,

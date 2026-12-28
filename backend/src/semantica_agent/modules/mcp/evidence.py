@@ -67,6 +67,45 @@ def bind(context, release):
     context.backend = release.storage_backend
 
 
+def effective_grain(view, node):
+    """A declaration can only fill an empty B1 grain for the same schema."""
+    table = node["payload"]
+    physical_cols = {
+        c["name"]
+        for c in (table.get("columns") or ())
+        if isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"]
+    }
+    if not physical_cols:
+        return []
+    raw = table.get("grain_candidates")
+    if not isinstance(raw, list):
+        return []
+    if raw:
+        if (
+            all(isinstance(c, str) and c for c in raw)
+            and len(set(raw)) == len(raw)
+            and set(raw) <= physical_cols
+        ):
+            return raw
+        return []
+    proofs = view.get("grain_proofs") or {}
+    proof = proofs.get(table["table_fqn"]) if isinstance(proofs, dict) else None
+    if (
+        isinstance(proof, dict)
+        and proof.get("source") == "verified_declaration"
+        and proof.get("table_fqn", table["table_fqn"]) == table["table_fqn"]
+        and proof.get("schema_core_hash")
+        and proof["schema_core_hash"] == node.get("schema_core_hash")
+        and isinstance(columns := proof.get("columns"), list)
+        and columns
+        and all(isinstance(c, str) and c for c in columns)
+        and len(set(columns)) == len(columns)
+        and set(columns) <= physical_cols
+    ):
+        return columns
+    return []
+
+
 def search(state, actor, context, args):
     query = args["query"].strip()
     if not query or len(query) > 512:
@@ -133,7 +172,7 @@ def search(state, actor, context, args):
                 dict(
                     table_fqn=table["table_fqn"],
                     layer=table["table_layer"],
-                    grain="、".join(table.get("grain_candidates", [])),
+                    grain="、".join(effective_grain(view, nodes[hit.ref])),
                     partition_columns=table["partition_columns"],
                     score=score,
                 )
