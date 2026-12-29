@@ -50,13 +50,19 @@ export type Draft={
 };
 type Queue={tab:ReviewQueueTab;page:number;search:string;layer:string;sourceFilter:string;statusFilter:string;id?:string;caseId?:string};
 export type StoredSideDraft = { version: string; draft: SideDraft };
+export type DenialInfo = {code?:string; requestId?:string|null; message?:string};
+export function denialDiagnostics(info?:DenialInfo) {
+  const safe = (value:unknown) => typeof value==='string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value) ? value : null;
+  return {code:safe(info?.code) ?? 'ACCESS_DENIED', requestId:safe(info?.requestId)};
+}
 type State={
   sideDrafts:Map<string,StoredSideDraft>;saveSide:(scope:string,version?:string,value?:SideDraft)=>void;
   inboxFilters:Map<string,QueueFilter>;
   queues:Map<string,Queue>;
   selected:Map<string,Selected>;choose:(id:string,row?:Selected)=>void;
   drafts:Map<string,Draft>;saveDraft:(id:string,draft?:Draft)=>void;filters:Map<string,{keyword:string;status:string;offset:number}>;
-  refreshed:string[];deny:()=>void;
+  refreshed:string[];denied:boolean;
+  deny: { ():void; (info?:DenialInfo):void };
 };
 const Context=createContext<State|null>(null);
 export const field='min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
@@ -102,7 +108,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
 }){
   const [selected,setSelected]=useState(new Map<string,Selected>());
   const [sideDrafts,setSideDrafts]=useState(()=>new Map<string,StoredSideDraft>());
-  const [denied,setDenied]=useState(false);
+  const [denied,setDenied]=useState<ReturnType<typeof denialDiagnostics>>();
   useUnsavedChanges(!denied && sideDrafts.size>0);
   const saveSide=useCallback((scope:string,version?:string,value?:SideDraft)=>setSideDrafts(prev=>{
     const next=new Map(prev);
@@ -124,7 +130,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
   const [action,setAction]=useState<Action|null>(null);
   const pending=!!action;
   const [result,setResult]=useState('');
-  const deny=useCallback(()=>{
+  const deny=useCallback((info?:DenialInfo)=>{
     drafts.clear();
     queues.clear();
     inboxFilters.clear();
@@ -133,7 +139,10 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
     setSideDrafts(new Map());
     setSelected(new Map());
     setAction(null);
-    setDenied(true);
+    setResult('');
+    setRefreshed([]);
+    const diagnostics=denialDiagnostics(info);
+    setDenied(previous=>previous && !info?.code && !info?.requestId ? previous : diagnostics);
   },[drafts,queues,inboxFilters,filters]);
   const choose=useCallback((id:string,row?:Selected)=>setSelected(prev=>{
     if(!row && !prev.has(id)) return prev;
@@ -178,8 +187,12 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
     setRefreshed(done);
     setResult('本批成功 '+done.length+' 项，待核对 '+next.size+' 项。');
   }
-  if(denied) return <p role="alert">当前无权访问此来源，请检查项目权限。</p>;
-  return <Context.Provider value={{sideDrafts,saveSide,selected,choose,drafts,saveDraft,queues,inboxFilters,filters,refreshed,deny}}>
+  if(denied) return <div role="alert" className="space-y-2 text-sm [overflow-wrap:anywhere]">
+    <p>当前无权访问此来源，请检查项目权限。</p>
+    <p>code <code>{denied.code}</code> · request_id <code>{denied.requestId || '未知'}</code></p>
+    <Button onClick={()=>setDenied(undefined)}>重新核验权限</Button>
+  </div>;
+  return <Context.Provider value={{sideDrafts,saveSide,selected,choose,drafts,saveDraft,queues,inboxFilters,filters,refreshed,denied:!!denied,deny}}>
     {result && <p role="status">{result}</p>}
     {list.length>0 && <section className="mb-3 space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-sm [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -192,7 +205,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign,canR
       <SelectionList list={list} approvable={approvable} reasons={reasons} pending={pending} />
     </section>}
     {action && <BatchPreviewDrawer canCommit={canAlign} canPublish={canAlign && canReadBuilds} needsPublish={needsPublish} projectId={projectId} items={items} initialMode={action==='reject'?'none':needsPublish?'approve_publish':'approve_handoff'}
-      close={()=>setAction(null)} done={finish} denied={result=>{if(result.httpStatus===401) onUnauthorized?.(result);deny();}}>
+      close={()=>setAction(null)} done={finish} denied={result=>{if(result.httpStatus===401) onUnauthorized?.(result);deny(result);}}>
       <div className="space-y-3 [overflow-wrap:anywhere]">
         {targets.length<list.length && <p>跳过 {list.length-targets.length} 项，保留勾选以便核对。</p>}
         {targets.map(({detail:d,comment})=><section key={d.proposal_id} className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-sm">

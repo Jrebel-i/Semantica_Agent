@@ -2,6 +2,15 @@ import type {components} from '../api/schema.generated';
 export const maxBatchBytes=1024*1024;
 const day=86400000;
 
+type ScanCounters=Pick<components['schemas']['ScanReport'],
+  'scanned'|'registered'|'queued'|'deduplicated'|'budget_blocked'|'drafted'|'failed'|'skipped'>;
+
+export function normalizeScanCounters({scanned=0,registered=0,queued=0,deduplicated=0,
+  budget_blocked=0,drafted=0,failed=0,skipped=0}:Partial<ScanCounters>):ScanCounters|null {
+  const counts={scanned,registered,queued,deduplicated,budget_blocked,drafted,failed,skipped};
+  return Object.values(counts).every(n=>Number.isSafeInteger(n) && n>=0) ? counts : null;
+}
+
 export function scanWindow(start:string,end:string,limit:number):components['schemas']['Window']|null{
   const from=Date.parse(start+'Z');
   const to=Date.parse(end+'Z');
