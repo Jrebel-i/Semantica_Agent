@@ -41,7 +41,6 @@ from semantica_agent.modules.warehouse.publication import lock_project
 from .evolution.inbox import router as inbox_router
 from .evolution.promotion import PromotionPlanner
 from .feedback_router import authorized
-from .metric_impact import ImpactDecision, decide_impact
 from .topic_evidence import TopicComparison
 
 router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillation"])
@@ -94,21 +93,6 @@ def register_promotion(
             request_id=get_request_id(request),
         )
         return reply(request, detail)
-
-
-@router.post("/items/{proposal_id}/metric-impact")
-def confirm_metric_impact(
-    request: Request, project_id: str, proposal_id: str, payload: ImpactDecision
-) -> ApiEnvelope[str]:
-    key = decide_impact(
-        request.app.state.engine,
-        project_id,
-        proposal_id,
-        require_actor(request),
-        payload,
-        get_request_id(request),
-    )
-    return reply(request, key)
 
 
 class DistillationItemsListData(PageModel[DistillationProposalSummary]):

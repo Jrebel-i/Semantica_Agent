@@ -6,7 +6,6 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from semantica_agent.config import get_settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.distillation.evolution_models import ZoneCCommitGroup as Group
 from semantica_agent.modules.distillation.evolution_models import ZoneCCommitGroupMember as Member
@@ -20,7 +19,8 @@ from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCCommitRun
 
 from .models import Build, CurrentRelease, Rollback
 from .policy import digest as manifest_digest
-from .views import _runtime_blocks
+from .release_projection import project_release
+from .views import live_source_restrictions
 
 WaitingReason = Literal[
     "commit_reconcile_required",
@@ -253,7 +253,7 @@ def _commit_progress(session, pid, result, job):
 def _progress(session, pid, result, source, payload, build):
     from .usecases import active_job
 
-    if result.effective:
+    if result.effective or result.waiting_reason == "source_revoked":
         return result
     if result.state == "failed":
         return result.waiting("build_failed", "view_build")
@@ -434,18 +434,52 @@ def revision_delivery(
     return result
 
 
+def delivery_view(session, pid, view, affected, *, actor_user_id, permission):
+    """Project a verified release once for the detail or the whole review page."""
+    _ = affected
+    view = project_release(view)
+    _, restrictions = live_source_restrictions(
+        session, pid, view, actor_user_id=actor_user_id, permission=permission
+    )
+    nodes = {n["id"]: n for n in view["graph"] if n.get("zone") == "C"}
+    return view, nodes, restrictions
+
+
 def delivery_hidden(view, blocks, affected):
-    # SQL restrictions alone do not unpublish an approved definition. A blocked
-    # pending metric has no executable definition to fall back on.
+    # Formal definitions remain explainable when their supporting sources are restricted.
     return any(
-        ref in blocks
-        and (
-            ref in view.get("topics", {})
-            or ref in view.get("quarantine", {})
-            or (ref.startswith("metric:") and ref not in view.get("evidence", {}))
+        ref in view.get("quarantine", {})
+        or (
+            ref in blocks
+            and (
+                ref in view.get("topics", {})
+                or (ref.startswith("metric:") and ref not in view.get("evidence", {}))
+            )
         )
         for ref in affected
     )
+
+
+def release_eligibility(result, view, nodes, blocks, affected):
+    if not affected:
+        result.eligibility = "not_applicable"
+        return False, False
+    hidden = delivery_hidden(view, blocks, affected)
+    result.blocking_reasons = sorted(
+        {
+            reason
+            for ref in affected
+            for source in (blocks, view.get("quarantine", {}))
+            for reason in source.get(ref, ())
+        }
+    )
+    if result.blocking_reasons:
+        result.eligibility = "blocked"
+    elif all(ref in nodes for ref in affected):
+        if any(nodes[ref].get("sql_eligible") for ref in affected):
+            return False, True
+        result.eligibility = "not_applicable"
+    return hidden, False
 
 
 def _delivery(session, pid, event_id, commit, *, affected, viewer, settings):
@@ -474,12 +508,6 @@ def _delivery(session, pid, event_id, commit, *, affected, viewer, settings):
     if current and current_view is None:
         return result.waiting("recovery_incomplete", "refresh")
     if current and affected:
-        view = current_view
-        if settings is None:
-            settings = get_settings()
-            root = session.get_bind().get_execution_options().get("zone_a_root")
-            if root:
-                settings = settings.model_copy(update={"zone_a_snapshot_root": root})
         perms = get_project_effective_permissions(viewer, pid) if viewer else []
         permission = (
             "distill:manage"
@@ -487,37 +515,17 @@ def _delivery(session, pid, event_id, commit, *, affected, viewer, settings):
             else ("knowledge:assets" if "knowledge:assets" in perms else "ask:chat")
         )
         try:
-            blocks = _runtime_blocks(
+            current_view, nodes, blocks = delivery_view(
                 session,
-                settings,
-                session.get(Project, pid),
-                view,
+                pid,
+                current_view,
+                affected,
                 actor_user_id=viewer.user.user_id if viewer else None,
                 permission=permission,
-                include_quarantine=True,
             )
         except (KeyError, TypeError, ValueError, AttributeError, AppError):
             return result.waiting("recovery_incomplete", "refresh")
-        hidden = delivery_hidden(view, blocks, affected)
-        reasons = {reason for ref in affected for reason in blocks.get(ref, [])}
-        result.blocking_reasons = sorted(reasons)
-        if result.blocking_reasons:
-            result.eligibility = "blocked"
-        else:
-            nodes = {n["id"]: n for n in view.get("graph", []) if n.get("zone") == "C"}
-            present = [nodes[ref] for ref in affected if ref in nodes]
-            if len(present) == len(affected):
-                physical = set(view.get("evidence", {}))
-                if all(node.get("sql_eligible") is False for node in present):
-                    result.eligibility = (
-                        "blocked" if any(ref in physical for ref in affected) else "not_applicable"
-                    )
-                elif any(
-                    ref in physical and nodes[ref].get("sql_eligible") is False for ref in affected
-                ):
-                    result.eligibility = "blocked"
-                elif any(node.get("sql_eligible") is True for node in present):
-                    can_be_eligible = True
+        hidden, can_be_eligible = release_eligibility(result, current_view, nodes, blocks, affected)
     elif not affected:
         result.eligibility = "not_applicable"
     event = session.get(BackgroundJob, event_id) if event_id else None
@@ -597,10 +605,11 @@ def _delivery(session, pid, event_id, commit, *, affected, viewer, settings):
         result.effective = bool(
             current
             and current_view is not None
-            and not hidden
             and event.state == "succeeded"
             and covered(payload, current_view)
         )
+        if result.effective and hidden:
+            return result.model_copy(update={"effective": False}).waiting("source_revoked")
         if result.effective and result.eligibility == "unknown" and can_be_eligible:
             result.eligibility = "eligible"
         return _progress(session, pid, result, source, payload, build)
@@ -658,8 +667,9 @@ def _delivery(session, pid, event_id, commit, *, affected, viewer, settings):
             result.effective = bool(
                 current and current_view is not None and covered(payload, current_view)
             )
-        if hidden:
+        if result.effective and hidden:
             result.effective = False
+            result.waiting("source_revoked")
         if result.effective and result.eligibility == "unknown" and can_be_eligible:
             result.eligibility = "eligible"
         result.stage = build.stage

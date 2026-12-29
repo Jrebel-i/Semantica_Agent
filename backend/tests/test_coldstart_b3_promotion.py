@@ -165,28 +165,20 @@ def test_coldstart_waiting_for_project_lock(warehouse, drift, monkeypatch):
 
 
 @real_pg
-def test_b1_restores_revoked_declaration_only_for_new_release(warehouse):
+def test_revoked_grain_does_not_hide_metric_on_rebuild_or_rollback(warehouse):
     from native_adp_helpers import native_files
     from test_build_rollback import _rollback_url
     from test_grain_declarations import _empty, _revoke
 
-    from semantica_agent.modules.builds.impacts import entries
-
     client, uid, item = _empty(warehouse)
-    _, gateway, factory, _ = warehouse
+    gateway = warehouse[1]
     (declaration,) = _confirm(client, item)
     commit_adp(client, native_files())
     old = build_release(client)
     initial = _read(client, uid)
     assert initial["evidence"][GMV]["sql_eligible"]
     _revoke(client, item, declaration["declaration_id"])
-    assert not _read(client, uid)["evidence"][GMV]["sql_eligible"]
-    with factory() as db:
-        (cause_id,) = [
-            k
-            for k, row in entries(db, initial).items()
-            if row["ref"] == GMV and row["cause_code"] == "grain_proof"
-        ]
+    assert _read(client, uid)["evidence"][GMV]["sql_eligible"]
     for column in gateway.tables_rows:
         column["grain"] = ["order_no"]
     batch = _next(warehouse)["b_version"]
@@ -194,39 +186,26 @@ def test_b1_restores_revoked_declaration_only_for_new_release(warehouse):
     current = _read(client, uid)
     assert current["b_version"] == batch != initial["b_version"]
     assert current["evidence"][GMV]["sql_eligible"], current["quarantine"]
-    proof = current["grain_proofs"][item["table_fqn"]]
-    assert proof["source"] == "verified_b1" and not proof["declaration_id"]
-    assert GMV in proof["affected_refs"] and current["evidence"][GMV]["sql_eligible"]
-    assert current["recovery_proofs"][cause_id]["basis"] == proof["grain_digest"]
-    assert len(proof["grain_digest"]) == 64
-    rollback = data(client.post(_rollback_url(old, JOBS), json=dict(expected_release_id=new)))
-    assert GMV in rollback["disabled"]
-    assert not _read(client, uid)["evidence"][GMV]["sql_eligible"]
+    assert "grain_proofs" not in current
+    data(client.post(_rollback_url(old, JOBS), json=dict(expected_release_id=new)))
+    restored = _read(client, uid)
+    assert restored["b_version"] == initial["b_version"]
+    assert restored["evidence"][GMV]["sql_eligible"]
 
 
 @real_pg
-def test_b1_restores_unmodeled_table_disable_after_first_modeling(warehouse):
+def test_unmodeled_table_remains_visible_after_grain_revocation(warehouse):
     from native_adp_helpers import native_files
     from test_build_rollback import _rollback_url
     from test_grain_declarations import _empty, _revoke
 
-    from semantica_agent.modules.builds.impacts import entries
-
     client, uid, item = _empty(warehouse)
-    _, gateway, factory, _ = warehouse
+    gateway = warehouse[1]
     table_ref = "table:" + item["table_fqn"]
     (declaration,) = _confirm(client, item)
-    # Publish R1 while table is still unmodeled (affected_refs == ["table:<fqn>"]).
     old = build_release(client)
-    initial = _read(client, uid)
-    assert initial["grain_proofs"][item["table_fqn"]]["affected_refs"] == [table_ref]
     _revoke(client, item, declaration["declaration_id"])
-    with factory() as db:
-        (cause_id,) = [
-            k
-            for k, row in entries(db, initial).items()
-            if row["ref"] == table_ref and row["cause_code"] == "grain_proof"
-        ]
+    assert any(n["id"] == table_ref for n in _read(client, uid)["graph"])
     # Next batch adds formal B1 grain AND first models the table with native_files().
     for column in gateway.tables_rows:
         column["grain"] = ["order_no"]
@@ -234,21 +213,18 @@ def test_b1_restores_unmodeled_table_disable_after_first_modeling(warehouse):
     commit_adp(client, native_files())
     new = build_release(client)
     current = _read(client, uid)
-    proof = current["grain_proofs"][item["table_fqn"]]
-    assert proof["source"] == "verified_b1" and table_ref not in proof["affected_refs"]
-    assert current["recovery_proofs"][cause_id]["basis"] == proof["grain_digest"]
     assert any(n["id"] == table_ref for n in current["graph"])
     assert current["evidence"][GMV]["sql_eligible"]
-    rollback = data(client.post(_rollback_url(old, JOBS), json=dict(expected_release_id=new)))
-    assert table_ref in rollback["disabled"]
+    data(client.post(_rollback_url(old, JOBS), json=dict(expected_release_id=new)))
+    restored = _read(client, uid)
+    assert any(n["id"] == table_ref for n in restored["graph"])
+    assert GMV not in restored["evidence"]
 
 
 @real_pg
-def test_unknown_lineage_and_legacy_physical_need_no_recovery_proofs(warehouse):
+def test_unknown_lineage_does_not_hide_published_metric(warehouse):
     from native_adp_helpers import native_files, prepare
 
-    from semantica_agent.modules.builds.impacts import cause, entries
-    from semantica_agent.modules.builds.models import RuntimeDisable
     from semantica_agent.modules.builds.policy import baseline
 
     client, gateway, factory, _ = warehouse
@@ -261,36 +237,16 @@ def test_unknown_lineage_and_legacy_physical_need_no_recovery_proofs(warehouse):
         output_table_name=table, task_src=f"INSERT OVERWRITE TABLE {table} SELECT (a, FROM"
     )
     _next(warehouse)
-    with factory.begin() as db:
-        view = baseline(db, "proj_dw", release)
-        assert not entries(db, view)
-        # Simulate an upgrade from the persisted pre-split physical format.
-        from semantica_agent.modules.builds.models import Build
-
-        job = db.scalar(select(Build.job_id).filter_by(project_id="proj_dw", release_id=release))
-        record = RuntimeDisable(project_id="proj_dw", ref=GMV, source_job_id=job)
-        db.add(record)
-        legacy = {}
-        for code, reason in [
-            ("b1_type_drift", "client_os 类型不兼容"),
-            ("b2_lineage_changed", "B2 血缘变化"),
-            ("b3_transform_changed", "B3 加工变化"),
-            ("unknown", "旧原因未分类"),
-            ("grain_proof", "粒度变化"),
-        ]:
-            legacy[code] = cause(
-                view, GMV, "physical", code, "B 区待重验 · " + table + " · " + reason
-            )
-        record.reasons = json.dumps(list(legacy.values()))
-    gateway.tasks_rows = original_task
-    _next(warehouse)
     with factory() as db:
-        assert not entries(db, view)
+        assert baseline(db, "proj_dw", release)["evidence"][GMV]["sql_eligible"]
     current = build_release(client)
     with factory() as db:
-        published = baseline(db, "proj_dw", current)
-        assert published["evidence"][GMV]["sql_eligible"]
-        assert all(r["id"] not in published.get("recovery_proofs", {}) for r in legacy.values())
+        assert baseline(db, "proj_dw", current)["evidence"][GMV]["sql_eligible"]
+    gateway.tasks_rows = original_task
+    _next(warehouse)
+    restored = build_release(client)
+    with factory() as db:
+        assert baseline(db, "proj_dw", restored)["evidence"][GMV]["sql_eligible"]
 
 
 @real_pg
@@ -400,6 +356,109 @@ def promotion_request(ref, name, formula, sql, deps=()):
         precision=na,
     )
     return dict(operation=op.model_dump(exclude_unset=True), meaning=meaning)
+
+
+@pytest.fixture
+def local_warehouse(migrated_settings_factory, tmp_path):
+    from test_zone_b_publication import _warehouse
+
+    yield from _warehouse(migrated_settings_factory, tmp_path, auto_deliver_and_publish=False)
+
+
+def test_promotion_uses_live_declaration_and_excludes_revoked_clue(local_warehouse):
+    from test_grain_declarations import _revoke
+
+    from semantica_agent.modules.distillation.evolution.promotion import PromotionPlanner
+    from semantica_agent.modules.distillation.evolution_models import (
+        CliEvolutionClue,
+        EvolutionRevisionSource,
+    )
+    from semantica_agent.modules.distillation.models import DistillationRevision
+
+    client, gateway, factory, _ = local_warehouse
+    gateway.tables_rows = [
+        {
+            **gateway.tables_rows[0],
+            "table_name": "eligible_orders",
+            "column_name": column,
+            "grain": [],
+            "data_type": "BIGINT" if i == 2 else "STRING",
+            "seq_no": i,
+        }
+        for i, column in enumerate(("order_no", "paid_cny", "client_os"), 1)
+    ]
+    _next(local_warehouse)
+    (row,) = data(client.get(URL))["items"]
+    assert row["raw_grain_candidates"] == []
+    with factory() as db:
+        uid = db.get(Project, "proj_dw").created_by
+    item = {k: row[k] for k in ("batch_id", "scope_hash", "schema_core_hash", "table_fqn")}
+    item["columns"] = ["order_no"]
+    docs = tree()
+    dataset = docs[MODEL]["datasets"][0]
+    dataset["metrics"] = []
+    dataset["fields"][1]["display_name"] = "支付金额"
+    formula = "汇总支付金额"
+    root(docs[ONTOLOGY])["pending_metrics"].append(
+        dict(pending(GMV, "成交金额", formula, []), unit="元", scope="订单")
+    )
+    commit_adp(client, files(docs))
+    release = build_release(client)
+    view = _read(client, uid)
+    assert view["build_contract_version"] == "s18.0" and "grain_proofs" not in view
+    payload = promotion_request(GMV, "gmv", formula, "SUM(pay_amount)")
+
+    def plan():
+        return data(client.post(REVIEW + "/promotions/plan", json=payload))
+
+    assert "SQL_GRAIN_UNVERIFIED" in plan()["blockers"]
+    (declaration,) = _confirm(client, item)
+    preview = plan()
+    assert preview["ready"], preview
+    _revoke(client, item, declaration["declaration_id"])
+    assert "SQL_GRAIN_UNVERIFIED" in plan()["blockers"]
+    review = view["reviews"][ONTOLOGY]
+    with factory.begin() as db:
+        revision = db.scalar(
+            select(DistillationRevision).filter_by(
+                project_id="proj_dw", proposal_id=review["proposal_id"], revision=review["revision"]
+            )
+        )
+        db.add(
+            CliEvolutionClue(
+                clue_id="clue_pending",
+                project_id="proj_dw",
+                user_id=uid,
+                release_id=release,
+                question_redacted="成交金额",
+                selected_option_key="1",
+                context_json="{}",
+                state="ACTIVE",
+                consent_version=1,
+                created_at=datetime.now(UTC),
+            )
+        )
+        db.add(
+            EvolutionRevisionSource(
+                id="src_pending",
+                project_id="proj_dw",
+                proposal_id=revision.proposal_id,
+                revision_id=revision.revision_id,
+                source_type="cli_evolution_clue",
+                source_id="clue_pending",
+                source_version="1",
+                consent_version=1,
+                required=True,
+                evidence_role="USAGE_HINT",
+                frozen_at=datetime.now(UTC),
+            )
+        )
+    with factory.begin() as db:
+        planner = PromotionPlanner(db, "proj_dw", uid, client.app.state.settings)
+        assert GMV in planner.discover()
+        db.get(CliEvolutionClue, "clue_pending").state = "REVOKED"
+    with factory() as db:
+        assert GMV not in PromotionPlanner(db, "proj_dw", uid, client.app.state.settings).discover()
 
 
 @pytest.fixture
@@ -712,12 +771,8 @@ def test_e2e_04_coldstart(warehouse, queries, monkeypatch):
     assert any(
         n["id"] == GMV and n["kind"] == "pending_metric" for n in _read(client, uid)["graph"]
     )
-    (grain,) = _confirm(client, item)
-    build_release(client)
-    assert (
-        _read(client, uid)["grain_proofs"][item["table_fqn"]]["declaration_id"]
-        == grain["declaration_id"]
-    )
+    assert _confirm(client, item)[0]["state"] == "CONFIRMED"
+    assert "grain_proofs" not in _read(client, uid)
     ds["metrics"] = []
     ds["fields"][1]["display_name"] = "支付金额"
     commit_adp(client, files({MODEL: docs[MODEL], MAPPING: docs[MAPPING]}))
@@ -860,23 +915,10 @@ def test_e2e_04_coldstart(warehouse, queries, monkeypatch):
     assert result["target_refs"] == [GMV] and result["request_type"] == "business_metric"
     assert result["status"] == "succeeded" and result["preview_rows"] == [{"amount": "40"}]
     assert queries[1] == [plan["sql"]]
-    assert_recovery_matrix(factory, final)
     gateway.tables_rows[1]["column_name"] = "paid_new"
     gateway.tables_rows[0]["data_type"] = "BIGINT"
     _next(warehouse)
-    from semantica_agent.modules.builds.models import RuntimeDisable
-
-    with factory() as db:
-        assert db.scalar(select(RuntimeDisable).filter_by(project_id="proj_dw", ref=GMV)) is None
-    report = data(client.get(JOBS, params={"cause_version": 2}))
-    codes = {
-        cause["cause_code"]
-        for impact in report["impacts"]
-        for cause in impact["causes"]
-        if not cause["recovery_basis"]
-    }
-    assert {"b1_missing_column", "b1_type_drift"} <= codes
-    assert not _read(client, uid)["evidence"][GMV]["sql_eligible"]
+    assert _read(client, uid)["evidence"][GMV]["sql_eligible"]
     row = next(r for r in data(client.get(URL))["items"] if r["table_fqn"] == item["table_fqn"])
     item.update({key: row[key] for key in ("batch_id", "scope_hash", "schema_core_hash")})
     assert _confirm(client, item)[0]["state"] == "CONFIRMED"
@@ -884,16 +926,8 @@ def test_e2e_04_coldstart(warehouse, queries, monkeypatch):
     model["datasets"][0]["fields"][1]["expression"]["sql"] = "paid_new"
     commit_adp(client, files({MODEL: model}, "update"))
     build_release(client)
-    impacts = data(client.get(JOBS, params={"cause_version": 2}))["impacts"]
-    binding = "binding:air__order_code"
     rebuilt = _read(client, uid)
-    assert not rebuilt["evidence"][binding]["sql_eligible"]
-    assert any("与概念值类型不匹配" in reason for reason in rebuilt["quarantine"][binding])
-    assert any(
-        i["ref"] == binding and any(c["cause_code"] == "b1_type_drift" for c in i["causes"])
-        for i in impacts
-    )
-    assert all(i["ref"] != GMV for i in impacts)
+    assert rebuilt["evidence"]["binding:air__order_code"]["sql_eligible"]
     assert rebuilt["evidence"][GMV]["sql_eligible"]
     gateway.tasks_rows[0].update(
         output_table_name=item["table_fqn"],
@@ -1199,7 +1233,9 @@ def assert_history(client, table):
 
     assert scan()["error_buckets"] == {"SQL_MAPPING_UNMAPPED_OR_AMBIGUOUS": 1}
     join = f"SELECT a.paid_cny FROM {table} a JOIN {table} b ON a.order_no=b.order_no"
-    assert scan(records=[record("join", join)])["error_buckets"] == {"SQL_GRAIN_UNVERIFIED": 1}
+    assert scan(records=[record("join", join)])["error_buckets"] == {
+        "SQL_MAPPING_UNMAPPED_OR_AMBIGUOUS": 1
+    }
     assert data(client.get(root + "/templates"))["total"] == 0
     invalid = dict(body["records"][0], dialect="bad_dialect")
     assert client.post(root + "/scan", json=dict(body, records=[invalid])).status_code == 422
@@ -1240,71 +1276,6 @@ def assert_history(client, table):
     for raw in ("canary", "hidden_alias", "private_source", "example.com", "SELECT"):
         assert raw not in json.dumps([template, report])
     return scan
-
-
-def assert_recovery_matrix(factory, view):
-    from semantica_agent.modules.builds.impacts import (
-        active_blocks,
-        cause,
-        changes,
-        publication_proofs,
-        save,
-    )
-    from semantica_agent.modules.builds.models import Build
-    from semantica_agent.modules.warehouse.grain import grain_reason
-
-    (table,) = view["grain_proofs"]
-    prefix = f"B 区待重验 · {table} · "
-    reasons = [
-        prefix + "缺列 paid_cny，原引用悬空",
-        prefix + "client_os 类型不兼容",
-        prefix + "B2 血缘变化，缺少等价证明",
-        prefix + "B3 加工变化，缺少等价证明",
-        "A 区已审依据失效 · " + GMV,
-        "B 区依赖范围未知",
-    ]
-    delta = dict(disabled={GMV: reasons}, impact_known=False)
-    rows = list(changes(view, view, delta))
-    join_delta = dict(
-        disabled={GMV: ["关联失效"]}, proof_failures={GMV: {GMV: "expired"}}, impact_known=True
-    )
-    rows.extend(changes(view, dict(view, quarantine=join_delta["disabled"]), join_delta))
-    grain = cause(
-        view, GMV, "grain_proof", grain_reason("proj_dw", view["grain_proofs"][table], GMV)
-    )
-    grain["table_fqn"] = table
-    rows.append(grain)
-    rows.append(cause(view, GMV, "business_conflict", "manual"))
-    by_code = {i["cause_code"]: i for i in rows}
-    assert set(by_code) == {
-        "grain_proof",
-        "join_proof",
-        "business_conflict",
-        "source_withdrawn",
-    }
-    with factory() as db:
-        build = db.scalars(select(Build).filter_by(project_id="proj_dw", stage="published")).first()
-        previous = deepcopy(view)
-        save(db, build, {r["id"]: r for r in rows})
-        db.flush()
-        candidate = deepcopy(view)
-        delta = dict(impact_known=True, disabled={})
-
-        def verify(remaining):
-            candidate.pop("recovery_proofs", None)
-            publication_proofs(db, previous, candidate, delta)
-            accepted = candidate.get("recovery_proofs", {})
-            assert {k for k, r in by_code.items() if r["id"] not in accepted} == remaining
-            assert (GMV in active_blocks(db, candidate, failures={})) == bool(remaining)
-
-        remaining = set(by_code)
-        verify(remaining)
-        # Remapping and grain renewal cannot settle any independent review-only cause.
-        candidate["grain_proofs"][table].update(declaration_id="new", grain_digest="renewed")
-        remaining.remove("grain_proof")
-        verify(remaining)
-        candidate["evidence"][GMV]["payload"]["expression"] = {"sql": "SUM(pay_amount) + 1"}
-        verify(remaining)
 
 
 @pytest.mark.parametrize(
