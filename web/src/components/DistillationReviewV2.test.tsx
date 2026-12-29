@@ -59,8 +59,15 @@ function start(
   let current = { ...proposal, ...extra };
   const calls = vi.fn(async (url: string, init: RequestInit) => {
     const path = url.replace('/api/v1/distillation/dw/', '');
+    if (path === 'inbox/summary') return ok({ actionable_total: 2, by_stage: {approval: 2}, by_source: {manual: 2} });
     const response = respond?.(path, init);
     if (response) return response;
+    if (path.startsWith('inbox?')) return ok({
+      items: [current, next].filter(item => item.status === 'pending_review').map(item => ({
+        ...item, work_key: `proposal:${item.proposal_id}`, priority: 'P2', stage: 'approval',
+        source_channels: [item.source], next_action: 'review_proposal', requires_action: true,
+      })), page: 1, total_pages: 1, snapshot_id: 'inbox', by_source: {},
+    });
     if (path.startsWith('items?'))
       return ok({
         items: [current, next].filter((row) => !path.includes('status=pending_review') || row.status === 'pending_review'),
@@ -100,10 +107,114 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('默认只查待审批，单文件没有空核验卡、详情页签、article 或审批弹窗', async () => {
+it.each([false, true])('刷新按稳定事项定位新提案，清除旧核对操作，合并=%s', async merged => {
+  let relink = false;
+  start({}, path => {
+    if (path.startsWith('inbox?')) {
+      const item = relink ? next : proposal;
+      return ok({snapshot_id:'new', page:1, total_pages:1, items:[{ ...item, work_key:`proposal:${item.proposal_id}`,
+        case_id:relink && merged ? 'other' : 'stable', case_ids:['stable'], priority:'P1', stage:'approval',
+        source_channels:['manual'], next_action:'review_proposal' }]});
+    }
+  });
+  await open();
+  await ready();
+  relink = true;
+  click(screen.getByTestId('btn-refresh-distill-queue'));
+  expect(await screen.findByRole('heading',{name:next.title})).toBeVisible();
+  expect(screen.getByTestId('distill-item-b')).toHaveAttribute('aria-pressed','true');
+  expect(screen.queryByTestId('inline-final-check')).toBeNull();
+});
+
+it.each([{revision_sources:[{source_channel:'manual'}]}, {impact_summary:{merged_sources:['manual']}}])(
+  '手工提交合并至迁移提案后打开对应修订 %j', async source => {
+    const merged = {...proposal, ...source, source:'migration', proposal_id:'merged', current_revision:4, title:'合并后的口径',
+      summary:'合并手工提交', revisions:[{revision:4,summary_note:'合并手工提交'}]};
+    start({}, path => path === 'proposals' || path === 'items/merged' ? ok(merged) : undefined);
+    click(screen.getByTestId('btn-open-new-proposal'));
+    click(screen.getByTestId('btn-submit-create-proposal'));
+    expect(await screen.findByRole('heading',{name:merged.title})).toBeVisible();
+    expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 4');
+  }
+);
+
+it('新建提案未保存时保护页面离开、Escape、遮罩及取消', async () => {
+  const discard = vi.fn(() => false);
+  vi.stubGlobal('confirm', discard);
+  start({}, undefined, true);
+  click(await screen.findByTestId('btn-open-new-proposal'));
+  const title = screen.getByTestId('create-proposal-title');
+  fireEvent.change(title, {target:{value:'草稿'}});
+  const leave = new Event('beforeunload', {cancelable:true});
+  window.dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(true);
+  fireEvent.keyDown(title, {key:'Escape'});
+  click(screen.getByRole('dialog').previousElementSibling as HTMLElement);
+  click(screen.getByText('取消'));
+  expect(discard).toHaveBeenCalledTimes(3);
+  expect(title).toHaveValue('草稿');
+  discard.mockReturnValue(true);
+  click(screen.getByText('取消'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('驳回失败保留原输入，再次提交前去除首尾空白', async () => {
+  const { requests } = start({}, path => path.endsWith('/decide') ? denied(500) : undefined);
+  await open();
+  click(screen.getByText('驳回'));
+  const input = screen.getByLabelText('驳回理由');
+  fireEvent.change(input, {target:{value:'   '}});
+  click(screen.getByText('确认驳回'));
+  expect(requests('/decide')).toHaveLength(0);
+  expect(input).toHaveAccessibleDescription('请填写驳回理由');
+  fireEvent.change(input, {target:{value:'  缺凭证  '}});
+  click(screen.getByText('确认驳回'));
+  await screen.findByTestId('distill-action-error');
+  expect(input).toHaveValue('  缺凭证  ');
+  expect(requests('/decide')[0]).toMatchObject({comment:'缺凭证'});
+});
+
+it('重试构建仅沿用该提案失败任务的模式，确认后刷新待办', async () => {
+  vi.stubGlobal('confirm', vi.fn(() => true));
+  const { requests, calls } = start({status:'approved', commit_status:'committed', build_job_id:'job',
+    delivery:{state:'failed', waiting_reason:'build_failed'}}, path => {
+    if (path.includes('/jobs?page=1&')) return ok({items:[{job_id:'other'}],total_pages:2});
+    if (path.includes('/jobs?page=2&')) return ok({items:[{job_id:'job', status:'failed', mode:'full'}], total_pages:2});
+    if (path.endsWith('/jobs')) return ok({job_id:'new-job'});
+  });
+  click(screen.getByRole('button', {name:'历史提案查询'}));
+  await open();
+  click(screen.getByRole('button',{name:'重试发布构建'}));
+  await waitFor(() => expect(requests('/jobs')).toEqual([{mode:'full',trigger_reason:'重试发布构建 job'}]));
+  await waitFor(() => expect(calls.mock.calls.filter(([url]) => url.endsWith('inbox/summary'))).toHaveLength(2));
+  expect(await screen.findByText(/已受理构建 new-job/)).toBeVisible();
+});
+
+it.each([
+  ['failed','重新提交审批版本','/api/v1/knowledge/dw/zone-c/commits'],
+  ['conflict','重开并重新审校','/api/v1/distillation/dw/items/a/reopen'],
+  ['needs_reconcile','对账恢复提交','/api/v1/knowledge/dw/zone-c/commits/reconcile'],
+])('已批准提案的 %s 只调用对应恢复接口', async (commit_status, label, endpoint) => {
+  const discard = vi.fn(() => false);
+  vi.stubGlobal('confirm', discard);
+  const { calls } = start({status:'approved', commit_status});
+  const posts = () => calls.mock.calls.filter(([,init]) => init.method === 'POST').map(([url]) => url);
+  click(screen.getByRole('button', {name:'历史提案查询'}));
+  await open();
+  const action = screen.getByRole('button',{name:label});
+  if (commit_status === 'failed') {
+    click(action);
+    expect(posts()).toEqual([]);
+    discard.mockReturnValue(true);
+  }
+  click(action);
+  await waitFor(() => expect(posts()).toEqual([endpoint]));
+});
+
+it('默认查统一待办，单文件没有空核验卡、详情页签、article 或审批弹窗', async () => {
   const { calls, requests } = start();
   await screen.findByTestId('distill-item-a');
-  expect(calls.mock.calls[0][0]).toContain('status=pending_review');
+  expect(calls.mock.calls[0][0]).toContain('view=actionable');
   await open();
   expect(canvas().queryByRole('group', { name: '核验与裁决' })).toBeNull();
   expect(canvas().queryByRole('tablist')).toBeNull();
@@ -240,7 +351,8 @@ it('有阻塞仍可填理由驳回，再重开至下一修订并聚焦变更', a
   await open();
   expect(approve()).toBeDisabled();
   click(screen.getByText('驳回'));
-  expect(screen.getByText('确认驳回')).toBeDisabled();
+  click(screen.getByText('确认驳回'));
+  expect(screen.getByLabelText('驳回理由')).toHaveAccessibleDescription('请填写驳回理由');
   fireEvent.change(screen.getByLabelText('驳回理由'), { target: { value: '缺凭证' } });
   click(screen.getByText('确认驳回'));
   click(await screen.findByText('重开并直接修改'));
@@ -266,7 +378,7 @@ it('已生效仍展示四步进度、当前发布与取数资格限制', async (
     commit_status: 'committed',
     delivery: { effective: true, eligibility: 'blocked', current_release: 'rel9', waiting_reason: 'join_report_invalid' },
   });
-  click(screen.getByRole('tab', { name: /全部提案/ }));
+  click(screen.getByRole('button', { name: '历史提案查询' }));
   await open();
   const steps = screen.getByLabelText('发布进度');
   expect(within(steps).getAllByRole('listitem')).toHaveLength(4);
@@ -372,7 +484,7 @@ it.each(['专题对照', '发布核对'])('%s 返回 403 清空工作区、队�
     },
     true
   );
-  click(screen.getByRole('tab', { name: /全部提案/ }));
+  click(screen.getByRole('button', { name: '历史提案查询' }));
   click(await screen.findByTestId('distill-item-b'));
   await screen.findByRole('heading', { name: next.title });
   fireEvent.change(openSource('ontology/orders.yaml'), { target: { value: '不应留存' } });
@@ -700,7 +812,6 @@ it('验证事项 A 后切到事项 B 再刷新不会回读已切换走的事项 
     }
     if (path === 'cases/c_other') return ok({ ...caseB, claim_groups: [], signals: [] });
   });
-  click(await screen.findByRole('tab', { name: '统一待办' }));
   click(await screen.findByTestId('distill-item-c_verified'));
   await screen.findByRole('heading', { name: '待复验事项' });
   fireEvent.change(await screen.findByLabelText('发布版本 ID'), { target: { value: 'rel_1' } });
@@ -765,7 +876,6 @@ it('旧事项的迟到 403 回读不会清空新切换事项的草稿', async ()
     }
     if (path === 'cases/c_new') return ok({ ...caseB, claim_groups: [], signals: [] });
   });
-  click(await screen.findByRole('tab', { name: '统一待办' }));
   click(await screen.findByTestId('distill-item-c_old'));
   await screen.findByRole('heading', { name: '旧线索' });
   // Trigger refresh so c_old leaves the returned inbox page and starts getEvolutionCase('c_old')

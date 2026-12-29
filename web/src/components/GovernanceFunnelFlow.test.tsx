@@ -14,10 +14,11 @@ const ok = (data: unknown) => okResponse('r', data, 'ok');
 const policy = { approval_mode: 'manual_all', daily_llm_call_budget: 80,
   auto_alignment_enabled: true, auto_alignment_actor_user_id: 'operator', auto_alignment_daily_cap: 6 };
 const inbox = { items: [], page: 1, page_size: 20, total: 0, total_pages: 1, snapshot_id: 'snapshot',
-  outstanding_total: 0, by_source: {}, non_additive: true, truncated: false };
+  outstanding_total: 0, actionable_total: 0, by_stage: {}, by_source: {}, non_additive: true, truncated: false };
 function start(handle: (path: string, method: string, body: unknown) => Response | Promise<Response> | undefined, current = project, protect = false) {
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
     const path = url.replace('/api/v1/distillation/dw/', '');
+    if (path.endsWith('inbox/summary')) return ok({ actionable_total: 0, by_stage: {}, by_source: {} });
     if(path.startsWith('items?')) return ok({items:[],total:0});
     return handle(path, init.method ?? 'GET', init.body ? JSON.parse(String(init.body)) : undefined) ??
       ok(path.includes('/inbox') || path.startsWith('inbox') ? inbox : path.endsWith('/policy') ? { ...policy, policy_version: 1 } :
@@ -176,7 +177,7 @@ it('展示十阶段漏斗、复发率和含在途预算，按时间窗重新加�
   expect(windows).toEqual([30, 1, 7, 90]);
 });
 
-const row = { case_id: 'c', proposal_id: 'p', generation: 3, priority: 'P2', next_action: 'wait_system', requires_action: false,
+const row = { work_key: 'proposal:p', case_id: 'c', proposal_id: 'p', generation: 3, priority: 'P2', next_action: 'wait_system', requires_action: false,
   signal_count: 2, title: '订单口径', target_ref: 'concept:order', source_channels: ['correction'], status: 'PUBLISHED_UNVERIFIED',
   has_conflict: false, updated_at: new Date().toISOString(), unique_reporters: 2 };
 const record = { case_id: 'c', proposal_id: 'p', status: row.status, release_id: 'rel1', verification_id: 'v1',
@@ -353,7 +354,7 @@ it.each(['每日 LLM 调用预算', '新业务域负责人 ID'])('隐藏治理�
 });
 
 it('不同事项独立保留复验依据，失权后清空全部受限草稿', async () => {
-  const other = { ...row, case_id: 'd', proposal_id: 'q' };
+  const other = { ...row, work_key: 'proposal:q', case_id: 'd', proposal_id: 'q' };
   const app = start(path => {
     if (path.startsWith('inbox')) return ok({ ...inbox, items: [row, other], total: 2 });
     if (path.startsWith('items/')) return ok(proposal(path.slice(6)));
@@ -728,7 +729,7 @@ it('深链选中事项在外部解绑离开筛选且回读延迟时仍解除旧�
     let reopened = false;
     let delayed = false;
     let resolveCase!: (response: Response) => void;
-    const other = { ...row, case_id: 'd', proposal_id: 'q', title: '另一事项' };
+    const other = { ...row, work_key: 'proposal:q', case_id: 'd', proposal_id: 'q', title: '另一事项' };
     const updated = { ...row, proposal_id: null, status: 'NEEDS_REVIEW', generation: 4, priority: 'P1', next_action: 'triage', title: '深链回退事项' };
     start(path => {
       if (path.startsWith('inbox')) return ok(reopened ? { ...inbox, items: [other], total: 1 } : { ...inbox, items: [row, other], total: 2 });
@@ -870,7 +871,7 @@ it('默认策略 v1 与他人首次持久化 v1 发生同字段修改时，刷�
 
 it('非当前事项被外部解绑后，刷新列表自动清理该事项残留复验草稿并解除离开保护', async () => {
   let unboundA = false;
-  const other = { ...row, case_id: 'd', proposal_id: 'q', title: '事项 B' };
+  const other = { ...row, work_key: 'proposal:q', case_id: 'd', proposal_id: 'q', title: '事项 B' };
   const reopenedA = { ...row, proposal_id: null, status: 'NEEDS_REVIEW', generation: 4, priority: 'P1', next_action: 'triage' };
   start(path => {
     if (path.startsWith('inbox')) return ok({ ...inbox, items: [unboundA ? reopenedA : row, other], total: 2 });

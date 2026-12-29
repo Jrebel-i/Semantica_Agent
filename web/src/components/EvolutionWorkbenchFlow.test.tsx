@@ -29,10 +29,10 @@ function proposal(id='a') {
       {kind:'pending_metric',change:'promoted',ref:'metric:gmv',file_path:path,equivalence_checks:{units:true}}]};
 }
 function row(id:string,caseId:string|null=null):InboxRow {
-  return {case_id:caseId,proposal_id:id||null,generation:caseId?3:null,priority:'P1',next_action:'review_proposal',requires_action:true,signal_count:6,
+  return {work_key:id?`proposal:${id}`:`case:${caseId}`,case_id:caseId,proposal_id:id||null,generation:caseId?3:null,priority:'P1',next_action:'review_proposal',requires_action:true,signal_count:6,
     title:'事项 '+(id||caseId),target_ref:ref,source_channels:['correction','gaps'],status:'OPEN',has_conflict:false,updated_at:new Date().toISOString(),unique_reporters:2};
 }
-const inbox=(items:InboxRow[])=>({items,total:items.length,page:1,page_size:20,total_pages:1,snapshot_id:'frozen',outstanding_total:items.length,by_source:{gaps:1,correction:1},non_additive:true,truncated:false});
+const inbox=(items:InboxRow[])=>({items,total:items.length,page:1,page_size:20,total_pages:1,snapshot_id:'frozen',actionable_total:items.length,by_stage:{},outstanding_total:items.length,by_source:{gaps:1,correction:1},non_additive:true,truncated:false});
 const ok=(data:unknown)=>okResponse('r',data,'ok');
 const ui=(id='dw')=><DistillationReviewPanel project={{...project,project_id:id}} subView="all" canAlign canReadBuilds/>;
 function start(handler:(url:string,body:unknown)=>Response|Promise<Response>|undefined=()=>undefined){
@@ -63,7 +63,7 @@ it('去重、冻结分页，409 后刷新及切项时保留编辑',async()=>{
   });
   await open();
   expect(screen.getAllByTestId('distill-item-a')).toHaveLength(1);
-  expect(screen.getByText(/不可相加/)).toBeVisible();
+  expect(screen.getByTestId('distill-item-a')).toHaveTextContent(/用户纠错.*知识缺口/);
   const editor=openSource(path);
   fireEvent.change(editor,{target:{value:'草稿内容'}});
   expect(screen.getByTestId('distill-item-a')).toBeVisible();
@@ -92,12 +92,17 @@ it('输入框、IME 及可编辑区域忽略快捷键，逐文件显式确认后
   await open();
   click('驳回');const comment=screen.getByTestId('distill-review-comment');
   const editable=document.createElement('div');editable.setAttribute('contenteditable','true');comment.parentElement!.append(editable);
-  for(const target of [comment,screen.getByLabelText('下一步'),editable]) for(const key of ['j','k','e','v','s','Enter']) fireEvent.keyDown(target,{key,ctrlKey:['s','Enter'].includes(key)});
+  fireEvent.change(comment,{target:{value:'不可批准'}});
+  for(const target of [comment,screen.getByLabelText('事项来源'),editable]) for(const key of ['j','k','e','v','s','Enter']) fireEvent.keyDown(target,{key,ctrlKey:['s','Enter'].includes(key)});
   editable.remove();
   fireEvent.keyDown(document,{key:'v',isComposing:true});
   fireEvent.keyDown(document,{key:'v',keyCode:229});
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.getByText('定义 a')).toBeVisible();
+  fireEvent.keyDown(document,{key:'v'});
+  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  expect(screen.queryByTestId('inline-final-check')).toBeNull();
+  click('取消驳回');
   fireEvent.keyDown(document,{key:'v'});
   const dialog=within(screen.getByTestId('inline-final-check'));
   const checks=dialog.getAllByRole('checkbox');
@@ -176,7 +181,7 @@ it.each([true,false])('立场与制度分列，按是否有稿提交互斥裁决
     expect(writes).toEqual([['items/a/draft',{expected_revision:1,summary_note:'逐项裁决',resolution_ops:[{op:'resolve_conflict',conflict_id:'conflict',chosen_side:'side_b',resolution_rationale:'排除取消订单'}]}]]);
   }else{
     fireEvent.change(screen.getByLabelText('处置方式'),{target:{value:'defer'}});click('确认处置');
-    await screen.findByText(/请从左侧队列/);
+    await screen.findByRole('heading',{name:'知识来源'});
     expect(writes).toEqual([['cases/c1/action',{action:'defer',expected_generation:3,reason:''}]]);
   }
 });
@@ -222,6 +227,7 @@ it('从阅读器加入批量，摘要变动后清除核对记录',async()=>{
 
 it('切处理范围使用契约 view，筛选时重置分页快照',async()=>{
   const app=start();
+  fireEvent.click(await screen.findByText('筛选'));
   const filter=await screen.findByLabelText('处理范围');
   for(const view of ['actionable','waiting_others','waiting_system']){
     fireEvent.change(filter,{target:{value:view}});
@@ -241,7 +247,7 @@ it.each(Object.entries(waitingLabels))('已生效且取数受限时独立展示�
   expect(header.getByLabelText('发布进度').querySelector('[aria-current="step"]')).toHaveTextContent('已生效');
   expect(header.getByText(/取数资格受限/)).toBeVisible();
   expect(header.getByText(label)).toBeVisible();
-  const reconcile = header.queryByRole('button', { name: '核验 Git 并恢复补记' });
+  const reconcile = screen.queryByRole('button', { name: '对账恢复提交' });
   if (waiting_reason === 'group_needs_reconcile') expect(reconcile).toBeEnabled();
   else expect(reconcile).toBeNull();
 });
@@ -255,13 +261,13 @@ it('已生效的提案仍可受取数限制，无需对账时不显示补记操�
   const header = within(await screen.findByRole('region', { name: '提案概览' }));
   expect(header.getByRole('list', { name: '发布进度' }).querySelector('[aria-current="step"]')).toHaveTextContent('已生效');
   expect(header.getByText(/取数资格受限/)).toBeVisible();
-  expect(header.queryByText('核验 Git 并恢复补记')).toBeNull();
+  expect(screen.queryByText('对账恢复提交')).toBeNull();
 });
 
 it.each(['断网','服务异常','缺失快照'])('首次%s后重试仍走事项列表',async failure=>{
   let attempts=0;
   const app=start(url=>{
-    if(url.startsWith('inbox') && ++attempts===1){
+    if(url.startsWith('inbox?') && ++attempts===1){
       if(failure==='断网') throw new TypeError('offline');
       return failure==='服务异常'?jsonResponse({},500):ok({items:[]});
     }
@@ -432,13 +438,13 @@ it.each([false,true])('人工对账防双击，失败可重试，切项忽略迟
     if(url==='items/a') return ok({...proposal(),status:'approved',delivery:{effective:false,eligibility:'blocked',waiting_reason:'group_needs_reconcile',group_id:'g'}});
     if(url==='commit-groups/g/reconcile') return ++calls===1?pending:ok({group_id:'g'});
   });
-  await open();const button=screen.getByText('核验 Git 并恢复补记');fireEvent.click(button);fireEvent.click(button);
+  await open();const button=screen.getByText('对账恢复提交');fireEvent.click(button);fireEvent.click(button);
   expect(button).toBeDisabled();expect(calls).toBe(1);
   if(leave){history.replaceState({},'','/p/dw/distillation/all?proposal=b');app.rerender(ui());await screen.findByText('定义 b');}
   await act(async()=>finish(jsonResponse({code:'FAILED',message:'对账失败'},500)));
   if(leave){expect(screen.queryByText(/对账失败/)).toBeNull();expect(screen.getByText('定义 b')).toBeVisible();return;}
-  await screen.findByText(/对账失败/);click('核验 Git 并恢复补记');await waitFor(()=>expect(calls).toBe(2));
-  await waitFor(()=>expect(screen.getByText('核验 Git 并恢复补记')).toBeEnabled());
+  await screen.findByText(/对账失败/);click('对账恢复提交');await waitFor(()=>expect(calls).toBe(2));
+  await waitFor(()=>expect(screen.getByText('对账恢复提交')).toBeEnabled());
 });
 
 it('批量提交等待响应时禁止重复点击，无资产或构建权限不能切到对应交付方式',async()=>{
@@ -568,10 +574,11 @@ it('B4-1: 旧修订已加入批量并填写意见时，修订变化进入 older 
     if(url==='items/a') return ok({...proposal(),current_revision:rev});
   });
   await open();
-  click('驳回');fireEvent.change(screen.getByTestId('distill-review-comment'),{target:{value:'旧批量意见'}});
   fireEvent.click(screen.getByTestId('btn-distill-approve'));
   within(screen.getByTestId('inline-final-check')).getAllByRole('checkbox').forEach(el=>fireEvent.click(el));
   click('加入批量审校');
+  click('驳回');fireEvent.change(screen.getByTestId('distill-review-comment'),{target:{value:'旧驳回理由'}});
+  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
   expect(checkBeforeUnload()).toBe(true);
 
   rev=2;

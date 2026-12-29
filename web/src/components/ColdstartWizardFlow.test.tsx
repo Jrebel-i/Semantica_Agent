@@ -10,7 +10,7 @@ const created = '2026-12-15T05:00:00Z';
 const project: components['schemas']['ProjectItem'] = { project_id: 'proj_dw', name: '订单', type: 'warehouse', status: 'active',
   description: '', git_repo_url: '', dtb_pull_configured: true, storage_backend: 'postgresql', provision_state: { postgresql: 'done' }, b_table_count: 0, members_version: 1, created_at_utc: created, updated_at_utc: created };
 const report = { channel: 'coldstart', mode: 'discovery', scan_id: 'scan', created_at: created, release_id: 'r1',
-  scanned: 2, deduplicated: 0, queued: 0, drafted: 0, failed: 1, skipped: 0, discovered: 0, qualified: 0,
+  scanned: 2, registered: 0, budget_blocked: 0, deduplicated: 0, queued: 0, drafted: 0, failed: 1, skipped: 0, discovered: 0, qualified: 0,
   start: '2026-12-01T00:00:00Z', end: '2026-12-14T00:00:00Z' } satisfies components['schemas']['ScanReport'];
 const job = { job_id: 'job', status: 'queued', storage_backend: 'postgresql', mode: 'full', trigger_reason: 'coldstart', stage: 'queued',
   created_at: created, graph_count: 0, graph_total: 0, chunk_count: 0, chunk_total: 0, reused_chunks: 0,
