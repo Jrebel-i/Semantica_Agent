@@ -39,7 +39,7 @@ export const WORKBENCH_VIEWS: ReadonlyArray<ViewDefinition> = [
   {
     id: 'builds',
     label: '构建与同步',
-    description: '双轨知识构建、DTB 定时拉取与快照差异检查。',
+    description: '双轨知识构建发布与 DTB 拉取计划。',
     group: 'engineering',
     subViews: [
       { id: 'pipeline', label: '双轨构建' },

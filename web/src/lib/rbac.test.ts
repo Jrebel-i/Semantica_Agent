@@ -80,7 +80,7 @@ it('offers only reachable return routes and excludes archived DTB pulls for ever
         const warehouse = type === 'warehouse';
         const expected = (compact: boolean) => [
           ...ready && allowed('knowledge:assets') ? ['semantics', 'documents', ...warehouse ? ['warehouse'] : []] : [],
-          ...ready && allowed('builds:manage') ? ['pipeline', ...warehouse && status === 'active' ? ['dtb-pull'] : [], ...warehouse ? ['diff'] : []] : [],
+          ...ready && allowed('builds:manage') ? ['pipeline', ...warehouse && status === 'active' ? ['dtb-pull'] : []] : [],
           ...ready && allowed('retrieval:debug') ? ['retrieval'] : [],
           ...ready && allowed('distill:manage') ? [ 'all', ...compact ? [] : ['conversation'], ...warehouse ? ['coldstart'] : [],
             ...compact ? [] : ['correction','gaps', ...warehouse ? ['alignment'] : []]] : [],

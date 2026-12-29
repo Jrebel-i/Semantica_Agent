@@ -23,7 +23,7 @@ export function navigation(session: SessionData | null, project: ProjectItem | n
   const destinations = (view: WorkbenchViewId): Destination[] => {
     const def = getViewDefinition(view);
     const rows = def.subViews ?? [{ id: null, label: def.label }];
-    return rows.filter(row => row.id !== 'mapping' && canOpen(session, project, view, row.id))
+    return rows.filter(row => row.id !== 'mapping' && !(view === 'builds' && row.id === 'diff') && canOpen(session, project, view, row.id))
       .map(row => ({ view, subView: row.id, label: row.label,
         path: buildWorkbenchPath({ projectId: project?.project_id, view, subView: row.id }) }));
   };

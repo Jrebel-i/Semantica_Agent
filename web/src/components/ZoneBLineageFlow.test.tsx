@@ -43,7 +43,7 @@ describe('ZoneBLineageFlow', () => {
       table_fqn: 'hive.air_dws.' + table_name,
       catalog_name: 'hive', database_name: 'air_dws', table_name, table_layer, table_comment,
       query_policy: 'queryable', column_count: 1, partition_count: 0, unknown_seq_count: 0,
-      diff_count: 0, diagnostic_count: 0, b1_sha256: 'hash_' + hash,
+      diagnostic_count: 0, b1_sha256: 'hash_' + hash,
     }));
     const treePayload = {
       project_id: 'proj_dw',
@@ -73,7 +73,8 @@ describe('ZoneBLineageFlow', () => {
           column_comment: comment, column_business_comment: '',
         }],
         partition_columns: [], unknown_seq_columns: [], grain_candidates: [],
-        field_diffs: [], diagnostics: [], cross_table_candidates: [],
+        live_risk: table_name === 'sales_summary' ? '缺少证明' : null,
+        diagnostics: [], cross_table_candidates: [],
         b1_file_path: 'b_zone/hive/air_dws/' + table_name + '.ossie.yaml',
         b1_ossie_yaml: 'layer: zone_b_b1\n',
         b1_sha256, schema_core_hash: 'core_' + hash, schema_meta_hash: 'meta_' + hash,
@@ -320,6 +321,7 @@ describe('ZoneBLineageFlow', () => {
       expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('hive.air_dws.sales_summary');
     });
 
+    expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent('缺少证明');
     // Click column trace button in B1 table -> switches to lineage tab & queries column_name=total_amt
     await user.click(screen.getByTestId('btn-trace-col-total_amt'));
 
@@ -349,6 +351,7 @@ describe('ZoneBLineageFlow', () => {
       expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('hive.air_dws.raw_orders');
     });
 
+    expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent(/实时风险.*未知/);
     // Switching to knowledge_only project clears Zone B UI immediately
     rerender(<ZoneBWarehousePanel project={KNOWLEDGE_PROJECT} />);
     expect(screen.getByTestId('knowledge-only-restricted')).toBeInTheDocument();

@@ -381,7 +381,8 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           </Toolbar>
         </Panel>}
       </div>
-      {!currentUnverified && <AssetImpacts items={history.impacts} verified={history.impacts_verified} />}
+      {!currentUnverified && <AssetImpacts items={history.impacts} verified={history.impacts_verified}
+        rootCauseGroups={history.root_cause_groups} rootCauseCount={history.root_cause_count} />}
       {rollbackError && <Notice tone="danger">{rollbackError}</Notice>}
       {notice && <Notice>{notice}</Notice>}
       {problem && <RequestStateView state={problem} />}
@@ -409,7 +410,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           {warehouse && (
             <Link className="inline-block text-[var(--accent)] underline underline-offset-4"
               to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'diff' })
-                + '?job_id=' + encodeURIComponent(job.job_id)}>查看快照差异</Link>
+                + '?job_id=' + encodeURIComponent(job.job_id)}>查看历史快照追溯</Link>
           )}
           {job.status === 'failed' && (
             <Notice role="note" tone="danger" action={

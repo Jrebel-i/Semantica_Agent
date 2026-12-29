@@ -28,10 +28,24 @@ import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
 import { ActionBanner, RequestStateView, toErrorState, usePanelFeedback } from './RequestStateView';
 
+const thresholds = [
+  { key: 'max_table_drop_ratio', label: '表数跌落比例', fallback: 0.10 },
+  { key: 'max_column_drop_ratio', label: '总列数跌落比例', fallback: 0.15 },
+  { key: 'max_single_table_column_drop_ratio', label: '单表列数跌落比例', fallback: 0.50 },
+] as const;
+
+type RatioKey = typeof thresholds[number]['key'];
+
+function ratioDraft(config?: DtbPullConfigItem) {
+  return Object.fromEntries(thresholds.map(({ key, fallback }) => [key, String(config?.[key] ?? fallback)])) as Record<RatioKey, string>;
+}
+
 function matchesConfig(saved: DtbPullConfigItem, input: UpdateDtbPullConfigInput) {
   const scopes = (values: string[]) => JSON.stringify([...new Set(values)].sort());
   return !!saved.scope_hash && !saved.scope_approval_required && saved.enabled === input.enabled &&
     saved.cron_expr === input.cron_expr && saved.timezone === input.timezone &&
+    thresholds.every(({ key }) => saved[key] === input[key]) &&
+    saved.auto_deliver_and_publish === input.auto_deliver_and_publish &&
     saved.max_deletions === input.max_deletions && saved.include_lineage === input.include_lineage &&
     saved.sync_dim_index === input.sync_dim_index && (saved.dim_index_source ?? null) === input.dim_index_source &&
     scopes(saved.catalog_whitelist ?? []) === scopes(input.catalog_whitelist);
@@ -72,6 +86,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [timezone, setTimezone] = useState('UTC');
   const [whitelistText, setWhitelistText] = useState('hive');
   const [maxDeletions, setMaxDeletions] = useState('0');
+  const [ratios, setRatios] = useState(() => ratioDraft());
+  const [autoDeliver, setAutoDeliver] = useState(true);
   const [needsApproval, setNeedsApproval] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [includeLineage, setIncludeLineage] = useState(true);
@@ -89,6 +105,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const dirty = editingConfig && !!config && (
     enabled !== config.enabled || cronExpr !== config.cron_expr || timezone !== config.timezone ||
     whitelistText !== config.catalog_whitelist?.join(', ') || maxDeletions !== String(config.max_deletions ?? 0) ||
+    thresholds.some(({ key, fallback }) => ratios[key] === '' || Number(ratios[key]) !== (config[key] ?? fallback)) ||
+    autoDeliver !== (config.auto_deliver_and_publish ?? true) ||
     includeLineage !== config.include_lineage || syncDimIndex !== config.sync_dim_index ||
     dimIndexSource !== (config.dim_index_source ?? '') || confirmed
   );
@@ -111,6 +129,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
   const syncFormFromOverview = useCallback((next: DtbPullOverviewData) => {
     setEnabled(next.config.enabled);
+    setRatios(ratioDraft(next.config));
+    setAutoDeliver(next.config.auto_deliver_and_publish ?? true);
     setMaxDeletions(String(next.config.max_deletions ?? 0));
     setNeedsApproval(next.config.scope_approval_required ?? false);
     setConfirmed(false);
@@ -201,6 +221,10 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       timezone: timezone.trim(),
       catalog_whitelist: whitelist,
       max_deletions: Number(maxDeletions),
+      max_table_drop_ratio: Number(ratios.max_table_drop_ratio),
+      max_column_drop_ratio: Number(ratios.max_column_drop_ratio),
+      max_single_table_column_drop_ratio: Number(ratios.max_single_table_column_drop_ratio),
+      auto_deliver_and_publish: autoDeliver,
       confirm_scope_change: needsApproval && confirmed,
       include_lineage: includeLineage,
       sync_dim_index: syncDimIndex,
@@ -216,7 +240,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
     if (denied(res)) return;
     if (!res.ok && res.httpStatus >= 400 && res.httpStatus < 500 && res.httpStatus !== 408) {
-      setBanner({ kind: 'error', text: `配置未保存，请核对范围、Cron、时区和维值来源。(${res.code})` });
+      setBanner({ kind: 'error', text: `配置未保存，请核对范围、熔断阈值、Cron、时区和维值来源。(${res.code})` });
       return;
     }
     if (!res.ok || res.data?.project_id !== project.project_id || !matchesConfig(res.data, input)) {
@@ -305,10 +329,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     }
     const updated = res.data;
     if (reconcileAction === 'confirm_import') {
-      setOverview((current) => current && ({
-        ...current,
-        items: current.items?.map((item) => item.batch_id === updated.batch_id ? updated : item),
-      }));
+      await loadOverview();
       return;
     }
     setBanner({
@@ -363,6 +384,11 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       } />
       <Panel className="space-y-4">
       <dl className="grid gap-4 md:grid-cols-3 [&_dt]:mb-1 [&_dt]:text-[13px] [&_dt]:text-[var(--muted)]">
+        <div><dt>当前在线 B_latest</dt><dd aria-label="当前在线 B_latest" className="font-mono text-sm">
+          {loadError ? '待核对' : config?.current_batch_id === null ? '尚未交付' : config?.current_batch_id ?? '未知'}
+        </dd></div>
+        <div><dt>授权代次</dt><dd aria-label="授权代次">{config?.scope_epoch ?? '未知'}</dd></div>
+        <div><dt>自动交付并发布</dt><dd>{config?.auto_deliver_and_publish === true ? '开启' : config?.auto_deliver_and_publish === false ? '手动模式' : '未知'}</dd></div>
         <div>
           <dt>拉取计划 · Cron / 时区</dt>
           <dd className="font-medium">{config?.cron_expr || '未知'} · {config?.timezone || '未知'}</dd>
@@ -511,6 +537,20 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               </SelectField>
             )}
 
+            <fieldset className="space-y-2">
+              <legend className="text-[13px] font-semibold">熔断阈值（0–1，按小数填写）</legend>
+              <div className="grid gap-3 sm:grid-cols-3">
+                {thresholds.map(({ key, label }) => (
+                  <TextField key={key} id={`dtb-${key}`} label={label} type="number" min={0} max={1} step="any" required
+                    value={ratios[key]} onValue={value => setRatios(current => ({ ...current, [key]: value }))} />
+                ))}
+              </div>
+              <label className="inline-flex items-center gap-2 text-[13px]">
+                <input type="checkbox" checked={autoDeliver} onChange={event => setAutoDeliver(event.target.checked)} />
+                自动交付并发布
+              </label>
+              <p className="text-xs text-[var(--sub)]">仅在同一授权范围内核对。触发熔断后保留原批次，请核实来源和范围后再放行。</p>
+            </fieldset>
             <TextField id="dtb-deletions" label="删除候选表数上限" type="number" min={0} required
               value={maxDeletions} onValue={setMaxDeletions} className="max-w-40" />
             {needsApproval && (
@@ -552,7 +592,10 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               const meta = STATUS_META[batch.status];
               const checks = batch.integrity_checks;
               const truncated = batch.failure_category === 'truncated_or_count_mismatch';
-              const canImport = batch.batch_id !== superseded && !truncated && batch.failure_category !== 'deletion_limit_exceeded' &&
+              const fuseTripped = batch.failure_category === 'circuit_breaker' || batch.error_code === 'CIRCUIT_BREAKER_TRIGGERED';
+              const current = batch.batch_id === config?.current_batch_id && batch.scope_hash === config?.scope_hash;
+              const recoveryEligible = config?.auto_deliver_and_publish !== true || batch.manual_recovery_allowed === true;
+              const canImport = !current && !fuseTripped && recoveryEligible && batch.batch_id !== superseded && !truncated && batch.failure_category !== 'deletion_limit_exceeded' &&
                 batch.status === 'succeeded' &&
                 batch.snapshot_status === 'staged_readonly' &&
                 !!batch.manifest_sha256 &&
@@ -585,7 +628,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                       {canImport && (
                         <Button variant="primary" disabled={busy || archived} loading={pendingBatchId === batch.batch_id}
                           onClick={() => void handleBatchAction(batch, 'confirm_import')}>
-                          {pendingBatchId === batch.batch_id ? '核验中…' : '核验交付并提交候选构建'}
+                          {pendingBatchId === batch.batch_id ? '核验中…' : '人工核对并放行导入'}
                         </Button>
                       )}
                       {isResumable && (
@@ -624,8 +667,14 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
                   <div className="space-y-2">
                     <Toolbar>
-                    {batch.snapshot_status === 'staged_readonly' && <StatusBadge tone="amber">{canImport ? '只读暂存，待核验交付' : '只读暂存，当前不可交付'}</StatusBadge>}
-                    {batch.snapshot_status === 'imported' && <StatusBadge tone="green">只读快照已交付</StatusBadge>}
+                    {batch.snapshot_status === 'staged_readonly' && <StatusBadge tone={fuseTripped ? 'danger' : 'amber'}>
+                      {fuseTripped ? '已触发熔断，暂停交付' : canImport ? '只读暂存，待核验交付'
+                        : config?.auto_deliver_and_publish === true && !batch.error_code && !batch.failure_category
+                          ? '只读暂存，等待自动交付' : '只读暂存，当前不可交付'}
+                    </StatusBadge>}
+                    {batch.snapshot_status === 'imported' && <StatusBadge tone="green">
+                      {current ? '已交付（B_latest）' : '只读快照已交付'}
+                    </StatusBadge>}
                     {batch.snapshot_status === 'rejected' && <StatusBadge tone="danger">快照已拒绝</StatusBadge>}
                     {batch.build_status === 'queued' ? (
                       <>
@@ -638,6 +687,9 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                       <p className="font-mono text-[12px] text-[var(--muted)]">清单 SHA-256 · {batch.manifest_sha256}</p>
                     )}
                     {truncated && <Notice tone="danger">来源截断或总数不一致，禁止推断删表和交付。请核对分页与预期总数后重新拉取。</Notice>}
+                    {fuseTripped && (
+                      <Notice tone="warning">触发跌落比例熔断，已保留旧 B_latest，禁止手动放行。请核实上游来源、授权范围或阈值后重新拉取。</Notice>
+                    )}
                     {batch.failure_category === 'deletion_limit_exceeded' && (
                       <Notice tone="warning">删除候选表数超过上限，已暂停交付。请核对范围和清单。</Notice>
                     )}

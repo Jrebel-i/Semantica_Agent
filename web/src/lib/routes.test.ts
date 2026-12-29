@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { catalogWarehouse } from '../test/projectFixtures';
+import { canOpen, navigation } from './workbenchNavigation';
 import {
   buildWorkbenchPath,
   chatShareId,
@@ -95,6 +97,22 @@ describe('buildWorkbenchPath', () => {
   ])('builds path $expected', ({ input, expected }) => {
     expect(buildWorkbenchPath(input)).toBe(expected);
   });
+});
+
+it('keeps historical comparisons reachable only by deep link', () => {
+  const project = catalogWarehouse();
+  const session = {
+    session_id: 'test', expires_at_utc: '2026-12-01T00:00:00Z',
+    user: { status: 'active', permissions: [], auth_method: 'password', user_id: 'u', username: 'reader',
+      display_name: '测试', role_id: 'r', role_name: 'reader' },
+    authorized_projects: [{ project_id: project.project_id, effective_permissions: ['builds:manage'] }],
+  };
+  const nav = navigation(session, project);
+  for (const list of [nav.all, nav.sidebarGroups.flatMap(group => group.items)]) {
+    expect(list.filter(item => item.view === 'builds').map(item => item.subView)).toEqual(['pipeline', 'dtb-pull']);
+  }
+  expect(canOpen(session, project, 'builds', 'diff')).toBe(true);
+  expect(sanitizeWorkbenchSearch('?job_id=job_history')).toBe('?job_id=job_history');
 });
 
 describe('sanitizeWorkbenchSearch', () => {
