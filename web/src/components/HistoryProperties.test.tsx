@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { jsonResponse } from '../test/httpFixtures';
-import { AssetImpacts } from './AssetImpacts';
 import { PublishedRevision } from './EvidenceRelease';
 import { MigrationReview } from './MigrationReview';
 import { PublishedModels } from './NativeModels';
@@ -56,32 +55,6 @@ it('shows approval evidence for the exact proposal and revision only', async () 
     const result = await screen.findByText(/metric:/);
     expect(result).toHaveTextContent(row.entity_ref);
     expect(screen.getAllByText(/metric:/)).toHaveLength(1);
-    view.unmount();
-  }
-});
-
-// #126. Manifest verification overrides even a fully recovered result.
-it('counts only outstanding causes and hides unverifiable impacts', () => {
-  const reasons = ['physical', 'missing_exception', 'business_conflict'];
-  for (let mask = 0; mask < 2 ** reasons.length; mask++) {
-    const causes = reasons.map((reason, i) => ({
-      id: reason, reason, cause_code: reason, trigger_evidence: '提案 ' + i,
-      ref: 'metric:air__profit', definition_sha256: 'a'.repeat(64),
-      recovery_basis: mask & (1 << i) ? '已核验 ' + i : null,
-    }));
-    const open = causes.filter(c => c.recovery_basis === null).length;
-    const items = [{ ref: 'metric:air__rate', status: open ? 'quarantine' as const : 'recovered' as const, causes }];
-    const view = render(<AssetImpacts items={items} verified />);
-    const summary = screen.getByRole('button');
-    expect(summary).toHaveTextContent(open + ' 项未解除');
-    fireEvent.click(summary);
-    for (const cause of causes) {
-      expect(screen.getByText((cause.recovery_basis ? '已解除' : '未解除') + ' · ' + cause.reason)).toBeVisible();
-    }
-    view.rerender(<AssetImpacts items={items} verified={false} />);
-    expect(screen.getByRole('alert')).toHaveTextContent('影响状态未知');
-    expect(screen.queryByRole('button')).toBeNull();
-    expect(screen.queryByText(/metric:air/)).toBeNull();
     view.unmount();
   }
 });

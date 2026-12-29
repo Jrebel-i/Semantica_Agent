@@ -22,12 +22,6 @@ export function registerPromotion(projectId: string, body: PromotionRequest, sig
   });
 }
 
-// The jobs endpoint defaults to legacy, merged physical causes.
-export function listWarehouseBuilds(projectId: string, page: number, signal: AbortSignal, options?: Options) {
-  const path = `/api/v1/builds/${encodeURIComponent(projectId)}/jobs?page=${page}&page_size=20&cause_version=2`;
-  return apiRequest<Schema['BuildPage']>(path, { signal, cache: 'no-store', ...options });
-}
-
 export function startColdstartBuild(projectId: string, signal: AbortSignal, options?: Options) {
   return apiRequest<Schema['BuildItem']>(`/api/v1/builds/${encodeURIComponent(projectId)}/coldstart`, {
     method: 'POST', signal, cache: 'no-store', ...options,

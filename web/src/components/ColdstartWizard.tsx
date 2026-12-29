@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
 import { RequestGenerationGuard, reportUnauthorized, type ApiRequestOptions } from '../lib/apiClient';
-import { listBuilds, type BuildDiff, type BuildPage } from '../lib/buildsApi';
+import { listBuilds, type BuildPage } from '../lib/buildsApi';
 import { confirmGrains, fetchZoneBCatalogTree, listTemplates, loadGrains, loadTable, startColdstart } from '../lib/coldstartApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { isValidGrainResult, type GrainAction, type GrainDeclarationItem, type ZoneBCatalogTableEntry } from '../lib/warehouseApi';
@@ -79,23 +79,9 @@ function validJob(job: Schema['BuildItem']) {
     (job.online_recall == null || typeof job.online_recall === 'boolean') &&
     [job.a_version, job.b_version, job.c_commit, job.release_id, job.failure].every(nullableText);
 }
-function validDiff(diff: BuildDiff) {
-  return !!diff && [diff.job_id, diff.base_release_id, diff.c_commit, diff.a_snapshot, diff.rules_version,
-    diff.policy_version, diff.generated_at, diff.gate].every(text) &&
-    [diff.base_snapshot_id, diff.target_snapshot_id, diff.scope_hash].every(nullableText) &&
-    dictionary(diff.counts) && Object.values(diff.counts).every(count) && dictionary(diff.disabled) && Object.values(diff.disabled).every(strings) &&
-    strings(diff.affected) && strings(diff.documents) && typeof diff.impact_known === 'boolean' && typeof diff.stale === 'boolean';
-}
-function validImpact(impact: Schema['AssetImpact']) {
-  return !!impact && text(impact.ref) && ['hidden', 'quarantine', 'recovered'].includes(impact.status) &&
-    Array.isArray(impact.causes) && impact.causes.every(reason => reason && nullableText(reason.recovery_basis) &&
-      [reason.id, reason.ref, reason.definition_sha256, reason.cause_code, reason.trigger_evidence, reason.reason].every(text));
-}
 function buildSummary(page: BuildPage) {
-  if ((page.impacts_verified !== undefined && typeof page.impacts_verified !== 'boolean') ||
-      (page.impacts !== undefined && (!Array.isArray(page.impacts) || !page.impacts.every(validImpact))) ||
-      !validPage(page) || page.page !== 1 || !page.items.every(validJob) ||
-      (page.current !== null && !validJob(page.current)) || (page.report !== null && !validDiff(page.report)) ||
+  if (!validPage(page) || page.page !== 1 || !page.items.every(validJob) ||
+      (page.current !== null && !validJob(page.current)) ||
       !nullableText(page.active_job_id) || page.active_job_id === '') return null;
   return { active_job_id: page.active_job_id, current: page.current && { release_id: page.current.release_id } };
 }

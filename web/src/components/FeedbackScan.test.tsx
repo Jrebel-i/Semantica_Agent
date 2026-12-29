@@ -19,7 +19,7 @@ function reply(data:unknown,status=200){
 }
 function wizardReply(path:string){
   if(path.includes('/catalog-tree')) return reply({project_id:path.split('/')[4],personal_key_required:false,total_tables:0,queryable_count:0,lineage_only_count:0,catalogs:[]});
-  if(path.includes('/jobs?')) return reply({...empty,impacts_verified:true,active_job_id:null,current:null,report:null});
+  if(path.includes('/jobs?')) return reply({...empty,active_job_id:null,current:null});
   if(path.includes('/templates?')) return reply({...empty,page_size:10});
 }
 function openScan(){

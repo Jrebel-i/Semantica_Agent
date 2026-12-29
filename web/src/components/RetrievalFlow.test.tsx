@@ -103,7 +103,7 @@ it('opens the selected chapter in the pinned release and keeps the other chapter
   expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({release_id:'1234567890abcdef1234567890abcdef',evidence_ref:hits[1].ref});
 });
 
-it('explains quarantined metrics and opens supplemental evidence using the original search and release', async () => {
+it('flags binding issues for live schema checks and opens supplemental evidence using the original search and release', async () => {
   const valid = { ...metric, ref: 'metric:total', title: '总销售额', sql_eligible: true, reasons: [] };
   const fetch = vi.fn()
     .mockResolvedValueOnce(results([metric, valid, doc], ['重排超时，已保留初排']))
@@ -118,7 +118,7 @@ it('explains quarantined metrics and opens supplemental evidence using the origi
   expect(within(first).getByText('语义图谱')).toBeVisible();
   expect(within(first).getByText('销售额 → 净销售额')).toBeVisible();
   expect(within(first).getByText(/得分 0[.]01639 ·/)).toBeVisible();
-  expect(within(first).getByText(/已审业务定义.*待核验/)).toBeVisible();
+  expect(within(first).getByText(/已审业务定义.*待核验.*问数时按最新表结构校验/)).toBeVisible();
   expect(within(first).getByText(/绑定字段已移除/)).toBeVisible();
   expect(within(second).getByText('总销售额')).toBeVisible();
   expect(within(second).getByText(/有效绑定/)).toBeVisible();
