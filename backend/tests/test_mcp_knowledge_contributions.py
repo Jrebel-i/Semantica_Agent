@@ -140,7 +140,7 @@ def test_m04_reject_old_round_and_unverified_targets(published, monkeypatch):
 
     def quarantined(*args, **kwargs):
         release = read(*args, **kwargs)
-        release.manifest["quarantine"][TARGET] = ["blocked"]
+        release.manifest["quarantine"][TARGET] = ["已废弃：定义替换"]
         return release
 
     with monkeypatch.context() as patch:
@@ -167,9 +167,7 @@ def test_m04_all_twenty_hits_are_eligible():
     ]
 
 
-def test_r2_b2_runtime_invalidation_after_preflight_blocks_under_lock(published, monkeypatch):
-    from semantica_agent.modules.builds.impacts import cause
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+def test_cli_revocation_after_preflight_blocks_under_lock(published, monkeypatch):
     from semantica_agent.modules.distillation.evolution_models import (
         CliEvolutionClue,
         EvolutionRevisionSource,
@@ -183,37 +181,7 @@ def test_r2_b2_runtime_invalidation_after_preflight_blocks_under_lock(published,
     read = feedback_context.read_for_search
     injected = []
 
-    def revoke_after_preflight(*args, **kwargs):
-        release = read(*args, **kwargs)
-        # Simulate runtime invalidation landing AFTER preflight succeeds, before Project lock.
-        if not injected:
-            injected.append(True)
-            item = cause(release.manifest, TARGET, "deprecated", "concurrent-disable")
-            with Session(client.app.state.engine) as db, db.begin():
-                job_id = db.scalar(
-                    select(Build.job_id).filter_by(project_id=PID, release_id=release.release_id)
-                )
-                db.add(
-                    RuntimeDisable(
-                        project_id=PID,
-                        ref=TARGET,
-                        source_job_id=job_id,
-                        reasons=json.dumps([item], ensure_ascii=False),
-                    )
-                )
-        return release
-
-    with monkeypatch.context() as patch:
-        patch.setattr(feedback_context, "read_for_search", revoke_after_preflight)
-        denied(client, h, CORR, "FEEDBACK_TARGET_NOT_VERIFIED", **CORRECTION)
-    assert snapshot(client, h) == before
-    with Session(client.app.state.engine) as db, db.begin():
-        assert not db.scalars(select(Mention)).all()
-        assert not db.scalars(select(BackgroundJob).filter_by(kind="feedback.draft")).all()
-        db.delete(db.get(RuntimeDisable, (PID, TARGET)))
-
-    # Second vector: CLI consent clue revoked AFTER preflight succeeds, before Project lock.
-    injected.clear()
+    # CLI consent changes after preflight succeeds, before the project lock.
     with Session(client.app.state.engine) as db, db.begin():
         rev = db.scalar(select(DistillationRevision).filter_by(project_id=PID))
         ctx = db.get(McpSession, hashlib.sha256(h["Mcp-Session-Id"].encode()).hexdigest())
@@ -270,15 +238,12 @@ def test_r2_b2_runtime_invalidation_after_preflight_blocks_under_lock(published,
         assert not db.scalars(select(BackgroundJob).filter_by(kind="feedback.draft")).all()
 
 
-def test_r3_b1_join_proof_expiry_and_pointer_switch_preserve_plan(warehouse, monkeypatch):
-    import secrets
+def test_expired_legacy_join_proof_does_not_block_correction(warehouse, monkeypatch):
     from datetime import timedelta
 
     from test_cli_clarifications import resolve
-    from test_cli_execution import confirm
     from test_mcp_metadata import URL as dw
-    from test_native_scoped_metrics import GMV, OTHER, PAIR_SQL, TOTAL, approved_pair
-    from test_query_sample import KEY
+    from test_native_scoped_metrics import GMV, OTHER, TOTAL, approved_pair
 
     from semantica_agent.modules.iam.usecases import _utc_now
     from semantica_agent.modules.projects.models import Project
@@ -295,27 +260,26 @@ def test_r3_b1_join_proof_expiry_and_pointer_switch_preserve_plan(warehouse, mon
         )
         batch = latest_success(db, "proj_dw", summary=True)
         batch_id, manifest_sha = batch.batch_id, batch.manifest_sha256
-    assert client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))).is_success
-    token, _ = account(client, project="proj_dw", scope="knowledge_and_query", contributions=True)
+    token, _ = account(client, project="proj_dw", contributions=True)
     h = initialize(client, token, dw)
     ok(client, h, "search_knowledge", dw, query="GMV", zones=["B", "C"], top_k=20)
     options = [dict(key=r, title=r, description=r, evidence_ref=r) for r in (GMV, OTHER, TOTAL)]
     card = ok(client, h, "request_clarification", dw, question="选择成交金额", options=options)
     assert resolve(client, "proj_dw", card, TOTAL).is_success
-    assert ok(client, h, "validate_sql", dw, sql=PAIR_SQL, dialect="Presto")["valid"]
-    plan = confirm(client)
-    before = snapshot(client, h)
 
-    join_ref = "join:air__orders_to_flight"
+    (table,) = ok(client, h, "describe_tables", dw, table_fqns=["hive.air_dw.eligible_orders"])[
+        "tables"
+    ]
+    (join,) = table["recommended_join_keys"]
+    assert join["to"] == "hive.air_dw.other_orders"
+    assert join["keys"] == [["order_no", "order_no"]]
+    join_ref = join["ref"]
     report_digest = "a" * 64
-    root = client.app.state.engine.get_execution_options()["zone_a_root"]
-    pointer = root / "join_quality" / "proj_dw" / "air__orders_to_flight.active"
-    pointer.parent.mkdir(parents=True, exist_ok=True)
     now = _utc_now()
     proof = dict(
         report_sha256=report_digest,
         verified_at=(now - timedelta(hours=1)).isoformat(),
-        expires_at=(now + timedelta(minutes=5)).isoformat(),
+        expires_at=(now - timedelta(minutes=5)).isoformat(),
         scope=dict(
             project_id="proj_dw",
             batch_id=batch_id,
@@ -325,59 +289,16 @@ def test_r3_b1_join_proof_expiry_and_pointer_switch_preserve_plan(warehouse, mon
     )
     read = feedback_context.read_for_search
 
-    def inject_join(patch, *, switch_pointer=False, advance_clock=False):
-        def wrapped(*args, **kwargs):
-            release = read(*args, **kwargs)
-            release.manifest["b_version"] = batch_id
-            release.manifest["manifest_sha256"] = manifest_sha
-            release.manifest["join_proofs"] = {join_ref: dict(proof)}
-            release.manifest["evidence"] = dict(
-                release.manifest["evidence"],
-                **{
-                    TOTAL: dict(
-                        release.manifest["evidence"][TOTAL],
-                        sources=[*release.manifest["evidence"][TOTAL]["sources"], join_ref],
-                    )
-                },
-            )
-            if switch_pointer:
-                pointer.write_text("b" * 64, encoding="utf8")
-            if advance_clock:
-                patch.setattr(feedback_context, "_utc_now", lambda: now + timedelta(minutes=10))
-            return release
+    def inject_join(*args, **kwargs):
+        release = read(*args, **kwargs)
+        release.manifest["join_proofs"] = {join_ref: proof}
+        release.manifest["evidence"][TOTAL]["sources"].append(join_ref)
+        return release
 
-        return wrapped
-
-    # Vector 1: join quality report expires between preflight and Project lock.
-    pointer.write_text(report_digest, encoding="utf8")
-    with monkeypatch.context() as patch:
-        patch.setattr(feedback_context, "read_for_search", inject_join(patch, advance_clock=True))
-        denied(
-            client,
-            h,
-            CORR,
-            "FEEDBACK_TARGET_NOT_VERIFIED",
-            dw,
-            **dict(CORRECTION, target_entity_ref=TOTAL),
-        )
-    # Vector 2: external quality publisher switches .active pointer between preflight and lock.
-    pointer.write_text(report_digest, encoding="utf8")
-    with monkeypatch.context() as patch:
-        patch.setattr(feedback_context, "read_for_search", inject_join(patch, switch_pointer=True))
-        denied(
-            client,
-            h,
-            CORR,
-            "FEEDBACK_TARGET_NOT_VERIFIED",
-            dw,
-            **dict(CORRECTION, target_entity_ref=TOTAL),
-        )
-    assert snapshot(client, h) == before
-    plans = client.get("/api/v1/chat/plans?project_id=proj_dw").json()["data"]["items"]
-    assert plans[0]["plan_id"] == plan["plan_id"] and plans[0]["confirmed"] is True
-    with factory() as db:
-        assert not db.scalars(select(Mention)).all()
-        assert not db.scalars(select(BackgroundJob).filter_by(kind="feedback.draft")).all()
+    monkeypatch.setattr(feedback_context, "read_for_search", inject_join)
+    receipt = ok(client, h, CORR, dw, **dict(CORRECTION, target_entity_ref=TOTAL))
+    assert receipt["source_kind"] == "mcp_correction"
+    assert receipt["requires_manual_review"] is True
 
 
 def test_b2_b3_appended_and_long_target_refs_succeed(published, monkeypatch):
@@ -686,7 +607,7 @@ def check_plan_lifecycle(warehouse):
     from test_cli_execution import confirm
     from test_mcp_metadata import URL as dw
     from test_mcp_validation_parity import web_grant
-    from test_native_scoped_metrics import GMV, OTHER, PAIR_SQL, TOTAL, approved_pair
+    from test_native_scoped_metrics import GMV, OTHER, SELECT, TOTAL, approved_pair
     from test_query_sample import KEY
 
     from semantica_agent.modules.projects.models import Project
@@ -712,9 +633,10 @@ def check_plan_lifecycle(warehouse):
     ok(client, h, "search_knowledge", dw, query="GMV", zones=["B", "C"], top_k=20)
     options = [dict(key=r, title=r, description=r, evidence_ref=r) for r in (GMV, OTHER, TOTAL)]
     card = ok(client, h, "request_clarification", dw, question="选择成交金额", options=options)
-    correction = dict(CORRECTION, target_entity_ref=TOTAL)
+    # Exercise the plan fence independently of cross-dataset JOIN validation.
+    correction = dict(CORRECTION, target_entity_ref=GMV)
     denied(client, h, CORR, "CLARIFICATION_REQUIRED", dw, **correction)
-    assert resolve(client, "proj_dw", card, TOTAL).is_success
+    assert resolve(client, "proj_dw", card, GMV).is_success
     denied(
         client,
         h,
@@ -723,8 +645,9 @@ def check_plan_lifecycle(warehouse):
         dw,
         **dict(correction, target_entity_ref=OTHER),
     )
-    sql = dict(sql=PAIR_SQL, dialect="Presto")
-    assert ok(client, h, "validate_sql", dw, **sql)["valid"]
+    sql = dict(sql=SELECT, dialect="Presto")
+    validation = ok(client, h, "validate_sql", dw, **sql)
+    assert validation["valid"], validation
     confirm(client)
     row = ok(client, h, CORR, dw, **correction)
     assert row["query_plan_invalidated"]

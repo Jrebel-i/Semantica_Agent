@@ -9,45 +9,94 @@ from semantica_agent.modules.builds.dimensions import binding_literal
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.warehouse.published_lineage import trace
 
-from .evidence import bind, unavailable
+from .evidence import bind, effective_grain, unavailable, visible_nodes
 
 TOOLS = frozenset({"describe_tables", "lookup_dim_values", "trace_lineage"})
+
+
+def _join_hint(node, nodes, tables, requested, defaults):
+    """Resolve structurally valid default joins against visible queryable table cards."""
+    data = node["payload"]
+    if (
+        data.get("is_default_join") is not True
+        or data.get("cardinality") not in ("OneToOne", "ManyToOne")
+        or not data.get("join_keys")
+    ):
+        return None
+    sides = ("from", "to")
+    datasets = [data[side] for side in sides]
+    if datasets[0] == datasets[1] or defaults[(datasets[0], datasets[1])] != 1:
+        return None
+    names = []
+    for dataset in datasets:
+        target = nodes.get("dataset:" + dataset)
+        if not target or target["payload"]["table_ref"] not in tables:
+            return None
+        names.append(target["payload"]["table_ref"])
+    if names[0] == names[1] or names[0] not in requested:
+        return None
+    pairs = list(data["join_keys"])
+    alignment = data.get("partition_alignment")
+    if alignment:
+        pairs.append(alignment)
+    keys = []
+    side_cols = ([], [])
+    for pair in pairs:
+        columns = []
+        for idx, (side, dataset, name) in enumerate(zip(sides, datasets, names, strict=True)):
+            field = nodes.get(f"field:{dataset}.{pair[side]}")
+            column = field and field["payload"].get("column")
+            if not column or not any(c["name"] == column for c in tables[name]["columns"]):
+                return None
+            columns.append(column)
+            side_cols[idx].append(column)
+        keys.append(columns)
+    for idx, name in enumerate(names):
+        if len(set(side_cols[idx])) != len(side_cols[idx]):
+            return None
+        expected_part = [side_cols[idx][-1]] if alignment else []
+        if expected_part != list(tables[name].get("partition_columns") or ()):
+            return None
+    return names[0], dict(
+        ref=node["id"],
+        to=names[1],
+        partition_alignment=keys.pop() if alignment else None,
+        keys=keys,
+        cardinality=data["cardinality"],
+    )
 
 
 def _describe(view, tables, names):
     requested = set(names)
     if not requested <= tables.keys():
         raise unavailable()
+    nodes = visible_nodes(view)
+    defaults = defaultdict(int)
+    for node in nodes.values():
+        if node["kind"] == "join" and node["payload"].get("is_default_join") is True:
+            defaults[(node["payload"]["from"], node["payload"]["to"])] += 1
     bindings = defaultdict(set)
-    for node in view["graph"]:
-        if node["kind"] not in ("field", "binding") or not node["sql_eligible"]:
+    joins = defaultdict(list)
+    for node in nodes.values():
+        if node["kind"] == "join":
+            if hint := _join_hint(node, nodes, tables, requested, defaults):
+                start, recommendation = hint
+                joins[start].append(recommendation)
+            continue
+        if node["kind"] not in ("field", "binding"):
             continue
         evidence = view["evidence"][node["id"]]
         if evidence["table_ref"] not in requested:
             continue
         key = (evidence["table_ref"], evidence["column"])
         bindings[key].add(node["id"])
-        if node["kind"] == "binding":
+        if node["kind"] == "binding" and node["payload"]["concept_ref"] in nodes:
             bindings[key].add(node["payload"]["concept_ref"])
-    joins = defaultdict(list)
-    for ref, proof in view.get("join_proofs", {}).items():
-        scope = proof["scope"]
-        start, end = scope["tables"]
-        if start in requested and end in tables:
-            joins[start].append(
-                dict(
-                    ref=ref,
-                    to=end,
-                    keys=scope["keys"],
-                    partition_alignment=scope["alignment"],
-                    cardinality=scope["cardinality"],
-                )
-            )
     rows = []
     for name in names:
         table = tables[name]
-        raw = table["grain_candidates"]
-        proof = view.get("grain_proofs", {}).get(name)
+        raw = table.get("grain_candidates") or []
+        grain = effective_grain(view, nodes["table:" + name])
         columns = []
         for c in table["columns"]:
             column = {key: c[key] for key in ("name", "data_type", "comment")}
@@ -60,8 +109,8 @@ def _describe(view, tables, names):
                 table_fqn=name,
                 comment=table["table_comment"],
                 raw_grain_candidates=raw,
-                grain=raw or (proof["columns"] if proof else []),
-                grain_source="verified_b1" if raw else ("verified_declaration" if proof else None),
+                grain=grain,
+                grain_source=("verified_b1" if raw else "verified_declaration") if grain else None,
                 partition_columns=[
                     dict(name=c, required=True, format=None) for c in table["partition_columns"]
                 ],
@@ -73,7 +122,7 @@ def _describe(view, tables, names):
 
 
 def _concepts(view):
-    return {n["id"]: n["payload"] for n in view["graph"] if n["kind"] == "concept"}
+    return {ref: n["payload"] for ref, n in visible_nodes(view).items() if n["kind"] == "concept"}
 
 
 def _concept_matches(view, keyword):
@@ -118,17 +167,24 @@ def _physical_matches(view, tables, keyword, args):
                         )
                     )
     concepts = None
-    for node in view["graph"]:
-        if node["kind"] != "binding" or not node["sql_eligible"]:
+    for node in visible_nodes(view).values():
+        if node["kind"] != "binding":
             continue
         data = node["payload"]
         mapping = view["evidence"][node["id"]]
         fqn, field = mapping["table_ref"], mapping["column"]
-        if fqn not in tables or column and field != column:
+        if (
+            fqn not in tables
+            or not field
+            or not any(c["name"] == field for c in tables[fqn]["columns"])
+            or (column and field != column)
+        ):
             continue
         if concepts is None:
             concepts = _concepts(view)
-        concept = concepts[data["concept_ref"]]
+        concept = concepts.get(data["concept_ref"])
+        if not concept:
+            continue
         name = concept["display_name"]
         value = binding_literal(node)
         aliases = concept.get("ai_context", {}).get("synonyms", [])
@@ -210,7 +266,7 @@ def query(state, context, project_type, name, args):
         return _lookup(view, {}, args, True)
     tables = {
         n["payload"]["table_fqn"]: n["payload"]
-        for n in view["graph"]
+        for n in visible_nodes(view).values()
         if n["kind"] == "table" and n["zone"] == "B" and n["payload"]["query_policy"] == "queryable"
     }
     if name == "lookup_dim_values":

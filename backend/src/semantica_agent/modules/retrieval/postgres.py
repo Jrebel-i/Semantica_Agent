@@ -162,6 +162,7 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
         )
         if "lexical" in channels
         else "",
+        # The projected quarantine includes live revocations as well as retained exclusions.
         blocked=[*manifest["quarantine"], *release.withdrawn_sections],
         lexical="lexical" in channels,
         exact="exact" in channels,
@@ -198,6 +199,7 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
             {**params, "digest": release.manifest_digest},
         ):
             raise ValueError("Unverified release")
+        # Only legacy publications with proof rows need this additional integrity check.
         if manifest.get("join_proofs"):
             verify_proofs(
                 session,

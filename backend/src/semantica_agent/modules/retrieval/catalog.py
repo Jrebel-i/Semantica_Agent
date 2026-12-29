@@ -21,24 +21,24 @@ class Unit:
     links: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     eligible: bool = False
-    reasons: tuple[str, ...] = ()
     anchor: str | None = None
     start_line: int | None = None
     end_line: int | None = None
 
 
 def _assets(view, zones, table_refs):
-    nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C"}
+    blocked = view.get("quarantine", {})
+    nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C" and n["id"] not in blocked}
     for node in view["graph"]:
         ref = node["id"]
         zone = node["zone"]
-        if zone not in zones or zone == "A":
+        if zone not in zones or zone == "A" or ref in blocked:
             continue
         if zone == "B" and table_refs is not None and ref not in table_refs:
             continue
         data = node["payload"]
         title = data.get("display_name") or node.get("name") or ref
-        source = node.get("file_path", ref)
+        source = node.get("file_path") or ref
         if node["kind"] == "knowledge":
             for section, body in sections(view, node):
                 anchor = section["section_anchor"]
@@ -73,25 +73,6 @@ def _assets(view, zones, table_refs):
             tuple(aliases),
             bool(node.get("sql_eligible")),
         )
-    if "C" in zones:
-        for ref, reasons in view["quarantine"].items():
-            item = view["evidence"].get(ref)
-            if not item:
-                continue
-            data = item["payload"]
-            # Retain business meaning, never recover physical expressions from a disabled asset.
-            title = data.get("display_name") or ref
-            meaning = data.get("description") or title
-            yield Unit(
-                ref,
-                "C",
-                ref.partition(":")[0],
-                title,
-                meaning,
-                ref,
-                (),
-                reasons=tuple(reasons),
-            )
 
 
 def catalog(view, zones, *, candidates=None):
