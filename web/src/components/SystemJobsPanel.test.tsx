@@ -222,7 +222,6 @@ describe('SystemJobsPanel', () => {
   });
 
   it('retains A after B succeeds and checks the completed A before retrying',async()=>{
-    vi.stubGlobal('innerWidth',390);
     const user=userEvent.setup();
     const writes:string[]=[];
     const reads:string[]=[];
@@ -243,7 +242,7 @@ describe('SystemJobsPanel', () => {
     render(<SystemJobsPanel projectId="alpha"/>);
     const row=await screen.findByRole('button',{name:/job-B/});
     await user.click(row);
-    expect(screen.getByText('返回任务列表').closest('button')).toHaveFocus();
+    expect(row).toHaveFocus();
     await user.click(screen.getByText('返回任务列表'));
     expect(row).toHaveFocus();
     async function submit(key:string){

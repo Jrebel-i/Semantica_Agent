@@ -17,8 +17,7 @@ const sources = [
 const detail: Partial<DistillationProposalDetail> = { status: 'pending_review', revision_sources: sources, evidence_items: [
   { excerpt: '**订单制度**' }, { excerpt: '{"expected_definition":"仅统计支付订单","version":"v1"}' },
 ] };
-function setup({ stale = false, narrow = false, withCase = false } = {}) {
-  vi.stubGlobal('innerWidth', narrow ? 1120 : 1366);
+function setup({ stale = false, withCase = false } = {}) {
   const resolve = vi.fn(), restoreStale = vi.fn(), discardStale = vi.fn();
   const row = { case_id: 'case', generation: 3, proposal_id: 'a' } as InboxRow;
   vi.stubGlobal('fetch', vi.fn(async () => okResponse('r', { ...row,
@@ -106,7 +105,13 @@ it('旧版草稿禁止写入，仅允许恢复或舍弃', () => {
   expect(discardStale).toHaveBeenCalledOnce();
 });
 
-it('1120px 抽屉入口显示进度', () => {
-  setup({ narrow: true });
-  expect(screen.getByRole('button', { name: /查看立场与证据/ })).toHaveTextContent('0 / 3');
+it('右栏直接显示核验进度与裁决输入，编辑说明时保留键盘焦点', () => {
+  setup();
+  expect(screen.getByRole('heading', { name: '立场与证据' })).toBeVisible();
+  const note = screen.getByLabelText('裁决说明');
+  note.focus();
+  fireEvent.change(note, { target: { value: '按支付日核对' } });
+  expect(note).toHaveFocus();
+  expect(screen.getByRole('progressbar')).toHaveAttribute('value', '0');
+  expect(screen.getByText('订单制度')).toBeVisible();
 });

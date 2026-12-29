@@ -19,6 +19,7 @@ def account(
     scope="knowledge_read",
     headers=None,
     contributions=False,
+    upload=False,
 ):
     response = client.post(
         ACCOUNTS,
@@ -29,6 +30,7 @@ def account(
             scope=scope,
             expires_days=30,
             allow_knowledge_contributions=contributions,
+            allow_interaction_upload=upload,
         ),
     )
     assert response.status_code == 201, response.json().get("code")
@@ -263,7 +265,7 @@ def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):
     )
 
 
-def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb):
+def test_continuous_mode_preserves_only_previously_issued_anchor(kb):
     from test_build_incremental import execute, submit
     from test_document_snapshots import publish_version
 
@@ -275,7 +277,7 @@ def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb):
     row = call(client, headers, query="初版")["structuredContent"]["a_zone_chunks"][0]
     from test_zone_a_policy import API, change, preview
 
-    request = client.post(API, json=change(preview(client)))
+    request = client.post(API, json=change(preview(client), "continuous"))
     assert request.status_code == 200, request.text
     execute(client, request.json()["data"]["job_id"])
     for cli in (headers, initialize(client, h)):

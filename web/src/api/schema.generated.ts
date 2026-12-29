@@ -1099,6 +1099,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/inbox/summary": {
+        parameters: EmptyParameters;
+        /**
+         * Inbox Summary
+         * @description Same scope and counts as /inbox without serializing pages, titles or snapshots.
+         */
+        get: operations["inbox_summary_api_v1_distillation__project_id__inbox_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items": {
         parameters: EmptyParameters;
         /**
@@ -1268,7 +1283,7 @@ export interface paths {
         put?: never;
         /**
          * Post Distillation Proposal
-         * @description Create a manual or b_zone_alignment review proposal.
+         * @description Register a review proposal. B-C alignment drafts originate from scans.
          */
         post: operations["post_distillation_proposal_api_v1_distillation__project_id__proposals_post"];
         delete?: never;
@@ -1373,6 +1388,18 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/review": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Review Migration Run */
+        post: operations["review_migration_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/synthesis-tasks": {
         parameters: EmptyParameters;
         /** Migration Tasks */
@@ -1417,6 +1444,30 @@ export interface paths {
          * @description Return opaque recovery handles without disclosing expired source contents.
          */
         get: operations["migration_references_api_v1_distillation__project_id__synthesis_tasks__task_id__references_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/traces": {
+        parameters: EmptyParameters;
+        /** List Traces */
+        get: operations["list_traces_api_v1_distillation__project_id__traces_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/traces/{trace_id}": {
+        parameters: EmptyParameters;
+        /** Trace Detail */
+        get: operations["trace_detail_api_v1_distillation__project_id__traces__trace_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2755,6 +2806,8 @@ export interface components {
         };
         /** AlignmentItem */
         AlignmentItem: {
+            /** Alignment Id */
+            alignment_id?: string | null;
             /**
              * Coverage Complete
              * @default false
@@ -3020,6 +3073,8 @@ export interface components {
         ApiEnvelope_IgnoreRecord_: ApiEnvelope<components["schemas"]["IgnoreRecord"]>;
         /** ApiEnvelope[InboxPageData] */
         ApiEnvelope_InboxPageData_: ApiEnvelope<components["schemas"]["InboxPageData"]>;
+        /** ApiEnvelope[InboxSummary] */
+        ApiEnvelope_InboxSummary_: ApiEnvelope<components["schemas"]["InboxSummary"]>;
         /** ApiEnvelope[InfraServiceItem] */
         ApiEnvelope_InfraServiceItem_: ApiEnvelope<components["schemas"]["InfraServiceItem"]>;
         /** ApiEnvelope[InfraServicesListData] */
@@ -3069,6 +3124,8 @@ export interface components {
         ApiEnvelope_PaginatedData_SystemEventItem__: ApiEnvelope<components["schemas"]["PaginatedData_SystemEventItem_"]>;
         /** ApiEnvelope[PaginatedData[TicketItem]] */
         ApiEnvelope_PaginatedData_TicketItem__: ApiEnvelope<components["schemas"]["PaginatedData_TicketItem_"]>;
+        /** ApiEnvelope[PaginatedData[TraceSummary]] */
+        ApiEnvelope_PaginatedData_TraceSummary__: ApiEnvelope<components["schemas"]["PaginatedData_TraceSummary_"]>;
         /** ApiEnvelope[PaginatedData[ZoneAMigrationTaskItem]] */
         ApiEnvelope_PaginatedData_ZoneAMigrationTaskItem__: ApiEnvelope<components["schemas"]["PaginatedData_ZoneAMigrationTaskItem_"]>;
         /** ApiEnvelope[PermissionCheckData] */
@@ -3165,6 +3222,8 @@ export interface components {
         ApiEnvelope_TicketItem_: ApiEnvelope<components["schemas"]["TicketItem"]>;
         /** ApiEnvelope[TicketReceipt] */
         ApiEnvelope_TicketReceipt_: ApiEnvelope<components["schemas"]["TicketReceipt"]>;
+        /** ApiEnvelope[TraceDetail] */
+        ApiEnvelope_TraceDetail_: ApiEnvelope<components["schemas"]["TraceDetail"]>;
         /** ApiEnvelope[Union[AlignmentJob, NoneType]] */
         ApiEnvelope_Union_AlignmentJob__NoneType__: ApiEnvelope<components["schemas"]["AlignmentJob"]>;
         /** ApiEnvelope[Union[CliPlan, NoneType]] */
@@ -3801,16 +3860,24 @@ export interface components {
         CaseDetailData: {
             /** Actions */
             actions: components["schemas"]["ActionRecord"][];
+            /** Alignment Side */
+            alignment_side?: ("c_head" | "c_live") | null;
             /** Case Id */
             case_id: string | null;
+            /** Case Ids */
+            case_ids?: string[];
             /** Claim Groups */
             claim_groups: components["schemas"]["ClaimGroup"][];
+            /** Delivery Problem */
+            delivery_problem?: ("failed" | "needs_reconcile" | "conflict" | "build_failed") | null;
             /** Disposition */
             disposition: string | null;
             /** Disposition Reason */
             disposition_reason: string;
             /** Domain Key */
             domain_key: string | null;
+            /** Feedback Channel */
+            feedback_channel?: ("gaps" | "correction") | null;
             /** Generation */
             generation: number | null;
             /** Has Conflict */
@@ -3819,7 +3886,7 @@ export interface components {
              * Next Action
              * @enum {string}
              */
-            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none";
+            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none" | "recover_commit" | "recover_build";
             /** Owner User Id */
             owner_user_id: string | null;
             /**
@@ -3837,6 +3904,8 @@ export interface components {
             signals: components["schemas"]["SignalDetail"][];
             /** Source Channels */
             source_channels: string[];
+            /** Stage */
+            stage?: ("evidence" | "conflict" | "approval" | "delivery" | "waiting" | "published") | null;
             /** Status */
             status: string;
             /** Target Ref */
@@ -3850,6 +3919,12 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /** Work Id */
+            work_id?: string | null;
+            /** Work Key */
+            work_key: string;
+            /** Work Kind */
+            work_kind?: ("migration" | "alignment" | "feedback") | null;
         };
         /** CaseItem */
         CaseItem: {
@@ -4388,6 +4463,11 @@ export interface components {
          * @description Payload for POST /api/v1/me/service-accounts.
          */
         CreateServiceAccountInput: {
+            /**
+             * Allow Interaction Upload
+             * @default false
+             */
+            allow_interaction_upload: boolean;
             /**
              * Allow Knowledge Contributions
              * @default false
@@ -6353,12 +6433,23 @@ export interface components {
         };
         /** InboxPageData */
         InboxPageData: {
+            /**
+             * Actionable Total
+             * @default 0
+             */
+            actionable_total: number;
             /** By Source */
             by_source: {
                 [key: string]: number;
             };
+            /** By Stage */
+            by_stage?: {
+                [key: string]: number;
+            };
             /** Items */
             items: components["schemas"]["InboxRow"][];
+            /** Matched Total */
+            matched_total: number;
             /**
              * Non Additive
              * @default true
@@ -6373,6 +6464,8 @@ export interface components {
             page_size: number;
             /** Snapshot Id */
             snapshot_id: string;
+            /** Snapshot Total */
+            snapshot_total: number;
             /** Total */
             total: number;
             /** Total Pages */
@@ -6382,8 +6475,16 @@ export interface components {
         };
         /** InboxRow */
         InboxRow: {
+            /** Alignment Side */
+            alignment_side?: ("c_head" | "c_live") | null;
             /** Case Id */
             case_id: string | null;
+            /** Case Ids */
+            case_ids?: string[];
+            /** Delivery Problem */
+            delivery_problem?: ("failed" | "needs_reconcile" | "conflict" | "build_failed") | null;
+            /** Feedback Channel */
+            feedback_channel?: ("gaps" | "correction") | null;
             /** Generation */
             generation: number | null;
             /** Has Conflict */
@@ -6392,7 +6493,7 @@ export interface components {
              * Next Action
              * @enum {string}
              */
-            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none";
+            next_action: "wait_system" | "wait_owner" | "resolve_conflict" | "review_proposal" | "triage" | "none" | "recover_commit" | "recover_build";
             /**
              * Priority
              * @enum {string}
@@ -6406,6 +6507,8 @@ export interface components {
             signal_count: number;
             /** Source Channels */
             source_channels: string[];
+            /** Stage */
+            stage?: ("evidence" | "conflict" | "approval" | "delivery" | "waiting" | "published") | null;
             /** Status */
             status: string;
             /** Target Ref */
@@ -6419,6 +6522,27 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /** Work Id */
+            work_id?: string | null;
+            /** Work Key */
+            work_key: string;
+            /** Work Kind */
+            work_kind?: ("migration" | "alignment" | "feedback") | null;
+        };
+        /** InboxSummary */
+        InboxSummary: {
+            /** Actionable Total */
+            actionable_total: number;
+            /** By Source */
+            by_source: {
+                [key: string]: number;
+            };
+            /** By Stage */
+            by_stage: {
+                [key: string]: number;
+            };
+            /** Outstanding Total */
+            outstanding_total: number;
         };
         /**
          * InfraServiceItem
@@ -6775,6 +6899,46 @@ export interface components {
             /** Task Id */
             task_id: string;
         };
+        /** MigrationReviewCommand */
+        MigrationReviewCommand: {
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "supplement" | "keep";
+            /** Expected Version */
+            expected_version: number;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Retry Uncertain
+             * @default false
+             */
+            retry_uncertain: boolean;
+        };
+        /** MigrationReviewRecord */
+        MigrationReviewRecord: {
+            /** Blocker */
+            blocker: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "supplement" | "keep";
+            /** Reason */
+            reason: string;
+            /** User Id */
+            user_id: string;
+            /** Version */
+            version: number;
+        };
         /** MigrationScope */
         MigrationScope: {
             /** Baseline Task Id */
@@ -6808,6 +6972,10 @@ export interface components {
             merged: number;
             /** Mode */
             mode: string;
+            /** Outcomes */
+            outcomes?: {
+                [key: string]: number;
+            };
             /** Release Id */
             release_id: string;
             /** Task Id */
@@ -7005,6 +7173,8 @@ export interface components {
         PaginatedData_SystemEventItem_: ApiPage<components["schemas"]["SystemEventItem"]>;
         /** PaginatedData[TicketItem] */
         PaginatedData_TicketItem_: ApiPage<components["schemas"]["TicketItem"]>;
+        /** PaginatedData[TraceSummary] */
+        PaginatedData_TraceSummary_: ApiPage<components["schemas"]["TraceSummary"]>;
         /** PaginatedData[ZoneAMigrationTaskItem] */
         PaginatedData_ZoneAMigrationTaskItem_: ApiPage<components["schemas"]["ZoneAMigrationTaskItem"]>;
         /** PaginatedData[ZoneCEntitySummary] */
@@ -7603,6 +7773,11 @@ export interface components {
         /** PolicyData */
         PolicyData: {
             /**
+             * Allow Interaction Upload
+             * @default false
+             */
+            allow_interaction_upload: boolean;
+            /**
              * Allow Mcp Knowledge Contributions
              * @default false
              */
@@ -7612,7 +7787,7 @@ export interface components {
              * @default manual_all
              * @enum {string}
              */
-            approval_mode: "manual_all" | "tiered_auto";
+            approval_mode: "manual_all" | "verified_migration";
             /** Auto Alignment Actor User Id */
             auto_alignment_actor_user_id?: string | null;
             /**
@@ -7635,11 +7810,6 @@ export interface components {
              * @default 1
              */
             policy_version: number;
-            /**
-             * Tier0 Auto Enabled
-             * @default false
-             */
-            tier0_auto_enabled: boolean;
             /** Updated At */
             updated_at?: string | null;
             /** Updated By User Id */
@@ -7648,16 +7818,15 @@ export interface components {
         /** PolicyInput */
         PolicyInput: {
             /**
+             * Allow Interaction Upload
+             * @default false
+             */
+            allow_interaction_upload: boolean;
+            /**
              * Allow Mcp Knowledge Contributions
              * @default false
              */
             allow_mcp_knowledge_contributions: boolean;
-            /**
-             * Approval Mode
-             * @default manual_all
-             * @enum {string}
-             */
-            approval_mode: "manual_all" | "tiered_auto";
             /** Auto Alignment Actor User Id */
             auto_alignment_actor_user_id?: string | null;
             /**
@@ -7675,11 +7844,6 @@ export interface components {
              * @default 200
              */
             daily_llm_call_budget: number;
-            /**
-             * Tier0 Auto Enabled
-             * @default false
-             */
-            tier0_auto_enabled: boolean;
         };
         /** PolicyPreview */
         PolicyPreview: {
@@ -7734,9 +7898,9 @@ export interface components {
             /** Code */
             code: string;
             /** Evidence Sha256 */
-            evidence_sha256: string;
+            evidence_sha256?: string | null;
             /** Manifest Sha256 */
-            manifest_sha256: string;
+            manifest_sha256?: string | null;
             /** Proposal Id */
             proposal_id: string;
             /** Revision */
@@ -7747,9 +7911,9 @@ export interface components {
             /** Code */
             code: string;
             /** Evidence Sha256 */
-            evidence_sha256: string;
+            evidence_sha256?: string | null;
             /** Manifest Sha256 */
-            manifest_sha256: string;
+            manifest_sha256?: string | null;
             /** Paths */
             paths: string[];
             /** Proposal Id */
@@ -8603,9 +8767,9 @@ export interface components {
             /** Disclosure */
             disclosure?: ("confirmed" | "cannot_redact") | null;
             /** Expected Evidence Sha256 */
-            expected_evidence_sha256: string;
+            expected_evidence_sha256?: string | null;
             /** Expected Manifest Sha256 */
-            expected_manifest_sha256: string;
+            expected_manifest_sha256?: string | null;
             /** Expected Revision */
             expected_revision: number;
             /** Proposal Id */
@@ -8879,6 +9043,11 @@ export interface components {
         /** ScanReport */
         ScanReport: {
             /**
+             * Budget Blocked
+             * @default 0
+             */
+            budget_blocked: number;
+            /**
              * Channel
              * @enum {string}
              */
@@ -8920,7 +9089,7 @@ export interface components {
             /** Failures */
             failures?: string[];
             /** Mode */
-            mode?: ("mapped" | "discovery") | null;
+            mode?: ("mapped" | "discovery" | "interaction") | null;
             /**
              * Qualified
              * @default 0
@@ -8931,6 +9100,11 @@ export interface components {
              * @default 0
              */
             queued: number;
+            /**
+             * Registered
+             * @default 0
+             */
+            registered: number;
             /** Release Id */
             release_id: string;
             /** Scan Id */
@@ -9214,6 +9388,8 @@ export interface components {
          * @description Non-secret persisted view of an issued MCP Service Account.
          */
         ServiceAccountItem: {
+            /** Allow Interaction Upload */
+            allow_interaction_upload: boolean;
             /** Allow Knowledge Contributions */
             allow_knowledge_contributions: boolean;
             /** Client Id */
@@ -9821,11 +9997,23 @@ export interface components {
             available_actions: string[];
             /** Backend */
             backend: string;
+            /** Baseline Stale */
+            baseline_stale: boolean;
             /** Blocker */
             blocker: string | null;
+            /** Blocker Code */
+            blocker_code: string | null;
+            /** Blocker Details */
+            blocker_details: {
+                [key: string]: unknown;
+            } | null;
+            /** Blocker Kind */
+            blocker_kind: ("evidence" | "conflict" | "dependency" | "technical" | "budget" | "authorization" | "stale") | null;
             coverage: components["schemas"]["SynthesisCoverage"];
             /** Manifest Digest */
             manifest_digest: string;
+            /** Outcome */
+            outcome?: string | null;
             /** Phase */
             phase: string;
             /** Previous Id */
@@ -9836,6 +10024,10 @@ export interface components {
             proposal_id: string | null;
             /** Release Id */
             release_id: string;
+            /** Review History */
+            review_history?: components["schemas"]["MigrationReviewRecord"][];
+            /** Review Kind */
+            review_kind?: ("conflict" | "evidence") | null;
             /** Revision */
             revision: number | null;
             /** Source */
@@ -10043,6 +10235,81 @@ export interface components {
             source_evidence_refs: components["schemas"]["SourceExcerpt"][];
             /** Start Line */
             start_line: number;
+        };
+        /** TraceAttempt */
+        TraceAttempt: {
+            /** Attempt Seq */
+            attempt_seq?: number | null;
+            /** Query Exec Id */
+            query_exec_id?: string | null;
+            /** Sql */
+            sql: string | null;
+            /** Status */
+            status: string;
+            /** Verified Status */
+            verified_status: string | null;
+            /** Version */
+            version?: string | null;
+        };
+        /** TraceDetail */
+        TraceDetail: {
+            /** Answer */
+            answer: string | null;
+            /** Complete */
+            complete: boolean;
+            /** Completed At */
+            completed_at: string | null;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Question */
+            question: string | null;
+            /** References Json */
+            references_json: string[];
+            /** Release Id */
+            release_id: string | null;
+            /** Session Id */
+            session_id: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "web" | "external";
+            /** Sql Attempts */
+            sql_attempts: components["schemas"]["TraceAttempt"][] | null;
+            /** Trace Id */
+            trace_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Version */
+            version: number;
+        };
+        /** TraceSummary */
+        TraceSummary: {
+            /** Complete */
+            complete: boolean;
+            /** Completed At */
+            completed_at: string | null;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Release Id */
+            release_id: string | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "web" | "external";
+            /** Trace Id */
+            trace_id: string;
+            /** Turn Id */
+            turn_id: string;
+            /** Version */
+            version: number;
         };
         /** Trigger */
         Trigger: {
@@ -10479,6 +10746,11 @@ export interface components {
          */
         VerifiedMcpServiceAccount: {
             /**
+             * Allow Interaction Upload
+             * @default false
+             */
+            allow_interaction_upload: boolean;
+            /**
              * Allow Knowledge Contributions
              * @default false
              */
@@ -10648,6 +10920,8 @@ export interface components {
             end: string;
             /** Limit */
             limit: number;
+            /** Mode */
+            mode?: ("summary" | "interaction") | null;
             /**
              * Start
              * Format: date-time
@@ -13281,6 +13555,7 @@ export interface operations {
         parameters: {
             query?: {
                 view?: "actionable" | "waiting_others" | "waiting_system" | "all";
+                stage?: ("evidence" | "conflict" | "approval" | "delivery" | "waiting" | "published") | null;
                 source?: string | null;
                 channel?: string | null;
                 status?: string | null;
@@ -13304,6 +13579,11 @@ export interface operations {
         };
         requestBody?: never;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_InboxPageData_"]>;
+    };
+    inbox_summary_api_v1_distillation__project_id__inbox_summary_get: {
+        parameters: ProjectParameters;
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_InboxSummary_"]>;
     };
     get_distillation_queue_items_api_v1_distillation__project_id__items_get: {
         parameters: {
@@ -13585,6 +13865,19 @@ export interface operations {
         requestBody: JsonRequest<components["schemas"]["SynthesisCommand"]>;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_SynthesisControlResult_"]>;
     };
+    review_migration_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__review_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: JsonRequest<components["schemas"]["MigrationReviewCommand"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_SynthesisControlResult_"]>;
+    };
     migration_tasks_api_v1_distillation__project_id__synthesis_tasks_get: {
         parameters: {
             query?: {
@@ -13639,11 +13932,40 @@ export interface operations {
         requestBody?: never;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_TaskReferences_"]>;
     };
+    list_traces_api_v1_distillation__project_id__traces_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_PaginatedData_TraceSummary__"]>;
+    };
+    trace_detail_api_v1_distillation__project_id__traces__trace_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                trace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_TraceDetail_"]>;
+    };
     list_sources_api_v1_distillation__project_id___channel__items_get: {
         parameters: {
             query?: {
                 keyword?: string;
                 status?: string | null;
+                source_kind?: ("mcp_supplement" | "mcp_gap" | "web_gap") | null;
                 offset?: number;
                 limit?: number;
             };

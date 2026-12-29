@@ -4,7 +4,7 @@ import { EmptyState } from './ui/EmptyState';
 import { StatusBadge } from './ui/StatusBadge';
 import { Button } from './ui/Button';
 import { JoinEvidence } from './JoinEvidence';
-import { ArrowLeft, ChevronRight, Plus } from 'lucide-react';
+import { ChevronRight, Plus } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { fetchMappingLedger, type MappingAsset, type MappingLedger } from '../lib/semanticsApi';
@@ -82,9 +82,6 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
   const [query, setQuery] = useState('');
   const [ref, setRef] = useState(entityRef);
   const [editor, setEditor] = useState<MappingAsset | 'new'>();
-  const list = useRef<HTMLDivElement>(null);
-  const scroll = useRef(0);
-  const trigger = useRef<HTMLButtonElement>(null);
   const writable = !archived && !ledger.read_only && !!batch_id;
   const title = (item: MappingAsset) => {
     if (item.kind === 'binding') return byRef.get(String(item.payload?.concept_ref))?.name ?? item.name;
@@ -100,17 +97,6 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
     ].join(' ').toLowerCase().includes(term));
   const selected = ref ? byRef.get(ref) : visible[0];
 
-  function select(next?: string) {
-    setRef(next);
-    if (next && !ref && list.current) scroll.current = list.current.scrollTop;
-  }
-  function goBack() {
-    select(undefined);
-    requestAnimationFrame(() => {
-      if (list.current) list.current.scrollTop = scroll.current;
-      trigger.current?.focus({ preventScroll: true });
-    });
-  }
   const version = (
     <p className="text-xs text-[var(--muted)]" title={commit_sha}>
       C · {commit_sha.slice(0, 10)}　{batch_id ? 'B1 · ' + batch_id : '暂无 B1 快照'}{ledger.read_only && '　只读'}
@@ -118,18 +104,18 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
   );
   const detail = selected ? (
     <AssetDetail key={selected.ref} asset={selected} ledger={ledger} byRef={byRef}
-      title={title} onSelect={select} onDenied={onDenied} onRemap={writable ? setEditor : undefined} />
+      title={title} onSelect={setRef} onDenied={onDenied} onRemap={writable ? setEditor : undefined} />
   ) : ref ? <p role="alert">该版本中没有可查看的目标。</p> : null;
 
   return (
     <Panel padded={false} data-testid="zone-c-mapping-view"
-      className="grid text-[13px] [overflow-wrap:anywhere] lg:grid-cols-[minmax(268px,31%)_minmax(0,1fr)]">
-      <div className={`min-w-0 space-y-3 p-4 lg:block lg:border-r lg:border-[var(--line)] ${ref ? 'hidden' : ''}`}>
+      className="grid text-[13px] [overflow-wrap:anywhere] grid-cols-[minmax(268px,31%)_minmax(0,1fr)]">
+      <div className="min-w-0 space-y-3 border-r border-[var(--line)] p-4">
         <div role="group" aria-label="台账类别" className="wb-segment max-w-full flex-wrap">
           {(Object.keys(tabs) as Tab[]).map(t => (
             <Button key={t} data-testid={`tab-mapping-${t}s`} aria-pressed={t === tab}
               variant="ghost" size="sm" className="wb-segment-btn aria-pressed:font-semibold"
-              onClick={() => { setTab(t); setQuery(''); select(undefined); }}>
+              onClick={() => { setTab(t); setQuery(''); setRef(undefined); }}>
               {tabs[t]} <span className="text-xs">{items.filter(i => i.kind === t).length}</span>
             </Button>
           ))}
@@ -140,12 +126,12 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
           </button>
         )}
         <TextField id={searchId} type="search" label="搜索映射" placeholder="搜索概念、表或字段"
-          data-testid="mapping-search" value={query} onValue={value => { setQuery(value); select(undefined); }} />
-        <div ref={list} className="max-h-[55dvh] space-y-1 overflow-auto">
+          data-testid="mapping-search" value={query} onValue={value => { setQuery(value); setRef(undefined); }} />
+        <div className="max-h-[55dvh] space-y-1 overflow-auto">
           {visible.map(item => (
             <button key={item.ref} data-testid={`mapping-${tab}-${item.ref}`} aria-current={item.ref === selected?.ref}
               className="flex w-full items-center justify-between gap-2 rounded-xl p-3 text-left hover:bg-[var(--hover)] aria-[current=true]:bg-[var(--tint)]"
-              onClick={e => { trigger.current = e.currentTarget; select(item.ref); }}>
+              onClick={() => setRef(item.ref)}>
               <span className="min-w-0">
                 <span className="text-[15px] font-medium">{title(item)}</span>
                 <span className="mt-1 block text-xs text-[var(--muted)]">
@@ -159,10 +145,7 @@ function LedgerView({ ledger, entityRef, archived, onSaved, onDenied }: ViewProp
           {!visible.length && <EmptyState title={term ? '没有匹配项，请更换关键词。' : '暂无' + tabs[tab]} />}
         </div>
       </div>
-      <article className={`min-w-0 space-y-4 p-4 lg:block lg:p-5 ${ref ? '' : 'hidden'}`}>
-        <button data-testid="mapping-back" className={`${link} inline-flex items-center gap-1 lg:hidden`} onClick={goBack}>
-          <ArrowLeft size={15} />返回映射列表
-        </button>
+      <article className="min-w-0 space-y-4 p-5">
         {version}
         {detail}
       </article>

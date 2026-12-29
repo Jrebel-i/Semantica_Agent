@@ -35,6 +35,10 @@ const status = {
 const adoption = {
   rejected:'建议被驳回', unrelated:'建议与本次变更无关', partially_accepted:'部分采纳', accepted:'已采纳', undecided:'尚未判定',
 };
+function awaitingRelease(row:PersonalCorrection) {
+  return row.status==='in_review' && (row.adoption==='accepted' || row.adoption==='partially_accepted');
+}
+
 type Receipts = Map<string,PersonalCorrection[]>;
 
 export function useCorrectionReceipts() {
@@ -97,8 +101,11 @@ export function ChatCorrectionReceipts({rows,turn,round,readOnly}:{rows:Personal
   return <Panel variant="subtle" aria-label="我的纠错回执" className="space-y-3 text-sm leading-6">
     {rows.map(row=><div key={row.receipt_id} className="space-y-1">
       <StatusBadge tone={row.status==='adopted_effective' || row.status==='topic_updated' ? 'green' :
-        row.status==='rolled_back' || row.status==='not_adopted' ? 'amber' : 'neutral'} dot>{status[row.status]}</StatusBadge>
-      {row.adoption!=='undecided' && !(row.status==='adopted_effective' && row.adoption==='accepted') && <> · {adoption[row.adoption]}</>}
+        row.status==='rolled_back' || row.status==='not_adopted' ? 'amber' : 'neutral'} dot>
+        {awaitingRelease(row) ? adoption[row.adoption]+' · 待发布' : status[row.status]}
+      </StatusBadge>
+      {row.adoption!=='undecided' && !(row.status==='adopted_effective' && row.adoption==='accepted')
+        && !awaitingRelease(row) && <> · {adoption[row.adoption]}</>}
       {row.adopted_release_id && <> · 发布版本 {row.adopted_release_id}</>}
       <p className="text-xs text-[var(--muted)]">{row.target_entity_ref ?? '整条回答'} · 回执 {row.receipt_id}</p>
     </div>)}

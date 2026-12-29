@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getEvolutionInbox, type InboxRow } from '../lib/distillationApi';
 import { deferredResponse, jsonResponse, okResponse } from '../test/httpFixtures';
 import { projectFixture } from '../test/projectFixtures';
-import { openClues } from '../test/reviewFixtures';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 
 const project = projectFixture({ project_id: 'dw', type: 'warehouse', name: '航旅' });
@@ -11,6 +10,7 @@ const ok = (data: unknown) => okResponse('bc1', data, 'OK');
 
 function makeRow(idx: number, overrides: Partial<InboxRow> = {}): InboxRow {
   return {
+    work_key: `case:${idx}`,
     case_id: `case_${idx}`,
     proposal_id: `prop_${idx}`,
     generation: 1,
@@ -139,6 +139,7 @@ describe('FE-P2-12: server-side filtered inbox pagination', () => {
       'fetch',
       vi.fn(async (url: string) => {
         if (url.includes('/items?')) return ok({ items: [], total: 0 });
+        if (url.endsWith('/inbox/summary')) return ok({actionable_total:200, by_stage:{}, by_source:{}});
         if (url.includes('/inbox')) {
           inboxCalls.push(url);
           const sp = new URL(url, location.origin).searchParams;
@@ -164,12 +165,11 @@ describe('FE-P2-12: server-side filtered inbox pagination', () => {
     );
 
     render(<DistillationReviewPanel project={project} subView="all" canAlign canReadBuilds />);
-    openClues();
     await screen.findByTestId('distill-item-prop_1');
     expect(inboxCalls).toHaveLength(1);
 
     // Apply priority filter (simulates 6 total pages on server).
-    fireEvent.click(screen.getByText(/更多筛选/));
+    fireEvent.click(screen.getByRole('button', {name:/筛选/}));
     fireEvent.change(screen.getByLabelText('优先级'), { target: { value: 'P1' } });
     await waitFor(() => expect(inboxCalls).toHaveLength(2));
     const filterSp = new URL(inboxCalls[1], location.origin).searchParams;
@@ -214,6 +214,7 @@ describe('FE-P2-12: server-side filtered inbox pagination', () => {
       'fetch',
       vi.fn(async (url: string) => {
         if (url.includes('/items?')) return ok({ items: [], total: 0 });
+        if (url.endsWith('/inbox/summary')) return ok({actionable_total:200, by_stage:{}, by_source:{}});
         if (!url.includes('/inbox')) return ok(null);
         inboxCount += 1;
         urls.push(url);
@@ -241,11 +242,10 @@ describe('FE-P2-12: server-side filtered inbox pagination', () => {
     );
 
     render(<DistillationReviewPanel project={project} subView="all" canAlign canReadBuilds />);
-    openClues();
     await screen.findByTestId('distill-item-prop_1');
 
     // Preset filter sends 1 GET for page 1.
-    fireEvent.click(screen.getByText(/更多筛选/));
+    fireEvent.click(screen.getByRole('button', {name:/筛选/}));
     fireEvent.change(screen.getByLabelText('个人筛选预设'), { target: { value: '待转正指标' } });
     await waitFor(() => expect(urls).toHaveLength(2));
     expect(new URL(urls[1], location.origin).searchParams.get('pending_metric')).toBe('true');

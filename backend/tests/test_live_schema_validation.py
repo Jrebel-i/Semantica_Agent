@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 
 import pytest
 from sqlalchemy import event, select
@@ -28,6 +29,8 @@ from semantica_agent.modules.query.validation import validate
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.snapshot_store import publish
 
+validate_offline = partial(validate, allow_manifest_fallback=True)
+
 SALES_SQL = f"SELECT ROUND(SUM(net_sales_amt),2) FROM {SALES} WHERE {PERIOD}"
 PROJECT = "proj_dw"
 
@@ -43,16 +46,16 @@ def test_join_uses_declarations_even_without_current_proofs(published):
     for proof in ({"expires_at": "2000-01-01"}, {"revoked": True}, None):
         view["grain_proofs"] = {"sales": proof} if proof else {}
         view["join_proofs"] = {JOIN: proof} if proof else {}
-        result, refs = validate(view, SQL, "Doris", {METRIC})
+        result, refs = validate_offline(view, SQL, "Doris", {METRIC})
         assert result["valid"] and JOIN in refs, result
     assert result["warnings"] == ["关联唯一性尚未核验"]
     for sql in (
         SQL.replace(ON, "t.day_num=d.day_num"), SQL.split(" WHERE")[0],
         SQL.replace("SELECT", "DELETE"),
     ):
-        assert not validate(view, sql, "Doris", {METRIC})[0]["valid"]
+        assert not validate_offline(view, sql, "Doris", {METRIC})[0]["valid"]
     view["quarantine"][METRIC] = ["已废弃 · 旧口径"]
-    assert "已废弃" in str(validate(view, SQL, "Doris", {METRIC})[0]["errors"])
+    assert "已废弃" in str(validate_offline(view, SQL, "Doris", {METRIC})[0]["errors"])
 
 
 def test_join_ambiguity_and_fanout_are_still_rejected(published):
@@ -60,13 +63,13 @@ def test_join_ambiguity_and_fanout_are_still_rejected(published):
     items = published["evidence"]
     assert referenced_tables_for_refs(published, [JOIN]) == {LEFT, RIGHT}
     items["join:other"] = deepcopy(items[JOIN])
-    assert "唯一" in str(validate(published, SQL, "Doris", set())[0]["errors"])
+    assert "唯一" in str(validate_offline(published, SQL, "Doris", set())[0]["errors"])
     published["quarantine"]["join:other"] = ["已废弃"]
-    assert validate(published, SQL, "Doris", set())[0]["valid"]
+    assert validate_offline(published, SQL, "Doris", set())[0]["valid"]
     right = SQL.replace("COUNT(t.ticket_no)", "SUM(d.terminal_id)")
-    assert "右侧度量" in str(validate(published, right, "Doris", set())[0]["errors"])
+    assert "右侧度量" in str(validate_offline(published, right, "Doris", set())[0]["errors"])
     items["metric:right"] = dict(payload=dict(dataset="air.terminals"))
-    assert "跨事实表" in str(validate(published, SQL, "Doris", set())[0]["errors"])
+    assert "跨事实表" in str(validate_offline(published, SQL, "Doris", set())[0]["errors"])
 
 
 def _deliver(warehouse, batch_id):
@@ -216,7 +219,7 @@ def test_unknown_or_contradictory_partition_metadata_is_rejected(published):
     unrelated["payload"]["unknown_seq_columns"] = ["net_sales_amt"]
     mixed = deepcopy(published)
     mixed["graph"].append(unrelated)
-    ok, _ = validate(mixed, SALES_SQL, "Doris", {NET})
+    ok, _ = validate_offline(mixed, SALES_SQL, "Doris", {NET})
     assert ok["valid"], ok
 
 
@@ -261,11 +264,11 @@ def test_physical_checks_reject_joins_from_different_models(published):
     sql = SQL.replace(" WHERE", f" JOIN {other} x ON {ON.replace('d.', 'x.')} WHERE")
     sql += " AND x.day_num=1"
     args = published, sql, "Doris", set()
-    initial, _ = validate(*args, collect_scope=True)
+    initial, _ = validate_offline(*args, collect_scope=True)
     assert initial["valid"], initial
     join["payload"]["model"] = "other"
     for options in (dict(collect_scope=True), dict(physical_scope=initial["verified_scope"])):
-        result, _ = validate(*args, **options)
+        result, _ = validate_offline(*args, **options)
         assert not result["valid"] and "不同模型" in str(result["errors"])
 
 

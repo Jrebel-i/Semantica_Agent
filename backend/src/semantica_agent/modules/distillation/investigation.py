@@ -565,6 +565,9 @@ _SYSTEM = (
     '补证可请求 {"search":[{"zone":"A","query":"词语"}]}，仅对允许区域做字面搜索。'
     '完成返回 {"definition":"逐字引用的完整定义","citations":[1]}，来源从1编号。'
     '数仓 B 区可附加候选 "mapping":{"source":编号,"column":"实际列名"}，仅能使用已有列。'
+    "interaction 中的提问、回答、纠错和全部 SQL 仅供查找新增或修订线索，不能作为引用。"
+    "外部 status 为客户端声明，只有 verified_status 经服务端核对，执行成功不能证明业务定义。"
+    "历史模板按频次提示指标、场景和候选映射，频次不证明业务含义。"
     "禁止编造绑定、补全枚举、忽略否定或静默裁决。证据不足时定义留空，citations 为空数组。"
 )
 
@@ -883,6 +886,28 @@ def investigate(
             effective_to=effective_to,
         )
         data.update({k: v for k, v in context.items() if v})
+        if source == "conversation" and source_kind == "interaction":
+            from .conversations import interaction_context
+
+            if not require_management:
+                raise ValueError
+            with database_session(engine) as db:
+                data["interaction"] = interaction_context(db, project_id, release_id, source_id)
+        elif source == "coldstart" and source_kind == "sql":
+            from .feedback import Feedback
+
+            with database_session(engine) as db:
+                item = db.get(Feedback, source_id)
+                if (
+                    not item
+                    or item.channel != source
+                    or item.project_id != project_id
+                    or item.release_id != release_id
+                ):
+                    raise ValueError
+                data["history"] = dict(
+                    frequency=item.trigger_count, refs=item.details["source_refs"]
+                )
         _check_data(data, config.key)
         skip_physical_supplement = (
             source_kind == "mcp_supplement" and contribution_kind != "mapping" and not tables
@@ -990,6 +1015,13 @@ def investigate(
             if _platform(engine, settings) != config:
                 raise ValueError
             authorize()
+            if "interaction" in data:
+                with database_session(engine) as db:
+                    if (
+                        interaction_context(db, project_id, release_id, source_id)
+                        != data["interaction"]
+                    ):
+                        raise ValueError
             answer = _ask(client, config, budget, data, attempt, project_calls)
             if not isinstance(answer, dict):
                 raise ValueError
@@ -1129,24 +1161,6 @@ def _compare(term, items, anchors, expected, alternatives):
 def _review(
     engine, project_id, finish, source, source_id, data, answer, items, anchors, scope, user_id
 ):
-    term = data["target"]
-    symbols = [
-        i
-        for i in items
-        if i["zone"] == "C"
-        and i["ref"].startswith(("concept:", "metric:"))
-        and term in (i["ref"], i.get("name"), (i.get("payload") or {}).get("name"))
-    ]
-    if len(symbols) > 1:
-        return finish("UNRESOLVED", remaining=["存在多个有效口径，请先澄清目标引用"])
-    symbol = symbols[0] if symbols else None
-    if term.startswith(("concept:", "metric:", "binding:", "mapping:")) and not symbol:
-        return finish("UNRESOLVED", remaining=["目标未核实，禁止生成替代实体"])
-    if symbol:
-        term = symbol.get("name") or term
-    conflicts, pending = _compare(
-        term, items, anchors, data["expected_definition"], data["alternatives"]
-    )
     if set(answer) - {"definition", "citations", "mapping"} or (
         "mapping" in answer and "B" not in data["zones"]
     ):
@@ -1157,6 +1171,57 @@ def _review(
         type(i) is not int or not 1 <= i <= len(items) or items[i - 1]["zone"] == "B" for i in cited
     ):
         raise ValueError
+    term = data["target"]
+    interaction_placeholder = data.get("source_kind") == "interaction" and (
+        not term or term.startswith("完整交互采集")
+    )
+    if interaction_placeholder:
+        cited_c = [
+            items[i - 1]
+            for i in cited
+            if items[i - 1]["zone"] == "C"
+            and items[i - 1]["ref"].startswith(("concept:", "metric:"))
+        ]
+        if len(cited_c) > 1:
+            return finish("UNRESOLVED", remaining=["存在多个有效口径，请先澄清目标引用"])
+        if len(cited_c) == 1:
+            term = cited_c[0].get("name") or cited_c[0]["ref"]
+        else:
+            inferred = {
+                m["normalized_term"].strip()
+                for i in cited
+                if items[i - 1]["zone"] == "A"
+                and (not definition or definition in items[i - 1]["text"].splitlines())
+                for m in items[i - 1].get("mentions", [])
+                if isinstance(m.get("normalized_term"), str) and m["normalized_term"].strip()
+            }
+            if len(inferred) == 1:
+                term = next(iter(inferred))
+            elif len(inferred) > 1:
+                return finish("UNRESOLVED", remaining=["已核实原文涉及多个业务概念，请先澄清目标"])
+            else:
+                term = ""
+    symbols = (
+        [
+            i
+            for i in items
+            if i["zone"] == "C"
+            and i["ref"].startswith(("concept:", "metric:"))
+            and term in (i["ref"], i.get("name"), (i.get("payload") or {}).get("name"))
+        ]
+        if term
+        else []
+    )
+    if len(symbols) > 1:
+        return finish("UNRESOLVED", remaining=["存在多个有效口径，请先澄清目标引用"])
+    symbol = symbols[0] if symbols else None
+    if term.startswith(("concept:", "metric:", "binding:", "mapping:")) and not symbol:
+        return finish("UNRESOLVED", remaining=["目标未核实，禁止生成替代实体"])
+    if symbol:
+        term = symbol.get("name") or term
+    conflicts, pending = _compare(
+        term, items, anchors, data["expected_definition"], data["alternatives"]
+    )
     # A substring can silently omit a negation. Only accept whole lines or C definitions.
     originals = set()
     for i in cited:
@@ -1235,9 +1300,10 @@ def _review(
 
     def unassigned():
         blocker = "unassigned: 待维护者确认业务域归属与本体"
+        safe_term = term or "完整交互线索"
         proposal = CreateProposalRequest(
             source=source,
-            title=f"待归属：{term}"[:256],
+            title=f"待归属：{safe_term}"[:256],
             summary=definition,
             evidence_items=anchors,
             evidence_refs=[source_id],
@@ -1247,6 +1313,9 @@ def _review(
             conflicts=conflicts,
         )
         return finish("UNRESOLVED", proposal, [blocker])
+
+    if not term:
+        return unassigned()
 
     with database_session(engine) as db:
         project = db.get(Project, project_id)

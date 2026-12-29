@@ -1,4 +1,4 @@
-import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
+import {act, cleanup, fireEvent, render, screen, within} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach, expect, it, vi} from 'vitest';
 import type {components} from '../api/schema.generated';
@@ -11,7 +11,7 @@ const root='/api/v1/distillation/proj_dw/';
 const report={
   scan_id:'scan-1',channel:'conversation',release_id:'r9',created_at:'2026-12-15T05:00:00Z',
   start:'2026-12-01T00:00:00.000Z',end:'2026-12-13T00:00:00.000Z',
-  discovered:0,qualified:0,scanned:8,deduplicated:3,queued:2,drafted:1,failed:2,skipped:1,failures:['1 条来源已失效或补证未完成'],
+  discovered:0,qualified:0,scanned:8,registered:5,budget_blocked:2,deduplicated:3,queued:2,drafted:1,failed:2,skipped:1,failures:['当日自动起草额度已用尽','单条调查超出时间窗'],
 } satisfies components['schemas']['ScanReport'];
 const empty={items:[],total:0,page:1,page_size:20,total_pages:0};
 function reply(data:unknown,status=200){
@@ -32,7 +32,7 @@ function fields(){
 }
 afterEach(()=>{cleanup();vi.unstubAllGlobals();});
 
-it('scans an authorized conversation window once and separates queued from drafted',async()=>{
+it('scans summary clues on explicit selection and separates queued from drafted',async()=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
   const reads:string[]=[];
@@ -45,6 +45,7 @@ it('scans an authorized conversation window once and separates queued from draft
     return reply(path.endsWith('/scans')?[]:empty);
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
+  await user.selectOptions(await screen.findByLabelText('对话扫描范围'),'summary');
   const submit=await screen.findByRole('button',{name:'扫描对话'});
   expect(submit).toBeDisabled();
   expect(screen.getByText(/本人已完成的澄清/)).toBeVisible();
@@ -53,13 +54,50 @@ it('scans an authorized conversation window once and separates queued from draft
   await user.click(screen.getByLabelText(/我已获授权/));
   await user.dblClick(submit);
   expect(await screen.findByText('扫描 8')).toBeVisible();
-  for(const value of ['去重 3','入队 2','成稿 1','失败 2','跳过 1',report.failures[0]]){
+  for(const value of ['去重 3','入队 2','成稿 1','失败 2','跳过 1',...report.failures]){
     expect(screen.getByText(value)).toBeVisible();
   }
   expect(submit).toBeDisabled();
   expect(writes).toEqual([[root+'conversation/extract',{start:report.start,end:report.end,authorized:true,limit:36}]]);
   expect(reads.filter(path=>path.includes('/conversation/items?'))).toHaveLength(2);
   expect(reads).toContain(root+'conversation/scans');
+});
+
+it('defaults to full interactions without granting consent and records the selected mode',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST'){
+      writes.push([path,JSON.parse(String(init.body))]);
+      return reply({...report,mode:'interaction'});
+    }
+    return reply(path.endsWith('/scans')?[]:empty);
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
+  const mode=await screen.findByLabelText('对话扫描范围');
+  expect(mode).toHaveValue('interaction');
+  expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
+  expect(writes).toEqual([]);
+  fields();
+  const consent=screen.getByLabelText(/我已获授权/);
+  await user.click(consent);
+  await user.selectOptions(mode,'summary');
+  expect(consent).not.toBeChecked();
+  await user.click(consent);
+  await user.selectOptions(mode,'interaction');
+  expect(consent).not.toBeChecked();
+  expect(screen.getByLabelText('扫描范围预览')).toHaveTextContent('本项目已授权的完整交互');
+  expect(screen.getByText(/完整提问、用户看到的完整回答和每条 SQL 的正文与状态/)).toBeVisible();
+  const submit=screen.getByRole('button',{name:'提取完整交互'});
+  expect(submit).toBeDisabled();
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByText('完整交互 · 扫描 8')).toBeVisible();
+  expect(screen.getByText('登记 5')).toBeVisible();
+  expect(screen.getByText('预算阻塞 2')).toBeVisible();
+  expect(screen.getByText(/额度或调查预算受限.*重试/)).toBeVisible();
+  expect(consent).not.toBeChecked();
+  expect(writes).toEqual([[root+'conversation/extract',{start:report.start,end:report.end,authorized:true,limit:36,mode:'interaction'}]]);
 });
 
 const record={source_id:'log_22',occurred_at:'2026-12-01T13:00:00+08:00',dialect:'Presto',sql:'SELECT quantity FROM orders'};
@@ -102,7 +140,7 @@ it.each(['paste','upload'])('sends only the authorized SQL batch via %s, clears 
   expect(writes).toEqual([[root+'coldstart/scan',{start:report.start,end:report.end,authorized:true,limit:36,mode:'discovery',min_frequency:1,records:[record]}]]);
   await user.click(await screen.findByRole('button',{name:/订单量口径/}));
   expect(await screen.findByText('log_22')).toBeVisible();
-  expect(screen.getByText('脱敏历史 SQL')).toBeVisible();
+  expect(screen.getAllByText('脱敏历史 SQL')).toHaveLength(2);
   expect(screen.queryByText(record.sql)).toBeNull();
 });
 
@@ -122,9 +160,16 @@ it.each(['unauthorized','archived'])('allows viewing recent reports without scan
     canRetryFeedback={mode==='archived'} subView="conversation"/>);
   expect(await screen.findByText(/scan-1/)).toBeVisible();
   expect(screen.queryByRole('button',{name:'扫描对话'})).toBeNull();
+  expect(screen.queryByRole('button',{name:'提取完整交互'})).toBeNull();
+  expect(screen.queryByLabelText('对话扫描范围')).toBeNull();
   expect(screen.queryByRole('checkbox')).toBeNull();
   await user.click(screen.getByText(/更早的扫描/));
-  expect(screen.getByText(/scan-0/)).toBeVisible();
+  const table=within(screen.getByRole('table',{name:'扫描历史'}));
+  expect(table.getByRole('columnheader',{name:'登记'})).toBeVisible();
+  expect(table.getByRole('columnheader',{name:'预算阻塞'})).toBeVisible();
+  const row=within(table.getByRole('row',{name:/scan-0/}));
+  expect(row.getAllByRole('cell').map(cell=>cell.textContent)).toEqual(['8','5','2','3','2','1','2','1']);
+  expect(table.getByText(/额度或调查预算受限.*重试/)).toBeVisible();
 });
 
 it('requires new consent after edits and rejects mixed, oversized and invalid batches before sending',async()=>{
@@ -154,7 +199,7 @@ it('requires new consent after edits and rejects mixed, oversized and invalid ba
   await user.click(consent);
   await user.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('JSON');
-  expect(textarea).toHaveValue('');
+  expect(textarea).toHaveValue('not JSON');
   const value=JSON.stringify([record]);
   fireEvent.change(textarea,{target:{value}});
   await user.click(consent);
@@ -171,7 +216,7 @@ it('requires new consent after edits and rejects mixed, oversized and invalid ba
   expect(writes).toEqual([]);
 });
 
-it('clears input after a failed scan, hides raw errors and clears both reports and candidates on revocation',async()=>{
+it('keeps input after a failed scan, hides raw errors and clears both reports and candidates on revocation',async()=>{
   let submissions=0;
   const user=userEvent.setup();
   const candidate={item_id:'c1',question:'订单线索',channel:'coldstart',status:'open',trigger_count:1};
@@ -192,11 +237,12 @@ it('clears input after a failed scan, hides raw errors and clears both reports a
   await user.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('无法确认');
   expect(screen.queryByText(/原始报错/)).toBeNull();
-  expect(input).toHaveValue('');
-  fireEvent.change(input,{target:{value}});
+  expect(input).toHaveValue(value);
+  expect(screen.getByRole('alert')).toHaveTextContent(/code.*ERROR.*request_id.*scan/);
+  expect(authorize).not.toBeChecked();
   await user.click(authorize);
   await user.click(submit);
-  expect(await screen.findByText(/当前无权访问此来源/)).toBeVisible();
+  expect(await screen.findByRole('alert')).toHaveTextContent(/当前无权访问此来源.*code.*ERROR.*request_id.*scan/);
   expect(screen.queryByText(/scan-1/)).toBeNull();
   expect(screen.queryByText('订单线索')).toBeNull();
   expect(screen.queryByLabelText('脱敏 SQL 批次')).toBeNull();
@@ -284,8 +330,9 @@ it('keeps expert edits and the original candidate visible when new conversation 
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
   await user.click(await screen.findByText('订单线索'));
-  expect(await screen.findByText('审定工单')).toBeVisible();
+  expect(screen.getAllByText('审定工单')).toHaveLength(2);
   await user.type(screen.getByLabelText('专家提示'),'核对日期');
+  await user.selectOptions(screen.getByLabelText('对话扫描范围'),'summary');
   await user.click(screen.getByLabelText(/我已获授权/));
   await user.click(screen.getByText('扫描对话'));
   expect(await screen.findByText('扫描 8')).toBeVisible();

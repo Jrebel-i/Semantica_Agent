@@ -59,7 +59,8 @@ it.each([
     return ok({channel:'correction',item_id:'fix',receipt_id:'receipt1',registration_kind,auto_draft_triggered});
   });
   fireEvent.click((await screen.findAllByText(/查看引用/))[0]);
-  fireEvent.click(screen.getByText('纠正这条定义'));
+  const evidence=screen.getByRole('complementary',{name:'本轮引用'});
+  fireEvent.click(within(evidence).getByText('纠正这条定义'));
   const target=screen.getByLabelText('纠错目标');
   expect(target).toBeDisabled();
   expect(target).toHaveValue(ref);
@@ -69,11 +70,8 @@ it.each([
   for(const text of reasons) expect((reason as HTMLTextAreaElement).value).toContain(text);
   fireEvent.change(reason,{target:{value:'退票未排除'}});
   fireEvent.change(screen.getByLabelText('期望定义'),{target:{value:'按出票日\n排除退票'}});
-  if (registration_kind==='created') {
-    vi.stubGlobal('innerWidth',1366);
-    fireEvent(window,new Event('resize'));
-    expect(screen.getByLabelText('期望定义')).toHaveValue('按出票日\n排除退票');
-  }
+  expect(within(screen.getByRole('dialog')).getByLabelText('期望定义')).toHaveValue('按出票日\n排除退票');
+  expect(evidence).toBeInTheDocument();
   fireEvent.click(screen.getByText('提交纠错'));
   expect(await screen.findByText(new RegExp(label))).toHaveTextContent(draft);
   expect(writes).toEqual([[root+'/s1/corrections',{message_id:'m1',target_entity_ref:ref,reason:'退票未排除',expected_definition:'按出票日\n排除退票'}]]);
@@ -87,6 +85,14 @@ function receipt(status:Receipt['status'],adoption:Receipt['adoption']='undecide
     created_at:'2026-12-15T10:00:00Z',updated_at:'2026-12-16T10:00:00Z'};
 }
 const accepted=receipt('adopted_effective','accepted');
+
+it('已采纳但未发布时，回执显示待发布且不能用新知识重问',async()=>{
+  await start(()=>ok({items:[receipt('in_review','accepted'),receipt('in_review','partially_accepted')]}));
+  expect(await screen.findByText('已采纳 · 待发布')).toBeVisible();
+  expect(screen.getByText('部分采纳 · 待发布')).toBeVisible();
+  expect(screen.queryByText('已采纳并生效')).toBeNull();
+  expect(screen.queryByText('用最新知识重新提问')).toBeNull();
+});
 
 it('批量读取本人回执，按消息与个人立场区分同一事项的七种状态',async()=>{
   const reads:URL[]=[];

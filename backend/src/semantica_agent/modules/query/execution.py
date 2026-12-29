@@ -419,6 +419,10 @@ def enqueue(db, plan, marker, *, evaluation_settings=None):
     )
     row.job_id = job.job_id
     db.add(row)
+    if plan.chat_session and not evaluation_settings:
+        from ..distillation.interaction_traces import record_web_execution
+
+        record_web_execution(db, plan, row)
     audit(db, row, "confirm", "authorized")
     return row
 

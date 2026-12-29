@@ -10,7 +10,7 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.modules.documents.models import ZoneADocumentVersion
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput, manifest_digest
+from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
 from semantica_agent.modules.semantics.ledger import analyze
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.validator import load_zone_c
@@ -23,7 +23,7 @@ from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
 from .models import DistillationProposal, DistillationRevision
-from .native_plan import Claim, NativePlan
+from .native_plan import Claim, NativePlan, PlanBlocker
 from .sql_variant_admission import PinnedZoneBCatalog
 from .sql_variant_plan import (
     aggregate_shorthand,
@@ -44,6 +44,7 @@ from .synthesis_preview import (
     publication_closed,
     span_tuple,
 )
+from .synthesis_review import BlockerKind, set_run_blocker
 from .target_triage import _norm_text, is_safe_public_label
 from .topic_evidence import SourceSpan, freeze_topics
 from .usecases import (
@@ -655,6 +656,60 @@ def _freeze_metric_route(link, assets, variant_refs, bound, anchor):
                 link.update(paragraph="", paragraph_sha256="", topic_binding_required=False)
 
 
+def _plan_kind(code: str) -> BlockerKind:
+    if code in {"TABLE_POLICY_DENIED", "SOURCE_DENIED"}:
+        return "authorization"
+    if code in {
+        "FIELD_CONFLICT",
+        "LOGICAL_FIELD_COLLISION",
+        "TABLE_MISMATCH",
+        "GRAIN_MISMATCH",
+        "BINDING_CONFLICT",
+        "BUSINESS_CONFLICT",
+        "RULE_CONFLICT",
+        "METRIC_CONFLICT",
+        "GRAIN_CONFLICT",
+        "VARIANT_CONFLICT",
+        "OWNER_CONFLICT",
+        "TOPIC_CONFLICT",
+        "DRAFT_CONFLICT",
+    }:
+        return "conflict"
+    if code in {
+        "DEPENDENCY_BLOCKED",
+        "DEPENDENCY_UNPROVEN",
+        "DEPENDENCY_AMBIGUOUS",
+        "DEPENDENCY_PERIOD",
+        "DEPENDENCY_CYCLE",
+    }:
+        return "dependency"
+    return "evidence"
+
+
+def _block_target(run, plan):
+    candidates = [
+        c
+        for c in plan.claims
+        if c.statement.target == run.target and c.destination in ("review_blocker", "conflict")
+    ]
+    diagnostics = {}
+    for claim in candidates:
+        diagnostics.update(
+            claim.diagnostics or {claim.blocker_code or "RULE_CONFLICT": claim.reason}
+        )
+    if not diagnostics:
+        diagnostics["DEPENDENCY_BLOCKED"] = "关联目标规划未通过"
+    priority = {"authorization": 0, "conflict": 1, "evidence": 2, "dependency": 3}
+    code = min(diagnostics, key=lambda key: priority[_plan_kind(key)])
+    set_run_blocker(
+        run,
+        kind=_plan_kind(code),
+        code=code,
+        message=diagnostics[code],
+        details={"codes": list(diagnostics)},
+    )
+
+
 def _record_routes(db, runs, claims, user_id, plan):
     has_conflict = any(c.destination == "conflict" for c in plan.claims)
     assets = build_assets(plan.docs, include_yaml=False)
@@ -712,7 +767,7 @@ def _record_routes(db, runs, claims, user_id, plan):
                 # A business conflict can isolate dependents without a SQL diagnostic.
                 # Exclude those runs from the same retry as the conflicting definition.
                 if status == "CONFLICTED" or (c.destination == "review_blocker" and has_conflict):
-                    run.phase, run.blocker = "blocked", c.reason
+                    _block_target(run, plan)
             row.rules = links
             row.reason = next(link["reason"] for link in links if link["status"] == row.status)
             _record(db, run, row, user_id)
@@ -739,7 +794,10 @@ def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
                 f["structured_doc"] != change.structured_doc
                 and f["yaml_content"] != change.yaml_content
             ):
-                run.phase, run.blocker = "blocked", f"{path} 与人工稿存在差异，请核对文件后重新分析"
+                set_run_blocker(
+                    run, kind="conflict", code="DRAFT_CONFLICT",
+                    message=f"业务分歧 · {path} 与人工稿存在差异，请核对文件后重新分析",
+                )
                 return None
         else:
             changes.append(
@@ -765,7 +823,7 @@ def _preview(db, run, changes, plan, settings, user_id, reused_anchors=None):
 
 
 _ACTIVE_PHASES = frozenset({"discovered", "queued", "paused"})
-_TERMINAL_PHASES = frozenset({"merged", "blocked", "cancelled", "failed"})
+_TERMINAL_PHASES = frozenset({"merged", "blocked", "cancelled", "failed", "kept", "superseded"})
 
 
 def eligible_runs(db, project_id, task_id):
@@ -872,9 +930,9 @@ def _materialize(
                 or peer.phase != "merged"
                 or peer.blocker
             ):
-                live.phase, live.blocker = (
-                    "blocked",
-                    "同提案其他目标的冻结版本已变化，请重建完整迁移任务",
+                set_run_blocker(
+                    live, kind="stale", code="PEER_BASELINE_CHANGED",
+                    message="同提案其他目标的冻结版本已变化，请重建完整迁移任务",
                 )
                 return None
             planning_runs.append(peer)
@@ -903,7 +961,8 @@ def _materialize(
     try:
         restricted = _run_restricted(db, planning_run_ids)
     except (AppError, ValueError, TypeError, KeyError):
-        live.phase, live.blocker = "blocked", "受限标识记录无效，请重新分析"
+        set_run_blocker(live, kind="technical", code="INVALID_RESTRICTIONS",
+                        message="受限标识记录无效，请重新分析")
         return None
     claims_by_target: dict[str, list] = defaultdict(list)
     for claim in claims.values():
@@ -927,7 +986,8 @@ def _materialize(
                 )
                 for claim in peer_claims
             ):
-                peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
+                set_run_blocker(peer_run, kind="evidence", code="LABEL_UNPROVEN",
+                                message="目标显示名称需要人工核对")
                 peer_run.version += 1
                 peer_run.updated_at = _utc_now()
                 _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
@@ -954,7 +1014,8 @@ def _materialize(
             or claim.statement.display_label.strip() != canonical_label
             for claim in peer_claims
         ):
-            peer_run.phase, peer_run.blocker = "blocked", "目标显示名称需要人工核对"
+            set_run_blocker(peer_run, kind="evidence", code="LABEL_UNPROVEN",
+                            message="目标显示名称需要人工核对")
             peer_run.version += 1
             peer_run.updated_at = _utc_now()
             _record_dropped_filter_lines(dropped_filter_lines, claims, peer_run.target)
@@ -963,7 +1024,8 @@ def _materialize(
             public_labels[peer_run.target] = canonical_label
     if offending:
         if warehouse and live.proposal_id and live.previous_id and live not in offending:
-            live.phase, live.blocker = "blocked", "同提案其他目标的显示名称需要人工核对"
+            set_run_blocker(live, kind="dependency", code="PEER_LABEL_UNPROVEN",
+                            message="同提案其他目标的显示名称需要人工核对")
             live.version += 1
             live.updated_at = _utc_now()
         return None
@@ -1003,7 +1065,7 @@ def _materialize(
         try:
             return _build_plan(target_claims, excluded)
         except ValueError as exc:
-            if not warehouse and live.source == "migration":
+            if not warehouse and live.source == "migration" and not isinstance(exc, PlanBlocker):
                 raise invalid() from None
             failures = [(live, exc)]
             if warehouse and not live.proposal_id and len(runs) > 1:
@@ -1022,10 +1084,12 @@ def _materialize(
                 if not failures:
                     failures = [(peer, exc) for peer in runs]
             for peer, error in failures:
-                peer.phase = "blocked"
-                peer.blocker = (
-                    str(error)[:256] if type(error) is ValueError else "候选格式错误，需复核原文"
-                )
+                if isinstance(error, PlanBlocker):
+                    set_run_blocker(peer, kind=_plan_kind(error.code), code=error.code,
+                                    message=str(error))
+                else:
+                    set_run_blocker(peer, kind="technical", code="INVALID_CANDIDATE",
+                                    message="候选格式错误，需复核原文")
                 peer.version += 1
                 peer.updated_at = _utc_now()
                 _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
@@ -1050,38 +1114,13 @@ def _materialize(
         final_excluded = _excluded_by_target(db, planning_run_ids, plan=plan)
     if plan.review_blockers:
         blocked_runs = [peer for peer in runs if peer.target in plan.blocked_targets]
-        if warehouse and not live.proposal_id and 0 < len(blocked_runs) < len(runs):
-            for peer in blocked_runs:
-                _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
-                peer.phase = "blocked"
-                peer.blocker = next(
-                    (
-                        c.reason[:256]
-                        for c in plan.claims
-                        if c.statement.target == peer.target and c.destination == "review_blocker"
-                    ),
-                    "目标规划未通过",
-                )
-                peer.version += 1
-                peer.updated_at = _utc_now()
-                offending.append(peer)
-            return None
-        first = plan.review_blockers[0]
-        for claim in claims.values():
-            if claim.destination in (
-                "metric",
-                "rule",
-                "topic",
-                "pending_metrics",
-                "unassigned",
-                "scenario",
-            ):
-                claim.route(
-                    "review_blocker", "", f"[{first['code']}] 同批存在阻断项：{first['message']}"
-                )
-                claim.paragraph = claim.paragraph_sha256 = ""
-        plan.reset_outputs()
-        changes = []
+        for peer in blocked_runs or runs:
+            _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
+            _block_target(peer, plan)
+            peer.version += 1
+            peer.updated_at = _utc_now()
+            offending.append(peer)
+        return None
     _prune_excluded_fresh_bindings(plan, final_excluded)
     reused_refs: list[str] = []
     reused_anchors = _merge_reused_evidence(
@@ -1106,20 +1145,21 @@ def _materialize(
     anchors = [*fresh, *reused_anchors]
     if not publication_closed(db, planning_runs, anchors, plan.bindings, reused_refs):
         for peer in runs:
-            peer.phase, peer.blocker = "blocked", "隔离来源与提案证据重叠，请重新分析"
+            set_run_blocker(peer, kind="technical", code="QUARANTINE_OVERLAP",
+                            message="隔离来源与提案证据重叠，请重新分析")
             peer.version += 1
             peer.updated_at = _utc_now()
         return None
     if len(runs) > 1:
         with db.begin_nested() as routes:
             _record_routes(db, runs, claims, user_id, plan)
-            conflicts = [(peer, peer.blocker) for peer in runs if peer.blocker]
+            conflicts = [peer for peer in runs if peer.blocker]
             if 0 < len(conflicts) < len(runs):
                 routes.rollback()
         if 0 < len(conflicts) < len(runs):
-            for peer, reason in conflicts:
+            for peer in conflicts:
                 _record_dropped_filter_lines(dropped_filter_lines, claims, peer.target)
-                peer.phase, peer.blocker = "blocked", reason[:256]
+                _block_target(peer, plan)
                 peer.version += 1
                 peer.updated_at = _utc_now()
                 offending.append(peer)
@@ -1131,7 +1171,8 @@ def _materialize(
         and live.proposal_id
         and any(c.destination == "conflict" for c in claims.values())
     ):
-        live.phase, live.blocker = "blocked", "业务分歧 · 关联目标仍有未核实的口径"
+        set_run_blocker(live, kind="conflict", code="RULE_CONFLICT",
+                        message="业务分歧 · 关联目标仍有未核实的口径")
         return None
     if any(r.blocker for r in runs):
         return None
@@ -1168,54 +1209,20 @@ def _materialize(
         )
         if any(ref not in assets or not assets[ref].sql_eligible for ref in plan.physical):
             raise invalid()
-    if (
-        not changes
-        and not plan.review_blockers
-        and not (live.proposal_id and live.source != "migration")
-    ):
+    if not changes and not (live.proposal_id and live.source != "migration"):
         return None
     if live.proposal_id:
-        if plan.review_blockers:
-            if live.previous_id or live.source != "migration":
-                live.phase, live.blocker = "blocked", plan.review_blockers[0]["message"][:256]
-            return None
         return _preview(db, live, changes, plan, settings, user_id, reused_anchors=reused_anchors)
-    pending = []
-    if plan.review_blockers:
-        files, bases, manifest = [], {}, manifest_digest([])
-        unique = {
-            (b["target_ref"], b["code"], b["location"], b["message"]): b
-            for b in plan.review_blockers
-        }
-        diagnostics = list(unique.values())
-        impact = dict(
-            review_only_blocker=True,
-            blocker_codes=list(dict.fromkeys(b["code"] for b in diagnostics)),
-            sql_variant_diagnostics=diagnostics,
-            affected_metrics=list(dict.fromkeys(b["target_ref"] for b in diagnostics)),
-        )
-        pending = [
-            PendingVerificationItemInput(
-                item_id="pnd_" + digest(*key)[:12],
-                target_ref=b["target_ref"],
-                description=f"[{b['code']}] {b['message']}"[:512],
-                required=True,
-                status="UNRESOLVED",
-            ).model_dump()
-            for key, b in unique.items()
-        ]
-    else:
-        result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
-        files = [asdict(f) for f in result.prepared_files]
-        bases, manifest, impact = result.base_commits, result.manifest_sha256, result.impact_summary
-        freeze_topics(db, live.project_id, files, impact, plan.bindings, 1)
-    quarantined_pending = quarantined_items(
+    result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
+    files = [asdict(f) for f in result.prepared_files]
+    bases, manifest, impact = result.base_commits, result.manifest_sha256, result.impact_summary
+    freeze_topics(db, live.project_id, files, impact, plan.bindings, 1)
+    pending = quarantined_items(
         db, planning_runs, restricted=restricted, public_labels=public_labels
     )
-    pending.extend(quarantined_pending)
     summary = (
-        f"跨篇迁移（已核验入稿，隔离 {len(quarantined_pending)} 条待核实来源）"
-        if quarantined_pending
+        f"跨篇迁移（已核验入稿，隔离 {len(pending)} 条待核实来源）"
+        if pending
         else "跨篇迁移，待人工核对"
     )
     if reused_anchors and not impact["changed_keys"]:
@@ -1234,37 +1241,36 @@ def _materialize(
         .where(
             DistillationProposal.project_id == live.project_id,
             DistillationProposal.source == "migration",
-            DistillationProposal.status.in_(
-                ("pending_review",) if plan.review_blockers else ("pending_review", "approved")
-            ),
+            DistillationProposal.status.in_(("pending_review", "approved")),
             DistillationRevision.manifest_sha256 == manifest,
         )
     )
     for proposal, revision in prior:
+        previous = verify_review_evidence(revision)
+        rev_items = json.loads(revision.evidence_items_json)
+        manual_ids = {
+            s["source_id"]
+            for s in previous.get("merged_sources") or ()
+            if s.get("source") == "manual" and s.get("source_id")
+        }
+        comparable_items = (
+            [item for item in rev_items if item.get("evidence_id") not in manual_ids]
+            if manual_ids
+            else rev_items
+        )
         if (
-            json.loads(revision.evidence_items_json) != anchors
+            comparable_items != anchors
             or json.loads(revision.evidence_refs_json) != reused_refs
             or json.loads(revision.pending_items_json) != pending
         ):
             continue
-        previous = verify_review_evidence(revision)
-        if plan.review_blockers:
-            if (
-                not previous.get("review_only_blocker")
-                or previous.get("sql_variant_diagnostics") != diagnostics
-            ):
-                continue
-        elif previous.get("topic_evidence") != impact.get("topic_evidence"):
+        if previous.get("topic_evidence") != impact.get("topic_evidence"):
             continue
         for peer in runs:
             peer.proposal_id = proposal.proposal_id
             peer.revision = proposal.current_revision
         db.flush()
-        if (
-            proposal.current_revision == 1
-            and proposal.status == "pending_review"
-            and not plan.review_blockers
-        ):
+        if proposal.current_revision == 1 and proposal.status == "pending_review":
             if _maybe_auto_approve_in_session(
                 db,
                 project=project,

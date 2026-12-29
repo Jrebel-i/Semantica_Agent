@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from sqlalchemy import JSON, DateTime, Index, String, func, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -34,7 +34,7 @@ from .feedback_router import authorized
 ScanChannel = Literal["conversation", "coldstart"]
 
 
-class Window(BaseModel):
+class ScanWindow(BaseModel):
     model_config = ConfigDict(extra="forbid")
     start: AwareDatetime
     end: AwareDatetime
@@ -48,6 +48,10 @@ class Window(BaseModel):
         return self
 
 
+class Window(ScanWindow):
+    mode: Literal["summary", "interaction"] | None = None
+
+
 class HistoryRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
@@ -56,7 +60,7 @@ class HistoryRecord(BaseModel):
     sql: str = Field(min_length=1, max_length=8000, repr=False)
 
 
-class HistoryWindow(Window):
+class HistoryWindow(ScanWindow):
     mode: Literal["mapped", "discovery"] = "mapped"
     min_frequency: int = Field(strict=True, ge=1, le=100)
     records: list[HistoryRecord] = Field(min_length=1, max_length=100, repr=False)
@@ -76,7 +80,7 @@ class ScanFailure(BaseModel):
 
 
 class ScanReport(BaseModel):
-    mode: Literal["mapped", "discovery"] | None = None
+    mode: Literal["mapped", "discovery", "interaction"] | None = None
     error_buckets: dict[str, int] = Field(default_factory=dict)
     structured_failures: list[ScanFailure] = Field(default_factory=list)
 
@@ -90,11 +94,46 @@ class ScanReport(BaseModel):
     release_id: str
     scanned: int = 0
     deduplicated: int = 0
+    registered: int = 0
+    budget_blocked: int = 0
     queued: int = 0
     drafted: int = 0
     failed: int = 0
     skipped: int = 0
     failures: list[str] = Field(default_factory=list)
+
+    _admission_errors: dict[str, str] = PrivateAttr(default_factory=dict)
+    _prior_versions: dict[str, int] = PrivateAttr(default_factory=dict)
+
+    def register(self, row, receipt):
+        """Return whether this item needs live outcome tracking, even if blocked."""
+        if receipt.registration_kind == "created":
+            self.registered += 1
+        if receipt.auto_draft_triggered:
+            self.queued += 1
+            return True
+        if receipt.registration_kind != "created" and (
+            row.status != "BUDGET_EXHAUSTED"
+            or (
+                row.item_id in self._prior_versions
+                and row.content_version == self._prior_versions[row.item_id]
+            )
+        ):
+            self.deduplicated += 1
+            return False
+        if row.status == "open":
+            return True
+        if row.item_id not in self._admission_errors:
+            self._admission_errors[row.item_id] = row.status
+            self.record_failure(row.item_id, row.status)
+        return True
+
+    def record_failure(self, item_id, status):
+        self.failed += 1
+        if status == "BUDGET_EXHAUSTED":
+            self.budget_blocked += 1
+        self.error_buckets[status] = self.error_buckets.get(status, 0) + 1
+        self.failures.append(f"{item_id} 来源已失效或补证未完成（{status}）")
 
     def reject(self, index, code="SQL_OUT_OF_WINDOW_OR_DUPLICATE"):
         self.error_buckets[code] = self.error_buckets.get(code, 0) + 1
@@ -181,7 +220,7 @@ def _templates(payload, manifest, report):
     return sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0]))
 
 
-def _sql(db, scope, payload, groups, report, existing):
+def _sql(db, scope, payload, groups, report, existing, origin):
     issued = set()
     for template, records in groups:
         fresh = {}
@@ -199,7 +238,7 @@ def _sql(db, scope, payload, groups, report, existing):
             if len(issued) >= payload.limit and template not in issued:
                 report.skipped += 1
                 continue
-            row = feedback.record(
+            row, receipt = feedback.register(
                 db,
                 **scope,
                 ref=ref,
@@ -209,14 +248,20 @@ def _sql(db, scope, payload, groups, report, existing):
                 tables=hint.tables,
                 scope_version=template,
             )
+            refs = set(row.details.get("source_refs", []))
+            refs.add("模板 " + template[:16])
+            if origin:
+                refs.add("授权报表" if origin == "report" else "DTB 审计")
             row.details = dict(
-                row.details, source_kind="sql", source_refs=["模板 " + template[:16]]
+                row.details,
+                source_kind="sql",
+                source_refs=sorted(refs),
+                requires_manual_review=True,
             )
-            if row.trigger_count == 1:
+            if receipt.registration_kind == "created":
                 issued.add(template)
+            if report.register(row, receipt):
                 yield row.item_id
-            else:
-                report.deduplicated += 1
 
 
 def _conversation(db, scope, payload, report, existing):
@@ -244,7 +289,7 @@ def _conversation(db, scope, payload, report, existing):
         if accepted >= payload.limit:
             report.skipped += 1
             continue
-        row = feedback.record(
+        row, receipt = feedback.register(
             db,
             **scope,
             ref=clue.source_ref,
@@ -257,11 +302,10 @@ def _conversation(db, scope, payload, report, existing):
         refs = sorted(set(row.details.get("source_refs", []) + clue.references))[:40]
         row.details = dict(row.details, source_refs=refs, source_kind=clue.kind)
         seen.add(key)
-        if row.trigger_count == 1:
+        if receipt.registration_kind == "created":
             accepted += 1
+        if report.register(row, receipt):
             yield row.item_id
-        else:
-            report.deduplicated += 1
 
 
 def scan(request, pid, payload, channel):
@@ -269,17 +313,21 @@ def scan(request, pid, payload, channel):
     actor = authorized(request, pid)
     require_permission(actor, "ask:chat", project_id=pid)
     uid = actor.user.user_id
-    factory = create_session_factory(state.engine)
+    return run_scan(state.engine, state.settings, pid, uid, payload, channel)
+
+
+def run_scan(engine, settings, pid, uid, payload, channel, *, origin=None):
+    factory = create_session_factory(engine)
     if channel == "coldstart":
         with factory() as db:
             project = db.get(Project, pid)
             if not project or project.project_type != "warehouse" or project.status != "active":
                 raise feedback.invalid()
-    view = read_release(state.engine, state.settings, pid, user_id=uid)
+    view = read_release(engine, settings, pid, user_id=uid)
     report = ScanReport(
         scan_id=uuid4().hex,
         channel=channel,
-        mode=payload.mode if channel == "coldstart" else None,
+        mode=None if payload.mode == "summary" else payload.mode,
         start=payload.start,
         end=payload.end,
         created_at=_utc_now(),
@@ -308,23 +356,37 @@ def scan(request, pid, payload, channel):
             feedback.Feedback.release_id == view.release_id,
             feedback.Feedback.channel == channel,
         )
+        report._prior_versions = {
+            item_id: version
+            for item_id, version in db.execute(
+                select(feedback.Feedback.item_id, feedback.Feedback.content_version).where(
+                    feedback.Feedback.project_id == pid,
+                    feedback.Feedback.release_id == view.release_id,
+                    feedback.Feedback.channel == channel,
+                )
+            ).all()
+        }
         refs = select(feedback.Mention.source_ref).where(feedback.Mention.item_id.in_(cases))
         if groups is not None:
             refs = refs.where(
                 feedback.Mention.source_ref.in_([ref for _, group in groups for ref in group])
             )
-        if report.mode == "discovery":
-            check_scope(db, state.settings, pid, view.manifest)
+        if report.mode == "interaction":
+            from .conversations import enqueue_interactions
+
+            origin = "interaction"
+            created = enqueue_interactions(db, scope, payload, report, cases)
+        elif report.mode == "discovery":
+            check_scope(db, settings, pid, view.manifest)
             _discover(db, pid, uid, view.manifest["b_version"], groups, payload, report)
             created = []
         else:
             existing = set(db.scalars(refs))
             created = list(
-                _sql(db, scope, payload, groups, report, existing)
+                _sql(db, scope, payload, groups, report, existing, origin)
                 if groups is not None
                 else _conversation(db, scope, payload, report, existing)
             )
-        report.queued = len(created)
         db.add(
             Scan(
                 scan_id=report.scan_id,
@@ -332,7 +394,12 @@ def scan(request, pid, payload, channel):
                 user_id=uid,
                 channel=channel,
                 created_at=report.created_at,
-                receipt=dict(report=report.model_dump(mode="json"), ids=created),
+                receipt=dict(
+                    report=report.model_dump(mode="json"),
+                    ids=list(dict.fromkeys(created)),
+                    admission_errors=report._admission_errors,
+                    origin=origin,
+                ),
             )
         )
     return report
@@ -529,12 +596,22 @@ def scans(request: Request, project_id: str, channel: ScanChannel) -> ApiEnvelop
         reports = []
         for row in rows:
             outcome = ScanReport.model_validate(row.receipt["report"])
+            # Admission errors are appended after input validation. Preserve input
+            # failures and the original queue count while replacing live outcomes.
+            admission = row.receipt.get("admission_errors", {})
+            if admission:
+                outcome.failed -= len(admission)
+                outcome.budget_blocked = 0
+                del outcome.failures[-len(admission) :]
+                for status in admission.values():
+                    outcome.error_buckets[status] -= 1
+                    if not outcome.error_buckets[status]:
+                        del outcome.error_buckets[status]
             for key in row.receipt["ids"]:
                 item = items.get(key)
                 if item and item.details.get("proposal_id"):
                     outcome.drafted += 1
                 elif not item or item.status != "open":
-                    outcome.failed += 1
-                    outcome.failures.append(f"{key} 来源已失效或补证未完成")
+                    outcome.record_failure(key, item.status if item else "SOURCE_UNAVAILABLE")
             reports.append(outcome)
     return reply(request, reports)

@@ -4,7 +4,7 @@ import { Button } from './ui/Button';
 import { SelectField } from './ui/FormControls';
 import { PageControls } from './ui/PageControls';
 import { TableContainer } from './ui/TableContainer';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, SubmissionErrorView, type RequestViewState, type SubmissionError } from './RequestStateView';
@@ -32,9 +32,7 @@ export function useSystemRecords<T extends Row, D extends T = T>({
   const [list, setList] = useState<Read<Page<T>>>({ kind: 'loading' });
   const [detail, setDetail] = useState<Read<D> | null>(null);
   const [selectedId, select] = useState<string | null>(null);
-  const focus = useDetailFocus(selectedId);
-  const scroll = useRef<HTMLDivElement>(null);
-  const savedTop = useRef(0);
+  const focus = useDetailFocus();
 
   const currentPage = useRef(1);
   const loadPage = useCallback(async (page: number) => {
@@ -62,31 +60,17 @@ export function useSystemRecords<T extends Row, D extends T = T>({
     details.abort();
     select(null);
     setDetail(null);
-    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
-      const origin = focus.origin.current;
-      focus.origin.current = null;
-      if (origin?.isConnected) {
-        queueMicrotask(() => {
-          if (origin.isConnected) origin.focus();
-        });
-      }
-    }
+    focus.origin.current = null;
   }, [details, focus.origin]);
 
   useEffect(() => {
     back();
-    savedTop.current = 0;
     void loadPage(1);
     return () => { pages.abort(); details.abort(); };
   }, [back, pages, details, loadPage]);
 
-  useLayoutEffect(() => {
-    if (selectedId === null && scroll.current) scroll.current.scrollTop = savedTop.current;
-  }, [selectedId]);
-
   async function openDetail(id: string) {
     if (focus.origin.current?.getAttribute('data-row-id') !== id) focus.origin.current = null;
-    if (scroll.current) savedTop.current = scroll.current.scrollTop;
     select(id);
     const { signal } = details.next();
     setDetail({ kind: 'loading' });
@@ -100,7 +84,7 @@ export function useSystemRecords<T extends Row, D extends T = T>({
         requestId: result.requestId, onRetry: () => void openDetail(id) });
     }
   }
-  return { list, detail, selectedId, focus, scroll, currentPage, loadPage, openDetail, back, idOf };
+  return { list, detail, selectedId, focus, currentPage, loadPage, openDetail, back, idOf };
 }
 
 type Records<T extends Row, D extends T> = ReturnType<typeof useSystemRecords<T, D>>;
@@ -113,7 +97,7 @@ export function SystemRecordList<T extends Row, D extends T>({ records, name, em
   empty: Extract<RequestViewState, { kind: 'empty' }>;
   children: (row: T) => ReactNode;
 }) {
-  const { list, scroll, focus, selectedId, idOf, openDetail, loadPage } = records;
+  const { list, focus, selectedId, idOf, openDetail, loadPage } = records;
   if (list.kind !== 'ready') return <RequestStateView state={list} />;
   const { items, total, page, total_pages } = list.data;
   if (!items.length) return <RequestStateView state={empty} />;
@@ -122,7 +106,7 @@ export function SystemRecordList<T extends Row, D extends T>({ records, name, em
     <div data-testid={name + '-total-count'} className="text-[13px] text-[var(--sub)]">
       共 {total} {name === 'jobs' ? '个任务' : '条（服务端统计）'}
     </div>
-    <TableContainer stickyHeader ref={scroll} aria-label={label} data-testid={name + '-list-scroll'} className="max-h-[55vh]">
+    <TableContainer stickyHeader aria-label={label} data-testid={name + '-list-scroll'} className="max-h-[55vh]">
       <table className="whitespace-nowrap">
         <thead><tr>{columns.map(col => <th key={col} scope="col">{col}</th>)}</tr></thead>
         <tbody>{items.map(row => {
@@ -150,7 +134,7 @@ export function SystemRecordDetail<T extends Row, D extends T>({ records, backLa
   const { detail, focus, back } = records;
   if (!detail) return <p className="text-[13px] text-[var(--muted)]">{empty}</p>;
   return <div className="min-w-0 space-y-3">
-    <Button size="sm" ref={focus.back} onClick={back} leadingIcon={<ArrowLeft size={16} />}>{backLabel}</Button>
+    <Button size="sm" onClick={() => { focus.restore(); back(); }} leadingIcon={<ArrowLeft size={16} />}>{backLabel}</Button>
     {detail.kind === 'ready' ? children(detail.data) : <RequestStateView state={detail} />}
   </div>;
 }

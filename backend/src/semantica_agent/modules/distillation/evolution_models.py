@@ -61,7 +61,6 @@ class ZoneBGrainDeclaration(Base):
 class ProjectEvolutionPolicy(Base):
     __tablename__ = "project_evolution_policies"
     __table_args__ = (
-        sa.CheckConstraint("approval_mode IN ('manual_all','tiered_auto')", name="approval_mode"),
         sa.CheckConstraint("daily_llm_call_budget >= 0", name="daily_budget"),
         sa.CheckConstraint("auto_alignment_daily_cap >= 0", name="alignment_cap"),
         sa.CheckConstraint(
@@ -74,12 +73,13 @@ class ProjectEvolutionPolicy(Base):
     project_id: Mapped[str] = mapped_column(
         sa.String(64), sa.ForeignKey("projects.project_id"), primary_key=True
     )
-    approval_mode: Mapped[str] = mapped_column(sa.String(24), server_default="manual_all")
     auto_alignment_on_b_drift: Mapped[bool] = mapped_column(server_default=sa.false())
     auto_alignment_enabled: Mapped[bool] = mapped_column(server_default=sa.false())
     auto_alignment_actor_user_id: Mapped[str | None] = mapped_column(sa.String(64))
     auto_alignment_daily_cap: Mapped[int] = mapped_column(server_default="10")
-    tier0_auto_enabled: Mapped[bool] = mapped_column(server_default=sa.false())
+    allow_interaction_upload: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=False, server_default=sa.false()
+    )
     allow_mcp_knowledge_contributions: Mapped[bool] = mapped_column(
         sa.Boolean, nullable=False, default=False, server_default=sa.false()
     )

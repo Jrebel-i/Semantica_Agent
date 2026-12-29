@@ -72,7 +72,7 @@ export function PersonalModelsPanel({ models, initialAgent, onBind }: {
           <Notice tone="success">默认模型已从 {previousDefault} 切换为 {model.model_id}。</Notice>}
         {unavailable > 0 && <Notice tone="warning">已保留 {unavailable} 个暂不可用的选择，恢复授权后生效。</Notice>}
       </Panel>
-      <div className="grid gap-3 sm:grid-cols-[1fr_12rem]">
+      <div className="grid gap-3 grid-cols-[1fr_12rem]">
         <TextField id="model-search" label="搜索模型" type="search" size="medium" placeholder="搜索模型名称" value={query} onValue={setQuery} />
         <SelectField id="model-filter" label="筛选模型" size="medium" value={filter} onChange={e => setFilter(e.target.value)}>
           <option value="all">全部模型</option><option value="selected">已选模型</option><option value="vision">支持图片</option>

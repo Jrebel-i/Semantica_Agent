@@ -15,23 +15,124 @@ from semantica_agent.modules.projects.pg_scope import (
     authorize_evolution_scope,
     authorize_job_budget_scope,
 )
-from semantica_agent.modules.semantics.models import ZoneCFile
-from semantica_agent.modules.semantics.validator import load_strict_yaml
 
-from . import approved_evidence
 from .evolution_models import EvolutionRevisionSource, EvolutionSignal
 from .evolution_models import ProjectDailyBudget as Budget
 from .evolution_models import ProjectEvolutionPolicy as Policy
 from .feedback import PREFIXES, Feedback, Mention
-from .models import DistillationProposal, DistillationRevision
-from .usecases import (
-    EvidenceAnchorInput,
-    PendingVerificationItemInput,
-    reviewed_files,
-    verify_review_evidence,
-)
 
-_MANUAL = (False, "manual_all")
+
+def _verified_rules(links, status):
+    return {
+        (link["fingerprint"], tuple(sorted(link.get("mention_ids", []))))
+        for link in links
+        if link.get("status") == status and link.get("fingerprint")
+    }
+
+
+def verified_migration(db, rev, changed_refs):
+    """Every merged source needs its own clean history, including reused runs."""
+    from .evidence_ledger import Decision, Evidence, Run
+    from .synthesis_review import requires_migration_review
+
+    runs = list(
+        db.scalars(select(Run).filter_by(project_id=rev.project_id, proposal_id=rev.proposal_id))
+    )
+    if (
+        not runs
+        or any(
+            run.source != "migration"
+            or run.previous_id
+            or run.revision != rev.revision
+            or run.phase != "merged"
+            or run.blocker
+            for run in runs
+        )
+        or requires_migration_review(db, rev.project_id, rev.proposal_id)
+    ):
+        return False
+    if db.scalar(
+        select(EvolutionRevisionSource.id)
+        .where(
+            EvolutionRevisionSource.project_id == rev.project_id,
+            EvolutionRevisionSource.proposal_id == rev.proposal_id,
+            EvolutionRevisionSource.source_type.not_in(("zone_a", "zone_b", "zone_c")),
+        )
+        .limit(1)
+    ):
+        return False
+    ids = {run.run_id for run in runs}
+    verified = {}
+    merged = set()
+    for run_id, key, status, links in db.execute(
+        select(Decision.run_id, Decision.fingerprint, Decision.status, Decision.rules)
+        .where(Decision.run_id.in_(ids))
+        .order_by(Decision.version)
+        .execution_options(yield_per=128)
+    ):
+        if status not in ("PENDING", "EXTRACTED", "VERIFIED", "MERGED", "EXCLUDED"):
+            return False
+        identity = run_id, key
+        if status == "VERIFIED":
+            rules = _verified_rules(links, status)
+            if identity in merged or not rules or len(rules) != len(links):
+                return False
+            verified[identity] = rules
+        elif status == "MERGED":
+            rules = _verified_rules(links, status)
+            if len(rules) != len(links) or verified.get(identity) != rules:
+                return False
+            merged.add(identity)
+        elif identity in verified:
+            return False
+    for run_id, key, status, required, links in db.execute(
+        select(
+            Evidence.run_id,
+            Evidence.fingerprint,
+            Evidence.status,
+            Evidence.required,
+            Evidence.rules,
+        )
+        .where(Evidence.run_id.in_(ids))
+        .execution_options(yield_per=128)
+    ):
+        if status == "EXCLUDED" and not required:
+            continue
+        identity = run_id, key
+        if (
+            status != "MERGED"
+            or identity not in merged
+            or not links
+            or len(links) != len(verified[identity])
+            or _verified_rules(links, status) != verified[identity]
+        ):
+            return False
+        ids.discard(run_id)
+    if ids:
+        return False
+    # A supplement can precede its draft and has no target ref until the asset exists.
+    targets = {run.target.strip().casefold() for run in runs}
+    supplements = db.scalars(
+        select(Feedback.details["missing_concepts"]).where(
+            Feedback.project_id == rev.project_id,
+            Feedback.channel == "gaps",
+            Feedback.details["source_kind"].as_string() == "mcp_supplement",
+            Feedback.status.not_in(("closed", "rejected")),
+        )
+    )
+    if any(term.strip().casefold() in targets for terms in supplements for term in terms):
+        return False
+    # A correction can precede its generated draft. Do not bypass that review window.
+    return not db.scalar(
+        select(Feedback.item_id)
+        .where(
+            Feedback.project_id == rev.project_id,
+            Feedback.channel == "correction",
+            Feedback.details["target_entity_ref"].as_string().in_(changed_refs),
+            Feedback.status.not_in(("closed", "rejected")),
+        )
+        .limit(1)
+    )
 
 
 def _manual_marker(data):
@@ -80,233 +181,6 @@ def requires_manual_review(db, rev):
         or (ref or "").startswith(("mcp_corr:", "mcp_supp:"))
         for details, fields, ref in rows
     )
-
-
-def _verified_feedback(db, rev, source, *, target_ref, target_path):
-    refs = json.loads(rev.evidence_refs_json)
-    if (
-        not isinstance(refs, list)
-        or len(refs) != 1
-        or not isinstance(refs[0], str)
-        or not refs[0].startswith(PREFIXES[source])
-    ):
-        return False
-    origin = db.get(Feedback, refs[0], populate_existing=True)
-    if (
-        not origin
-        or origin.project_id != rev.project_id
-        or origin.channel != source
-        or origin.status != "RESOLVED"
-        or origin.details.get("proposal_id") != rev.proposal_id
-        or origin.details.get("target_entity_ref") not in ("", None, target_ref)
-        or _manual_marker(origin.details)
-        or origin.details.get("expected_definition")
-        or origin.details.get("alternatives")
-        or origin.details.get("is_user_correction_claim")
-        or origin.details.get("user_correction_claim")
-        or any(ref.startswith("COR-") for ref in origin.details.get("evidence_refs", []))
-    ):
-        return False
-    initial = db.scalar(
-        select(DistillationRevision)
-        .where(
-            DistillationRevision.project_id == rev.project_id,
-            DistillationRevision.proposal_id == rev.proposal_id,
-            DistillationRevision.revision == 1,
-        )
-        .execution_options(populate_existing=True)
-    )
-    if not initial or json.loads(initial.evidence_refs_json) != refs:
-        return False
-    initial_impact = verify_review_evidence(initial)
-    initial_files, _ = reviewed_files(initial)
-    if (
-        initial_impact.get("changed_keys")
-        != [dict(kind="concept", change="modified", ref=target_ref, file_path=target_path)]
-        or len(initial_files) != 1
-        or initial_files[0]["file_path"] != target_path
-        or initial_files[0]["operation"] != "update"
-    ):
-        return False
-    anchors = json.loads(rev.evidence_items_json)
-    attempt = origin.details["attempts"][-1]
-    if (
-        not isinstance(anchors, list)
-        or not anchors
-        or anchors != json.loads(initial.evidence_items_json)
-        or attempt["status"] != "RESOLVED"
-        or attempt["job"] != origin.job_id
-        or attempt["evidence"] != anchors
-    ):
-        return False
-    for raw in anchors:
-        anchor = EvidenceAnchorInput.model_validate(raw, strict=True)
-        if (
-            not raw.get("evidence_id")
-            or raw.get("source_type") not in ("zone_a", "zone_b", "zone_c")
-            or anchor.authority in ("correction", "user_correction", "user_correction_claim")
-            or not anchor.version_id
-            or not (anchor.target_ref or anchor.doc_id)
-            or any(isinstance(v, str) and v.startswith("COR-") for v in raw.values())
-            or raw.keys() - EvidenceAnchorInput.model_fields.keys()
-        ):
-            return False
-    return True
-
-
-def _tier_zero(db, project_id, revision_id, source):
-    """Only spacing edits to one existing, otherwise unchanged concept description."""
-    current = db.execute(
-        select(DistillationRevision, DistillationProposal.evidence_refs_json)
-        .join(
-            DistillationProposal,
-            DistillationProposal.proposal_id == DistillationRevision.proposal_id,
-        )
-        .where(
-            DistillationProposal.project_id == project_id,
-            DistillationProposal.source == source,
-            DistillationProposal.status == "pending_review",
-            DistillationProposal.current_revision == DistillationRevision.revision,
-            DistillationRevision.project_id == project_id,
-            DistillationRevision.revision_id == revision_id,
-        )
-        .execution_options(populate_existing=True)
-    ).one_or_none()
-    if current is None:
-        return False
-    rev, proposal_refs = current
-    if (
-        json.loads(proposal_refs) != json.loads(rev.evidence_refs_json)
-        or not rev.base_c_commit
-        or any(
-            json.loads(value) != []
-            for value in (
-                rev.conflicts_json,
-                rev.field_pairs_json,
-                rev.ambiguous_candidates_json,
-            )
-        )
-        or json.loads(rev.clarifications_json) != {}
-    ):
-        return False
-    pending = json.loads(rev.pending_items_json)
-    if not isinstance(pending, list) or any(
-        PendingVerificationItemInput.model_validate(item, strict=True).status != "RESOLVED"
-        for item in pending
-    ):
-        return False
-    impact = verify_review_evidence(rev)
-    if impact.get("risk_level") not in (None, "L0"):
-        return False
-    if set(impact) - {
-        "risk_level",
-        "changed_keys",
-        "affected_metrics",
-        "affected_entities",
-        "scoped_assets",
-        "review_dependencies",
-        "reverse_dependencies",
-        "unedited_checked_files",
-        "evidence_parents",
-    }:
-        return False
-    if any(
-        impact.get(key) != []
-        for key in ("affected_metrics", "scoped_assets", "reverse_dependencies")
-    ):
-        return False
-    dependencies = impact["review_dependencies"]
-    if len(dependencies) != 2 or any(d["physical"] is not False for d in dependencies):
-        return False
-    (change,) = impact["changed_keys"]
-    (file,), _ = reviewed_files(rev)
-    approved_evidence.check_parents(db, db.get(Project, project_id), [file], impact)
-    path = file["file_path"]
-    ref = change["ref"]
-    if (
-        change != dict(kind="concept", change="modified", ref=ref, file_path=path)
-        or not ref.startswith("concept:")
-        or impact["affected_entities"] != [ref]
-        or file["operation"] != "update"
-        or not path.startswith("ontology/")
-        or not path.endswith(".ontology.yaml")
-        or not file["base_commit"]
-        or not _verified_feedback(db, rev, source, target_ref=ref, target_path=path)
-    ):
-        return False
-    original = db.scalar(
-        select(ZoneCFile.yaml_content).where(
-            ZoneCFile.project_id == project_id,
-            ZoneCFile.file_path == path,
-            ZoneCFile.commit_sha == file["base_commit"],
-        )
-    )
-    if not original:
-        return False
-    before, after = map(load_strict_yaml, (original, file["yaml_content"]))
-
-    def description(document):
-        (concept,) = [
-            c for c in document["ontology"] if c["annotations"]["semantica"]["ref"] == ref
-        ]
-        return concept.pop("description")
-
-    old, new = description(before), description(after)
-    return (
-        old != new
-        and bool(old.split())
-        and old.split() == new.split()
-        and json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
-    )
-
-
-def resolve_effective_approval_mode(
-    db,
-    settings,
-    project_id,
-    *,
-    proposal_source,
-    has_topic_disclosure,
-    is_user_correction_claim,
-    is_evidence_only,
-    risk_level=None,
-    revision_id=None,
-    actor_user_id=None,
-) -> tuple[bool, str]:
-    if (
-        getattr(settings, "distillation_require_manual_approval", True) is not False
-        or proposal_source not in ("gaps", "coldstart")
-        or risk_level not in (None, "L0")
-        or not revision_id
-        or not actor_user_id
-        or any(
-            flag is not False
-            for flag in (has_topic_disclosure, is_user_correction_claim, is_evidence_only)
-        )
-    ):
-        return _MANUAL
-    try:
-        with db.begin_nested():
-            authorize_evolution_scope(db, project_id=project_id, actor_user_id=actor_user_id)
-            mode = db.scalar(
-                select(Policy.approval_mode).where(
-                    Policy.project_id == project_id, Policy.tier0_auto_enabled.is_(True)
-                )
-            )
-            if mode == "tiered_auto":
-                rev = db.scalar(
-                    select(DistillationRevision).filter_by(
-                        project_id=project_id, revision_id=revision_id
-                    )
-                )
-                if not rev or requires_manual_review(db, rev):
-                    return _MANUAL
-                if _tier_zero(db, project_id, revision_id, proposal_source):
-                    return True, mode
-    except Exception:
-        # Missing privileges, stale evidence and unrecognized revisions all require review.
-        return _MANUAL
-    return _MANUAL
 
 
 @dataclass(frozen=True)

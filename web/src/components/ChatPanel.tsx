@@ -175,7 +175,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </div>
     <div className={isWelcome ? 'ask-home' : 'ask-dock'}>
       {isWelcome && <Welcome project={project} />}
-      <div className="wb-composer min-w-0 space-y-2 border-[var(--control-border)] bg-[var(--sheet)] p-3 focus-within:ring-2 focus-within:ring-[var(--focus-ring)] sm:p-4" onChange={()=>setNotice('')}>
+      <div className="wb-composer min-w-0 space-y-2 border-[var(--control-border)] bg-[var(--sheet)] p-4 focus-within:ring-2 focus-within:ring-[var(--focus-ring)]" onChange={()=>setNotice('')}>
         {draft.source && <p className="mb-2 w-fit rounded-lg bg-[var(--tint)] px-2 py-1 text-xs text-[var(--accent)]">
           来自第 {draft.source.round} 轮 · 原 {draft.source.release ?? '版本未知'}
         </p>}
@@ -219,7 +219,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
           {!current && <TextField id="ask-title" label="会话名称" size="large" disabled={readOnly || pending || runs.busy}
             placeholder="会话名称（选填）" maxLength={128} value={draft.title ?? ''} onValue={title=>setDraft({...draft,title})}/>}
           <Panel variant="subtle" title="会话模型" badge={<StatusBadge tone={bound?'green':'amber'} dot>{bound?'模型密钥已绑定':'待绑定模型密钥'}</StatusBadge>}>
-            {models.pool?.bound && composer.runners.length>0 && <div className="grid gap-3 sm:grid-cols-3">
+            {models.pool?.bound && composer.runners.length>0 && <div className="grid gap-3 grid-cols-3">
               <ModelChoices composer={composer} disabled={disabled}/>
             </div>}
             {canConfigure && <div className="mt-3 flex flex-wrap gap-4 text-[var(--accent)] underline">
@@ -299,7 +299,7 @@ function Welcome({ project }: { project: ProjectItem }) {
       {[55,72,155,260,276].map((x,i) => <path key={x} transform={`translate(${x} 89) scale(${i % 2 ? 1 : .7})`}
         d="M-2 0Q2-14 0-28Q5-12 2 0ZM0-27Q-10-35-16-23Q-8-28 0-27Q-11-25-9-15Q-5-23 0-27Q8-22 10-16Q12-25 0-27Q7-31 16-25Q9-37 0-27Q0-40 10-40Q0-42 0-27Q-5-40-12-36Q-4-33 0-27" />)}
     </svg>
-    <h1 className="text-2xl font-bold leading-tight tracking-tight sm:text-3xl">今天想了解什么？</h1>
+    <h1 className="text-3xl font-bold leading-tight tracking-tight">今天想了解什么？</h1>
     <p className="mt-2 text-base leading-7 text-[var(--sub)]" title={project.name}>向<span className="mx-1 font-semibold text-[var(--accent)]">{project.name}</span>提问，{project.type === 'warehouse' ? '查数据、看口径，或了解一张表。' : '查找政策和业务知识，了解答案的依据。'}</p>
   </div>;
 }
@@ -310,7 +310,7 @@ function PromptExamples({ project, disabled, onPrompt }: { project: ProjectItem;
   ] as const : [
     ['查政策', '查找与当前业务相关的政策要求和适用范围', BookOpen], ['看定义', '解释一个业务术语的定义、边界和相关概念', FileText], ['核依据', '查找一个结论对应的原文依据和发布版本', Search],
   ] as const;
-  return <div className="mt-5 grid gap-3 text-left sm:grid-cols-3">
+  return <div className="mt-5 grid gap-3 text-left grid-cols-3">
     {cards.map(([label,prompt,Icon])=><button type="button" aria-label={label} key={label} disabled={disabled}
       className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left transition duration-150 enabled:hover:border-[var(--accent)] enabled:hover:bg-[var(--tint2)] motion-safe:enabled:hover:-translate-y-0.5" onClick={()=>onPrompt(prompt)}>
       <span className="flex items-center gap-2 text-base font-semibold text-[var(--accent)]"><Icon size={18}/>{label}</span>

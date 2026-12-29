@@ -117,13 +117,13 @@ export function OssieContractPanel() {
             </Button>
           ))}
         </div>
-        <span className="text-[12px] text-[var(--muted)] max-[720px]:hidden">
+        <span className="text-[12px] text-[var(--muted)]">
           Semantica 扩展 · v1
         </span>
       </Toolbar>
 
       {/* Balanced 2-Column Spec & Live Template/Schema Viewer */}
-      <div className="grid min-w-0 gap-5 lg:grid-cols-[42%_minmax(0,1fr)]">
+      <div className="grid min-w-0 gap-5 grid-cols-[42%_minmax(0,1fr)]">
         <section className="min-w-0 space-y-4">
           <div className="space-y-1">
             <h4 className="text-[18px] font-semibold text-[var(--ink)]">{info.title}</h4>
@@ -174,7 +174,7 @@ export function OssieContractPanel() {
           )}
         </section>
 
-        <section className="min-w-0 space-y-2.5 lg:sticky lg:top-4 lg:self-start">
+        <section className="min-w-0 space-y-2.5 sticky top-4 self-start">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="wb-segment max-w-full flex-wrap text-[13px]" role="group" aria-label="契约源码切换">
               <Button

@@ -16,7 +16,7 @@ from semantica_agent.modules.workspace.models import McpServiceAccount
 from semantica_agent.modules.workspace.service_accounts import verify_mcp_service_account_token
 
 PREVIOUS = "0069_evolution_governance_ext"
-LATEST = "0071_zone_bc_reconcile_schema"
+LATEST = "0073_fixed_review_policy"
 HEAD = "0070_mcp_knowledge_contributions"
 ACCOUNTS = "/api/v1/me/service-accounts"
 POLICY = "/api/v1/distillation/proj_kb/governance/policy"
@@ -47,6 +47,10 @@ def test_sqlite_migration_replay_and_legacy_defaults(kb):
         for table, flag in fields:
             columns = {c["name"]: c for c in sa.inspect(engine).get_columns(table)}
             assert not columns[flag]["nullable"]
+        # The current service-account projection also reads the independent upload opt-in.
+        command.upgrade(cfg, LATEST)
+        assert client.get(POLICY).json()["data"]["allow_interaction_upload"] is False
+        assert client.get(ACCOUNTS).json()["data"]["items"][0]["allow_interaction_upload"] is False
         assert client.get(POLICY).json()["data"][PROJECT_FLAG] is False
         assert client.get(POLICY).json()["data"]["daily_llm_call_budget"] == 18
         with pytest.raises(AppError) as denied:

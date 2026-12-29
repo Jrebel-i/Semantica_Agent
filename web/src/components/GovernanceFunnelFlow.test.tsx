@@ -11,13 +11,14 @@ import { DistillationReviewPanel } from './DistillationReviewPanel';
 const project = projectFixture({ project_id: 'dw', type: 'warehouse', name: '航旅' });
 const ui = (current = project) => <DistillationReviewPanel project={current} subView="all" currentUserId="alice" canAlign />;
 const ok = (data: unknown) => okResponse('r', data, 'ok');
-const policy = { approval_mode: 'manual_all', tier0_auto_enabled: false, daily_llm_call_budget: 80,
+const policy = { approval_mode: 'manual_all', daily_llm_call_budget: 80,
   auto_alignment_enabled: true, auto_alignment_actor_user_id: 'operator', auto_alignment_daily_cap: 6 };
 const inbox = { items: [], page: 1, page_size: 20, total: 0, total_pages: 1, snapshot_id: 'snapshot',
-  outstanding_total: 0, by_source: {}, non_additive: true, truncated: false };
+  outstanding_total: 0, actionable_total: 0, by_stage: {}, by_source: {}, non_additive: true, truncated: false };
 function start(handle: (path: string, method: string, body: unknown) => Response | Promise<Response> | undefined, current = project, protect = false) {
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
     const path = url.replace('/api/v1/distillation/dw/', '');
+    if (path.endsWith('inbox/summary')) return ok({ actionable_total: 0, by_stage: {}, by_source: {} });
     if(path.startsWith('items?')) return ok({items:[],total:0});
     return handle(path, init.method ?? 'GET', init.body ? JSON.parse(String(init.body)) : undefined) ??
       ok(path.includes('/inbox') || path.startsWith('inbox') ? inbox : path.endsWith('/policy') ? { ...policy, policy_version: 1 } :
@@ -69,7 +70,7 @@ it('治理策略保存返回相反的外部贡献开关值时拒绝假成功并�
   expect(toggle).toHaveProperty('checked', false);
 });
 
-it('在工作台读取策略，独立开启 L0 并仅提交策略输入字段', async () => {
+it('审批规则只读，预算调整独立于外部交互回传', async () => {
   const writes: unknown[] = [];
   start((path, method, body) => {
     if (path === 'governance/policy' && method === 'PUT') {
@@ -79,14 +80,27 @@ it('在工作台读取策略，独立开启 L0 并仅提交策略输入字段', 
   });
   await click('治理策略');
   expect(await screen.findByLabelText('每日 LLM 调用预算')).toHaveValue(80);
-  change('审批模式', 'tiered_auto');
-  expect(screen.queryByText(/零歧义/)).toBeNull();
-  fireEvent.click(screen.getByLabelText('允许 L0 自动审批'));
-  expect(screen.getByText(/零歧义/)).toHaveTextContent('用户纠错');
+  expect(screen.getByText(/平台已开启全人工审批/)).toBeVisible();
+  expect(screen.queryByLabelText('允许 L0 自动审批')).toBeNull();
+  const upload = screen.getByLabelText('允许本地 Agent 回传完整交互');
+  expect(upload).not.toBeChecked();
+  fireEvent.click(upload);
   change('每日 LLM 调用预算', '0');
   await click('保存治理策略');
   await screen.findByText('治理策略已保存');
-  expect(writes).toEqual([{ approval_mode: 'tiered_auto', tier0_auto_enabled: true, daily_llm_call_budget: 0 }]);
+  expect(writes).toEqual([{ allow_interaction_upload: true, daily_llm_call_budget: 0 }]);
+});
+
+it('文档迁移自动审批显示限制，回传授权回读不一致时保留草稿', async () => {
+  start(path => path.endsWith('/policy') ? ok({ ...policy, policy_version: 1,
+    approval_mode: 'verified_migration', allow_interaction_upload: false }) : undefined);
+  await click('治理策略');
+  expect(await screen.findByText(/仅独立核验通过/)).toHaveTextContent('无冲突');
+  const upload = screen.getByLabelText('允许本地 Agent 回传完整交互');
+  fireEvent.click(upload);
+  await click('保存治理策略');
+  expect(await screen.findByRole('alert')).toHaveTextContent('INVALID_RESPONSE');
+  expect(upload).toBeChecked();
 });
 
 const problem = (code: string, message: string, status = 409) => jsonResponse({ code, message, request_id: 'err', data: null }, status);
@@ -163,7 +177,7 @@ it('展示十阶段漏斗、复发率和含在途预算，按时间窗重新加�
   expect(windows).toEqual([30, 1, 7, 90]);
 });
 
-const row = { case_id: 'c', proposal_id: 'p', generation: 3, priority: 'P2', next_action: 'wait_system', requires_action: false,
+const row = { work_key: 'proposal:p', case_id: 'c', proposal_id: 'p', generation: 3, priority: 'P2', next_action: 'wait_system', requires_action: false,
   signal_count: 2, title: '订单口径', target_ref: 'concept:order', source_channels: ['correction'], status: 'PUBLISHED_UNVERIFIED',
   has_conflict: false, updated_at: new Date().toISOString(), unique_reporters: 2 };
 const record = { case_id: 'c', proposal_id: 'p', status: row.status, release_id: 'rel1', verification_id: 'v1',
@@ -313,7 +327,7 @@ it('归档项目仍可查阅已提交事项历史，禁止写入策略、域、�
 it('治理草稿跨工具和关闭保留，切项目后清空', async () => {
   const app = start(() => undefined);
   await click('治理策略');
-  await screen.findByLabelText('审批模式');
+  await screen.findByLabelText('每日 LLM 调用预算');
   change('每日 LLM 调用预算', '17');
   change('新业务域', '订单');
   change('新业务域负责人 ID', 'alice');
@@ -340,7 +354,7 @@ it.each(['每日 LLM 调用预算', '新业务域负责人 ID'])('隐藏治理�
 });
 
 it('不同事项独立保留复验依据，失权后清空全部受限草稿', async () => {
-  const other = { ...row, case_id: 'd', proposal_id: 'q' };
+  const other = { ...row, work_key: 'proposal:q', case_id: 'd', proposal_id: 'q' };
   const app = start(path => {
     if (path.startsWith('inbox')) return ok({ ...inbox, items: [row, other], total: 2 });
     if (path.startsWith('items/')) return ok(proposal(path.slice(6)));
@@ -575,7 +589,7 @@ it('切换到纯知识项目后丢弃旧项目迟到的域台账，并隐藏自�
     if (path === 'governance/domains') return new Promise(resolve => { finish = resolve; });
   });
   await click('治理策略');
-  await screen.findByLabelText('审批模式');
+  await screen.findByLabelText('每日 LLM 调用预算');
   app.rerender(ui({ ...project, project_id: 'other', type: 'knowledge_only' }));
   await click('治理策略');
   await screen.findByText('暂无登记业务域');
@@ -715,7 +729,7 @@ it('深链选中事项在外部解绑离开筛选且回读延迟时仍解除旧�
     let reopened = false;
     let delayed = false;
     let resolveCase!: (response: Response) => void;
-    const other = { ...row, case_id: 'd', proposal_id: 'q', title: '另一事项' };
+    const other = { ...row, work_key: 'proposal:q', case_id: 'd', proposal_id: 'q', title: '另一事项' };
     const updated = { ...row, proposal_id: null, status: 'NEEDS_REVIEW', generation: 4, priority: 'P1', next_action: 'triage', title: '深链回退事项' };
     start(path => {
       if (path.startsWith('inbox')) return ok(reopened ? { ...inbox, items: [other], total: 1 } : { ...inbox, items: [row, other], total: 2 });
@@ -857,7 +871,7 @@ it('默认策略 v1 与他人首次持久化 v1 发生同字段修改时，刷�
 
 it('非当前事项被外部解绑后，刷新列表自动清理该事项残留复验草稿并解除离开保护', async () => {
   let unboundA = false;
-  const other = { ...row, case_id: 'd', proposal_id: 'q', title: '事项 B' };
+  const other = { ...row, work_key: 'proposal:q', case_id: 'd', proposal_id: 'q', title: '事项 B' };
   const reopenedA = { ...row, proposal_id: null, status: 'NEEDS_REVIEW', generation: 4, priority: 'P1', next_action: 'triage' };
   start(path => {
     if (path.startsWith('inbox')) return ok({ ...inbox, items: [unboundA ? reopenedA : row, other], total: 2 });

@@ -52,6 +52,7 @@ export type AlignmentIgnore = AlignmentFingerprint & {
   ignored_by: string;
 };
 export type DeclarativeAlignmentItem = Schema['AlignmentItem'] & Partial<AlignmentFingerprint> & {
+  alignment_id?: string | null;
   diff_kind?: string;
   scope_epoch?: number;
   state?: AlignmentState;
@@ -74,6 +75,10 @@ export function ignoreAlignmentTarget(projectId: string, body: AlignmentIgnoreRe
 }
 export function unignoreAlignmentTarget(projectId: string, ignoreId: string, signal?: AbortSignal) {
   return apiRequest<unknown>(`${root(projectId)}/alignment/ignores/${encodeURIComponent(ignoreId)}`, {method: 'DELETE', signal});
+}
+
+export function getInboxSummary(projectId: string, signal?: AbortSignal) {
+  return apiRequest<Schema['InboxSummary']>(`${root(projectId)}/inbox/summary`, {signal, cache:'no-store'});
 }
 
 // Forward all queue filters directly to /inbox so each page flip executes a single GET.

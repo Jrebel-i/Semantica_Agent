@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
@@ -21,6 +21,7 @@ from semantica_agent.modules.iam.dependencies import require_actor
 
 from . import feedback_receipts
 from .feedback import (
+    INTERACTION_LABEL,
     Channel,
     Correction,
     Feedback,
@@ -33,6 +34,7 @@ from .feedback import (
     digest,
     enqueue,
     invalid,
+    is_traditional_gap,
     item,
     project_lock,
     register,
@@ -232,16 +234,28 @@ def list_sources(
     channel: Channel,
     keyword: str = Query("", max_length=120),
     status: str | None = None,
+    source_kind: Literal["mcp_supplement", "mcp_gap", "web_gap"] | None = None,
     offset: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
 ) -> ApiEnvelope[FeedbackPage]:
     authorized(request, project_id)
     query = queue(project_id, channel)
+    if source_kind:
+        if channel != "gaps":
+            raise invalid()
+        query = query.where(Feedback.details["source_kind"].as_string() == source_kind)
     if status:
         query = query.where(Feedback.status == status)
     if keyword.strip():
+        question = Feedback.details["question"].as_string()
+        if channel == "conversation":
+            # Keyword matches must not reveal private text hidden by the item projection.
+            legacy = (Feedback.details["source_kind"].as_string() == "interaction") & (
+                func.coalesce(Feedback.details["trace_id"].as_string(), "") == ""
+            )
+            question = case((legacy, INTERACTION_LABEL), else_=question)
         query = query.where(
-            Feedback.details["question"].as_string().contains(keyword.strip(), autoescape=True)
+            question.contains(keyword.strip(), autoescape=True)
             | Feedback.item_id.contains(keyword.strip(), autoescape=True)
         )
     with database_session(request.app.state.engine) as db:
@@ -276,9 +290,16 @@ def retry(
         )
         if not row:
             raise missing()
+        if row.status == "closed":
+            raise AppError.conflict("FEEDBACK_CLOSED", "该反馈已关闭")
         if row.status == "open" or row.details["proposal_id"]:
             raise AppError.conflict("FEEDBACK_BUSY", "当前任务已入队或已有草稿")
         hint = payload.expert_hint.strip()
-        row.details = dict(row.details, expert_hint=checked(hint) if hint else "")
+        gap = is_traditional_gap(channel, row.details)
+        if gap and not hint:
+            raise AppError.invalid("GAP_HINT_REQUIRED", "请补充业务口径或核对依据后再起草")
+        row.details = dict(row.details, expert_hint=checked(hint, multiline=gap) if hint else "")
+        if gap:
+            row.details.update(requires_manual_review=True, remaining=[])
         enqueue(db, row, actor.user.user_id, retry=True)
         return reply(request, item(row))

@@ -1656,10 +1656,15 @@ LEGACY_PARTITION_CAPS = {"extract": 6, "inventory": 3, "audit": 2}
 DEFAULT_PARTITION_CAPS = planning.STAGE2_INITIAL_CEILINGS
 
 
-def extract_batch(target, group, primary):
-    packet = request(
-        primary, _EXTRACT, dict(target=target, sources=_wire(group)), Stage2ExtractWireV3
-    )
+def extract_batch(target, group, primary, *, review_hint=None):
+    payload = dict(target=target, sources=_wire(group))
+    prompt = _EXTRACT
+    if review_hint:
+        payload["review_hint"] = review_hint
+        from .semantic_batches import REVIEW_HINT_GUIDANCE
+
+        prompt += REVIEW_HINT_GUIDANCE
+    packet = request(primary, prompt, payload, Stage2ExtractWireV3)
     return Batch(group, packet, b"")
 
 
@@ -2177,10 +2182,12 @@ def _primary_tree(
             )
             packet = request(primary, _REPAIR, payload, Stage2ExtractWireV3)
         else:
+            # Preserve the frozen partition. The new packet digest fences cached extraction.
+            hint = getattr(journal, "review_hint", None)
             packet = (
                 packed.generate
-                if parent is None
-                else extract_batch(target, group, primary).generate
+                if parent is None and not hint
+                else extract_batch(target, group, primary, review_hint=hint).generate
             )
 
         def validate(answer, grounded):

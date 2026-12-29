@@ -31,15 +31,15 @@ def _change(path, content, operation="update"):
     return dict(file_path=path, operation=operation, yaml_content=content)
 
 
-def _approve(client, headers, proposal_id, revision, manifest, **expected):
+def _approve(client, headers, proposal_id, revision, item, *, expected_evidence_sha256=None):
     return client.post(
         f"{ITEMS}/{proposal_id}/decide",
         headers=headers,
         json=dict(
             action="approve",
             expected_revision=revision,
-            expected_manifest_sha256=manifest,
-            **expected,
+            expected_manifest_sha256=item["manifest_sha256"],
+            expected_evidence_sha256=expected_evidence_sha256 or item["evidence_sha256"],
         ),
     )
 
@@ -106,12 +106,12 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             outcome = response.json()["data"]
             assert not outcome["valid"] and outcome["issues"][0]["file_path"] == path
 
-        # 5. delete operation is explicitly rejected (structured issue on validate, 422 on submit)
+        # Deleting the model would orphan the unchanged mapping.
         deletion = dict(file_path=MODEL, operation="delete")
         r_delete = validate(deletion)
         assert r_delete.status_code == 200
         assert r_delete.json()["data"]["valid"] is False
-        assert r_delete.json()["data"]["issues"][0]["code"] == "SEMANTIC_INVALID_OPERATION"
+        assert r_delete.json()["data"]["issues"][0]["code"] == "SEMANTIC_SCHEMA_VIOLATION"
 
         r_delete_prop = client.post(
             "/api/v1/distillation/proj_air/proposals",
@@ -123,7 +123,7 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             },
         )
         assert r_delete_prop.status_code == 422
-        assert r_delete_prop.json()["code"] == "SEMANTIC_INVALID_OPERATION"
+        assert r_delete_prop.json()["code"] == "SEMANTIC_SCHEMA_VIOLATION"
 
         # A partial, forged baseline cannot override the complete live tree.
         snapshot = dict(
@@ -229,7 +229,7 @@ def test_evidence_freeze_blocking_gates_history(
         rev1_evidence_sha = prop["evidence_sha256"]
 
         # Blocking gate: open conflict prevents approval (no Git commit)
-        r_block_cnf = _approve(client, admin_h, pid, 1, rev1_manifest)
+        r_block_cnf = _approve(client, admin_h, pid, 1, prop)
         assert r_block_cnf.status_code == 409
         assert r_block_cnf.json()["code"] == "DISTILL_CONFLICT_UNRESOLVED"
 
@@ -255,9 +255,7 @@ def test_evidence_freeze_blocking_gates_history(
             )
             assert r_patch_st.status_code == 200, r_patch_st.text
             prop = r_patch_st.json()["data"]
-            r_block_pnd = _approve(
-                client, admin_h, pid, prop["current_revision"], prop["manifest_sha256"]
-            )
+            r_block_pnd = _approve(client, admin_h, pid, prop["current_revision"], prop)
             assert r_block_pnd.status_code == 409
             assert r_block_pnd.json()["code"] == "DISTILL_BLOCKING_ITEMS_UNRESOLVED"
 
@@ -295,7 +293,7 @@ def test_evidence_freeze_blocking_gates_history(
             admin_h,
             pid,
             resolved_prop["current_revision"],
-            resolved_prop["manifest_sha256"],
+            resolved_prop,
             expected_evidence_sha256=rev1_evidence_sha,
         )
         assert r_stale_ev.status_code == 409
@@ -314,7 +312,7 @@ def test_evidence_freeze_blocking_gates_history(
         assert r_no_ev.status_code == 200, r_no_ev.text
         no_ev_data = r_no_ev.json()["data"]
         no_ev_id = no_ev_data["proposal_id"]
-        r_no_ev_approve = _approve(client, admin_h, no_ev_id, 1, no_ev_data["manifest_sha256"])
+        r_no_ev_approve = _approve(client, admin_h, no_ev_id, 1, no_ev_data)
         assert r_no_ev_approve.status_code == 409
         assert r_no_ev_approve.json()["code"] == "DISTILL_PROPOSAL_NOT_PENDING"
 
@@ -380,9 +378,7 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
         assert r_expand.status_code == 200, r_expand.text
 
         # Approve multi-file proposal in S11
-        r_approve = _approve(
-            client, admin_h, prop_id, 2, r_expand.json()["data"]["manifest_sha256"]
-        )
+        r_approve = _approve(client, admin_h, prop_id, 2, r_expand.json()["data"])
         assert r_approve.status_code == 200, r_approve.text
         assert r_approve.json()["data"]["status"] == "approved"
 
@@ -402,7 +398,7 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
             headers=admin_h,
         ).json()["data"]
 
-        r_approve_single = _approve(client, admin_h, s_prop_id, 1, s_prop_detail["manifest_sha256"])
+        r_approve_single = _approve(client, admin_h, s_prop_id, 1, s_prop_detail)
         assert r_approve_single.status_code == 200, r_approve_single.text
 
         engine = create_db_engine(settings.database_url)

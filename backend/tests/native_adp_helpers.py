@@ -79,22 +79,26 @@ def native_files():
     ]
 
 
+def approve(client, proposal, *, project):
+    return client.post(
+        f"/api/v1/distillation/{project}/items/{proposal['proposal_id']}/decide",
+        json={
+            "action": "approve",
+            "expected_revision": proposal["current_revision"],
+            "expected_evidence_sha256": proposal["evidence_sha256"],
+            "expected_manifest_sha256": proposal["manifest_sha256"],
+        },
+    )
+
+
 def commit_adp(client, files, *, project="proj_dw"):
     review = REVIEW.replace("proj_dw", project)
     zone = ZONE.replace("proj_dw", project)
     proposal = data(client.post(review + "/proposals", json={"title": "机票交易", "files": files}))
     pid = proposal["proposal_id"]
-    data(
-        client.post(
-            f"{review}/items/{pid}/decide",
-            json={
-                "action": "approve",
-                "expected_revision": 1,
-                "expected_manifest_sha256": proposal["manifest_sha256"],
-            },
-        )
-    )
-    return data(client.post(zone + "/commits", json={"proposal_id": pid, "revision": 1}))
+    revision = proposal["current_revision"]
+    data(approve(client, proposal, project=project))
+    return data(client.post(zone + "/commits", json={"proposal_id": pid, "revision": revision}))
 
 
 def build_release(client, *, project="proj_dw"):

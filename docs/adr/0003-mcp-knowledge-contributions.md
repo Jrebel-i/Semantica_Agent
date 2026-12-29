@@ -4,7 +4,7 @@
 
 ## 会话和显式委托（选项 1）
 
-在线 `TurnSession` 仍为 10 项。外部 `McpSession` 在原目录末尾增加三项，完整授权时共 13 项。`tools/list` 按当前能力展示，`tools/call` 独立复核会话、项目、用户 `ask:chat` 和本人 SA 的有效授权。在线调用扩展项返回 `TOOL_UNAVAILABLE`。
+在线 `TurnSession` 仍为 10 项。外部 `McpSession` 在原目录末尾增加三项，原决策完整授权时共 13 项。后续 [ADR 0006](0006-knowledge-proposal-review.md) 增加独立授权的交互回传工具，现为最多 14 项。`tools/list` 按当前能力展示，`tools/call` 独立复核会话、项目、用户 `ask:chat` 和本人 SA 的有效授权。在线调用扩展项返回 `TOOL_UNAVAILABLE`。
 
 主动提交会持久化用户意见，可能消耗项目调查预算。用户签发 SA 时须显式勾选布尔能力 `allow_knowledge_contributions`，维护者须在项目治理的演化策略中独立开启 `allow_mcp_knowledge_contributions`。两者默认均为 `false`，旧 SA 不自动获得授权。任一关闭就隐藏并拒绝两项提交。保留九项 RBAC，不从检索、取数或 CLI 演化线索授权推导贡献权。项目关闭主动贡献后，当前仍有权的本人可继续查历史回执。
 

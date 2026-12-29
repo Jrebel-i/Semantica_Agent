@@ -330,7 +330,7 @@ describe('ZoneBWarehouseFlow', () => {
     }
   });
 
-  it('keeps same-name database siblings distinct, rejects stale batches and restores focus', async () => {
+  it('keeps same-name database siblings distinct, rejects stale batches and focuses the detail pane', async () => {
     const catalog = treePayload.catalogs[0];
     const other = structuredClone(catalog.databases[0]);
     const fqn = 'hive.hotel_dw.orders';
@@ -347,15 +347,17 @@ describe('ZoneBWarehouseFlow', () => {
     await screen.findByTestId('zone-b-detail-fqn');
     const row = screen.getByRole('button', { name: fqn });
     fetch.mockResolvedValueOnce(jsonResponse({ code: 'OK', data: { ...detail, batch_id: 'dtb_batch_1' } }));
-    await user.click(row);
+    row.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('zone-b-table-detail')).toHaveFocus();
     expect(await screen.findByRole('alert')).toHaveTextContent('批次');
     expect(screen.queryByTestId('zone-b-detail-fqn')).toBeNull();
     fetch.mockResolvedValueOnce(jsonResponse({ code: 'OK', data: detail }));
     await user.click(screen.getByRole('button', { name: '重试' }));
     expect(await screen.findByTestId('zone-b-detail-fqn')).toHaveTextContent(fqn);
     expect(fetch.mock.calls.at(-1)?.[0]).toContain('/tables/hive.hotel_dw.orders?batch_id=dtb_batch_2');
-    await user.click(screen.getByRole('button', { name: '返回目录' }));
-    expect(row).toHaveFocus();
+    expect(row).toBeVisible();
+    expect(row).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('selects the complete name for manual copy when the clipboard rejects access', async () => {

@@ -511,7 +511,7 @@ it('过期任务只提供执行编号，明确确认后按最新发布版重分�
   expect(writes).toEqual([]);
   await user.click(button('确认用最新版重新分析'));
   expect(await screen.findByText(/合规订单 · 待核对/)).toBeVisible();
-  expect(writes).toEqual([{expected_version:7,idempotency_key:expect.any(String)}]);
+  expect(writes).toEqual([{expected_version:7,idempotency_key:expect.any(String),retry_uncertain:false}]);
 });
 
 it('归档或无权时隐藏入口，撤权后不再展示已选范围',async()=>{

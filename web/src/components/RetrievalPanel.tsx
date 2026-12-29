@@ -176,8 +176,8 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
           event.preventDefault();
           search(new FormData(event.currentTarget));
         }}>
-        <div className="grid items-end gap-3 sm:grid-cols-[1fr_7rem_auto] xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_7rem_auto]">
-          <div className="sm:col-span-3 xl:col-span-1">
+        <div className="grid items-end gap-3 grid-cols-[minmax(0,2fr)_minmax(0,1fr)_7rem_auto]">
+          <div className="min-w-0">
             <TextField id="retrieval-query" label="检索内容" size="large" maxLength={512} value={query}
               onValue={setQuery} placeholder="输入业务问题或资产名称" />
           </div>
@@ -189,7 +189,7 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
             {loading ? '检索中…' : '检索'}
           </Button>
         </div>
-        <div className="grid gap-3 border-t border-[var(--line)] pt-3 xl:grid-cols-[2fr_3fr]">
+        <div className="grid gap-3 border-t border-[var(--line)] pt-3 grid-cols-[2fr_3fr]">
           <fieldset className="min-w-0">
             <legend className="font-medium">检索来源</legend>
             <div className="flex flex-wrap gap-x-4">
@@ -240,7 +240,7 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
           {results.a_recall_enabled === false && <Notice>A 区在线召回已关闭，业务文档未参与检索。</Notice>}
           {!results.hits.length && !results.degraded.length && !(results.a_recall_enabled === false && results.request.zones.every(zone => zone === 'A')) && <p role="status">未命中，请尝试缩短关键词或调整检索范围。</p>}
           {results.hits.map(hit => (
-            <article key={hit.ref} className="wb-card space-y-3 p-4 sm:p-5">
+            <article key={hit.ref} className="wb-card space-y-3 p-5">
               <Toolbar actions={<span className="font-mono text-[13px] font-medium tabular-nums">得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>}>
                 <h3 className="text-base font-semibold">{hit.title}</h3>
                 <StatusBadge tone={hit.supplemental ? 'neutral' : 'green'}>

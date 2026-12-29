@@ -201,7 +201,10 @@ def _approve_latest_mapping(client):
     approved = client.post(
         f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide",
         json=dict(
-            action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=rev.manifest_sha256,
+            expected_evidence_sha256=rev.evidence_sha256,
         ),
     )
     return rev, approved
@@ -270,7 +273,10 @@ def test_single_remap_preview_and_draft_frozen_against_both_versions(ledger):
     assert client.get(URL).json()["data"] == data
     decide = f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide"
     approval = dict(
-        action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
+        action="approve",
+        expected_revision=1,
+        expected_manifest_sha256=rev.manifest_sha256,
+        expected_evidence_sha256=rev.evidence_sha256,
     )
     for number, issued_type in ((3, "BIGINT"), (4, "DECIMAL"), (5, "STRING")):
         seed_b1(engine, uid, number, issued_type=issued_type)

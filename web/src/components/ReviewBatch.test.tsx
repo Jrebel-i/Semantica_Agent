@@ -84,7 +84,7 @@ it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migr
     if(path.startsWith('items?')) return reply({items:[row],total:1});
     if(path==='items/linked') return reply(row);
     if(path==='synthesis-reviews/linked?expected_revision=2&page=1') return reply({version:2,page:1,total:1,total_pages:1,
-      runs:[{project_id:'dw',source,proposal_id:'linked',revision:2,release_id:'r1',version:4,synthesis_run_id:'run1',target:'订单',phase:'blocked',blocker:'第七批待续扫',
+      runs:[{project_id:'dw',source,proposal_id:'linked',revision:2,release_id:'r1',version:4,synthesis_run_id:'run1',target:'订单',phase:'blocked',blocker_kind:'technical',blocker:'第七批待续扫',
         coverage:{denominator:7,merged:0,verified:6,required_statements:7,routed_statements:1,by_status:{PENDING:1}},
         usage:{batches:6,input_tokens:120,input_limit:500,output_tokens:50,output_limit:200}}],
       items:[{fingerprint:'f',anchor:{doc_id:'流程',version_id:'v1',start_line:1,end_line:2},status:'MERGED',rules:[{fingerprint:'s',destination:'skip',reason:'签名页无业务内容'}]}]});
@@ -93,7 +93,8 @@ it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migr
   await expandTools(user);await user.click(await screen.findByRole('button',{name:'核对迁移去向与出处'}));
   expect(await screen.findByText('签名页无业务内容')).toBeVisible();
   expect(screen.getByText(/已用 6 批.*120\/500/)).toBeVisible();
-  expect(screen.getByText(/技术阻断.*第七批待续扫/)).toBeVisible();
+  expect(screen.getByText('技术故障')).toBeVisible();
+  expect(screen.getByText('第七批待续扫')).toBeVisible();
   expect(screen.getByText(/核实 6.*未读 1/)).toBeVisible();
 });
 
@@ -382,12 +383,12 @@ it('returns focus to the same row and ignores a late decision for a previous pro
   expect(screen.getByRole('button',{name:'返回审校列表'})).toBeDisabled();
   visit('conversation');
   visit('review');
-  await user.click(await screen.findByTestId('btn-mobile-back-to-list'));
+  await user.click(await screen.findByRole('button', { name: '返回审校列表' }));
   const trigger=()=>screen.getByTestId('distill-item-b');
   await waitFor(()=>expect(trigger()).toBeVisible());
   await user.click(trigger());
   await screen.findByRole('heading',{name:'定义 b'});
-  await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+  await user.click(screen.getByRole('button', { name: '返回审校列表' }));
   expect(trigger()).toHaveFocus();
   finish(reply({items:[{proposal_id:'a',ok:true}]}));
   await user.click(trigger());

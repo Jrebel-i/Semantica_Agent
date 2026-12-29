@@ -21,6 +21,7 @@ async def connect(http, url):
         async with ClientSession(read, write) as session:
             response = await session.initialize()
             assert response.protocolVersion == "2025-11-25"
+            assert "report_knowledge_gap" in response.instructions
             assert get_session_id()
             yield session, get_session_id()
 
@@ -99,7 +100,7 @@ async def check_project_limits(session):
             user_question="缺少定义", missing_concepts=["异地出票"], searched_scope="当前订单口径"
         ),
     )
-    assert not gap.isError and gap.structuredContent["status"] == "open"
+    assert not gap.isError and gap.structuredContent["status"] == "pending_triage"
     assert set(gap.structuredContent) == {
         "gap_id",
         "channel",

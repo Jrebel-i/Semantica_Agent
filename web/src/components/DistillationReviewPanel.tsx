@@ -1,10 +1,16 @@
+import { useReviewQueue } from './review/useReviewQueue';
+import { deliveryProblem, DeliveryRecovery } from './review/DeliveryRecovery';
+import { useEmbeddedDraft } from './review/useEmbeddedDraft';
+import { CreateProposalModal } from './review/CreateProposalModal';
+import { ProposalActionBar } from './review/ProposalActionBar';
+import { useProposalDraft } from './review/useProposalDraft';
+import { ReviewSummary, ReviewOverview, ReviewSources, STAGES, useReviewSummary, dispatchReviewSummaryRefresh } from './ReviewOverview';
+import { MigrationRun } from './MigrationRun';
+import { InteractionTraceViewer } from './InteractionTraceViewer';
 import { Button } from './ui/Button';
 import { EmptyState } from './ui/EmptyState';
-import { TextField } from './ui/FormControls';
-import { IconButton } from './ui/IconButton';
 import { Notice } from './ui/Notice';
-import { Toolbar } from './ui/Toolbar';
-import { formatShortTime, labelOf, SOURCE_CHANNEL_LABELS, VERDICT_OPTIONS, waitingLabels } from '../lib/reviewLabels';
+import { formatShortTime, labelOf, VERDICT_OPTIONS, waitingLabels } from '../lib/reviewLabels';
 import {
   resolvePrimaryStatus,
   resolveSourcePresentation,
@@ -14,82 +20,54 @@ import {
   summarizeBusinessRisks,
   resolveApproveAction,
 } from '../lib/reviewPresentation';
-import {
-  createEmptyDraft,
-  setFieldEdit,
-  undoFieldEdit,
-  setFileSourceEdit,
-  undoFileEdit,
-  buildPatchFilesPayload,
-  getEffectiveFilePreview,
-  getEffectiveFieldText,
-  computeLineDiff,
-} from '../lib/reviewDraft';
+import { buildPatchFilesPayload } from '../lib/reviewDraft';
 import { submitSignedDecision, type SignedBatchRequest } from '../lib/reviewPreview';
-import { locateSemanticField } from './SemanticFile';
 import { ReviewJoin } from './JoinEvidence';
-import { ReviewProposalQueue, type ReviewQueueTab } from './ReviewProposalQueue';
+import { ReviewProposalQueue } from './ReviewProposalQueue';
 import { ProposalHeaderCard } from './ProposalHeaderCard';
-import { ProposalChangesView, fieldOverrideKey, type ActiveFieldEdit, type FileDraftOverlay } from './ProposalChangesView';
+import { ProposalChangesView } from './ProposalChangesView';
 import { ProposalRequirements } from './ProposalRequirements';
 import { SignedProposalCheck } from './SignedProposalCheck';
 import { EvidenceExcerptCard } from './EvidenceExcerptCard';
 import { ReviewAuditDetails } from './ReviewAuditDetails';
-import { EvolutionInboxQueue, rowKey, type QueueFilter } from './EvolutionInboxQueue';
+import { EvolutionInboxQueue, rowKey } from './EvolutionInboxQueue';
 import { ClaimGroupsBar } from './ClaimGroupsBar';
 import { filesConfirmed, isEvidenceOnly } from '../lib/reviewFileChecks';
-import { CaseVerificationCard, EvolutionFunnelPanel, type VerificationDraft } from './EvolutionFunnelPanel';
+import { CaseVerificationCard, EvolutionFunnelPanel } from './EvolutionFunnelPanel';
 import { EvolutionGovernancePanel } from './EvolutionGovernancePanel';
 import { PromotionPlannerPanel } from './PromotionPlannerPanel';
 import { StatusBadge } from './ui/StatusBadge';
-import { useUnsavedChanges } from './UnsavedChanges';
 import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
-import { AlignmentReview } from './AlignmentReview';
+import { AlignmentWorkspace } from './review/AlignmentWorkspace';
+import { WorkbenchHeader } from './review/WorkbenchHeader';
 import { ReviewRegenerate } from './ReviewRegenerate';
-import { ReviewWorkspace, emptySide, disclosureReady, missingApprovalPermission, useReview, field, type Draft } from './ReviewBatch';
+import { ReviewWorkspace, emptySide, disclosureReady, missingApprovalPermission, useReview, field } from './ReviewBatch';
 import { FeedbackPanel } from './FeedbackPanel';
-import { useCallback, useEffect, useId, useMemo, useLayoutEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, Ellipsis, FileSearch, Plus, RefreshCw } from 'lucide-react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { AlertTriangle, ArrowLeft, FileSearch } from 'lucide-react';
 import type { components } from '../api/schema.generated';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import {
-  createDistillationProposal,
-  pendingProposalMessage,
-  proposalReceiptPending,
   decideDistillationItem,
   getDistillationItem,
   getEvolutionCase,
-  getEvolutionInbox,
   reconcileCommitGroup,
   type EvolutionCase,
-  type InboxPage,
-  type InboxRow,
   type ResolutionOp,
-  getDistillationRevision,
-  listDistillationItems,
   patchDistillationDraft,
   reopenDistillationItem,
   type DistillationProposalDetail,
-  type DistillationProposalSummary,
-  type DistillationRevisionDetail,
   type EvidenceConflictInput,
   type PendingVerificationItemInput,
 } from '../lib/distillationApi';
-import { TopicReview, type Binding, type Row as TopicRow } from './KnowledgeTopics';
-import ontologyTemplate from './adp/ontology/air.ontology.yaml?raw';
+import { TopicReview, type Row as TopicRow } from './KnowledgeTopics';
 import { AssignOntology, JointRevision, ScenarioDelivery } from './ScenarioReview';
 import { commitApprovedRevision, reconcileZoneCCommit, type BatchChange } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 import { FrozenEvidence, QuarantinedSources } from './ReviewEvidence';
-import { DecisionHistory, ReviewImpact } from './ReviewImpact';
-import {
-  isVerifiableSource,
-  detectBlockingGate,
-  remainingVerifications,
-  type ConflictRecord,
-  type PendingItemRecord,
-} from '../lib/reviewGates';
-import { RequestStateView, toErrorState, type ErrorBannerState } from './RequestStateView';
+import { DecisionHistory, ReviewImpact, ProposalContext } from './ReviewImpact';
+import { isVerifiableSource, detectBlockingGate, remainingVerifications, type ConflictRecord, type PendingItemRecord } from '../lib/reviewGates';
+import { RequestStateView, toErrorState } from './RequestStateView';
 
 type ProjectItem = components['schemas']['ProjectItem'];
 
@@ -105,12 +83,12 @@ interface DistillationReviewPanelProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
-function defaultSourceForSubView(subView: string | null): string {
-  if (subView === 'alignment') return 'b_zone_alignment';
-  return '';
-}
-
 export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
+  const shared = useContext(ReviewSummary);
+  const standalone = useReviewSummary(
+    !shared && props.project.status === 'active' && (props.subView ?? 'all') === 'all' ? props.project.project_id : undefined,
+    props.currentUserId ?? ''
+  );
   return (
     <ReviewWorkspace
       key={[
@@ -127,7 +105,9 @@ export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
       projectId={props.project.project_id}
       onUnauthorized={props.onUnauthorized}
     >
-      <Channel key={`${props.subView}:${window.location.search}`} {...props} />
+      <ReviewSummary.Provider value={shared ?? standalone}>
+        <Channel key={`${props.subView}:${window.location.search}`} {...props} />
+      </ReviewSummary.Provider>
     </ReviewWorkspace>
   );
 }
@@ -138,7 +118,7 @@ function Channel(props: DistillationReviewPanelProps) {
     if (props.project.type !== 'warehouse') return <p role="alert">纯知识项目不支持 B-C 对齐。</p>;
     if (props.canAlign)
       return (
-        <AlignmentReview
+        <AlignmentWorkspace
           key={`${props.alignmentSearch}:${props.canReadBuilds}`}
           search={props.alignmentSearch}
           canReadBuilds={props.canReadBuilds}
@@ -158,6 +138,7 @@ function Channel(props: DistillationReviewPanelProps) {
       project={props.project}
       channel={channel}
       canRetry={!!props.canRetryFeedback}
+      onDone={() => dispatchReviewSummaryRefresh(props.project.project_id)}
       canReadKnowledge={!!props.canAlign}
       canReadBuilds={!!props.canReadBuilds}
       promotionSlot={
@@ -181,157 +162,102 @@ function ProposalReviewPanel({
   subView,
   onUnauthorized,
 }: DistillationReviewPanelProps & { fixedId?: string; onDenied?: () => void }) {
-  const { refreshed, selected, choose, drafts, saveDraft, queues, inboxFilters, deny, sideDrafts, saveSide } = useReview();
+  const { selected, choose, drafts, saveDraft, deny, sideDrafts, saveSide } = useReview();
   const panel = useRef<HTMLElement>(null);
-  const titleId = useId();
-  const rowButtons = useRef(new Map<string, HTMLButtonElement>());
-  const key = subView || 'all';
-  const deepId =
-    key === 'all' && window.location.pathname === '/p/' + encodeURIComponent(project.project_id) + '/distillation/all'
-      ? new URLSearchParams(window.location.search).get('proposal')
-      : null;
-  const cached = deepId ? undefined : queues.get(key);
-  const [tab, setTab] = useState<ReviewQueueTab>(cached?.tab ?? 'pending');
-  const [pendingTotal, setPendingTotal] = useState<number | null>(null);
-  const [menu, setMenu] = useState(false);
+  // ReviewWorkspace clears all cached drafts, queues and selections and unmounts this panel on denial.
+  const denyReview = useCallback(
+    (result: Pick<ApiResult<unknown>, 'httpStatus' | 'code' | 'message' | 'requestId' | 'kind'>) => {
+      deny();
+      onDenied?.();
+      if (result.httpStatus === 401) {
+        const { code, message, requestId } = result;
+        onUnauthorized?.({ code, message, requestId });
+      }
+    },
+    [deny, onDenied, onUnauthorized]
+  );
+  const {
+    tab,
+    toggleHistory: switchQueue,
+    historyFallback,
+    rowButtons,
+    row,
+    selectRow: selectInboxRow,
+    selectProposal,
+    selectedId,
+    hasSelection,
+    detailPanelRef,
+    inbox,
+    expired,
+    appliedFilter,
+    inboxFilter,
+    changeFilter,
+    openInbox: showInbox,
+    restoredWork,
+    items,
+    page,
+    total,
+    setPage,
+    historyFilters,
+    changeHistory,
+    focus,
+    setFocus,
+    listError,
+    listLoading,
+    loadQueue,
+    refreshList,
+    workDone,
+    reconcileRow,
+    setCurrentRow,
+    verifiedCase,
+    verificationDrafts,
+    setVerificationDrafts,
+    verificationNotice,
+    setVerificationNotice,
+  } = useReviewQueue(project, subView, fixedId, denyReview);
+  const {
+    detail, setDetail, detailLoading, loadDetail, older, setOlder, syncDraftBuffers,
+    inspectedRevision, handleInspectRevision, returnToCurrent,
+    actionError, setActionError, actionNotice, setActionNotice, conflictStale, setConflictStale,
+    assist, setAssist, moreEvidence, setMoreEvidence, rejecting, setRejecting, checking, setChecking, batchCheck, openCheck,
+    jointExtras, setJointExtras, jointPath, setJointPath, jointDirty, target, reviewDraft, overlays, effectiveFiles, fileDirty, fileHandlers,
+    conflictsDraft, setConflictsDraft, pendingDraft, setPendingDraft, rationaleDraft, setRationaleDraft,
+    topicBindings, setTopicBindings, disclosed, setDisclosed, summaryNote, setSummaryNote,
+    rejectReason, setRejectReason, clarificationDraft, setClarificationDraft, blockingDirty, dirty,
+  } = useProposalDraft(project.project_id, selectedId, fixedId, subView, denyReview);
+  const summary = useContext(ReviewSummary);
   const [batchMode, setBatchMode] = useState(false);
-  const [assist, setAssist] = useState(false);
-  const [moreEvidence, setMoreEvidence] = useState(false);
-  const [rejecting, setRejecting] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [batchCheck, setBatchCheck] = useState(false);
-  function openCheck(forBatch = false) {
-    setBatchCheck(forBatch);
-    setChecking(true);
-  }
-  const [target, setTarget] = useState<ActiveFieldEdit>();
-  const [reviewDraft, setReviewDraft] = useState(createEmptyDraft);
-  const [jointExtras, setJointExtras] = useState<BatchChange[]>([]);
-  const [jointPath, setJointPath] = useState('');
-  const jointDirty = jointExtras.length > 0 || !!jointPath.trim();
   const changes = useRef<HTMLDivElement>(null);
   const evidence = useRef<HTMLDetailsElement>(null);
   const tools = useRef<HTMLDetailsElement>(null);
-  const restoredCase = useRef(cached?.caseId);
   function jump(element: HTMLElement | null) {
     element?.focus({ preventScroll: true });
     element?.scrollIntoView?.({ block: 'start' });
   }
-  const [tool, setTool] = useState<'治理策略' | '演进漏斗' | null>(null);
-  const [inbox, setInbox] = useState<InboxPage>();
-  const [inboxFilter, setInboxFilter] = useState<QueueFilter>(() => (deepId ? {} : (inboxFilters.get(key) ?? {})));
-  const [expired, setExpired] = useState(false);
-  const [focus, setFocus] = useState(false);
-  const [currentRow, setCurrentRow] = useState<InboxRow>();
+  const [tool, setTool] = useState<'治理策略' | '演进漏斗' | '交互记录' | null>(null);
   const [governanceOpened, setGovernanceOpened] = useState(false);
-  const [verificationDrafts, setVerificationDrafts] = useState(new Map<string, VerificationDraft>());
-  const [verificationNotice, setVerificationNotice] = useState('');
   const [funnelRevision, setFunnelRevision] = useState(0);
-  const activeRow = useRef<InboxRow | undefined>(undefined);
-  const verifiedCase = useRef<string | null>(null);
-  const selectionSeq = useRef(0);
-  useUnsavedChanges(verificationDrafts.size > 0);
-
-  const snapshot = useRef<string | undefined>(undefined);
-  const restoredId = useRef(cached?.id);
-  const [older, setOlder] = useState<Draft | null>(null);
-  const selectedRef = useRef(selected);
-  selectedRef.current = selected;
-  const [page, setPage] = useState(cached?.page ?? 1);
-  const [total, setTotal] = useState(0);
-  const initialSearch = cached?.search ?? '';
-  const [search, setSearch] = useState(initialSearch);
-  const [layer, setLayer] = useState(cached?.layer ?? '');
-  const [sourceFilter, setSourceFilter] = useState<string>(() => cached?.sourceFilter ?? defaultSourceForSubView(subView));
-  const [statusFilter, setStatusFilter] = useState(cached?.statusFilter ?? '');
-  const [items, setItems] = useState<DistillationProposalSummary[]>([]);
-  const [listLoading, setListLoading] = useState<boolean>(true);
-  const [listError, setListError] = useState<ErrorBannerState | null>(null);
-
-  const [selection, setSelection] = useState<{ projectId: string; proposalId: string } | null>(
-    deepId ? { projectId: project.project_id, proposalId: deepId } : null
-  );
-  const selectedId = fixedId ?? (selection?.projectId === project.project_id ? selection.proposalId : null);
-  const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(!!deepId);
-
-  const detailPanelRef = useRef<HTMLDivElement>(null);
-  const returning = useRef<string | null>(null);
-  useEffect(() => {
-    if (mobileShowDetail) detailPanelRef.current?.focus({ preventScroll: true });
-  }, [mobileShowDetail]);
-  useEffect(() => {
-    if (!mobileShowDetail && returning.current && !listLoading) {
-      rowButtons.current.get(returning.current)?.focus();
-      returning.current = null;
-    }
-  }, [mobileShowDetail, selectedId, listLoading]);
-  const [detail, setDetail] = useState<DistillationProposalDetail | null>(null);
-  const [inspectedRevision, setInspectedRevision] = useState<DistillationRevisionDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState<boolean>(false);
-  const [actionError, setActionError] = useState<ErrorBannerState | null>(null);
-  const [conflictStale, setConflictStale] = useState<boolean>(false);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
-  const [conflictsDraft, setConflictsDraft] = useState<ConflictRecord[]>([]);
-  const [pendingDraft, setPendingDraft] = useState<PendingItemRecord[]>([]);
-  const [rationaleDraft, setRationaleDraft] = useState<string>('');
-  const [topicBindings, setTopicBindings] = useState<Binding[]>([]);
-  const [disclosed, setDisclosed] = useState(false);
-  const [summaryNote, setSummaryNote] = useState<string>('');
-  const [reviewComment, setReviewComment] = useState<string>('');
-  const [clarificationDraft, setClarificationDraft] = useState<Record<string, string>>({});
 
-  const [createOpen, setCreateOpen] = useState<boolean>(false);
-  const createRequestId = useRef<string | null>(null);
-  function closeCreate() {
-    if (submitting) return;
-    createRequestId.current = null;
-    setCreateOpen(false);
-    setActionError(null);
+  const embedded = useEmbeddedDraft(project.project_id, row);
+  function selectRow(next?: typeof row) {
+    if ((next && row && rowKey(next) === rowKey(row)) || embedded.canLeave()) selectInboxRow(next);
   }
-  const [newSource, setNewSource] = useState<'manual' | 'b_zone_alignment' | 'unassigned'>(canAlign ? 'manual' : 'b_zone_alignment');
-  const [pendingMetric, setPendingMetric] = useState({
-    ref: '',
-    display_name: '',
-    business_formula: '',
-    pending_reason: '',
-    dependencies: '',
-    evidence: '',
-  });
-  const [newTitle, setNewTitle] = useState<string>('');
-  const [newSummary, setNewSummary] = useState<string>('');
-  const [newFilePath, setNewFilePath] = useState<string>('ontology/air.ontology.yaml');
-  const [newOperation, setNewOperation] = useState<'create' | 'update'>('create');
-  const [newYaml, setNewYaml] = useState(ontologyTemplate);
-  const [newOldField, setNewOldField] = useState<string>('');
-  const [newNewField, setNewNewField] = useState<string>('');
+  function toggleHistory() {
+    if (embedded.canLeave()) switchQueue();
+  }
+  function openInbox(filter: Parameters<typeof showInbox>[0]) {
+    if (embedded.canLeave()) showInbox(filter);
+  }
+  const [createOpen, setCreateOpen] = useState(false);
 
-  const queueGuardRef = useRef(new RequestGenerationGuard());
   const patchGuardRef = useRef(new RequestGenerationGuard());
-  const detailGuardRef = useRef(new RequestGenerationGuard());
-  useEffect(() => {
-    if (!fixedId && !listLoading)
-      queues.set(key, {
-        tab,
-        caseId: currentRow?.case_id ?? undefined,
-        page,
-        search,
-        layer,
-        sourceFilter,
-        statusFilter,
-        id: selectedId ?? undefined,
-      });
-  }, [tab, currentRow, fixedId, listLoading, queues, key, page, search, layer, sourceFilter, statusFilter, selectedId]);
 
   useEffect(() => {
-    const qGuard = queueGuardRef.current;
     const pGuard = patchGuardRef.current;
-    const dGuard = detailGuardRef.current;
     return () => {
-      qGuard.abort();
       pGuard.abort();
-      dGuard.abort();
     };
   }, []);
 
@@ -341,386 +267,10 @@ function ProposalReviewPanel({
     const patch = patchGuardRef.current;
     return () => patch.abort();
   }, [project.project_id, selectedId, detail?.current_revision]);
-  useLayoutEffect(() => {
-    const read = detailGuardRef.current;
-    return () => read.abort();
-  }, [project.project_id, selectedId]);
-
-  const denyReview = useCallback(
-    (result: Pick<ApiResult<unknown>, 'httpStatus' | 'code' | 'message' | 'requestId' | 'kind'>) => {
-      patchGuardRef.current.abort();
-      detailGuardRef.current.abort();
-      queueGuardRef.current.abort();
-      setSubmitting(false);
-      setListLoading(false);
-      setDetailLoading(false);
-      setDetail(null);
-      setInspectedRevision(null);
-      setSelection(null);
-      setCurrentRow(undefined);
-      activeRow.current = undefined;
-      verifiedCase.current = null;
-      selectionSeq.current += 1;
-      setTool(null);
-      setGovernanceOpened(false);
-      setVerificationDrafts(new Map());
-      setVerificationNotice('');
-      setItems([]);
-      setReviewDraft(createEmptyDraft());
-      setJointExtras([]);
-      setJointPath('');
-      setReviewComment('');
-      setSummaryNote('');
-      setConflictsDraft([]);
-      setPendingDraft([]);
-      setRationaleDraft('');
-      setClarificationDraft({});
-      setActionNotice(null);
-      setActionError(null);
-      setListError({ kind: 'forbidden', code: result.code, message: result.message, requestId: result.requestId });
-      drafts.clear();
-      deny();
-      onDenied?.();
-      if (result.httpStatus === 401) {
-        const { code, message, requestId } = result;
-        onUnauthorized?.({ code, message, requestId });
-      }
-    },
-    [onUnauthorized, onDenied, drafts, deny]
-  );
-
-  const returnToCurrent = useCallback(() => {
-    detailGuardRef.current.abort();
-    setInspectedRevision(null);
-  }, []);
-
-  const syncDraftBuffers = useCallback((loaded: DistillationProposalDetail) => {
-    setTarget(undefined);
-    setChecking(false);
-    setBatchCheck(false);
-    setRejecting(false);
-    setMoreEvidence(false);
-    setAssist(!!loaded.synthesis_blocked || loaded.source === 'migration');
-    setOlder(null);
-    setTopicBindings([]);
-    setDisclosed(false);
-    setReviewDraft(createEmptyDraft());
-    setJointExtras([]);
-    setJointPath('');
-    setSummaryNote('');
-    setReviewComment('');
-    setClarificationDraft(loaded.clarifications ?? {});
-    setConflictsDraft((loaded.conflicts ?? []) as ConflictRecord[]);
-    setPendingDraft((loaded.pending_items ?? []) as PendingItemRecord[]);
-    setRationaleDraft(loaded.decision_rationale ?? '');
-    returnToCurrent();
-    setConflictStale(false);
-  }, [returnToCurrent]);
-
-  const queryRef = useRef({ sourceFilter, statusFilter, layer, page, search });
-  queryRef.current = { sourceFilter, statusFilter, layer, page, search };
-
-  // rowKey prefers case_id. A case survives replacement or removal of its proposal.
-  const reconcileRow = useCallback(
-    (updated: InboxRow, expected?: InboxRow) => {
-      const current = activeRow.current ?? expected;
-      if (!current || rowKey(updated) !== rowKey(current)) return;
-      if (current.generation != null && updated.generation != null && updated.generation < current.generation) return;
-      activeRow.current = updated;
-      setCurrentRow(updated);
-      if (current.proposal_id === updated.proposal_id) return;
-      if (updated.case_id) {
-        setVerificationDrafts((previous) => {
-          if (!previous.has(updated.case_id!)) return previous;
-          const next = new Map(previous);
-          next.delete(updated.case_id!);
-          return next;
-        });
-      }
-      if (current.proposal_id) choose(current.proposal_id);
-      detailGuardRef.current.abort();
-      setDetail(null);
-      setInspectedRevision(null);
-      setSelection(updated.proposal_id ? { projectId: project.project_id, proposalId: updated.proposal_id } : null);
-      setFocus(false);
-    },
-    [choose, project.project_id]
-  );
-
-  const loadQueue = useCallback(async () => {
-    if (fixedId) return;
-    const { generation, signal } = queueGuardRef.current.next();
-    const activeQuery = queryRef.current;
-    setListLoading(true);
-    setListError(null);
-    if (tab === 'clues') {
-      const { preset, ...filters } = inboxFilter;
-      const result = await getEvolutionInbox(
-        project.project_id,
-        {
-          ...filters,
-          page_size: 20,
-          page: snapshot.current ? (filters.page ?? 1) : 1,
-          snapshot_id: snapshot.current,
-        },
-        signal
-      );
-      if (signal.aborted || !queueGuardRef.current.isCurrent(generation)) return;
-      if ([401, 403].includes(result.httpStatus)) return denyReview(result);
-      if (result.httpStatus === 409) {
-        setExpired(true);
-        setListLoading(false);
-        if (!snapshot.current) setListError(toErrorState(result));
-        return;
-      }
-      if (result.ok && typeof result.data?.snapshot_id === 'string' && result.data.snapshot_id.trim() && Array.isArray(result.data.items)) {
-        const data = result.data;
-
-        snapshot.current = data.snapshot_id;
-        const rows = [...new Map(data.items.filter((row) => row.case_id || row.proposal_id).map((row) => [rowKey(row), row])).values()];
-        const active = activeRow.current;
-        const startSeq = selectionSeq.current;
-        const match = active && rows.find((item) => rowKey(item) === rowKey(active));
-        if (!match && active) setCurrentRow((current) => current ?? active);
-        setInbox({ ...data, items: rows });
-        setExpired(false);
-        setListLoading(false);
-        inboxFilters.set(key, { ...inboxFilter, page: 1 });
-        // Prune stale verification drafts for any returned case that is no longer verifiable or switched proposals.
-        setVerificationDrafts((previous) => {
-          if (!previous.size) return previous;
-          let changed = false;
-          const next = new Map(previous);
-          for (const item of rows) {
-            if (!item.case_id) continue;
-            const saved = next.get(item.case_id);
-            if (!saved) continue;
-            const verifiable = ['PUBLISHED_UNVERIFIED', 'COMMITTED', 'VERIFIED_RESOLVED'].includes(item.status);
-            if (!verifiable || (saved.proposalId ?? null) !== (item.proposal_id ?? null)) {
-              next.delete(item.case_id);
-              changed = true;
-            }
-          }
-          return changed ? next : previous;
-        });
-        const prior = restoredId.current;
-        restoredId.current = undefined;
-        const restored = rows.find((item) =>
-          restoredCase.current ? item.case_id === restoredCase.current : prior && item.proposal_id === prior
-        );
-        restoredCase.current = undefined;
-        if (restored && !active) {
-          setCurrentRow(restored);
-          setMobileShowDetail(true);
-          if (restored.proposal_id) setSelection({ projectId: project.project_id, proposalId: restored.proposal_id });
-        }
-        if (match) reconcileRow(match);
-        // An open case (verified locally or mutated externally) can leave the active filter while its detail remains open.
-        const wasVerified = !!verifiedCase.current;
-        const caseId = verifiedCase.current ?? (!match ? (active?.case_id ?? null) : null);
-        if (caseId && !rows.some((item) => item.case_id === caseId)) {
-          const latest = await getEvolutionCase(project.project_id, caseId, signal);
-          if (!queueGuardRef.current.isCurrent(generation) || latest.aborted) return;
-          if (selectionSeq.current !== startSeq) {
-            verifiedCase.current = null;
-            return;
-          }
-          if ([401, 403].includes(latest.httpStatus)) return denyReview(latest);
-          const updated = latest.data;
-          if (latest.ok && updated?.case_id === caseId) {
-            reconcileRow(updated, active);
-          } else if (wasVerified || latest.httpStatus === 0 || latest.httpStatus >= 500) {
-            setListError({
-              kind: 'error',
-              message: wasVerified ? '无法核对复验后的事项，请刷新列表。' : '当前打开事项的最新状态尚未确认，请刷新列表后再操作。',
-              requestId: latest.requestId,
-            });
-          }
-        }
-        verifiedCase.current = null;
-        return;
-      }
-      setListError(result.ok ? { kind: 'error', message: '事项列表缺少有效快照，请重试。' } : toErrorState(result));
-      setListLoading(false);
-      return;
-    }
-    const res = await listDistillationItems(
-      project.project_id,
-      {
-        source: activeQuery.sourceFilter || undefined,
-        status: tab === 'pending' ? 'pending_review' : activeQuery.statusFilter || undefined,
-        layer: activeQuery.layer,
-        page: activeQuery.page,
-        keyword: activeQuery.search,
-      },
-      signal
-    );
-    if (!queueGuardRef.current.isCurrent(generation) || res.aborted) {
-      return;
-    }
-    if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 || res.httpStatus === 403) return denyReview(res);
-      setListError(toErrorState(res));
-      setItems([]);
-      setListLoading(false);
-      return;
-    }
-    const nextItems = (res.data.items ?? []).filter((row) => row.project_id === project.project_id);
-    const count = res.data.total ?? nextItems.length;
-    setTotal(count);
-    if (tab === 'pending') setPendingTotal(count);
-    if (activeQuery.page > 1 && !nextItems.length && count <= (activeQuery.page - 1) * 20) {
-      setPage(Math.max(1, Math.ceil(count / 20)));
-      return;
-    }
-    setItems(nextItems);
-    setListLoading(false);
-
-    const prior = restoredId.current;
-    restoredId.current = undefined;
-    setSelection((current) => {
-      if (current) return current;
-      const id = prior;
-      return id && nextItems.some((item) => item.proposal_id === id) ? { projectId: project.project_id, proposalId: id } : null;
-    });
-  }, [
-    denyReview,
-    reconcileRow,
-    fixedId,
-    project.project_id,
-    sourceFilter,
-    statusFilter,
-    layer,
-    page,
-    search,
-    inboxFilter,
-    deepId,
-    key,
-    inboxFilters,
-    tab,
-  ]);
-
-  const loadDetail = useCallback(
-    async (proposalId: string, notice: string | null = null) => {
-      setChecking(false);
-      const { generation, signal } = detailGuardRef.current.next();
-      setDetailLoading(true);
-      setDetail(null);
-      setActionNotice(notice);
-      setReviewComment('');
-      setActionError(null);
-      setConflictStale(false);
-      const res = await getDistillationItem(project.project_id, proposalId, signal);
-      if (!detailGuardRef.current.isCurrent(generation) || res.aborted) {
-        return;
-      }
-      setDetailLoading(false);
-      if (!res.ok || !res.data) {
-        if (res.httpStatus === 401 || res.httpStatus === 403) return denyReview(res);
-        setActionError(toErrorState(res));
-        return;
-      }
-      const channel = subView === 'alignment' ? 'b_zone_alignment' : subView;
-      if (
-        res.data.proposal_id !== proposalId ||
-        res.data.project_id !== project.project_id ||
-        (fixedId && res.data.source !== channel && !res.data.revision_sources?.some((s) => s.source_channel === channel))
-      ) {
-        setDetail(null);
-        setActionError(toErrorState({ ...res, code: 'PROPOSAL_MISMATCH', message: '关联提案与当前来源不符' }));
-        return;
-      }
-      setDetail(res.data);
-      syncDraftBuffers(res.data);
-      const reviewed = selectedRef.current.get(proposalId);
-      const sameReviewed =
-        !!reviewed &&
-        reviewed.detail.current_revision === res.data.current_revision &&
-        reviewed.detail.manifest_sha256 === res.data.manifest_sha256 &&
-        reviewed.detail.evidence_sha256 === res.data.evidence_sha256;
-      if (
-        sameReviewed &&
-        reviewed.disclosed &&
-        disclosureReady(res.data, true) &&
-        filesConfirmed(res.data, reviewed.confirmed) &&
-        JSON.stringify(reviewed.detail.impact_summary?.topic_evidence) === JSON.stringify(res.data.impact_summary?.topic_evidence)
-      )
-        setDisclosed(true);
-      const cache = drafts.get(proposalId);
-      setReviewComment(sameReviewed ? reviewed.comment : '');
-      if (!cache) return;
-      const old = cache.detail;
-      if (
-        old.current_revision !== res.data.current_revision ||
-        old.status !== res.data.status ||
-        old.manifest_sha256 !== res.data.manifest_sha256 ||
-        old.evidence_sha256 !== res.data.evidence_sha256
-      ) {
-        setOlder(cache);
-        return;
-      }
-      setReviewComment(cache.reviewComment);
-      setTarget(cache.target);
-      setReviewDraft(cache.reviewDraft);
-      setJointExtras(cache.jointExtras);
-      setJointPath(cache.jointPath);
-      setRejecting(!!cache.reviewComment);
-      setConflictsDraft(cache.conflictsDraft);
-      setPendingDraft(cache.pendingDraft);
-      setRationaleDraft(cache.rationaleDraft);
-      setSummaryNote(cache.summaryNote);
-      setClarificationDraft(cache.clarificationDraft);
-      setTopicBindings(cache.topicBindings ?? []);
-    },
-    [denyReview, fixedId, project.project_id, subView, syncDraftBuffers]
-  );
-
   function refreshQueue(reloadDetail = false) {
-    snapshot.current = undefined;
-    if (tab === 'clues' && inbox && inboxFilter.page !== 1) setInboxFilter({ ...inboxFilter, page: 1 });
-    else void loadQueue();
+    refreshList();
     if (reloadDetail && selectedId) void loadDetail(selectedId);
   }
-  useEffect(() => {
-    snapshot.current = undefined;
-  }, [refreshed]);
-  useEffect(() => {
-    void loadQueue();
-  }, [loadQueue, refreshed]);
-
-  useEffect(() => {
-    setChecking(false);
-    if (selectedId) {
-      setMobileShowDetail(true);
-      void loadDetail(selectedId);
-    } else {
-      detailGuardRef.current.abort();
-      setDetailLoading(false);
-      if (!activeRow.current) setMobileShowDetail(false);
-      setDetail(null);
-      setInspectedRevision(null);
-    }
-  }, [selectedId, loadDetail]);
-
-  useEffect(() => {
-    if (selectedId && refreshed.includes(selectedId)) void loadDetail(selectedId);
-  }, [refreshed]);
-
-  const handleInspectRevision = async (rev: number) => {
-    if (!detail) return;
-    const { generation, signal } = detailGuardRef.current.next();
-    setActionError(null);
-    const res = await getDistillationRevision(project.project_id, detail.proposal_id, rev, signal);
-    if (!detailGuardRef.current.isCurrent(generation) || res.aborted) return;
-    if (!res.ok || !res.data) {
-      if ([401, 403].includes(res.httpStatus)) return denyReview(res);
-      setActionError(toErrorState(res));
-      return;
-    }
-    if (res.data.project_id !== project.project_id || res.data.proposal_id !== detail.proposal_id || res.data.revision !== rev) return;
-    setChecking(false);
-    setInspectedRevision(res.data);
-  };
 
   function beginReviewAction() {
     setSubmitting(true);
@@ -731,7 +281,7 @@ function ProposalReviewPanel({
   function acceptRevision(
     signal: AbortSignal,
     res: ApiResult<DistillationProposalDetail>,
-    conflict?: 'draft' | 'decision' | 'create'
+    conflict?: 'draft' | 'decision'
   ): res is ApiResult<DistillationProposalDetail> & { data: DistillationProposalDetail } {
     if (signal.aborted) return false;
     setSubmitting(false);
@@ -739,11 +289,10 @@ function ProposalReviewPanel({
       const row = res.data;
       if (
         row.project_id === project.project_id &&
-        (conflict === 'create' ||
-          (detail &&
-            row.source === detail.source &&
-            row.proposal_id === selectedId &&
-            row.current_revision === detail.current_revision + (conflict === 'decision' ? 0 : 1)))
+        detail &&
+        row.source === detail.source &&
+        row.proposal_id === selectedId &&
+        row.current_revision === detail.current_revision + (conflict === 'decision' ? 0 : 1)
       )
         return true;
       setActionError({ kind: 'error', code: 'REVISION_CONFLICT', message: '返回的项目、提案或修订与预期不符。', requestId: null });
@@ -765,7 +314,6 @@ function ProposalReviewPanel({
     saveDraft(next.proposal_id);
     setDetail(next);
     syncDraftBuffers(next);
-    setReviewComment('');
     setActionNotice(`已保存 rev ${next.current_revision}（未执行任何 Git 写入）。`);
     refreshQueue();
   }
@@ -876,7 +424,7 @@ function ProposalReviewPanel({
     );
   }
   async function reject() {
-    if (!detail || !writable || dirty || sideDirty || !reviewComment.trim()) return;
+    if (!detail || !writable || dirty || sideDirty || !rejecting || !rejectReason.trim()) return;
     beginReviewAction();
     const { signal } = patchGuardRef.current.next();
     const res = await decideDistillationItem(
@@ -887,7 +435,7 @@ function ProposalReviewPanel({
         expected_revision: detail.current_revision,
         expected_manifest_sha256: detail.manifest_sha256,
         expected_evidence_sha256: detail.evidence_sha256 ?? null,
-        comment: reviewComment.trim(),
+        comment: rejectReason.trim(),
       },
       signal
     );
@@ -897,7 +445,7 @@ function ProposalReviewPanel({
     setActionNotice(`已在 rev ${res.data.current_revision} 记录驳回并保留全部证据与差异。`);
   }
   const handleCommit = async (action: 'commit' | 'reconcile') => {
-    if (!detail || detail.delivery?.group_id) return;
+    if (!detail || submitting || (detail.delivery?.group_id && !(action === 'commit' && problem === 'failed'))) return;
     beginReviewAction();
     const { signal } = patchGuardRef.current.next();
     const revision = { proposal_id: detail.proposal_id, revision: detail.current_revision };
@@ -909,7 +457,7 @@ function ProposalReviewPanel({
             {
               ...revision,
               expected_manifest_sha256: detail.manifest_sha256,
-              commit_message: reviewComment.trim() || detail.title,
+              commit_message: detail.title,
             },
             signal
           );
@@ -953,7 +501,7 @@ function ProposalReviewPanel({
       detail.proposal_id,
       {
         expected_revision: detail.current_revision,
-        comment: reviewComment.trim() || (detail.status === 'rejected' ? '重新提交审校' : '重开审校'),
+        comment: detail.status === 'rejected' ? '重新提交审校' : '重开审校',
       },
       signal
     );
@@ -971,166 +519,11 @@ function ProposalReviewPanel({
     choose(detail.proposal_id);
     setDetail(res.data);
     syncDraftBuffers(res.data);
-    setReviewComment('');
     requestAnimationFrame(() => jump(changes.current));
     setActionNotice(`已重开为 rev ${res.data.current_revision}（保留历史审校结论）。`);
     refreshQueue();
   };
 
-  const handleCreateProposal = async () => {
-    if (submitting || (!canAlign && newSource !== 'b_zone_alignment')) return;
-    createRequestId.current ??= crypto.randomUUID();
-    setSubmitting(true);
-    setActionError(null);
-    const fieldPairs =
-      newSource === 'b_zone_alignment' && newOldField.trim() && newNewField.trim()
-        ? [
-            {
-              old_field: newOldField.trim(),
-              new_field: newNewField.trim(),
-              target_asset: newFilePath.trim(),
-              status: 'matched',
-            },
-          ]
-        : [];
-    const { signal } = patchGuardRef.current.next();
-    const { dependencies, evidence, ...metric } = pendingMetric;
-    const res = await createDistillationProposal(
-      project.project_id,
-      newSource === 'unassigned'
-        ? {
-            source: 'manual',
-            title: newTitle.trim() || metric.display_name,
-            summary: '待归属本体',
-            decision_rationale: '',
-            unassigned_metric: { ...metric, depends_on_metrics: dependencies.split(/[,，\s]+/).filter(Boolean) },
-            evidence_items: [{ source_type: 'manual', excerpt: evidence, scope: '', target_ref: metric.ref }],
-          }
-        : {
-            source: newSource,
-            title: newTitle.trim() || newFilePath.trim(),
-            summary: newSummary.trim(),
-            files: [
-              {
-                file_path: newFilePath.trim(),
-                operation: newOperation,
-                yaml_content: newYaml,
-              },
-            ],
-            ...(newSource === 'b_zone_alignment' && { field_pairs: fieldPairs }),
-            decision_rationale: '',
-          },
-      signal,
-      createRequestId.current
-    );
-    if (signal.aborted) return;
-    if (proposalReceiptPending(res, project.project_id)) {
-      setSubmitting(false);
-      setActionError(toErrorState({ ...res, code: 'PROPOSAL_PENDING', message: pendingProposalMessage }));
-      return;
-    }
-    if (!acceptRevision(signal, res, 'create')) return;
-    createRequestId.current = null;
-    setNewOldField('');
-    setNewNewField('');
-    setCurrentRow(undefined);
-    setCreateOpen(false);
-    setNewTitle('');
-    setPendingMetric({ ref: '', display_name: '', business_formula: '', pending_reason: '', dependencies: '', evidence: '' });
-    setNewSummary('');
-    setDetail(res.data);
-    syncDraftBuffers(res.data);
-    setSelection({ projectId: project.project_id, proposalId: res.data.proposal_id });
-    setMobileShowDetail(true);
-    setActionNotice('已登记审校提案。');
-    refreshQueue();
-  };
-
-  const overlays = useMemo(() => {
-    const result: Record<string, FileDraftOverlay> = {};
-    if (detail)
-      for (const file of detail.files) {
-        const path = file.file_path;
-        const preview = getEffectiveFilePreview(detail, reviewDraft, path);
-        const edits = Object.values(reviewDraft[path]?.fieldEdits ?? {});
-        const diff = preview.dirty && !preview.parseError ? computeLineDiff(file.yaml_content, preview.content) : undefined;
-        result[path] = {
-          dirty: preview.dirty,
-          effectiveContent: preview.content,
-          parseError: preview.parseError,
-          fieldOverrides: Object.fromEntries(edits.map((edit) => [fieldOverrideKey(edit.ref, edit.key), edit.text])),
-          liveDiffText:
-            diff &&
-            [
-              `@@ -1,${diff.filter((line) => line.type !== 'add').length} +1,${diff.filter((line) => line.type !== 'del').length} @@`,
-              ...diff.map((line) => ({ add: '+', del: '-', context: ' ' })[line.type] + line.text),
-            ].join('\n'),
-        };
-      }
-    return result;
-  }, [detail, reviewDraft]);
-  const effectiveFiles = useMemo(
-    () => Object.fromEntries(Object.entries(overlays).map(([path, overlay]) => [path, overlay.effectiveContent])),
-    [overlays]
-  );
-  const fileDirty = Object.values(overlays).some((file) => file.dirty);
-  const blockingDirty =
-    !!detail &&
-    JSON.stringify([conflictsDraft, pendingDraft, clarificationDraft]) !==
-      JSON.stringify([detail.conflicts ?? [], detail.pending_items ?? [], detail.clarifications ?? {}]);
-  const dirty =
-    !!detail &&
-    (!!target ||
-      topicBindings.length > 0 ||
-      !!summaryNote ||
-      fileDirty ||
-      jointDirty ||
-      blockingDirty ||
-      rationaleDraft !== (detail.decision_rationale ?? ''));
-  useLayoutEffect(() => {
-    if (!detail || detail.proposal_id !== selectedId || older) return;
-    if (dirty || reviewComment)
-      saveDraft(detail.proposal_id, {
-        detail,
-        target,
-        reviewDraft,
-        jointExtras,
-        jointPath,
-        conflictsDraft,
-        pendingDraft,
-        rationaleDraft,
-        summaryNote,
-        clarificationDraft,
-        reviewComment,
-        topicBindings,
-      });
-    else saveDraft(detail.proposal_id);
-  }, [
-    detail,
-    selectedId,
-    older,
-    dirty,
-    saveDraft,
-    target,
-    reviewDraft,
-    jointExtras,
-    jointPath,
-    conflictsDraft,
-    pendingDraft,
-    rationaleDraft,
-    summaryNote,
-    clarificationDraft,
-    reviewComment,
-    topicBindings,
-  ]);
-  const currentDetailLoaded = !!detail && detail.proposal_id === selectedId && !older;
-  useUnsavedChanges(
-    dirty ||
-      !!reviewComment ||
-      !!older ||
-      (!!selectedId && !currentDetailLoaded && drafts.has(selectedId)) ||
-      [...drafts.keys()].some((id) => id !== selectedId)
-  );
   const assetsRequired = detail ? missingApprovalPermission(detail, !!canAlign) : '';
   const scopedDetail = detail?.project_id === project.project_id && detail.proposal_id === selectedId ? detail : null;
   const scopedInspected =
@@ -1139,19 +532,14 @@ function ProposalReviewPanel({
       : null;
   const activeView = scopedInspected ?? scopedDetail;
   const isHistoricalView = scopedInspected !== null;
-  const evidenceOnly = scopedInspected
-    ? !!scopedInspected.impact_summary?.evidence_only
-    : !!scopedDetail && isEvidenceOnly(scopedDetail);
+  const evidenceOnly = scopedInspected ? !!scopedInspected.impact_summary?.evidence_only : !!scopedDetail && isEvidenceOnly(scopedDetail);
   const restrictedDraft = !canAlign && (detail?.source === 'manual' || evidenceOnly);
   const hasTopic = activeView?.files.some((f) => f.layer === 'knowledge');
   const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
 
-  const row = currentRow ?? inbox?.items.find((item) => selectedId && item.proposal_id === selectedId);
-  useLayoutEffect(() => {
-    activeRow.current = row;
-  }, [row]);
-  const selectedCase = !!row?.case_id && !row.proposal_id;
-  const writable = scopedDetail?.status === 'pending_review' && !isHistoricalView && !older && !conflictStale && project.status === 'active' && !submitting;
+  const selectedCase = !!(row?.case_id || row?.work_id) && !row.proposal_id;
+  const writable =
+    scopedDetail?.status === 'pending_review' && !isHistoricalView && !older && !conflictStale && project.status === 'active' && !submitting;
   const related = scopedDetail?.related_cases ?? [];
   const linkedCase = row?.case_id ? row : related[0];
   const caseId = linkedCase?.case_id;
@@ -1211,7 +599,7 @@ function ProposalReviewPanel({
     !scopedDetail.evidence_sha256 ||
     detectBlockingGate(scopedDetail).blocked;
   const approveResolution = resolveApproveAction({ canAlign: !!canAlign, canReadBuilds: !!canReadBuilds, evidenceOnly });
-  const canApprove = !approvalBlocked && approveResolution.enabled && (evidenceOnly || !!detail?.files.length);
+  const canApprove = !rejecting && !approvalBlocked && approveResolution.enabled && (evidenceOnly || !!detail?.files.length);
   const pending = !!scopedDetail && !isHistoricalView && project.status === 'active' && scopedDetail.status === 'pending_review';
   const canBatch = pending && !dirty && !sideDirty && !older && !conflictStale && !!detail?.manifest_sha256 && !!detail.evidence_sha256;
   useLayoutEffect(() => {
@@ -1219,6 +607,7 @@ function ProposalReviewPanel({
   }, [dirty, sideDirty, conflictStale, hasTopic, disclosed]);
   const batchVisible = batchMode || selected.size > 0;
   const reviewed = selectedId ? selected.get(selectedId) : undefined;
+  const approveComment = reviewed?.comment ?? '';
   useLayoutEffect(() => {
     if (!scopedDetail || !reviewed) return;
     const prior = reviewed.detail;
@@ -1234,29 +623,7 @@ function ProposalReviewPanel({
       detectBlockingGate(prior).code !== detectBlockingGate(scopedDetail).code
     )
       choose(prior.proposal_id);
-    else if (reviewed.comment !== reviewComment) choose(prior.proposal_id, { ...reviewed, comment: reviewComment });
-  }, [reviewed, scopedDetail, canBatch, disclosed, choose, reviewComment]);
-  function selectProposal(id?: string) {
-    const focused = focus;
-    selectRow();
-    if (id) {
-      setFocus(focused);
-      returning.current = null;
-      setSelection({ projectId: project.project_id, proposalId: id });
-      setMobileShowDetail(true);
-    } else returning.current = selectedId;
-  }
-  function selectRow(item?: InboxRow) {
-    selectionSeq.current += 1;
-    verifiedCase.current = null;
-    if (!item && row) returning.current = rowKey(row);
-    activeRow.current = item;
-    setVerificationNotice('');
-    setCurrentRow(item);
-    setSelection(item?.proposal_id ? { projectId: project.project_id, proposalId: item.proposal_id } : null);
-    setMobileShowDetail(!!item);
-    if (!item) setFocus(false);
-  }
+  }, [reviewed, scopedDetail, canBatch, disclosed, choose]);
   async function saveChange(op: ResolutionOp | ResolutionOp[]) {
     if (!scopedDetail || !writable || dirty || staleSide || (restrictedDraft && evidenceOnly)) return;
     const { signal } = patchGuardRef.current.next();
@@ -1336,11 +703,11 @@ function ProposalReviewPanel({
       }
       if (k === 'v' && canApprove) openCheck();
       if (fixedId || listLoading || (k !== 'j' && k !== 'k')) return;
-      if (tab === 'clues' && inbox && !expired) {
+      if (tab === 'inbox' && inbox && !expired) {
         const index = row ? inbox.items.findIndex((item) => rowKey(item) === rowKey(row)) : -1;
         const next = inbox.items[index < 0 ? (k === 'j' ? 0 : inbox.items.length - 1) : index + (k === 'j' ? 1 : -1)];
         if (next) selectRow(next);
-      } else if (tab !== 'clues') {
+      } else if (tab !== 'inbox') {
         const index = items.findIndex((item) => item.proposal_id === selectedId);
         const next = items[index < 0 ? (k === 'j' ? 0 : items.length - 1) : index + (k === 'j' ? 1 : -1)];
         if (next) selectProposal(next.proposal_id);
@@ -1349,11 +716,13 @@ function ProposalReviewPanel({
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
   });
-  const nextPending = items.find((item) => item.proposal_id !== selectedId && item.status === 'pending_review');
+  const nextInbox =
+    tab === 'inbox' && inbox?.items.find((item) => item.proposal_id && item.proposal_id !== selectedId && item.stage === 'approval');
+  const nextPending = tab === 'all' && items.find((item) => item.proposal_id !== selectedId && item.status === 'pending_review');
   const dirtyIds = new Set(drafts.keys());
   for (const scope of sideDrafts.keys()) if (scope.startsWith('proposal:')) dirtyIds.add(scope.slice('proposal:'.length));
   if (selectedId && scopedDetail && !older) {
-    if (dirty || reviewComment || sideDirty) dirtyIds.add(selectedId);
+    if (dirty || rejectReason || sideDirty) dirtyIds.add(selectedId);
     else dirtyIds.delete(selectedId);
   }
   const gate = scopedDetail && detectBlockingGate(scopedDetail);
@@ -1367,12 +736,10 @@ function ProposalReviewPanel({
   const delivery = scopedDetail?.delivery;
   const waitingReason = (delivery ?? scopedDetail?.delivery_summary)?.waiting_reason;
   const group = delivery?.group_id;
-  const needsReconcile = group
-    ? delivery?.waiting_reason === 'group_needs_reconcile' ||
-      [delivery?.stage, delivery?.state].some((value) => value?.toUpperCase() === 'NEEDS_RECONCILE')
-    : ['failed', 'needs_reconcile'].includes(scopedDetail?.commit_status ?? '');
+  const problem = scopedDetail && deliveryProblem(scopedDetail, row?.delivery_problem);
   const reopenableStatus = scopedDetail?.status === 'rejected' || (scopedDetail?.status === 'approved' && !evidenceOnly);
-  const canReopen = reopenableStatus && !isHistoricalView && project.status === 'active' && !older && !dirty && !sideDirty && !conflictStale && !submitting;
+  const canReopen =
+    reopenableStatus && !isHistoricalView && project.status === 'active' && !older && !dirty && !sideDirty && !conflictStale && !submitting;
   const revision = scopedInspected?.revision ?? scopedDetail?.current_revision;
   const accordion =
     'min-w-0 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] px-4 py-3 text-sm [&>summary]:cursor-pointer [&>summary]:font-medium [&>summary]:marker:text-[var(--accent)]';
@@ -1412,7 +779,7 @@ function ProposalReviewPanel({
           setVerificationNotice(regressed ? `${prefix}已重新打开事项，优先级 ${priority}` : `${prefix}复验通过`);
         }
         setFunnelRevision((value) => value + 1);
-        if (tab === 'clues' && row) {
+        if (tab === 'inbox' && row) {
           if (regressed) {
             reconcileRow({
               ...row,
@@ -1425,7 +792,7 @@ function ProposalReviewPanel({
             });
           } else setCurrentRow({ ...row, status: record.status });
           refreshQueue(!regressed);
-        } else void loadDetail(selectedId!);
+        } else refreshQueue(true);
       }}
     />
   );
@@ -1433,252 +800,280 @@ function ProposalReviewPanel({
     <RequestStateView state={listError.kind === 'error' ? { ...listError, onRetry: () => refreshQueue() } : listError} />
   );
   return (
-    <section ref={panel} data-testid="distillation-review-panel" className="w-full min-w-0 space-y-5">
+    <section ref={panel} data-testid="distillation-review-panel" className="w-full min-w-0 space-y-3">
       {!fixedId && (
         <>
-          <Toolbar actions={<>
-              <Button
-                data-testid="btn-refresh-distill-queue"
-                disabled={submitting}
-                onClick={() => refreshQueue(true)}
-              >
-                <RefreshCw size={16} />
-                <span>刷新</span>
-              </Button>
-              <Button
-                disabled={submitting || project.status !== 'active' || (!canAlign && project.type === 'knowledge_only')}
-                data-testid="btn-open-new-proposal"
-                onClick={() => {
-                  setActionError(null);
-                  setCreateOpen(true);
-                }}
-                variant="primary"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>新建提案</span>
-              </Button>
-              <div
-                className="relative"
-                onKeyDown={(event) => {
-                  if (event.key === 'Escape') setMenu(false);
-                }}
-                onBlur={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false);
-                }}
-              >
-                <IconButton variant="border" aria-expanded={menu} label="更多工具" onClick={() => setMenu(!menu)}>
-                  <Ellipsis size={18} aria-hidden />
-                </IconButton>
-                {menu && (
-                  <div className="absolute right-0 z-20 grid w-52 gap-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-2 shadow-lg">
-                    {(['治理策略', '演进漏斗'] as const).map((name) => (
-                      <Button
-                        variant="ghost"
-                        key={name}
-                        aria-expanded={tool === name}
-                        onClick={() => {
-                          if (name === '治理策略') setGovernanceOpened(true);
-                          setTool(tool === name ? null : name);
-                          setMenu(false);
-                        }}
-                      >
-                        {name}
-                      </Button>
-                    ))}
-                    <Button
-                      variant="ghost"
-                      aria-pressed={batchMode}
-                      onClick={() => {
-                        setBatchMode(!batchMode);
-                        setMenu(false);
-                      }}
-                    >
-                      批量审校模式
-                    </Button>
-                    {pending && (
-                      <Button
-                        variant="ghost"
-                        aria-expanded={assist}
-                        onClick={() => {
-                          setAssist(!assist);
-                          setMenu(false);
-                          if (!assist) jump(tools.current);
-                        }}
-                      >
-                        AI 重生成 / 恢复初稿
-                      </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-          </>}>
-            <h2 className="text-xl font-semibold">知识审校</h2>
-            {!!pendingTotal && <StatusBadge tone="amber">{pendingTotal} 条待审批</StatusBadge>}
-            <Button size="sm" variant="ghost" aria-pressed={focus} className="max-[720px]:hidden" onClick={() => setFocus(!focus)}>
-              {focus ? '展开队列' : '专注模式'}
-            </Button>
-          </Toolbar>
+          <WorkbenchHeader
+            project={project}
+            history={tab === 'all'}
+            toggleHistory={toggleHistory}
+            submitting={submitting}
+            refreshQueue={refreshQueue}
+            canAlign={canAlign}
+            create={() => {
+              if (!embedded.canLeave()) return;
+              if (selectedCase) selectInboxRow();
+              setCreateOpen(true);
+            }}
+            tool={tool}
+            setTool={setTool}
+            setGovernanceOpened={setGovernanceOpened}
+            canRetryFeedback={canRetryFeedback}
+            batchMode={batchMode}
+            setBatchMode={setBatchMode}
+            pending={pending}
+            assist={assist}
+            setAssist={setAssist}
+            showTools={() => jump(tools.current)}
+            focus={focus}
+            setFocus={setFocus}
+          />
+          {!focus && (
+            <ReviewOverview
+              disabled={submitting}
+              active={tab === 'inbox' ? appliedFilter : undefined}
+              matched={listLoading ? undefined : inbox?.matched_total}
+              change={openInbox}
+            />
+          )}
+          {historyFallback && (
+            <Notice tone="warning" action={<Button onClick={toggleHistory}>重试待办</Button>}>
+              {historyFallback}
+            </Notice>
+          )}
           {governanceOpened && (
             <div hidden={tool !== '治理策略'}>
               <EvolutionGovernancePanel project={project} canAlign={!!canAlign} onUnauthorized={onUnauthorized} onDenied={denyReview} />
             </div>
           )}
+          {tool === '交互记录' && (
+            <AccessibleModal open title="完整交互" maxWidthClass="max-w-5xl" onClose={() => setTool(null)}>
+              <InteractionTraceViewer projectId={project.project_id} initiallyOpen onUnauthorized={onUnauthorized} />
+            </AccessibleModal>
+          )}
           {tool === '演进漏斗' && (
-            <EvolutionFunnelPanel projectId={project.project_id} revision={funnelRevision} onUnauthorized={onUnauthorized} onDenied={denyReview} />
+            <EvolutionFunnelPanel
+              projectId={project.project_id}
+              revision={funnelRevision}
+              onUnauthorized={onUnauthorized}
+              onDenied={denyReview}
+            />
           )}
           {batchMode && !selected.size && <Notice>批量审校模式 · 逐文件核对后可加入批量审校。</Notice>}
         </>
       )}
       {verificationNotice && <p role="status">{verificationNotice}</p>}
-      {listError && (focus || mobileShowDetail) && (
-        <p role="alert" className={focus ? '' : 'min-[721px]:hidden'}>
-          {listError.message} {listError.requestId && `request_id ${listError.requestId}`}
-        </p>
-      )}
       <div
-        className={`grid min-w-0 items-start gap-4 xl:gap-6 [overflow-wrap:anywhere] ${focus || fixedId ? 'grid-cols-1' : 'min-[721px]:grid-cols-[clamp(254px,28%,380px)_minmax(0,1fr)]'}`}
+        className={`grid min-w-0 items-start gap-4 [overflow-wrap:anywhere] ${focus || fixedId ? 'grid-cols-1' : 'grid-cols-[clamp(324px,34%,408px)_minmax(0,1fr)]'}`}
       >
         {!fixedId && (
-          <div
-            className={`min-w-0 min-[721px]:sticky min-[721px]:top-0 min-[721px]:max-h-[calc(100dvh-160px)] min-[721px]:overflow-auto min-[721px]:overscroll-contain min-[721px]:p-1 ${focus ? 'min-[721px]:hidden' : ''} ${mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
-          >
-            <ReviewProposalQueue
-              activeTab={tab}
-              pendingCount={pendingTotal}
-              allCount={tab === 'all' ? total : null}
-              cluesCount={inbox?.total ?? null}
-              onTabChange={(value) => {
-                if (value === tab) return;
-                if (!deepId || selectedId !== deepId) selectRow();
-                else setCurrentRow(undefined);
-                setTab(value);
-                setPage(1);
-                setItems([]);
-                setInbox(undefined);
-                snapshot.current = undefined;
-                setExpired(false);
-              }}
-              items={items}
-              selectedId={selectedId}
-              onSelect={selectProposal}
-              itemButtonRefs={rowButtons.current}
-              dirtyIds={dirtyIds}
-              selectedBatchIds={new Set(selected.keys())}
-              disabled={submitting}
-              filters={{ keyword: search, source: sourceFilter, layer, status: statusFilter }}
-              onFiltersChange={(filters) => {
-                setSearch(filters.keyword);
-                setLayer(filters.layer);
-                setSourceFilter(filters.source);
-                setStatusFilter(filters.status);
-                setPage(1);
-                selectRow();
-              }}
-              page={page}
-              total={total}
-              onPageChange={setPage}
-              warehouse={project.type === 'warehouse'}
-              loading={listLoading}
-              error={listFailure}
-              presentItem={(item) => {
-                const primary = resolvePrimaryStatus(item);
-                return {
-                  statusLabel: primary.label,
-                  statusTone: primary.tone,
-                  sourceLabel: resolveSourcePresentation(item).primaryLabel,
-                  layers: getLayerSummary(item),
-                  proposerText: formatProposerText(item),
-                  reviewerText: formatReviewerText(item),
-                  updatedAtText: formatShortTime(item.updated_at),
-                  evidenceOnly: item.evidence_only,
-                };
-              }}
-              cluesSlot={
-                <>
-                  {listFailure}
-                  {inbox && (
-                    <EvolutionInboxQueue
-                      buttons={rowButtons.current}
-                      data={inbox}
-                      filter={inboxFilter}
-                      current={row && rowKey(row)}
-                      sources={SOURCE_CHANNEL_LABELS}
-                      warehouse={project.type === 'warehouse'}
-                      select={selectRow}
-                      expired={expired}
-                      refresh={() => refreshQueue(true)}
-                      busy={listLoading || submitting}
-                      change={(next, paging) => {
-                        if (!paging) snapshot.current = undefined;
-                        setInboxFilter(next);
-                      }}
-                    />
-                  )}
-                </>
-              }
-            />
+          <div className="sticky top-0 max-h-[calc(100dvh-160px)] min-w-0 overflow-auto overscroll-contain p-1" hidden={focus}>
+            {tab === 'inbox' ? (
+              <>
+                {listFailure}
+                {!inbox && listLoading && <p className="wb-empty">正在读取待办…</p>}
+                {inbox && (
+                  <EvolutionInboxQueue
+                    buttons={rowButtons.current}
+                    data={inbox}
+                    filter={inboxFilter}
+                    current={row && rowKey(row)}
+                    warehouse={project.type === 'warehouse'}
+                    select={selectRow}
+                    expired={expired}
+                    dirtyIds={dirtyIds}
+                    selectedBatchIds={new Set(selected.keys())}
+                    refresh={() => refreshQueue(true)}
+                    busy={listLoading || submitting}
+                    change={changeFilter}
+                  />
+                )}
+              </>
+            ) : (
+              <ReviewProposalQueue
+                items={items}
+                selectedId={selectedId}
+                onSelect={selectProposal}
+                itemButtonRefs={rowButtons.current}
+                dirtyIds={dirtyIds}
+                selectedBatchIds={new Set(selected.keys())}
+                disabled={submitting}
+                filters={historyFilters}
+                onFiltersChange={changeHistory}
+                page={page}
+                total={total}
+                onPageChange={setPage}
+                warehouse={project.type === 'warehouse'}
+                loading={listLoading}
+                error={listFailure}
+                presentItem={(item) => {
+                  const primary = resolvePrimaryStatus(item);
+                  return {
+                    statusLabel: primary.label,
+                    statusTone: primary.tone,
+                    sourceLabel: resolveSourcePresentation(item).primaryLabel,
+                    layers: getLayerSummary(item),
+                    proposerText: formatProposerText(item),
+                    reviewerText: formatReviewerText(item),
+                    updatedAtText: formatShortTime(item.updated_at),
+                    evidenceOnly: item.evidence_only,
+                  };
+                }}
+              />
+            )}
           </div>
         )}
         <div
           ref={detailPanelRef}
           tabIndex={-1}
-          className={`min-w-0 space-y-3 text-sm focus:outline-none ${!fixedId && !mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
+          className="min-w-0 space-y-3 text-sm focus:outline-none"
+          onChangeCapture={selectedCase && (row.work_kind === 'migration' || row.work_kind === 'feedback') ? embedded.track : undefined}
           data-testid={selectedCase ? 'distill-case-panel' : 'distill-detail-panel'}
         >
+          {listError && (focus || hasSelection) && (
+            <Notice role="alert" tone="warning">
+              {listError.message} {listError.requestId && `request_id ${listError.requestId}`}
+            </Notice>
+          )}
           {!fixedId && (selectedId || selectedCase) && (
-            <Button
-              className={`${selectedCase ? '' : 'min-[721px]:hidden'}`}
-              data-testid="btn-mobile-back-to-list"
-              disabled={submitting}
-              onClick={() => (row ? selectRow() : selectProposal())}
-            >
+            <Button variant="ghost" size="sm" disabled={submitting} onClick={() => (row ? selectRow() : selectProposal())}>
               <ArrowLeft size={15} />
               返回审校列表
             </Button>
           )}
           {selectedCase ? (
             <>
-              <h3 className="font-semibold">{row.title}</h3>
-              <p>此事项暂无提案，可直接处置。</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-lg font-semibold">{row.title}</h3>
+                {row.stage && <StatusBadge tone={STAGES[row.stage].tone}>{STAGES[row.stage].title}</StatusBadge>}
+              </div>
+              {row.work_kind === 'feedback' && row.work_id && row.feedback_channel && (
+                <FeedbackPanel
+                  key={row.work_id}
+                  initialItemId={row.work_id}
+                  channel={row.feedback_channel}
+                  project={project}
+                  canRetry={!!canRetryFeedback}
+                  onUnauthorized={onUnauthorized}
+                  canReadKnowledge={canAlign}
+                  canReadBuilds={canReadBuilds}
+                  onDone={workDone}
+                />
+              )}
+              {row.work_kind === 'migration' && row.work_id && (
+                <MigrationRun
+                  key={row.work_id}
+                  access={{ projectId: project.project_id, onDenied: denyReview, onUnauthorized }}
+                  id={row.work_id}
+                  onResolved={workDone}
+                  workbench
+                  onChange={(id) => {
+                    restoredWork.current = id;
+                    openInbox({ source: 'migration', keyword: id });
+                  }}
+                />
+              )}
+              {row.work_kind === 'alignment' && row.work_id && project.type === 'warehouse' && (
+                <div className="space-y-3">
+                  {canAlign && (
+                    <AlignmentWorkspace
+                      key={rowKey(row)}
+                      projectId={project.project_id}
+                      focusFingerprint={row.work_id}
+                      focusSide={row.alignment_side ?? 'c_head'}
+                      embedded
+                      canReadBuilds={canReadBuilds}
+                      readOnly={project.status !== 'active'}
+                      onUnauthorized={onUnauthorized}
+                      onAlignmentChanged={() => refreshQueue()}
+                      onOpenProposal={(id) => selectProposal(id)}
+                    />
+                  )}
+                  <Button onClick={workDone}>返回队列并刷新</Button>
+                  <p className="leading-6 text-[var(--sub)]">
+                    {row.alignment_side === 'c_live' ? '线上版本' : '已提交版本'}的物理引用与最新 B
+                    区存在差异。请查看前后字段和影响范围，确认修复方案。
+                  </p>
+                  <a
+                    className="wb-btn min-h-9"
+                    href={`/p/${encodeURIComponent(project.project_id)}/distillation/alignment?reconcile_side=${row.alignment_side ?? 'c_head'}&alignment_id=${encodeURIComponent(row.work_id)}`}
+                  >
+                    核对 B-C 差异
+                  </a>
+                </div>
+              )}
+              {!row.work_kind && <p>此事项暂无提案，可直接处置。</p>}
               {verification}
-              <ClaimGroupsBar
-                key={sideKey}
-                row={row}
-                detail={scopedDetail}
-                draft={sideDraft}
-                staleDraft={staleSide}
-                restoreStale={() => {
-                  if (staleSide) saveSide(sideScope, sideVersion, { ...staleSide, conclusions: {} });
-                }}
-                discardStale={() => saveSide(sideScope)}
-                change={(patch) => {
-                  if (staleSide) return;
-                  saveSide(sideScope, sideVersion, { ...sideDraft, ...patch });
-                }}
-                reset={() => {
-                  if (staleSide) return;
-                  saveSide(sideScope);
-                }}
-                projectId={project.project_id}
-                disabled={!!staleSide || project.status !== 'active'}
-                denied={denyReview}
-                done={() => {
-                  saveSide(sideScope);
-                  selectRow();
-                  refreshQueue();
-                }}
-                resolve={(op) => void saveChange(op)}
-              />
+              {row.case_id && (
+                <ClaimGroupsBar
+                  key={sideKey}
+                  row={row}
+                  detail={scopedDetail}
+                  draft={sideDraft}
+                  staleDraft={staleSide}
+                  restoreStale={() => {
+                    if (staleSide) saveSide(sideScope, sideVersion, { ...staleSide, conclusions: {} });
+                  }}
+                  discardStale={() => saveSide(sideScope)}
+                  change={(patch) => {
+                    if (staleSide) return;
+                    saveSide(sideScope, sideVersion, { ...sideDraft, ...patch });
+                  }}
+                  reset={() => {
+                    if (staleSide) return;
+                    saveSide(sideScope);
+                  }}
+                  projectId={project.project_id}
+                  disabled={!!staleSide || project.status !== 'active'}
+                  denied={denyReview}
+                  done={() => {
+                    saveSide(sideScope);
+                    selectRow();
+                    refreshQueue();
+                  }}
+                  resolve={(op) => void saveChange(op)}
+                />
+              )}
             </>
           ) : !selectedId ? (
-            <EmptyState icon={<FileSearch size={22} />} title="请从左侧队列选择提案或线索。" />
+            <>
+              {summary?.counts ? (
+                <ReviewSources change={openInbox} disabled={submitting} warehouse={project.type === 'warehouse'} />
+              ) : (
+                <EmptyState icon={<FileSearch size={22} />} title="请从左侧队列选择提案或线索。" />
+              )}
+              {summary && project.status === 'active' && (
+                <div className="flex flex-wrap gap-x-5 gap-y-1 text-[var(--accent)]">
+                  {canAlign && (
+                    <a
+                      className="inline-flex min-h-11 items-center gap-2 px-1 font-medium hover:underline"
+                      href={`/p/${encodeURIComponent(project.project_id)}/knowledge/semantics`}
+                    >
+                      <FileSearch aria-hidden size={16} />
+                      修改现有模型文件
+                    </a>
+                  )}
+                  {canRetryFeedback && (
+                    <a
+                      className="inline-flex min-h-11 items-center gap-2 px-1 font-medium hover:underline"
+                      href={`/p/${encodeURIComponent(project.project_id)}/distillation/conversation`}
+                    >
+                      从完整问答和 SQL 提取知识
+                    </a>
+                  )}
+                </div>
+              )}
+            </>
           ) : (
             <>
               {actionNotice && (
                 <div data-testid="distill-action-notice" role="status" className="wb-note flex flex-wrap items-center justify-between gap-2">
                   {actionNotice}
-                  {nextPending && (
-                    <Button disabled={submitting} onClick={() => selectProposal(nextPending.proposal_id)}>
+                  {(nextInbox || nextPending) && (
+                    <Button
+                      disabled={submitting}
+                      onClick={() => (nextInbox ? selectRow(nextInbox) : nextPending && selectProposal(nextPending.proposal_id))}
+                    >
                       下一条待审批
                     </Button>
                   )}
@@ -1694,6 +1089,7 @@ function ProposalReviewPanel({
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     <span>
                       <span className="font-mono font-semibold">{actionError.code}</span>: {actionError.message}
+                      {actionError.requestId && <span>request_id {actionError.requestId}</span>}
                     </span>
                   </div>
                   {conflictStale && detail && detail.project_id === project.project_id && (
@@ -1713,11 +1109,9 @@ function ProposalReviewPanel({
                   正在读取修订明细与冻结证据…
                 </div>
               ) : !detail || detail.project_id !== project.project_id || !activeView ? (
-                <Button onClick={() => void loadDetail(selectedId)}>
-                  {fixedId ? '重新加载关联提案' : '重新加载提案'}
-                </Button>
+                <Button onClick={() => void loadDetail(selectedId)}>{fixedId ? '重新加载关联提案' : '重新加载提案'}</Button>
               ) : (
-                <div className="min-w-0 space-y-4 [&_:focus]:scroll-mb-48 sm:[&_:focus]:scroll-mb-32" key={JSON.stringify([selectedId, revision])}>
+                <div className="min-w-0 space-y-4 [&_:focus]:scroll-mb-52" key={JSON.stringify([selectedId, revision])}>
                   {!isHistoricalView && detail.status !== 'pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
                   {older && (
                     <div role="alert" className="wb-note wb-note-amber space-y-2 text-sm">
@@ -1729,11 +1123,12 @@ function ProposalReviewPanel({
                         </pre>
                       </details>
                       <Button
-                        variant="danger" className="whitespace-normal"
+                        variant="danger"
+                        className="whitespace-normal"
                         onClick={() => {
                           saveDraft(detail.proposal_id);
                           setOlder(null);
-                          setReviewComment('');
+                          setRejectReason('');
                         }}
                       >
                         舍弃旧版人工稿，使用当前修订
@@ -1796,12 +1191,9 @@ function ProposalReviewPanel({
                             summaryText: status.hint || delivery?.failure || status.label,
                             waitingLabel: waitingReason ? labelOf(waitingLabels, waitingReason, '等待原因未知') : undefined,
                             eligibilityNotice: status.eligibilityNotice,
-                            needsReconcile,
-                            onReconcile:
-                              project.status === 'active' && canAlign
-                                ? () => (group ? void reconcileGroup(group) : void handleCommit('reconcile'))
-                                : undefined,
+                            needsReconcile: false,
                             canCommit:
+                              !problem &&
                               !!canAlign &&
                               project.status === 'active' &&
                               !group &&
@@ -1821,6 +1213,21 @@ function ProposalReviewPanel({
                     }}
                     risks={summarizeBusinessRisks(activeView)}
                   />
+                  {!isHistoricalView && (
+                    <DeliveryRecovery
+                      detail={detail}
+                      problem={problem}
+                      resubmit={() => void handleCommit('commit')}
+                      reopen={canReopen ? handleReopen : undefined}
+                      busy={submitting}
+                      canCommit={!!canAlign && project.status === 'active' && (!evidenceOnly || (!!group && problem === 'needs_reconcile'))}
+                      canBuild={!!canReadBuilds && project.status === 'active'}
+                      denied={denyReview}
+                      reconcile={() => (group ? void reconcileGroup(group) : void handleCommit('reconcile'))}
+                      refresh={() => refreshQueue()}
+                    />
+                  )}
+                  <ProposalContext impact={activeView.impact_summary} />
                   {!isHistoricalView && !!detail.impact_summary?.unassigned_metric && (
                     <AssignOntology
                       key={detail.proposal_id + detail.current_revision}
@@ -1997,12 +1404,12 @@ function ProposalReviewPanel({
                   />
                   {checking && canBatch && (canApprove || submitting || batchCheck) && (
                     <SignedProposalCheck
-                      key={JSON.stringify([detail.manifest_sha256, detail.evidence_sha256, reviewComment, disclosed])}
+                      key={JSON.stringify([detail.manifest_sha256, detail.evidence_sha256, approveComment, disclosed])}
                       detail={detail}
                       resolution={approveResolution}
                       evidenceOnly={evidenceOnly}
                       disclosed={!!hasTopic && disclosed}
-                      comment={reviewComment.trim()}
+                      comment={approveComment.trim()}
                       submitting={submitting}
                       batchOnly={batchCheck}
                       close={() => setChecking(false)}
@@ -2012,7 +1419,12 @@ function ProposalReviewPanel({
                         selected.size >= 50 && !reviewed
                           ? undefined
                           : (confirmed) => {
-                              choose(selectedId, { detail, confirmed, comment: reviewComment, disclosed });
+                              choose(selectedId, {
+                                detail,
+                                confirmed,
+                                comment: rejecting ? rejectReason : approveComment,
+                                disclosed,
+                              });
                               setChecking(false);
                             }
                       }
@@ -2053,70 +1465,36 @@ function ProposalReviewPanel({
                       }
                       files={activeView.files}
                       evidenceOnly={evidenceOnly}
-                      readOnly={isHistoricalView || !!older || restrictedDraft || project.status !== 'active' || detail.status !== 'pending_review'}
+                      readOnly={
+                        isHistoricalView || !!older || restrictedDraft || project.status !== 'active' || detail.status !== 'pending_review'
+                      }
                       busy={submitting || sideDirty || conflictStale || !!topicBindings.length}
                       draftOverlays={isHistoricalView ? undefined : overlays}
                       activeFieldEdit={isHistoricalView ? undefined : target}
-                      onStartFieldEdit={(edit) => {
-                        const file = detail.files.find((file) => file.file_path === edit.filePath);
-                        if (!file || target) return;
-                        const field =
-                          file.layer === 'knowledge'
-                            ? undefined
-                            : locateSemanticField(
-                                file.structured_doc,
-                                edit.ref,
-                                edit.fieldKey,
-                                detail.files
-                                  .filter((file) => file.layer === 'ontology' && file.operation !== 'delete')
-                                  .map((file) => file.structured_doc)
-                              );
-                        const targetValid =
-                          !!edit.sha &&
-                          file.content_sha256 === edit.sha &&
-                          (!!field || (file.layer === 'knowledge' && file.structured_doc.ref === edit.ref && edit.fieldKey === 'markdown'));
-                        setTarget({
-                          ...edit,
-                          targetValid,
-                          isStructuredJson: !!field && typeof field.owner[field.key] !== 'string',
-                          currentText: getEffectiveFieldText(detail, reviewDraft, edit.filePath, edit.ref, edit.fieldKey),
-                        });
-                      }}
-                      onChangeFieldEditText={(currentText) => target && setTarget({ ...target, currentText })}
-                      onCancelFieldEdit={() => setTarget(undefined)}
-                      onApplyFieldEdit={() => {
-                        if (target?.targetValid) {
-                          setReviewDraft(setFieldEdit(reviewDraft, { ...target, key: target.fieldKey, text: target.currentText }));
-                          setTarget(undefined);
-                        }
-                      }}
-                      onUndoFieldEdit={(path, ref, key) => setReviewDraft(undoFieldEdit(reviewDraft, path, ref, key))}
-                      onChangeFileSource={
-                        target
-                          ? undefined
-                          : (path, value) => {
-                              const file = detail.files.find((file) => file.file_path === path);
-                              if (file) setReviewDraft(setFileSourceEdit(reviewDraft, path, value, file.content_sha256));
-                            }
-                      }
-                      onUndoFileEdit={(path) => setReviewDraft(undoFileEdit(reviewDraft, path))}
+                      {...fileHandlers}
                     />
-                    {canAlign && !evidenceOnly && !isHistoricalView && !older && project.status === 'active' && detail.source === 'manual' && detail.status === 'pending_review' && (
-                      <details className={accordion}>
-                        <summary>联合修改其他关联文件</summary>
-                        <JointRevision
-                          detail={detail}
-                          onDenied={denyReview}
-                          busy={!writable || sideDirty || !!target}
-                          extra={jointExtras}
-                          onChangeExtra={setJointExtras}
-                          draftPath={jointPath}
-                          onChangeDraftPath={setJointPath}
-                          edits={effectiveFiles}
-                          submit={(files, digest) => void submitPatchDraft(true, files, digest)}
-                        />
-                      </details>
-                    )}
+                    {canAlign &&
+                      !evidenceOnly &&
+                      !isHistoricalView &&
+                      !older &&
+                      project.status === 'active' &&
+                      detail.source === 'manual' &&
+                      detail.status === 'pending_review' && (
+                        <details className={accordion}>
+                          <summary>联合修改其他关联文件</summary>
+                          <JointRevision
+                            detail={detail}
+                            onDenied={denyReview}
+                            busy={!writable || sideDirty || !!target}
+                            extra={jointExtras}
+                            onChangeExtra={setJointExtras}
+                            draftPath={jointPath}
+                            onChangeDraftPath={setJointPath}
+                            edits={effectiveFiles}
+                            submit={(files, digest) => void submitPatchDraft(true, files, digest)}
+                          />
+                        </details>
+                      )}
                   </div>
                   <details
                     className={accordion}
@@ -2225,116 +1603,48 @@ function ProposalReviewPanel({
                     ]}
                   />
                   {!isHistoricalView && project.status === 'active' && (dirty || pending || reopenableStatus) && (
-                    <div role="group" aria-label="审校操作" className="wb-decision-bar z-10 justify-end rounded-t-xl border-x border-[var(--line)] bg-[var(--surface-raised)] px-3 shadow-surface-lg sm:px-4">
-                      {dirty ? (
-                        <>
-                          <input
-                            aria-label="修订说明"
-                            placeholder="修订说明（选填）"
-                            data-testid="input-distill-summary-note"
-                            value={summaryNote}
-                            className="wb-field min-h-9 min-w-0 flex-[1_1_14rem]"
-                            disabled={submitting}
-                            onChange={(event) => setSummaryNote(event.target.value)}
-                          />
-                          <Button
-                            variant="ghost"
-                            disabled={submitting}
-                            onClick={() => {
-                              syncDraftBuffers(detail);
-                              setReviewComment('');
-                            }}
-                          >
-                            撤销全部修改
-                          </Button>
-                          {jointDirty && <span role="status">请在「联合修改其他关联文件」中预览整份修订并联合送审。</span>}
-                          <Button
-                            data-testid="btn-distill-save-draft"
-                            disabled={!canSaveDraft}
-                            onClick={() => void submitPatchDraft(fileDirty)}
-                          >
-                            仅保存草稿
-                          </Button>
-                          <Button
-                            variant="primary"
-                            disabled={!canSaveDraft}
-                            onClick={() => void submitPatchDraft(fileDirty, undefined, undefined, true)}
-                          >
-                            保存并进入核对
-                          </Button>
-                        </>
-                      ) : pending ? (
-                        <>
-                          {batchVisible && (
-                            <Button
-                              disabled={!canBatch || submitting}
-                              onClick={() => (reviewed ? choose(selectedId) : openCheck(!canApprove))}
-                            >
-                              {reviewed ? '移出批量' : '逐文件核对'}
-                            </Button>
-                          )}
-                          <Button
-                            variant="ghost"
-                            disabled={!writable || sideDirty}
-                            aria-expanded={rejecting}
-                            onClick={() => {
-                              if (rejecting) setReviewComment('');
-                              setRejecting(!rejecting);
-                              setChecking(false);
-                            }}
-                          >
-                            {rejecting ? '取消驳回' : '驳回'}
-                          </Button>
-                          {rejecting && (
-                            <>
-                              <input
-                                autoFocus
-                                className="wb-field min-h-9 min-w-0 flex-[1_1_14rem]"
-                                aria-label="驳回理由"
-                                placeholder="请填写驳回理由"
-                                data-testid="distill-review-comment"
-                                disabled={!writable || sideDirty}
-                                value={reviewComment}
-                                onChange={(event) => setReviewComment(event.target.value)}
-                              />
-                              <Button
-                                variant="danger"
-                                disabled={!writable || sideDirty || !reviewComment.trim()}
-                                data-testid="btn-distill-reject"
-                                onClick={reject}
-                              >
-                                确认驳回
-                              </Button>
-                            </>
-                          )}
-                          {!restrictedDraft && !evidenceOnly && (
-                            <Button
-                              disabled={!writable || sideDirty}
-                              onClick={() => {
-                                setChecking(false);
-                                jump(changes.current);
-                              }}
-                            >
-                              不同意，直接修改
-                            </Button>
-                          )}
-                          <Button
-                            variant="primary"
-                            disabled={!canApprove}
-                            data-testid="btn-distill-approve"
-                            onClick={() => openCheck()}
-                          >
-                            核对并{approveResolution.primaryLabel ?? '批准'}
-                          </Button>
-                        </>
-                      ) : (
-                        reopenableStatus && (
-                          <Button disabled={!canReopen} data-testid="btn-distill-reopen" onClick={handleReopen}>
-                            {detail.status === 'rejected' ? '重开并修改' : '重开修订'}
-                          </Button>
-                        )
-                      )}
-                    </div>
+                    <ProposalActionBar
+                      dirty={dirty}
+                      pending={pending}
+                      rejected={detail.status === 'rejected'}
+                      submitting={submitting}
+                      summaryNote={summaryNote}
+                      setSummaryNote={setSummaryNote}
+                      jointDirty={jointDirty}
+                      reset={() => syncDraftBuffers(detail)}
+                      canSaveDraft={canSaveDraft}
+                      save={(check) => void submitPatchDraft(fileDirty, undefined, undefined, check)}
+                      batchVisible={batchVisible}
+                      canBatch={canBatch}
+                      reviewed={!!reviewed}
+                      toggleBatch={() => (reviewed ? choose(selectedId) : openCheck(!canApprove || rejecting))}
+                      canDecide={writable && !sideDirty}
+                      rejecting={rejecting}
+                      toggleReject={() => {
+                        if (rejecting) {
+                          setRejectReason('');
+                          if (reviewed) choose(selectedId, { ...reviewed, comment: '' });
+                        }
+                        setRejecting(!rejecting);
+                        setChecking(false);
+                      }}
+                      rejectReason={rejectReason}
+                      setRejectReason={(value) => {
+                        setRejectReason(value);
+                        if (reviewed) choose(selectedId, { ...reviewed, comment: value });
+                      }}
+                      reject={reject}
+                      canEdit={!restrictedDraft && !evidenceOnly}
+                      edit={() => {
+                        setChecking(false);
+                        jump(changes.current);
+                      }}
+                      canApprove={canApprove}
+                      approveLabel={approveResolution.primaryLabel ?? '批准'}
+                      openCheck={() => openCheck()}
+                      canReopen={canReopen}
+                      handleReopen={handleReopen}
+                    />
                   )}
                 </div>
               )}
@@ -2342,136 +1652,23 @@ function ProposalReviewPanel({
           )}
         </div>
       </div>
-      <AccessibleModal
-        open={createOpen}
-        title="新建手工或 B 区对齐审校提案"
-        description="提交后会进行整树 3 层语义校验并冻结基准与 manifest_sha256，不会直接写入 Zone C。"
-        onClose={closeCreate}
-        testId="modal-create-distill-proposal"
-      >
-        <fieldset disabled={submitting} className="min-w-0 space-y-3 text-[12px]" onChangeCapture={() => {
-          createRequestId.current = null;
-          setActionError(null);
-        }}>
-          {actionError && <RequestStateView state={actionError} />}
-          <div className="grid gap-2 sm:grid-cols-2">
-            <label>
-              <span className="text-[var(--muted)]">渠道</span>
-              <select
-                data-testid="create-proposal-source"
-                value={newSource}
-                onChange={(e) => {
-                  setNewSource(e.target.value as typeof newSource);
-                  setNewOldField('');
-                  setNewNewField('');
-                }}
-                className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
-              >
-                {canAlign && project.type === 'warehouse' && <option value="unassigned">待归属本体</option>}
-                {canAlign && <option value="manual">手工变更</option>}
-                {project.type !== 'knowledge_only' && <option value="b_zone_alignment">B-C 对齐</option>}
-              </select>
-            </label>
-            {newSource !== 'unassigned' && (
-              <label>
-                <span className="text-[var(--muted)]">操作类型</span>
-                <select
-                  data-testid="create-proposal-op"
-                  value={newOperation}
-                  onChange={(e) => setNewOperation(e.target.value as 'create' | 'update')}
-                  className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
-                >
-                  <option value="create">create</option>
-                  <option value="update">update</option>
-                </select>
-              </label>
-            )}
-          </div>
-          <TextField id={titleId} label="提案标题" size="medium" data-testid="create-proposal-title"
-            value={newTitle} onValue={setNewTitle} placeholder="例如：补充区域概念或对齐 B 区字段变更" />
-          {newSource === 'unassigned' ? (
-            <>
-              <p>仅保存审校提案。待归属本体并获批发布后，指标才可检索和解释。</p>
-              {(
-                [
-                  ['ref', '拟用指标标识'],
-                  ['display_name', '指标名称'],
-                  ['business_formula', '业务公式'],
-                  ['pending_reason', '待绑定原因'],
-                  ['dependencies', '直接依赖的指标标识（可选，逗号分隔）'],
-                  ['evidence', '口径证据'],
-                ] as const
-              ).map(([key, label]) => (
-                <label className="block" key={key}>
-                  {label}
-                  <input
-                    className={field}
-                    value={pendingMetric[key]}
-                    onChange={(e) => setPendingMetric({ ...pendingMetric, [key]: e.target.value })}
-                  />
-                </label>
-              ))}
-            </>
-          ) : (
-            <>
-              <label className="block">
-                <span className="text-[var(--muted)]">Zone C 文件路径</span>
-                <input
-                  data-testid="create-proposal-filepath"
-                  value={newFilePath}
-                  onChange={(e) => setNewFilePath(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 font-mono"
-                />
-              </label>
-              {newSource === 'b_zone_alignment' && (
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <label>
-                    <span className="text-[var(--muted)]">旧字段（可选）</span>
-                    <input
-                      data-testid="create-proposal-old-field"
-                      value={newOldField}
-                      onChange={(e) => setNewOldField(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 font-mono"
-                    />
-                  </label>
-                  <label>
-                    <span className="text-[var(--muted)]">新字段（可选）</span>
-                    <input
-                      data-testid="create-proposal-new-field"
-                      value={newNewField}
-                      onChange={(e) => setNewNewField(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 font-mono"
-                    />
-                  </label>
-                </div>
-              )}
-              <label className="block">
-                <span className="text-[var(--muted)]">YAML 内容</span>
-                <textarea
-                  data-testid="create-proposal-yaml"
-                  rows={7}
-                  value={newYaml}
-                  onChange={(e) => setNewYaml(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 font-mono text-[12px]"
-                />
-              </label>
-            </>
-          )}
-          <div className="flex justify-end gap-2 pt-2">
-            <Button onClick={closeCreate}>
-              取消
-            </Button>
-            <Button
-              disabled={submitting}
-              data-testid="btn-submit-create-proposal"
-              onClick={() => void handleCreateProposal()}
-              variant="primary"
-            >
-              提交提案
-            </Button>
-          </div>
-        </fieldset>
-      </AccessibleModal>
+      {createOpen && canAlign && (
+        <CreateProposalModal
+          project={project}
+          submitting={submitting}
+          setSubmitting={setSubmitting}
+          close={() => setCreateOpen(false)}
+          denied={denyReview}
+          created={(next) => {
+            setCreateOpen(false);
+            selectProposal(next.proposal_id);
+            setDetail(next);
+            syncDraftBuffers(next);
+            setActionNotice('已登记审校提案。');
+            refreshQueue();
+          }}
+        />
+      )}
     </section>
   );
 }

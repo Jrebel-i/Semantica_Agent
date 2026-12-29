@@ -635,4 +635,3 @@ def test_revoked_clarification_is_redacted_in_history(warehouse, monkeypatch):
     proposed = next(e for e in run_row["events"] if e["event"] == "plan.proposed")
     assert proposed["data"]["summary"] == "原选择口径已撤回或受限，不展示详情。"
     assert proposed["data"]["can_generate_sql"] is False
-

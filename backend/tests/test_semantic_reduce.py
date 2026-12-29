@@ -119,11 +119,14 @@ def test_unsplittable_group_stops_before_call_without_losing_independent_group(o
     ],
 )
 def test_bad_model_reply_fails_closed(reply):
-    rules, blocked = reduce(
-        {"a": [claim(conditions=["机票"])], "b": [claim(conditions=["火车票"])]},
-        invoke=lambda *_: reply,
-    )
-    assert not rules and set(blocked) == {"a", "b"} and "private" not in str(blocked)
+    from semantica_agent.modules.distillation.semantic_reduce import ReducerProtocolError
+
+    with pytest.raises(ReducerProtocolError) as exc:
+        reduce(
+            {"a": [claim(conditions=["机票"])], "b": [claim(conditions=["火车票"])]},
+            invoke=lambda *_: reply,
+        )
+    assert "private" not in str(exc.value)
 
 
 @pytest.mark.parametrize(

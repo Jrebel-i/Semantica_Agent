@@ -120,7 +120,7 @@ export function DingTalkCallbackPage({
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--paper)] text-[var(--ink)]">
-      <header className="flex min-h-[63px] items-center border-b border-[var(--line)] bg-[var(--sheet)] px-4 sm:px-6">
+      <header className="flex min-h-[63px] items-center border-b border-[var(--line)] bg-[var(--sheet)] px-6">
         <div className="flex items-center gap-2 text-[20px] font-bold tracking-tight">
           <span className="wb-brand-mark"><Layers3 size={18} /></span>Semantica
         </div>

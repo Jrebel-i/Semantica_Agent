@@ -19,13 +19,18 @@ it.each([['topic','专题段落'],['rule','业务规则'],['metric','正式指�
 });
 
 it.each([
-  ['ontology/air.ontology.yaml 与人工稿存在差异，请核对文件后重新分析','先核对人工稿与候选文件的差异'],
-  ['业务分歧 · 双方口径不一致','先核对双方出处和适用范围'],
-  ['已达到本次六批额度，仍有证据待续扫','核对剩余出处和可用额度后继续原任务'],
-])('按阻断原因给出操作并直接进入该执行 %s',async(blocker,hint)=>{
+  ['technical','技术故障','commit_failed','提交失败'],
+  ['conflict','待裁决','committed','已提交待发布'],
+  ['budget','预算不足','published','已生效'],
+  ['dependency','依赖受阻','pending_review','待人工审校'],
+  ['evidence','待补证','kept','沿用现状'],
+  ['authorization','授权受限','approved','已批准待提交'],
+  ['stale','基准已过期','rejected','未采纳'],
+])('按结构化阻断原因展示 %s 和执行结果',async(blocker_kind,hint,outcome,label)=>{
   const user=userEvent.setup();
-  const run={project_id:'dw',proposal_id:'p',revision:3,target:'订单',phase:'blocked',blocker,
-    synthesis_run_id:'run-42',version:5,available_actions:['resume','reanalyze'],usage:{},
+  const run={project_id:'dw',proposal_id:'p',revision:3,target:'订单',phase:'blocked',blocker:'业务分歧 · 旧说明',
+    blocker_kind,blocker_code:'CHECK_REQUIRED',blocker_details:{codes:['VERIFY_SOURCE']},outcome,
+    synthesis_run_id:'run-42',version:5,available_actions:['reanalyze'],usage:{},
     coverage:{denominator:2,by_status:{PENDING:1}}};
   const fetch=vi.fn(async(path:string)=>new Response(JSON.stringify({code:'OK',request_id:'test',message:'',
     data:path.endsWith('runs/run-42')?run:{items:[],page:1,total:0,total_pages:0,version:3,runs:[run]}})));
@@ -33,10 +38,26 @@ it.each([
   render(<MigrationReview access={{projectId:'dw',onDenied:vi.fn()}} proposal="p" revision={3}/>);
   await user.click(screen.getByRole('button',{name:'核对迁移去向与出处'}));
   expect(await screen.findByText(new RegExp(hint))).toBeVisible();
-  if(!blocker.includes('续扫')) expect(screen.queryByText(/核对剩余出处和可用额度/)).toBeNull();
+  expect(screen.getByText('CHECK_REQUIRED')).toBeVisible();
+  expect(screen.getByText('VERIFY_SOURCE')).toBeVisible();
+  expect(screen.getByText(label)).toBeVisible();
+  if(blocker_kind!=='conflict') expect(screen.queryByText('待裁决')).toBeNull();
   await user.click(screen.getByRole('button',{name:'查看订单的执行详情'}));
   expect(await screen.findByRole('button',{name:'刷新执行'})).toBeVisible();
   expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/dw/synthesis-runs/run-42'),expect.anything());
+});
+
+it('提案依据返回 A_EVIDENCE_STALE 时提示重新分析并允许重新核对',async()=>{
+  const user=userEvent.setup();
+  const fetch=vi.fn(async()=>new Response(JSON.stringify({code:'A_EVIDENCE_STALE',message:'冻结版本已过期，请重新取证',request_id:'stale',data:null}),{status:409}));
+  vi.stubGlobal('fetch',fetch);
+  render(<MigrationReview access={{projectId:'dw',onDenied:vi.fn()}} proposal="p" revision={3}/>);
+  await user.click(screen.getByText('核对迁移去向与出处'));
+  expect(await screen.findByText(/基准.*过期.*重新分析/)).toBeVisible();
+  expect(screen.getByRole('link',{name:'前往业务文档'})).toHaveAttribute('href','/p/dw/knowledge/documents');
+  await user.click(screen.getByText('重新核对证据'));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledWith('/api/v1/distillation/dw/synthesis-reviews/p?expected_revision=3&page=1',expect.anything());
 });
 
 it('按修订读取两处原文与已发布口径，切换后清除上一修订',async()=>{

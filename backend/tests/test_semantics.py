@@ -242,6 +242,7 @@ def test_zone_c_catalog_validation_drafts_and_native_import(
                 "action": "approve",
                 "expected_revision": draft_data["revision"],
                 "expected_manifest_sha256": proposal["manifest_sha256"],
+                "expected_evidence_sha256": proposal["evidence_sha256"],
             },
         )
         assert approved.status_code == 200, approved.text

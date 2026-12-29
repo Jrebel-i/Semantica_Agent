@@ -44,9 +44,9 @@ function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['targ
 function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }) {
   const card = 'min-w-0 space-y-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[var(--sub)]';
   const heading = 'mb-2 flex items-center gap-2 text-sm font-semibold text-[var(--ink)]';
-  const arrow = 'size-4 place-self-center rotate-90 text-[var(--muted)] min-[721px]:rotate-0';
+  const arrow = 'size-4 place-self-center text-[var(--muted)]';
   return (
-    <div className="grid gap-2 min-[721px]:grid-cols-[1fr_auto_1fr_auto_1fr]">
+    <div className="grid gap-2 grid-cols-[1fr_auto_1fr_auto_1fr]">
       <div className={card}>
         <p className={heading}><Files size={16} aria-hidden />来源快照</p>
         <p>A 区文档 · {job.a_version ?? '无快照'}</p>
@@ -73,7 +73,7 @@ function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }
 function ReleaseComparison({ preview, warehouse }: { preview: RollbackPreview; warehouse: boolean }) {
   return (
     <div className="space-y-3">
-      <div className="grid gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 grid-cols-2">
         {[preview.current, preview.target].map(release => (
           <section key={release.release_id} className="space-y-1 rounded-xl bg-[var(--rail)] p-3">
             <h3 className="font-semibold text-[var(--accent)]">
@@ -329,7 +329,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
         actions={<Button leadingIcon={<RefreshCw size={16} aria-hidden />} disabled={submitting} loading={checking}
           onClick={() => { setChecking(true); setRequest({ page: history.page }); }}>刷新构建记录</Button>} />
       <Panel className="space-y-4">
-        <div className="grid gap-4 md:grid-cols-[2fr_1fr_1fr]">
+        <div className="grid gap-4 grid-cols-[2fr_1fr_1fr]">
           <div>
             <h2 className="text-base font-semibold text-[var(--accent)]">
               {currentUnverified ? '回滚前版本' : '当前生效版本'} · {history.current?.release_id ?? '尚未发布'}
@@ -350,7 +350,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
         </div>
         {history.current && <BuildDiagram job={history.current} warehouse={warehouse} />}
       </Panel>
-      <div className={`grid gap-4 ${history.current ? 'lg:grid-cols-2' : ''}`}>
+      <div className={`grid gap-4 ${history.current ? 'grid-cols-2' : ''}`}>
         <Panel title={history.current ? '常规更新' : '首次发布'} description={history.current ? '更新图索引和向量索引，复用未变内容的向量。' : '首次全量构建将生成图索引和向量索引。'}>
           <Toolbar>
             {!history.current && fullBuild}

@@ -427,9 +427,13 @@ def test_reviewed_refund_filter_is_enforced_on_new_release(warehouse):
     latest = build_release(client)
     view = search(warehouse, latest)
     sql = "SELECT SUM(paid_cny) FROM hive.air_dw.eligible_orders"
-    assert not validate(view, sql, "Doris", {GMV})[0]["valid"]
-    assert validate(view, sql + " WHERE paid_cny > 0", "Doris", {GMV})[0]["valid"]
-    assert validate(search(warehouse, old), sql, "Doris", {GMV})[0]["valid"]
+    assert not validate(view, sql, "Doris", {GMV}, allow_manifest_fallback=True)[0]["valid"]
+    assert validate(
+        view, sql + " WHERE paid_cny > 0", "Doris", {GMV}, allow_manifest_fallback=True
+    )[0]["valid"]
+    assert validate(
+        search(warehouse, old), sql, "Doris", {GMV}, allow_manifest_fallback=True
+    )[0]["valid"]
 
 
 def test_new_formula_does_not_change_older_release(warehouse):

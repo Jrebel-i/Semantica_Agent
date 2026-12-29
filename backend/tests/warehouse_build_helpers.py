@@ -26,5 +26,6 @@ def _next(warehouse, pid="proj_dw"):
             session.scalars(select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == key))
         )
         publish(root, json.loads(row.manifest_json), tables)
-    assert client.post(base + "/batches/" + key + "/confirm-import").is_success
+    result = client.post(base + "/batches/" + key + "/confirm-import")
+    assert result.is_success, result.text
     return compile_project(client, pid)

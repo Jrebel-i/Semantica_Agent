@@ -492,7 +492,7 @@ function PlatformConfiguration({
           {platformConfig?.bound ? '已绑定' : '未绑定 Platform SK'}</StatusBadge>}
         actions={<code>v{platformConfig?.version}</code>}>
       <form ref={platformSkFormRef} data-testid="platform-sk-section" onSubmit={e => void handleSavePlatformSk(e)} className="space-y-4">
-        <fieldset disabled={savingPlatformSk} className="grid min-w-0 gap-4 sm:grid-cols-2">
+        <fieldset disabled={savingPlatformSk} className="grid min-w-0 gap-4 grid-cols-2">
           <SelectField
             id="plat-base-url" data-testid="select-platform-gateway" label="批准的网关地址" mono
             value={approvedGateways.indexOf(baseUrl)}
@@ -692,7 +692,7 @@ function PlatformConfiguration({
       {session.user.auth_method === 'password' && <Panel id="platform-password" tabIndex={-1} className="scroll-mt-4"
         title="平台管理员安全改密" description="修改密码后将撤销本人所有旧会话，包括其他终端与浏览器标签。请使用新密码重新登录。">
         <form data-testid="admin-password-section" onSubmit={e => void handleChangePassword(e)} className="space-y-4">
-        <fieldset disabled={savingPassword} className="grid min-w-0 gap-3 sm:grid-cols-3">
+        <fieldset disabled={savingPassword} className="grid min-w-0 gap-3 grid-cols-3">
           <TextField
             id="admin-old-pw" data-testid="input-admin-old-password" label="当前密码" size="medium"
             type="password" autoComplete="current-password" value={oldPassword} onValue={setOldPassword}

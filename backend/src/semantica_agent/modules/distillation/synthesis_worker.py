@@ -21,6 +21,7 @@ from semantica_agent.modules.jobs.usecases import (
 from . import semantic_pipeline
 from .evidence_ledger import Run
 from .synthesis_locks import lock_run
+from .synthesis_review import set_run_blocker
 
 KIND = "synthesis"
 LEASE_LOST = "SYNTHESIS_LEASE_LOST"
@@ -290,9 +291,13 @@ def cancel(db, run: Run) -> None:
     )
 
 
-def _block(run, reason, now):
-    run.phase = "blocked"
-    run.blocker = reason
+def _block(run, code, reason, now):
+    kind = {
+        "SYNTHESIS_UNAVAILABLE": "stale",
+        "TOPIC_REBIND_REQUIRED": "stale",
+        "MODEL_WINDOW_UNKNOWN": "budget",
+    }.get(code, "technical")
+    set_run_blocker(run, kind=kind, code=code, message=reason)
     run.version += 1
     run.updated_at = now
 
@@ -306,7 +311,9 @@ def exhausted(db, row, now, settings=None):
         if _barrier_bound(row, payload, run):
             return None
         if _bound(row, payload, run):
-            _block(run, "任务重试次数已用尽，请核对检查点后续扫", now)
+            _block(
+                run, "MAX_ATTEMPTS_EXCEEDED", "任务重试次数已用尽，请核对检查点后续扫", now
+            )
             return run
 
 
@@ -321,7 +328,7 @@ def _failed(db, job, code, message, settings=None):
     guard(db, job, run, lease_seconds=_lease_seconds(settings))
     now = _utc_now()
     row = db.get(BackgroundJob, job.job_id)
-    _block(run, message, now)
+    _block(run, code, message, now)
     on_terminal(db, run, settings, run.user_id)
     row.state = "failed"
     row.lease_token = row.lease_until = None

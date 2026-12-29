@@ -26,6 +26,7 @@ def review(chat, monkeypatch):
     h = initialize(client, account(client, project="kb_gamma")[0], MCP)
     assert not call(client, h, url=MCP, query="订单口径")["isError"]
     key = call(client, h, "report_knowledge_gap", MCP, **GAP)["structuredContent"]["gap_id"]
+    data(client.post(ROOT + "/gaps/items/" + key + "/retry", json={"expert_hint": "核对订单口径"}))
     state = client.app.state
     hints = []
 
@@ -72,7 +73,7 @@ def test_regenerate_is_an_async_preview_only(review):
     assert result["revision"] == result["draft"]["expected_revision"] == 2
     assert result["draft"]["files"][0]["yaml_content"]
     assert result["draft"]["evidence_items"] and result["draft"]["preview_manifest_sha256"]
-    assert hints == ["", REQUEST["expert_hint"]]
+    assert hints == ["核对订单口径", REQUEST["expert_hint"]]
     original = data(client.get(path))
     assert original["summary"] == "人工说明" and original["current_revision"] == 2
 
@@ -91,7 +92,7 @@ def test_expired_lease_never_spends_platform_budget(review):
     expired = claim_job(state.engine, job_id, lease_seconds=-1)
     outcome = regeneration.execute(state.engine, state.settings, expired)
     assert outcome.status == "failed"
-    assert hints == [""]
+    assert hints == ["核对订单口径"]
 
 
 @pytest.mark.parametrize("microseconds", (-1, 0, 1))

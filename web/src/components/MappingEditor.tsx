@@ -112,14 +112,14 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
     <AccessibleModal open maxWidthClass="max-w-2xl" title={remap ? '更换物理列' : '新建概念绑定'}
       description={`B1 · ${batch_id}　C · ${commit_sha.slice(0, 10)}`} onClose={close}>
       <div className="space-y-4 text-[13px] [overflow-wrap:anywhere]">
-        <fieldset className="grid min-w-0 gap-3 sm:grid-cols-2" disabled={busy || !!saved || !!conflict}
+        <fieldset className="grid min-w-0 gap-3 grid-cols-2" disabled={busy || !!saved || !!conflict}
           onChange={() => { setPreview(undefined); setError(''); }}>
           {remap ? (
             <>
-              <div className="sm:col-span-2">
+              <div className="col-span-2">
                 仅修改 <code>{dataset}.{field} 的 expression.sql</code>。原列 {source?.column} 在审批发布前保持不变。
               </div>
-              <label className="sm:col-span-2">新物理列
+              <label className="col-span-2">新物理列
                 <select data-testid="mapping-column" className={input} value={column} onChange={e => setColumn(e.target.value)}>
                   <option value="">请选择 B1 列</option>
                   {column && !validColumn && <option value={column} disabled>{column} · 请重新选择</option>}
@@ -129,7 +129,7 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
             </>
           ) : (
             <>
-              <label className="min-w-0 sm:col-span-2">概念
+              <label className="min-w-0 col-span-2">概念
                 <select className={input} data-testid="mapping-concept" value={concept}
                   onChange={e => { setConcept(e.target.value); setKeys([]); }}>
                   <option value="">请选择概念</option>
@@ -151,7 +151,7 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
                   <option value="">请选择字段</option>{fieldOptions}
                 </select>
               </label>
-              <label className="sm:col-span-2">角色别名（可选）
+              <label className="col-span-2">角色别名（可选）
                 <input className={input} placeholder="default" maxLength={128} value={role}
                   onChange={e => setRole(e.target.value)} />
               </label>
@@ -163,11 +163,11 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
                   </select>
                 </label>
               ))}
-              <label className="sm:col-span-2">过滤谓词（可选）
+              <label className="col-span-2">过滤谓词（可选）
                 <input className={input} data-testid="mapping-predicate" maxLength={1000} value={predicate}
                   onChange={e => setPredicate(e.target.value)} />
               </label>
-              {duplicate && <p role="alert" className="sm:col-span-2">该概念已绑定此数据集，请选择其他数据集或概念。</p>}
+              {duplicate && <p role="alert" className="col-span-2">该概念已绑定此数据集，请选择其他数据集或概念。</p>}
             </>
           )}
         </fieldset>

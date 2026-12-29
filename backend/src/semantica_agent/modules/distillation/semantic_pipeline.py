@@ -22,6 +22,7 @@ from .evidence_identity import (
     semantic_fingerprint,
 )
 from .evidence_sources import iter_sources
+from .synthesis_review import clear_run_blocker, set_run_blocker
 
 _FAILURES = (
     BudgetError,
@@ -228,11 +229,11 @@ def _save(
                 settings.synthesis_auto_continue
                 and live.continuation_count >= settings.synthesis_max_continuations
             ):
-                blocker = "已达到自动续扫上限，仍有证据待人工续扫"
+                message = "已达到自动续扫上限，仍有证据待人工续扫"
             else:
-                blocker = (
-                    f"已达到本次{settings.synthesis_map_batches_per_job}批额度，仍有证据待续扫"
-                )
+                count = settings.synthesis_map_batches_per_job
+                message = f"已达到本次{count}批额度，仍有证据待续扫"
+            blocker = dict(kind="budget", code="BATCH_LIMIT", message=message)
         if calls and calls.usage:
             live.usage = calls.usage
         db.flush()
@@ -296,16 +297,36 @@ def _save(
 
             quarantine_pending(db, live, user_id, issues)
         stats = ledger.coverage(db, live.run_id, before_routing=True)
-        live.blocker = blocker or ("仍有来源或规则待核实" if stats["blocked"] else None)
+        clear_run_blocker(live)
+        live.phase = "merged"
         conflicted = stats["by_status"]["CONFLICTED"] and any(
             row.rules
             for row in db.scalars(
                 select(ledger.Evidence).filter_by(run_id=live.run_id, status="CONFLICTED")
             )
         )
-        if conflicted and not fatal_blocker:
-            live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
-        live.phase = "blocked" if live.blocker else "merged"
+        if blocker:
+            set_run_blocker(live, **blocker)
+        elif incomplete_batch or any(
+            reason.endswith((" · INCOMPLETE", " · PHYSICAL_LEAK")) for reason in issues.values()
+        ):
+            set_run_blocker(
+                live, kind="technical", code="EXTRACTION_INCOMPLETE",
+                message="提取或独立核验不完整，请回读原文",
+            )
+        elif limit := next((r for r in issues.values() if r in (
+            semantic_reduce._LIMIT, semantic_reduce._BUDGET
+        )), None):
+            set_run_blocker(live, kind="budget", code="REDUCE_LIMIT", message=limit)
+        elif conflicted:
+            set_run_blocker(
+                live, kind="conflict", code="RULE_CONFLICT",
+                message="业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径",
+            )
+        elif stats["blocked"]:
+            set_run_blocker(
+                live, kind="evidence", code="EVIDENCE_MISSING", message="仍有来源或规则待核实"
+            )
         live.updated_at = _utc_now()
         can_auto_continue = (
             check_continuation
@@ -322,7 +343,7 @@ def _save(
         )
         if can_auto_continue:
             live.phase = "queued"
-            live.blocker = None
+            clear_run_blocker(live)
             live.continuation_count += 1
             finish(db, job, live, continued=True)
             enqueue(db, live, user_id)
@@ -400,6 +421,9 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
+        from .synthesis_review import review_hint
+
+        hint = review_hint(db, run)
         if not run.config or set(run.config) == {"partial_quarantine_enabled"}:
             ledger.require_new_verification_policy(settings)
         v2 = settings.stage2_verification_protocol == "semantic_v2"
@@ -530,18 +554,19 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 None,
                 {},
                 issues,
-                run.blocker or "没有待提取的可用证据",
+                dict(kind="evidence", code="EVIDENCE_MISSING", message="没有待提取的可用证据"),
                 job,
                 metadata=metadata,
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
         journal = records.Journal(calls, job)
+        journal.review_hint = hint
         if v2:
             journal.on_pause = scrub_leaks
         batches = (
             _map_batches(journal, sources)
             if v2
-            else semantic_batches.plan(run.target, sources, calls.models)
+            else semantic_batches.plan(run.target, sources, calls.models, review_hint=hint)
         )
         for batch in batches:
             needed = pending_keys.intersection(s["id"] for s in batch.sources)
@@ -604,20 +629,30 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 if any(semantic_fingerprint(r) not in merged for r in values):
                     issues.setdefault(key, "归并未覆盖全部规则")
         calls.check()
+    except semantic_reduce.ReducerProtocolError:
+        blocker = dict(
+            kind="technical",
+            code="REDUCER_PROTOCOL_FAILED",
+            message="归并响应未通过协议校验，请重试",
+        )
     except records.StaleExecutionConfig as exc:
-        blocker = str(exc)
+        blocker = dict(kind="technical", code="STALE_EXECUTION_CONFIG", message=str(exc))
     except BudgetError as exc:
         if isinstance(exc, semantic_reduce.ReduceBudgetError):
             reduce_blocked = exc.blocked
             issues.update(reduce_blocked)
-        blocker = "窗口、输出或累计预算不足，请核对未完成的批次"
+        blocker = dict(
+            kind="budget",
+            code="BUDGET_EXHAUSTED",
+            message="窗口、输出或累计预算不足，请核对未完成的批次",
+        )
     except AppError as exc:
         if exc.code not in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"):
             scrub_on_error(exc)
             raise
-        blocker = "平台模型不可用或归并未完成"
+        blocker = dict(kind="technical", code=exc.code, message="平台模型不可用或归并未完成")
     except _FAILURES:
-        blocker = "平台模型不可用或归并未完成"
+        blocker = dict(kind="technical", code="MODEL_FAILURE", message="平台模型不可用或归并未完成")
     scrub_leaks()
     try:
         return _save(

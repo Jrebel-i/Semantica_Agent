@@ -132,6 +132,7 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
         assert not any(v.encode() in kwargs["request"] for v in values)
         assert kwargs["api_key"] == PLAT_LITELLM_SECRET
         prompt = json.loads(json.loads(kwargs["request"])["messages"][1]["content"])
+        assert prompt["history"]["frequency"] == 3
         seen.append([s["zone"] for s in prompt["sources"]])
         received.extend(
             json.loads(s["text"]) for s in prompt["sources"] if s["ref"] == expected["ref"]
@@ -219,7 +220,12 @@ def test_conversation_hint_needs_independent_definition_and_cannot_escape_scope(
         rev.evidence_refs_json = "[]"
     decision = client.post(
         ROOT + "/items/" + row["proposal_id"] + "/decide",
-        json=dict(action="approve", expected_revision=1),
+        json=dict(
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=draft["manifest_sha256"],
+            expected_evidence_sha256=draft["evidence_sha256"],
+        ),
     )
     assert decision.status_code == 409 and decision.json()["code"] == "FEEDBACK_CHANGED"
 

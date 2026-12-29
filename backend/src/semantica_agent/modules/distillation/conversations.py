@@ -2,12 +2,15 @@
 
 import re
 from base64 import urlsafe_b64decode, urlsafe_b64encode
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlalchemy import Integer, literal, select, union_all
+from sqlalchemy import JSON, Integer, cast, func, literal, select, union_all, update
+from sqlalchemy.dialects.postgresql import JSONB
 
+from semantica_agent.core.envelope import as_utc
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.chat.models import ChatRun, ChatSession
@@ -17,7 +20,8 @@ from semantica_agent.modules.iam.usecases import _as_utc
 from semantica_agent.modules.projects.pg_scope import evolution_read_scope
 
 from .evolution_models import CliEvolutionClue
-from .feedback import Feedback, Mention, checked
+from .feedback import Feedback, Mention, checked, invalid, redact_contacts, register
+from .interaction_traces import interaction_batch, read_trace_body, trace_is_live
 
 
 @dataclass(frozen=True)
@@ -286,6 +290,8 @@ def _collect(db, events, start, end, limit, exclude_messages):
 
 def still_valid(db, *, uid, pid, release_id, source_ref, require_current: bool = True) -> bool:
     kind, _, mid = source_ref.partition(":")
+    if kind == "trace":
+        return bool(mid and trace_is_live(db, pid, release_id, mid))
     if kind == "cli_clue":
         decoded = decode_cli_ref(source_ref)
         if not decoded:
@@ -315,3 +321,166 @@ def still_valid(db, *, uid, pid, release_id, source_ref, require_current: bool =
                 raise
             continue
     return False
+
+
+def scrub_legacy_interactions(db, pid):
+    """Remove pre-hardening copies in place without fetching private JSON into Python."""
+
+    def scrub(column):
+        label = "完整交互采集"
+        if db.get_bind().dialect.name == "postgresql":
+            patch = literal(dict(question=label, missing_concepts=[]), type_=JSONB)
+            return cast(cast(column, JSONB) + patch, JSON)
+        return func.json_set(column, "$.question", label, "$.missing_concepts", func.json("[]"))
+
+    legacy = (
+        Feedback.project_id == pid,
+        Feedback.channel == "conversation",
+        Feedback.details["source_kind"].as_string() == "interaction",
+        Feedback.details["trace_id"].as_string().is_(None),
+        Feedback.details["missing_concepts"][0].as_string().is_not(None),
+    )
+    db.execute(
+        update(Mention)
+        .where(
+            Mention.item_id.in_(select(Feedback.item_id).where(*legacy)),
+            Mention.source_ref.startswith("trace:"),
+        )
+        .values(fields=scrub(Mention.fields))
+        .execution_options(synchronize_session=False)
+    )
+    db.execute(
+        update(Feedback)
+        .where(*legacy)
+        .values(details=scrub(Feedback.details))
+        .execution_options(synchronize_session=False)
+    )
+
+
+def enqueue_interactions(db, scope, payload, report, cases):
+    # Only store a display-safe clue and opaque link. The worker reloads the private
+    # body under the current permission and retention rules, including on retry.
+    pid = scope["project"].project_id
+    scrub_legacy_interactions(db, pid)
+    # Keep replay exclusion in SQL even after many thousands of turns.
+    excluded = select(func.substr(Mention.source_ref, len("trace:") + 1)).where(
+        Mention.item_id.in_(cases), Mention.source_ref.startswith("trace:")
+    )
+    created = []
+    total, registered, traces = interaction_batch(
+        db,
+        pid,
+        scope["release"],
+        start=payload.start,
+        end=payload.end,
+        exclude_ids=excluded,
+        limit=payload.limit,
+    )
+    report.scanned += total
+    report.deduplicated += registered
+    report.skipped += total - registered - len(traces)
+    for trace in traces:
+        ref = "trace:" + trace.trace_id
+        # Feedback rejects opaque 32-character strings in display text.
+        question = f"完整交互采集 · trace:{trace.trace_id[:12]}"
+        row, receipt = register(
+            db,
+            **scope,
+            ref=ref,
+            question=question,
+            reason="结合本轮反馈核对知识缺口。回答与 SQL 仅作调查线索。",
+            scope_version=ref,
+        )
+        row.details = dict(
+            row.details,
+            source_kind="interaction",
+            source_refs=[ref],
+            requires_manual_review=True,
+            trace_id=trace.trace_id,
+            source=trace.source,
+            completed_at=as_utc(trace.completed_at).isoformat(),
+        )
+        if report.register(row, receipt):
+            created.append(row.item_id)
+    return created
+
+
+# The investigation callback opens a new session for each pre-model check.
+# Carry only the invoking job identity, never a body or a cached authorization.
+_investigator = ContextVar("trace_investigator", default=None)
+
+
+@contextmanager
+def investigating_interaction(job, item_id):
+    token = _investigator.set((job.project_id, item_id, job.user_id, job.job_id))
+    try:
+        yield
+    finally:
+        _investigator.reset(token)
+
+
+def interaction_context(db, pid, release_id, item_id):
+    identity = _investigator.get()
+    if not identity or identity[:2] != (pid, item_id) or not release_id:
+        raise invalid()
+    with db.begin():
+        return _interaction_context(db, pid, release_id, item_id, *identity[2:])
+
+
+def _interaction_context(db, pid, release_id, item_id, uid, job_id):
+    ref = db.scalar(
+        select(Mention.source_ref)
+        .join(Feedback)
+        .where(
+            Feedback.item_id == item_id,
+            Feedback.project_id == pid,
+            Feedback.release_id == release_id,
+            Feedback.channel == "conversation",
+            Mention.source_ref.startswith("trace:"),
+        )
+    )
+    if not ref:
+        raise invalid()
+    trace = read_trace_body(
+        db,
+        pid,
+        ref.removeprefix("trace:"),
+        uid=uid,
+        request_id=job_id,
+        investigation_release=release_id,
+    )
+    corrections = []
+    if trace.source == "web":
+        fields = db.scalars(
+            select(Mention.fields)
+            .join(Feedback)
+            .where(
+                Feedback.project_id == pid,
+                Feedback.release_id == release_id,
+                Feedback.channel == "correction",
+                Mention.user_id == trace.user_id,
+                Mention.source_ref == trace.turn_id,
+            )
+            .order_by(Mention.created_at.desc())
+            .limit(10)
+        )
+        corrections = [
+            {key: item.get(key) for key in ("target_entity_ref", "reason", "expected_definition")}
+            for item in fields
+        ]
+    return redact_contacts(
+        dict(
+            question=trace.question,
+            answer=trace.answer,
+            source=trace.source,
+            sql_attempts=[
+                {
+                    key: value
+                    for key, value in attempt.items()
+                    if key in ("sql", "status", "verified_status")
+                }
+                for attempt in trace.sql_attempts
+            ],
+            corrections=corrections,
+        )
+    )

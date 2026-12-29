@@ -30,16 +30,16 @@ from semantica_agent.modules.mcp.models import McpSession
 
 
 def test_schema_bytes():
-    assert len(router.TOOLS) == 13
+    assert len(router.TOOLS) == 14
     raw = Path(router.__file__).with_name("tools.json").read_bytes()
     base = raw.split(b',\n  {\n    "name": "submit_knowledge_correction"')[0] + b"\n]\n"
     assert (
         hashlib.sha256(raw).hexdigest()
-        == "f6eb71a449af5ab5e2a225467dae4914735efff85bf56b1ee0cb8143e37a907b"
+        == "ea7b734a4aee47c99e7be334df1b0d90c613931c85a09b1d90645e606d49078d"
     )
     assert (
         hashlib.sha256(base).hexdigest()
-        == "8429522fc8053e37784ea331da3b24f57aba46a614fab78859d50643ec1e98ad"
+        == "d843f50fe8d1a64e913978624f2b74038bdad18babfadcd0911a8e2a8294b06d"
     )
 
 
@@ -94,26 +94,25 @@ def test_four_layers(kb, monkeypatch):
 
     target = "metric:shop__orders"
     first = send(1, target)["structuredContent"]
-    assert first["auto_draft_triggered"] and "请新建 MCP 会话" in first["user_facing_notice"]
+    assert "请新建 MCP 会话" in first["user_facing_notice"]
     other = send("退款定义", target)["structuredContent"]
-    assert other["auto_draft_triggered"]
     second = send("1？", target)["structuredContent"]
-    assert not second["auto_draft_triggered"] and second["status"] == "UNRESOLVED"
     with Session(engine) as db, db.begin():
         assert db.get(Feedback, first["gap_id"]).details["target_entity_ref"] == target
         db.merge(ProjectEvolutionPolicy(project_id="proj_kb", daily_llm_call_budget=0))
     exhausted = send(3)["structuredContent"]
-    assert not exhausted["auto_draft_triggered"]
+    for receipt in (first, other, second, exhausted):
+        assert not receipt["auto_draft_triggered"] and receipt["status"] == "pending_triage"
     with Session(engine) as db:
         row = db.get(Feedback, exhausted["gap_id"])
         assert (
-            row.status == "BUDGET_EXHAUSTED" and db.get(BackgroundJob, row.job_id).state == "failed"
+            row.status == "pending_triage"
+            and db.get(BackgroundJob, row.job_id).state == "succeeded"
         )
-    assert exhausted["status"] == "BUDGET_EXHAUSTED"
     for deferred in (exhausted, second):
         retried = client.post(
             "/api/v1/distillation/proj_kb/gaps/items/" + deferred["gap_id"] + "/retry",
-            json={"expert_hint": ""},
+            json={"expert_hint": "仅统计当日已支付订单，按支付日归属。"},
         )
         assert retried.is_success and retried.json()["data"]["status"] == "open", retried.text
     monkeypatch.setattr(rate_limit, "SOURCE_LIMIT", 4)
@@ -218,7 +217,7 @@ def test_linked_withdrawal(kb, stage):
         assert ref in read(old)["quarantine"] and ref not in read(new)["quarantine"]
         rollback = client.post(_rollback_url(old), json={"expected_release_id": new})
         assert rollback.is_success, rollback.text
-        assert rollback.json()["data"]["target"]["release_id"] == old
+        assert rollback.json()["data"]["target"]["release_id"] == old == current(client)
         assert ref in read(None)["quarantine"]
         delivery = client.get(f"/api/v1/distillation/{pid}/items/{key}").json()["data"]["delivery"]
         assert delivery["effective"] and delivery["eligibility"] == "blocked"

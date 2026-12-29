@@ -12,6 +12,7 @@ from .targets import dependencies, refusal
 def validate(
     view, sql, dialect, selected_refs, *,
     physical_scope=None, collect_scope=False, live_schema=None,
+    allow_manifest_fallback: bool = False,
     release_id: str | None = None, published_digest: str | None = None,
 ):
     from .mapping import check_mapping
@@ -32,7 +33,11 @@ def validate(
         if normalized != sql:
             tree = parse_readonly(normalized, dialect)
         syntax.update(passed=True, detail=f"{dialect} 单条只读 SELECT")
-        schema = live_schema or catalog_from_manifest(view)
+        schema = live_schema
+        if schema is None:
+            if allow_manifest_fallback is not True:
+                raise ValueError("缺少最新已交付数仓快照，无法核验物理表列。")
+            schema = catalog_from_manifest(view)
         try:
             analysis = analyze(tree, schema.table_columns(), schema.table_partitions())
         except ValueError as exc:

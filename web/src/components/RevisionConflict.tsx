@@ -79,7 +79,7 @@ export function RevisionConflict({ projectId, bases, files, autoRead, adopt, onU
                   <p>
                     {path} · {bases[path].commit_sha} → {latest[path].commit_sha}
                   </p>
-                  <div className="grid gap-3 md:grid-cols-2">
+                  <div className="grid gap-3 grid-cols-2">
                     <div className="min-w-0">
                       最新基准
                       <pre tabIndex={0} className="max-h-60 overflow-auto rounded-lg bg-[var(--rail)] p-3 text-[13px] leading-relaxed">{latest[path].yaml_content}</pre>

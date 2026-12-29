@@ -3,11 +3,12 @@
 import json
 
 import pytest
+from native_adp_helpers import approve
 from sqlalchemy import select
 from test_build_sources import compile_project, prepare_warehouse
 from test_document_snapshots import ZONE, confirm, publish_version, stage
 from test_document_snapshots import kb as kb
-from test_snapshot_approval import anchor, approve, proposal
+from test_snapshot_approval import anchor, proposal
 from test_zone_b_publication import BASE, CONFIG
 from test_zone_b_publication import warehouse as warehouse
 from warehouse_build_helpers import NET, REFUND, _next
@@ -159,7 +160,8 @@ def test_approved_commit_dispatches_only_after_git_and_upgrades_compiler(kb, mon
             dict(anchor(first), target_ref="concept:air__order_code", start_line=2, end_line=3)
         ],
     )
-    assert approve(client, draft).is_success
+    response = approve(client, draft, project="proj_kb")
+    assert response.is_success, response.text
     drain(engine, settings)
     assert client.get(URL).json()["data"]["total"] == 1
     response = client.post(
@@ -206,7 +208,8 @@ def test_new_mentions_and_withdrawal_update_reviewed_links(kb):
     draft = proposal(
         client, evidence_items=[dict(anchor(first), target_ref=target, start_line=2, end_line=3)]
     )
-    assert approve(client, draft).is_success
+    response = approve(client, draft, project="proj_kb")
+    assert response.is_success, response.text
     assert client.post(
         "/api/v1/knowledge/proj_kb/zone-c/commits",
         json={"proposal_id": draft["proposal_id"], "revision": 1},
@@ -279,7 +282,10 @@ def test_only_committed_remap_updates_the_indexed_column(warehouse):
         ).first()
         proposal_id = rev.proposal_id
         approval = dict(
-            action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
+            action="approve",
+            expected_revision=1,
+            expected_manifest_sha256=rev.manifest_sha256,
+            expected_evidence_sha256=rev.evidence_sha256,
         )
     assert client.post(
         f"/api/v1/distillation/proj_dw/items/{proposal_id}/decide", json=approval

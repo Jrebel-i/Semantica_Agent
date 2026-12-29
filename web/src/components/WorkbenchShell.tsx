@@ -1,13 +1,12 @@
 import {
   Activity, Bell, BookOpen, Check, ChevronDown, ChevronRight, ClipboardCheck, DatabaseZap, Layers3, LogOut,
-  MessageSquare, Moon, Network, PanelLeft, PanelLeftClose, PanelLeftOpen, Plus, ScanSearch,
-  Search, Settings2, ShieldCheck, Sun, WandSparkles, X,
+  MessageSquare, Moon, Network, PanelLeftClose, PanelLeftOpen, Plus, ScanSearch,
+  Search, Settings2, ShieldCheck, Sun, WandSparkles,
 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import type { SessionData } from '../lib/authApi';
 import { canAccessView } from '../lib/rbac';
-import { trapTabFocus } from '../lib/focus';
 import type { ProjectItem } from '../lib/projectsApi';
 import { buildWorkbenchPath, getViewDefinition, type ParsedWorkbenchRoute } from '../lib/routes';
 import { compareBuildIdentity, type ReadinessData, type SystemResult, type VersionData, type WebBuildMeta } from '../lib/systemApi';
@@ -17,6 +16,7 @@ import { SessionHistory, useChatSessions } from './ChatSessions';
 import { ShareMessage } from './ChatShares';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
+import { ReviewSummary, useReviewSummary } from './ReviewOverview';
 import { WorkbenchTasks } from './WorkbenchTasks';
 import { governanceTab } from './WorkbenchView';
 import { Button } from './ui/Button';
@@ -153,6 +153,10 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const location = useLocation();
   const unresolved = !!route.projectId && !activeProject;
   const nav = navigation(unresolved ? null : session, activeProject);
+  const reviewScope = activeProject?.status === 'active' && nav.sidebarGroups.some(group =>
+    group.items.some(item => item.view === 'distillation' && item.subView === 'all')) ? activeProject.project_id : undefined;
+  const summary = useReviewSummary(reviewScope, session.session_id);
+  const pendingReviews = summary.counts?.actionable_total;
   const currentGroup = nav.groups.find(group => group.items.some(item => item.view === route.view));
   const { collapsed, expanded, openGroups, toggleGroup, toggleExpanded, toggleCollapsed } = useSidebar(
     `semantica_sidebar:${JSON.stringify([session.user.user_id, activeProject?.project_id ?? null])}`,
@@ -172,11 +176,8 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     if (moveFocus.current) desktopToggle.current?.focus();
     moveFocus.current = false;
   }, [collapsed]);
-  const [drawer, setDrawer] = useState(false);
   const [dialog, setDialog] = useState<'search' | 'tasks' | 'projects' | 'status' | null>(null);
   const [query, setQuery] = useState('');
-  const trigger = useRef<HTMLButtonElement>(null);
-  const closeDrawer = useRef<HTMLButtonElement>(null);
   const chat = useChatSessions();
   const settings = unresolved ? navigation(session, null).settings : nav.settings;
   const user = session.user;
@@ -186,6 +187,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     ? route.subView
     : route.subView ?? (route.view === 'knowledge' ? 'documents' : route.view === 'builds' ? 'pipeline' : route.subView);
   const page = route.view === 'governance' && currentGroup ? governanceTab(session, location.search).label
+    : route.view === 'distillation' && effectiveSubView === 'all' ? '演进工作台'
     : view.subViews?.find(item => item.id === effectiveSubView)?.label ?? view.label;
   const canList = Boolean(nav.ask && chat.shareId === null && !route.isUnknownPath);
   const canReturn = nav.ask || (!activeProject && canAccessView(session, 'ask', null));
@@ -200,7 +202,6 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const comparison = compareBuildIdentity(clientBuild, api ?? null);
   const outage = readinessState && (!readinessState.ok || !ready?.ready);
   const close = () => setDialog(null);
-  const leaveNav = () => { close(); setDrawer(false); };
   const search = () => { setQuery(''); setDialog('search'); };
   const term = query.trim().toLowerCase();
   const matches = (label: string) => label.toLowerCase().includes(term);
@@ -212,28 +213,20 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   }) : [];
   const conversations = dialog === 'search' ? sessions.filter(item => matches(item.title)) : [];
 
-  useLayoutEffect(() => {
-    if (!drawer) return;
-    const button = trigger.current;
-    closeDrawer.current?.focus();
-    const resize = () => { if (window.innerWidth > 920) setDrawer(false); };
-    window.addEventListener('resize', resize);
-    return () => { window.removeEventListener('resize', resize); button?.focus(); };
-  }, [drawer]);
   useEffect(() => {
     function keyboard(event: KeyboardEvent) {
-      if (event.defaultPrevented || document.querySelector('[aria-modal="true"]:not([data-testid="mobile-nav-drawer"])')) return;
+      if (event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         search();
-      } else if (drawer && event.key === 'Escape') setDrawer(false);
+      }
     }
     window.addEventListener('keydown', keyboard);
     return () => window.removeEventListener('keydown', keyboard);
-  }, [drawer]);
+  }, []);
 
   function openConversation(sessionId: string) {
-    leaveNav();
+    close();
     navigate(nav.ask.path, { state: { chatSelection: sessionId } });
   }
   function switchTo(project: ProjectItem) {
@@ -250,8 +243,11 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     const selected = !route.isUnknownPath && item.view === route.view && (item.view === 'governance'
       ? item.path.endsWith('?tab=projects') === isProjectsTab
       : item.subView === effectiveSubView || (item.view === 'distillation' && item.subView === 'all' && sidebar && effectiveSubView !== 'coldstart') || (item.subView === 'semantics' && effectiveSubView === 'mapping'));
-    return <Link key={item.path} className="workbench-nav" to={item.path} onClick={leaveNav}
-      aria-current={selected ? 'page' : undefined}>{item.label}</Link>;
+    return <Link key={item.path} className="workbench-nav" to={item.path} onClick={close}
+      aria-current={selected ? 'page' : undefined}>{item.label}
+      {sidebar && item.view === 'distillation' && item.subView === 'all' && !!pendingReviews &&
+        <span aria-hidden="true" className="ml-auto rounded-full bg-[var(--warm)] px-2 py-0.5 text-xs font-semibold tabular-nums text-[var(--warning)]">{pendingReviews}</span>}
+    </Link>;
   }
   const avatar = <span className="grid size-[34px] shrink-0 place-items-center rounded-full bg-[var(--tint)] font-semibold text-[var(--accent)]">{display?.[0]}</span>;
   const account = <>
@@ -260,21 +256,20 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
       <small className="block truncate">{user.role_name || user.role_id}</small></span>
     {settings && <Settings2 size={16} className="shrink-0 text-[var(--muted)]" aria-hidden="true" />}
   </>;
-  function sidebar(mobile: boolean) {
+  function sidebar() {
     return <div className="flex h-full min-h-0 flex-col bg-[var(--rail)]">
       <div className="flex h-[63px] shrink-0 items-center justify-between px-4">
-        <Link className="flex items-center gap-2 text-[20px] font-bold tracking-[-0.8px]" to={nav.ask?.path ?? '/'} onClick={leaveNav}>
+        <Link className="flex items-center gap-2 text-[20px] font-bold tracking-[-0.8px]" to={nav.ask?.path ?? '/'} onClick={close}>
           <span className="wb-brand-mark" aria-hidden="true"><Layers3 size={18} strokeWidth={2.5} /></span><span>Semantica</span></Link>
-        {mobile ? <IconButton ref={closeDrawer} label="关闭导航抽屉" onClick={() => setDrawer(false)}><X size={18} /></IconButton>
-          : <IconButton size="sm" ref={desktopToggle} label="收起侧栏" onClick={toggleSidebar}><PanelLeftClose size={18} /></IconButton>}
+        <IconButton size="sm" ref={desktopToggle} label="收起侧栏" onClick={toggleSidebar}><PanelLeftClose size={18} /></IconButton>
       </div>
       {nav.ask && activeProject?.status === 'active' && <Link to={nav.ask.path}
         className="wb-btn wb-btn-primary mx-3 mb-2 min-h-[40px] text-[14px]"
-        state={{ chatSelection: null }} onClick={leaveNav}><Plus size={17} />新建问数</Link>}
+        state={{ chatSelection: null }} onClick={close}><Plus size={17} />新建问数</Link>}
       <nav aria-label="主导航" className="min-h-0 flex-1 overflow-y-auto px-3 pb-5">
         <button className="workbench-nav workbench-search" onClick={search} aria-keyshortcuts="Control+k Meta+k">
           <Search size={16} />搜索<kbd className="ml-auto text-xs">Ctrl K</kbd></button>
-        {canReturn && route.view !== 'ask' && <Link to={nav.ask?.path ?? '/'} onClick={leaveNav} className="workbench-nav">
+        {canReturn && route.view !== 'ask' && <Link to={nav.ask?.path ?? '/'} onClick={close} className="workbench-nav">
           <MessageSquare size={16} />返回问数</Link>}
         {nav.sidebarGroups.length > 0 && <>
           <button className="mt-3 flex w-full items-center justify-between border-t border-[var(--line)] px-2.5 pb-2 pt-4 text-[12px] font-semibold tracking-wide text-[var(--muted)]"
@@ -285,7 +280,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
             const Icon = icons[first.view];
             const open = openGroups.has(first.view);
             if (group.label === first.label && group.items.length === 1) return <Link key={first.path}
-              to={first.path} className="workbench-nav" onClick={leaveNav} aria-current={currentGroup === group ? 'page' : undefined}>
+              to={first.path} className="workbench-nav" onClick={close} aria-current={currentGroup === group ? 'page' : undefined}>
               <Icon size={16} />{group.label}</Link>;
             return <div key={group.label}>
               <button className="workbench-nav font-medium" aria-expanded={open} onClick={() => toggleGroup(first.view)}>
@@ -301,7 +296,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
       </nav>
       <footer className="mx-2 mb-2 flex shrink-0 items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-1 shadow-surface-sm">
         <span className="sr-only">{user.auth_method === 'password' ? '账号密码登录' : '钉钉登录'}</span>
-        {settings ? <Link className="workbench-nav min-w-0 flex-1 px-1" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={leaveNav}>{account}</Link>
+        {settings ? <Link className="workbench-nav min-w-0 flex-1 px-1" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={close}>{account}</Link>
           : <div className="workbench-nav min-w-0 flex-1 px-1">{account}</div>}
         <button data-testid="btn-logout" className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)]" aria-label="退出登录" title="退出登录" onClick={onLogout}>
           <LogOut size={16} />
@@ -310,23 +305,16 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     </div>;
   }
 
-  return <div className="flex h-dvh w-full">
-    {collapsed ? <aside data-testid="desktop-sidebar-collapsed" className="workbench-desktop flex w-[56px] shrink-0 flex-col items-center gap-3 border-r border-[var(--line)] bg-[var(--rail)] py-3">
+  return <ReviewSummary.Provider value={summary}><div className="w-full overflow-x-auto"><div className="flex h-dvh w-full min-w-[1152px]">
+    {collapsed ? <aside data-testid="desktop-sidebar-collapsed" className="flex w-[56px] shrink-0 flex-col items-center gap-3 border-r border-[var(--line)] bg-[var(--rail)] py-3">
       <IconButton ref={desktopToggle} label="展开侧栏" onClick={toggleSidebar}><PanelLeftOpen size={18} /></IconButton>
       {nav.ask && activeProject?.status === 'active' && <Link to={nav.ask.path} state={{ chatSelection: null }}
         className="wb-btn wb-btn-primary size-[36px] p-0" aria-label="新建问数" title="新建问数"><Plus size={18} /></Link>}
       <IconButton label="搜索" title="搜索 Ctrl K" aria-keyshortcuts="Control+k Meta+k" onClick={search}><Search size={18} /></IconButton>
       <div className="mt-auto">{settings ? <Link className="block rounded-full" aria-label="个人设置" title="打开个人设置" to={settings.path}>{avatar}</Link> : avatar}</div>
-    </aside> : <aside data-testid="desktop-sidebar" className="workbench-rail workbench-desktop shrink-0 border-r border-[var(--line)]">{sidebar(false)}</aside>}
-    {drawer && <div className="fixed inset-0 z-40 bg-black/40" onClick={e => { if (e.target === e.currentTarget) setDrawer(false); }}>
-      <aside role="dialog" aria-label="工作台导航" aria-modal="true" data-testid="mobile-nav-drawer"
-        className="h-full w-[260px] max-w-[85vw]" onKeyDown={e => { if (e.key === 'Tab') trapTabFocus(e.currentTarget, e); }}>
-        {sidebar(true)}
-      </aside>
-    </div>}
+    </aside> : <aside data-testid="desktop-sidebar" className="workbench-rail shrink-0 border-r border-[var(--line)]">{sidebar()}</aside>}
     <div className="flex min-w-0 flex-1 flex-col">
       <header className="workbench-top flex shrink-0 items-center border-b border-[var(--line)]">
-        <button className="workbench-mobile" ref={trigger} aria-label="打开导航抽屉" onClick={() => setDrawer(true)}><PanelLeft size={18} /></button>
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <button className="workbench-project flex min-w-0 max-w-full items-center gap-2 font-semibold"
             data-testid="header-project-context" aria-haspopup="dialog" title={activeProject?.name ?? route.projectId ?? '选择项目'}
@@ -338,20 +326,21 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           </button>
           <span className="workbench-crumb truncate text-sm text-[var(--muted)]" data-testid="header-session-pill">/　{crumb}</span>
         </div>
-        {route.view === 'ask' && canList && chat.current && <div className="flex shrink-0 items-center border-r border-[var(--line)] pr-1 sm:pr-3">
+        {route.view === 'ask' && canList && chat.current && <div className="flex shrink-0 items-center border-r border-[var(--line)] pr-3">
         {chat.runs.turns.length > 0 && <button aria-label="查看依据" aria-pressed={!!chat.evidence} onClick={event=>{
           if (chat.evidence) chat.closeEvidence(event.currentTarget);
           else chat.setEvidence({runId:chat.runs.turns[chat.runs.turns.length-1].run_id, trigger:event.currentTarget});
         }}><BookOpen size={17} /></button>}
         <ShareMessage key={chat.current.session_id} />
         </div>}
-        <div className="flex shrink-0 items-center sm:gap-1">
+        <div className="flex shrink-0 items-center gap-1">
         <button data-testid="btn-version-status" aria-label="查看版本与就绪状态" onClick={() => setDialog('status')}><Activity size={17} /></button>
         <button aria-label={theme === 'light' ? '深色' : '浅色'} aria-pressed={theme === 'dark'} title={theme === 'light' ? '切换深色模式' : '切换浅色模式'}
           onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
           {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
         </button>
-        <button aria-label="我的待办" aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} /></button>
+        <button className="relative" aria-label="我的待办" title={pendingReviews ? `有 ${pendingReviews} 条知识待办` : '我的待办'} aria-haspopup="dialog" onClick={event => { event.currentTarget.focus(); setDialog('tasks'); }}><Bell size={18} />{!!pendingReviews &&
+          <span aria-hidden="true" className="absolute -right-2 -top-1 min-w-4 rounded-full bg-[var(--danger)] px-1 text-center text-xs font-semibold tabular-nums text-[var(--paper)]">{pendingReviews}</span>}</button>
         </div>
       </header>
       {(outage || comparison.status === 'mismatch') && <div role="status" data-testid="system-alert-banner"
@@ -360,7 +349,9 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           {readinessState?.requestId && ` request_id=${readinessState.requestId}`}</span>
         <button className="shrink-0 underline" disabled={isRefreshingStatus} onClick={onRefreshStatus}>重试检查</button>
       </div>}
-      <main className="workbench-page min-h-0 min-w-0 flex-1 overflow-auto">{children}</main>
+      <main className={`workbench-page min-h-0 min-w-0 flex-1 overflow-auto ${route.view === 'distillation' ? 'scroll-pb-52' : ''}`}>
+        {children}
+      </main>
     </div>
     <AccessibleModal open={dialog === 'projects'} title="切换项目" onClose={close}>
       <div data-testid="project-switcher-menu">
@@ -406,5 +397,5 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
         <dt>request_id</dt><dd>{versionState?.requestId} {readinessState?.requestId}</dd>
       </dl>
     </AccessibleModal>
-  </div>;
+  </div></div></ReviewSummary.Provider>;
 }

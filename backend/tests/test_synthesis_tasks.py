@@ -5,6 +5,7 @@ from test_document_snapshots import kb as kb
 from test_synthesis_control import command
 from test_synthesis_router import ROOT
 from test_synthesis_router import published as published
+from test_synthesis_worker import queue as queue
 
 TASKS = "/api/v1/distillation/proj_kb/synthesis-tasks"
 
@@ -48,6 +49,49 @@ def test_preview_binds_model_policy_even_without_version_bump(published):
         )
         assert response.status_code == 409
         assert response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
+
+
+def test_no_applicable_evidence_is_reviewable(published, monkeypatch):
+    from semantica_agent.modules.distillation import evidence_ledger
+
+    client = published[0]
+    scope = {"mode": "full"}
+    preview = ok(client.post(TASKS + "/preview", json=scope))
+    monkeypatch.setattr(
+        evidence_ledger, "gather_many", lambda *args, targets, **kwargs: {t: {} for t in targets}
+    )
+    task = ok(
+        client.post(
+            TASKS,
+            json=dict(
+                scope, preview_digest=preview["preview_digest"], idempotency_key="no-evidence"
+            ),
+        )
+    )
+    (run,) = ok(client.get(TASKS + "/" + task["task_id"]))["items"]
+    assert run["blocker_kind"] == run["review_kind"] == "evidence"
+    assert run["blocker_code"] == "EVIDENCE_MISSING" and not run["proposal_id"]
+
+
+def test_exhausted_worker_records_job_failure_without_business_review(queue):
+    from datetime import timedelta
+
+    from test_synthesis_worker import enqueue
+
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.synthesis_review import migration_review_kind
+    from semantica_agent.modules.iam.usecases import _utc_now
+    from semantica_agent.modules.jobs import usecases as jobs
+    from semantica_agent.modules.jobs.models import BackgroundJob
+
+    engine, settings, factory = queue
+    rid, jid = enqueue(queue, max_attempts=1)
+    jobs.claim_job(engine, jid, now=_utc_now() - timedelta(minutes=5))
+    jobs.scan_and_recover_jobs(engine, lambda _: pytest.fail("expired"), settings=settings)
+    with factory() as db:
+        run = db.get(Run, rid)
+        assert run.blocker_kind == "technical" and migration_review_kind(run) is None
+        assert run.blocker_code == db.get(BackgroundJob, jid).error_code == "MAX_ATTEMPTS_EXCEEDED"
 
 
 def test_selected_documents_do_not_hide_other_authorized_evidence(published):
@@ -273,6 +317,9 @@ def test_excluded_conflict_stays_audited_when_survivor_is_rechecked(kb, excluded
             json=command(blocked.version, "exclude") | dict(reason=reason),
         )
     )
+    detail = ok(client.get(path))
+    assert detail["available_actions"] == ["resume", "reanalyze", "cancel"]
+    assert all(detail[k] is None for k in ("blocker_kind", "blocker_code", "blocker_details"))
     job = ok(client.post(path + "/resume", json=command(receipt["version"], "again")))
     result = analyze(
         engine, settings, run.run_id, client=Local(), job=claim_job(engine, job["job_id"])

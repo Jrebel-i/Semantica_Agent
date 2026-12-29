@@ -22,6 +22,7 @@ from .evidence_sources import enrich_authorized_occurrences, pin_sources, reauth
 from .models import DistillationProposal
 from .synthesis_control import _latest, _transition, project_lock
 from .synthesis_records import digest
+from .synthesis_review import clear_run_blocker, set_run_blocker
 from .target_triage import (
     NAVIGATION_ONLY,
     PHYSICAL_ONLY,
@@ -432,7 +433,7 @@ def start(engine, settings, pid, user, body):
                 run.proposal_id = proposal.proposal_id
                 run.revision = proposal.current_revision
             if run.blocker:
-                run.phase = "blocked"
+                set_run_blocker(run, kind="evidence", code="EVIDENCE_MISSING", message="无适用证据")
             else:
                 _transition(db, run, user, "resume")
         return MigrationReceipt(task_id=task.task_id)
@@ -531,7 +532,7 @@ def exclude(engine, settings, pid, user, rid, key, body):
             return replay
         run.version += 1
         run.updated_at = _utc_now()
-        run.blocker = "排除已记录，请续扫以核对剩余证据"
+        clear_run_blocker(run)
         if item.status == "CONFLICTED" and item.rules:
             # Keep the prior conflicting rule set in Decision. Re-read survivors
             # before resolving anything, including conflicts involving a third row.

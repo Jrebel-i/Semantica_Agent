@@ -30,6 +30,69 @@ def _rollback_url(version, url=URL):
     return url.removesuffix("/jobs") + f"/snapshots/{version}/rollback"
 
 
+def test_inbox_tracks_inherited_and_replaced_approvals_across_rollback(kb):
+    from test_chat_sessions import data
+    from test_commit_group_s07_v2 import draft
+    from test_review_batch import decision
+    from test_snapshot_approval import QUEUE, proposal
+
+    from semantica_agent.modules.builds.events import drain
+
+    client, settings = kb
+    _, original = _first_release(client, settings)
+
+    def publish(item):
+        key = item["proposal_id"]
+        url = f"{QUEUE}/items/{key}"
+        approved = data(client.post(url + "/decide", json=decision(item)))
+        execute(client, approved["commit_job_id"])
+        drain(client.app.state.engine, settings)
+        execute(client, data(client.get(url))["build_job_id"])
+        return key
+
+    def effective():
+        rows = data(client.get(QUEUE + "/inbox"))["items"]
+        ids = {r["proposal_id"] for r in rows if r["stage"] == "published"}
+        assert ids == {r["proposal_id"] for r in rows if r["status"] == "PUBLISHED_UNVERIFIED"}
+        return ids
+
+    first = draft(client, "proj_kb", 1)
+    a = publish(first)
+    assert effective() == {a}
+    b = publish(draft(client, "proj_kb", 2))
+    assert effective() == {a, b}
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.core.envelope import utc_now
+    from semantica_agent.modules.distillation.evolution_models import EvolutionCase
+
+    with Session(client.app.state.engine) as db, db.begin():
+        db.add(
+            EvolutionCase(
+                case_id="inherited",
+                project_id="proj_kb",
+                subject_key="inherited",
+                active_proposal_id=a,
+                state="COMMITTED",
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+        )
+    payload = dict(outcome="VERIFIED_RESOLVED", release_id=current(client), basis="核实区域定义")
+    verified = data(client.post(QUEUE + "/cases/inherited/verify", json=payload))
+    assert verified["proposal_id"] == a
+    file = first["files"][0]
+    replacement = dict(
+        file_path=file["file_path"],
+        operation="update",
+        yaml_content=file["yaml_content"].replace("门店区域1", "门店所属区域"),
+    )
+    c = publish(proposal(client, files=[replacement]))
+    assert effective() == {b, c}
+    data(client.post(_rollback_url(original), json=dict(expected_release_id=current(client))))
+    assert effective() == set()
+
+
 def test_rollback_pins_readers_rechecks_stores_and_keeps_newer_work(kb, monkeypatch):
     client, settings = kb
     _, old = _first_release(client, settings)

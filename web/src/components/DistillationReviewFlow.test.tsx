@@ -32,6 +32,7 @@ describe('DistillationReviewFlow', () => {
       return okResponse('r', url.includes('items?')?{items:[detail],total:1}:detail, 'ok');
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign={false}/>);
+    expect(await screen.findByText(/统一待办不可用，当前显示历史提案/)).toBeVisible();
     const row = await screen.findByTestId('distill-item-manual');
     expect(screen.getByTestId('distill-detail-panel')).toHaveTextContent('请从左侧队列');
     expect(screen.queryByRole('button', {name:'下一页'})).toBeNull();
@@ -57,18 +58,18 @@ describe('DistillationReviewFlow', () => {
     expect(writes).toEqual([]);
   });
 
-  it('syncs status tabs and select in both directions and resets page to 1', async () => {
+  it('opens history separately and resets pagination on status change', async () => {
     const user = userEvent.setup();
     const queries: Array<[string | null, string | null]> = [];
     vi.stubGlobal('fetch', async (url: string) => {
-      if(url.includes('/inbox')) return jsonResponse({},404);
+      if(url.includes('/inbox')) return okResponse('inbox', {items:[], page:1, total_pages:1, snapshot_id:'s'}, 'ok');
       const sp = new URL(url, location.origin).searchParams;
       if(url.includes('/items?')) queries.push([sp.get('status'), sp.get('page')]);
       return okResponse('r', {items:[],total:40}, 'ok');
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    await user.click(screen.getByRole('button',{name:'历史提案查询'}));
     expect(screen.queryByLabelText('提案状态')).toBeNull();
-    await user.click(screen.getByRole('tab',{name:/全部提案/}));
     await user.click(screen.getByRole('button', {name:'筛选'}));
     const select=screen.getByLabelText('提案状态');
     await waitFor(() => expect(screen.getByRole('button', { name: '下一页' })).toBeEnabled());
@@ -76,19 +77,9 @@ describe('DistillationReviewFlow', () => {
     await waitFor(() => expect(queries.at(-1)).toEqual([null, '2']));
     await user.selectOptions(select,'approved');
     expect(select).toHaveValue('approved');
-    const tabs=within(screen.getByRole('tablist',{name:'审校范围'}));
-    tabs.getByRole('tab',{name:/全部提案/}).focus();
-    for(const [key,label] of [['ArrowLeft','待审批'],['ArrowRight','全部提案'],['End','线索'],['Home','待审批']]){
-      await user.keyboard(`{${key}}`);
-      const tab=tabs.getByRole('tab',{name:new RegExp(label)});
-      expect(tab).toHaveFocus();
-      expect(tab).toHaveAttribute('aria-selected','true');
-      const panel=screen.getByRole('tabpanel');
-      expect(tab).toHaveAttribute('aria-controls',panel.id);
-      expect(panel).toHaveAttribute('aria-labelledby',tab.id);
-      expect(tabs.getAllByRole('tab').filter(t=>t.tabIndex===0)).toEqual([tab]);
-    }
-    expect(queries).toEqual([['pending_review','1'],[null,'1'],[null,'2'],['approved','1'],['pending_review','1'],['approved','1'],['pending_review','1']]);
+    await waitFor(() => expect(queries).toEqual([[null,'1'],[null,'2'],['approved','1']]));
+    await user.click(screen.getByRole('button',{name:'历史提案查询'}));
+    expect(screen.queryByLabelText('提案状态')).toBeNull();
   });
 
   it('compares original lines only on demand and requires project disclosure before approving a topic', async () => {
@@ -408,7 +399,7 @@ describe('DistillationReviewFlow', () => {
 
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign />);
     await user.click(await screen.findByTestId('distill-item-prop_delay'));
-    const backBtn = await screen.findByTestId('btn-mobile-back-to-list');
+    const backBtn = await screen.findByRole('button', { name: '返回审校列表' });
     expect(backBtn).toBeEnabled();
     await user.click(await screen.findByText('更多依据'));
     const isolated = within(screen.getByRole('list', { name: '隔离来源' }));

@@ -30,16 +30,16 @@ router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillati
 
 class PolicyInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-    approval_mode: Literal["manual_all", "tiered_auto"] = "manual_all"
     daily_llm_call_budget: int = Field(default=200, ge=0, le=1000000)
     auto_alignment_enabled: bool = False
     auto_alignment_actor_user_id: str | None = Field(default=None, min_length=1, max_length=64)
     auto_alignment_daily_cap: int = Field(default=10, ge=0, le=10000)
-    tier0_auto_enabled: bool = False
     allow_mcp_knowledge_contributions: bool = False
+    allow_interaction_upload: bool = False
 
 
 class PolicyData(PolicyInput):
+    approval_mode: Literal["manual_all", "verified_migration"] = "manual_all"
     policy_version: int = 1
     updated_by_user_id: str | None = None
     updated_at: service.UtcTimestamp | None = None
@@ -91,13 +91,21 @@ def _write(request, pid):
         yield db, uid
 
 
+def _policy_data(request, row):
+    data = (
+        {name: getattr(row, name) for name in PolicyData.model_fields if name != "approval_mode"}
+        if row
+        else {}
+    )
+    manual = request.app.state.settings.distillation_require_manual_approval
+    return PolicyData(**data, approval_mode="manual_all" if manual else "verified_migration")
+
+
 @router.get("/governance/policy")
 def get_policy(request: Request, project_id: str) -> ApiEnvelope[PolicyData]:
     with _read(request, project_id) as db:
         row = db.get(ProjectEvolutionPolicy, project_id)
-        return reply(
-            request, PolicyData.model_validate(row, from_attributes=True) if row else PolicyData()
-        )
+        return reply(request, _policy_data(request, row))
 
 
 @router.put("/governance/policy")
@@ -122,7 +130,9 @@ def put_policy(request: Request, project_id: str, payload: PolicyInput) -> ApiEn
         # Revocation must never prevent a maintainer from disabling auto-alignment
         # or independently disabling MCP knowledge contributions.
         disabling_mcp_only = (
-            payload.model_fields_set == {"allow_mcp_knowledge_contributions"}
+            payload.model_fields_set
+            <= {"allow_mcp_knowledge_contributions", "allow_interaction_upload"}
+            and not payload.allow_interaction_upload
             and not payload.allow_mcp_knowledge_contributions
         )
         if not disabling_mcp_only and (
@@ -133,7 +143,7 @@ def put_policy(request: Request, project_id: str, payload: PolicyInput) -> ApiEn
         row.updated_at = _utc_now()
         db.add(row)
         db.flush()
-        result = PolicyData.model_validate(row, from_attributes=True)
+        result = _policy_data(request, row)
         service.audit(
             db, project_id, uid, "policy.update", project_id, result.model_dump(mode="json")
         )

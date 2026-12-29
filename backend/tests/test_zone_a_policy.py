@@ -2,6 +2,7 @@ import json
 
 from sqlalchemy import select
 from test_build_incremental import URL, execute, submit
+from test_chat_sessions import chat as chat
 from test_document_snapshots import kb as kb
 from test_document_snapshots import publish_version
 
@@ -306,3 +307,59 @@ def test_only_confirmed_replacement_retires_finished_candidates(kb):
     execute(client, result.json()["data"]["job_id"])
     assert preview(client)["mode"] == "frozen"
     assert client.post(path + "/confirm", json={"manifest_sha256": digest}).status_code == 409
+
+
+def test_frozen_blocks_online_anchors_and_ticket_search_in_pinned_and_new_sessions(kb, monkeypatch):
+    from test_project_mcp import account, call, initialize
+
+    from semantica_agent.modules.mcp import evidence
+
+    client, settings = kb
+    doc = publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    token, _ = account(client)
+    pinned = initialize(client, token)
+    example = dict(ticket_id="example", question="初版")
+    monkeypatch.setattr(evidence, "similar_tickets", lambda *_: [example])
+
+    def search(headers, **options):
+        return call(client, headers, query="初版", **options)["structuredContent"]
+
+    before = search(pinned)
+    assert before["similar_tickets"] == [example]
+    row = before["a_zone_chunks"][0]
+    read = dict(zone="A", path=row["file_path"], anchor=row["anchor"])
+    assert "初版" in str(call(client, pinned, "read_knowledge_doc", **read))
+    job = client.post(API, json=change(preview(client))).json()["data"]["job_id"]
+    execute(client, job)
+    assert call(client, pinned, "read_knowledge_doc", **read)["isError"]
+    for headers in (pinned, initialize(client, token)):
+        for options in ({}, {"zones": ["TICKETS"]}, {"zones": ["A", "TICKETS"]}):
+            result = search(headers, **options)
+            assert not result["similar_tickets"]
+            assert not result["a_zone_chunks"]
+    history = client.get(DOC + "/" + doc["doc_id"], params={"version_id": doc["version_id"]})
+    assert history.is_success and "初版" in history.text
+
+
+def test_web_chat_does_not_supplement_frozen_knowledge_from_tickets(chat, monkeypatch):
+    from test_chat_runs import BODY, events, setup
+    from test_chat_sessions import data
+
+    from semantica_agent.modules.mcp import evidence
+
+    client, _, path = setup(chat)
+    api = API.replace("proj_kb", "kb_gamma")
+    first = events(client.post(path + "/messages", json=BODY))
+    assert any(frame.get("citations") for frame in first)
+    job = data(client.post(api, json=change(data(client.get(api)))))
+    execute(client, job["job_id"])
+    replay = path + "/runs/" + first[0]["run_id"] + "/events"
+    for after in (0, 3):
+        history = events(client.get(replay, params={"after": after}))
+        assert not any(frame.get("citations") or frame.get("delta") for frame in history)
+    calls = []
+    monkeypatch.setattr(evidence, "similar_tickets", lambda *_: calls.append(True))
+    second = events(client.post(path + "/messages", json=dict(BODY, client_request_id="after")))
+    assert any("A 区已冻结" in frame.get("summary", "") for frame in second)
+    assert not calls and not any(frame.get("citations") for frame in second)

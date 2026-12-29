@@ -19,7 +19,7 @@ from semantica_agent.modules.projects import pg_scope
 from semantica_agent.modules.workspace.models import McpServiceAccount
 
 from . import rate_limit
-from .models import CliClarification
+from .models import CliClarification, McpSession
 
 
 def bind_owner(db, pid, uid):
@@ -52,6 +52,58 @@ def enabled(db, actor):
             )
             is True
         )
+
+
+def upload_enabled(db, actor):
+    if not actor.allow_interaction_upload:
+        return False
+    with pg_scope.evolution_read_scope(
+        db, project_id=actor.project_id, actor_user_id=actor.owner_user_id, permission="ask:chat"
+    ):
+        return (
+            db.scalar(
+                select(ProjectEvolutionPolicy.allow_interaction_upload).filter_by(
+                    project_id=actor.project_id
+                )
+            )
+            is True
+        )
+
+
+def upload_interaction(db, ctx, actor, args, trace_id):
+    from semantica_agent.modules.distillation.interaction_traces import submit_external_trace
+
+    # Keep the policy and session locked until commit. The trace writer checks the
+    # live account again under its own row lock before accepting any turn body.
+    denied = AppError.forbidden("MCP_UPLOAD_DISABLED", "未授权本轮回传")
+    if not actor.allow_interaction_upload:
+        raise denied
+    with bind_owner(db, ctx.project_id, ctx.user_id):
+        if (
+            db.scalar(
+                select(ProjectEvolutionPolicy.allow_interaction_upload)
+                .filter_by(project_id=ctx.project_id)
+                .with_for_update(read=True)
+            )
+            is not True
+        ):
+            raise denied
+        current = db.scalar(
+            select(McpSession)
+            .filter_by(
+                session_hash=ctx.session_hash,
+                sa_id=actor.sa_id,
+                user_id=actor.owner_user_id,
+                project_id=actor.project_id,
+                revision=ctx.revision,
+                initialized=True,
+            )
+            .execution_options(populate_existing=True)
+            .with_for_update(read=True)
+        )
+        if not current:
+            raise AppError.conflict("MCP_SESSION_CHANGED", "请核对当前会话")
+        return submit_external_trace(db, current, args, trace_id=trace_id)
 
 
 def project_evidence(result, decision, zones, query):

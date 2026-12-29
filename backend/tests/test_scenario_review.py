@@ -22,6 +22,7 @@ def decision(item):
         action="approve",
         expected_revision=item["current_revision"],
         expected_manifest_sha256=item["manifest_sha256"],
+        expected_evidence_sha256=item["evidence_sha256"],
     )
 
 

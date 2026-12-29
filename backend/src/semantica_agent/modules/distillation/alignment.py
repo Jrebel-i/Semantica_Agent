@@ -66,6 +66,7 @@ class AlignmentScan(BaseModel):
 
 
 class AlignmentItem(BaseModel):
+    alignment_id: str | None = None
     target_ref: str
     diff_fingerprint: str
     diff_kind: str
@@ -552,27 +553,49 @@ def _active_ignores(pid, epoch):
     )
 
 
-def _proposal_state(proposal, published):
+def _pending_deliveries(db, pid, proposals):
+    from .evolution.review_work import build_states
+    from .evolution.verification import _published, inherited_file_proposals
+
+    approved = [p for p in proposals if p and p.status == "approved"]
+    pending = {
+        p.proposal_id
+        for p in approved
+        if p.commit_status in ("queued", "failed", "needs_reconcile", "conflict")
+    }
+    committed = [p for p in approved if p.commit_status in ("committed", "evidence_only")]
+    states = build_states(db, pid, committed)
+    attempts = {
+        p.proposal_id: p
+        for p in committed
+        if states.get(p.build_job_id)
+        in ("pending_dispatch", "queued", "running", "failed", "needs_reconcile")
+    }
+    # A retry after publication cannot hide a discrepancy that returned on rollback.
+    files = {k: p.committed_revision for k, p in attempts.items() if p.commit_status == "committed"}
+    delivered = inherited_file_proposals(db, pid, files)
+    evidence = attempts.keys() - files.keys()
+    if evidence:
+        delivered.update(_published(db, pid, proposal_ids=evidence))
+    return pending | (attempts.keys() - delivered)
+
+
+def _proposal_state(proposal, pending):
     if proposal and proposal.status == "pending_review":
         return "in_review"
-    if (
-        proposal
-        and proposal.status == "approved"
-        and proposal.commit_status == "committed"
-        and (proposal.proposal_id, proposal.committed_revision) not in published
-    ):
+    if proposal and proposal.proposal_id in pending:
         return "pending_publish"
     return "open"
 
 
 def _record(
-    db, actor, request_id, project, view, inputs, entry, report, history, prior, ignored, published
+    db, actor, request_id, project, view, inputs, entry, report, history, prior, ignored, pending
 ):
     (target, fp), c = entry
     pid, side, epoch = project.project_id, inputs["reconcile_side"], inputs["scope_epoch"]
     now = _utc_now()
     row, proposal = history.get((target, fp), (None, None))
-    # A live issue can reference a committed HEAD repair without owning a second draft.
+    # A live issue can share a pending HEAD repair without owning a second draft.
     repair = view.get("pending_repairs", {}).get((target, fp))
     previous = prior.get((target, c.diff_kind))
     reason = c.reason
@@ -594,10 +617,11 @@ def _record(
     else:
         row.occurrence_count += 1
         row.row_version += 1
-    state = "pending_publish" if repair else _proposal_state(proposal, published)
+    state = "pending_publish" if repair else _proposal_state(proposal, pending)
     if (target, fp) in ignored:
         state = "ignored"
-    if row.state == "resolved" and state != "ignored":
+    elif row.state in ("resolved", "open") and state != "pending_publish":
+        # A historical draft is still linked, but cannot close a recurring discrepancy.
         state = "open"
     row.failed = False
     if c.patch and side == "c_head" and state != "ignored" and not row.proposal_id:
@@ -636,6 +660,7 @@ def _record(
     row.updated_at = now
     row.resolved_at = row.resolution_reason = None
     item = AlignmentItem(
+        alignment_id=row.fingerprint,
         target=target,
         target_ref=target,
         direction=c.direction,
@@ -728,29 +753,27 @@ def reconcile(db, project, actor, request_id, snapshot, limit):
         (i.target_ref, i.diff_fingerprint)
         for i in db.scalars(_active_ignores(pid, epoch).filter_by(reconcile_side=side))
     }
-    published = set()
-    if inputs["release_id"]:
-        live = baseline(db, pid, inputs["release_id"])
-        published = {(r["proposal_id"], r["revision"]) for r in live["reviews"].values()}
+    pending = _pending_deliveries(db, pid, (p for _, p in history.values()))
     if side == "c_live":
+        repairs = db.execute(
+            select(Target, DistillationProposal)
+            .join(
+                DistillationProposal,
+                (Target.proposal_id == DistillationProposal.proposal_id)
+                & (DistillationProposal.project_id == pid),
+            )
+            .where(
+                Target.project_id == pid,
+                Target.reconcile_side == "c_head",
+                Target.scope_epoch == epoch,
+                DistillationProposal.status == "approved",
+            )
+        ).all()
+        pending.update(_pending_deliveries(db, pid, (p for _, p in repairs)))
         view["pending_repairs"] = {
             (t.target_ref, t.diff_fingerprint): t.proposal_id
-            for t, p in db.execute(
-                select(Target, DistillationProposal)
-                .join(
-                    DistillationProposal,
-                    (Target.proposal_id == DistillationProposal.proposal_id)
-                    & (DistillationProposal.project_id == pid),
-                )
-                .where(
-                    Target.project_id == pid,
-                    Target.reconcile_side == "c_head",
-                    Target.scope_epoch == epoch,
-                    DistillationProposal.commit_status == "committed",
-                    DistillationProposal.status == "approved",
-                )
-            )
-            if _proposal_state(p, published) == "pending_publish"
+            for t, p in repairs
+            if p.proposal_id in pending
         }
     for entry in queue[offset : offset + limit]:
         _record(
@@ -765,7 +788,7 @@ def reconcile(db, project, actor, request_id, snapshot, limit):
             history,
             prior,
             ignored,
-            published,
+            pending,
         )
     report.failed_count = report.failed + (last.receipt["failed_count"] if resume else 0)
     report.coverage_complete = not report.remaining and not report.failed_count
@@ -885,7 +908,12 @@ def latest(
             query = query.where(Target.state != "resolved")
         report.items = [
             AlignmentItem.model_validate(
-                dict(row.item, state=row.state, coverage_complete=last.coverage_complete)
+                dict(
+                    row.item,
+                    alignment_id=row.fingerprint,
+                    state=row.state,
+                    coverage_complete=last.coverage_complete,
+                )
             )
             for row in db.scalars(query.order_by(Target.target_ref, Target.diff_fingerprint))
         ]
@@ -898,7 +926,7 @@ class IgnoreRequest(BaseModel):
     expected_scope_epoch: int = Field(ge=1)
     target_ref: str = Field(min_length=1)
     diff_fingerprint: str = Field(pattern="^[a-f0-9]{64}$")
-    reason: str = Field(min_length=1, max_length=2000)
+    reason: str = Field(min_length=1, max_length=512)
 
 
 class IgnoreRecord(BaseModel):
@@ -1005,6 +1033,15 @@ def unignore(request: Request, project_id: str, ignore_id: str) -> ApiEnvelope[I
             )
         )
         if row and row.state == "ignored":
-            _set_state(row, "open")
+            proposal = None
+            proposal_id = row.proposal_id or row.item.get("proposal_id")
+            if proposal_id:
+                proposal = db.scalar(
+                    select(DistillationProposal).filter_by(
+                        project_id=project_id, proposal_id=proposal_id
+                    )
+                )
+            pending = _pending_deliveries(db, project_id, [proposal])
+            _set_state(row, "pending_publish" if proposal_id in pending else "open")
         db.delete(record)
         return reply(request, IgnoreRecord.model_validate(record))

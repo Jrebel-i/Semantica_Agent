@@ -26,6 +26,11 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
     stale = client.post(SCAN, json={"expected_b_version": "superseded"})
     assert stale.status_code == 409 and stale.json()["code"] == "ALIGNMENT_STALE"
     first = report["items"][0]
+    assert (
+        first["alignment_id"]
+        and first["alignment_id"]
+        == data(client.get(ROOT + "/alignment"))["items"][0]["alignment_id"]
+    )
     assert first["target"] == "field:air_order.orders.refunded" and first["direction"] == "b_to_c"
     detail = data(client.get(ROOT + "/items/" + first["proposal_id"]))
     assert detail["source"] == "b_zone_alignment" and detail["status"] == "pending_review"
@@ -35,6 +40,36 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
     assert detail["files"][0]["structured_doc"]["datasets"][0]["fields"][3]["expression"] == {
         "sql": "refunded_ticket_cnt"
     }
+
+
+def test_approved_alignment_stays_linked_during_delivery(warehouse):
+    from semantica_agent.modules.distillation.models import DistillationProposal
+
+    client, gateway, factory, _ = warehouse
+    prepare_warehouse(warehouse)
+    row = next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")
+    row["column_name"] = "refunded_ticket_cnt"
+    _next(warehouse)
+    issue = data(client.post(SCAN, json={}))["items"][0]
+    for status in ("queued", "failed", "needs_reconcile", "conflict"):
+        with factory.begin() as db:
+            proposal = db.get(DistillationProposal, issue["proposal_id"])
+            proposal.status = "approved"
+            proposal.commit_status = status
+        items = data(client.post(SCAN, json={}))["items"]
+        target = next(i for i in items if i["alignment_id"] == issue["alignment_id"])
+        assert target["state"] == "pending_publish"
+        assert target["proposal_id"] == issue["proposal_id"]
+        rows = data(client.get(ROOT + "/inbox"))["items"]
+        assert not any(r["work_id"] == issue["alignment_id"] for r in rows)
+
+    body = {k: issue[k] for k in ("reconcile_side", "target_ref", "diff_fingerprint")}
+    body.update(expected_scope_epoch=issue["scope_epoch"], reason="已安排人工核对")
+    ignores = ROOT + "/alignment/ignores"
+    ignored = data(client.post(ignores, json=body))
+    data(client.delete(ignores + "/" + ignored["ignore_id"]))
+    rows = data(client.get(ROOT + "/inbox"))["items"]
+    assert not any(r["work_id"] == issue["alignment_id"] for r in rows)
 
 
 def test_term_search_and_offline_lineage_are_separate_resumable_work(warehouse):
@@ -232,3 +267,51 @@ def test_ambiguous_term_is_not_bound_by_rank(warehouse):
     term = next(i for i in items if i["target"] == "concept:air__carrier_code")
     assert len(term["evidence"]) == 2 and not term["proposal_id"]
     assert "澄清" in term["reason"]
+
+
+def test_periodic_reconciliation_recovers_missed_delivery_once(warehouse, monkeypatch):
+    from test_wave4_governance_funnel import LATEST, drift_job, run_alignment
+
+    from semantica_agent.modules.distillation.evolution import verification
+
+    client, _, _, _ = warehouse
+    engine = client.app.state.engine
+    prepare_warehouse(warehouse)
+    with monkeypatch.context() as patch:
+        patch.setattr(verification, "enqueue_import_alignment", lambda *_: None)
+        drift_job(warehouse)
+    verification.reconcile_due_alignments(engine)
+    job = data(client.get(LATEST))
+    assert job["state"] == "pending_dispatch"
+    verification.reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == job["job_id"]
+    run_alignment(client, job)
+    verification.reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == job["job_id"]
+    assert data(client.get(ROOT + "/alignment"))["items"]
+
+
+def test_periodic_reconciliation_waits_for_policy_and_budget(warehouse):
+    from test_wave4_governance_funnel import LATEST, drift_job, run_alignment
+
+    from semantica_agent.modules.distillation.evolution.verification import (
+        reconcile_due_alignments,
+    )
+
+    client, gateway, _, _ = warehouse
+    prepare_warehouse(warehouse)
+    engine = client.app.state.engine
+    _, _, first = drift_job(warehouse, cap=1)
+    run_alignment(client, first)
+    gateway.tables_rows[0]["column_comment"] = "核对新交付"
+    second = _next(warehouse)
+    assert second["b_version"] != first["b_version"]
+    reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == first["job_id"]
+    policy = ROOT + "/governance/policy"
+    data(client.put(policy, json={"auto_alignment_enabled": False, "auto_alignment_daily_cap": 2}))
+    reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["job_id"] == first["job_id"]
+    data(client.put(policy, json={"auto_alignment_enabled": True}))
+    reconcile_due_alignments(engine)
+    assert data(client.get(LATEST))["b_version"] == second["b_version"]

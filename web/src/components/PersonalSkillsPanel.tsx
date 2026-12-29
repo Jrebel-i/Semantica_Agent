@@ -645,7 +645,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
           <FormError message={creating ? createError : editError} testId={creating ? 'skill-create-error' : undefined} strong />
           <fieldset disabled={submitting} className="min-w-0 space-y-3">
             {creating ? (
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 grid-cols-2">
                 <TextField
                   id="skill-create-name" data-testid="input-skill-create-name" label="技能名称" size="medium" mono
                   required value={createName} onValue={setCreateName}
@@ -813,8 +813,8 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
         onClose={() => setPreviewSkill(null)}
       >
         {previewSkill && (
-          <div data-testid="skill-preview-modal" className="grid gap-3 sm:grid-cols-12">
-            <div className="max-h-72 min-w-0 space-y-1 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] p-2.5 sm:col-span-5">
+          <div data-testid="skill-preview-modal" className="grid gap-3 grid-cols-12">
+            <div className="max-h-72 min-w-0 space-y-1 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] p-2.5 col-span-5">
               {previewSkill.files.map((f) => (
                 <Button variant="ghost" size="sm" key={f.path} title={f.path} aria-pressed={activePreviewFile?.path === f.path}
                   data-testid={`preview-file-${f.path}`}
@@ -832,7 +832,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                 </Button>
               ))}
             </div>
-            <div className="min-w-0 sm:col-span-7">
+            <div className="min-w-0 col-span-7">
               <pre tabIndex={0}
                 data-testid="skill-preview-content"
                 className="max-h-72 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
@@ -842,7 +842,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                   : '[二进制或非 UTF-8 文件内容不可预览]'}
               </pre>
             </div>
-            <div className="flex justify-end sm:col-span-12">
+            <div className="flex justify-end col-span-12">
               <Button onClick={() => setPreviewSkill(null)}>关闭</Button>
             </div>
           </div>
@@ -859,7 +859,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
       >
         <div data-testid="skill-upload-modal" className="space-y-3.5">
           <fieldset disabled={submitting || !!pendingImport}
-            className="grid min-w-0 gap-3 text-sm sm:grid-cols-3 [&>label]:rounded-xl [&>label]:border [&>label]:border-[var(--line)] [&>label]:p-3">
+            className="grid min-w-0 gap-3 text-sm grid-cols-3 [&>label]:rounded-xl [&>label]:border [&>label]:border-[var(--line)] [&>label]:p-3">
             <legend className="mb-2 font-semibold">1 · 选择文件、目录或 ZIP</legend>
             <label className="min-w-0">单个 SKILL.md
               <input type="file" accept=".md" className={fileInputClass} onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'single')} />
@@ -899,8 +899,8 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                 </span>
               </div>
 
-              <div className="grid gap-2 sm:grid-cols-12">
-                <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg bg-[var(--paper)] p-2 sm:col-span-5">
+              <div className="grid gap-2 grid-cols-12">
+                <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg bg-[var(--paper)] p-2 col-span-5">
                   {uploadPreview.files.map((f) => (
                     <Button variant="ghost" size="sm" key={f.path}
                       onClick={() => setUploadPreviewPath(f.path)}
@@ -916,7 +916,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                     </Button>
                   ))}
                 </div>
-                <pre tabIndex={0} className="max-h-52 overflow-auto rounded-lg bg-[var(--paper)] p-3 font-mono text-[13px] sm:col-span-7">
+                <pre tabIndex={0} className="max-h-52 overflow-auto rounded-lg bg-[var(--paper)] p-3 font-mono text-[13px] col-span-7">
                   {activeUploadPreviewFile?.is_text
                     ? (activeUploadPreviewFile.preview_text ?? '')
                     : '[非文本文件]'}

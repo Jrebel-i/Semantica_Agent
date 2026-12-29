@@ -142,8 +142,7 @@ it('starts a mapping draft in its owning folder and guards local dismissal', asy
   expect(screen.getByLabelText(path)).toHaveValue('保留草稿');
 });
 
-it('opens only the first desktop file and respects returning to the list', async () => {
-  vi.stubGlobal('innerWidth', 721);
+it('opens just the first file alongside its directory', async () => {
   const paths: (string | null)[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
     const path = new URL(url, location.origin).searchParams.get('path');
@@ -154,13 +153,10 @@ it('opens only the first desktop file and respects returning to the list', async
   expect(await screen.findByText('结构视图')).toHaveAttribute('aria-pressed', 'true');
   expect(screen.getByTestId('zone-c-file-' + air.path)).toHaveAttribute('aria-pressed', 'true');
   expect(paths).toEqual([null, air.path]);
-  await userEvent.click(screen.getByText('返回文件列表'));
-  expect(await screen.findByTestId('zone-c-file-' + air.path)).toHaveAttribute('aria-pressed', 'false');
-  expect(paths).toEqual([null, air.path, null]);
+  expect(screen.getByTestId('zone-c-file-ontology/shop.ontology.yaml')).toBeVisible();
 });
 
-it('on mobile reads one selected file, restores filtered page, focus and scroll after item drill-down', async () => {
-  vi.stubGlobal('innerWidth', 720);
+it('restores filtered page, focus and scroll after item drill-down', async () => {
   const user = userEvent.setup();
   const requests: URL[] = [];
   const ref = 'concept:air__order_code';
@@ -193,8 +189,7 @@ it('on mobile reads one selected file, restores filtered page, focus and scroll 
   await user.type(screen.getByLabelText('已加载文件名筛选'), 'air');
   const index = screen.getByTestId('zone-c-index-pane');
   index.scrollTop = 74;
-  expect(requests.map((u) => u.searchParams.get('path'))).toEqual([null, null]);
-  await user.click(await screen.findByText('air.ontology.yaml'));
+  await user.click(await screen.findByTestId('zone-c-file-' + air.path));
   expect(await screen.findByText('概念定义', { exact: false })).toBeVisible();
   expect(screen.getByText('校验通过')).toBeVisible();
   expect(screen.getByRole('group', { name: '文件视图' })).toBeVisible();
@@ -204,8 +199,7 @@ it('on mobile reads one selected file, restores filtered page, focus and scroll 
   expect(screen.getByText('完整文件源码')).toHaveAttribute('aria-pressed', 'true');
   expect(screen.getByText('完整文件源码')).toHaveClass('aria-pressed:font-semibold');
   expect(document.querySelector('pre')?.textContent).toBe(air.text);
-  expect(requests).toHaveLength(3);
-  expect(Object.fromEntries(requests[2].searchParams)).toMatchObject({
+  expect(Object.fromEntries(requests.at(-1)!.searchParams)).toMatchObject({
     folder: 'ontology',
     page: '2',
     path: air.path,
@@ -217,8 +211,7 @@ it('on mobile reads one selected file, restores filtered page, focus and scroll 
   expect(await screen.findByText('摘录内容')).toBeVisible();
   await user.click(screen.getByText('返回文件内容'));
   await waitFor(() => expect(screen.getByText(ref).closest('button')).toHaveFocus());
-  await user.click(screen.getByText('返回文件列表'));
-  await waitFor(() => expect(screen.getByTestId('zone-c-file-' + air.path)).toHaveFocus());
+  expect(screen.getByTestId('zone-c-file-' + air.path)).toHaveAttribute('aria-pressed', 'true');
   expect(index.scrollTop).toBe(74);
   expect(screen.getByLabelText('已加载文件名筛选')).toHaveValue('air');
   expect(requests.at(-1)?.searchParams.get('page')).toBe('2');
@@ -571,9 +564,13 @@ it('groups full-repository hits, preserves a pending formula and previews promot
   await user.type(screen.getByLabelText('全库实体检索'), '利润率');
   await user.selectOptions(screen.getByLabelText('绑定状态'), 'pending_binding');
   for (const path of paths) expect(await screen.findByText(path)).toBeVisible();
-  await user.click(
-    screen.getByTestId('zone-c-index-pane').querySelector('[data-location="metric:air__margin"]')!,
-  );
+  const hit = () => screen.getByTestId('zone-c-index-pane').querySelector<HTMLElement>(`[data-location="${ref}"]`)!;
+  await user.click(hit());
+  expect(await screen.findByText(/业务公式 利润合计/)).toBeVisible();
+  await user.click(screen.getByText('返回搜索结果'));
+  await waitFor(() => expect(hit()).toHaveFocus());
+  expect(screen.getByLabelText('全库实体检索')).toHaveValue('利润率');
+  await user.keyboard('{Enter}');
   expect(await screen.findByText(/业务公式 利润合计/)).toBeVisible();
   expect(Object.fromEntries(queries.at(-1)!)).toMatchObject({
     entity_ref: ref,
@@ -1102,7 +1099,7 @@ it.each([
   ]);
 });
 
-it('keeps directory list as return destination after desktop implicit selection and sibling file switches', async () => {
+it('keeps both files available when switching between siblings', async () => {
   const user = userEvent.setup();
   const secondPath = 'ontology/airport.ontology.yaml';
   const secondFile = {
@@ -1133,10 +1130,11 @@ it('keeps directory list as return destination after desktop implicit selection 
   expect(await screen.findByText(air.path)).toBeVisible();
   await user.click(screen.getByTestId(`zone-c-file-${secondPath}`));
   expect(await screen.findByText(secondPath)).toBeVisible();
-  const backBtn = screen.getByTestId('btn-zone-c-mobile-back');
-  expect(backBtn).toHaveTextContent('返回文件列表');
-  await user.click(backBtn);
-  expect(await screen.findByText('选择文件查看内容')).toBeVisible();
+  expect(screen.getByTestId('zone-c-detail-pane')).toHaveFocus();
+  expect(screen.getByTestId('zone-c-file-' + secondPath)).toHaveAttribute('aria-pressed', 'true');
+  await user.click(screen.getByTestId('zone-c-file-' + air.path));
+  expect(await screen.findByText(air.path)).toBeVisible();
+  expect(screen.getByTestId('zone-c-file-' + secondPath)).toHaveAttribute('aria-pressed', 'false');
 });
 
 it('shows field locator button when validating an existing file returns empty base_commits with schema issues', async () => {

@@ -272,7 +272,7 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 
 ## 3. MCP Server 工具集完整契约清单 (`/mcp/{project_id}`)
 
-Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓知识检索、血缘追踪、口径澄清、SQL 语法/元数据/分区三重校验、安全只读取数与缺口上报能力封装为标准 **MCP (Model Context Protocol) Streamable HTTP 服务**。在线 `TurnSession` 与外部 `McpSession` 共用工具 1–10，名称、入参和行为保持兼容。按 [ADR 0003](../docs/adr/0003-mcp-knowledge-contributions.md)，外部完整目录扩展到 13 项。`tools/list` 按授权展示，`tools/call` 逐次独立判权。在线调用工具 11–13 返回 `TOOL_UNAVAILABLE`。
+Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓知识检索、血缘追踪、口径澄清、SQL 语法/元数据/分区三重校验、安全只读取数与缺口上报能力封装为标准 **MCP (Model Context Protocol) Streamable HTTP 服务**。在线 `TurnSession` 与外部 `McpSession` 共用工具 1–10，名称、入参和行为保持兼容。按 [ADR 0003](../docs/adr/0003-mcp-knowledge-contributions.md)，外部反馈扩展至第 13 项，另设单独授权的第 14 项交互回传。`tools/list` 按授权展示，`tools/call` 逐次独立判权。在线调用工具 11–14 返回 `TOOL_UNAVAILABLE`。
 
 ### 3.1 MCP 工具全景与项目类型可用性矩阵
 
@@ -287,18 +287,23 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 | 7 | `request_clarification` | 多口径歧义挂起并发起用户点选澄清卡片 | 支持 | 支持 | 会话挂起交互 |
 | 8 | `validate_sql` | `sqlglot` 语法 + 三段表字段 + 分区过滤三重校验 | 支持（`Doris` / `Presto`） | 禁用 | 只读幂等 |
 | 9 | `execute_query` | 执行已校验只读 SQL 并将全量结果落盘至工作区文件 | 支持（需用户确认 + 个人 `DTB Dev Key`） | 禁用 | 只读取数（记入合规台账） |
-| 10 | `report_knowledge_gap` | 证据不足时拒绝盲猜并自动上报知识缺口 | 支持（入通道 ④ 待审队列） | 支持（入通道 ④ 待审队列） | 写入待审缺口记录 |
+| 10 | `report_knowledge_gap` | 确认缺失项并登记待补证缺口 | 支持（入通道 ④ 待审队列） | 支持（入通道 ④ 待审队列） | 写入待审缺口记录 |
 | 11 | `submit_knowledge_correction` | 纠正已发布概念或指标 | 支持 | 禁传候选表 | 登记至 `correction`，人工审校 |
 | 12 | `submit_knowledge_supplement` | 主动补充知识 | 支持 | 禁止映射和候选表 | 登记至 `gaps`，人工审校 |
 | 13 | `get_feedback_status` | 查询本人 MCP 回执 | 支持 | 支持 | 纯只读，无需首搜 |
+| 14 | `submit_completed_interaction` | 回传本轮交互 | 支持 | 支持 | 单独授权，按轮次和版本去重 |
 
 扩展项要求有效的本人项目 SA、当前项目授权和 `ask:chat`。工具 11、12 另须用户签发 SA 时勾选 `allow_knowledge_contributions`，且维护者在项目治理中开启演化策略 `allow_mcp_knowledge_contributions`。两项均为布尔值，默认 `false`，旧 SA 无新增写权限。任一关闭时隐藏并拒绝两项提交，不影响工具 10。工具 13 仅要求有效项目 SA 与当前 `ask:chat` 权限（不要求勾选 `allow_knowledge_contributions`），因此旧 SA 与项目关闭主动贡献后仍可查询本人历史缺口与反馈回执。
+
+外部会话从 `initialize.result.instructions` 读取协作指引，再按 `tools/list` 选择工具。A 区冻结后，工具 1 仅检索获准的 B、C 区证据，工具 2 仅精读已发布的 C 区知识，禁止通过显式分区、旧锚点或工单恢复已冻结内容。
+
+用户须在签发本人项目 SA 时开启 `allow_interaction_upload`，维护者也须在项目演化策略中开启同名开关。两处均默认关闭。该权限与主动贡献相互独立。仅在本地轮次结束、告知用途并取得用户对本轮的明确同意后，由获授权客户端调用 `submit_completed_interaction`。回传前去除凭据、会话令牌、敏感标识、内部推理和原始结果表。未授权或工具缺失时跳过，不影响问答和反馈，不得把对话或 SQL 塞入建议字段。
 
 ### 3.2 各 MCP 工具 JSON Schema 详细契约
 
 #### 工具 1：`search_knowledge`（四路混合知识与案例检索）
 
-- **用途**：收到任何业务指标、口径、表结构或取数提问时的**首调必选工具**。在本轮固定发布中检索 C 区审定知识、允许召回的 A 区原文、获准 B 区表摘要与有效历史工单，经 Cross-Encoder Rerank 后按 `C > A > B` 权威优先级返回。
+- **用途**：收到任何业务指标、口径、表结构或取数提问时的**首调必选工具**。在本轮固定发布中检索已发布 C 区知识和获准 B 区表摘要。仅在 A 区冻结前，才可能附带获准的 A 区原文或历史工单。
 - **`inputSchema`**：
 
 ```json
@@ -607,9 +612,10 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 }
 ```
 
-#### 工具 10：`report_knowledge_gap`（证据缺失自动上报与防幻觉兜底）
+#### 工具 10：`report_knowledge_gap`（确认后登记缺失项）
 
-- **用途**：当遍历 `search_knowledge`、`read_knowledge_doc` 与 `describe_tables` 后，确认当前项目的 A/B/C 区缺少用户所问指标的计算公式、业务口径边界或物理支撑字段时，**绝对禁止凭大模型通用常识猜测编造 SQL**。必须调用此工具登记知识缺口，后台将自动使用平台管理员 SK 生成待审 C 区 YAML 补丁初稿并推入「蒸馏通道 ④ · 知识缺口补全」审批队列。
+核对检索、原文和必要的表结构后仍缺少必要定义或物理映射时，展示脱敏后的原问题、缺失条件和已查范围，经用户确认后再提交。单次无命中、权限不足、检索失败和仅不可取数均不足以证明缺失。仅登记缺口，不自动起草文件。收到 `gap_id` 或 `gap.reported` 后禁止重复提交，停止本轮 SQL 编写、校验和执行。本人凭 `item_id=gap_id` 查询进度。
+
 - **`inputSchema`**：
 
 ```json
@@ -643,9 +649,9 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 {
   "gap_id": "GAP-25",
   "channel": "gaps",
-  "status": "open",
-  "auto_draft_triggered": true,
-  "user_facing_notice": "已登记至知识缺口队列 GAP-25，待知识维护者审校补全 C 区 YAML 后即可生效。"
+  "status": "pending_triage",
+  "auto_draft_triggered": false,
+  "user_facing_notice": "已登记至知识缺口队列 GAP-25，待知识维护者审校。请新建 MCP 会话继续后续问题。"
 }
 ```
 
@@ -654,7 +660,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 ```json
 {
   "name": "submit_knowledge_correction",
-  "description": "提交对当前检索所返回的已发布概念或指标的结构化纠错建议。调用前须向用户展示脱敏后的纠错目标、原因和期望定义并取得明确确认。建议须经人工审校，不会立即修改知识或授予取数资格。成功登记后当前会话可以继续使用，已有查询计划可能需要重新校验。",
+  "description": "用户明确修正已发布概念或指标时，先 search_knowledge，将本次命中的 concept: 或 metric: 标识原样填入 target_entity_ref。用 question 记录触发问题，reason 对照原回答、已发布口径和用户指出的错误，expected_definition 仅写用户确认的修正，scope_context 写适用范围。缺少关键条件先追问。展示脱敏建议并获用户明确确认后提交。返回本人 receipt_id 和状态，须经人工审校。新登记后取数须重验 SQL 并重新确认。",
   "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -675,18 +681,19 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
         "type": "string",
         "minLength": 1,
         "maxLength": 400,
-        "description": "当前已发布定义存在的问题及其业务影响。"
+        "description": "概述原回答、已发布口径和用户指出的错误，不附完整对话、SQL 或结果行。"
       },
       "expected_definition": {
         "type": "string",
         "minLength": 1,
         "maxLength": 512,
-        "description": "用户期望的业务定义、公式或规则。仅作为待核实主张。"
+        "description": "仅记录用户明确确认的定义、公式、规则或映射，禁止补入猜测。"
       },
       "question": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 512
+        "maxLength": 512,
+        "description": "触发本建议的原始问题，去除敏感信息。"
       },
       "domain_key": {
         "type": "string",
@@ -697,17 +704,19 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
         "type": "string",
         "minLength": 1,
         "maxLength": 256,
-        "description": "业务适用范围、统计对象、排除条件等。"
+        "description": "用户确认的适用业务范围、时间口径和例外条件。"
       },
       "effective_from": {
         "type": "string",
         "format": "date",
-        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+        "description": "用户确认的生效日期。"
       },
       "effective_to": {
         "type": "string",
         "format": "date",
-        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+        "description": "用户确认的失效日期。"
       },
       "candidate_b_tables": {
         "type": "array",
@@ -718,7 +727,8 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
           "type": "string",
           "maxLength": 160,
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){2}$"
-        }
+        },
+        "description": "可复核的 B 区候选表三段名，映射建议必填。"
       }
     }
   }
@@ -732,7 +742,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 ```json
 {
   "name": "submit_knowledge_supplement",
-  "description": "主动提交新业务术语、规则、指标口径或物理映射建议。请先检索相关知识，确认建议内容并取得用户明确同意。允许检索无匹配结果。所有建议均为待核实来源，必须经过人工审校，不会立即生效。",
+  "description": "用户提供完整新知识时，先 search_knowledge 覆盖 C 区查重。修改已有概念或指标用 submit_knowledge_correction，只有缺失项用 report_knowledge_gap。新建议填写 concept_name、contribution_kind、scope_context、reason 和用户确认的 expected_definition，映射须附 candidate_b_tables。展示脱敏建议并获用户明确确认后提交。返回本人 receipt_id 和状态，须经人工审校。新登记后取数须重验 SQL 并重新确认。",
   "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -756,7 +766,8 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
           "business_rule",
           "metric",
           "mapping"
-        ]
+        ],
+        "description": "按用户提供的新知识选择术语、业务规则、指标或映射。"
       },
       "reason": {
         "type": "string",
@@ -768,12 +779,13 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
         "type": "string",
         "minLength": 1,
         "maxLength": 512,
-        "description": "建议新增的业务定义、公式、规则或映射说明。"
+        "description": "仅记录用户明确确认的定义、公式、规则或映射，禁止补入猜测。"
       },
       "question": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 512
+        "maxLength": 512,
+        "description": "触发本建议的原始问题，去除敏感信息。"
       },
       "domain_key": {
         "type": "string",
@@ -783,17 +795,20 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
       "scope_context": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 256
+        "maxLength": 256,
+        "description": "用户确认的适用业务范围、时间口径和例外条件。"
       },
       "effective_from": {
         "type": "string",
         "format": "date",
-        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+        "description": "用户确认的生效日期。"
       },
       "effective_to": {
         "type": "string",
         "format": "date",
-        "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+        "description": "用户确认的失效日期。"
       },
       "candidate_b_tables": {
         "type": "array",
@@ -804,7 +819,8 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
           "type": "string",
           "maxLength": 160,
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){2}$"
-        }
+        },
+        "description": "可复核的 B 区候选表三段名，映射建议必填。"
       }
     },
     "allOf": [
@@ -906,7 +922,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 ```json
 {
   "name": "get_feedback_status",
-  "description": "只读查询本人在当前项目通过 MCP 提交的反馈进度。可按个人回执编号查询单条，按事项编号查询本人相关回执，或列出最近提交。无需先执行知识检索。不会返回其他用户的意见、内部调查内容或管理审校信息。",
+  "description": "只查当前项目本人反馈，无需首搜。单传 receipt_id 查纠错或补充，用 item_id 传事项编号或 gap_id，无编号查最近提交。区分已登记、待补证、已采纳待发布和已生效。topic_updated 仅表示关联知识更新，仅当回执为 adopted_effective 才能告知本人建议已生效。",
   "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -929,12 +945,18 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
     "allOf": [
       {
         "not": {
-          "required": ["receipt_id", "item_id"]
+          "required": [
+            "receipt_id",
+            "item_id"
+          ]
         }
       },
       {
         "not": {
-          "required": ["receipt_id", "limit"]
+          "required": [
+            "receipt_id",
+            "limit"
+          ]
         }
       }
     ]
@@ -997,6 +1019,8 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
           },
           "investigation_status": {
             "enum": [
+              "pending_triage",
+              "closed",
               "open",
               "RESOLVED",
               "UNRESOLVED",
@@ -1046,7 +1070,106 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 }
 ```
 
-仅返回当前项目本人可核实的外部 MCP 反馈，含可识别的历史 `mcp_gap`。禁止披露其他人的意见、内部来源标识、证据原文、调查过程、任务和审校详情。查询不回填发布快照，不写反馈、提案或任务，不改变检索上下文和 SQL 计划。已登记缺口的有效会话仍可查回执。`topic_updated` 只表示关联知识更新，只有本人获采纳的修订实际生效才返回 `adopted_effective`。
+仅返回当前项目本人可核实的外部 MCP 反馈，含可识别的历史 `mcp_gap`。禁止披露其他人的意见、内部来源标识、证据原文、调查过程、任务和审校详情。`investigation_status=pending_triage` 表示仍待补证，`closed` 表示缺口已关闭。本人 `adoption` 为 `accepted` 或 `partially_accepted` 时仍须查看实际生效状态。查询不回填发布快照，不写反馈、提案或任务，不改变检索上下文和 SQL 计划。已登记缺口的有效会话仍可查回执。`topic_updated` 只表示关联知识更新，只有本人获采纳的修订实际生效才返回 `adopted_effective`。
+
+#### 工具 14：`submit_completed_interaction`
+
+```json
+{
+  "name": "submit_completed_interaction",
+  "description": "仅限单独获授权的本地客户端在轮次结束后回传。向用户说明用途，获得本轮明确同意后才传 consent=true。提交脱敏后的完整提问、最终可见回答和有序 SQL 版本，排除凭据、隐私、内部推理及原始结果表。未生成 SQL 传 []，内容缺失标记 complete=false。重试沿用 client_turn_id 和 version。客户端状态不能证明实际执行。回传与知识反馈相互独立，未授权时跳过。",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "client_turn_id",
+      "version",
+      "completed_at",
+      "complete",
+      "consent"
+    ],
+    "properties": {
+      "client_turn_id": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_.-]{1,96}$",
+        "description": "客户端稳定轮次编号，重试保持不变。"
+      },
+      "version": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2147483647,
+        "description": "轮次版本，内容变更时递增。"
+      },
+      "question": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "maxLength": 32768,
+        "description": "本轮用户的完整提问，缺失传 null。"
+      },
+      "answer": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "maxLength": 131072,
+        "description": "用户看到的完整最终回答，缺失传 null。"
+      },
+      "sql_attempts": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "maxItems": 50,
+        "description": "按产生顺序列出每版 SQL 及客户端观察到的状态，未生成传 []，缺失传 null。",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sql",
+            "status"
+          ],
+          "properties": {
+            "sql": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100000
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "draft",
+                "validation_failed",
+                "validated",
+                "confirmed",
+                "executed",
+                "execution_failed"
+              ]
+            }
+          }
+        }
+      },
+      "completed_at": {
+        "type": "string",
+        "format": "date-time",
+        "description": "含时区的轮次完成时间。"
+      },
+      "complete": {
+        "type": "boolean",
+        "description": "提问、回答或 SQL 记录缺失时必须为 false。"
+      },
+      "consent": {
+        "type": "boolean",
+        "const": true,
+        "description": "仅在用户明确同意回传本轮脱敏交互后传 true。"
+      }
+    }
+  }
+}
+```
+
+单次 JSON 请求最多 1 MiB，其他工具保留 64 KiB 上限。仅返回 `trace_id`、`duplicate`、`complete`。项目和用户由会话确定。重试使用同一轮次编号和版本，不把客户端声明当作执行证据。
 
 ##### 外部扩展工具的业务错误
 
@@ -1055,6 +1178,10 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 | 错误码 | 含义 |
 | --- | --- |
 | `TOOL_UNAVAILABLE` | 当前会话身份不支持该工具 |
+| `MCP_UPLOAD_DISABLED` | SA 或项目未授权交互回传 |
+| `TRACE_CONSENT_REQUIRED` | 写入前复核授权或本轮确认失败 |
+| `INVALID_TRACE` | 交互正文或轮次信息未通过核验 |
+| `TRACE_VERSION_CONFLICT` | 已登记的轮次版本与本次内容不符 |
 | `MCP_CONTRIBUTIONS_DISABLED` | SA 或项目未开启主动贡献 |
 | `SEARCH_REQUIRED` | 提交前缺少有效检索 |
 | `MCP_SESSION_CHANGED` | 检索上下文已变化，须重新核对 |

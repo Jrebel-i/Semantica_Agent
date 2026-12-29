@@ -42,9 +42,17 @@ router = APIRouter(prefix="/api/v1/distillation/{project_id}", tags=["distillati
 
 class Reviewed(DecideProposalRequest):
     proposal_id: str = Field(min_length=1, max_length=40)
-    expected_manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    expected_evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_manifest_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    expected_evidence_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     comment: str = Field(default="", max_length=2000)
+
+    @model_validator(mode="after")
+    def approval_digests(self):
+        if self.action == "approve" and not (
+            self.expected_manifest_sha256 and self.expected_evidence_sha256
+        ):
+            raise ValueError("批准须提供文件及证据摘要")
+        return self
 
 
 class BatchRequest(BaseModel):
@@ -96,7 +104,11 @@ class PreviewItem(BaseModel):
     evidence_sha256: str
 
 
-class PreviewBlock(PreviewItem):
+class PreviewBlock(BaseModel):
+    proposal_id: str
+    revision: int
+    manifest_sha256: str | None = None
+    evidence_sha256: str | None = None
     code: str
 
 
@@ -258,12 +270,18 @@ def _classify(db, project, actor, payload, settings, *, cases_by_pid=None, reass
             review._expect_revision(p, item.expected_revision)
             if (
                 p.status != "pending_review"
-                or r.manifest_sha256 != item.expected_manifest_sha256
-                or r.evidence_sha256 != item.expected_evidence_sha256
+                or (
+                    item.expected_manifest_sha256 is not None
+                    and r.manifest_sha256 != item.expected_manifest_sha256
+                )
+                or (
+                    item.expected_evidence_sha256 is not None
+                    and r.evidence_sha256 != item.expected_evidence_sha256
+                )
             ):
                 raise AppError.conflict("REVIEW_CHANGED", "审校内容已变更")
             if item.action == "reject":
-                if p.source == "b_zone_alignment" and not item.comment.strip():
+                if not item.comment.strip():
                     raise AppError.invalid("REJECTION_REASON_REQUIRED", "请填写驳回理由")
                 if cases_by_pid is not None:
                     clustering.check_decision(
@@ -599,6 +617,16 @@ def initial_draft(db, proposal, current):
         raise AppError.conflict("INITIAL_REVISION_MISSING", "无法核验初稿")
     files, _ = reviewed_files(rev)
     verify_review_evidence(rev)
+    evidence_items = json.loads(rev.evidence_items_json)
+    merged = json.loads(current.impact_summary_json).get("merged_sources", [])
+    manual_ids = review._manual_source_ids(merged)
+    # The immutable source anchor is created at merge time, after the initial draft.
+    if manual_ids:
+        evidence_items.extend(
+            item
+            for item in json.loads(current.evidence_items_json)
+            if item["source_type"] == "manual" and item["evidence_id"] in manual_ids
+        )
     return PatchDraftRequest(
         expected_revision=current.revision,
         summary_note="恢复首版文件与证据",
@@ -607,7 +635,7 @@ def initial_draft(db, proposal, current):
             for f in files
         ],
         evidence_refs=json.loads(rev.evidence_refs_json),
-        evidence_items=json.loads(rev.evidence_items_json),
+        evidence_items=evidence_items,
         pending_items=[
             item for item in json.loads(rev.pending_items_json) if "depends_on_metrics" not in item
         ],

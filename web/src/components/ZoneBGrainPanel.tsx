@@ -93,7 +93,7 @@ function CandidateGroup({ group: { columns, tables, topic }, confirm, inspect }:
     <fieldset className="min-w-0 space-y-2 py-3">
       <legend className="max-w-full font-mono font-medium">候选列 {columns.join(', ')}</legend>
       {topic && <p className="text-[var(--muted)]">{topic} · 影响 {tables.length} 张表</p>}
-      <div className="grid max-h-60 min-w-0 gap-1 overflow-y-auto min-[721px]:grid-cols-2">
+      <div className="grid max-h-60 min-w-0 gap-1 overflow-y-auto grid-cols-2">
         {tables.map(({ table_fqn: name }) => (
           <div key={name} className="flex flex-wrap items-center gap-2">
           <label className="flex min-w-0 items-start gap-2 py-1 font-mono text-[13px]">

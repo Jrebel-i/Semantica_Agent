@@ -282,11 +282,19 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method ?? 'GET';
 
-      if (
-        url.includes('/api/v1/distillation/proj_kb/items?') ||
-        url.endsWith('/api/v1/distillation/proj_kb/items')
-      ) {
-        return makeJsonResponse({ ok: true, code: 'OK', data: { items: [] }, request_id: 'req_kb' });
+      if (url.includes('/inbox')) {
+        const d = currentDetail();
+        const stage = d.blocking_count ? 'conflict' : 'approval';
+        const items = approved || url.includes('/proj_kb/') ? [] : [{
+          work_key: `proposal:${d.proposal_id}`, proposal_id: d.proposal_id, case_id: null,
+          source_channels: [d.source], title: d.title, status: d.status, priority: 'P2', stage,
+          next_action: d.blocking_count ? 'resolve_conflict' : 'review_proposal', requires_action: true,
+        }];
+        const counts = { actionable_total: items.length, by_stage: { [stage]: items.length }, by_source: {} };
+        return makeJsonResponse({ code: 'OK', request_id: 'req_inbox', data: url.endsWith('/summary') ? counts : {
+          ...counts, items, total: items.length, matched_total: items.length, snapshot_total: items.length,
+          page: 1, page_size: 20, total_pages: 1, snapshot_id: 'frozen',
+        } });
       }
       if (url.includes('/api/v1/distillation/proj_air/items?') || url.endsWith('/items')) {
         const d = currentDetail();
@@ -374,7 +382,9 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
   it('多文件切换和 409 重载保留草稿，裁决冲突及核验项后可审阅新修订', async () => {
     const { user, overview } = await openReview(1);
     expect(screen.getAllByLabelText('文件视图')).toHaveLength(3);
-    expect(screen.getByTestId('distill-blocking-badge-prop_air_multi')).toHaveTextContent('2 项阻塞');
+    expect(screen.getByTestId('distill-item-prop_air_multi')).toHaveTextContent('待裁决');
+    expect(screen.getByTestId('select-conflict-status-cnf_refund')).toHaveValue('open');
+    expect(screen.getByTestId('select-pending-status-pnd_sql_check')).toHaveValue('UNRESOLVED');
 
     // Client-side blocker prevents approve with open conflict & unresolved pending item
     expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
@@ -449,21 +459,21 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
     });
 
-    // Mobile back button resets detail drawer while preserving queue filter
-    const back = screen.getByTestId('btn-mobile-back-to-list');
+    // Returning to the queue clears selection and preserves the queue filter.
+    const back = screen.getByRole('button', { name: '返回审校列表' });
     expect(back).toHaveAccessibleName('返回审校列表');
     await user.click(back);
-    fireEvent.click(screen.getByRole('tab', { name: /全部提案/ }));
+    await user.click(screen.getByRole('button', { name: '历史提案查询' }));
     fireEvent.click(screen.getByText('筛选'));
     await user.selectOptions(screen.getByLabelText('提案状态'), 'pending_review');
     await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     await waitFor(() => {
-      expect(screen.getByTestId('btn-mobile-back-to-list')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '返回审校列表' })).toBeInTheDocument();
     });
-    await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+    await user.click(screen.getByRole('button', { name: '返回审校列表' }));
     expect(screen.getByTestId('distill-item-prop_air_multi')).toHaveFocus();
     expect(screen.queryByRole('region',{name:'提案概览'})).toBeNull();
-    expect(screen.getByTestId('distill-detail-panel')).toHaveTextContent('请从左侧队列');
+    expect(screen.getByTestId('distill-detail-panel')).toHaveTextContent('知识来源');
     expect(
       (screen.getByLabelText('提案状态') as HTMLSelectElement).value,
     ).toBe('pending_review');
@@ -475,11 +485,11 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     expect(overview).toHaveTextContent('跨层净售票额多文件修订');
     expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 1');
     rerender(<DistillationReviewPanel project={KNOWLEDGE_PROJECT} subView="all" />);
-    await screen.findByText('暂无待审提案');
+    await screen.findByText('暂无匹配事项');
     expect(screen.queryByRole('region', { name: '提案概览' })).toBeNull();
     expect(screen.queryByTestId('detail-current-revision')).toBeNull();
     expect(screen.queryByText('跨层净售票额多文件修订')).toBeNull();
-    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/v1/distillation/proj_kb/items?'))).toBe(true);
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/v1/distillation/proj_kb/inbox?'))).toBe(true);
     const calledCrossProjectDetail = fetchMock.mock.calls.some(([input]) =>
       String(input).includes('/api/v1/distillation/proj_kb/items/prop_air_multi'),
     );

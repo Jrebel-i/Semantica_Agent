@@ -49,7 +49,7 @@ function EquivalenceChecks({ checks }: { checks: unknown }) {
 
 function TopicComparison({ row }: { row: Row }) {
   return (
-    <div className="grid min-w-0 gap-2 min-[721px]:grid-cols-2">
+    <div className="grid min-w-0 gap-2 grid-cols-2">
       {(['before', 'after'] as const).map(side => {
         const before = side === 'before';
         const value = row[`${side}_section`];

@@ -15,12 +15,13 @@ def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
     client, pi, path = setup(chat)
     from semantica_agent.modules.mcp import evidence
 
+    search = evidence.search
+
     def empty(state, actor, ctx, args):
-        return dict(a_zone_chunks=[], b_zone_tables=[], c_zone_hits=[], ambiguity_candidates=[]), ""
+        result, notice = search(state, actor, ctx, args)
+        result.update(a_zone_chunks=[], b_zone_tables=[], c_zone_hits=[], ambiguity_candidates=[])
+        return result, notice
 
-    from semantica_agent.modules.chat import choices
-
-    monkeypatch.setattr(choices, "assess", lambda *args, dialect=None: choices.Decision())
     monkeypatch.setattr(evidence, "search", empty)
     response = client.post(path + "/messages", json=BODY)
     frames = events(response)
@@ -30,7 +31,53 @@ def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
     with create_session_factory(client.app.state.engine)() as db:
         row = db.scalars(select(Feedback)).one()
         assert row.item_id == frames[-2]["gap_id"] and row.trigger_count == 1
-        assert db.scalars(select(Mention)).one()
+        assert row.details["source_kind"] == "web_gap"
+        assert row.status == "pending_triage" and not row.details["proposal_id"]
+        assert not db.scalars(select(Mention)).one().auto_draft_triggered
+
+
+@pytest.mark.parametrize(
+    "category", ["ACCESS_RESTRICTED", "PHYSICAL_DRIFT", "MAPPING_UNAVAILABLE", "TECHNICAL_FAILURE"]
+)
+def test_non_gap_stops_never_register_feedback(chat, monkeypatch, category):
+    from semantica_agent.modules.chat import choices
+
+    client, _, path = setup(chat)
+    monkeypatch.setattr(
+        choices,
+        "assess",
+        lambda *a, **kw: choices.Decision(
+            category=category, reason="无法核验", can_generate_sql=False
+        ),
+    )
+    response = client.post(path + "/messages", json=BODY)
+    assert events(response)[-1]["execution_restricted"]
+    assert "无法核验" in response.text and "gap.reported" not in response.text
+    with create_session_factory(client.app.state.engine)() as db:
+        assert db.scalar(select(Feedback)) is None
+
+
+def test_restricted_table_metadata_does_not_register_gap(warehouse, monkeypatch):
+    from native_query_helpers import GMV, TABLES, ambiguous, chat_path
+
+    from semantica_agent.modules.mcp import evidence
+
+    client = warehouse[0]
+    path = chat_path(client)
+    ambiguous(warehouse)
+    search = evidence.search
+
+    def restricted(state, actor, ctx, args):
+        result, notice = search(state, actor, ctx, args)
+        result.update(a_zone_chunks=[], b_zone_tables=[], c_zone_hits=[], ambiguity_candidates=[])
+        return result, notice
+
+    monkeypatch.setattr(evidence, "search", restricted)
+    body = dict(BODY, content=f"查询 {TABLES[GMV]} 有哪些字段", dialect="Doris")
+    response = client.post(path + "/messages", json=body)
+    assert "gap.reported" not in response.text and events(response)[-1]["execution_restricted"]
+    with warehouse[2]() as db:
+        assert db.scalar(select(Feedback)) is None
 
 
 @pytest.fixture
@@ -137,6 +184,47 @@ def test_plan_before_resume_and_idempotent_delivery(paused):
     assert pi.requests[0].skills == pi.requests[1].skills
 
 
+def test_freeze_hides_completed_document_choice_on_replay_history_and_share(paused):
+    from test_zone_a_policy import API, change, execute
+
+    client, _, path, url, frames = paused
+    choice = dict(selected_option_key="ticket", expected_revision=0)
+    events(client.post(url + "/resolve", json=choice))
+    events(client.post(url + "/continue", json=dict(expected_revision=1)))
+    message = dict(message_id=frames[0]["message_id"])
+    before = data(client.post(path + "/share-preview", json=message))
+    assert "出票" in before["answer_summary"]
+    share = dict(message, preview_digest=before["preview_digest"], expires_days=7)
+    created = data(client.patch(path, json={"share": share}))
+    link = "/api/v1/chat/shares/" + created["shares"][0]["share_id"]
+    config = {key: BODY[key] for key in ("agent_runner", "model_id")}
+    clone = data(client.post(link + "/clone", json=config))
+    assert "出票" in clone["shared_summary"]["answer_summary"]
+    private = "/api/v1/chat/sessions/" + clone["session_id"]
+    ref = frames[-1]["options"][0]["evidence_ref"]
+    api = API.replace("proj_kb", "kb_gamma")
+    job = data(client.post(api, json=change(data(client.get(api)))))
+    execute(client, job["job_id"])
+
+    replay = path + "/runs/" + frames[0]["run_id"] + "/events"
+    history = data(client.get(path))["runs"][0]
+    tail = events(client.get(replay + "?after=4"))
+    for projection in (history, events(client.get(replay)), tail):
+        assert ref not in str(projection)
+        assert "出票" not in str(projection) and "主飞" not in str(projection)
+    assert not any(event["data"].get("citations") for event in history["events"])
+    assert client.post(path + "/share-preview", json=message).status_code == 422
+    assert client.get(link).status_code == 404
+    assert client.post(link + "/clone", json=config).status_code == 404
+    assert data(client.get(path))["shares"] == []
+    assert data(client.get(private))["shared_summary"] is None
+    assert data(client.patch(private, json={"title": "副本"}))["shared_summary"] is None
+    listing = data(client.get("/api/v1/chat/sessions?project_id=kb_gamma"))["items"]
+    listed = next(s for s in listing if s["session_id"] == clone["session_id"])
+    assert listed["shared_summary"] is None
+    assert data(client.delete(private))["shared_summary"] is None
+
+
 def test_cannot_resume_cancelled_or_wrong_scope(paused):
     client, pi, path, url, frames = paused
     body = dict(selected_option_key="ticket", expected_revision=0)
@@ -240,10 +328,13 @@ def test_published_choices_limit_sql_and_drift_keeps_prior_share_visible(warehou
                 expires_days=7,
             )
         )
+    before_drift = data(client.patch(path, json={"share": previews[0]}))["shares"][0]
+    link = "/api/v1/chat/shares/" + before_drift["share_id"]
     next(row for row in gateway.tables_rows if row["column_name"] == "paid_cny")["column_name"] = (
         "refund_new"
     )
     _next(warehouse)
+    assert data(client.get(link)) == before_drift
     shared = client.patch(path, json={"share": previews[0]})
     assert shared.is_success, shared.text
     assert data(client.get(path))["shares"]

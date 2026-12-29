@@ -1,8 +1,8 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiRequest, RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
-import { listDistillationItems } from '../lib/distillationApi';
+import { ReviewSummary } from './ReviewOverview';
 import { listUsers } from '../lib/iamApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { hasAnyPermission } from '../lib/rbac';
@@ -31,7 +31,7 @@ const validCount = (n: unknown): n is number => typeof n === 'number' && Number.
 export function WorkbenchTasks({ project, session, close }: Props) {
   const [attempt, retry] = useState(0);
   const [state, setState] = useState<RequestViewState | null>(null);
-  const [rows, setRows] = useState<{ label: string; count: number; path: string }[]>([]);
+  const [admissions, setAdmissions] = useState(0);
   const [counts, setCounts] = useState<Counts | null>(null);
   const [cliLoading, setCliLoading] = useState(false);
   const [cliError, setCliError] = useState<RequestViewState | null>(null);
@@ -40,6 +40,8 @@ export function WorkbenchTasks({ project, session, close }: Props) {
   const guard = useRef(new RequestGenerationGuard());
   const projectId = project?.project_id;
   const cli = project?.status === 'active' && hasAnyPermission(session, ['ask:chat'], project.project_id);
+  const summary = useContext(ReviewSummary);
+  const reviewCount = summary?.counts?.actionable_total;
   const review = project?.status === 'active' && canOpen(session, project, 'distillation');
   // Pending users have no project membership. The directory requires a global grant too.
   const admit = canOpen(session, project, 'governance') && hasAnyPermission(session, ['iam:grant_users'], null);
@@ -68,42 +70,43 @@ export function WorkbenchTasks({ project, session, close }: Props) {
   }, [cli, projectId, refresh]);
 
   useLayoutEffect(() => {
+    if (!admit) {
+      setState(null);
+      setAdmissions(0);
+      return;
+    }
     const requests = guard.current;
     const { signal, generation } = requests.next();
     setState({ kind: 'loading', label: '正在读取待办…' });
-    async function load() {
-      const results = await Promise.all([
-        ...(review && projectId ? [listDistillationItems(projectId, { status: 'pending_review', page: 1 }, signal)
-          .then(result => ({ label: '待审提案', result, path: buildWorkbenchPath({ projectId, view: 'distillation', subView: 'all' }) }))] : []),
-        ...(admit ? [listUsers({ status: 'pending', pageSize: 1 }, signal)
-          .then(result => ({ label: '待准入用户', result, path: buildWorkbenchPath({ projectId, view: 'governance' }) + '?tab=rbac' }))] : []),
-      ]);
+    void listUsers({ status: 'pending', pageSize: 1 }, signal).then(result => {
       if (!requests.isCurrent(generation)) return;
-      const items = [];
-      for (const { result, label, path } of results) {
-        const count = result.data?.total;
-        if (!result.ok || !validCount(count)) {
-          setState({ kind: result.kind === 'forbidden' ? 'forbidden' : 'error',
-            message: result.ok ? '无法确认待办数量。' : result.message, requestId: result.requestId,
-            onRetry: () => retry(n => n + 1) });
-          return;
-        }
-        if (count) items.push({ label, path, count });
+      if (!result.ok || !validCount(result.data?.total)) {
+        setState({ kind: result.kind === 'forbidden' ? 'forbidden' : 'error',
+          message: result.ok ? '无法确认待办数量。' : result.message, requestId: result.requestId,
+          onRetry: () => retry(n => n + 1) });
+        return;
       }
-      setRows(items);
+      setAdmissions(result.data.total);
       setState(null);
-    }
-    void load();
+    });
     return () => requests.abort();
-  }, [admit, review, projectId, attempt]);
+  }, [admit, projectId, attempt]);
 
   const visible = kinds.filter(k => cli && (k === 'clarification' || project?.type === 'warehouse'));
   const pending = visible.some(k => counts?.[k]);
   return <>
     <AccessibleModal open title="我的待办" onClose={close}>
-      {state ? <RequestStateView state={state} /> : rows.map(row =>
-        <Link className="workbench-nav justify-between" key={row.path} to={row.path} onClick={close}>
-          {row.label}<StatusBadge tone="amber">{row.count}</StatusBadge>
+      {review && projectId && (summary?.unavailable ? (
+        <RequestStateView state={{ kind: summary.forbidden ? 'forbidden' : 'error', message: '待办统计未知', requestId: summary.requestId, onRetry: summary.refresh }} />
+      ) : reviewCount == null ? <p role="status">正在读取待办统计…</p> : reviewCount > 0 && (
+        <Link className="workbench-nav justify-between" onClick={close}
+          to={buildWorkbenchPath({ projectId, view: 'distillation', subView: 'all' }) + '?view=actionable'}>
+          知识待办<StatusBadge tone="amber">{reviewCount}</StatusBadge>
+        </Link>
+      ))}
+      {state ? <RequestStateView state={state} /> : admissions > 0 && (
+        <Link className="workbench-nav justify-between" to={buildWorkbenchPath({ projectId, view: 'governance' }) + '?tab=rbac'} onClick={close}>
+          待准入用户<StatusBadge tone="amber">{admissions}</StatusBadge>
         </Link>)}
       {cli && cliError && <RequestStateView state={cliError} />}
       {cli && cliLoading && !state && <p role="status" className="px-2 py-3 text-[13px] text-[var(--muted)]">正在读取 CLI 待办…</p>}
@@ -114,7 +117,7 @@ export function WorkbenchTasks({ project, session, close }: Props) {
           {cliLoading ? '同步中' : cliError ? '未知' : counts[kind]}
         </StatusBadge>
       </button>)}
-      {!state && !rows.length && (!cli || (counts && !cliLoading && !cliError && !pending)) &&
+      {(!review || reviewCount === 0) && !state && !admissions && (!cli || (counts && !cliLoading && !cliError && !pending)) &&
         <RequestStateView state={{ kind: 'empty', title: '暂无待办', description: '当前权限范围内没有待处理事项。' }} />}
     </AccessibleModal>
     {action && visible.includes(action) && projectId && <CliActionHost projectId={projectId} action={action}

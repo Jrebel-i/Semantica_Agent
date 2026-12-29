@@ -89,7 +89,7 @@ export function ScenarioForm({ entry, choices, locked, change, onMetric }: {
       placeholder="scenario:air__adp" onValue={ref => update({ref})} />
     <TextField id={`${id}-name`} label="场景名称" value={entry.display_name} onValue={display_name => update({display_name})} />
     <TextareaField id={`${id}-description`} label="场景说明" value={entry.description} onValue={description => update({description})} />
-    <div className="grid min-w-0 gap-4 md:grid-cols-2">
+    <div className="grid min-w-0 gap-4 grid-cols-2">
       <References label="背景专题" choices={choices.filter(c => c.ref.startsWith('knowledge:'))}
         selected={entry.knowledge_refs?.map(k=>k.ref) ?? []}
         change={refs=>update({knowledge_refs:refs.map(ref=>entry.knowledge_refs?.find(k=>k.ref===ref) ?? {ref,purpose:'background'})})} />

@@ -93,7 +93,7 @@ export function CliBusinessPurpose({ card, busy, reload, decide }: Props) {
       <p>SA {card.sa_name} · <code className="break-all">{card.sa_id}</code></p>
       <p>发布 <code className="break-all">{card.release_id}</code></p>
     </div>
-    <dl className="grid gap-1 sm:grid-cols-[8rem_1fr] [&>dt]:text-[var(--muted)] [&>dd]:whitespace-pre-wrap">
+    <dl className="grid gap-1 grid-cols-[8rem_1fr] [&>dt]:text-[var(--muted)] [&>dd]:whitespace-pre-wrap">
       <dt>口径定义</dt><dd>{card.definition || '未提供定义'}</dd>
       <dt>{card.dialect} 公式</dt><dd><code>{card.formula}</code></dd>
       {Object.keys(card.upstream_formulas).length > 0 && <><dt>上游派生公式</dt><dd>

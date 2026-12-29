@@ -7,9 +7,9 @@ import {useEffect,useRef,useState} from 'react';
 import {ModelRecord} from './MigrationModels';
 import {useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
 import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
-import {MigrationRun} from './MigrationRun';
+import {MigrationRun,MigrationReviewLink} from './MigrationRun';
 
-import {Pager,phase} from './MigrationProgress';
+import {Pager,phase,outcomeSummary} from './MigrationProgress';
 
 type Props={access:Access;initial:string;back:()=>void;selectBaseline?:(id:string)=>void};
 export function MigrationTasks({access,initial,back,selectBaseline}:Props){
@@ -55,7 +55,7 @@ function History({access,page,restore,change,open,selectBaseline}:ListProps & Pi
       <Button autoFocus={t.task_id===restore} className={`${row} flex-1 basis-64`} onClick={()=>open(t.task_id)}>
         <span className="flex flex-wrap items-center gap-2">
           <strong>{modes[t.mode] ?? t.mode} · 已归并 {t.merged}/{t.total}</strong>
-          <StatusBadge tone={t.blocked ? 'amber' : 'neutral'}>待核对 {t.blocked}</StatusBadge>
+          {t.outcomes ? <span>{outcomeSummary(t.outcomes)}</span> : <StatusBadge tone={t.blocked ? 'amber' : 'neutral'}>待核对 {t.blocked}</StatusBadge>}
         </span>
         <span className="text-xs text-[var(--muted)]">{new Date(t.created_at).toLocaleString()} · 发布 {t.release_id} · 任务 {t.task_id}</span>
       </Button>
@@ -75,12 +75,15 @@ function Concepts({access,task,page,restore,change,open}:ListProps & {task:strin
     {busy && <Notice>正在读取概念…</Notice>}
     {error && <Notice tone="danger">{error}</Notice>}
     {conflict && <ExpiredRuns task={task} access={access} open={open}/>}
-    {data?.items.map(r=><Button key={r.synthesis_run_id} autoFocus={r.synthesis_run_id===restore}
+    {data?.items.map(r=><div key={r.synthesis_run_id} className="min-w-0 [overflow-wrap:anywhere]">
+      <Button autoFocus={r.synthesis_run_id===restore}
       className={row} onClick={()=>open(r.synthesis_run_id)}>
       <strong>{r.target} · {phase(r)}</strong>
       <span>已归并 {r.coverage.merged}/{r.coverage.denominator} · 未读 {r.coverage.by_status.PENDING ?? 0} · 冲突 {r.coverage.by_status.CONFLICTED ?? 0}</span>
       {r.blocker && <span className="rounded-md bg-[var(--warm)] px-2 py-1 text-[var(--warning)]">{r.blocker}</span>}
-    </Button>)}
+      </Button>
+      {r.review_kind && <MigrationReviewLink run={r}/>}
+    </div>)}
     <Pager page={page} pages={data?.total_pages ?? 0} change={change}/>
   </>;
 }
@@ -89,12 +92,16 @@ function ExpiredRuns({access,task,open}:Pick<ListProps,'access'|'open'> & {task:
   const {send,busy,error}=useMigration(access);
   const [references,setReferences]=useState<Schema['TaskReferences']>();
   const [confirmation,setConfirmation]=useState<{id:string;key:string}>();
+  const [retryUncertain,setRetryUncertain]=useState(false);
   async function recover(ref:Schema['RecoveryReference']){
     if(busy || confirmation?.id!==ref.synthesis_run_id || !ref.available_actions.includes('reanalyze')) return;
     const result=await send<Schema['SynthesisControlResult']>('runs/'+encodeURIComponent(confirmation.id)+'/reanalyze',{
-      expected_version:ref.version,idempotency_key:confirmation.key,
+      expected_version:ref.version,idempotency_key:confirmation.key,retry_uncertain:retryUncertain,
     });
-    if(result?.previous_id===confirmation.id) open(result.synthesis_run_id);
+    if(result?.previous_id===confirmation.id){
+      setRetryUncertain(false);
+      open(result.synthesis_run_id);
+    }
   }
   useEffect(()=>{
     void send<Schema['TaskReferences']>('tasks/'+encodeURIComponent(task)+'/references').then(setReferences);
@@ -106,10 +113,14 @@ function ExpiredRuns({access,task,open}:Pick<ListProps,'access'|'open'> & {task:
       执行 {ref.synthesis_run_id}
       {ref.available_actions?.includes('reanalyze') ? confirmation?.id===ref.synthesis_run_id ? <>
         <p>将使用最新发布创建新执行，可能重新计费。原人工稿会保留。</p>
+        <label className="inline-flex items-center gap-1.5 text-xs">
+          <input type="checkbox" checked={retryUncertain} onChange={e=>setRetryUncertain(e.target.checked)}/>
+          已核对未确认请求（允许重试不确定批次）
+        </label>
         <Button disabled={busy} onClick={()=>void recover(ref)}>确认用最新版重新分析</Button>
-        <Button disabled={busy} onClick={()=>setConfirmation(undefined)}>返回</Button>
+        <Button disabled={busy} onClick={()=>{setConfirmation(undefined);setRetryUncertain(false);}}>返回</Button>
       </> : <Button disabled={busy || !!confirmation}
-        onClick={()=>setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()})}>用最新版重新分析</Button>
+        onClick={()=>{setRetryUncertain(false);setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()});}}>用最新版重新分析</Button>
         : <span>当前无可用恢复操作</span>}
     </div>)}
   </div>;

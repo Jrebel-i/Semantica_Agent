@@ -163,8 +163,8 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
         subtitle={`列表范围 · ${projectId ?? '全部项目'}。新事件将记录到 ${projectId ?? '平台'}。`}
         actions={<Button variant="primary" data-testid="btn-open-create-event" leadingIcon={<Plus size={16} />}
           onClick={() => { setFormError(null); setCreateOpen(true); }}>记录运维事件</Button>} />
-      <div className={`grid gap-4 ${isReadingDetail ? 'lg:grid-cols-[minmax(0,1fr)_minmax(320px,34%)]' : ''}`}>
-        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden lg:block' : ''}`}>
+      <div className={`grid gap-4 ${isReadingDetail ? 'grid-cols-[minmax(0,1fr)_minmax(320px,34%)]' : ''}`}>
+        <div className="min-w-0 space-y-3">
           <form onSubmit={handleSearchSubmit}>
             <Toolbar>
               <TextField id="event-search" label="检索系统事件" type="search" ref={focus.filter}
@@ -208,7 +208,7 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
                 {operationText(item.detail)}
               </p>
 
-              <dl className="mt-5 grid grid-cols-1 gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-2">
+              <dl className="mt-5 grid grid-cols-2 gap-2 border-t border-[var(--line)] pt-3 text-[12px]">
                 <div>
                   <dt className="text-[var(--muted)]">产生时间 (UTC)</dt>
                   <dd className="mt-0.5 font-mono">{item.created_at_utc}</dd>
@@ -227,7 +227,7 @@ function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
         error={formError} submit={handleCreateSubmit} cancel={() => setCreateOpen(false)}
       >
         <fieldset disabled={formSubmitting} className="space-y-3.5">
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-2 gap-3">
             <RecordSelect label="事件分类" value={formCategory}
               onChange={(e) => setFormCategory(e.target.value as EventCategory)}>
               <option value="note">运维记录</option>
