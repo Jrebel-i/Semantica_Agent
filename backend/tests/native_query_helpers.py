@@ -19,7 +19,8 @@ from test_native_scoped_metrics import (
 from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
 from test_project_mcp import call
 
-QUESTION = "按安卓端统计一月 GMV"
+# Android is a required filter on both metrics, not a grouping dimension.
+QUESTION = "统计一月 GMV"
 PERIOD = "day_num BETWEEN '20260101' AND '20260131'"
 FILTER = f" WHERE {PERIOD} AND client_os='android'"
 TABLES = {GMV: "hive.air_dw.eligible_orders", OTHER: "hive.air_dw.other_orders"}

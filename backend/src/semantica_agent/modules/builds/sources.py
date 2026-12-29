@@ -169,6 +169,71 @@ def _documents(session, project_id, view, nodes):
             )
 
 
+def _field_groups(columns, prefix=""):
+    # Split only the overflowing hash bucket. Column order and insertions in
+    # other buckets cannot change either its identity or embedding input.
+    body = "\n".join(
+        f"{name} {col['data_type']} {(col.get('comment') or '')[:320]}"
+        for name, col in sorted(columns.items())
+    )
+    if len(body) <= 1200 or len(columns) == 1:
+        yield prefix or "all", body, sorted(name.casefold() for name in columns)
+        return
+    buckets = defaultdict(dict)
+    for name, col in columns.items():
+        digit = hashlib.sha256(name.encode()).hexdigest()[len(prefix)]
+        buckets[digit][name] = col
+    for digit, bucket in sorted(buckets.items()):
+        yield from _field_groups(bucket, prefix + digit)
+
+
+def _table_cards(view, table, data, visible):
+    name = table.table_fqn
+    short = name.rsplit(".", 1)[-1]
+    source = "table:" + name
+
+    def add(key, text, **metadata):
+        view["chunks"].append(
+            dict(
+                id=f"{source}:{key}",
+                zone="B",
+                source=source,
+                table_ref=name,
+                text=f"{name} {text}",
+                **metadata,
+            )
+        )
+
+    comment = data["table_comment"] or ""
+    keywords = " ".join(short.split("_"))
+    add(
+        "summary",
+        f"表名 {short} 表注释 {comment[:900]} 层级 {data['table_layer']} "
+        f"分区 {', '.join(data['partition_columns'])} 业务关键词 {keywords}",
+    )
+    for key, body, names in _field_groups({c["name"]: c for c in data["columns"]}):
+        add("fields:" + key, "字段\n" + body, column_names=names)
+    if not table.lineage_collected:
+        return
+    upstream, downstream = set(), set()
+    for edge in json.loads(table.b2_lineage_json)["edges"]:
+        if any(edge[side + "_resolution_status"] != "resolved" for side in ("source", "target")):
+            continue
+        start, end = edge["source_table_fqn"], edge["target_table_fqn"]
+        if start == name and end in visible:
+            downstream.add(end)
+        if end == name and start in visible:
+            upstream.add(start)
+    if upstream or downstream:
+        add(
+            "lineage",
+            "血缘 上游 "
+            + ", ".join(sorted(upstream))[:600]
+            + " 下游 "
+            + ", ".join(sorted(downstream))[:600],
+        )
+
+
 def _warehouse(session, settings, project_id, view, nodes):
     batch = latest_success(session, project_id)
     config = session.get(DtbPullConfig, project_id)
@@ -192,6 +257,17 @@ def _warehouse(session, settings, project_id, view, nodes):
         )
         .order_by(ZoneBTableSnapshot.table_fqn)
     )
+    visible = {
+        name
+        for name in session.scalars(
+            select(ZoneBTableSnapshot.table_fqn).where(
+                ZoneBTableSnapshot.project_id == project_id,
+                ZoneBTableSnapshot.batch_id == batch.batch_id,
+                ZoneBTableSnapshot.query_policy.in_(["queryable", "lineage_only"]),
+            )
+        )
+        if any(name.startswith(prefix + ".") for prefix in scope)
+    }
     for table in tables:
         b1 = load_strict_yaml(table.b1_ossie_yaml)
         # The ledger checks derived columns. They must describe the delivered B1 exactly.
@@ -217,7 +293,7 @@ def _warehouse(session, settings, project_id, view, nodes):
             schema_core_hash=table.schema_core_hash,
             b1_sha256=table.b1_sha256,
         )
-        _chunks(view, key, "B", table.b1_ossie_yaml, table_ref=table.table_fqn)
+        _table_cards(view, table, b1, visible)
 
 
 def _tree(session, settings, project, view, files):
@@ -523,6 +599,59 @@ def _reviewed_links(session, project_id, view, assets, files, allow_stale):
     return links
 
 
+def _coverage_index(assets, evidence, nodes):
+    """Track declarations independently of the executable graph, including lost tables."""
+    index = defaultdict(
+        lambda: dict(
+            dataset_refs=set(),
+            model_refs=set(),
+            mapped_columns=set(),
+            metric_refs=set(),
+            binding_refs=set(),
+        )
+    )
+    for node in nodes.values():
+        if node["zone"] == "B":
+            index[node["payload"]["table_fqn"]]
+    dependents = defaultdict(set)
+    pending = []
+    for ref, asset in assets.items():
+        if asset.kind not in {"dataset", "field", "metric", "binding"}:
+            continue
+        item = evidence.get(ref, {})
+        table = item.get("table_ref") or asset.table_ref
+        if table:
+            pending.append((ref, table))
+        if asset.dataset and asset.kind != "dataset":
+            dependents["dataset:" + asset.dataset].add(ref)
+        if asset.kind == "metric":
+            for key in ("expression_dependencies", "depends_on_metrics"):
+                for source in asset.payload.get(key, ()):
+                    dependents[source].add(ref)
+    seen = set()
+    while pending:
+        ref, table = pending.pop()
+        if (ref, table) in seen:
+            continue
+        seen.add((ref, table))
+        row = index[table]
+        asset = assets[ref]
+        if asset.kind == "field":
+            row["mapped_columns"].add(asset.column)
+        else:
+            row[asset.kind + "_refs"].add(ref)
+        if model := asset.payload.get("model"):
+            row["model_refs"].add(model)
+        pending.extend((child, table) for child in dependents[ref])
+    return {
+        table: dict(
+            {key: sorted(values) for key, values in row.items()},
+            declared_coverage=bool(row["dataset_refs"]),
+        )
+        for table, row in sorted(index.items())
+    }
+
+
 def _semantics(
     session, settings, project, view, files, nodes, allow_stale, actor_user_id, grain_permission
 ):
@@ -653,6 +782,7 @@ def _semantics(
                 ).removesuffix("\r")
                 _chunks(view, ref, "C", body, source_path=asset.file_path, **section)
             continue
+    view["coverage_index"] = _coverage_index(assets, view["evidence"], nodes)
     from .diff import _walk
     from .impacts import dependencies
     from .public_assets import definition

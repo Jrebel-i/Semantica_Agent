@@ -19,6 +19,16 @@ CHANNEL_LIMIT = 25
 _IDENTIFIER = re.compile(r"(?<![a-z0-9_.+-])[+-]?[a-z0-9_]+(?:[.+-][a-z0-9_]+)*")
 
 
+METADATA_INTENT = re.compile(
+    r"字段|表结构|血缘|上游|下游|哪(?:个|张|些)(?:物理|数据|业务|明细|分区)?表|什么表|找表|查表"
+    r"|表名|注释|列名|元数据|分区(?:列|键|信息|方式)|数据来源|来自哪|有哪些列|表清单|表列表|表描述"
+)
+
+
+def identifiers(query):
+    return set(_IDENTIFIER.findall(query.casefold()))
+
+
 def contains_term(query, term):
     """Chinese may adjoin identifiers, but GMV2, net_GMV, -1, +1 and ORD-1 are indivisible."""
     if not term or term not in query:
@@ -64,17 +74,23 @@ WITH visible AS NOT MATERIALIZED (
                 ELSE c.source_ref END AS ref,
            i.source->>'zone' AS zone,
            c.name,c.aliases,c.lexical,c.source_ref,i.source->>'table_ref' AS table_ref,
-           i.embedding_hash,i.project_id
+           i.source->'column_names' AS column_names, i.embedding_hash,i.project_id
       FROM semantica_search.knowledge_release_items i
       JOIN semantica_search.knowledge_search_cards c USING(project_id,card_hash)
      WHERE i.project_id=:pid AND i.release_id=:rid AND i.partition='chunk'
        AND i.source->>'zone'=ANY(:zones)
        AND NOT (c.source_ref=ANY(:blocked))
 ), scores AS (
-    SELECT ref, zone, 'exact' AS channel, 1.0 AS value
+    SELECT ref, zone, 'exact' AS channel,
+           CASE WHEN lower(table_ref)=ANY(:exact_terms) THEN 4.0
+                WHEN lower(split_part(table_ref,'.',3))=ANY(:exact_terms) THEN 3.0
+                WHEN jsonb_exists_any(column_names, CAST(:exact_terms AS text[])) THEN 2.0
+                ELSE 1.0 END AS value
       FROM visible WHERE :exact AND
         (lower(ref)=ANY(:exact_terms) OR lower(name)=ANY(:exact_terms)
          OR lower(source_ref)=ANY(:exact_terms) OR lower(table_ref)=ANY(:exact_terms)
+         OR lower(split_part(table_ref,'.',3))=ANY(:exact_terms)
+         OR jsonb_exists_any(column_names, CAST(:exact_terms AS text[]))
          OR EXISTS (SELECT FROM unnest(aliases) a WHERE lower(a)=ANY(:exact_terms)))
     UNION ALL
     SELECT ref, zone, 'lexical', ts_rank_cd(lexical,query)

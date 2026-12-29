@@ -385,7 +385,12 @@ class PodSandbox:
                     ]
                     payload["skills"] = [{**s, "files": list(s["files"])} for s in request.skills]
                 records = self._execute(name, payload)
-                for event in _frames(events(records), request, bool(evidence.get("b_zone_tables"))):
+                allow_sql = (
+                    evidence.get("can_generate_sql") is True
+                    and isinstance(evidence.get("sql_context"), dict)
+                    and bool(evidence["sql_context"])
+                )
+                for event in _frames(events(records), request, allow_sql):
                     if stopped.is_set():
                         raise RuntimeError
                     yield event

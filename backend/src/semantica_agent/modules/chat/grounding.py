@@ -1,20 +1,24 @@
 """Project only the selected, release-local execution evidence into the runner."""
 
 import json
+import re
 from collections import defaultdict
 
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
 from semantica_agent.modules.builds.dimensions import binding_literal
+from semantica_agent.modules.mcp import metadata
 from semantica_agent.modules.mcp.evidence import effective_grain, metric_bindings
 from semantica_agent.modules.query.grain import _proof
 from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.query.targets import physical_scope
-from semantica_agent.modules.retrieval.postgres import contains_term
+from semantica_agent.modules.retrieval.postgres import contains_term, identifiers
+from semantica_agent.modules.warehouse import published_lineage
 
 MAX_CHARS = 24576
 MAX_ITEMS = 256
+MAX_METADATA_TABLES = 5
 
 
 def _pick(data, keys):
@@ -292,6 +296,149 @@ def _business(view, selected, question, dialect):
         join_proofs=joins,
         dimension_values=values,
     )
+
+
+def semantic_context(hits):
+    return [
+        _pick(hit, "entity_ref entity_kind display_name description detail required_filters")
+        for hit in hits
+    ]
+
+
+def queryable_tables(view, hits):
+    requested = {hit["table_fqn"] for hit in hits}
+    return {
+        n["payload"]["table_fqn"]: n["payload"]
+        for n in view["graph"]
+        if n["zone"] == "B"
+        and n["kind"] == "table"
+        and n["id"] not in view["quarantine"]
+        and n["payload"]["table_fqn"] in requested
+        and n["id"] == "table:" + n["payload"]["table_fqn"]
+        and n["payload"]["query_policy"] == "queryable"
+    }
+
+
+_LINEAGE_TARGET = (
+    r"(?:任何|相关)?(?:(?:数据|字段|表级|列级|表|列)?的?)?"
+    r"(?:(?:上下游|上游|下游)(?:的?血缘)?|血缘|流向|溯源|数据来源|来源表)(?:关系|信息|链路)?"
+)
+_NEGATED_LINEAGE_PREFIX = re.compile(
+    r"(?:不(?:用|必|需要?|要|含|包括)?|无需|无须|别|禁止|免)\s*"
+    r"(?:再|去)?(?:查(?:看|询)?|看|展示|显示|包含|展开|追踪|追溯|分析|提供)?\s*"
+    + _LINEAGE_TARGET
+    + rf"(?:\s*(?:和|与|及|、|或)\s*{_LINEAGE_TARGET})*"
+)
+_NEGATED_LINEAGE_TOPIC = re.compile(
+    _LINEAGE_TARGET
+    + r"\s*(?:不(?:用|必|需要?|要)?|无需|无须|别|免)\s*"
+    r"(?:再|去)?(?:查(?:看|询)?|看|展示|显示|展开|追踪|追溯|分析|提供)?"
+)
+
+
+def _lineage_direction(question):
+    negated = []
+
+    def _drop(match):
+        negated.append(match.group(0))
+        return " "
+
+    cleaned = _NEGATED_LINEAGE_PREFIX.sub(_drop, question)
+    cleaned = _NEGATED_LINEAGE_TOPIC.sub(_drop, cleaned)
+    negated_text = " ".join(negated)
+    negated_up = any(word in negated_text for word in ("上下游", "上游", "数据来源", "溯源"))
+    negated_down = any(word in negated_text for word in ("上下游", "下游", "流向"))
+    upstream = (
+        not negated_up
+        and any(word in cleaned for word in ("上游", "上下游", "数据来源", "来自哪", "溯源"))
+    )
+    downstream = not negated_down and any(word in cleaned for word in ("下游", "流向"))
+    if upstream and downstream:
+        return "both"
+    if upstream:
+        return "upstream"
+    if downstream:
+        return "downstream"
+    if "血缘" in cleaned:
+        if negated_up and negated_down:
+            return None
+        if negated_down:
+            return "upstream"
+        if negated_up:
+            return "downstream"
+        return "both"
+    return None
+
+
+def metadata_context(session, view, hits, question, *, source_columns=None):
+    """Only project B1 and resolved B2 endpoints from this authorized release."""
+    tables = queryable_tables(view, hits)
+    names = [hit["table_fqn"] for hit in hits[:MAX_METADATA_TABLES]]
+    described, _ = metadata._describe(view, tables, names)
+    terms = identifiers(question)
+    direction = _lineage_direction(question)
+    budget = (MAX_CHARS - 512) // max(1, len(names))
+    rows = []
+    for table in described["tables"]:
+        name = table["table_fqn"]
+        row = dict(
+            table_fqn=name,
+            comment=(table["comment"] or "")[:512],
+            partition_columns=table["partition_columns"],
+            columns=[],
+            lineage=None,
+            declared_coverage=view.get("coverage_index", {}).get(name, {}).get("declared_coverage"),
+            truncated=False,
+        )
+        columns = sorted(table["columns"], key=lambda c: c["name"].casefold() not in terms)
+        if source_columns is not None:
+            allowed = source_columns.get(name, set())
+            columns = [c for c in columns if c["name"] in allowed]
+            row["partition_columns"] = [c for c in row["partition_columns"] if c["name"] in allowed]
+        column = columns[0]["name"] if columns and columns[0]["name"].casefold() in terms else None
+        lineage = None
+        if direction:
+            try:
+                lineage = published_lineage.trace(
+                    session,
+                    view,
+                    dict(
+                        table_fqn=name,
+                        column_name=column,
+                        direction=direction,
+                        depth=1,
+                        include_etl_sql=False,
+                    ),
+                )
+            except (ValueError, KeyError, TypeError):
+                row["lineage_status"] = "当前发布无可核验血缘"
+        if lineage is not None:
+            row["lineage"] = []
+            row["truncated"] = lineage["truncated"]
+            edge_budget = budget // 3
+            for edge in lineage["edges"]:
+                projected = _pick(
+                    edge, "source_table_fqn target_table_fqn source_column target_column"
+                )
+                edge_budget -= len(json.dumps(projected, ensure_ascii=False)) + 2
+                if edge_budget < 0:
+                    row["truncated"] = True
+                    break
+                row["lineage"].append(projected)
+        remaining = budget - len(json.dumps(row, ensure_ascii=False))
+        if remaining < 0:
+            row = dict(table_fqn=name, truncated=True)
+        else:
+            for col in columns:
+                item = _pick(col, "name data_type comment")
+                item["comment"] = (item["comment"] or "")[:512]
+                remaining -= len(json.dumps(item, ensure_ascii=False)) + 2
+                if remaining < 0:
+                    row["truncated"] = True
+                    break
+                row["columns"].append(item)
+        rows.append(row)
+    return dict(batch_id=view["b_version"], tables=rows)
 
 
 def sql_context(view, selected_refs, question, dialect=None):

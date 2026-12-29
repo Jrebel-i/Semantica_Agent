@@ -308,12 +308,16 @@ def scope_answer(result, decision, card):
         result["ambiguity_candidates"] = []
         decision.selected_refs = list(item["selected_refs"])
         decision.can_generate_sql = item["can_generate_sql"]
-        if (
-            item["evidence_ref"].startswith("metric:")
-            and item["evidence_ref"] not in decision.selected_refs
-            and decision.can_generate_sql
-        ):
-            raise conflict()
+        decision.answer_mode = "semantic_query" if decision.can_generate_sql else "explanation_only"
+        ref = item["evidence_ref"]
+        if ref.startswith("metric:"):
+            if decision.can_generate_sql and ref not in decision.selected_refs:
+                raise conflict()
+            if not decision.can_generate_sql:
+                # Read-only cards carry no SQL refs. Keep the verified definition for grounding.
+                decision.selected_refs = [ref]
+                decision.execution_notice = item.get("execution_notice")
+                decision.mapping_unavailable = item.get("mapping_unavailable", False)
     if decision.selected_refs is not None:
         result["c_zone_hits"] = [
             h
@@ -328,5 +332,9 @@ def scope_answer(result, decision, card):
         result["c_zone_hits"] = [
             h for h in result["c_zone_hits"] if h["entity_ref"] in decision.selected_refs
         ]
-    if not decision.can_generate_sql:
+    if (
+        not decision.can_generate_sql
+        and decision.answer_mode != "metadata_discovery"
+        and not decision.metadata_columns
+    ):
         result["b_zone_tables"] = []
