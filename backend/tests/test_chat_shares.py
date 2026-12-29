@@ -255,6 +255,9 @@ def test_reject_unsafe_or_unfinished_snapshot(chat):
     with Session(client.app.state.engine) as db, db.begin():
         db.scalar(select(ChatRun)).status = "cancelled"
     assert client.patch(path, json={"share": share}).status_code == 404
+    # Restore consistency with the completed terminal event before loading history.
+    with Session(client.app.state.engine) as db, db.begin():
+        db.scalar(select(ChatRun)).status = "completed"
     assert not data(client.get(path))["shares"]
 
 
@@ -566,7 +569,9 @@ def test_redacted_dependency_invalidates_preview_without_hiding_parent(chat, mon
     dependency, other = "metric:dependency", "metric:other"
     for blocked in ({other}, {dependency, other}, {dependency}, set()):
         causes = dict.fromkeys(blocked, ["已撤回"])
-        monkeypatch.setattr(views, "_runtime_blocks", lambda *a, entries=causes, **kw: entries)
+        monkeypatch.setattr(
+            views, "live_source_restrictions", lambda *a, entries=causes, **kw: (set(), entries)
+        )
         run = data(client.get(path))["runs"][0]
         hit = run["events"][2]["data"]
         replay = path + "/runs/" + run["run_id"] + "/events?after=2"

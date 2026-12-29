@@ -65,7 +65,7 @@ def test_one_ranked_hit_cannot_choose_between_exclusive_carriers(published):
     assert result["ambiguity_candidates"][0]["term"] == "承运人"
 
 
-def test_quarantined_net_count_cannot_fall_back_to_raw_or_ask_for_carrier(published, warehouse):
+def test_drift_cannot_resolve_formula_variants_or_choose_carrier(published, warehouse):
     from warehouse_build_helpers import _next
 
     gateway = warehouse[1]
@@ -73,17 +73,15 @@ def test_quarantined_net_count_cannot_fall_back_to_raw_or_ask_for_carrier(publis
         "column_name"
     ] = "refund_new"
     _next(warehouse)
-    decision, result, refs = ask(published, "按承运人统计上月净出票量", top_k=8)
-    notice = decision.execution_notice
-    assert not decision.reason and notice and "净出票量" in notice and "隔离" in notice
+    decision, _, _ = ask(published, "按承运人统计上月净出票量", top_k=8)
     assert not decision.options and not decision.can_generate_sql
-    assert "metric:air__net_ticket_cnt" in refs
-    assert "原始出票张数" not in notice and "refund_new" not in notice
+    assert "版本" in decision.reason and not decision.execution_notice
+    refund, _, refs = ask(published, "按承运人统计上月当期退票张数", top_k=8)
+    assert {option["key"] for option in refund.options} == {"main_carrier", "plating_carrier"}
     assert all(
-        not h.get("dialect_expressions")
-        for h in result["c_zone_hits"]
-        if h["entity_ref"] == "metric:air__net_ticket_cnt"
+        "metric:air__refund_ticket_cnt" in option["selected_refs"] for option in refund.options
     )
+    assert "metric:air__refund_ticket_cnt" in refs
 
 
 def test_explicit_scope_uses_its_dataset_or_stops_before_sql(published):

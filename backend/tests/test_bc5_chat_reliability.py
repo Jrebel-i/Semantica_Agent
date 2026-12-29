@@ -664,6 +664,11 @@ def test_mixed_metric_and_concept_ambiguity_candidates_resolve_independently(sna
         row["sql_eligible"] = False
     for row in (nodes[ambig_metrics[1]], current.manifest["evidence"][ambig_metrics[1]]):
         row["sql_eligible"] = False
+    # Legacy proof flags alone do not erase a committed mapping.
+    projected, _ = run_mixed(bad_concept)
+    assert {o["key"] for o in projected.options if o["can_generate_sql"]} == set(ambig_metrics)
+    for ref in ambig_metrics:
+        del current.manifest["evidence"][ref]
     all_bad, empty_tables = run_mixed(bad_concept)
     assert not all_bad.can_generate_sql and all_bad.reason
     assert empty_tables == []

@@ -117,20 +117,76 @@ def _visible_metadata(context, blocked):
     return dict(context, tables=tables)
 
 
+_REDACTED_PROPOSAL = "原选择口径已撤回或受限，不展示详情。"
+
+
 def visible_events(db, run, events, cache=None, *, settings, for_share=False):
     if not events:
         return events
 
     from ..builds.policy import baseline
-    from ..builds.views import _runtime_blocks, check_scope
-    from ..builds.visibility import effective_recall, withdrawals
-    from ..projects.models import Project
+    from ..builds.release_projection import project_release
+    from ..builds.views import check_scope, live_source_restrictions
+    from ..builds.visibility import effective_recall
 
     if cache is None:
         cache = {}
     from pydantic import ValidationError
 
     from ..query.summary import public_summary
+
+    _REDACTED_NOTICE = "当前发布存在物理映射或授权范围限制，仅提供解释，禁止生成 SQL。"
+    card_options = {
+        opt["key"]: opt
+        for opt in ((getattr(run, "clarification", None) or {}).get("options") or ())
+        if isinstance(opt, dict) and "key" in opt
+    }
+
+    def _option_restricted(key, evidence_ref, blocked, withdrawn_paths):
+        if key in blocked or evidence_ref in blocked:
+            return True
+        if isinstance(evidence_ref, str) and evidence_ref.partition("#")[0] in withdrawn_paths:
+            return True
+        stored = card_options.get(key) or {}
+        stored_ev = stored.get("evidence_ref")
+        if stored_ev in blocked or (
+            isinstance(stored_ev, str) and stored_ev.partition("#")[0] in withdrawn_paths
+        ):
+            return True
+        return any(ref in blocked for ref in (stored.get("selected_refs") or ()))
+
+    def _load_allowed():
+        key = (run.project_id, run.release_id)
+        if key not in cache:
+            try:
+                view = project_release(baseline(db, *key))
+                if view["b_version"]:
+                    check_scope(db, settings, run.project_id, view)
+                online = effective_recall(db, view, run.release_id)
+                docs, blocked = live_source_restrictions(
+                    db,
+                    run.project_id,
+                    view,
+                    online_recall=online,
+                    actor_user_id=getattr(run, "user_id", None),
+                    permission="ask:chat",
+                )
+                warehouse_docs = docs if view["policy"]["project_type"] == "warehouse" else {}
+                withdrawn_paths = {
+                    view["documents"][doc_id]["file_path"]
+                    for doc_id in warehouse_docs
+                    if doc_id in view.get("documents", {})
+                }
+                cache[key] = (
+                    set(blocked) | set(view["quarantine"]),
+                    warehouse_docs,
+                    view["quarantine"],
+                    set(blocked),
+                    withdrawn_paths,
+                )
+            except (AppError, KeyError, ValueError):
+                cache[key] = None
+        return cache[key]
 
     for event in events:
         if event.event == "sql.validated":
@@ -144,40 +200,65 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             else:
                 event.data["ready_to_execute"] = False
         citations = event.data.get("citations")
-        if (
-            not citations
-            and "metadata_context" not in event.data
-            and "execution_notice" not in event.data
-        ):
+        needs_check = bool(
+            citations
+            or "metadata_context" in event.data
+            or "execution_notice" in event.data
+            or "_notice" in event.data
+            or event.event in {"hitl.clarification", "plan.proposed"}
+        )
+        if not needs_check:
             continue
-        key = (run.project_id, run.release_id)
-        if key not in cache:
-            try:
-                view = baseline(db, *key)
-                project = db.get(Project, run.project_id)
-                if view["b_version"]:
-                    check_scope(db, settings, run.project_id, view)
-                online = effective_recall(db, view, run.release_id)
-                blocked = _runtime_blocks(
-                    db,
-                    settings,
-                    project,
-                    view,
-                    online_recall=online,
-                    actor_user_id=getattr(run, "user_id", None),
-                    permission="ask:chat",
+        allowed = _load_allowed()
+        if event.event == "hitl.clarification" and isinstance(event.data.get("options"), list):
+            event.data = dict(event.data)
+            redacted_options = []
+            for opt in event.data["options"]:
+                if not isinstance(opt, dict):
+                    redacted_options.append(opt)
+                    continue
+                if not allowed or _option_restricted(
+                    opt.get("key"), opt.get("evidence_ref"), allowed[0], allowed[4]
+                ):
+                    row = {
+                        k: v
+                        for k, v in opt.items()
+                        if k not in {"title", "description", "evidence_ref", "badge"}
+                    }
+                    row.update(
+                        title="原候选口径已撤回或受限",
+                        description="该候选依据当前不可见。",
+                        evidence_ref="",
+                    )
+                    redacted_options.append(row)
+                else:
+                    redacted_options.append(opt)
+            event.data["options"] = redacted_options
+        if event.event == "plan.proposed":
+            opt_key = event.data.get("selected_option_key")
+            if not allowed or _option_restricted(opt_key, None, allowed[0], allowed[4]):
+                event.data = dict(
+                    event.data,
+                    summary=_REDACTED_PROPOSAL,
+                    can_generate_sql=False,
                 )
-                cache[key] = (
-                    set(blocked) | set(view["quarantine"]),
-                    withdrawals(db, run.project_id, view["documents"])
-                    if view["policy"]["project_type"] == "warehouse"
-                    else {},
-                    view["quarantine"],
-                    set(blocked),
-                )
-            except (AppError, KeyError, ValueError):
-                cache[key] = None
-        allowed = cache[key]
+        if "_notice" in event.data:
+            event.data = dict(event.data)
+            event.data.pop("_notice", None)
+            notice_tables = event.data.pop("_notice_tables", None) or ()
+            delta = event.data.get("delta") or ""
+            blocked_tables = (
+                {ref.removeprefix("table:") for ref in allowed[0] if ref.startswith("table:")}
+                if allowed
+                else set()
+            )
+            if (
+                not allowed
+                or (for_share and allowed[3])
+                or any(t in blocked_tables for t in notice_tables)
+                or any(fqn and fqn in delta for fqn in blocked_tables)
+            ):
+                event.data["delta"] = _REDACTED_NOTICE + "\n"
         if "metadata_context" in event.data:
             event.data = dict(event.data)
             context = event.data.pop("metadata_context")
@@ -195,9 +276,7 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                 if (for_share and allowed[3]) or any(
                     fqn and fqn in notice_text for fqn in blocked_tables
                 ):
-                    event.data["execution_notice"] = (
-                        "当前发布存在物理映射或授权范围限制，仅提供解释，禁止生成 SQL。"
-                    )
+                    event.data["execution_notice"] = _REDACTED_NOTICE
         if not citations:
             continue
         visible = []
@@ -207,7 +286,7 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             blocked = allowed[0]
             if citation.get("zone") == "B" and f"table:{citation['ref']}" in blocked:
                 continue
-            if for_share and citation.get("ref") in allowed[3]:
+            if citation.get("ref") in allowed[3]:
                 continue
             if citation.get("ref") in blocked and not (
                 "source_path" in citation and citation["source_path"] is None
@@ -261,13 +340,17 @@ def item(db, run, events=None, *, settings):
     if events is None:
         events = frames(db, run, 0, settings=settings)
     completed = events[-1].data if events and events[-1].event == "run.completed" else {}
+    resolved = run.resolved_clarification
+    proposals = [e for e in events if e.event == "plan.proposed"]
+    if resolved and proposals and proposals[-1].data.get("summary") == _REDACTED_PROPOSAL:
+        resolved = "原选择口径已撤回或受限"
     return RunItem(
         answer_mode=completed.get("answer_mode"),
         metadata_context=completed.get("metadata_context"),
         mapping_unavailable=completed.get("mapping_unavailable"),
         execution_notice=completed.get("execution_notice"),
         execution_restricted=completed.get("execution_restricted"),
-        resolved_clarification=run.resolved_clarification,
+        resolved_clarification=resolved,
         is_evaluation=run.is_evaluation,
         client_request_id=run.client_request_id,
         run_id=run.run_id,
@@ -319,6 +402,7 @@ def history_bounded(
             ChatRun.content,
             ChatRun.client_request_id,
             ChatRun.status,
+            ChatRun.clarification,
             ChatRun.resolved_clarification,
             ChatRun.is_evaluation,
             Ticket.ticket_id,

@@ -207,7 +207,8 @@ def run(payload: dict):
     context, images = _context(payload)
     rule = (
         "只按 sql_context 中本轮选定的指标、公式、字段映射、粒度和过滤条件编写 SQL。"
-        "关联须使用 join_proofs 指定的方向、全部键对和分区对齐条件。物理核查仅限指定列。"
+        "JOIN 须沿模型声明的唯一路径，遵循指定方向、全部等值键对和分区对齐条件。"
+        "物理核查仅限指定列。"
         "缺少必要条件时请澄清。需要 SQL 时只在末尾使用 <sql>候选语句</sql>，交由网关校验。"
         if payload["evidence"].get("sql_context") and payload["evidence"].get("can_generate_sql")
         else "本轮仅解释知识，不输出 SQL。"
