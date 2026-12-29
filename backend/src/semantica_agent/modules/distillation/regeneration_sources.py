@@ -148,12 +148,21 @@ def verified_inputs(
 
 
 def matches_review_base(db, revision, frozen):
-    return revision.base_c_commit == frozen["base_c_commit"] and matches_snapshot(
+    if (
+        revision.project_id != frozen["project_id"]
+        or revision.base_c_commit != frozen["base_c_commit"]
+    ):
+        return False
+    if frozen["b_snapshot_ref"] is None:
+        return revision.b_snapshot_ref is None
+    # A draft can predate the latest delivery. Verify its own receipt against the release.
+    return matches_snapshot(
         db,
         revision.project_id,
         frozen["b_snapshot_ref"],
         revision.b_snapshot_ref,
-        release_id=frozen.get("release_id"),
+        release_id=frozen["release_id"],
+        require_latest=False,
     )
 
 
@@ -267,8 +276,7 @@ def source(db, project, proposal, rev):
             current["b_snapshot_ref"],
             release_id=frozen.get("release_id"),
         )
-        # The validated pair covers both a pre-delivery and a post-delivery draft.
-        or rev.b_snapshot_ref not in (frozen["b_snapshot_ref"], current["b_snapshot_ref"])
+        or not matches_review_base(db, rev, frozen)
     ):
         raise stale()
     verify_documents(db, pid, rev)
