@@ -60,6 +60,59 @@ def set_archive_policy(client, *, unfreeze=False):
     return policy
 
 
+def test_topic_links_follow_first_visible_paragraph_with_repeated_heading(warehouse, sources):
+    from test_join_proofs import release
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.mcp import evidence
+    from semantica_agent.modules.retrieval.catalog import catalog
+
+    client = warehouse[0]
+    prepare(warehouse)
+    span = sources("结算流程")
+    paragraphs = ["核对订单。", "核对到账。", "核对退款。"]
+    raw = "# 结算\n\n" + "\n\n".join(paragraphs)
+    commit(
+        client,
+        propose(
+            client,
+            [*files(shared()), topic(raw)],
+            *(bind([span], p, f"p{i}") for i, p in enumerate(paragraphs, 1)),
+        ),
+    )
+    current = release(warehouse)()
+    view = current.manifest
+    ctx = SimpleNamespace(evidence={})
+    metric = next(n for n in view["graph"] if n["id"] == GMV)
+    evidence.register(ctx.evidence, current, metric, evidence.location(metric))
+
+    def follow(path, **kwargs):
+        return evidence.read_c(current, ctx, ctx.evidence, dict(path=path, **kwargs))
+
+    node = next(n for n in view["graph"] if n["id"] == REF)
+    sections = list(reversed(node["payload"]["sections"]))
+    view["topics"][REF]["sections"] = node["payload"]["sections"] = sections
+    for i in range(1, 4):
+        units = catalog(view, ["C"])
+        links = [link for link in units[GMV].links if link.startswith(REF)]
+        assert links == [f"{REF}#p{i}"]
+        (link,) = follow(METRICS, anchor=GMV).references
+        assert link["anchor"] == f"p{i}" and link["section_count"] == 4 - i
+        assert follow(DOC, anchor=link["anchor"]).text == paragraphs[i - 1]
+        view["quarantine"][links[0]] = ["项目来源已撤回"]
+        with pytest.raises(AppError, match="出处不可用"):
+            follow(DOC, anchor=link["anchor"])
+        with pytest.raises(AppError, match="出处不可用"):
+            follow(DOC)
+    reading = follow(METRICS, anchor=GMV)
+    assert not reading.references
+    assert REF not in reading.text
+    units = catalog(view, ["C"])
+    assert not any(ref.startswith(REF) for ref in units)
+    assert not any(link.startswith(REF) for link in units[GMV].links)
+    assert REF not in units[GMV].text
+
+
 def test_compact_topic_grant_for_three_hundred_paragraphs(warehouse, sources):
     client = warehouse[0]
     prepare(warehouse)

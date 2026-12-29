@@ -97,14 +97,14 @@ def remember(state, ctx, result, kind, query):
     from .feedback_context import project_evidence
 
     decision = assess(state, ctx, result, kind, query)
-    drift = ""
-    if kind == "warehouse" and hasattr(ctx, "_choice_search"):
-        drift = evidence.project_metrics(
-            state, ctx._choice_search[0], result["c_zone_hits"], decision.selected_refs
-        )
-    if (ctx.decision or {}).get("gap_id"):
-        return "本次已登记缺口，不能继续编写 SQL。" + drift
     previous = ctx.decision or {}
+    if previous.get("gap_id"):
+        drift = ""
+        if kind == "warehouse" and hasattr(ctx, "_choice_search"):
+            drift = evidence.project_metrics(
+                state, ctx._choice_search[0], result["c_zone_hits"], decision.selected_refs
+            )
+        return "本次已登记缺口，不能继续编写 SQL。" + drift
     # Issued document access is session-wide. A new card can use only this search's anchors.
     anchors = sorted(
         (
@@ -134,10 +134,42 @@ def remember(state, ctx, result, kind, query):
         reason=decision.reason or decision.execution_notice,
     )
     # A -> B -> A must require a new confirmation even when A's evidence is identical.
-    if current != {k: v for k, v in previous.items() if k != "turn_id"}:
+    # A live finding can change between searches without replacing the owner's choice.
+    transient = {"turn_id", "resolved_key", "physical_drift"}
+    if current != {k: v for k, v in previous.items() if k not in transient}:
         ctx.active_clarification = None
-        ctx.decision = dict(current, turn_id=uuid4().hex)
-    if decision.options:
+        current["turn_id"] = uuid4().hex
+    else:
+        current["turn_id"] = previous["turn_id"]
+    selected = decision.selected_refs
+    resolved = None
+    resolved_key = previous.get("resolved_key")
+    if ctx.active_clarification and not resolved_key:
+        with create_session_factory(state.engine)() as db:
+            resolved_key = db.scalar(
+                select(CliClarification.selected_option_key).where(
+                    CliClarification.clarification_id == ctx.active_clarification,
+                    CliClarification.session_hash == ctx.session_hash,
+                )
+            )
+    if ctx.active_clarification and resolved_key:
+        resolved = next((o for o in decision.options if o["key"] == resolved_key), None)
+        if resolved:
+            current["resolved_key"] = resolved["key"]
+            selected = resolved["selected_refs"]
+    drift = ""
+    if kind == "warehouse" and hasattr(ctx, "_choice_search"):
+        hits = result["c_zone_hits"]
+        if resolved:
+            hits = [hit for hit in hits if hit["entity_ref"] in selected]
+        review = evidence.inspect_live_dependencies(
+            state, ctx._choice_search[0], selected, hits=hits
+        )
+        if review:
+            current["physical_drift"] = review
+            drift = review["notice"]
+    ctx.decision = current
+    if decision.options and not resolved:
         ids = [{"key": o["key"], "evidence_ref": o["evidence_ref"]} for o in decision.options]
         return (
             drift
@@ -176,7 +208,7 @@ def _verify_sources(state, ctx, options):
         ):
             raise invalid()
     if not refs:
-        return
+        return release
     nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
     if (
         not refs <= nodes.keys()
@@ -190,9 +222,34 @@ def _verify_sources(state, ctx, options):
             for ref in item["selected_refs"]
         ):
             raise invalid()
+    return release
+
+
+def _card(card, drift):
+    result = CliCard.model_validate(card)
+    if drift:
+        for option in result.options:
+            if option.key == result.selected_option_key:
+                option.description += "\n" + drift["notice"]
+    return result
+
+
+def _review_option(state, release, options, key):
+    option = next((o for o in options if o["key"] == key), None)
+    if (
+        option
+        and option["selected_refs"]
+        and release.manifest["policy"]["project_type"] == "warehouse"
+    ):
+        return evidence.inspect_live_dependencies(state, release, option["selected_refs"])
+    return None
 
 
 def _options(state, ctx, submitted):
+    return _verified_options(state, ctx, submitted)[0]
+
+
+def _verified_options(state, ctx, submitted):
     issued = (ctx.decision or {}).get("options", [])
     options = []
     for item in submitted:
@@ -230,8 +287,7 @@ def _options(state, ctx, submitted):
         not issued and len({o["description"] for o in options}) != len(options)
     ):
         raise invalid()
-    _verify_sources(state, ctx, options)
-    return options
+    return options, _verify_sources(state, ctx, options)
 
 
 def _live(uid, pid):
@@ -285,7 +341,9 @@ def submit(state, db, context, args):
     revision = context.revision
     turn_id = context.decision["turn_id"]
     question = checked(args["question"])
-    options = _options(state, context, args["options"])
+    options, release = _verified_options(state, context, args["options"])
+    resolved_key = context.decision.get("resolved_key")
+    drift = _review_option(state, release, options, resolved_key)
     fingerprint = digest(
         json.dumps(
             [
@@ -328,10 +386,22 @@ def submit(state, db, context, args):
             options=options,
         )
         ctx.active_clarification = card.clarification_id
+        if resolved_key:
+            ctx.decision = {
+                k: v for k, v in ctx.decision.items() if k not in ("resolved_key", "physical_drift")
+            }
         db.flush()
         db.add(card)
         db.flush()
-    return CliCard.model_validate(card).model_dump()
+    if card.selected_option_key and card.selected_option_key != resolved_key:
+        drift = _review_option(state, release, options, card.selected_option_key)
+        if (ctx.decision or {}).get("options"):
+            decision = dict(ctx.decision, resolved_key=card.selected_option_key)
+            decision.pop("physical_drift", None)
+            if drift:
+                decision["physical_drift"] = drift
+            ctx.decision = decision
+    return _card(card, drift).model_dump()
 
 
 def _owner(request, project_id):
@@ -363,12 +433,15 @@ def cards(request: Request, response: Response, project_id: str) -> ApiEnvelope[
         for ctx, card in db.execute(query.order_by(CliClarification.clarification_id)):
             _authorize(db, ctx)
             try:
-                _verify_sources(request.app.state, ctx, card.options)
+                release = _verify_sources(request.app.state, ctx, card.options)
             except AppError as exc:
                 if exc.code == "INVALID_CLARIFICATION":
                     continue
                 raise
-            rows.append(CliCard.model_validate(card))
+            drift = _review_option(
+                request.app.state, release, card.options, card.selected_option_key
+            )
+            rows.append(_card(card, drift))
         return _reply(request, response, rows)
 
 
@@ -386,22 +459,21 @@ def resolve(
     # superseded card, revoked SA or lost permission is checked again below.
     with factory() as db:
         snapshot = db.execute(query).one_or_none()
-        if snapshot:
-            ctx, card = snapshot
-            _verify_sources(request.app.state, ctx, card.options)
+        if not snapshot:
+            raise AppError.not_found("CLARIFICATION_NOT_FOUND", "澄清单不存在或已过期")
+        ctx, card = snapshot
+        release = _verify_sources(request.app.state, ctx, card.options)
+        key = payload.selected_option_key
+        drift = _review_option(request.app.state, release, card.options, key)
     try:
         with factory.begin() as db:
-            if snapshot:
-                db.get(
-                    Project, snapshot[0].project_id, with_for_update=True, populate_existing=True
-                )
-                _serialize_writes(db, snapshot[0].session_hash)
+            db.get(Project, snapshot[0].project_id, with_for_update=True, populate_existing=True)
+            _serialize_writes(db, snapshot[0].session_hash)
             row = db.execute(query.with_for_update()).one_or_none()
             if not row:
                 raise AppError.not_found("CLARIFICATION_NOT_FOUND", "澄清单不存在或已过期")
             ctx, card = row
             _authorize(db, ctx)
-            key = payload.selected_option_key
             if not any(o["key"] == key for o in card.options):
                 raise invalid()
             if card.selected_option_key == key:
@@ -414,10 +486,16 @@ def resolve(
                 card.selected_option_key = key
                 card.revision += 1
                 ctx.revision += 1
+            if ctx.decision.get("options"):
+                decision = dict(ctx.decision, resolved_key=key)
+                decision.pop("physical_drift", None)
+                if drift:
+                    decision["physical_drift"] = drift
+                ctx.decision = decision
             if payload.share_evolution_clue:
                 from .feedback_context import capture
 
                 capture(db, ctx, card)
-            return _reply(request, response, CliCard.model_validate(card))
+            return _reply(request, response, _card(card, drift))
     except StaleDataError as exc:
         raise stale() from exc

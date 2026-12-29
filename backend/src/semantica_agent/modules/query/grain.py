@@ -12,11 +12,14 @@ def _require(ok, reason):
         raise ValueError("fanout_grain_check · " + reason)
 
 
-def _compatible(left, right):
+def types_compatible(left: str, right: str) -> bool:
     a, b = (value.partition("(")[0].strip().lower() for value in (left, right))
     if not a or not b or "unknown" in (a, b):
         return False
     return a == b or (matches_value_type(a, "Integer") and matches_value_type(b, "Integer"))
+
+
+_compatible = types_compatible
 
 
 def declared_join(view, left, right, model, *, live_schema=None):
@@ -65,7 +68,7 @@ def declared_join(view, left, right, model, *, live_schema=None):
         columns.append(keys)
     keys = [list(pair) for pair in zip(*columns, strict=True)]
     for a, b in keys:
-        _require(_compatible(types[0].get(a, ""), types[1].get(b, "")), "关联键类型不兼容")
+        _require(types_compatible(types[0].get(a, ""), types[1].get(b, "")), "关联键类型不兼容")
     aligned = keys.pop() if alignment else None
     return dict(
         ref=ref, direction=[join[side] for side in sides], tables=[left, right],
