@@ -504,12 +504,10 @@ def checked_preview(db, proposal, revision, preview_id, *, user_id, settings, ad
         raise stale()
     reauthorize(db, user_id=user_id, frozen=run.frozen, settings=settings)
     if run.source != "migration":
-        from .regeneration_sources import verify_link
+        from .regeneration_sources import matches_review_base, verify_link
 
         # A new analysis can replace A anchors. It must not silently rebase human B/C edits.
-        if any(
-            getattr(revision, key) != run.frozen[key] for key in ("base_c_commit", "b_snapshot_ref")
-        ):
+        if not matches_review_base(db, revision, run.frozen):
             raise stale()
         verify_link(db, proposal, run.frozen, user_id, provenance_only=bool(run.previous_id))
     if coverage(db, run.run_id)["blocked"]:

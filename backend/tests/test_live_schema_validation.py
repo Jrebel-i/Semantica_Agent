@@ -16,7 +16,7 @@ from test_zone_b_publication import BASE, pull
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.query.grain import declared_join
+from semantica_agent.modules.query.grain import declared_join, types_compatible
 from semantica_agent.modules.query.live_schema import (
     catalog_from_manifest,
     check_physical_drift,
@@ -293,6 +293,20 @@ def test_live_visibility_restrictions_survive_legacy_quarantine(published):
                 assert ref not in Mapping(published, live_schema=schema).items
             published["quarantine"][ref] = legacy
     assert validate(published, SQL, "Doris", {METRIC}, live_schema=schema)[0]["valid"]
+
+
+@pytest.mark.parametrize(
+    "left,right,compatible",
+    [
+        ("VARCHAR(32)", "BIGINT", False),
+        ("unknown", "unknown", False),
+        ("int", "BIGINT", True),
+        ("VARCHAR(16)", "varchar(32)", True),
+    ],
+)
+def test_join_key_type_compatibility(left, right, compatible):
+    assert types_compatible(left, right) is compatible
+    assert types_compatible(right, left) is compatible
 
 
 def test_aggregate_and_join_types_follow_live_schema(published):

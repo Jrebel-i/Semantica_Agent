@@ -22,8 +22,4 @@ export function registerPromotion(projectId: string, body: PromotionRequest, sig
   });
 }
 
-export function startColdstartBuild(projectId: string, signal: AbortSignal, options?: Options) {
-  return apiRequest<Schema['BuildItem']>(`/api/v1/builds/${encodeURIComponent(projectId)}/coldstart`, {
-    method: 'POST', signal, cache: 'no-store', ...options,
-  });
-}
+export { startColdstartBuild } from './buildsApi';

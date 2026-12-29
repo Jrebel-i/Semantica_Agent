@@ -53,3 +53,25 @@ def test_embedding_accepts_only_permutations_of_integer_positions(monkeypatch):
                 with pytest.raises(ValueError):
                     client.embed(texts)
             row["index"] = i
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503, 504, 400, 401, 403, 404])
+def test_only_transient_index_errors_can_be_retried(monkeypatch, status):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.builds import index_http
+
+    transport = SimpleNamespace(
+        request=lambda *args, **kwargs: None,
+        getresponse=lambda: nullcontext(SimpleNamespace(status=status)),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(index_http, "HTTPConnection", lambda *args, **kwargs: transport)
+    service = SimpleNamespace(endpoint="http://index.invalid")
+    client = ModelClient({"model": "test"}, {"embedding": service}, {"embedding": "test"})
+    with pytest.raises(ValueError) as exc:
+        client.embed(["card"])
+    assert isinstance(exc.value, index_http.TransientIndexError) == (
+        status in {408, 429, 500, 502, 503, 504}
+    )

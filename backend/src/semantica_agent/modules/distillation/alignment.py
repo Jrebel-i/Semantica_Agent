@@ -434,7 +434,7 @@ def discover(db, settings, project, uid, side, expected=None):
         reviews={},
         policy={"project_type": "warehouse"},
     )
-    _documents(db, pid, view, {})
+    _documents(db, pid, view, {}, include_document_chunks=False)
     mode = _document_mode(db, pid)
     if mode not in ("bootstrap", "continuous"):
         view["mentions"] = []

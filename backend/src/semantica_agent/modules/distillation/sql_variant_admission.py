@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlglot import exp
 
+from semantica_agent.modules.builds.delivery_identity import matches_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.semantics.native import Invalid
 from semantica_agent.modules.semantics.physical_contracts import read_schema
@@ -257,7 +258,9 @@ class PinnedZoneBCatalog(_Pinned):
                         Build.stage == "published",
                     )
                 ).first()
-                if published_row is not None and published_row[0] != b_snapshot_ref:
+                if published_row is not None and not matches_snapshot(
+                    db, project_id, published_row[0], b_snapshot_ref, release_id=release_id
+                ):
                     raise ValueError("the requested B snapshot is stale")
 
             config_row = db.execute(
@@ -279,7 +282,14 @@ class PinnedZoneBCatalog(_Pinned):
                     )
 
             # The delivery selector also filters by scope. Report a baseline mismatch first.
-            if latest_delivered_batch(db, project_id) != (b_snapshot_ref, batch_scope_hash):
+            latest = latest_delivered_batch(db, project_id)
+            if (
+                not latest
+                or latest.scope_hash != batch_scope_hash
+                or not matches_snapshot(
+                    db, project_id, b_snapshot_ref, latest.batch_id, release_id=release_id
+                )
+            ):
                 raise ValueError("the requested B snapshot is stale")
 
             rows = (

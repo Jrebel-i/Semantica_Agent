@@ -67,6 +67,13 @@ def test_approved_alignment_stays_linked_during_delivery(warehouse):
     body.update(expected_scope_epoch=issue["scope_epoch"], reason="已安排人工核对")
     ignores = ROOT + "/alignment/ignores"
     ignored = data(client.post(ignores, json=body))
+    for _ in range(2):
+        latest = _next(warehouse)
+        report = data(client.post(SCAN, json={}))
+        assert report["b_version"] == latest["b_version"]
+        target = next(i for i in report["items"] if i["alignment_id"] == issue["alignment_id"])
+        assert target["state"] == "ignored"
+        assert data(client.get(ignores))["items"] == [ignored]
     data(client.delete(ignores + "/" + ignored["ignore_id"]))
     rows = data(client.get(ROOT + "/inbox"))["items"]
     assert not any(r["work_id"] == issue["alignment_id"] for r in rows)
@@ -243,7 +250,19 @@ def test_equivalent_delivery_refreshes_alignment_without_replacing_the_draft(war
             path + "/draft", json=dict(expected_revision=1, decision_rationale="新基准核对")
         )
     )
-    verify()
+    edited = data(client.get(path))
+    versions = {edited["b_snapshot_ref"]}
+    for _ in range(2):
+        latest = _next(warehouse)
+        versions.add(latest["b_version"])
+        report = data(client.post(SCAN, json={}))
+        assert report["b_version"] == latest["b_version"]
+        assert report["items"][0]["proposal_id"] == item["proposal_id"]
+        current = data(client.get(path))
+        assert current["current_revision"] == edited["current_revision"]
+        assert current["decision_rationale"] == "新基准核对"
+        verify()
+    assert len(versions) == 3
     row["column_comment"] = "需要补充证明"
     newer = _next(warehouse)
     with pytest.raises(AppError) as exc:

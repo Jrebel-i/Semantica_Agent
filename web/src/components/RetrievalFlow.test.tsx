@@ -1,22 +1,22 @@
 import { projectFixture } from '../test/projectFixtures';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import type { ProjectItem } from '../lib/projectsApi';
 import { parseWorkbenchPath } from '../lib/routes';
-import { documentCitation } from './RetrievalPanel';
+import { documentCitation, RetrievalPanel } from './RetrievalPanel';
 import { WorkbenchView } from './WorkbenchView';
 const created = '2026-12-15T02:00:00Z';
 function view(id = 'kb', allowed = true,
-  type: ProjectItem['type'] = 'knowledge_only', assets = false) {
+  type: ProjectItem['type'] = 'knowledge_only', assets = false, onUnauthorized = () => {}) {
   const project = projectFixture({ project_id: id, type, name: id }, created);
   return (
     <MemoryRouter>
       <WorkbenchView
         route={parseWorkbenchPath(`/p/${id}/retrieval`)}
-        activeProject={project}
+        activeProject={project} onUnauthorized={onUnauthorized}
         session={{
           session_id: 'session', expires_at_utc: created,
           user: {
@@ -34,6 +34,7 @@ function view(id = 'kb', allowed = true,
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -89,6 +90,44 @@ async function submit(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText('检索内容'), '销售额{Enter}');
 }
 
+it('keeps the executed debug request distinct from the next pinned search', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(results([metric])).mockResolvedValueOnce(results([metric], [], undefined,
+    ['exact', 'lexical', 'c_graph', 'dim_values']));
+  vi.stubGlobal('fetch', fetch);
+  render(view('sales', true, 'warehouse'));
+  const user = userEvent.setup();
+  await submit(user);
+  const summary = screen.getByRole('group', { name: '本次调试请求' });
+  const original = summary.textContent;
+  await user.type(screen.getByLabelText('检索内容'), '新条件');
+  await user.clear(screen.getByLabelText('结果上限'));
+  await user.type(screen.getByLabelText('结果上限'), '3');
+  await user.click(await screen.findByRole('button', { name: '固定此发布' }));
+  await user.click(screen.getByLabelText(/B 区/));
+  await user.click(screen.getByLabelText('重排'));
+  await user.click(screen.getByLabelText('语义向量'));
+  expect(screen.getByLabelText('本次调试请求').textContent).toBe(original);
+  expect(summary).toHaveTextContent('「销售额」');
+  expect(summary).toHaveTextContent('检索时生效发布 · 1234567890abcdef1234567890abcdef');
+  expect(summary).toHaveTextContent('上限 · 8 条');
+  expect(summary).toHaveTextContent('实际后端 · PostgreSQL');
+  expect(summary).toHaveTextContent('实际通道 · 精确术语、全文关键词、语义向量');
+  expect(screen.getByText(metric.snippet)).toBeVisible();
+  expect(summary).toHaveTextContent('来源 · C、A、B');
+  expect(summary).toHaveTextContent('语义向量');
+  expect(summary).toHaveTextContent('请求重排 · 开启');
+  expect(summary).toHaveTextContent('req_search');
+  expect(screen.getByText(/检索时生效发布 ·/)).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole('button', { name: '检索' }));
+  expect(await screen.findByText(/指定发布 · 123456/)).toBeVisible();
+  const next = screen.getByLabelText('本次调试请求');
+  expect(next).not.toHaveTextContent('语义向量');
+  expect(next).toHaveTextContent('请求重排 · 关闭');
+  expect(next).not.toHaveTextContent('C、A、B');
+  expect(JSON.parse(fetch.mock.calls[1][1].body).release_id).toBe('1234567890abcdef1234567890abcdef');
+});
+
 it('opens the selected chapter in the pinned release and keeps the other chapter separate', async () => {
   const hits = ['p1','p2'].map((anchor,i)=>({...metric, ref:'knowledge:air__flow#'+anchor, kind:'knowledge',
     title:'结算说明', reasons:[], source_path:'c_zone/knowledge/air/flow.md', anchor, start_line:3+i*4,end_line:4+i*4}));
@@ -121,7 +160,7 @@ it('flags binding issues for live schema checks and opens supplemental evidence 
   expect(within(first).getByText(/已审业务定义.*待核验.*问数时按最新表结构校验/)).toBeVisible();
   expect(within(first).getByText(/绑定字段已移除/)).toBeVisible();
   expect(within(second).getByText('总销售额')).toBeVisible();
-  expect(within(second).getByText(/有效绑定/)).toBeVisible();
+  expect(within(second).getByText(/发布时有绑定.*问数时按最新表结构校验/)).toBeVisible();
   expect(screen.getAllByText(/直接命中/)).toHaveLength(2);
   expect(screen.getByText(/补充出处/)).toBeVisible();
   expect(screen.getByText('实际后端 · PostgreSQL')).toBeVisible();
@@ -142,9 +181,117 @@ it('flags binding issues for live schema checks and opens supplemental evidence 
   });
 });
 
+function standalone(id: string) {
+  return <MemoryRouter>
+    <RetrievalPanel project={projectFixture({ project_id: id, type: 'warehouse', name: id }, created)} canReadAssets />
+  </MemoryRouter>;
+}
+
+it('resets the panel itself and ignores late evidence after a project switch', async () => {
+  let finish!: (response: Response) => void;
+  const late = new Promise<Response>(resolve => { finish = resolve; });
+  const fetch = vi.fn().mockResolvedValueOnce(results([metric])).mockReturnValueOnce(late);
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  const { rerender } = render(standalone('sales'));
+  await user.click(screen.getByLabelText('重排'));
+  await submit(user);
+  await user.click(await screen.findByText('固定此发布'));
+  await user.click(screen.getByText('查看来源'));
+  expect(screen.getByText('正在读取原文…')).toBeVisible();
+  rerender(standalone('finance'));
+  expect(screen.getByLabelText('检索内容')).toHaveValue('');
+  expect(screen.getByLabelText('指定发布号')).toHaveValue('');
+  expect(screen.getByLabelText('重排')).toBeChecked();
+  expect(screen.queryByRole('article')).toBeNull();
+  expect(screen.queryByLabelText('本次调试请求')).toBeNull();
+  expect(screen.queryByText('正在读取原文…')).toBeNull();
+  expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+  await act(async () => finish(failure(403)));
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('follows release links within the same project and can return to the live release', async () => {
+  const first = 'a'.repeat(32), second = 'b'.repeat(32);
+  const fetch = vi.fn().mockResolvedValueOnce(results([metric], [], first)).mockResolvedValueOnce(results());
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(<MemoryRouter initialEntries={['/p/sales/retrieval?release_id=' + first]}>
+    <Link to={'?release_id=' + second}>核对历史发布</Link>
+    <RetrievalPanel project={projectFixture({ project_id: 'sales', type: 'warehouse', name: 'sales' }, created)} canReadAssets />
+  </MemoryRouter>);
+  expect(screen.getByLabelText('指定发布号')).toHaveValue(first);
+  await submit(user);
+  expect(JSON.parse(fetch.mock.calls[0][1].body).release_id).toBe(first);
+  await user.click(screen.getByText('核对历史发布'));
+  expect(screen.getByLabelText('指定发布号')).toHaveValue(second);
+  await user.click(screen.getByText('使用当前生效发布'));
+  expect(screen.getByLabelText('指定发布号')).toHaveValue('');
+  expect(screen.getByLabelText('本次调试请求')).toHaveTextContent(first);
+  await user.click(screen.getByRole('button', { name: '检索' }));
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).not.toHaveProperty('release_id');
+});
+
+it('copies only the executed request ID and reports clipboard failure', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(results([metric])));
+  const user = userEvent.setup();
+  render(view());
+  await submit(user);
+  const snapshot = within(await screen.findByLabelText('本次调试请求'));
+  const copy = snapshot.getByRole('button', { name: '复制调试请求号' });
+  await user.click(copy);
+  expect(await navigator.clipboard.readText()).toBe('req_search');
+  expect(snapshot.getByText('已复制')).toBeVisible();
+  vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied'));
+  await user.click(copy);
+  expect(await snapshot.findByText(/请手动复制/)).toBeVisible();
+  expect(snapshot.getByText(/req_search/)).toBeVisible();
+});
+
 function failure(status: number) {
   return Response.json({ code: 'ERROR', message: '读取失败', request_id: 'req_debug', data: null }, { status });
 }
+
+it('reports disabled A recall alongside C hits and a separate rerank warning', async () => {
+  const response = results([metric], ['重排不可用，已保留初排']);
+  const body = await response.json();
+  body.data.a_recall_enabled = false;
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(body)));
+  render(view());
+  await submit(userEvent.setup());
+  const info = await screen.findByText(/业务文档未参与本次召回/);
+  expect(info).toHaveTextContent(/冻结/);
+  expect(info.closest('[role="status"]')).not.toHaveTextContent(/重排不可用/);
+  expect(screen.getByText(/检索降级.*重排不可用/)).toBeVisible();
+  expect(screen.getByText(metric.title)).toBeVisible();
+  expect(screen.queryByText(/未命中/)).toBeNull();
+});
+
+it('distinguishes an expired release and lets the user retry against the live release', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(failure(404)).mockResolvedValueOnce(results([metric]));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(view());
+  await user.type(screen.getByLabelText('指定发布号'), 'c'.repeat(32));
+  await submit(user);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/指定发布已失效.*req_debug/);
+  await user.click(screen.getByText('使用当前生效发布'));
+  await user.click(screen.getByRole('button', { name: '检索' }));
+  expect(await screen.findByText(metric.title)).toBeVisible();
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).not.toHaveProperty('release_id');
+});
+
+it('clears hits and informs the workbench when the session expires during evidence lookup', async () => {
+  const onUnauthorized = vi.fn();
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(results([doc])).mockResolvedValueOnce(failure(401)));
+  const user = userEvent.setup();
+  render(view('kb', true, 'knowledge_only', false, onUnauthorized));
+  await submit(user);
+  await user.click(await screen.findByText('查看来源'));
+  expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('article')).toBeNull();
+  expect(screen.queryByLabelText('本次调试请求')).toBeNull();
+});
 
 it('recovers from an expired anchor via a new search and distinguishes index failure from no hits', async () => {
   const fetch = vi.fn().mockResolvedValueOnce(results([doc]))
@@ -160,7 +307,8 @@ it('recovers from an expired anchor via a new search and distinguishes index fai
   expect(screen.queryByText('退款通知')).toBeNull();
   await user.click(screen.getByRole('button', { name: '重新检索' }));
   expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual(JSON.parse(fetch.mock.calls[0][1].body));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/来源不可用/);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/来源不可用.*req_debug/);
+  expect(screen.queryByText(/req_search/)).toBeNull();
   expect(screen.queryByText(/未命中|知识缺口/)).toBeNull();
   await user.click(screen.getByRole('button', { name: '重新检索' }));
   expect(await screen.findByText(/未命中/)).toBeVisible();
@@ -292,7 +440,7 @@ it('pins the initial search and distinguishes suppressed recall from no matches'
   await user.click(screen.getByLabelText(/C 区/));
   await submit(user);
   expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ release_id: release, zones: ['A'] });
-  expect(await screen.findByText(/A 区在线召回已关闭/)).toBeVisible();
+  expect(await screen.findByText(/A 区在线召回已关闭.*业务文档未参与本次召回/)).toBeVisible();
   expect(screen.queryByText(/未命中/)).toBeNull();
 });
 
@@ -407,4 +555,106 @@ it('keeps a newly opened source when the previous project returns the same ancho
   expect(screen.queryByText('甲项目的退款规则')).toBeNull();
   expect(fetch.mock.calls[3][0]).toBe('/api/v1/retrieval/other/debug-search');
   expect(JSON.parse(fetch.mock.calls[3][1].body)).toMatchObject({ release_id: release, evidence_ref: doc.ref });
+});
+
+it('retries against the live release directly from the expired-release alert and distinguishes archived 404s', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(failure(404))
+    .mockResolvedValueOnce(results([metric]))
+    .mockResolvedValueOnce(failure(404));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(<MemoryRouter initialEntries={['/p/sales/retrieval?release_id=' + 'd'.repeat(32)]}>
+    <RetrievalPanel project={projectFixture({ project_id: 'sales', type: 'warehouse', name: 'sales' }, created)} canReadAssets />
+  </MemoryRouter>);
+  await submit(user);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/指定发布已失效.*req_debug/);
+  await user.click(screen.getByRole('button', { name: '改用当前生效发布重试' }));
+  expect(await screen.findByText(metric.title)).toBeVisible();
+  expect(screen.getByLabelText('指定发布号')).toHaveValue('');
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).not.toHaveProperty('release_id');
+
+  cleanup();
+  render(<MemoryRouter>
+    <RetrievalPanel project={projectFixture({ project_id: 'arch', type: 'warehouse', name: 'arch', status: 'archived' }, created)} canReadAssets />
+  </MemoryRouter>);
+  await submit(user);
+  expect(await screen.findByText(/项目已归档，当前暂无可读发布/)).toBeVisible();
+
+  cleanup();
+  const pinned = 'f'.repeat(32);
+  const fetchRetired = vi.fn()
+    .mockResolvedValueOnce(Response.json({ code: 'RELEASE_UNAVAILABLE', message: 'retired', request_id: 'req_409', data: null }, { status: 409 }))
+    .mockResolvedValueOnce(results([metric]))
+    .mockResolvedValueOnce(results([metric], [], pinned))
+    .mockResolvedValueOnce(failure(404))
+    .mockResolvedValueOnce(results([metric]));
+  vi.stubGlobal('fetch', fetchRetired);
+  render(<MemoryRouter initialEntries={['/p/sales/retrieval?release_id=' + pinned]}>
+    <RetrievalPanel project={projectFixture({ project_id: 'sales', type: 'warehouse', name: 'sales' }, created)} canReadAssets />
+  </MemoryRouter>);
+  await submit(user);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/指定发布已失效.*req_409/);
+  await user.click(screen.getByRole('button', { name: '改用当前生效发布重试' }));
+  expect(await screen.findByText(metric.title)).toBeVisible();
+  expect(JSON.parse(fetchRetired.mock.calls[1][1].body)).not.toHaveProperty('release_id');
+
+  cleanup();
+  render(<MemoryRouter initialEntries={['/p/sales/retrieval?release_id=' + pinned]}>
+    <RetrievalPanel project={projectFixture({ project_id: 'sales', type: 'warehouse', name: 'sales' }, created)} canReadAssets />
+  </MemoryRouter>);
+  await submit(user);
+  await user.click(await screen.findByRole('button', { name: /查看来源/ }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/版本或出处已失效/);
+  await user.click(screen.getByRole('button', { name: '改用当前生效发布重试' }));
+  expect(await screen.findByText(metric.title)).toBeVisible();
+  expect(screen.getByLabelText('指定发布号')).toHaveValue('');
+  expect(JSON.parse(fetchRetired.mock.calls[4][1].body)).not.toHaveProperty('release_id');
+});
+
+it('rejects evidence readback when source_path or line range disagrees with the selected hit', async () => {
+  const cHit = { ...metric, source_path: 'c_zone/metrics/net.yaml', start_line: 10, end_line: 18 };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(results([cHit]))
+    .mockResolvedValueOnce(results([{ ...cHit, source_path: 'c_zone/metrics/other.yaml', evidence: '伪造路径正文' }]))
+    .mockResolvedValueOnce(results([cHit]))
+    .mockResolvedValueOnce(results([{ ...cHit, start_line: 99, evidence: '伪造行号正文' }]));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(view());
+  await submit(user);
+  await user.click(await screen.findByRole('button', { name: /查看来源/ }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('无法核对版本或出处');
+  expect(screen.queryByText('伪造路径正文')).toBeNull();
+  await submit(user);
+  await user.click(await screen.findByRole('button', { name: /查看来源/ }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('无法核对版本或出处');
+  expect(screen.queryByText('伪造行号正文')).toBeNull();
+});
+
+it('clears URL release_id when manually emptied and resets copy feedback across searches', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(results([metric]))
+    .mockResolvedValueOnce(Response.json({
+      code: 'OK', request_id: 'req_search_2', data: {
+        release_id: '1234567890abcdef1234567890abcdef', a_recall_enabled: true, storage_backend: 'postgresql',
+        hits: [metric], degraded: [], channels: ['exact'],
+      },
+    }));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(<MemoryRouter initialEntries={['/p/sales/retrieval?release_id=' + 'e'.repeat(32)]}>
+    <RetrievalPanel project={projectFixture({ project_id: 'sales', type: 'warehouse', name: 'sales' }, created)} canReadAssets />
+  </MemoryRouter>);
+  const releaseInput = screen.getByLabelText('指定发布号');
+  expect(releaseInput).toHaveValue('e'.repeat(32));
+  await user.clear(releaseInput);
+  await submit(user);
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).not.toHaveProperty('release_id');
+  const snapshot = within(await screen.findByLabelText('本次调试请求'));
+  await user.click(snapshot.getByRole('button', { name: '复制调试请求号' }));
+  expect(snapshot.getByText('已复制')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: '检索' }));
+  await screen.findByText('req_search_2');
+  expect(screen.queryByText('已复制')).toBeNull();
 });

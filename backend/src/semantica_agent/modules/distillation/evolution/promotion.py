@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
 
+from ...builds.delivery_identity import matches_snapshot
 from ...builds.policy import baseline
 from ...builds.release_projection import project_release
 from ...builds.usecases import check_scope, current_id
@@ -89,12 +90,16 @@ class PromotionPlanner:
         check_scope(db, self.settings, pid, self.view)
         self.files = load_baseline_file_records(db, pid)
         if (
-            batch.batch_id != self.view["b_version"]
+            not matches_snapshot(
+                db, pid, self.view["b_version"], batch.batch_id, release_id=release
+            )
             or (self.project.git_head or "empty_tree") != self.view["c_commit"]
             or {p: sha256(f.yaml_content.encode()).hexdigest() for p, f in self.files.items()}
             != self.view.get("c_file_sha256", {})
         ):
             raise AppError.conflict("PROMOTION_STALE", "请先发布最新 B/C 基线")
+        # Freeze a new physical proof against the actual delivery, keeping the release immutable.
+        self.batch = batch
         _, restricted = live_source_restrictions(
             db, self.pid, self.view, actor_user_id=self.uid, permission="distill:manage"
         )
@@ -215,7 +220,7 @@ class PromotionPlanner:
         if operation.target_scope == "dataset":
             row = self.db.scalar(
                 select(ZoneBTableSnapshot).filter_by(
-                    project_id=self.pid, batch_id=self.view["b_version"], table_fqn=table
+                    project_id=self.pid, batch_id=self.batch.batch_id, table_fqn=table
                 )
             )
             published = next(
@@ -249,7 +254,7 @@ class PromotionPlanner:
                     else load_grain_declarations(
                         self.db,
                         self.pid,
-                        self.view["b_version"],
+                        self.batch.batch_id,
                         self.view["scope_hash"],
                         [table],
                         actor_user_id=self.uid,
@@ -258,7 +263,7 @@ class PromotionPlanner:
                 if not resolve_grain_proof(
                     self.db,
                     project_id=self.pid,
-                    batch_id=self.view["b_version"],
+                    batch_id=self.batch.batch_id,
                     table_fqn=table,
                     scope_hash=self.view["scope_hash"],
                     schema_core_hash=row.schema_core_hash,
@@ -305,7 +310,7 @@ class PromotionPlanner:
             self.db,
             self.project,
             docs,
-            self.view["b_version"],
+            self.batch.batch_id,
             include_yaml=False,
             current_tree=False,
             actor_user_id=self.uid,
@@ -338,8 +343,8 @@ class PromotionPlanner:
         self.proof_source = dict(
             original={k: v for k, v in original.items() if k != "file_path"},
             bindings=bindings,
-            manifest_sha256=self.view["manifest_sha256"],
-            batch_id=self.view["b_version"],
+            manifest_sha256=self.batch.manifest_sha256,
+            batch_id=self.batch.batch_id,
         )
         return PromotionPlan(ref, original, checks, [], patch)
 

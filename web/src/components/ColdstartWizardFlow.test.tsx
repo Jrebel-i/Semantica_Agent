@@ -12,13 +12,13 @@ const project: components['schemas']['ProjectItem'] = { project_id: 'proj_dw', n
 const report = { channel: 'coldstart', mode: 'discovery', scan_id: 'scan', created_at: created, release_id: 'r1',
   scanned: 2, registered: 0, budget_blocked: 0, deduplicated: 0, queued: 0, drafted: 0, failed: 1, skipped: 0, discovered: 0, qualified: 0,
   start: '2026-12-01T00:00:00Z', end: '2026-12-14T00:00:00Z' } satisfies components['schemas']['ScanReport'];
-const job = { job_id: 'job', status: 'queued', storage_backend: 'postgresql', mode: 'full', trigger_reason: 'coldstart', stage: 'queued',
+const job = { retry_pending: false, job_id: 'job', status: 'queued', storage_backend: 'postgresql', mode: 'full', trigger_reason: 'coldstart', stage: 'queued',
   created_at: created, graph_count: 0, graph_total: 0, chunk_count: 0, chunk_total: 0, reused_chunks: 0,
   a_version: null, b_version: 'batch', c_commit: null, release_id: null, failure: null } satisfies components['schemas']['BuildItem'];
 const props = { project, canScan: true, onDenied: vi.fn(), onScanned: vi.fn() };
 const empty = { items: [], page: 1, page_size: 10, total: 0, total_pages: 0 };
 const table = 'hive.air_dw.dwd_orders';
-const builds = { ...empty, page_size: 20, current: null, active_job_id: null } satisfies BuildPage;
+const builds = { ...empty, page_size: 20, current: null, active_job_id: null, b_index_equivalent: false, latest_c_evidence_pending: false } satisfies BuildPage;
 function entry(table_name: string, table_layer = ''): components['schemas']['ZoneBCatalogTableEntry'] {
   return { table_name, table_layer, table_fqn: 'hive.air_dw.' + table_name, catalog_name: 'hive', database_name: 'air_dw',
     table_comment: '', query_policy: 'queryable', column_count: 2, partition_count: 0, unknown_seq_count: 0, diagnostic_count: 0, b1_sha256: 'a'.repeat(64) };

@@ -517,3 +517,139 @@ def test_new_release_reanalysis_approves_and_commits_for_scan_channels(
         )
     )
     assert commit["commit_sha"]
+
+
+def redeliver_same_snapshot(warehouse):
+    from warehouse_build_helpers import _next
+
+    from semantica_agent.modules.builds.events import drain
+
+    client = warehouse[0]
+    latest = _next(warehouse)["b_version"]
+    drain(client.app.state.engine, client.app.state.settings)
+    page = ok(client.get("/api/v1/builds/proj_dw/jobs"))
+    assert page["current"]["b_version"] != latest and page["b_index_equivalent"]
+    return latest
+
+
+def test_coldstart_after_equivalent_delivery_keeps_latest_review_snapshot(warehouse, monkeypatch):
+    client = warehouse[0]
+    baseline(warehouse, "coldstart")
+    latest = redeliver_same_snapshot(warehouse)
+    draft = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    assert draft["b_snapshot_ref"] == latest
+    preview, _, _ = synthesize(warehouse, draft, adopt=False, original=True)
+    path = ROOT + "/items/" + draft["proposal_id"]
+    assert ok(adopt(client, path, preview))["b_snapshot_ref"] == latest
+
+
+@pytest.mark.parametrize("operation", ["regenerate", "synthesize"])
+def test_intermediate_delivery_preserves_feedback_context(warehouse, monkeypatch, operation):
+    from sqlalchemy import select
+    from test_build_incremental import execute
+
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.distillation.regeneration import Regeneration
+
+    client, _, factory, _ = warehouse
+    release = baseline(warehouse, "coldstart")
+    pinned = ok(client.get("/api/v1/builds/proj_dw/jobs"))["current"]["b_version"]
+    middle = redeliver_same_snapshot(warehouse)
+    draft = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    assert draft["b_snapshot_ref"] == middle
+    path = ROOT + "/items/" + draft["proposal_id"]
+    latest = redeliver_same_snapshot(warehouse)
+    assert len({pinned, middle, latest}) == 3
+    if operation == "regenerate":
+        body = {"expected_revision": draft["current_revision"]}
+        assert ok(client.post(path + "/re-reason", json=body))["status"] == "queued"
+        with factory() as db:
+            job = db.scalars(select(Regeneration.job_id)).one()
+        execute(client, job)
+        preview = ok(client.get(path + "/re-reason"))
+        assert preview["status"] == "ready" and preview["draft"]
+    else:
+        preview, _, _ = synthesize(warehouse, draft, adopt=False, original=True)
+        assert ok(adopt(client, path, preview))["b_snapshot_ref"] == latest
+    with factory() as db:
+        frozen = db.scalars(select(Feedback)).one().details["frozen"]
+        assert frozen["release_id"] == release and frozen["b_snapshot_ref"] == pinned
+
+
+@pytest.mark.parametrize(
+    "invalid", ["unverified", "content", "scope_epoch", "other_release", "project"]
+)
+def test_latest_receipt_cannot_cover_invalid_intermediate_delivery(warehouse, monkeypatch, invalid):
+    import json
+
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.warehouse.models import DtbPullBatch
+    from semantica_agent.modules.warehouse.snapshot_store import digest
+
+    client, _, factory, _ = warehouse
+    baseline(warehouse, "coldstart")
+    middle = redeliver_same_snapshot(warehouse)
+    draft = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    assert draft["b_snapshot_ref"] == middle
+    assert redeliver_same_snapshot(warehouse) != middle
+    with factory.begin() as db:
+        batch = db.get(DtbPullBatch, middle)
+        receipt = db.get(BackgroundJob, batch.build_job_id)
+        if invalid == "unverified":
+            receipt.result_json = None
+        elif invalid == "content":
+            manifest = json.loads(batch.manifest_json)
+            manifest["tables"][0]["schema_meta_hash"] = "0" * 64
+            batch.manifest_json = json.dumps(manifest)
+            batch.manifest_sha256 = digest(manifest)
+            receipt.payload_json = json.dumps(
+                dict(json.loads(receipt.payload_json), manifest_sha256=batch.manifest_sha256)
+            )
+        elif invalid == "scope_epoch":
+            scope = json.loads(batch.scope_snapshot_json)
+            scope["scope_epoch"] = scope.get("scope_epoch", 1) + 1
+            batch.scope_snapshot_json = json.dumps(scope)
+        elif invalid == "other_release":
+            receipt.result_json = json.dumps({"equivalent_to": "other-release-build"})
+        else:
+            receipt.payload_json = json.dumps(
+                dict(json.loads(receipt.payload_json), project_id="other")
+            )
+    assert ok(client.get("/api/v1/builds/proj_dw/jobs"))["b_index_equivalent"]
+    path = ROOT + "/items/" + draft["proposal_id"] + "/re-reason"
+    rejected = client.post(path, json={"expected_revision": draft["current_revision"]})
+    assert rejected.status_code == 409 and rejected.json()["code"] == "REGENERATION_STALE"
+
+
+def test_intermediate_delivery_cannot_authorize_physical_review_or_sql(warehouse, monkeypatch):
+    from semantica_agent.modules.distillation.sql_variant_admission import PinnedZoneBCatalog
+
+    client, _, factory, _ = warehouse
+    baseline(warehouse, "coldstart")
+    middle = redeliver_same_snapshot(warehouse)
+    draft = scanned(warehouse, "coldstart", monkeypatch)
+    assert draft["b_snapshot_ref"] == middle
+    latest = redeliver_same_snapshot(warehouse)
+    with factory() as db:
+        with pytest.raises(ValueError, match="stale"):
+            PinnedZoneBCatalog.from_session(db, "proj_dw", middle)
+        assert PinnedZoneBCatalog.from_session(db, "proj_dw", latest).b_snapshot_ref == latest
+    path = ROOT + "/items/" + draft["proposal_id"]
+    rejected = client.post(path + "/decide", json=decision(draft))
+    assert rejected.status_code == 409 and rejected.json()["code"] == "MAPPING_VERSION_STALE"
+
+
+def test_feedback_regeneration_accepts_only_verified_equivalent_delivery(warehouse, monkeypatch):
+    from warehouse_build_helpers import _next
+
+    client, gateway, _, _ = warehouse
+    baseline(warehouse, "coldstart")
+    draft = scanned(warehouse, "coldstart", monkeypatch, unedited=True)
+    path = ROOT + "/items/" + draft["proposal_id"] + "/re-reason"
+    body = {"expected_revision": draft["current_revision"]}
+    assert redeliver_same_snapshot(warehouse) != draft["b_snapshot_ref"]
+    assert ok(client.post(path, json=body))["status"] == "queued"
+    gateway.tables_rows[0]["table_comment"] = "已更新的业务定义"
+    _next(warehouse)
+    rejected = client.post(path, json=body)
+    assert rejected.status_code == 409 and rejected.json()["code"] == "REGENERATION_STALE"

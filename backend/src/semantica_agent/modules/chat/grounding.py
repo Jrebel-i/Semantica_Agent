@@ -92,12 +92,15 @@ def _active_physical_origins(view, selected_refs, *, dialect=None):
         if ds and data.get("scope") != "derived":
             datasets.add(ds)
             expr = data.get("expression", {})
+            blocked_d = {d.lower() for d in data.get("blocked_dialects") or ()}
             if isinstance(expr, dict):
                 sql = next(
                     (
                         x["expression"]
                         for x in expr.get("nonportable_dialects", ())
-                        if dialect and x["dialect"].lower() == dialect.lower()
+                        if dialect
+                        and x["dialect"].lower() == dialect.lower()
+                        and x["dialect"].lower() not in blocked_d
                     ),
                     expr.get("sql", ""),
                 )
@@ -125,6 +128,8 @@ def _active_physical_origins(view, selected_refs, *, dialect=None):
             if ds and name:
                 datasets.add(ds)
                 needed[ds].add(name)
+        elif ref.startswith("join:"):
+            datasets.update((data["from"], data["to"]))
         elif ref.startswith("binding:"):
             ds = data.get("dataset")
             if ds:
@@ -139,6 +144,7 @@ def _active_physical_origins(view, selected_refs, *, dialect=None):
                 datasets.add(ds)
                 _add_expr_fields(ds, data.get("filter_predicate"))
 
+    active_joins = []
     if len(datasets) > 1:
         quarantine = view.get("quarantine", {})
         for node in view.get("graph", ()):
@@ -146,12 +152,13 @@ def _active_physical_origins(view, selected_refs, *, dialect=None):
             if not ref.startswith("join:") or ref in quarantine:
                 continue
             join = node.get("payload", {})
-            if join.get("is_default_join") is not True:
+            if ref not in selected_refs and join.get("is_default_join") is not True:
                 continue
             if metric_models and join.get("model") not in metric_models:
                 continue
             left, right = join.get("from"), join.get("to")
             if left in datasets and right in datasets:
+                active_joins.append((ref, join))
                 for pair in join.get("join_keys") or ():
                     if pair.get("from"):
                         needed[left].add(pair["from"])
@@ -177,19 +184,28 @@ def _active_physical_origins(view, selected_refs, *, dialect=None):
             col = f_node.get("column") or f_node.get("payload", {}).get("column")
             if f_table:
                 origins.append((f_ref, f_table, col, field_name in numeric[ds]))
-    return origins
+    return origins, active_joins
 
 
 def active_physical_tables(view, selected_refs, *, dialect=None):
-    return {
-        table for _, table, _, _ in _active_physical_origins(view, selected_refs, dialect=dialect)
-    }
+    origins, _ = _active_physical_origins(view, selected_refs, dialect=dialect)
+    return {table for _, table, _, _ in origins}
 
 
 def check_active_physical_drift(view, selected_refs, live_schema, *, dialect=None):
+    from semantica_agent.modules.query.grain import types_compatible
+
     findings = {}
+    origins, active_joins = _active_physical_origins(view, selected_refs, dialect=dialect)
+    required = {name for _, name, _, _ in origins}
+    pinned_types = {
+        (node["payload"]["table_fqn"], c["name"]): c.get("data_type")
+        for node in view.get("graph", ())
+        if node["kind"] == "table" and node["payload"]["table_fqn"] in required
+        for c in node["payload"]["columns"]
+    }
     for ref, name, column, is_num in sorted(
-        _active_physical_origins(view, selected_refs, dialect=dialect),
+        origins,
         key=lambda row: (row[1], row[2] or "", row[0]),
     ):
         table = live_schema.get_table(name)
@@ -203,6 +219,10 @@ def check_active_physical_drift(view, selected_refs, live_schema, *, dialect=Non
             kind, message = "column_missing", missing_message(name, column)
         elif is_num and column and (message := aggregate_error(table, column)):
             kind = "type_incompatible"
+        elif (expected := pinned_types.get((name, column))) and table.column_types.get(
+            column
+        ) != expected:
+            kind, message = "type_changed", f"物理列类型已变化 · {name}.{column}"
         else:
             continue
         findings.setdefault(
@@ -216,20 +236,64 @@ def check_active_physical_drift(view, selected_refs, live_schema, *, dialect=Non
                 message=message,
             ),
         )
+    if active_joins:
+        nodes = {n["id"]: n for n in view.get("graph", ())}
+        for join_ref, join in active_joins:
+            left_ds, right_ds = join.get("from"), join.get("to")
+            l_ds_node = nodes.get(f"dataset:{left_ds}", {})
+            r_ds_node = nodes.get(f"dataset:{right_ds}", {})
+            l_table = l_ds_node.get("table_ref") or l_ds_node.get("payload", {}).get("table_ref")
+            r_table = r_ds_node.get("table_ref") or r_ds_node.get("payload", {}).get("table_ref")
+            pairs = list(join.get("join_keys") or ())
+            if align := join.get("partition_alignment"):
+                pairs.append(align)
+            for pair in pairs:
+                lf = nodes.get(f"field:{left_ds}.{pair.get('from')}", {})
+                rf = nodes.get(f"field:{right_ds}.{pair.get('to')}", {})
+                lt = lf.get("table_ref") or lf.get("payload", {}).get("table_ref") or l_table
+                rt = rf.get("table_ref") or rf.get("payload", {}).get("table_ref") or r_table
+                lc = lf.get("column") or lf.get("payload", {}).get("column")
+                rc = rf.get("column") or rf.get("payload", {}).get("column")
+                if not (lt and rt and lc and rc):
+                    continue
+                l_live = live_schema.get_table(lt)
+                r_live = live_schema.get_table(rt)
+                if not l_live or not r_live:
+                    continue
+                if lc not in l_live.column_names or rc not in r_live.column_names:
+                    continue
+                if not types_compatible(
+                    l_live.column_types.get(lc, ""), r_live.column_types.get(rc, "")
+                ):
+                    findings.setdefault(
+                        (lt, lc),
+                        dict(
+                            kind="type_incompatible",
+                            table_fqn=lt,
+                            column=lc,
+                            ref=join_ref,
+                            available_columns=sorted(l_live.column_names),
+                            message=f"关联键类型不兼容 · {lt}.{lc} 与 {rt}.{rc}",
+                        ),
+                    )
     return list(findings.values())
 
 
-def format_drift_notice(findings, *, quarantine=None):
+def format_drift_notice(
+    findings,
+    *,
+    quarantine=None,
+    header="最新数仓快照与业务定义不一致，仅解释业务口径，不生成 SQL。",
+):
     """Build a bounded, visibility-safe physical drift notice and list exposed tables."""
     blocked = quarantine or {}
-    header = "最新数仓快照与业务定义不一致，仅解释业务口径，不生成 SQL。"
     footer = "请前往 B-C 对齐工作台核对映射。"
     details = []
     tables = {}
     exposed = set()
     for finding in findings:
-        table = finding["table_fqn"]
-        if "table:" + table in blocked:
+        table = finding.get("table_fqn")
+        if not table or "table:" + table in blocked:
             msg = "引用物理表当前不在可查询范围"
             if msg not in details:
                 details.append(msg)

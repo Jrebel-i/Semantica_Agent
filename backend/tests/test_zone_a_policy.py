@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from sqlalchemy import select
 from test_build_incremental import URL, execute, submit
 from test_chat_sessions import chat as chat
@@ -70,6 +71,44 @@ def test_transition_fences_writes_and_does_not_reenable_via_rollback(kb):
     assert result.status_code == 200, result.text
     execute(client, result.json()["data"]["job_id"])
     assert upload(client).status_code == 200
+
+
+@pytest.mark.parametrize("mode", ["frozen", "continuous"])
+def test_recall_off_skips_document_chunking_but_keeps_verified_evidence(kb, monkeypatch, mode):
+    from semantica_agent.modules.builds import sources
+
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+
+    def manifest():
+        release = preview(client)["release_id"]
+        with create_session_factory(client.app.state.engine)() as db:
+            return json.loads(db.scalar(select(Build.manifest).where(Build.release_id == release)))
+
+    initial = manifest()
+    assert initial["chunks"] and initial["documents"] and initial["mentions"]
+    grouped = []
+    line_groups = sources._line_groups
+
+    def track(lines):
+        grouped.append(len(lines))
+        return line_groups(lines)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sources, "_line_groups", track)
+        job = client.post(API, json=change(preview(client), mode)).json()["data"]["job_id"]
+        execute(client, job)
+        assert submit(client) == job
+        archived = manifest()
+        assert not grouped
+        assert not archived["chunks"]
+        for key in ("graph", "documents", "a_version", "mentions"):
+            assert archived[key] == initial[key]
+
+    resume = change(preview(client), "bootstrap", authorize_unfreeze=True)
+    execute(client, client.post(API, json=resume).json()["data"]["job_id"])
+    assert manifest()["chunks"] == initial["chunks"]
 
 
 def test_failed_candidate_releases_write_fence_and_keeps_previous_mode(kb, monkeypatch):

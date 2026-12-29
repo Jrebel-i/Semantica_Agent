@@ -251,7 +251,8 @@ def write_candidate(
                 content=_hash(hashes),
             ),
         )
-        if data.cards:
+        # A cached embedding already references its immutable card in this project.
+        if fresh:
             s.execute(
                 text("""
                 INSERT INTO semantica_search.knowledge_search_cards
@@ -259,9 +260,11 @@ def write_candidate(
                 VALUES (:pid,:key,:kind,:name,:aliases,:source_ref,:body,:tokens)
                 ON CONFLICT DO NOTHING
             """),
-                [dict(pid=pid, key=k, **v) for k, v in sorted(data.cards.items())],
+                [
+                    dict(pid=pid, key=k, **data.cards[k])
+                    for k in sorted(row["card_hash"] for row in fresh)
+                ],
             )
-        if fresh:
             s.execute(
                 text("""
                 INSERT INTO semantica_search.knowledge_embeddings

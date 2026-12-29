@@ -178,7 +178,7 @@ def test_real_release_cross_file_paths_and_historical_anchors(kb):
     assert "初版" not in str(read(fresh, new))
 
 
-def test_warehouse_projections_preserve_definition_during_drift(warehouse):
+def test_warehouse_projections_preserve_definition_during_drift(warehouse, monkeypatch):
     import yaml
     from native_search_helpers import SALES, prepare_search
     from test_build_incremental import URL as JOBS
@@ -227,16 +227,253 @@ def test_warehouse_projections_preserve_definition_during_drift(warehouse):
     assert not original["isError"]
     assert yaml.safe_load(original["content"][0]["text"])["ref"] == NET
     assert REFUND not in str(original)
-    next(
+    column = next(
         r
         for r in gateway.tables_rows
         if r["column_name"] == "paid_cny" and r["table_name"] == "other_orders"
-    )["column_name"] = "refund_new"
+    )
+    column["column_name"] = "refund_new"
     _next(warehouse)
     assert read() == original
     latest = call(client, headers, url=url, query=REFUND, top_k=1)
     hit = next(h for h in latest["structuredContent"]["c_zone_hits"] if h["entity_ref"] == REFUND)
     assert hit["anchor"] == REFUND and hit["source_path"] == net["source_path"]
+    assert "base_table_refs" not in hit
+    assert "paid_cny" in str(latest) and "refund_new" in str(latest)
+
+    from semantica_agent.modules.retrieval import ranking
+
+    # Force the healthy peer into the only initial slot. Choice resolution adds REFUND.
+    rank = ranking.rank
+
+    def peer_only(engine, settings, release, request, **kwargs):
+        return rank(engine, settings, release, request.model_copy(update={"query": NET}), **kwargs)
+
+    monkeypatch.setattr(ranking, "rank", peer_only)
+    supplemented = call(client, headers, url=url, query=REFUND, zones=["C"], top_k=1)
+    by_ref = {h["entity_ref"]: h for h in supplemented["structuredContent"]["c_zone_hits"]}
+    assert by_ref[NET]["base_table_refs"] == [SALES]
+    assert "dialect_expressions" not in by_ref[REFUND]
+    assert "refund_new" in str(supplemented) and "paid_cny" in str(supplemented)
+
+    column["column_name"] = "paid_cny"
+    _next(warehouse)
+    recovered = call(client, headers, url=url, query=REFUND, zones=["C"], top_k=1)
+    by_ref = {h["entity_ref"]: h for h in recovered["structuredContent"]["c_zone_hits"]}
+    assert "dialect_expressions" in by_ref[REFUND] and "仅供解释" not in str(recovered)
+    assert read() == original
+
+
+def test_clarification_rechecks_only_selected_carrier_and_recovers(warehouse):
+    from test_build_sources import prepare_warehouse
+    from test_chat_choices import SALES
+    from test_cli_clarifications import resolve
+    from test_join_proofs import release
+    from warehouse_build_helpers import _next
+
+    client, gateway, *_ = warehouse
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    url = "/mcp/proj_dw"
+    headers = initialize(client, account(client, project="proj_dw")[0], url)
+
+    def search():
+        return call(
+            client, headers, url=url, query="按承运人统计上月安卓端净销售额", zones=["C"], top_k=1
+        )
+
+    def metric(result):
+        return next(
+            h for h in result["structuredContent"]["c_zone_hits"] if h["entity_ref"] == SALES
+        )
+
+    initial = search()
+    options = [
+        dict(key=c["column"], title="承运人", description="选择口径", evidence_ref=c["entity_ref"])
+        for c in initial["structuredContent"]["ambiguity_candidates"][0]["candidates"]
+    ]
+
+    def poll():
+        return call(
+            client, headers, "request_clarification", url, question="选择承运人", options=options
+        )["structuredContent"]
+
+    card = poll()
+    column = next(r for r in gateway.tables_rows if r["column_name"] == "main_carrier")
+    column["column_name"] = "new_carrier"
+    _next(warehouse)
+    healthy = resolve(client, "proj_dw", card, "plating_carrier").json()["data"]
+    assert "new_carrier" not in str(healthy)
+    assert "dialect_expressions" in metric(search())
+    damaged = resolve(client, "proj_dw", healthy, "main_carrier").json()["data"]
+    assert "当前可用列" in str(damaged) and "new_carrier" in str(damaged)
+    assert poll() == damaged
+    result = search()
+    assert "main_carrier" in str(result["content"]) and "new_carrier" in str(result["content"])
+    assert metric(result)["description"] == metric(initial)["description"]
+    assert (
+        not {"base_table_refs", "dialect_expressions", "required_filters"} & metric(result).keys()
+    )
+    # Pre-upgrade resolved sessions only persisted CliClarification.selected_option_key
+    # without decision["resolved_key"]. Re-searching must still honor the card choice.
+    from sqlalchemy import select
+
+    from semantica_agent.modules.mcp.models import McpSession
+
+    with warehouse[2].begin() as db:
+        sess = db.scalar(select(McpSession).where(McpSession.project_id == "proj_dw"))
+        old_decision = dict(sess.decision)
+        old_decision.pop("resolved_key", None)
+        old_decision.pop("physical_drift", None)
+        sess.decision = old_decision
+    legacy_res = search()
+    assert "main_carrier" in str(legacy_res["content"])
+    assert (
+        not {"base_table_refs", "dialect_expressions", "required_filters"}
+        & metric(legacy_res).keys()
+    )
+    column["column_name"] = "main_carrier"
+    _next(warehouse)
+    assert "dialect_expressions" in metric(search())
+    assert "new_carrier" not in str(poll())
+
+
+def test_inspect_live_dependencies_blocks_incompatible_join_and_blocked_dialect():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.chat.grounding import check_active_physical_drift
+    from semantica_agent.modules.mcp.evidence import inspect_live_dependencies
+    from semantica_agent.modules.query.live_schema import catalog_from_manifest
+
+    t_left = "hive.dw.orders"
+    t_right = "hive.dw.carriers"
+    nodes = [
+        dict(
+            id="table:" + t_left,
+            zone="B",
+            kind="table",
+            sources=[],
+            payload=dict(
+                table_fqn=t_left,
+                query_policy="queryable",
+                partition_columns=[],
+                columns=[
+                    dict(name="carrier_id", data_type="STRING"),
+                    dict(name="amount", data_type="DECIMAL(10,2)"),
+                ],
+            ),
+        ),
+        dict(
+            id="table:" + t_right,
+            zone="B",
+            kind="table",
+            sources=[],
+            payload=dict(
+                table_fqn=t_right,
+                query_policy="queryable",
+                partition_columns=[],
+                columns=[
+                    dict(name="carrier_id", data_type="BIGINT"),
+                    dict(name="carrier_name", data_type="STRING"),
+                ],
+            ),
+        ),
+        dict(
+            id="dataset:orders",
+            zone="C",
+            kind="dataset",
+            sources=["table:" + t_left],
+            payload=dict(table_ref=t_left),
+        ),
+        dict(
+            id="dataset:carriers",
+            zone="C",
+            kind="dataset",
+            sources=["table:" + t_right],
+            payload=dict(table_ref=t_right),
+        ),
+        dict(
+            id="field:orders.carrier_id",
+            zone="C",
+            kind="field",
+            sources=["dataset:orders"],
+            payload=dict(table_ref=t_left, column="carrier_id"),
+        ),
+        dict(
+            id="field:orders.amount",
+            zone="C",
+            kind="field",
+            sources=["dataset:orders"],
+            payload=dict(table_ref=t_left, column="amount"),
+        ),
+        dict(
+            id="field:carriers.carrier_id",
+            zone="C",
+            kind="field",
+            sources=["dataset:carriers"],
+            payload=dict(table_ref=t_right, column="carrier_id"),
+        ),
+        dict(
+            id="field:carriers.carrier_name",
+            zone="C",
+            kind="field",
+            sources=["dataset:carriers"],
+            payload=dict(table_ref=t_right, column="carrier_name"),
+        ),
+        dict(
+            id="join:orders_carriers",
+            zone="C",
+            kind="join",
+            sources=["dataset:orders", "dataset:carriers"],
+            payload={
+                "from": "orders",
+                "to": "carriers",
+                "model": "sales",
+                "is_default_join": True,
+                "cardinality": "ManyToOne",
+                "join_keys": [{"from": "carrier_id", "to": "carrier_id"}],
+            },
+        ),
+        dict(
+            id="metric:sales",
+            zone="C",
+            kind="metric",
+            sources=["dataset:orders", "field:orders.amount"],
+            payload=dict(
+                model="sales",
+                dataset="orders",
+                expression=dict(sql="SUM(amount)"),
+                required_filters=[],
+            ),
+        ),
+    ]
+    view = dict(
+        graph=nodes,
+        evidence={n["id"]: n for n in nodes},
+        policy=dict(dialect="Doris"),
+        quarantine={},
+    )
+    live = catalog_from_manifest(view)
+    # Bilateral incompatible join keys (STRING vs BIGINT) must be flagged even when pinned==live.
+    findings = check_active_physical_drift(
+        view, ["metric:sales", "field:carriers.carrier_name"], live, dialect="Doris"
+    )
+    assert any("关联键类型不兼容" in f["message"] for f in findings)
+
+    # Blocked dialect (case-insensitive) hides SQL hints while keeping metric definition intact.
+    nodes[-1]["payload"]["blocked_dialects"] = ["doris"]
+    hit = dict(entity_ref="metric:sales", entity_kind="metric", description="销售额定义")
+    release_obj = SimpleNamespace(manifest=view)
+    from semantica_agent.modules.chat import grounding
+
+    orig = grounding.schema_for_turn
+    grounding.schema_for_turn = lambda *_a, **_kw: live
+    try:
+        drift = inspect_live_dependencies(None, release_obj, ["metric:sales"], hits=[hit])
+    finally:
+        grounding.schema_for_turn = orig
+    assert drift is not None and "不可执行" in drift["notice"]
+    assert "dialect_expressions" not in hit and hit["description"] == "销售额定义"
 
 
 def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):

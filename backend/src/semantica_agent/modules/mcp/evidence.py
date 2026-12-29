@@ -8,11 +8,12 @@ import yaml
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.builds.public_assets import definition, sections
+from semantica_agent.modules.builds.public_assets import definition
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.documents.snapshots import verified_payload
 from semantica_agent.modules.evaluation.recall import similar_tickets
 from semantica_agent.modules.retrieval import ranking
+from semantica_agent.modules.retrieval.catalog import visible_sections
 from semantica_agent.modules.retrieval.postgres import contains_term
 from semantica_agent.modules.retrieval.schemas import DebugSearch
 from semantica_agent.modules.semantics.validator import validate_zone_c_path
@@ -160,7 +161,6 @@ def search(state, actor, context, args):
     chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"} if "A" in zones else {}
     nodes = visible_nodes(view) if "B" in zones or "C" in zones else {}
     evidence = dict(context.evidence)
-    drift = metric_drift(state, release, hits) if actor.project_type == "warehouse" else {}
     for hit in hits:
         if hit.zone not in zones:
             continue
@@ -198,12 +198,8 @@ def search(state, actor, context, args):
                 start_line=hit.start_line,
                 end_line=hit.end_line,
             )
-            extra = {}
-            if hit.kind == "metric" and actor.project_type == "warehouse" and ref not in drift:
-                extra = metric_fields(node, nodes, view["policy"]["dialect"])
             data["c_zone_hits"].append(
                 dict(
-                    **extra,
                     entity_ref=ref,
                     entity_kind=hit.kind,
                     display_name=hit.title,
@@ -232,8 +228,6 @@ def search(state, actor, context, args):
         )
     context.evidence = evidence
     notices = ["仅展示有限候选。未命中或来源关闭不能证明知识不存在。"]
-    for ref, reason in drift.items():
-        notices.append(f"{ref} 仅供解释，{reason}。")
     if release.a_frozen:
         notices.append("A 区已冻结，在线问答不读取历史文档或相似工单。")
     elif "A" in zones and not release.a_recall_enabled:
@@ -669,43 +663,109 @@ def read(state, context, args, *, structured=False, prior_usage=0):
     return "\n".join(line["text"] for line in lines)
 
 
-def metric_drift(state, release, hits):
-    """Check only the physical dependencies of returned metrics in one B_latest read."""
-    from semantica_agent.modules.query.live_schema import (
-        check_physical_drift,
-        referenced_tables_for_refs,
-        resolve_live_schema,
+def project_metrics(state, release, hits, selected_refs):
+    """Check the final MCP page, including citations added by choice resolution."""
+    drift = inspect_live_dependencies(state, release, selected_refs, hits=hits)
+    return drift["notice"] if drift else ""
+
+
+def inspect_live_dependencies(state, release, selected_refs, *, hits=()):
+    """Check final references and project SQL hints only for independently verified metrics."""
+    from semantica_agent.modules.chat.grounding import (
+        active_physical_tables,
+        check_active_physical_drift,
+        format_drift_notice,
+        schema_for_turn,
     )
 
-    refs = sorted({hit.ref for hit in hits if hit.zone == "C" and hit.kind == "metric"})
-    if not refs:
-        return {}
+    metrics = {h["entity_ref"]: h for h in hits if h["entity_kind"] == "metric"}
+    selected = set(selected_refs or ())
+    dimensions = {ref for ref in selected if not ref.startswith("metric:")}
+    scopes = {ref: {ref, *dimensions} for ref in sorted(selected - dimensions)}
+    if dimensions and not scopes:
+        scopes[None] = dimensions
+    for ref, hit in metrics.items():
+        scopes.setdefault(ref, {ref})
+        for key in ("base_table_refs", "required_filters", "dialect_expressions"):
+            hit.pop(key, None)
+    if not scopes:
+        return None
     view = release.manifest
-    tables = referenced_tables_for_refs(view, refs)
+    dialect = view["policy"]["dialect"]
+    nodes = visible_nodes(view)
+    active = {
+        ref: active_physical_tables(view, scope, dialect=dialect) for ref, scope in scopes.items()
+    }
+    tables = set().union(*active.values())
     if not tables:
-        return {}
+        return None
+    # A new B batch must never introduce a previously invisible table into MCP.
+    visible = {
+        t
+        for t in tables
+        if "table:" + t in nodes
+        and nodes["table:" + t]["zone"] == "B"
+        and nodes["table:" + t]["payload"].get("query_policy") == "queryable"
+    }
     try:
-        with Session(state.engine) as db:
-            schema = resolve_live_schema(
-                db,
-                state.settings,
-                release.project_id,
-                tables,
-                expected_scope_hash=view["scope_hash"],
-            )
+        schema = schema_for_turn(state, release, visible) if visible else None
     except AppError as exc:
         if exc.code != "SNAPSHOT_STALE":
             raise
-        return dict.fromkeys(refs, "最新物理快照无法核验")
-    return {
-        ref: findings[0]["message"]
-        for ref in refs
-        if (findings := check_physical_drift(view, [ref], schema))
-    }
+        return dict(
+            notice="最新物理快照无法核验，指标仅供解释。", findings=[dict(kind="snapshot_stale")]
+        )
+    damaged = []
+    findings = {}
+    dialect_blocked = []
+    for ref, scope in scopes.items():
+        if dialect and any(
+            dialect.lower()
+            in {
+                d.lower()
+                for d in (nodes.get(item, {}).get("payload", {}).get("blocked_dialects") or ())
+            }
+            for item in scope
+        ):
+            if ref:
+                dialect_blocked.append(ref)
+            continue
+        if active[ref] - visible:
+            # Never persist a hidden name, including in structured decision data.
+            findings[None, None] = dict(kind="restricted")
+        elif errors := check_active_physical_drift(view, scope, schema, dialect=dialect):
+            for error in errors:
+                compact = dict(error)
+                if "available_columns" in compact:
+                    compact["available_columns"] = compact["available_columns"][:15]
+                findings[error["table_fqn"], error["column"]] = compact
+        else:
+            if ref in metrics:
+                metrics[ref].update(metric_fields(nodes[ref], nodes, dialect, active=active[ref]))
+            continue
+        if ref:
+            damaged.append(ref)
+    if not findings and not dialect_blocked:
+        return None
+    parts = []
+    if findings:
+        notice, _ = format_drift_notice(findings.values())
+        prefix = "、".join(damaged) + " 仅供解释。" if damaged else ""
+        parts.append(prefix + notice)
+    if dialect_blocked:
+        parts.append("、".join(dialect_blocked) + f" 当前方言 {dialect} 不可执行，仅供解释。")
+    all_findings = list(findings.values())
+    if dialect_blocked:
+        all_findings.extend(dict(kind="dialect_blocked", ref=ref) for ref in dialect_blocked)
+    return dict(notice=" ".join(parts), findings=all_findings)
 
 
-def metric_fields(node, nodes, dialect):
+def metric_fields(node, nodes, dialect, *, active=None):
     """Follow visible structural dependencies to queryable table cards."""
+    payload = node["payload"]
+    blocked_dialects = {d.lower() for d in payload.get("blocked_dialects", ())}
+    if dialect and dialect.lower() in blocked_dialects:
+        return {}
     pending = [node["id"]]
     seen = set()
     tables = set()
@@ -724,13 +784,14 @@ def metric_fields(node, nodes, dialect):
             and dependency.get("sql_eligible") is not False
         ):
             pending.extend(dependency["sources"])
+    if active is not None:
+        tables.intersection_update(active)
     if not tables:
         return {}
-    payload = node["payload"]
     expr = payload["expression"]
     expressions = {dialect.lower(): expr["sql"]} if dialect else {}
     for item in expr.get("nonportable_dialects", []):
-        if item["dialect"] not in payload.get("blocked_dialects", []):
+        if item["dialect"].lower() not in blocked_dialects:
             expressions[item["dialect"].lower()] = item["expression"]
     return dict(
         base_table_refs=sorted(tables),
@@ -767,11 +828,14 @@ def read_c(release, context, refs, args, *, prior_usage=0):
     links = []
     dependencies = set()
     if node["kind"] == "knowledge":
-        chapters = {s["section_anchor"]: (s, body) for s, body in sections(view, node)}
+        chapters = {s["section_anchor"]: (s, body) for s, body in visible_sections(view, node)}
+        if not grant.get("whole_topic") and grant["anchor"] not in chapters:
+            raise unavailable()
         if "anchor" not in args:
             if "start_line" in args or "end_line" in args or not chapters:
                 raise unavailable()
-            # S17 withdraws the entire topic if any paragraph loses its approval.
+            if len(chapters) != len(node["payload"]["sections"]):
+                raise unavailable()
             text = node["payload"]["markdown"]
         else:
             if args["anchor"] not in chapters:
@@ -789,23 +853,28 @@ def read_c(release, context, refs, args, *, prior_usage=0):
             raise AppError.invalid("ANCHOR_REQUIRED", "请选择本次获准的资产锚点")
         if grant["anchor"] != node["id"]:
             raise unavailable()
-        asset = definition(node, nodes)
-        dependencies.update(ref for ref in node["sources"] if ref in nodes)
+        visible_c = {
+            ref: item
+            for ref, item in nodes.items()
+            if item["kind"] != "knowledge" or visible_sections(view, item)
+        }
+        asset = definition(node, visible_c)
+        dependencies.update(ref for ref in node["sources"] if ref in visible_c)
         dependencies.update(rule["ref"] for rule in asset.get("rules", []))
         for ref in node["sources"]:
-            target = nodes.get(ref)
+            target = visible_c.get(ref)
             if not target or target["kind"] not in {"metric", "pending_metric", "knowledge"}:
                 continue
             topic = target["kind"] == "knowledge"
             if topic:
                 # Only a verified outgoing reference grants the visible topic. A search
                 # hit on its own still authorizes just the returned chapter anchor.
-                chapters = sections(view, target)
-                first = next(chapters, None)
-                if first is None:
-                    raise unavailable()
-                locator = location(target, first[0])
-                locator["section_count"] = 1 + sum(1 for _ in chapters)
+                chapters = visible_sections(view, target)
+                if not chapters:
+                    dependencies.discard(ref)
+                    continue
+                locator = location(target, chapters[0][0])
+                locator["section_count"] = len(chapters)
             else:
                 locator = location(target)
             register(grants, release, target, locator, whole_topic=topic)

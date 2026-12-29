@@ -353,6 +353,31 @@ def test_revoked_specific_metric_cannot_substitute_shorter_visible_metric(snapsh
     assert "不可泄露" not in decision.reason and "机票净销售额" not in decision.reason
 
 
+def test_selected_remote_dimension_rechecks_column_and_type(warehouse):
+    from test_join_proofs import METRIC, approved
+    from warehouse_build_helpers import _next
+
+    client, gateway, *_ = warehouse
+    prepare_warehouse(warehouse)
+    approved(client)
+    current = release(warehouse)()
+    column = next(row for row in gateway.tables_rows if row["column_name"] == "os_platform_code")
+    column["column_name"] = "new_platform"
+    _next(warehouse)
+    hit = dict(entity_ref=METRIC, entity_kind="metric", description="出票张数")
+    assert not evidence.project_metrics(client.app.state, current, [hit], [METRIC])
+    assert hit["dialect_expressions"]
+    selected = [METRIC, "binding:air__terminal_android"]
+    notice = evidence.project_metrics(client.app.state, current, [hit], selected)
+    assert "os_platform_code" in notice and "new_platform" in notice and "当前可用列" in notice
+    assert hit["description"] == "出票张数" and "dialect_expressions" not in hit
+    column.update(column_name="os_platform_code", data_type="BIGINT")
+    _next(warehouse)
+    notice = evidence.project_metrics(client.app.state, current, [hit], selected)
+    assert "类型已变化" in notice and "os_platform_code" in notice
+    assert "dialect_expressions" not in hit
+
+
 def test_active_physical_drift_ignores_unused_optional_dimensions(snapshot):
     from semantica_agent.modules.chat.grounding import (
         active_physical_tables,
@@ -385,6 +410,19 @@ def test_active_physical_drift_ignores_unused_optional_dimensions(snapshot):
     assert dim_table in active_physical_tables(view, [metric["id"], "binding:dim_terminal"])
     findings = check_active_physical_drift(view, [metric["id"], "binding:dim_terminal"], schema)
     assert findings and findings[0]["kind"] == "table_missing"
+
+    # The CLI must ground the same active scope, even if the metric was
+    # supplemented after ranking. Missing non-published tables stay unnamed.
+    def project(*extra):
+        hit = dict(entity_ref=metric["id"], entity_kind="metric")
+        notice = evidence.project_metrics(None, current, [hit], [metric["id"], *extra])
+        return hit, notice
+
+    plain, notice = project()
+    assert not notice and "dialect_expressions" in plain
+    grouped, notice = project("binding:dim_terminal")
+    assert "仅供解释" in notice and dim_table not in notice
+    assert "dialect_expressions" not in grouped
 
     wide_cols = [f"col_{i:04d}" for i in range(1500)]
     notice, exposed = format_drift_notice(

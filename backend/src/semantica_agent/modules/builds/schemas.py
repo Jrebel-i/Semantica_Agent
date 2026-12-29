@@ -13,7 +13,16 @@ class BuildInput(BaseModel):
     trigger_reason: str = Field(min_length=1, max_length=200)
 
 
+class IndexZone(BaseModel):
+    zone: Literal["A", "B", "C"]
+    graph_count: int = Field(ge=0)
+    chunk_count: int = Field(ge=0)
+
+
 class BuildItem(BaseModel):
+    index_zones: list[IndexZone] | None = None
+    published_at: str | None = None
+    retry_pending: bool = False
     document_mode: Literal["bootstrap", "continuous", "frozen"] | None = None
     online_recall: bool | None = None
     storage_backend: Literal["postgresql"]
@@ -37,6 +46,11 @@ class BuildItem(BaseModel):
 
 
 class BuildPage(PaginatedData[BuildItem]):
+    latest_b_version: str | None = None
+    b_index_equivalent: bool = False
+    latest_c_commit: str | None = None
+    latest_c_evidence_pending: bool = False
+    focused_job: BuildItem | None = None
     active_job_id: str | None
     current: BuildItem | None
 

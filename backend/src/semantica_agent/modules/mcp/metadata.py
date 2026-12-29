@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.dimensions import binding_literal
 from semantica_agent.modules.builds.views import read_release
+from semantica_agent.modules.query.grain import types_compatible
 from semantica_agent.modules.warehouse.published_lineage import trace
 
 from .evidence import bind, effective_grain, unavailable, visible_nodes
@@ -43,13 +44,18 @@ def _join_hint(node, nodes, tables, requested, defaults):
     side_cols = ([], [])
     for pair in pairs:
         columns = []
+        types = []
         for idx, (side, dataset, name) in enumerate(zip(sides, datasets, names, strict=True)):
             field = nodes.get(f"field:{dataset}.{pair[side]}")
             column = field and field["payload"].get("column")
-            if not column or not any(c["name"] == column for c in tables[name]["columns"]):
+            physical = next((c for c in tables[name]["columns"] if c["name"] == column), None)
+            if not column or not physical:
                 return None
+            types.append(physical["data_type"])
             columns.append(column)
             side_cols[idx].append(column)
+        if not types_compatible(*types):
+            return names[0], None
         keys.append(columns)
     for idx, name in enumerate(names):
         if len(set(side_cols[idx])) != len(side_cols[idx]):
@@ -77,11 +83,15 @@ def _describe(view, tables, names):
             defaults[(node["payload"]["from"], node["payload"]["to"])] += 1
     bindings = defaultdict(set)
     joins = defaultdict(list)
+    skipped_join = False
     for node in nodes.values():
         if node["kind"] == "join":
             if hint := _join_hint(node, nodes, tables, requested, defaults):
                 start, recommendation = hint
-                joins[start].append(recommendation)
+                if recommendation is None:
+                    skipped_join = True
+                else:
+                    joins[start].append(recommendation)
             continue
         if node["kind"] not in ("field", "binding"):
             continue
@@ -118,7 +128,10 @@ def _describe(view, tables, names):
                 recommended_join_keys=joins[name],
             )
         )
-    return dict(tables=rows), "表粒度仅供核对。未映射列仅供发现，加工血缘不能证明关联键。"
+    notice = "表粒度仅供核对。未映射列仅供发现，加工血缘不能证明关联键。"
+    if skipped_join:
+        notice += "固定发布中类型不兼容的关联键已省略。"
+    return dict(tables=rows), notice
 
 
 def _concepts(view):
@@ -241,6 +254,79 @@ def _lookup(view, tables, args, knowledge):
     return dict(matches=matches[:limit]), notice
 
 
+def _describe_live(state, release, tables, names):
+    """Keep the pinned projection and check only its requested tables and join endpoints."""
+    from semantica_agent.modules.chat.grounding import format_drift_notice, schema_for_turn
+
+    data, notice = _describe(release.manifest, tables, names)
+    rows = data["tables"]
+    targets = {hint["to"] for row in rows for hint in row["recommended_join_keys"]}
+    try:
+        schema = schema_for_turn(state, release, set(names) | targets)
+    except AppError as exc:
+        if exc.code != "SNAPSHOT_STALE":
+            raise
+        if targets:
+            notice += "最新快照无法核验的关联键已省略。"
+        for row in rows:
+            row["recommended_join_keys"] = []
+        return data, notice + "仅展示固定发布结构，最新物理快照无法核验。"
+
+    def verified_types(name, keys):
+        target = schema.get_table(name)
+        pinned = tables[name]
+        if not target or tuple(pinned["partition_columns"]) != target.partition_columns:
+            return None
+        types = {c["name"]: c["data_type"] for c in pinned["columns"]}
+        if all(target.column_types.get(k) == types[k] for k in keys):
+            return target.column_types
+        return None
+
+    findings = []
+    skipped_join = False
+    for row in rows:
+        name = row["table_fqn"]
+        valid = []
+        for hint in row["recommended_join_keys"]:
+            pairs = list(hint["keys"])
+            if hint["partition_alignment"]:
+                pairs.append(hint["partition_alignment"])
+            left = verified_types(name, (a for a, _ in pairs))
+            right = verified_types(hint["to"], (b for _, b in pairs))
+            if left and right and all(types_compatible(left[a], right[b]) for a, b in pairs):
+                valid.append(hint)
+        if len(valid) != len(row["recommended_join_keys"]):
+            skipped_join = True
+        row["recommended_join_keys"] = valid
+        live = schema.get_table(name)
+        pinned = {c["name"]: c["data_type"] for c in row["columns"]}
+        if not live:
+            message = f"{name} 已不在最新可查询快照中。"
+        elif (
+            pinned != live.column_types
+            or tuple(tables[name]["partition_columns"]) != live.partition_columns
+        ):
+            changed = sorted(k for k, v in pinned.items() if live.column_types.get(k) != v)
+            message = f"{name} 的列或分区结构已变化。"
+            if changed:
+                message += "已移除或类型变化的列包括 " + "、".join(changed[:10]) + "。"
+        else:
+            continue
+        findings.append(
+            dict(
+                table_fqn=name,
+                message=message,
+                available_columns=sorted(live.column_names) if live else [],
+            )
+        )
+    if findings:
+        detail, _ = format_drift_notice(findings, header="表结构来自固定发布，请核对最新数仓快照。")
+        notice += detail
+    if skipped_join:
+        notice += "最新快照无法核验的关联键已省略。"
+    return data, notice
+
+
 def query(state, context, project_type, name, args):
     release = read_release(
         state.engine,
@@ -271,4 +357,4 @@ def query(state, context, project_type, name, args):
     }
     if name == "lookup_dim_values":
         return _lookup(view, tables, args, False)
-    return _describe(view, tables, args["table_fqns"])
+    return _describe_live(state, release, tables, args["table_fqns"])

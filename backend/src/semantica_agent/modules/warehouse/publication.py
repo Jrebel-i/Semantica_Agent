@@ -230,25 +230,41 @@ def _counts(session, batch):
     return prior
 
 
-def _drop_reason(session, previous, counts, config):
-    prior = _counts(session, previous)
+def _drop_check(session, previous, counts, config):
+    prior = _counts(session, previous) if previous else {}
+    if not prior and not counts:
+        return "tables=0", dict(metric="tables", before=0, after=0)
 
-    def check(metric, before, after, limit):
+    def check(metric, before, after, limit, table=None):
         if before and ((before - after) / before > limit or (metric == "tables" and not after)):
-            return f"baseline={previous.batch_id} {metric}={before}->{after} max_drop={limit}"
+            reason = (
+                f"baseline={previous.batch_id} {table or metric}={before}->{after} max_drop={limit}"
+            )
+            return reason, dict(
+                metric=metric,
+                baseline_batch_id=previous.batch_id,
+                table_fqn=table,
+                before=before,
+                after=after,
+                max_drop_ratio=limit,
+            )
         return None
 
-    reason = check("tables", len(prior), len(counts), config.max_table_drop_ratio) or check(
+    result = check("tables", len(prior), len(counts), config.max_table_drop_ratio) or check(
         "columns", sum(prior.values()), sum(counts.values()), config.max_column_drop_ratio
     )
-    if reason:
-        return reason
+    if result:
+        return result
     for name in sorted(counts.keys() & prior.keys()):
-        if reason := check(
-            name, prior[name], counts[name], config.max_single_table_column_drop_ratio
+        if result := check(
+            "single_table_columns",
+            prior[name],
+            counts[name],
+            config.max_single_table_column_drop_ratio,
+            name,
         ):
-            return reason
-    return None
+            return result
+    return None, None
 
 
 def _policy_snapshot(config, previous, published=None):
@@ -268,13 +284,11 @@ def stage(
     counts: dict[str, int],
     *,
     session: Session,
-) -> str | None:
+) -> tuple[str | None, dict | None]:
     from .snapshot_store import digest
 
     manifest = manifest_for(batch, tables)
-    reason = _drop_reason(session, previous, counts, config) if previous else None
-    if not counts and not reason:
-        reason = "tables=0"
+    reason, detail = _drop_check(session, previous, counts, config)
     # Only the opt-in legacy cap accumulates removals against the last release.
     # A policy relaxation during polling must not silently authorize an earlier pull.
     original = json.loads(batch.scope_snapshot_json)
@@ -298,7 +312,7 @@ def stage(
         manifest, sort_keys=True, ensure_ascii=False, separators=(",", ":")
     )
     batch.manifest_sha256 = digest(manifest)
-    return reason
+    return reason, detail
 
 
 def _changes(session, batch, previous, manifest, limit):
@@ -384,6 +398,14 @@ def checked_manifest(session, config, batch):
 
 
 def check_delivery(session: Session, root: Path, config: DtbPullConfig, batch: DtbPullBatch) -> str:
+    verified_delivery_tables(session, root, config, batch)
+    return batch.manifest_sha256
+
+
+def verified_delivery_tables(
+    session: Session, root: Path, config: DtbPullConfig, batch: DtbPullBatch
+) -> list[ZoneBTableSnapshot]:
+    """Return the same rows verified against the manifest and the read-only delivery."""
     from .snapshot_store import verify
 
     manifest, tables = checked_manifest(session, config, batch)
@@ -393,7 +415,7 @@ def check_delivery(session: Session, root: Path, config: DtbPullConfig, batch: D
         raise AppError.conflict("SNAPSHOT_NOT_DELIVERED", "只读快照尚未交付") from exc
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise AppError.conflict("SNAPSHOT_INVALID", "只读快照与清单不符") from exc
-    return batch.manifest_sha256
+    return tables
 
 
 def enqueue_verified(
@@ -425,8 +447,10 @@ def enqueue_verified(
     scope = json.loads(batch.scope_snapshot_json)
     published = _published_baseline(session, batch) if config.max_deletions and previous else None
     if any(scope.get(k) != v for k, v in _policy_snapshot(config, previous, published).items()):
-        reason = (
-            _drop_reason(session, previous, _counts(session, batch), config) if previous else None
+        reason, detail = (
+            _drop_check(session, previous, _counts(session, batch), config)
+            if previous
+            else (None, None)
         )
         limit = config.max_deletions
         if limit and not reason:
@@ -443,14 +467,17 @@ def enqueue_verified(
             batch.updated_at = ts
             batch.deletion_inference_allowed = False
             batch.integrity_checks_json = json.dumps(
-                {**json.loads(batch.integrity_checks_json), "circuit_breaker_reason": reason}
+                {
+                    **json.loads(batch.integrity_checks_json),
+                    "circuit_breaker_reason": reason,
+                    "circuit_breaker_detail": detail,
+                }
             )
             require_clean(batch)
     batch.build_job_id = f"job_{uuid4().hex[:12]}"
     config.current_batch_id = batch.batch_id
     session.get(Project, batch.project_id).b_table_count = len(json.loads(batch.table_fqns_json))
     batch.snapshot_status = "imported"
-    batch.build_status = "queued"
     batch.updated_at = ts
     from ..jobs.dispatch import register
 

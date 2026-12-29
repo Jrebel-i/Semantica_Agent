@@ -148,7 +148,7 @@ S17.5 的证据事件与固定发布回读见下文。
 - 未形成提案的覆盖分歧可由审校人调用 `POST /api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/metric-impact`，提交 `release_id`、`ref`、执行 `version`、规则 `fingerprint` 及 `cause_code`。沿用 S16 冻结来源授权，另需 `ask:chat`。冲突须匹配原规则的目标或对照项，必要例外或范围不明须指向必要陈述。未确认的分歧沿用原候选阻断流程。两个接口均返回信封内的原因 ID 字符串。发布、证据或执行版本冲突返回 409，拒绝以 Markdown 推断执行资格。
 - 运行时账本按项目、稳定引用、定义摘要、原因码和触发证据去重。物理批次、关联报告、来源事件和证据核验另产生 `physical`、`join_proof`、`source_withdrawn`、`evidence_damaged`。固定发布展开公式和声明依赖，环及其下游隔离。禁用时 `sql_eligible=false`。历史负面记录独立于生效指针。
 - 解除业务原因时，在修复提案审批并提交后，用该提案的修订和证据摘要调用第一条接口，`recovery_for` 指定原原因 ID，`ref` 和 `cause_code` 必须一致。此操作只登记待发布复核。构建复查目标审批、提交、定义、执行条件及资格，成功发布才封存对应 `recovery_proofs`。按 [ADR 0004](../adr/0004-declarative-bc-reconciliation.md)，B 区物理缺列/漂移改为实时契约核验，不再跨批次累计持久化恢复依据；关联仍须重新取得有效质量证明。其他未解的非 B 治理原因（`evidence_damaged`、`source_withdrawn`、`business_conflict`、`missing_exception`、`deprecated`、人工确认的业务 `unknown`）仍然阻断，旧版不继承新证明。
-- `GET /api/v1/builds/{project_id}/jobs` 返回 `impacts_verified` 和 `impacts[]`。当生效清单与发布摘要不一致时，`impacts_verified=false`，空列表不代表安全，工作台显示「当前发布清单摘要无法核验，影响状态未知」。清单可核验时，工作台与查询按相同的实时关联证明、最新物理批次和禁用账本判定。列表按当前发布返回 `ref`、`status`（`hidden`、`quarantine`、`recovered`）及 `causes[]`。每项包含 `id`、原因源头 `ref`、`definition_sha256`、`cause_code`、`reason`、`trigger_evidence` 和可空 `recovery_basis`。空恢复依据表示仍阻断。只返回标识、批次、摘要或提交等定位信息。十个 MCP 工具及其 Schema 保持不变。
+- 按 [ADR 0005](../adr/0005-pure-index-build-and-live-sql-schema.md)，构建与影响核验解耦：`GET /api/v1/builds/{project_id}/jobs` 在同一读视图返回 `current`、`active_job_id`、`latest_b_version`、`b_index_equivalent`、`latest_c_commit`、`latest_c_evidence_pending`，并支持可选 `job_id` 参数返回同项目 `focused_job`；作业项携带 `index_zones`、`published_at`、`reused_chunks`、`retry_pending`。`GET /api/v1/builds/{project_id}/dtb-pull` 批量派生 9 态 `build_status`，返回页无关 `latest_collection_batch`、统一解析的 `current_batch_id` 与结构化 `circuit_breaker_detail`。物理漂移与取数资格按最新已交付 `B_latest` 实时核验。十个 MCP 工具及其 Schema 保持不变。
 
 - `mapping-ledger` 和 `entities/scenarios` 只指定 `commit_sha` 时，专题须在该提交的每份已发布证据清单中都可见。缺少可核验发布时不输出专题。`published?release_id=…` 则按指定发布的审批修订判定。发现快照或审批损坏时持久化 `evidence_damaged`，即使还原底层数据，原审批仍被隔离。后续版本需通过替换受损依据的审校和发布。历史引用按项目类型处理，数仓过滤撤回来源和不可见专题，纯知识项目保留已签发的历史锚点。
 - 关联质量证明按关联引用和报告摘要归类，过期、撤销、报告不可核验均为 `join_proof` 且独立生效。B 区物理缺列或类型漂移改为基于 `B_latest` 实时核验（存量账本按单条原因 ID 剥离历史 B 物理原因，不误删同一资产上的非 B 治理限制），不再逐批累计物理恢复依据；缺失物理依赖的路径仅可解释、不可生成 SQL，待 B 恢复或 C 修复发布后自动恢复。业务冲突、必要例外、废弃和范围不明按所读定义摘要判定。部分裁决发布把尚未解除的同指标原因绑定到该次发布的定义，不反向污染其他历史定义。恢复可匹配目标文件实际提交或候选树提交，仍须核对目标审批修订。
@@ -281,15 +281,18 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | 编辑、送审、裁决 | S06 场景草稿复用 S11 手工稿。编辑核对 `knowledge:assets`，裁决另验 `distill:manage`，按修订返回冲突与裁决结果。沿用手工入口，不增加蒸馏通道 | S15-A1 至 A3 |
 | 原子提交、状态与兼容性 | S06 核验获批内容并提交，S11 跟踪构建请求，S07 提供实际发布与回滚状态。沿用 S06 导出约束 | S15-A3、A4 |
 
-## [S07](07-builds.md) · 3 项
+## [S07](07-builds.md) · 纯索引构建与发布
 
-已移除工作台 `/builds/diff` 入口、`BuildDiffEntry` 模型及 `GET /builds/{project_id}/jobs` 的 `risk`、`cursor` 查询参数。作业列表仍按 `page`、`page_size` 分页。`BuildDiff` 保留表计数、文档变更、影响、禁用、未知血缘和门禁状态。读取历史 `report_json` 时忽略 `entries` 和 `next_cursor`，响应不再返回这两个字段。
+已移除旧 `/builds/diff`、`BuildDiff` 报告与 `dtb_pull_batches.build_status` 静态存储列（迁移 `0075_derive_build_status`），完整请求与响应定义以 `web/contract/openapi.json` 为准。
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
-| GET | `/builds/{project_id}/jobs` | `builds:manage` |
-| POST | `/builds/{project_id}/jobs` | `builds:manage`。提交 full 或 incremental 和 trigger_reason，不接受影子发布参数 |
-| POST | `/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage` |
+| GET | `/builds/{project_id}/jobs` | `builds:manage`。按 `page`、`page_size` 分页，支持可选 `job_id` 精确定位同项目 `focused_job`，返回 `current`、来源比对与 `latest_c_evidence_pending` |
+| POST | `/builds/{project_id}/jobs` | `builds:manage`。提交 `full` 或 `incremental` 与 `trigger_reason`，不接受影子发布参数 |
+| POST | `/builds/{project_id}/coldstart` | `builds:manage`。空 A、空 C 的活跃数仓项目首次 R0 纯 B 冷启动构建 |
+| GET | `/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage`。只读预览回滚目标与当前发布差异 |
+| POST | `/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage`。携带 `expected_release_id` 确认切换生效发布 |
+| GET / POST | `/builds/{project_id}/zone-a-policy` | `builds:manage` + `knowledge:assets` + `iam:grant_users`。预览或提交 A 区治理策略切换 |
 
 ## [S08](08-retrieval-mcp.md) · 1 项
 

@@ -196,7 +196,7 @@ it('discards delayed plans after input and project changes', async () => {
 
 const page = { page: 1, page_size: 20, total: 0, total_pages: 0, items: [], current: null, active_job_id: null };
 function builds(p = project) {
-  return <MemoryRouter><BuildPanel project={p} canDebug={false} canGovernDocuments={false} /></MemoryRouter>;
+  return <MemoryRouter><BuildPanel project={p} canReview={false} canAlign={false} canDebug={false} canGovernDocuments={false} /></MemoryRouter>;
 }
 
 it.each([200, 409, 500])('submits R0 once without a body and refreshes history after HTTP %i', async status => {

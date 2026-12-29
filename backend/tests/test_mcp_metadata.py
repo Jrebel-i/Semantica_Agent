@@ -390,3 +390,57 @@ def test_swapped_statement_cannot_move_between_tasks(warehouse):
                 assert "etl_sql" not in task_data
             else:
                 assert original["redacted_sql"] in task_data["etl_sql"]
+
+
+def test_new_release_omits_incompatible_join_and_partition_keys(warehouse):
+    import pytest
+    from warehouse_build_helpers import _next
+
+    from semantica_agent.modules.query.grain import declared_join
+
+    client, gateway, *_ = warehouse
+    prepare_warehouse(warehouse)
+    first = release(warehouse)()
+    for column in ("terminal_id", "day_num"):
+        for row in gateway.tables_rows:
+            if row["table_name"] == TERMINALS.split(".")[-1]:
+                row["data_type"] = "BIGINT" if row["column_name"] == column else "STRING"
+        _next(warehouse)
+        current = release(warehouse)()
+        assert current.release_id != first.release_id
+        with pytest.raises(ValueError, match="关联键类型不兼容"):
+            declared_join(current.manifest, TICKETS, TERMINALS, None)
+        result = cli(client, suffix=column)("describe_tables", table_fqns=[TICKETS])
+        assert not result["structuredContent"]["tables"][0]["recommended_join_keys"]
+        assert "关联键已省略" in result["content"][1]["text"]
+
+
+def test_describe_reports_live_changes_without_replacing_published_columns(warehouse):
+    from warehouse_build_helpers import _next
+
+    client, gateway, *_ = warehouse
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    ask = cli(client)
+
+    def describe():
+        result = ask("describe_tables", table_fqns=[TICKETS])
+        assert not result["isError"], result
+        return result["structuredContent"]["tables"][0], result["content"][1]["text"]
+
+    original, _ = describe()
+    assert original["recommended_join_keys"]
+    column = next(
+        row
+        for row in gateway.tables_rows
+        if row["table_name"] == TICKETS.split(".")[-1] and row["column_name"] == "terminal_id"
+    )
+    column["column_name"] = "new_terminal"
+    _next(warehouse)
+    table, notice = describe()
+    assert table["columns"] == original["columns"]
+    assert not table["recommended_join_keys"]
+    assert "terminal_id" in notice and "new_terminal" in notice and "固定发布" in notice
+    column["column_name"] = "terminal_id"
+    _next(warehouse)
+    assert describe()[0] == original

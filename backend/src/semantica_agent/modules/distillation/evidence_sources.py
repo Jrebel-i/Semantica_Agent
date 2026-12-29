@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.modules.builds.delivery_identity import matches_snapshot
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.documents import notices, references
 from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
@@ -74,8 +75,7 @@ def _authorized_project(db, user_id, frozen, settings, *, metadata_only=False):
         require_permission(actor, permission, project_id=pid)
     project = db.get(Project, pid, populate_existing=True)
     seal = db.execute(
-        select(Build.published_digest, Build.storage_backend, Build.online_recall)
-        .where(
+        select(Build.published_digest, Build.storage_backend, Build.online_recall).where(
             Build.project_id == pid,
             Build.release_id == frozen["release_id"],
             Build.stage == "published",
@@ -123,7 +123,9 @@ def _authorized_project(db, user_id, frozen, settings, *, metadata_only=False):
             or not _scope(cfg, settings)[1]
         ):
             raise _stale()
-        stale |= batch.batch_id != frozen["b_snapshot_ref"]
+        stale |= not matches_snapshot(
+            db, pid, frozen["b_snapshot_ref"], batch.batch_id, release_id=frozen["release_id"]
+        )
     elif frozen["b_snapshot_ref"] is not None:
         raise _stale()
     if stale and not metadata_only:
