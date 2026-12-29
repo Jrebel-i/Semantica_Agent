@@ -94,7 +94,16 @@ def test_join_proof_and_invalidation_agree_at_all_three_query_boundaries(warehou
     client, _, factory, _ = warehouse
     release = approved_pair(warehouse)[0]()
     manifest = release.manifest
+    static_args = (manifest, SQL, "Doris", {TOTAL})
+    rejected, refs = validate(*static_args)
+    assert not rejected["valid"] and not refs and "dependency_digest" not in rejected
+    assert validate(*static_args, allow_manifest_fallback=True)[0]["valid"]
     with factory() as db:
+        with pytest.raises(AppError) as missing_batch:
+            live_schema_for(
+                db, client.app.state.settings, "proj_dw", dict(manifest, b_version=None)
+            )
+        assert missing_batch.value.code == "QUERY_PLAN_STALE"
         schema = live_schema_for(
             db,
             client.app.state.settings,

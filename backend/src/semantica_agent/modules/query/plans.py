@@ -26,7 +26,6 @@ from . import targets
 from .live_schema import (
     LiveSchemaCatalog,
     blocked_reason,
-    catalog_from_manifest,
     referenced_tables_for_refs,
     resolve_live_schema,
 )
@@ -248,7 +247,7 @@ def live_schema_for(
     db, settings, project_id, view, *, selected_refs=(), sql=None, dialect=None, physical_scope=None
 ):
     if not view.get("b_version"):
-        return catalog_from_manifest(view)
+        raise stale()
     tables = referenced_tables(
         view, selected_refs=selected_refs, sql=sql, dialect=dialect, physical_scope=physical_scope
     )
@@ -537,8 +536,9 @@ def submission_scope(db, settings, plan, *, tables=None, extra_refs=()):
     if not row or digest(row.manifest) != row.published_digest:
         raise stale()
     manifest = project_release(json.loads(row.manifest))
-    if manifest.get("b_version"):
-        check_scope(db, settings, pid, manifest)
+    if not manifest.get("b_version"):
+        raise stale()
+    check_scope(db, settings, pid, manifest)
     _, restricted = live_source_restrictions(db, pid, manifest, actor_user_id=plan.user_id)
     restrict(manifest, restricted)
     meta = plan.cli_request or {}
@@ -554,7 +554,7 @@ def submission_scope(db, settings, plan, *, tables=None, extra_refs=()):
             dialect=proof.get("dialect"),
             physical_scope=proof.get("physical_scope", proof.get("scope")),
         )
-    elif manifest.get("b_version"):
+    else:
         needed = set(tables) | frozen_tables(plan)
         needed |= referenced_tables_for_refs(
             manifest, set(plan.selected_refs) | set(proof.get("refs", ())) | set(extra_refs)
@@ -562,8 +562,6 @@ def submission_scope(db, settings, plan, *, tables=None, extra_refs=()):
         schema = resolve_live_schema(
             db, settings, pid, needed, expected_scope_hash=manifest.get("scope_hash")
         )
-    else:
-        schema = catalog_from_manifest(manifest)
     return SubmissionScope(manifest, plan.release_id, row.published_digest, schema)
 
 

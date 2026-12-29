@@ -2,6 +2,7 @@
 
 import json
 from copy import deepcopy
+from functools import partial
 
 import pytest
 import yaml
@@ -21,14 +22,17 @@ from test_mapping_physical import _tables
 from test_zone_b_publication import BASE, pull
 from test_zone_b_publication import warehouse as warehouse
 
+from semantica_agent.modules.query import validation
 from semantica_agent.modules.query.execution import Execution
-from semantica_agent.modules.query.validation import validate
 from semantica_agent.modules.semantics.dependencies import link_dependencies
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.native import validate_tree
 from semantica_agent.modules.semantics.physical import check_physical
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.snapshot_store import publish
+
+# These mapping fixtures intentionally have no live warehouse catalog.
+validate = partial(validation.validate, allow_manifest_fallback=True)
 
 GMV = "metric:air__gmv"
 OTHER = "metric:air__other_gmv"

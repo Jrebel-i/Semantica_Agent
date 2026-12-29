@@ -14,7 +14,7 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 
-from . import share_preview
+from . import journal, share_preview
 from .models import ChatRun, ChatSession, SharedSummary, ShareItem
 
 
@@ -62,7 +62,7 @@ def create(db, chat, payload, settings):
         if error.code != "CHAT_SHARE_UNSAFE":
             raise
         item = None
-    if not item or not hmac.compare_digest(
+    if not item or not _share_visible(db, run, {}) or not hmac.compare_digest(
         item.preview_digest.encode(), payload.preview_digest.encode()
     ):
         raise AppError.conflict("CHAT_SHARE_PREVIEW_STALE", "分享内容已变化，请重新核对预览")
@@ -92,7 +92,40 @@ def _item(share, run):
     )
 
 
+def _documents_visible(db, pid, release_id, cache):
+    from ..builds.policy import baseline
+    from ..builds.visibility import online_policy
+
+    key = pid, release_id
+    if key not in cache:
+        try:
+            view = baseline(db, pid, release_id)
+            cache[key] = not online_policy(db, view, release_id)[1]
+        except (AppError, KeyError, ValueError):
+            cache[key] = False
+    return cache[key]
+
+
+def _share_visible(db, run, cache):
+    if _documents_visible(db, run.project_id, run.release_id, cache):
+        return True
+    return not journal.document_answer(db, run)
+
+
+def visible_summary(db, pid, summary, cache=None):
+    # Clones outlive their source and share. Legacy copies lack provenance and
+    # must be treated as potentially document-derived when the project freezes.
+    if not summary:
+        return None
+    if summary.get("_document_answer") is not False and not _documents_visible(
+        db, pid, summary["release_id"], {} if cache is None else cache
+    ):
+        return None
+    return {key: summary[key] for key in SharedSummary.model_fields}
+
+
 def owned(db, chat):
+    cache = {}
     return [
         _item(s, r)
         for s, r in db.execute(
@@ -107,6 +140,7 @@ def owned(db, chat):
             )
             .order_by(ChatShare.created_at.desc(), ChatShare.share_id)
         )
+        if _share_visible(db, r, cache)
     ]
 
 
@@ -145,10 +179,17 @@ def access(db, actor, key, pid, *, operation: Literal["read", "clone", "revoke"]
             require_permission(principal, "ask:chat", project_id=source.project_id)
     except AppError:
         raise unavailable() from None
+    item = _item(share, run)
+    if not _share_visible(db, run, {}):
+        if not revoke:
+            raise unavailable()
+        item.question_summary = item.answer_summary = "原分享依据当前不可见。"
     if revoke:
         db.delete(share)
-    return _item(share, run), source
+    return item, source, run
 
 
-def copy_summary(item: ShareItem):
-    return item.model_dump(include=set(SharedSummary.model_fields))
+def copy_summary(db, item: ShareItem, run):
+    summary = item.model_dump(include=set(SharedSummary.model_fields))
+    summary["_document_answer"] = journal.document_answer(db, run)
+    return summary

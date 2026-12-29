@@ -151,9 +151,9 @@ def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
     from semantica_agent.modules.builds.views import (
         ReleaseView,
         _exclude_withdrawn,
-        effective_recall,
         hide_topics,
         live_source_restrictions,
+        online_policy,
         project_release,
         require_native_release,
     )
@@ -166,7 +166,7 @@ def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
         raise AppError.unavailable("RELEASE_INVALID", "发布清单无法核验")
     inputs = project_release(baseline(db, pid, release_id))
     require_native_release(project, inputs)
-    a_recall = effective_recall(db, inputs, release_id)
+    a_recall, a_frozen = online_policy(db, inputs, release_id)
     if inputs["b_version"]:
         check_scope(db, settings, pid, inputs)
     docs, blocked = live_source_restrictions(
@@ -192,6 +192,7 @@ def _snapshot_view(db, settings, project, release_id, *, actor_user_id):
         len(inputs["chunks"]) + len(inputs["graph"]),
         a_recall,
         withdrawn,
+        a_frozen=a_frozen,
     )
 
 
@@ -207,7 +208,7 @@ def _options_valid_in_view(ctx, release, options):
             refs.add(ref)
             continue
         path, sep, _ = ref.rpartition("#")
-        if not sep or not release.a_recall_enabled:
+        if not sep or release.a_frozen or not release.a_recall_enabled:
             raise AppError.conflict("INVALID_CLARIFICATION", "出处已不可用")
         if not any(
             c["zone"] == "A"
@@ -363,6 +364,15 @@ def _configuration(pool: PersonalModelPool, project: Project, config: ChatConfig
     )
 
 
+def _session_item(db, row, cache=None):
+    item = ChatSessionItem.model_validate(row)
+    if item.shared_summary and not shares.visible_summary(
+        db, row.project_id, row.shared_summary, cache
+    ):
+        item.shared_summary = None
+    return item
+
+
 def _insert_session(db, request, actor, project, pool, payload, share=None):
     config = _configuration(pool, project, payload)
     _build(db, request.app.state.settings, payload.agent_runner)
@@ -376,11 +386,11 @@ def _insert_session(db, request, actor, project, pool, payload, share=None):
         **config,
     )
     if share:
-        row.shared_summary = shares.copy_summary(share)
+        row.shared_summary = share
     db.add(row)
     db.flush()
     _audit(db, actor, request, "chat_cloned" if share else "chat_created", row)
-    return reply(request, ChatSessionItem.model_validate(row))
+    return reply(request, _session_item(db, row))
 
 
 @router.post("", status_code=201)
@@ -408,7 +418,7 @@ def get_chat_session(
     actor = require_actor(request, project_id=project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, actor, session_id, project_id)
-        result = ChatSessionItem.model_validate(row)
+        result = _session_item(db, row)
         runs, runs_truncated, events_truncated = journal.history_bounded(
             db,
             session_id,
@@ -447,7 +457,8 @@ def list_chat_sessions(
             ChatSession.pinned.desc(), ChatSession.updated_at.desc(), ChatSession.session_id.desc()
         )
         total, rows = scalar_page(db, query, (page - 1) * page_size, page_size)
-        items = [ChatSessionItem.model_validate(row) for row in rows]
+        cache = {}
+        items = [_session_item(db, row, cache) for row in rows]
         return reply(request, PaginatedData[ChatSessionItem].page_of(items, total, page, page_size))
 
 
@@ -517,7 +528,7 @@ def update_chat_session(
         if payload.pinned is None:
             row.updated_at = _utc_now(None)
         _audit(db, actor, request, action, row)
-        result = ChatSessionItem.model_validate(row)
+        result = _session_item(db, row)
         result.shares = shares.owned(db, row)
     cancel_runtime(state, stopped)
     for attempt in analyses:
@@ -537,6 +548,7 @@ def delete_chat_session(
 
         analyses = interrupt(db, session_id)
         files = execution.check_session_deletion(db, session_id)
+        result = _session_item(db, row)
         db.delete(row)
         _audit(db, actor, request, "chat_deleted", row)
     from semantica_agent.modules.query.result_export import cleanup
@@ -546,7 +558,7 @@ def delete_chat_session(
     if files:
         cleanup(request.app.state.engine, request.app.state.settings, files)
     cancel_runtime(request.app.state, stopped)
-    return reply(request, ChatSessionItem.model_validate(row))
+    return reply(request, result)
 
 
 @router.post(
@@ -803,7 +815,7 @@ def read_share(
 ) -> ApiEnvelope[ShareItem]:
     actor, scope = _actor_scope(request, project_id)
     with database_session(request.app.state.engine) as db:
-        item, _ = shares.access(db, actor, share_id, scope)
+        item, _, _ = shares.access(db, actor, share_id, scope)
         return reply(request, item)
 
 
@@ -813,7 +825,7 @@ def revoke_share(
 ) -> ApiEnvelope[ShareItem]:
     actor, scope = _actor_scope(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
-        item, source = shares.access(db, actor, share_id, scope, operation="revoke")
+        item, source, _ = shares.access(db, actor, share_id, scope, operation="revoke")
         _audit(db, actor, request, "chat_share_revoked", source)
         return reply(request, item)
 
@@ -826,12 +838,13 @@ def clone_share(
     state = request.app.state
     factory = create_session_factory(state.engine)
     with factory() as db:
-        snapshot, _ = shares.access(db, actor, share_id, scope)
+        snapshot, _, _ = shares.access(db, actor, share_id, scope)
     pool = personal_models(state.engine, state.settings, actor=actor, selection=payload)
     with factory.begin() as db:
         project = _project(db, actor, snapshot.project_id, write=True)
-        item, _ = shares.access(db, actor, share_id, project.project_id, operation="clone")
-        return _insert_session(db, request, actor, project, pool, payload, item)
+        item, _, run = shares.access(db, actor, share_id, project.project_id, operation="clone")
+        summary = shares.copy_summary(db, item, run)
+        return _insert_session(db, request, actor, project, pool, payload, summary)
 
 
 @router.get("/{session_id}/messages/{message_id}/queries")

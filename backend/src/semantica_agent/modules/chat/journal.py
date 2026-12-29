@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import suppress
 from time import monotonic
+from typing import NamedTuple
 
 from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, or_, select
@@ -122,6 +123,48 @@ def _visible_metadata(context, blocked):
 
 
 _REDACTED_PROPOSAL = "原选择口径已撤回或受限，不展示详情。"
+# Only fixed, source-independent notices can survive projection without
+# carrying an uncited metric, table or column from legacy retrieval text.
+_RETRIEVAL_NOTICES = (
+    "仅展示有限候选。未命中或来源关闭不能证明知识不存在。",
+    "A 区已冻结，在线问答不读取历史文档或相似工单。",
+    "A 区在线召回已关闭，仅能核对已获准的历史锚点。",
+    "工单仅供参考，不能替代知识证据或作为可执行 SQL。",
+)
+
+
+class _Visibility(NamedTuple):
+    blocked: set
+    withdrawn: set
+    quarantine: dict
+    restricted: set
+    withdrawn_paths: set
+    a_frozen: bool
+
+
+def document_option(option):
+    ref = option.get("evidence_ref") or ""
+    return option.get("zone") == "A" or (
+        not ref.startswith(("concept:", "metric:", "segment:", "binding:", "knowledge:"))
+        and ("#" in ref or ref.startswith("quick_base/"))
+    )
+
+
+def document_answer(db, run, events=None):
+    card = getattr(run, "clarification", None) or {}
+    if any(
+        isinstance(opt, dict) and opt.get("key") == card.get("selected") and document_option(opt)
+        for opt in card.get("options") or ()
+    ):
+        return True
+    if not events or events[0].data.get("seq", 1) > 1:
+        # Stored shares and late cursors need the original, unfiltered provenance.
+        results = db.scalars(
+            select(ChatEvent.payload).filter_by(run_id=run.run_id, event="tool.result")
+        )
+    else:
+        results = (e.data for e in events if e.event == "tool.result")
+    return any(c.get("zone") == "A" for data in results for c in data.get("citations") or ())
 
 
 def visible_events(db, run, events, cache=None, *, settings, for_share=False):
@@ -131,7 +174,7 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
     from ..builds.policy import baseline
     from ..builds.release_projection import project_release
     from ..builds.views import check_scope, live_source_restrictions
-    from ..builds.visibility import effective_recall
+    from ..builds.visibility import online_policy
 
     if cache is None:
         cache = {}
@@ -146,12 +189,16 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
         if isinstance(opt, dict) and "key" in opt
     }
 
-    def _option_restricted(key, evidence_ref, blocked, withdrawn_paths):
+    def _option_restricted(key, evidence_ref, release):
+        blocked = release.blocked
+        withdrawn_paths = release.withdrawn_paths
         if key in blocked or evidence_ref in blocked:
             return True
         if isinstance(evidence_ref, str) and evidence_ref.partition("#")[0] in withdrawn_paths:
             return True
         stored = card_options.get(key) or {}
+        if release.a_frozen and (document_option(stored) or not (stored or evidence_ref)):
+            return True
         stored_ev = stored.get("evidence_ref")
         if stored_ev in blocked or (
             isinstance(stored_ev, str) and stored_ev.partition("#")[0] in withdrawn_paths
@@ -166,7 +213,7 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                 view = project_release(baseline(db, *key))
                 if view["b_version"]:
                     check_scope(db, settings, run.project_id, view)
-                online = effective_recall(db, view, run.release_id)
+                online, frozen = online_policy(db, view, run.release_id)
                 docs, blocked = live_source_restrictions(
                     db,
                     run.project_id,
@@ -181,17 +228,31 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                     for doc_id in warehouse_docs
                     if doc_id in view.get("documents", {})
                 }
-                cache[key] = (
+                cache[key] = _Visibility(
                     set(blocked) | set(view["quarantine"]),
-                    warehouse_docs,
+                    set(warehouse_docs),
                     view["quarantine"],
                     set(blocked),
                     withdrawn_paths,
+                    frozen,
                 )
             except (AppError, KeyError, ValueError):
                 cache[key] = None
         return cache[key]
 
+    raw_deltas = [e for e in events if e.event == "message.delta" and not e.data.get("_notice")]
+    if raw_deltas:
+        release = _load_allowed()
+        hide_answer = release is None or (release.a_frozen and document_answer(db, run, events))
+        for event in raw_deltas:
+            # Legacy SQL failures did not record their dependencies. A late cursor
+            # must apply the same conservative policy even without citation frames.
+            if (event.data.get("delta") or "").startswith("取数已阻断 · ") and (
+                hide_answer or release.blocked or release.withdrawn
+            ):
+                event.data = dict(event.data, delta=_REDACTED_NOTICE + "\n")
+            elif hide_answer:
+                event.data = dict(event.data, delta="")
     for event in events:
         if event.event == "sql.validated":
             event.data = dict(event.data)
@@ -204,6 +265,10 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             else:
                 event.data["ready_to_execute"] = False
         citations = event.data.get("citations")
+        if event.event == "tool.result" and "summary" in event.data and "citations" in event.data:
+            original = event.data["summary"] or ""
+            notices = " ".join(text for text in _RETRIEVAL_NOTICES if text in original)
+            event.data = dict(event.data, summary=f"命中 {len(citations or ())} 条证据。{notices}")
         needs_check = bool(
             citations
             or "metadata_context" in event.data
@@ -221,8 +286,13 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
                 if not isinstance(opt, dict):
                     redacted_options.append(opt)
                     continue
+                if allowed and allowed.a_frozen and (
+                    document_option(opt) or document_option(card_options.get(opt.get("key"), {}))
+                ):
+                    event.data["question"] = "原候选依据当前不可见。"
+                    continue
                 if not allowed or _option_restricted(
-                    opt.get("key"), opt.get("evidence_ref"), allowed[0], allowed[4]
+                    opt.get("key"), opt.get("evidence_ref"), allowed
                 ):
                     row = {
                         k: v
@@ -240,57 +310,50 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             event.data["options"] = redacted_options
         if event.event == "plan.proposed":
             opt_key = event.data.get("selected_option_key")
-            if not allowed or _option_restricted(opt_key, None, allowed[0], allowed[4]):
+            if not allowed or _option_restricted(opt_key, None, allowed):
                 event.data = dict(
                     event.data,
                     summary=_REDACTED_PROPOSAL,
                     can_generate_sql=False,
                 )
-        if "_notice" in event.data:
+                if not allowed or allowed.a_frozen:
+                    event.data.pop("selected_option_key", None)
+        if "_notice" in event.data or "execution_notice" in event.data:
             event.data = dict(event.data)
-            event.data.pop("_notice", None)
+            is_delta = event.data.pop("_notice", False)
             notice_tables = event.data.pop("_notice_tables", None) or ()
-            delta = event.data.get("delta") or ""
+            notice_refs = event.data.pop("_notice_refs", None) or ()
+            field = "delta" if is_delta else "execution_notice"
+            text = event.data.get(field) or ""
             blocked_tables = (
-                {ref.removeprefix("table:") for ref in allowed[0] if ref.startswith("table:")}
-                if allowed
-                else set()
+                {r.removeprefix("table:") for r in allowed.blocked if r.startswith("table:")}
+                if allowed else set()
             )
             if (
                 not allowed
-                or (for_share and allowed[3])
-                or any(t in blocked_tables for t in notice_tables)
-                or any(fqn and fqn in delta for fqn in blocked_tables)
+                or (for_share and allowed.restricted)
+                or not allowed.blocked.isdisjoint(notice_refs)
+                or not blocked_tables.isdisjoint(notice_tables)
+                or any(fqn and fqn in text for fqn in blocked_tables)
             ):
-                event.data["delta"] = _REDACTED_NOTICE + "\n"
+                event.data[field] = _REDACTED_NOTICE + ("\n" if is_delta else "")
         if "metadata_context" in event.data:
             event.data = dict(event.data)
             context = event.data.pop("metadata_context")
             if allowed and context:
-                event.data["metadata_context"] = _visible_metadata(context, allowed[0])
-        if "execution_notice" in event.data:
-            event.data = dict(event.data)
-            if not allowed:
-                event.data.pop("execution_notice", None)
-            else:
-                notice_text = event.data.get("execution_notice") or ""
-                blocked_tables = {
-                    ref.removeprefix("table:") for ref in allowed[0] if ref.startswith("table:")
-                }
-                if (for_share and allowed[3]) or any(
-                    fqn and fqn in notice_text for fqn in blocked_tables
-                ):
-                    event.data["execution_notice"] = _REDACTED_NOTICE
+                event.data["metadata_context"] = _visible_metadata(context, allowed.blocked)
         if not citations:
             continue
         visible = []
         for citation in citations:
-            if not allowed or citation.get("doc_id") in allowed[1]:
+            if not allowed or citation.get("doc_id") in allowed.withdrawn:
                 continue
-            blocked = allowed[0]
+            if allowed.a_frozen and citation.get("zone") == "A":
+                continue
+            blocked = allowed.blocked
             if citation.get("zone") == "B" and f"table:{citation['ref']}" in blocked:
                 continue
-            if citation.get("ref") in allowed[3]:
+            if citation.get("ref") in allowed.restricted:
                 continue
             if citation.get("ref") in blocked and not (
                 "source_path" in citation and citation["source_path"] is None
@@ -299,8 +362,8 @@ def visible_events(db, run, events, cache=None, *, settings, for_share=False):
             row = dict(citation)
             row.pop("share_redacted", None)
             row.pop("share_detail_refs", None)
-            if for_share and row.get("ref") in allowed[2]:
-                row["quarantine_reasons"] = allowed[2][row["ref"]]
+            if for_share and row.get("ref") in allowed.quarantine:
+                row["quarantine_reasons"] = allowed.quarantine[row["ref"]]
             dependencies = row.pop("detail_refs", None)
             if for_share and row.get("zone") == "C":
                 row["share_detail_refs"] = sorted(set(dependencies or ()) - blocked)

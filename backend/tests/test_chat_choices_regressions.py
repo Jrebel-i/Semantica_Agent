@@ -86,6 +86,7 @@ def test_restricted_metric_is_never_reconstructed_from_evidence(snapshot, reason
     )
     decision = assess(None, ctx, result, "warehouse", question)
     assert not decision.options and not decision.can_generate_sql
+    assert decision.category == "ACCESS_RESTRICTED"
     assert not decision.selected_refs and not decision.execution_notice
     assert not result["c_zone_hits"] and not result["ambiguity_candidates"]
     assert SALES not in ctx.evidence
@@ -154,6 +155,11 @@ def test_grouping_requires_a_visible_supported_field_in_the_metric_dataset(snaps
         row["payload"]["role_alias"] = "operating_carrier"
     decision, _ = decide(snapshot, "按航线类型统计净票款")
     assert decision.reason == "缺少可验证的分组维度。" and not decision.can_generate_sql
+    assert decision.category == "MAPPING_UNAVAILABLE"
+    unknown, _ = decide(snapshot, "按未知渠道统计净票款")
+    assert unknown.category == "KNOWLEDGE_GAP"
+    missing, _ = decide(snapshot, f"{TABLE} 有哪些字段")
+    assert missing.category == "MAPPING_UNAVAILABLE"
     for row in (nodes[MAIN], current.manifest["evidence"][MAIN]):
         row["payload"].pop("role_alias", None)
 
@@ -405,4 +411,28 @@ def test_active_physical_drift_ignores_unused_optional_dimensions(snapshot):
     assert len(notice) <= 1300
     assert "等共 1500 列" in notice
     assert exposed == [TABLE] and dim_table not in notice
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["查询 hive.air_dw.flight_events 有哪些字段", "查询 flight_events 有哪些字段", "orders 表结构"],
+)
+def test_restricted_physical_metadata_never_registers_knowledge_gap(snapshot, question):
+    current, _ = snapshot
+    ctx = SimpleNamespace(
+        project_id=current.project_id,
+        release_id=None,
+        evidence={},
+        _choice_search=(current, "ABC", question),
+    )
+    result = dict(
+        a_zone_chunks=[],
+        b_zone_tables=[],
+        c_zone_hits=[],
+        ambiguity_candidates=[],
+    )
+    decision = assess(None, ctx, result, "warehouse", question)
+    assert decision.category == "MAPPING_UNAVAILABLE"
+    assert not decision.can_generate_sql
+
 
