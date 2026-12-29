@@ -392,6 +392,29 @@ def test_swapped_statement_cannot_move_between_tasks(warehouse):
                 assert original["redacted_sql"] in task_data["etl_sql"]
 
 
+def test_new_release_omits_incompatible_join_and_partition_keys(warehouse):
+    import pytest
+    from warehouse_build_helpers import _next
+
+    from semantica_agent.modules.query.grain import declared_join
+
+    client, gateway, *_ = warehouse
+    prepare_warehouse(warehouse)
+    first = release(warehouse)()
+    for column in ("terminal_id", "day_num"):
+        for row in gateway.tables_rows:
+            if row["table_name"] == TERMINALS.split(".")[-1]:
+                row["data_type"] = "BIGINT" if row["column_name"] == column else "STRING"
+        _next(warehouse)
+        current = release(warehouse)()
+        assert current.release_id != first.release_id
+        with pytest.raises(ValueError, match="关联键类型不兼容"):
+            declared_join(current.manifest, TICKETS, TERMINALS, None)
+        result = cli(client, suffix=column)("describe_tables", table_fqns=[TICKETS])
+        assert not result["structuredContent"]["tables"][0]["recommended_join_keys"]
+        assert "关联键已省略" in result["content"][1]["text"]
+
+
 def test_describe_reports_live_changes_without_replacing_published_columns(warehouse):
     from warehouse_build_helpers import _next
 

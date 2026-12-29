@@ -26,9 +26,31 @@ class Unit:
     end_line: int | None = None
 
 
+def visible_sections(view, node):
+    """Order verified, authorized chapters by source position, independently of heading text."""
+    blocked = view.get("quarantine", {})
+    ref = node["id"]
+    if ref in blocked:
+        return []
+    return sorted(
+        (
+            (s, body)
+            for s, body in sections(view, node)
+            if ref + "#" + s["section_anchor"] not in blocked
+        ),
+        key=lambda item: (item[0]["start_line"], item[0]["end_line"], item[0]["section_anchor"]),
+    )
+
+
 def _assets(view, zones, table_refs):
     blocked = view.get("quarantine", {})
-    nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C" and n["id"] not in blocked}
+    nodes = {
+        n["id"]: n
+        for n in view["graph"]
+        if n["zone"] == "C"
+        and n["id"] not in blocked
+        and (n["kind"] != "knowledge" or visible_sections(view, n))
+    }
     for node in view["graph"]:
         ref = node["id"]
         zone = node["zone"]
@@ -40,7 +62,7 @@ def _assets(view, zones, table_refs):
         title = data.get("display_name") or node.get("name") or ref
         source = node.get("file_path") or ref
         if node["kind"] == "knowledge":
-            for section, body in sections(view, node):
+            for section, body in visible_sections(view, node):
                 anchor = section["section_anchor"]
                 yield Unit(
                     ref + "#" + anchor,
@@ -92,10 +114,14 @@ def catalog(view, zones, *, candidates=None):
     for ref, unit in units.items():
         if unit.zone == "C" and unit.kind == "knowledge":
             topics.setdefault(ref.partition("#")[0], ref)
-    if topics:
-        for ref, unit in units.items():
-            if unit.zone == "C" and any(link in topics for link in unit.links):
-                units[ref] = replace(unit, links=tuple(topics.get(k, k) for k in unit.links))
+    for ref, unit in units.items():
+        if unit.zone == "C" and any(link.startswith("knowledge:") for link in unit.links):
+            links = tuple(
+                topics.get(link, link)
+                for link in unit.links
+                if not link.startswith("knowledge:") or link in topics or link in units
+            )
+            units[ref] = replace(unit, links=links)
     if "A" in zones:
         for c in view["chunks"]:
             if c["zone"] == "A":
