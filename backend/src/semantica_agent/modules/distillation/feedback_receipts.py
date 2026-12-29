@@ -41,6 +41,8 @@ def compute_personal_receipt(db, mention, row) -> dict:
 def _project_receipt(db, mention, row):
     from semantica_agent.modules.builds.delivery import revision_delivery
 
+    from .evolution.verification import current_effective_proposals
+
     source_kind = mention_source_kind(mention, row)
     # A gap is a lead. A shared proposal can update the topic, never adopt a gap.
     personal = is_personal_claim_feedback(row.channel, source_kind)
@@ -84,17 +86,30 @@ def _project_receipt(db, mention, row):
                 commit_sha,
                 affected=[],
             )
+            effective = delivery.effective or proposal_id in current_effective_proposals(
+                db, pid, [proposal_id]
+            )
             release = (
                 release
                 or delivery.published_release
-                or (delivery.current_release if delivery.effective else None)
+                or (delivery.current_release if effective else None)
             )
-            if delivery.effective:
+            if effective:
                 status = "adopted_effective"
             elif delivery.waiting_reason == "release_rolled_back":
                 status = "rolled_back"
             elif delivery.waiting_reason == "release_superseded":
                 status = "superseded"
+            elif release:
+                current = db.get(CurrentRelease, pid)
+                if current and db.scalar(
+                    select(Rollback.rollback_id).filter_by(
+                        project_id=pid, previous=release, target=current.release_id
+                    )
+                ):
+                    status = "rolled_back"
+                else:
+                    status = "superseded"
         elif release:
             current = db.get(CurrentRelease, pid)
             if current and current.release_id == release:
@@ -117,7 +132,7 @@ def _project_receipt(db, mention, row):
             proposal.committed_sha,
             affected=[],
         )
-        if delivery.effective:
+        if delivery.effective or proposal_id in current_effective_proposals(db, pid, [proposal_id]):
             status = "topic_updated"
     created = _as_utc(mention.created_at)
     return dict(
@@ -165,24 +180,34 @@ def snapshot_adopted_release(db, mention, release_id, *, adoption, approved_revi
     )
 
 
+def pending_adoptions():
+    from .feedback import Feedback, Mention
+
+    return (
+        select(Mention, Feedback)
+        .join(Feedback)
+        .where(
+            Feedback.channel.in_(("correction", "gaps")),
+            Mention.personal_disposition.in_(("accepted", "partially_accepted")),
+            Mention.adopted_release_id.is_(None),
+            Mention.fields["approved_proposal_id"].as_string().is_not(None),
+        )
+    )
+
+
 def snapshot_published_adoptions(db, *, project_id: str, release_id: str):
     """Persist adopted_release_id at publication time for all accepted personal claims."""
     from semantica_agent.modules.builds.delivery import revision_delivery
 
-    from .feedback import Feedback, Mention
+    from .evolution.verification import effective_proposals_in_release
+    from .feedback import Feedback
 
-    rows = db.execute(
-        select(Mention, Feedback)
-        .join(Feedback)
-        .where(
-            Feedback.project_id == project_id,
-            Feedback.channel.in_(("correction", "gaps")),
-            Mention.personal_disposition.in_(("accepted", "partially_accepted")),
-            Mention.adopted_release_id.is_(None),
-        )
-    ).all()
+    rows = db.execute(pending_adoptions().where(Feedback.project_id == project_id)).all()
     if not rows:
         return
+    effective = effective_proposals_in_release(
+        db, project_id, release_id, {m.fields["approved_proposal_id"] for m, _ in rows}
+    )
     proposals: dict[str, DistillationProposal | None] = {}
     published_releases: dict[tuple[str, int], str | None] = {}
     for mention, row in rows:
@@ -224,6 +249,31 @@ def snapshot_published_adoptions(db, *, project_id: str, release_id: str):
             published_rel = delivery.published_release or (
                 delivery.current_release if delivery.effective else None
             )
+            first_inherited = None
+            if (
+                not published_rel
+                and proposal_id in effective
+                and proposal.commit_status == "committed"
+            ):
+                from semantica_agent.modules.builds.models import Build
+                from semantica_agent.modules.builds.policy import iter_published_summaries
+
+                for build, summary in iter_published_summaries(
+                    db, project_id, order_by_job_updated=True
+                ):
+                    view = summary.delivery
+                    if (
+                        view.get("project_id") == project_id
+                        and view.get("c_commit") == build.c_commit
+                        and (proposal_id, int(approved_revision)) in (summary.approval_keys or ())
+                    ):
+                        first_inherited = db.scalar(
+                            select(Build.release_id).filter_by(
+                                project_id=project_id, job_id=build.job_id
+                            )
+                        )
+                        if first_inherited:
+                            break
             published_releases[cache_key] = (
                 published_rel
                 if published_rel
@@ -232,6 +282,8 @@ def snapshot_published_adoptions(db, *, project_id: str, release_id: str):
                     or published_rel == release_id
                     or delivery.current_release == release_id
                 )
+                else (first_inherited or release_id)
+                if proposal_id in effective
                 else None
             )
         if published_releases[cache_key]:

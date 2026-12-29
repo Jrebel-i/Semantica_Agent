@@ -42,6 +42,36 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
     }
 
 
+def test_approved_alignment_stays_linked_during_delivery(warehouse):
+    from semantica_agent.modules.distillation.models import DistillationProposal
+
+    client, gateway, factory, _ = warehouse
+    prepare_warehouse(warehouse)
+    row = next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")
+    row["column_name"] = "refunded_ticket_cnt"
+    _next(warehouse)
+    issue = data(client.post(SCAN, json={}))["items"][0]
+    for status in ("queued", "failed", "needs_reconcile", "conflict"):
+        with factory.begin() as db:
+            proposal = db.get(DistillationProposal, issue["proposal_id"])
+            proposal.status = "approved"
+            proposal.commit_status = status
+        items = data(client.post(SCAN, json={}))["items"]
+        target = next(i for i in items if i["alignment_id"] == issue["alignment_id"])
+        assert target["state"] == "pending_publish"
+        assert target["proposal_id"] == issue["proposal_id"]
+        rows = data(client.get(ROOT + "/inbox"))["items"]
+        assert not any(r["work_id"] == issue["alignment_id"] for r in rows)
+
+    body = {k: issue[k] for k in ("reconcile_side", "target_ref", "diff_fingerprint")}
+    body.update(expected_scope_epoch=issue["scope_epoch"], reason="已安排人工核对")
+    ignores = ROOT + "/alignment/ignores"
+    ignored = data(client.post(ignores, json=body))
+    data(client.delete(ignores + "/" + ignored["ignore_id"]))
+    rows = data(client.get(ROOT + "/inbox"))["items"]
+    assert not any(r["work_id"] == issue["alignment_id"] for r in rows)
+
+
 def test_term_search_and_offline_lineage_are_separate_resumable_work(warehouse):
     from warehouse_build_helpers import ISSUES, SALES
 

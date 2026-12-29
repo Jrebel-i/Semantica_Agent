@@ -56,9 +56,45 @@ def test_gap_requires_search_and_replay_is_stable(chat):
     items = data(client.get(ROOT + "/gaps/items"))["items"]
     assert len(items) == 1 and items[0]["trigger_count"] == 1
     assert items[0]["item_id"] == receipt["gap_id"]
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.jobs.models import BackgroundJob
+
+    with Session(client.app.state.engine) as db:
+        assert db.get(Feedback, receipt["gap_id"]).job_id is None
+        assert not db.scalar(select(BackgroundJob).filter_by(kind="feedback.intake"))
     assert items[0]["source_kind"] == "mcp_gap" and items[0]["requires_manual_review"]
     assert data(client.get(ROOT + "/gaps/items?source_kind=mcp_supplement"))["total"] == 0
     assert data(client.get(ROOT + "/gaps/items?source_kind=mcp_gap"))["total"] == 1
+
+
+def test_legacy_interaction_question_is_hidden_in_list_detail_and_search(chat):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation.feedback import Feedback
+
+    client, _, path = setup(chat)
+    message = events(client.post(path + "/messages", json=BODY))[0]
+    payload = dict(message_id=message["message_id"], reason="核对", expected_definition="排除退票")
+    key = data(client.post(path + "/corrections", json=payload))["item_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(Feedback, key)
+        row.channel = "conversation"
+        row.details = dict(
+            row.details,
+            source_kind="interaction",
+            question="未经审计的问题",
+            missing_concepts=["过期交互中的概念"],
+            trace_id=None,
+        )
+    url = ROOT + "/conversation/items"
+    for item in (data(client.get(url))["items"][0], data(client.get(url + "/" + key))):
+        assert item["question"] == "完整交互采集"
+        assert item["missing_concepts"] == []
+    for keyword in ("未经审计", "过期交互"):
+        assert data(client.get(url, params=dict(keyword=keyword)))["total"] == 0
 
 
 def test_budget_retry_preserves_evidence_and_only_creates_review(chat, monkeypatch):

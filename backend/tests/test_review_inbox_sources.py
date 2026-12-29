@@ -31,7 +31,8 @@ def test_inbox_projects_blocked_migrations_without_creating_a_second_queue(chat)
                     source="migration",
                     target=f"净销售额{i}",
                     frozen={},
-                    blocker="业务分歧，退款与发布定义冲突" if i == 0 else "证据不足，缺少单位",
+                    blocker="退款与发布定义冲突" if i == 0 else "证据不足，缺少单位",
+                    blocker_kind="conflict" if i == 0 else "evidence",
                     updated_at=_utc_now() + timedelta(seconds=i),
                 )
             )
@@ -41,7 +42,7 @@ def test_inbox_projects_blocked_migrations_without_creating_a_second_queue(chat)
         key: first[key]
         for key in ("actionable_total", "outstanding_total", "by_source", "by_stage")
     }
-    assert first["total"] == 3
+    assert first["total"] == first["matched_total"] == first["snapshot_total"] == 3
     assert first["by_stage"]["evidence"] == 2 and first["by_stage"]["conflict"] == 1
     assert first["actionable_total"] == 3
     second = data(
@@ -107,7 +108,11 @@ def test_raw_bc_drift_is_actionable_and_ignore_removes_it(warehouse):
     assert row["stage"] == "evidence"
     body = {k: issue[k] for k in ("reconcile_side", "target_ref", "diff_fingerprint")}
     body.update(expected_scope_epoch=issue["scope_epoch"], reason="已由业务负责人核实")
-    data(client.post(ROOT + "/alignment/ignores", json=body))
+    for reason in ("", " \t ", "理" * 513):
+        response = client.post(ROOT + "/alignment/ignores", json=dict(body, reason=reason))
+        assert response.status_code == 422
+    record = data(client.post(ROOT + "/alignment/ignores", json=dict(body, reason=" 核实过 ")))
+    assert record["reason"] == "核实过"
     assert not any(r.get("work_id") == row["work_id"] for r in data(client.get(url))["items"])
 
 
@@ -143,8 +148,83 @@ def test_commit_blockers_remain_actionable_and_merged_proposal_counts_once(chat)
     page = data(client.get(url, params=dict(view="actionable", source="manual")))
     assert page["actionable_total"] == 1 and page["by_stage"] == {"delivery": 1}
     (item,) = page["items"]
+    assert item["delivery_problem"] == "needs_reconcile"
+    assert item["next_action"] == "recover_commit"
     assert item["proposal_id"] == key and item["source_channels"] == ["manual", "migration"]
     assert data(client.get(url + "/summary"))["by_source"] == {"manual": 1, "migration": 1}
     with Session(client.app.state.engine) as db, db.begin():
         db.get(DistillationProposal, key).commit_status = "queued"
     assert not data(client.get(url, params=dict(view="actionable")))["items"]
+
+
+def test_multiple_cases_share_one_approval_and_one_failed_build(chat, monkeypatch):
+    from test_bc1_distill_inbox_perf import _seed_case_and_proposal
+
+    from semantica_agent.modules.distillation.evolution import clustering as c
+    from semantica_agent.modules.distillation.models import DistillationProposal
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.projects.models import Project
+
+    client, _, _ = setup(chat)
+    pid = "kb_gamma"
+    url = f"/api/v1/distillation/{pid}/inbox"
+    engine = client.app.state.engine
+    with Session(engine) as db, db.begin():
+        owner = db.get(Project, pid).created_by
+        first, key = _seed_case_and_proposal(db, pid=pid, owner=owner, idx=1, source="manual")
+        second, _ = _seed_case_and_proposal(
+            db, pid=pid, owner=owner, idx=2, source="coldstart", proposal_status=None
+        )
+        db.get(c.Case, second).active_proposal_id = key
+        db.add(
+            c.Source(
+                id="origin",
+                project_id=pid,
+                proposal_id=key,
+                revision_id="rev_bc1_001",
+                source_type="migration",
+                source_id="migration1",
+                evidence_role="BUSINESS_DEFINITION",
+                frozen_at=_utc_now(),
+            )
+        )
+    page = data(client.get(url))
+    assert page["actionable_total"] == 1 and page["by_stage"] == {"approval": 1}
+    (row,) = page["items"]
+    assert row["work_key"] == f"proposal:{key}" and row["case_ids"] == [first, second]
+    assert row["signal_count"] == 2
+    assert row["source_channels"] == ["coldstart", "manual", "migration"]
+    with Session(engine) as db, db.begin():
+        db.add(
+            BackgroundJob(
+                job_id="failed_build",
+                project_id=pid,
+                kind="s07_build",
+                state="failed",
+                user_id=owner,
+                input_version="1",
+                dedupe_key=key,
+                payload_json="{}",
+                created_at=_utc_now(),
+                updated_at=_utc_now(),
+            )
+        )
+        db.flush()
+        proposal = db.get(DistillationProposal, key)
+        proposal.status = "approved"
+        proposal.commit_status = "committed"
+        db.get(c.Case, first).state = "COMMITTED"
+        db.get(c.Case, second).state = "COMMITTED"
+        proposal.build_job_id = "failed_build"
+    page = data(client.get(url, params=dict(stage="delivery", view="actionable")))
+    assert page["actionable_total"] == 1 and page["by_stage"] == {"delivery": 1}
+    (row,) = page["items"]
+    assert row["delivery_problem"] == "build_failed" and row["next_action"] == "recover_build"
+    permissions = ["distill:manage"]
+    monkeypatch.setattr(
+        "semantica_agent.modules.distillation.evolution.inbox.get_project_effective_permissions",
+        lambda *_: permissions,
+    )
+    assert data(client.get(url + "/summary"))["actionable_total"] == 0
+    permissions.append("builds:manage")
+    assert data(client.get(url + "/summary"))["actionable_total"] == 1

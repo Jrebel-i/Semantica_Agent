@@ -128,11 +128,13 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             publish(session, job, version, inputs)
         session.merge(CurrentRelease(project_id=pid, release_id=version))
         session.flush()
+        complete_covered(session, build)
         if engine.dialect.name != "postgresql":
             from ..distillation.evolution.verification import refresh_project_alignment
+            from ..distillation.feedback_receipts import snapshot_published_adoptions
 
             refresh_project_alignment(session, pid)
-        complete_covered(session, build)
+            snapshot_published_adoptions(session, project_id=pid, release_id=version)
         _record_audit(
             session,
             action="zone_a_policy_published" if transition else "build_published",
@@ -270,13 +272,15 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
         # under the project lock once the builder has committed its pointer.
         try:
             from ..distillation.evolution.verification import refresh_project_alignment
+            from ..distillation.feedback_receipts import snapshot_published_adoptions
 
             with create_session_factory(engine).begin() as session:
                 lock_project(session, job.project_id)
                 refresh_project_alignment(session, job.project_id)
+                snapshot_published_adoptions(session, project_id=job.project_id, release_id=version)
         except Exception as exc:
             logging.getLogger(__name__).info(
-                "Post-publish alignment skipped project=%s code=%s",
+                "Post-publish synchronization skipped project=%s code=%s",
                 job.project_id,
                 type(exc).__name__,
             )

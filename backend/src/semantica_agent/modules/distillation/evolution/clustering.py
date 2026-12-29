@@ -593,12 +593,8 @@ def _admit_batch(db, pid, rows):
 def _has_pending_sync(db, pid):
     from ..feedback import Feedback
 
-    if not db.scalar(select(Feedback.item_id).where(Feedback.project_id == pid).limit(1)):
-        return False
-    return bool(
-        db.scalar(_missing(pid).with_only_columns(Feedback.item_id).order_by(None).limit(1))
-        or db.scalar(_unbound(pid).limit(1))
-    )
+    missing = _missing(pid).with_only_columns(Feedback.item_id).order_by(None)
+    return bool(db.scalar(select(missing.exists() | _unbound(pid).exists())))
 
 
 def synchronize(db, pid, uid, *, project_locked=False):
@@ -1206,6 +1202,13 @@ def snapshot_adopted_releases(db, proposal, rev, uid):
     release = delivery.published_release or (
         delivery.current_release if delivery.effective else None
     )
+    if not release and delivery.current_release:
+        from .verification import effective_proposals_in_release
+
+        if proposal.proposal_id in effective_proposals_in_release(
+            db, proposal.project_id, delivery.current_release, [proposal.proposal_id]
+        ):
+            release = delivery.current_release
     if not release:
         return
     for m in mentions:
