@@ -1,13 +1,15 @@
 """Release verification, project metrics and controlled static alignment."""
 
 import json
+import logging
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.core.envelope import as_utc
@@ -30,6 +32,7 @@ from semantica_agent.modules.jobs.usecases import (
 )
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.projects.pg_scope import (
+    _runtime_evolution_binding,
     alignment_batch_key,
     alignment_import_scope,
     authorize_alignment_job_scope,
@@ -38,7 +41,7 @@ from semantica_agent.modules.projects.pg_scope import (
 from semantica_agent.modules.query.execution import Execution
 from semantica_agent.modules.query.plans import QueryPlan
 from semantica_agent.modules.query.targets import turn_scope
-from semantica_agent.modules.warehouse.publication import lock_project
+from semantica_agent.modules.warehouse.publication import delivered_snapshot, lock_project
 
 from .. import alignment
 from ..evolution_models import EvolutionCase as Case
@@ -52,6 +55,7 @@ from ..models import DistillationProposal as Proposal
 from ..models import DistillationRevision as Revision
 
 UtcTimestamp = Annotated[datetime, AfterValidator(as_utc)]
+logger = logging.getLogger(__name__)
 _KIND = "evolution.auto_alignment"
 
 
@@ -173,8 +177,70 @@ def enqueue_auto_alignment(db, *, project_id, actor_user_id, b_version=None):
     return _enqueue(db, policy, actor_user_id, batch.batch_id, manual=True)
 
 
+def refresh_project_alignment(db, project_id):
+    """Call under the project lock, without entering the manual IAM write path."""
+    db.flush()
+    try:
+        with db.begin_nested():
+            enqueue_project_alignment(db, project_id)
+    except Exception as exc:
+        logger.info(
+            "Alignment skipped project=%s code=%s",
+            project_id,
+            exc.code if isinstance(exc, AppError) else type(exc).__name__,
+        )
+
+
+def enqueue_project_alignment(db, project_id):
+    batch = delivered_snapshot(db, project_id, summary=True)
+    if batch is not None:
+        return enqueue_import_alignment(db, batch)
+
+
+@contextmanager
+def _delivered_alignment_scope(db, batch):
+    # Publication can already have consumed or paused the original B outbox event.
+    if not batch.build_job_id:
+        raise alignment.stale()
+    event = db.get(Job, batch.build_job_id)
+    if not event:
+        raise alignment.stale()
+    if event.state == "pending_dispatch":
+        with alignment_import_scope(db, batch) as project:
+            yield project
+        return
+    pid = batch.project_id
+    current = delivered_snapshot(db, pid, summary=True)
+    if (
+        not current
+        or current.batch_id != batch.batch_id
+        or current.build_job_id != event.job_id
+        or event.project_id != pid
+        or event.kind != "s07_build"
+        or event.state not in {"queued", "running", "succeeded", "needs_reconcile", "failed"}
+        or json.loads(event.payload_json)
+        != dict(
+            project_id=pid,
+            batch_id=current.batch_id,
+            scope_hash=current.scope_hash,
+            manifest_sha256=current.manifest_sha256,
+        )
+    ):
+        raise alignment.stale()
+    pg = db.get_bind().dialect.name == "postgresql"
+    if pg:
+        previous = db.scalar(text("SELECT current_setting('semantica.evolution_scope', true)"))
+    yield _runtime_evolution_binding(db, pid)
+    db.flush()
+    if pg:
+        db.execute(
+            text("SELECT set_config('semantica.evolution_scope',:prior,true)"),
+            {"prior": previous or ""},
+        )
+
+
 def enqueue_import_alignment(db, batch):
-    with alignment_import_scope(db, batch) as project:
+    with _delivered_alignment_scope(db, batch) as project:
         policy, actor = _policy(db, project, lock=True)
         _, delivered = alignment._delivery(db, project.project_id)
         if delivered.batch_id != batch.batch_id:

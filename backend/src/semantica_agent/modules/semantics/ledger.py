@@ -115,6 +115,7 @@ def _review_baselines(
             table.project_id == project_id,
             DtbPullBatch.project_id == project_id,
             DtbPullBatch.status == "succeeded",
+            DtbPullBatch.snapshot_status == "imported",
             table.table_fqn.in_(imported),
         )
         .subquery()

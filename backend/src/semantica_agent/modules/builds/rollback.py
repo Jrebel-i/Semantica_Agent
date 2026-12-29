@@ -158,7 +158,10 @@ def rollback(
         )
 
         snapshot_published_adoptions(session, project_id=pid, release_id=current)
+        from ..distillation.evolution.verification import refresh_project_alignment
+
         session.get(CurrentRelease, pid).release_id = target
+        refresh_project_alignment(session, pid)
         key = uuid4().hex
         session.add(
             Rollback(

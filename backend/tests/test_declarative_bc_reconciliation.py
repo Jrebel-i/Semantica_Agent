@@ -260,6 +260,22 @@ def test_review_after_equivalent_delivery_commits_and_leaves_live_unchanged(ware
     column(gateway, "net_sales_amt")["column_comment"] = "无关修改"
     _next(warehouse)
     assert scan(client)["items"][0]["proposal_id"] == item["proposal_id"]
+    approved = approve_rename(client, item, original=original)
+    data(client.post(ZONE + "/commits", json=approved))
+    assert scan(client)["coverage_complete"]
+    assert listed(client, state="resolved")[0]["proposal_id"] == item["proposal_id"]
+    live = scan(client, reconcile_side="c_live")["items"][0]
+    assert live["diff_kind"] == "column_missing" and live["state"] == "pending_publish"
+    assert live["proposal_id"] == item["proposal_id"]
+    build_release(client)
+    assert scan(client, reconcile_side="c_live")["coverage_complete"]
+    assert not listed(client, reconcile_side="c_live")
+
+
+def approve_rename(client, item, *, original=None):
+    path = ROOT + "/items/" + item["proposal_id"]
+    redelivered = original is not None
+    original = original or data(client.get(path))
     draft = data(
         client.patch(
             path + "/draft",
@@ -278,21 +294,108 @@ def test_review_after_equivalent_delivery_commits_and_leaves_live_unchanged(ware
         action="approve",
         expected_revision=2,
         expected_manifest_sha256=draft["manifest_sha256"],
-        expected_evidence_sha256=original["evidence_sha256"],
+        expected_evidence_sha256=draft["evidence_sha256"],
     )
-    assert client.post(path + "/decide", json=decision).status_code == 409
-    decision["expected_evidence_sha256"] = draft["evidence_sha256"]
-    data(client.post(IGNORES, json=ignore_body(item)))
+    if redelivered:
+        stale = dict(decision, expected_evidence_sha256=original["evidence_sha256"])
+        assert client.post(path + "/decide", json=stale).status_code == 409
+        data(client.post(IGNORES, json=ignore_body(item)))
     data(client.post(path + "/decide", json=decision))
-    data(client.post(ZONE + "/commits", json=dict(proposal_id=item["proposal_id"], revision=2)))
-    assert scan(client)["coverage_complete"]
-    assert listed(client, state="resolved")[0]["proposal_id"] == item["proposal_id"]
-    live = scan(client, reconcile_side="c_live")["items"][0]
-    assert live["diff_kind"] == "column_missing" and live["state"] == "pending_publish"
-    assert live["proposal_id"] == item["proposal_id"]
-    build_release(client)
-    assert scan(client, reconcile_side="c_live")["coverage_complete"]
+    return dict(proposal_id=item["proposal_id"], revision=2)
+
+
+def test_historical_ledger_uses_first_delivery_instead_of_first_pull(warehouse):
+    from native_adp_helpers import ZONE
+    from test_zone_b_publication import pull
+
+    client, gateway, _, _ = warehouse
+    column(gateway, "net_sales_amt")["data_type"] = "STRING"
+    assert pull(client)["snapshot_status"] == "staged_readonly"
+    prepare_warehouse(warehouse)
+    ledger = ZONE + "/mapping-ledger"
+    first = data(client.get(ledger))["batch_id"]
+    _next(warehouse)
+    historical = data(client.get(ledger, params={"batch_id": first}))
+    assert historical["read_only"]
+    field = next(i for i in historical["items"] if i.get("column") == "net_sales_amt")
+    assert field["status"] == "valid" and not field["sql_eligible"]
+
+
+def test_staged_pull_does_not_invalidate_approved_alignment(warehouse):
+    from native_adp_helpers import ZONE
+    from test_zone_b_publication import pull
+
+    client, gateway, _, _ = warehouse
+    prepare_warehouse(warehouse)
+    rename(warehouse)
+    report = scan(client)
+    approved = approve_rename(client, report["items"][0])
+    column(gateway, "refunded_ticket_cnt")["column_name"] = "another_name"
+    staged = pull(client)
+    assert staged["snapshot_status"] == "staged_readonly"
+    assert staged["batch_id"] != report["b_version"]
+    assert data(client.post(ZONE + "/commits", json=approved))["commit_sha"]
+
+
+def test_commit_publish_and_rollback_automatically_refresh_alignment(warehouse):
+    from native_adp_helpers import JOBS, ZONE, build_release
+    from test_build_rollback import _rollback_url
+    from test_wave4_governance_funnel import LATEST, drift_job, run_alignment
+
+    client, _, factory, _ = warehouse
+    prepare_warehouse(warehouse)
+    old = build_release(client)
+    _, _, initial = drift_job(warehouse, cap=4)
+    run_alignment(client, initial)
+    seen = {initial["job_id"]}
+
+    def refresh(side):
+        job = data(client.get(LATEST))
+        assert job["job_id"] not in seen and job["b_version"] == initial["b_version"]
+        seen.add(job["job_id"])
+        run_alignment(client, job)
+        with factory() as db:
+            record = db.get(Scan, (PID, side))
+            assert record.coverage_complete and record.b_version == initial["b_version"]
+            return record.inputs
+
+    approved = approve_rename(client, listed(client)[0])
+    commit = data(client.post(ZONE + "/commits", json=approved))
+    assert refresh("c_head")["c_commit"] == commit["commit_sha"]
+    new = build_release(client)
+    assert refresh("c_live")["release_id"] == new
     assert not listed(client, reconcile_side="c_live")
+    data(client.post(_rollback_url(old, JOBS), json=dict(expected_release_id=new)))
+    assert refresh("c_live")["release_id"] == old
+    reopened = listed(client, reconcile_side="c_live", state="open")
+    assert [item["diff_kind"] for item in reopened] == ["column_missing"]
+
+
+def test_alignment_failure_rolls_back_only_the_optional_job(warehouse, monkeypatch):
+    from native_adp_helpers import ZONE, build_release
+    from test_wave4_governance_funnel import LATEST, drift_job, run_alignment
+
+    from semantica_agent.modules.distillation.evolution import verification
+
+    client = warehouse[0]
+    prepare_warehouse(warehouse)
+    _, _, initial = drift_job(warehouse)
+    run_alignment(client, initial)
+    approved = approve_rename(client, listed(client)[0])
+    enqueue = verification.enqueue_project_alignment
+    attempts = []
+
+    def fail_after_enqueue(db, pid):
+        job = enqueue(db, pid)
+        db.flush()
+        attempts.append(job.job_id)
+        raise RuntimeError("alignment unavailable")
+
+    monkeypatch.setattr(verification, "enqueue_project_alignment", fail_after_enqueue)
+    assert data(client.post(ZONE + "/commits", json=approved))["commit_sha"]
+    assert build_release(client)
+    assert len(attempts) == 2 and initial["job_id"] not in attempts
+    assert data(client.get(LATEST))["job_id"] == initial["job_id"]
 
 
 def assert_revocation_rejects_write(warehouse, kind, revoke):
