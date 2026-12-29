@@ -129,6 +129,12 @@ def bind_trace_scope(db, project_id, user_id=None, *, mode="owner"):
 
 def purge_expired_traces(db, project_id):
     bind_trace_scope(db, project_id, mode="purge")
+    if db.get_bind().dialect.name == "postgresql":
+        # No WHERE clause: PostgreSQL enforces the FOR DELETE RLS policy directly
+        # (project_id = current_setting and expires_at <= statement_timestamp and purge scope)
+        # without requiring FOR SELECT visibility on expired rows.
+        db.execute(delete(InteractionTrace))
+        return
     db.execute(
         delete(InteractionTrace).where(
             InteractionTrace.project_id == project_id, InteractionTrace.expires_at <= utc_now()

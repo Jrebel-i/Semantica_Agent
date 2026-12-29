@@ -120,7 +120,7 @@ class Feedback(Base):
     channel: Mapped[str] = mapped_column(String(16))
     scope_key: Mapped[str] = mapped_column(String(64), unique=True)
     release_id: Mapped[str] = mapped_column(String(32))
-    job_id: Mapped[str] = mapped_column(ForeignKey("background_jobs.job_id"))
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("background_jobs.job_id"), nullable=True)
     _status: Mapped[str] = mapped_column("status", String(32))
     trigger_count: Mapped[int]
     content_version: Mapped[int] = mapped_column(server_default="1")

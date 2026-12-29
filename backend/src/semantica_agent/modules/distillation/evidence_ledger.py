@@ -57,6 +57,9 @@ class Run(Base):
     phase: Mapped[str] = mapped_column(String(32), default="discovered")
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
     blocker: Mapped[str | None] = mapped_column(String(256))
+    blocker_kind: Mapped[str | None] = mapped_column(String(32), default=None)
+    blocker_code: Mapped[str | None] = mapped_column(String(64), default=None)
+    blocker_details: Mapped[dict | None] = mapped_column(JSON, default=None)
     proposal_id: Mapped[str | None] = mapped_column(String(40))
     revision: Mapped[int | None]
     previous_id: Mapped[str | None] = mapped_column(String(32))
