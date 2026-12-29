@@ -83,6 +83,8 @@ from semantica_agent.modules.semantics.usecases import (
     lock_revision_actor,
 )
 from semantica_agent.modules.semantics.validator import require_writable_zone_c_path
+from semantica_agent.modules.warehouse.delivery import latest_delivered_batch
+from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 from . import approved_evidence
@@ -712,7 +714,9 @@ def verify_review_evidence(rev: DistillationRevision) -> dict:
         impact = json.loads(rev.impact_summary_json)
         if isinstance(impact, dict) and _revision_digest(rev, impact) == rev.evidence_sha256:
             # Only the overlay fields recur in S06's live dependency comparison.
-            return {k: v for k, v in impact.items() if k not in FROZEN_KEYS}
+            return {
+                k: v for k, v in impact.items() if k not in FROZEN_KEYS and k != "dataset_contracts"
+            }
     except (ValueError, TypeError, AttributeError):
         pass
     raise AppError.conflict(
@@ -739,7 +743,9 @@ def _compute_evidence_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _resolve_frozen_project_context(session: Session, project: Project) -> dict[str, Any]:
+def _resolve_frozen_project_context(
+    session: Session, project: Project, *, source: str | None = None
+) -> dict[str, Any]:
     """Capture project's current C HEAD, A snapshot, B snapshot, and platform config version."""
     head = base_c_commit(session, project)
     a_snapshot_ref = current_snapshot_ref(session, project.project_id)
@@ -747,7 +753,13 @@ def _resolve_frozen_project_context(session: Session, project: Project) -> dict[
     if project.project_type == "knowledge_only":
         b_snapshot_ref: str | None = None
     else:
-        b_batch = _resolve_target_succeeded_batch(session, project.project_id, None)
+        # Only generated alignment reviews are pinned to the delivery pointer.
+        # S06's manual and legacy mapping workflows select their own review batch.
+        b_batch = (
+            latest_delivered_batch(session, project.project_id)
+            if source == "b_zone_alignment"
+            else _resolve_target_succeeded_batch(session, project.project_id, None)
+        )
         b_snapshot_ref = b_batch.batch_id if b_batch is not None else "b_snap_empty"
 
     cfg = session.scalar(
@@ -761,6 +773,55 @@ def _resolve_frozen_project_context(session: Session, project: Project) -> dict[
         "b_snapshot_ref": b_snapshot_ref,
         "config_version": config_version,
     }
+
+
+def _dataset_contracts(session, pid, batch, files):
+    """Freeze only verifiable declarations, separate from the native file manifest."""
+    from semantica_agent.modules.semantics.mapping_types import build_assets
+    from semantica_agent.modules.semantics.physical_contracts import (
+        build_dataset_contract_projection,
+    )
+
+    docs = {
+        f["file_path"]: f["structured_doc"]
+        for f in files
+        if f.get("layer") == "semantic"
+        and f.get("structured_doc")
+        and f.get("operation") != "delete"
+    }
+    if not docs or not batch or batch == "b_snap_empty":
+        return {}
+    datasets = [a for a in build_assets(docs, include_yaml=False).values() if a.kind == "dataset"]
+    tables = {
+        t.table_fqn: t
+        for t in session.scalars(
+            select(ZoneBTableSnapshot).where(
+                ZoneBTableSnapshot.project_id == pid,
+                ZoneBTableSnapshot.batch_id == batch,
+                ZoneBTableSnapshot.table_fqn.in_({ds.table_ref for ds in datasets}),
+            )
+        )
+    }
+    result = {}
+    for ds in datasets:
+        table = tables.get(ds.table_ref)
+        if table is None or table.query_policy != "queryable":
+            continue
+        try:
+            projection = build_dataset_contract_projection(ds, table)
+        except ValueError:
+            # An incomplete mapping may still be reviewed for explanation. Never
+            # certify its missing columns or manufacture types from an older B.
+            continue
+        result[ds.ref] = projection
+    return result
+
+
+def _freeze_contracts(session, pid, ctx, files, impact):
+    if impact.get("review_digest_version") or impact.get("review_dependencies"):
+        projections = _dataset_contracts(session, pid, ctx["b_snapshot_ref"], files)
+        if projections:
+            impact["dataset_contracts"] = projections
 
 
 def _normalize_ambiguities_and_clarifications(
@@ -1538,6 +1599,7 @@ def register_manual_zone_c_draft_proposal(
     if file_path.endswith(".md"):
         freeze_topics(session, project.project_id, [file_entry], impact_summary, [], 1)
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
+    _freeze_contracts(session, project.project_id, ctx, [file_entry], impact_summary)
     freeze_diff(session, project.project_id, [file_entry], impact_summary)
     frozen = _freeze_evidence(
         ctx,
@@ -2372,7 +2434,8 @@ def _create_frozen_proposal_record(
         impact_summary["evidence_parents"] = approved_evidence.parents(
             session, project, prepared_files
         )
-    ctx = _resolve_frozen_project_context(session, project)
+    ctx = _resolve_frozen_project_context(session, project, source=source)
+    _freeze_contracts(session, project.project_id, ctx, prepared_files, impact_summary)
     freeze_diff(session, project.project_id, prepared_files, impact_summary)
     frozen = _freeze_evidence(
         ctx,
@@ -3487,7 +3550,7 @@ def patch_distillation_draft(
         ):
             raise approved_evidence.stale()
         _require_reconciled(engine, project, proposal, zone_c_git_root)
-        ctx = _resolve_frozen_project_context(session, project)
+        ctx = _resolve_frozen_project_context(session, project, source=proposal.source)
         # Editing a rationale or re-sending the same anchors must not refresh their snapshot.
         anchors = _zone_a_anchors(ev_refs, ev_items, conflicts)
         synthesis = bool(preview_id and preview_id.startswith("synth_"))
@@ -3497,6 +3560,7 @@ def patch_distillation_draft(
             and anchors == _zone_a_anchors(old_refs, old_items, old_conflicts)
         ):
             ctx["a_snapshot_ref"] = current_rev.a_snapshot_ref
+        _freeze_contracts(session, project_id, ctx, prepared_files, impact_summary)
         freeze_diff(session, project_id, prepared_files, impact_summary)
         frozen = _freeze_evidence(
             ctx,
@@ -3749,7 +3813,7 @@ def check_origin(session, project, proposal, actor, *, sources=None):
 
 def _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files):
     project_id = project.project_id
-    live_ctx = _resolve_frozen_project_context(session, project)
+    live_ctx = _resolve_frozen_project_context(session, project, source=proposal.source)
     ev_refs = _revision_evidence_refs(current_rev, proposal)
     ev_items = json.loads(current_rev.evidence_items_json)
     conflicts = json.loads(current_rev.conflicts_json)
@@ -3780,6 +3844,11 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
         file_inputs=_saved_file_inputs(raw_files),
     )
 
+    contracts = json.loads(current_rev.impact_summary_json).get("dataset_contracts")
+    if contracts is not None and contracts != _dataset_contracts(
+        session, project_id, current_rev.b_snapshot_ref, raw_files
+    ):
+        raise AppError.conflict("MAPPING_VERSION_STALE", "数据集物理契约已变化，请重新审校")
     approved_evidence.check_parents(session, project, raw_files, reviewed)
     if reviewed.get("evidence_only"):
         approved_evidence.check_base(project, actor, current_rev, reviewed)

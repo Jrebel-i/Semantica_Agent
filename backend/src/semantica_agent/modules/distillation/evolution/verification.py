@@ -38,7 +38,7 @@ from semantica_agent.modules.projects.pg_scope import (
 from semantica_agent.modules.query.execution import Execution
 from semantica_agent.modules.query.plans import QueryPlan
 from semantica_agent.modules.query.targets import turn_scope
-from semantica_agent.modules.warehouse.publication import latest_success, lock_project
+from semantica_agent.modules.warehouse.publication import lock_project
 
 from .. import alignment
 from ..evolution_models import EvolutionCase as Case
@@ -167,12 +167,8 @@ def enqueue_auto_alignment(db, *, project_id, actor_user_id, b_version=None):
     check_actor(db, pid, actor_user_id, assets=True)
     authorize_evolution_scope(db, project_id=pid, actor_user_id=actor_user_id, action="write")
     policy, _ = _policy(db, db.get(Project, pid), lock=True)
-    batch = latest_success(db, pid)
-    if (
-        not batch
-        or batch.snapshot_status != "imported"
-        or (b_version and b_version != batch.batch_id)
-    ):
+    _, batch = alignment._delivery(db, pid)
+    if b_version and b_version != batch.batch_id:
         raise alignment.stale()
     return _enqueue(db, policy, actor_user_id, batch.batch_id, manual=True)
 
@@ -180,7 +176,26 @@ def enqueue_auto_alignment(db, *, project_id, actor_user_id, b_version=None):
 def enqueue_import_alignment(db, batch):
     with alignment_import_scope(db, batch) as project:
         policy, actor = _policy(db, project, lock=True)
-        return _enqueue(db, policy, actor.user.user_id, batch.batch_id)
+        _, delivered = alignment._delivery(db, project.project_id)
+        if delivered.batch_id != batch.batch_id:
+            raise alignment.stale()
+        return _enqueue(db, policy, actor.user.user_id, delivered.batch_id)
+
+
+def _required_sides(db, pid):
+    return ("c_head", "c_live") if alignment._release(db, pid) else ("c_head",)
+
+
+def _current(db, project, scan, version, uid):
+    if not scan or scan.b_version != version:
+        return False
+    try:
+        alignment._check_inputs(db, project, scan.inputs, uid)
+    except AppError as exc:
+        if exc.code != "ALIGNMENT_STALE":
+            raise
+        return False
+    return True
 
 
 def _enqueue(db, policy, actor_user_id, version, *, manual=False):
@@ -207,8 +222,13 @@ def _enqueue(db, policy, actor_user_id, version, *, manual=False):
         number = json.loads(existing.payload_json).get("batch", 1)
         if existing.state == "succeeded":
             receipt = json.loads(existing.result_json or "{}")
-            if not manual or not (
-                receipt.get("failed_count") or receipt.get("failed") or receipt.get("remaining")
+            project = db.get(Project, pid)
+            scans = [db.get(alignment.Scan, (pid, side)) for side in _required_sides(db, pid)]
+            if not receipt.get("partial") and all(
+                scan
+                and scan.coverage_complete
+                and _current(db, project, scan, version, policy.auto_alignment_actor_user_id)
+                for scan in scans
             ):
                 return _summary(existing)
             number += 1
@@ -257,75 +277,57 @@ def _discover(db, settings, job):
     project = authorize_alignment_job_scope(db, job)
     policy, actor = _policy(db, project, lock=False, job=job)
     _check_cap(db, policy)
-    view = alignment.compile_sources(
-        db,
-        settings,
-        project,
-        allow_stale=True,
-        actor_user_id=actor.user.user_id,
-        grain_permission="distill:manage",
+    sides = _required_sides(db, pid)
+    batch = job.payload.get("batch", 1)
+    admission = db.scalar(
+        select(Audit.details_json).filter_by(
+            project_id=pid, action="alignment.enqueued", target_key=job.job_id
+        )
     )
-    inputs = {
-        k: view[k] for k in ("a_version", "b_version", "c_commit", "scope_hash", "manifest_sha256")
-    }
-    if inputs["b_version"] != job.input_version:
-        raise alignment.stale()
-    inputs["document_mode"] = alignment._document_mode(db, pid)
-    if inputs["document_mode"] not in ("bootstrap", "continuous"):
-        view["mentions"] = []
-    tables = {
-        t.table_fqn: t
-        for t in alignment._tables(db, pid, job.input_version)
-        if t.query_policy == "queryable"
-    }
-    return view, inputs, list(alignment.candidates(db, view, tables))
+    retry = json.loads(admission or "{}").get("recover_failed", False)
+    snapshots = []
+    for side in sides:
+        last = db.get(alignment.Scan, (pid, side))
+        if (
+            batch > 1
+            and last
+            and (last.coverage_complete or (last.status == "failed" and not retry))
+            and _current(db, project, last, job.input_version, actor.user.user_id)
+        ):
+            continue
+        snapshots.append(
+            alignment.discover(db, settings, project, actor.user.user_id, side, job.input_version)
+        )
+    return snapshots
 
 
-def _finish_scan(db, job, view, inputs, queue):
+def _finish_scan(db, job, *snapshots):
     pid = job.project_id
     lock_membership_writes(db)
     lock_project(db, pid)
     project = authorize_alignment_job_scope(db, job)
     policy, actor = _policy(db, project, lock=True, job=job)
     _check_cap(db, policy)
-    alignment._check_inputs(db, project, inputs)
-    unchanged, pending = alignment._pending(db, pid, inputs, queue)
-    # A manual trigger admits prior failures once. A continuation inherits only
-    # the retry fingerprints that did not fit in the preceding batch.
-    last = db.get(alignment.Scan, (pid, "c_head"))
     batch = job.payload.get("batch", 1)
-    retry_keys = set()
-    if last and last.inputs == inputs and last.receipt.get("next_batch") == batch:
-        retry_keys.update(last.receipt["retry_keys"])
-    admission = db.scalar(
-        select(Audit.details_json).filter_by(
-            project_id=pid, action="alignment.enqueued", target_key=job.job_id
-        )
-    )
-    recover_failed = json.loads(admission or "{}").get("recover_failed", False)
-    untried = [
-        work for work in pending if work[2] is None or recover_failed or work[3] in retry_keys
-    ]
-    failed_prior = len(pending) - len(untried)
     limit = alignment.AlignmentScan().limit
-    report = alignment.AlignmentReport(
-        b_version=job.input_version, remaining=max(0, len(untried) - limit)
-    )
-    for work in untried[:limit]:
-        # The manual registrar accepts settings=None to disable any auto-approval.
-        alignment._record(db, actor, job.job_id, project, view, inputs, work, report, None)
-    failed_count = failed_prior + report.failed
-    if report.processed or not last or last.inputs != inputs:
-        receipt = dict(report.model_dump(), unchanged=unchanged, failed=failed_count)
-        if report.remaining:
-            receipt.update(
-                next_batch=batch + 1,
-                retry_keys=[work[3] for work in untried[limit:] if work[2] is not None],
-            )
-        db.merge(alignment.Scan(
-            project_id=pid, reconcile_side="c_head", inputs=inputs, budget=limit, receipt=receipt
-        ))
-    db.flush()
+    report = alignment.AlignmentReport(b_version=job.input_version)
+    for snapshot in snapshots:
+        page = alignment.reconcile(db, project, actor, job.job_id, snapshot, limit)
+        report.processed += page.processed
+        report.remaining += page.remaining
+        report.failed += page.failed
+    sides = _required_sides(db, pid)
+    current = []
+    for side in sides:
+        scan = db.get(alignment.Scan, (pid, side))
+        if not scan or scan.b_version != job.input_version:
+            raise alignment.stale()
+        alignment._check_inputs(db, project, scan.inputs, actor.user.user_id)
+        current.append(scan)
+    failed_count = sum(s.receipt.get("failed_count", 0) for s in current)
+    report.failed_count = failed_count
+    report.coverage_complete = all(s.coverage_complete for s in current)
+    report.generation = current[0].generation
     # Lock Job only after the candidate writes. A stale attempt rolls back every effect.
     _, now = lock_job(db, job.job_id)
     result = report.model_dump(exclude={"items"})

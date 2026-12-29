@@ -6,19 +6,21 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 
-from sqlalchemy import select
-
-from semantica_agent.modules.semantics.dependencies import impact_refs, index_dependencies
-from semantica_agent.modules.semantics.ledger import (
-    _current_files,
-    _review_baselines,
-    bind_concept,
-    remap_field,
+from semantica_agent.modules.semantics.dependencies import impact_refs
+from semantica_agent.modules.semantics.ledger import bind_concept, remap_field
+from semantica_agent.modules.semantics.physical import (
+    _TYPES,
+    aggregate_fields,
+    binding_value_refs,
+    is_numeric,
+    join_pairs,
+    matches_value_type,
 )
-from semantica_agent.modules.semantics.mapping_types import build_assets
-from semantica_agent.modules.semantics.physical import _TYPES
-from semantica_agent.modules.semantics.validator import load_zone_c
-from semantica_agent.modules.warehouse.models import DtbPullBatch
+from semantica_agent.modules.semantics.physical_contracts import (
+    dataset_contract,
+    evaluate_physical_contract,
+    read_schema,
+)
 
 from .feedback import digest
 from .usecases import (
@@ -64,6 +66,21 @@ class Candidate:
     patch: MappingEdit | None
     pair: FieldPairInput | None
     reason_codes: tuple[str, ...] = ()
+    diff_kind: str = "term_to_b"
+    severity: str = "diagnostic"
+    expected: dict | None = None
+    observed: dict | None = None
+
+    def fingerprint(self, review):
+        return digest(
+            self.diff_kind,
+            self.target,
+            self.expected,
+            self.observed,
+            self.basis,
+            self.patch.fingerprint() if self.patch else None,
+            review.get("source_evidence_sha256"),
+        )
 
     def draft(self, view):
         anchors = [
@@ -100,107 +117,6 @@ class Candidate:
                     description=self.reason,
                 )
             ],
-        )
-
-
-def _drift(before, table, features):
-    codes = []
-    if before and (
-        before.etl_ast_hash != table.etl_ast_hash
-        or (not table.etl_ast_hash and before.b3_etl_sql != table.b3_etl_sql)
-    ):
-        codes.append("b3_transform_changed")
-    if features.is_pre_aggregated:
-        codes.append("b3_pre_aggregated")
-    return codes
-
-
-def repairs(docs, assets, tables, previous, lineage, features):
-    by_table = {
-        name: {c["column_name"]: c for c in json.loads(t.columns_json)}
-        for name, t in tables.items()
-    }
-    by_old = {
-        ref: {c["column_name"]: c for c in json.loads(t.columns_json)}
-        for ref, t in previous.items()
-    }
-    for item in assets.values():
-        if item.kind != "field" or item.table_ref not in tables:
-            continue
-        table = tables[item.table_ref]
-        current = by_table[item.table_ref]
-        if item.column in current:
-            continue
-        dataset_ref = f"dataset:{item.dataset}"
-        before = previous.get(dataset_ref)
-        original = by_old.get(dataset_ref, {})
-        prior = original.get(item.column)
-        matches = []
-        if (
-            prior
-            and before.partition_columns_json == table.partition_columns_json
-            and before.grain_candidates_json == table.grain_candidates_json
-        ):
-            matches = [
-                name
-                for name, c in current.items()
-                if name not in original
-                and c["data_type"].lower() not in ("", "unknown")
-                and c["partition_status"] == "non_partition"
-                and all(c[k] == prior[k] for k in ("data_type", "partition_status", "is_nullable"))
-            ]
-        patch = pair = None
-        evidence = [
-            f"B1 {item.table_ref} 缺少 {item.column}，兼容新增列 "
-            f"{'、'.join(sorted(matches)) or '无'}"
-        ]
-        reason = "缺少唯一兼容列，请核对类型、粒度、实体键与分区后手工修复。"
-        prior_edges = _lineage(before, tables).get(item.column, []) if before else []
-        supported = [
-            name
-            for name in matches
-            if prior_edges and sorted(prior_edges) == sorted(lineage[item.table_ref].get(name, []))
-        ]
-        if len(matches) == 1:
-            new = matches[0]
-            patch = MappingEdit(
-                item.file_path, docs[item.file_path], item.dataset, item.field, replacement=new
-            )
-            pair = FieldPairInput(
-                old_field=item.column, new_field=new, target_asset=item.ref, status="unverified"
-            )
-            reason = "仅为候选列，请核对上游、投影、类型、粒度与业务定义，旧绑定保持隔离。"
-            edges = lineage[item.table_ref].get(new, [])
-            if edges:
-                evidence.extend(_offline(table, edges))
-            if supported:
-                reason = "疑似改名，上游、投影和列类型相符。请核对粒度、业务含义与适用范围。"
-        feature = features[item.table_ref]
-        codes = ["b1_missing_column", *_drift(before, table, feature)]
-        reason += "".join(feature.anti_double_agg_warnings)
-        evidence.extend(codes)
-        yield Candidate(
-            0,
-            item.ref,
-            "b_to_c",
-            reason,
-            evidence,
-            digest(
-                prior,
-                [
-                    (name, current[name], lineage[item.table_ref].get(name))
-                    for name in sorted(matches)
-                ],
-                item.payload,
-                [assets[ref].payload for ref in impact_refs(assets, item.ref)],
-                evidence,
-                reason,
-                table.grain_candidates_json,
-                table.partition_columns_json,
-            ),
-            patch,
-            pair,
-            tuple(codes),
         )
 
 
@@ -252,6 +168,11 @@ def _offline(table, edges):
     ] + [f"B3 {'、'.join(found)} · {table.etl_ast_hash[:12]}"]
 
 
+def _column_evidence(column):
+    # Column order and export metadata carry no evidence of a rename or term match.
+    return {k: column.get(k) for k in ("data_type", "is_nullable", "partition_status", "comment")}
+
+
 def _terms(view, docs, assets, columns):
     bound = {a.payload["concept_ref"] for a in assets.values() if a.kind == "binding"}
     words = defaultdict(set)
@@ -280,7 +201,7 @@ def _terms(view, docs, assets, columns):
                 "term_to_b",
                 f"文档术语「{term}」需澄清业务范围并核准 C 区定义后再绑定。",
                 evidence,
-                digest(mention, [(k, columns[k]) for k in matches]),
+                digest(mention, [(k, _column_evidence(columns[k])) for k in matches]),
                 None,
                 None,
             )
@@ -332,91 +253,296 @@ def _terms(view, docs, assets, columns):
         basis = digest(
             concept.payload,
             reason,
-            [(k, columns[k], [(f.ref, f.payload) for f in fields[k]]) for k in matches],
+            [
+                (k, _column_evidence(columns[k]), [(f.ref, f.payload) for f in fields[k]])
+                for k in matches
+            ],
         )
         yield Candidate(
             2 if patch else 3, concept.ref, "term_to_b", reason, evidence, basis, patch, pair
         )
 
 
-def candidates(db, view, tables):
-    pid = view["project_id"]
-    docs = {
-        path: load_zone_c(path, row.yaml_content) for path, row in _current_files(db, pid).items()
-    }
-    assets = build_assets(docs, include_yaml=False)
-    index_dependencies(assets)
-    previous = _review_baselines(db, pid, tables, assets, current_tree=True)
-    allowed = set(
-        db.scalars(
-            select(DtbPullBatch.batch_id).where(
-                DtbPullBatch.project_id == pid,
-                DtbPullBatch.scope_hash == view["scope_hash"],
-                DtbPullBatch.status == "succeeded",
-                DtbPullBatch.snapshot_status == "imported",
-            )
+def _requirements(assets, columns):
+    """Collect independent constraints on each logical field, including both JOIN ends."""
+    requirements = defaultdict(set)
+    for item in assets.values():
+        data = item.payload
+        if item.kind == "binding":
+            concept = assets.get(data["concept_ref"])
+            if not concept:
+                continue
+            values = binding_value_refs(data, concept.payload)
+            for key, ref in zip(data.get("composite_keys") or [item.field], values, strict=True):
+                if ref in assets:
+                    requirements[f"field:{item.dataset}.{key}"].add(
+                        assets[ref].payload["extends"][0]
+                    )
+        elif item.kind == "metric" and item.dataset:
+            for key in aggregate_fields(data):
+                requirements[f"field:{item.dataset}.{key}"].add("numeric")
+        elif item.kind == "join":
+            for pair in join_pairs(data):
+                refs = [f"field:{data[side]}.{pair[side]}" for side in ("from", "to")]
+                for ref, peer in (refs, refs[::-1]):
+                    other = assets.get(peer)
+                    if other and (column := columns.get((other.table_ref, other.column))):
+                        requirements[ref].add("join:" + column["data_type"].strip().lower())
+    return requirements
+
+
+def _compatible(kind, requirements):
+    if kind in ("", "unknown"):
+        return False
+    for requirement in requirements:
+        if requirement == "numeric":
+            valid = is_numeric(kind)
+        elif requirement.startswith("join:"):
+            valid = kind == requirement[5:]
+        else:
+            valid = matches_value_type(kind, requirement)
+        if not valid:
+            return False
+    return True
+
+
+def _repair(item, docs, schema, contract, requirements):
+    meta = contract["expected_columns"][item.column]
+    matches = []
+    if (
+        not schema.unknown
+        and schema.partitions.issubset(contract["expected_columns"])
+        and set(schema.grain) == set(contract["grain"])
+        and schema.grain
+        and (meta or requirements)
+    ):
+        for name in sorted(schema.types.keys() - contract["expected_columns"].keys()):
+            kind = schema.types[name]
+            if (
+                name not in schema.partitions
+                and _compatible(kind, requirements)
+                and meta.get("data_type", kind) == kind
+                and (
+                    "is_nullable" not in meta
+                    or meta["is_nullable"] == schema.columns[name].get("is_nullable")
+                )
+            ):
+                matches.append(name)
+    evidence = [
+        f"B1 {item.table_ref} 缺少 {item.column}，兼容未映射列 {'、'.join(matches) or '无'}"
+    ]
+    reason = "缺少唯一兼容列，请核对类型、粒度、实体键与分区后手工修复。"
+    patch = pair = None
+    if len(matches) == 1:
+        new = matches[0]
+        patch = MappingEdit(
+            item.file_path, docs[item.file_path], item.dataset, item.field, replacement=new
         )
-    )
-    previous = {ref: t for ref, t in previous.items() if t.batch_id in allowed}
-    columns = {
-        (name, c["column_name"]): c
-        for name, t in tables.items()
-        for c in json.loads(t.columns_json)
-    }
-    lineage = {name: _lineage(t, tables) for name, t in tables.items()}
+        pair = FieldPairInput(
+            old_field=item.column, new_field=new, target_asset=item.ref, status="unverified"
+        )
+        reason = "疑似改名，仅为候选列。请核对上游、投影、类型、粒度与业务定义。"
+    return matches, reason, evidence, patch, pair
+
+
+def _physical(view, assets, docs, tables, schemas, requirements):
     from ..warehouse.lineage_features import snapshot_features
 
-    previous_types = {
-        (ref, col["column_name"]): col["data_type"]
-        for ref, t in previous.items()
-        for col in json.loads(t.columns_json)
+    allowed = set(schemas)
+    features = {}
+    for ds in assets.values():
+        if ds.kind != "dataset":
+            continue
+        name = ds.table_ref
+        table = tables.get(name)
+        contract = dataset_contract(ds)
+        projection = view["contracts"].get(ds.ref)
+        if projection:
+            # Whole-table digests are audit data, not causes of a field-level issue.
+            if (
+                projection["table_fqn"] != name
+                or projection["expected_columns"].keys() != contract["expected_columns"].keys()
+            ):
+                raise ValueError("Invalid reviewed projection")
+            contract.update(
+                {
+                    k: projection[k]
+                    for k in ("expected_columns", "partition_columns", "native_grain")
+                }
+            )
+        else:
+            yield Candidate(
+                1,
+                ds.ref,
+                "b_to_c",
+                "无法核验已审 B1 物理契约，请复核字段类型。",
+                [f"B1 {name}", ds.file_path],
+                digest(contract),
+                None,
+                None,
+                ("contract_unverified",),
+                "contract_unverified",
+                "unknown",
+                {"table_fqn": name, "columns": sorted(contract["expected_columns"])},
+                {"verified": False},
+            )
+        assessment = evaluate_physical_contract(contract, table, view["grain_proofs"].get(name))
+        schema = assessment.schema
+        by_column = defaultdict(list)
+        for finding in assessment.findings:
+            if finding.column:
+                by_column[finding.column].append(finding)
+                continue
+            expected = {"table_fqn": name}
+            observed = {"query_policy": table.query_policy if table else None}
+            if schema:
+                expected.update(
+                    grain=contract["grain"], partition_columns=contract["partition_columns"]
+                )
+                observed.update(
+                    grain=sorted(schema.grain),
+                    partition_columns=sorted(schema.partitions),
+                    unknown=sorted(schema.unknown),
+                )
+            if finding.diff_kind == "invalid_schema":
+                raise ValueError("Invalid B1")
+            yield Candidate(
+                1,
+                ds.ref,
+                "b_to_c",
+                finding.message,
+                [f"B1 {name}", finding.message],
+                digest(expected, observed),
+                None,
+                None,
+                (finding.diff_kind,),
+                finding.diff_kind,
+                finding.severity,
+                expected,
+                observed,
+            )
+        if not schema:
+            continue
+        if name not in features:
+            features[name] = snapshot_features(table), _lineage(table, allowed)
+        feature, lineage = features[name]
+        for key in ds.payload["fields"]:
+            item = assets[f"field:{ds.dataset}.{key}"]
+            col = item.column
+            kind = schema.types.get(col)
+            required = sorted(requirements[item.ref])
+            expected = dict(
+                table_fqn=name,
+                column=col,
+                requirements=required,
+                **contract["expected_columns"][col],
+            )
+            observed = dict(table_fqn=name, column=col if kind else None, data_type=kind)
+            codes = []
+            evidence = [f"B1 {name}.{col}"]
+            patch = pair = None
+            basis = None
+            edges = lineage.get(col)
+            if by_column[col]:
+                finding = by_column[col][0]
+                diff, severity, reason = finding.diff_kind, finding.severity, finding.message
+                if diff == "column_missing":
+                    matches, reason, evidence, patch, pair = _repair(
+                        item, docs, schema, contract, required
+                    )
+                    if patch:
+                        # Display and hash the very same replacement edges and B3 AST.
+                        edges = lineage.get(patch.replacement)
+                    observed["candidates"] = matches
+                    basis = [
+                        (k, _column_evidence(schema.columns[k]), sorted(lineage.get(k, [])))
+                        for k in matches
+                    ]
+                    codes.append("b1_missing_column")
+                else:
+                    codes.append("b1_type_drift")
+            elif not _compatible(kind, required):
+                diff, severity, reason = (
+                    "type_incompatible",
+                    "hard",
+                    "B1 类型不满足概念、数值聚合或关联键约束。",
+                )
+                codes.append("b1_type_drift")
+            elif edges or feature.is_pre_aggregated:
+                diff = "b3_pre_aggregated" if feature.is_pre_aggregated else "b2_lineage"
+                severity, reason = (
+                    "diagnostic",
+                    "核对已有绑定和受影响指标。离线关联与过滤不能直接用作在线规则。",
+                )
+            else:
+                continue
+            if kind and kind != "unknown" and not _compatible(kind, required):
+                diff, severity = "type_incompatible", "hard"
+            if edges:
+                evidence.extend(_offline(table, edges))
+            if feature.is_pre_aggregated:
+                codes.append("b3_pre_aggregated")
+                observed["pre_aggregated"] = True
+                reason += "".join(feature.anti_double_agg_warnings)
+            if "b1_type_drift" in codes:
+                evidence.append(f"B1 类型 {expected.get('data_type') or required} → {kind}")
+            impacts = impact_refs(assets, item.ref)
+            evidence.extend([*codes, "C 影响 " + "、".join(impacts)])
+            yield Candidate(
+                0 if diff == "column_missing" else 1,
+                item.ref,
+                "b_to_c",
+                reason,
+                evidence,
+                digest(
+                    basis,
+                    sorted(edges or []),
+                    table.etl_ast_hash if edges or feature.is_pre_aggregated else None,
+                    item.payload,
+                    [assets[ref].payload for ref in impacts],
+                ),
+                patch,
+                pair,
+                tuple(codes),
+                diff,
+                severity,
+                expected,
+                observed,
+            )
+
+
+def candidates(db, view, tables):
+    docs = view["docs"]
+    assets = view["assets"]
+    schemas = {name: read_schema(t) for name, t in tables.items() if t.query_policy == "queryable"}
+    columns = {
+        (name, k): col for name, schema in schemas.items() for k, col in schema.columns.items()
     }
-    requested = {a.table_ref for a in assets.values() if a.kind == "field"}
-    features = {name: snapshot_features(t) for name, t in tables.items() if name in requested}
-    yield from repairs(docs, assets, tables, previous, lineage, features)
-    for item in assets.values():
-        if item.kind != "field" or (item.table_ref, item.column) not in columns:
-            continue
-        table = tables[item.table_ref]
-        edges = lineage[item.table_ref].get(item.column)
-        feature = features[item.table_ref]
-        before = previous.get(f"dataset:{item.dataset}")
-        codes = _drift(before, table, feature)
-        prior_type = previous_types.get((f"dataset:{item.dataset}", item.column))
-        current_type = columns[item.table_ref, item.column]["data_type"]
-        if prior_type and prior_type != current_type:
-            codes.append("b1_type_drift")
-        if not edges and not codes:
-            continue
-        impacts = impact_refs(assets, item.ref)
-        evidence = [
-            f"B1 {item.table_ref}.{item.column}",
-            *(_offline(table, edges) if edges else []),
-            *codes,
-            *([f"B1 类型 {prior_type} → {current_type}"] if "b1_type_drift" in codes else []),
-            *feature.anti_double_agg_warnings,
-            "C 影响 " + "、".join(impacts),
-        ]
+    yield from _physical(view, assets, docs, tables, schemas, _requirements(assets, columns))
+    for ref, reason in view["join_failures"].items():
+        info = view["joins"][ref]
+        # Delivery IDs change on replay. Bind only the directed mapping and proof failure.
+        expected = {
+            k: v for k, v in info["scope"].items() if k not in {"batch_id", "source_sha256"}
+        }
+        observed = dict(report_sha256=info["report_sha256"], error=reason, issues=info["issues"])
         yield Candidate(
             1,
-            item.ref,
+            ref,
             "b_to_c",
-            ("、".join(codes) + " · " if codes else "")
-            + "核对已有绑定和受影响指标。离线关联与过滤不能直接用作在线规则。"
-            + "".join(feature.anti_double_agg_warnings),
-            evidence,
-            digest(
-                codes,
-                item.payload,
-                columns[item.table_ref, item.column]
-                if edges
-                else columns[item.table_ref, item.column]["data_type"],
-                edges,
-                table.etl_ast_hash,
-                [assets[ref].payload for ref in impacts],
-            ),
+            reason,
+            [ref, *expected["tables"], reason],
+            digest(expected, observed),
             None,
             None,
-            tuple(codes),
+            ("join_proof",),
+            "join_proof",
+            "proof",
+            expected,
+            observed,
         )
-    yield from _terms(view, docs, assets, columns)
+    for term in _terms(view, docs, assets, columns):
+        term.expected = {"term": term.target}
+        term.observed = {"matches": [line for line in term.evidence if line.startswith("B1 ")]}
+        term.reason_codes = ("term_to_b",)
+        yield term
