@@ -179,11 +179,11 @@ def test_real_release_cross_file_paths_and_historical_anchors(kb):
 def test_warehouse_projections_and_runtime_quarantine(warehouse):
     import yaml
     from native_search_helpers import SALES, prepare_search
-    from test_build_diff import _next
     from test_build_incremental import URL as JOBS
     from test_build_incremental import execute, submit
     from test_native_scoped_metrics import GMV as NET
     from test_native_scoped_metrics import OTHER as REFUND
+    from warehouse_build_helpers import _next
 
     client, gateway, _, _ = warehouse
     prepare_search(warehouse)

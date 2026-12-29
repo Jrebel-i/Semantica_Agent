@@ -3,7 +3,6 @@
 import pytest
 from native_query_helpers import chat_path
 from sqlalchemy import select
-from test_build_diff import REFUND, _next
 from test_build_sources import prepare_warehouse
 from test_chat_sessions import data
 from test_cli_execution import ARGS
@@ -11,6 +10,7 @@ from test_eval_runs import START, approve, process
 from test_join_proofs import approved, release
 from test_mcp_validation_parity import QUESTION
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import REFUND, _next
 
 from semantica_agent.modules.chat import sandbox
 from semantica_agent.modules.query.execution import Execution

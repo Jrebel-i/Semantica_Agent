@@ -17,7 +17,6 @@ from native_adp_helpers import (
     data,
 )
 from sqlalchemy import select, text
-from test_build_diff import _next
 from test_build_incremental import execute
 from test_cli_business_confirmation import BUSINESS, decide
 from test_cli_physical_confirmation import ARGS, approve, items
@@ -29,6 +28,7 @@ from test_pg_store import pg_warehouse as pg_warehouse
 from test_postgres_projects import pytestmark as real_pg
 from test_query_business_target import cli_query
 from test_query_business_target import queries as queries
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.builds import indexes
 from semantica_agent.modules.projects.models import Project

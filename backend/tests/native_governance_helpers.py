@@ -1,8 +1,8 @@
 """Native sales and issue datasets shared by governance channel tests."""
 
 from native_adp_helpers import MODEL, ONTOLOGY, commit_adp
-from test_build_diff import ISSUES, SALES, _next
 from test_native_scoped_metrics import documents, files, vendor
+from warehouse_build_helpers import ISSUES, SALES, _next
 
 
 def prepare_warehouse(warehouse):

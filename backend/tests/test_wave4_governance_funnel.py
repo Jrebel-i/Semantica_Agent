@@ -18,7 +18,6 @@ from native_governance_helpers import prepare_warehouse
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
-from test_build_diff import _next
 from test_commit_group_s07_v2 import batch, decision, draft
 from test_document_snapshots import TEST_KEK, configure_migration
 from test_evidence_only_release import approve
@@ -28,6 +27,7 @@ from test_native_knowledge_topics import bind, commit, propose, topic
 from test_native_knowledge_topics import sources as sources
 from test_pg_store import pg_warehouse as pg_warehouse
 from test_project_pg import BASE, PAYLOAD
+from warehouse_build_helpers import _next
 
 from semantica_agent.app import create_app
 from semantica_agent.config import ModelBudget

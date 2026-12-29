@@ -11,7 +11,6 @@ from native_adp_helpers import build_release, data
 from native_search_helpers import SALES
 from sqlalchemy import select
 from test_agent_runners_and_probes import _seed_user
-from test_build_diff import _next
 from test_cli_physical_confirmation import ARGS, PID, PLANS, approve, items
 from test_document_snapshots import kb as kb
 from test_mcp_metadata import URL, search_warehouse
@@ -22,6 +21,7 @@ from test_project_mcp import account, call
 from test_query_business_target import cli_query, publish
 from test_query_business_target import queries as queries
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.iam.models import AuthAuditLog, IamRole
 from semantica_agent.modules.iam.usecases import _utc_now

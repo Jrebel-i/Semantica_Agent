@@ -289,7 +289,7 @@ def test_changed_sql_or_dialect_consumes_even_unconfirmed_request(warehouse, que
 )
 def test_revocation_and_drift_fence_both_steps(warehouse, queries, change):
     from native_adp_helpers import build_release
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.builds.models import Rollback
     from semantica_agent.modules.iam.models import AuthSession, IamRole

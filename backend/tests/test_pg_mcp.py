@@ -138,10 +138,10 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
 ):
     import secrets
 
-    from test_build_diff import _next
     from test_dtb_pull import TEST_KEK, FakeDtbGatewayClient
     from test_mcp_metadata import SALES, URL, task
     from test_zone_b_publication import BASE, CONFIG
+    from warehouse_build_helpers import _next
 
     from semantica_agent.db.engine import create_session_factory
 

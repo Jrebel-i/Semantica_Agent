@@ -187,7 +187,7 @@ def release(warehouse, mode="full"):
 
 
 def test_refresh_and_rollback_never_revive_the_proof(warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     client = warehouse[0]
     prepare_warehouse(warehouse)

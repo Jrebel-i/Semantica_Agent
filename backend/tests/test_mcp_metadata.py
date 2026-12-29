@@ -126,7 +126,7 @@ def task(key, start, end, shell=False):
 
 
 def test_authorized_path_local_lineage_includes_only_the_pinned_batch(warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     gateway.tables_rows = [
@@ -197,7 +197,7 @@ def test_authorized_path_local_lineage_includes_only_the_pinned_batch(warehouse)
 
 
 def test_unresolved_tasks_cannot_disclose_other_catalog_sql_and_expansion_is_bounded(warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     gateway.tables_rows = [
@@ -226,8 +226,8 @@ def test_unresolved_tasks_cannot_disclose_other_catalog_sql_and_expansion_is_bou
 
 
 def test_inline_values_must_be_complete_authorized_pairs_and_role_scoped(warehouse, monkeypatch):
-    from test_build_diff import _next
     from test_zone_b_publication import BASE, CONFIG
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     monkeypatch.setattr(client.app.state.settings, "dtb_approved_dim_index_sources", "codes")
@@ -287,7 +287,7 @@ def test_inline_values_must_be_complete_authorized_pairs_and_role_scoped(warehou
 
 
 def test_column_edges_do_not_resurrect_a_missing_endpoint_at_the_depth_limit(warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     gateway.tables_rows = [
@@ -305,7 +305,7 @@ def test_column_edges_do_not_resurrect_a_missing_endpoint_at_the_depth_limit(war
 
 
 def test_lineage_omits_sql_with_unapproved_comma_source_or_comments(warehouse):
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     client, gateway, *_ = warehouse
     gateway.tables_rows = [
@@ -336,7 +336,7 @@ def test_swapped_statement_cannot_move_between_tasks(warehouse):
     import json
 
     from sqlalchemy import select
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     from semantica_agent.modules.warehouse.models import ZoneBTaskSnapshot
 

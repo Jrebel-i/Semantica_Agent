@@ -34,8 +34,6 @@ def history(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     job_id: Annotated[str | None, Query(max_length=64)] = None,
-    risk: Annotated[str | None, Query(pattern="^L[123]$")] = None,
-    cursor: Annotated[int, Query(ge=0)] = 0,
     cause_version: Annotated[int, Query(ge=1, le=2)] = 1,
     include_details: bool = True,
 ) -> ApiEnvelope[BuildPage]:
@@ -50,8 +48,6 @@ def history(
             page_size,
             settings=request.app.state.settings,
             job_id=job_id,
-            risk=risk,
-            cursor=cursor,
             cause_version=cause_version,
             include_details=include_details,
         ),

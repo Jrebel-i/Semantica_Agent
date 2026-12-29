@@ -1,7 +1,6 @@
 """Keep Web and CLI permissions tied to a revalidated publication through a physical rename."""
 
 import test_pg_store as store
-from test_build_diff import NET, REFUND, _next
 from test_build_incremental import execute
 from test_chat_sessions import data
 from test_join_proofs import PID, release
@@ -10,6 +9,7 @@ from test_mcp_metadata import SALES, URL, search_warehouse
 from test_mcp_validation_parity import web_grant
 from test_project_mcp import ACCOUNTS, call
 from test_query_sample import KEY, setup
+from warehouse_build_helpers import NET, REFUND, _next
 
 from semantica_agent.modules.builds import indexes
 from semantica_agent.modules.builds.events import drain

@@ -36,16 +36,6 @@ class BuildItem(BaseModel):
     failure: str | None
 
 
-class BuildDiffEntry(BaseModel):
-    table_ref: str
-    diff_type: str
-    risk: str
-    reasons: list[str]
-    evidence: list[str]
-    paths: list[str]
-    fields: list[str]
-
-
 class BuildDiff(BaseModel):
     job_id: str
     base_release_id: str
@@ -59,13 +49,11 @@ class BuildDiff(BaseModel):
     generated_at: str
     gate: str
     counts: dict[str, int]
-    entries: list[BuildDiffEntry]
     disabled: dict[str, list[str]]
     affected: list[str]
     unknown_lineage_tables: list[str] = Field(default_factory=list)
     impact_known: bool
     documents: list[str]
-    next_cursor: int | None
     stale: bool
 
 

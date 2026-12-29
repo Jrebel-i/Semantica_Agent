@@ -71,7 +71,7 @@ def test_rollback_pins_readers_rechecks_stores_and_keeps_newer_work(kb, monkeypa
 
 def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     from native_adp_helpers import commit_adp, native_files, prepare
-    from test_build_diff import _next
+    from warehouse_build_helpers import _next
 
     metric = "metric:air__gmv"
 

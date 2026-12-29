@@ -4,7 +4,6 @@ import pytest
 from native_adp_helpers import build_release
 from native_governance_helpers import prepare_warehouse
 from sqlalchemy import select
-from test_build_diff import _next
 from test_cross_doc_migration import MapClient, upload
 from test_migration_delivery import (
     MAPPING,
@@ -22,6 +21,7 @@ from test_migration_delivery import (
 )
 from test_native_knowledge_topics import sources as sources
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.distillation.feedback import Feedback
 from semantica_agent.modules.distillation.semantic_pipeline import analyze

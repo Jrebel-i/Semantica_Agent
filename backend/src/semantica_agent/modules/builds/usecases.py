@@ -151,8 +151,6 @@ def list_builds(
     *,
     settings: Settings,
     job_id: str | None = None,
-    risk: str | None = None,
-    cursor: int = 0,
     cause_version: int = 2,
     include_details: bool = True,
 ) -> BuildPage:
@@ -232,7 +230,7 @@ def list_builds(
             impacts=affected,
             root_cause_count=len(groups),
             root_cause_groups=groups,
-            report=report_for(target, version, risk, cursor) if include_details else None,
+            report=report_for(target, version) if include_details else None,
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,

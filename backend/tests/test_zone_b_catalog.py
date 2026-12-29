@@ -29,10 +29,10 @@ PROJECT_PULL_SECRET = "dtb-pull-proj-dw-key-2026"
 
 
 def test_catalog_and_detail_share_live_coverage_after_physical_drift(warehouse, monkeypatch):
-    from test_build_diff import SALES, _next
     from test_build_sources import prepare_warehouse
     from test_join_proofs import release
     from test_zone_b_publication import CATALOG
+    from warehouse_build_helpers import SALES, _next
 
     client, gateway, _, _ = warehouse
     prepare_warehouse(warehouse)

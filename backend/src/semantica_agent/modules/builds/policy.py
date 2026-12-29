@@ -346,7 +346,6 @@ def assess(
             )
         )
         or _deletions_blocked(delta["counts"], inputs["policy"])
-        # Only actual candidate failures count. L2/L3 paths and lineage are diagnostics.
         or (strict and inputs["quarantine"])
         else "ready"
     )
@@ -375,16 +374,16 @@ def record_disables(session: Session, build: Build, delta: dict):
     save(session, build, items)
 
 
-def report_for(row, version: str | None, risk: str | None, cursor: int) -> BuildDiff | None:
+def report_for(row, version: str | None) -> BuildDiff | None:
     if not row:
         return None
     build, job = row
     if not build.report_json:
         return None
     data = json.loads(build.report_json)
-    entries = [e for e in data["entries"] if not risk or e["risk"] == risk]
-    end = cursor + 50
-    data["entries"] = entries[cursor:end]
+    # Older builds persisted per-table details and pagination in report_json.
+    data.pop("entries", None)
+    data.pop("next_cursor", None)
     if data["gate"] != "blocked":
         data["gate"] = (
             "published" if build.release_id else "failed" if job.state == "failed" else "ready"
@@ -398,6 +397,5 @@ def report_for(row, version: str | None, risk: str | None, cursor: int) -> Build
         a_snapshot=build.a_version,
         rules_version="s07-v1",
         generated_at=_format_utc(job.created_at),
-        next_cursor=end if end < len(entries) else None,
         stale=version != (build.release_id or build.base_release),
     )

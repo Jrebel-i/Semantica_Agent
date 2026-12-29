@@ -8,7 +8,6 @@ from native_adp_helpers import JOBS, build_release, commit_adp, data, native_fil
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
-from test_build_diff import _next
 from test_build_incremental import submit
 from test_build_rollback import _rollback_url
 from test_pg_store import pg_warehouse as pg_warehouse
@@ -17,6 +16,7 @@ from test_postgres_projects import pg as pg
 from test_project_pg import BASE, PAYLOAD
 from test_sql_variant_admission import _batch, _config
 from test_zone_b_publication import warehouse as warehouse
+from warehouse_build_helpers import _next
 
 from semantica_agent.modules.builds import rollback, sources, worker
 from semantica_agent.modules.builds.views import read_for_search
