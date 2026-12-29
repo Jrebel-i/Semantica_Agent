@@ -368,7 +368,8 @@ def test_withdrawal_and_revoked_consent_filter_pinned_reads_and_commit(release_d
         # Commit-only previews use the proposal-level marker written on revocation.
         db.get(DistillationProposal, proposal_id).commit_error_code = "SOURCE_REVOKED"
         selected, blocked, hidden = visibility.visible_commit_topics(db, PID, "commit", assets)
-        assert not blocked and hidden == {"knowledge:new", "knowledge:a", "knowledge:cli"}
+        assert "metric:anchored" in blocked
+        assert hidden == {"knowledge:new", "knowledge:a", "knowledge:cli"}
         assert set(selected["topics"]) == {"knowledge:public"}
         assert visibility.visible_commit_topics(db, PID, "unpublished", assets) == (
             None, {}, set(assets),
@@ -385,11 +386,12 @@ def test_withdrawal_and_revoked_consent_filter_pinned_reads_and_commit(release_d
         ]
         rebuilt_blocks = views._runtime_blocks(db, settings, project, rebuilt, actor_user_id=uid)
         assert "metric:m" in rebuilt_blocks
-        # runtime_impacts returns valid ImpactReason payloads accepted by root_cause_groups.
-        from semantica_agent.modules.builds.usecases import root_cause_groups
-
+        # runtime_impacts returns live source restriction entries for compatibility shims.
         rebuilt_impacts = views.runtime_impacts(db, settings, project, rebuilt, actor_user_id=uid)
-        assert "source_withdrawn" in {g.cause_code for g in root_cause_groups(rebuilt_impacts)}
+        assert any(
+            item["cause_code"] == "source_withdrawn"
+            for item in rebuilt_impacts.get("metric:m", ())
+        )
     # Missing approval hides topic during read_for_search without writing to knowledge_disables.
     broken = legacy()
     broken["topics"] = {"knowledge:broken": {}}

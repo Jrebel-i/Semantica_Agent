@@ -41,7 +41,6 @@ from semantica_agent.modules.warehouse.parser import b1_column
 from semantica_agent.modules.warehouse.publication import (
     VERSION,
     check_delivery,
-    drop_policy,
     latest_success,
 )
 from semantica_agent.modules.warehouse.usecases import _scope
@@ -256,7 +255,6 @@ def _warehouse(session, settings, project_id, view, nodes):
     view.update(
         b_version=batch.batch_id, scope_hash=batch.scope_hash, scope=scope, manifest_sha256=digest
     )
-    view["policy"].update(drop_policy(config))
     tables = session.scalars(
         select(ZoneBTableSnapshot)
         .where(

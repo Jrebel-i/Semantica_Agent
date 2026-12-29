@@ -79,12 +79,14 @@ def withdrawn_refs(view, withdrawn):
 def visible_commit_topics(db, pid, sha, assets):
     """A commit alone attests only topics visible in every publication of that commit."""
     from .models import Build, CurrentRelease
-    from .policy import verified_manifest
+    from .policy import baseline, verified_manifest
     from .release_projection import project_release
-    from .views import revoked_clue_refs
+    from .views import live_source_restrictions
 
     current = db.get(CurrentRelease, pid)
+    live = None if current else False
     selected = None
+    blocked = {}
     topics = {ref for ref, asset in assets.items() if asset.kind == "knowledge"}
     visible = None
     releases = (
@@ -94,20 +96,23 @@ def visible_commit_topics(db, pid, sha, assets):
     )
     for row in db.execute(releases):
         view = verified_manifest(row)
+        pinned = recall_enabled(view)
+        is_current = bool(current and row.release_id == current.release_id)
+        if pinned and live is None:
+            live = is_current or recall_enabled(baseline(db, pid, current.release_id))
+        _, restrictions = live_source_restrictions(
+            db, pid, view, online_recall=pinned and bool(live), permission="knowledge:assets"
+        )
         if visible is None:
             visible = topics.copy()
         visible.intersection_update(view.get("topics", {}))
-        withdrawn_docs = set(withdrawals(db, pid, view["documents"])) | withdrawn_anchor_docs(
-            db, pid, view
-        )
-        visible.difference_update(withdrawn_refs(view, withdrawn_docs))
-        visible.difference_update(revoked_clue_refs(db, view, None, "knowledge:assets"))
-        if current and row.release_id == current.release_id:
-            selected = project_release(view)
+        visible.difference_update(restrictions)
+        if is_current:
+            selected, blocked = project_release(view), restrictions
     hidden = topics - (visible or set())
     if selected is not None:
         hide_topics(selected, hidden)
-    return selected, {}, hidden
+    return selected, blocked, hidden
 
 
 def source_failures(db, view, *, online_recall):
