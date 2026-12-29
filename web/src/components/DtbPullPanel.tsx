@@ -18,6 +18,8 @@ import {
   resumeDtbPullBatch,
   triggerDtbPull,
   updateDtbPullConfig,
+  type CircuitBreakerDetail,
+  type DtbIntegrityChecks,
   type DtbPullBatchItem,
   type DtbPullConfigItem,
   type UpdateDtbPullConfigInput,
@@ -70,7 +72,7 @@ const STATUS_META: Record<
 
 function isCircuitBreaker(batch: DtbPullBatchItem) {
   return batch.failure_category === 'circuit_breaker' || batch.error_code === 'CIRCUIT_BREAKER_TRIGGERED' ||
-    !!batch.integrity_checks?.circuit_breaker_reason;
+    !!batch.integrity_checks?.circuit_breaker_detail || !!batch.integrity_checks?.circuit_breaker_reason;
 }
 
 function collectionStatus(batch: DtbPullBatchItem) {
@@ -98,11 +100,41 @@ function pullFeedback(batch: DtbPullBatchItem) {
 export function dropSummary(reason?: string | null) {
   // Only display the structured warehouse drop comparison. Raw gateway errors may contain private details.
   if (reason === 'tables=0') return '快照未包含任何表';
-  const match = /^baseline=(dtb_\w+) (tables|columns|[\w-]+\.[\w-]+\.[\w-]+)=(\d+)->(\d+) max_drop=(0(?:\.\d+)?|1(?:\.0+)?)$/.exec(reason ?? '');
+  const delMatch = /^删除候选 (\d+) 张，超过上限 (\d+)$/.exec(reason ?? '');
+  if (delMatch) return `删除候选 ${delMatch[1]} 张，超过上限 ${delMatch[2]} 张`;
+  const match = /^baseline=(dtb_[\w-]+) (tables|columns|[\w-]+\.[\w-]+\.[\w-]+)=(\d+)->(\d+) max_drop=(0(?:\.\d+)?|1(?:\.0+)?)$/.exec(reason ?? '');
   if (!match) return null;
   const [, id, metric, before, after, ratio] = match;
-  const label = metric === 'tables' ? '表数' : metric === 'columns' ? '总列数' : `${metric} 列数`;
-  return `基准批次 ${id} · ${label} ${before} → ${after} · 跌落上限 ${Number(ratio).toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 6 })}`;
+  return formatDrop({
+    baseline_batch_id: id, before: Number(before), after: Number(after), max_drop_ratio: Number(ratio),
+    metric: metric === 'tables' || metric === 'columns' ? metric : 'single_table_columns', table_fqn: metric,
+  });
+}
+
+function safeIdentifier(value: string | null | undefined, pattern: RegExp) {
+  return value && pattern.test(value) ? value : null;
+}
+
+function formatDrop({ metric, before, after, baseline_batch_id, table_fqn, max_drop_ratio }: CircuitBreakerDetail) {
+  const safeBefore = typeof before === 'number' && Number.isFinite(before) && before >= 0 ? before : null;
+  const safeAfter = typeof after === 'number' && Number.isFinite(after) && after >= 0 ? after : null;
+  if (metric === 'tables' && safeBefore === 0 && safeAfter === 0) return '快照未包含任何表 · 表数 0 → 0';
+  const safeBaseline = safeIdentifier(baseline_batch_id, /^dtb_[\w-]+$/) ?? '未知';
+  const safeTable = safeIdentifier(table_fqn, /^[\p{L}\p{N}_-]+\.[\p{L}\p{N}_-]+\.[\p{L}\p{N}_-]+$/u);
+  const label = metric === 'tables' ? '表数' : metric === 'columns' ? '总列数' : safeTable ? `${safeTable} 列数` : '单表列数';
+  const ratio = typeof max_drop_ratio === 'number' && Number.isFinite(max_drop_ratio) && max_drop_ratio >= 0 && max_drop_ratio <= 1
+    ? max_drop_ratio.toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 12 })
+    : '未知';
+  return `基准批次 ${safeBaseline} · ${label} ${safeBefore ?? '未知'} → ${safeAfter ?? '未知'} · 跌落上限 ${ratio}`;
+}
+
+function DropEvidence({ checks, compact = false }: { checks?: DtbIntegrityChecks; compact?: boolean }) {
+  const comparison = checks?.circuit_breaker_detail ? formatDrop(checks.circuit_breaker_detail) : dropSummary(checks?.circuit_breaker_reason);
+  const isDeletionLimit = !checks?.circuit_breaker_detail && !!comparison?.startsWith('删除候选');
+  return <>
+    {comparison && <p className="min-w-0 font-mono [overflow-wrap:anywhere]">{comparison}</p>}
+    <p>{!compact && (isDeletionLimit ? '触发删除数量上限熔断，本批次未交付，' : '触发跌落比例熔断，本批次未交付，')}禁止手动放行，请核实上游来源、授权范围或阈值后重新拉取。</p>
+  </>;
 }
 
 function scheduleTime(utc: string, timeZone: string) {
@@ -114,7 +146,8 @@ function scheduleTime(utc: string, timeZone: string) {
   }
 }
 
-function BuildDelivery({ batch, projectId }: { batch: DtbPullBatchItem; projectId: string }) {
+function BuildDelivery({ batch, projectId, compact = false }: { batch: DtbPullBatchItem; projectId: string; compact?: boolean }) {
+  const pipeline = buildWorkbenchPath({ projectId, view: 'builds', subView: 'pipeline' });
   const state = batch.build_status;
   const labels: Record<DtbPullBatchItem['build_status'], string> = {
     not_triggered: '候选构建未触发', pending_dispatch: '等待调度',
@@ -130,14 +163,16 @@ function BuildDelivery({ batch, projectId }: { batch: DtbPullBatchItem; projectI
       : state === 'not_triggered' || state === 'superseded' ? 'neutral' : 'info'}>
       {labels[state] ?? '构建状态待核对'}
     </StatusBadge>
-    {publication && <StatusBadge className="whitespace-normal" tone={current ? 'green' : 'neutral'}>
+    {publication && <StatusBadge className="min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]" tone={current ? 'green' : 'neutral'}>
       {label} · {publication}
     </StatusBadge>}
-    {batch.build_job_id && <span className="font-mono">构建事件 · {batch.build_job_id}</span>}
-    {batch.build_task_id && <span className="font-mono">执行任务 · {batch.build_task_id}</span>}
+    {!compact && batch.build_job_id && <span className="min-w-0 font-mono">构建事件 · {batch.build_job_id}</span>}
+    {!compact && batch.build_task_id && <span className="min-w-0 font-mono">执行任务 · {batch.build_task_id}</span>}
     {batch.build_error_code && <span>构建错误码 · {batch.build_error_code}</span>}
-    {batch.build_job_id && <Link className="text-[var(--accent)] underline"
-      to={buildWorkbenchPath({ projectId, view: 'builds', subView: 'pipeline' })}>生效版本请查看双轨构建。</Link>}
+    {(batch.build_task_id || batch.build_job_id) && <Link className="rounded text-[var(--accent)] underline underline-offset-2 focus-visible:ring-2"
+      to={batch.build_task_id ? `${pipeline}?job_id=${encodeURIComponent(batch.build_task_id)}` : pipeline}>
+      {batch.build_task_id ? '查看构建任务' : compact ? '查看双轨构建' : '生效版本请查看双轨构建。'}
+    </Link>}
   </>;
 }
 
@@ -148,6 +183,7 @@ export function DtbPullPanel(props: DtbPullPanelProps) {
 
 function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [overview, setOverview] = useState<DtbPullOverviewData | null>(null);
+  const [overviewStale, setOverviewStale] = useState(false);
   const { loading, setLoading, loadError, setLoadError, banner, setBanner } = usePanelFeedback();
 
   const [page, setPage] = useState(1);
@@ -195,6 +231,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     setCronExpr('');
     setTimezone('');
     setOverview(null);
+    setOverviewStale(false);
     setEditingConfig(false);
     setBanner(null);
     setLoadError({ code: res.code, message: '当前身份无权访问拉取计划。', requestId: res.requestId, kind: 'forbidden' });
@@ -228,16 +265,20 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     setLoading(false);
     if (denied(res)) return;
     if (res.ok && res.data) {
+      const latest = res.data.latest_collection_batch;
       if (res.data.project_id !== project.project_id || res.data.project_type !== 'warehouse' ||
+          (latest && (latest.project_id !== project.project_id || latest.scope_hash !== res.data.config?.scope_hash)) ||
           res.data.config?.project_id !== project.project_id || res.data.items?.some(batch => batch.project_id !== project.project_id)) {
         if (pending) {
           setBanner({ kind: 'error', text: '未能确认回读配置所属项目，请重新核对保存结果。' });
           return;
         }
         setOverview(null);
+        setOverviewStale(true);
         setLoadError({ code: 'INVALID_RESPONSE', message: '无法核对批次所属项目，请刷新。', requestId: res.requestId, kind: 'error' });
         return;
       }
+      setOverviewStale(false);
       setOverview(res.data);
       if (pending) {
         const saved = res.data.config;
@@ -255,6 +296,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       syncFormFromOverview(res.data);
       return;
     } else {
+      setOverviewStale(true);
       setLoadError({ ...toErrorState(res), message: '批次暂不可用，请重试。' });
     }
   }, [denied, page, project.project_id, syncFormFromOverview]);
@@ -337,11 +379,22 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         items: [],
         total: 0,
         page: 1,
+        latest_collection_batch: null,
         latest_succeeded_batch_id: null,
         active_batch_id: null,
       });
       if (page === 1) await loadOverview();
       else setPage(1);
+    } else if (overview && overview.config.auto_deliver_and_publish !== saved.auto_deliver_and_publish) {
+      setOverview((current) => current && {
+        ...current,
+        config: saved,
+        items: (current.items ?? []).map((item) => ({ ...item, manual_recovery_allowed: false })),
+        latest_collection_batch: current.latest_collection_batch
+          ? { ...current.latest_collection_batch, manual_recovery_allowed: false }
+          : current.latest_collection_batch,
+      });
+      await loadOverview();
     } else {
       setOverview((current) => current && { ...current, config: saved });
     }
@@ -417,8 +470,11 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     {errorNotice}
   </div>;
 
+  const unverified = !!loadError || overviewStale;
+  const staleText = loading && overviewStale ? '正在重新核对…' : '待核对';
   const batches = overview?.items ?? [];
-  const latest = !loadError && overview?.page === 1 ? batches[0] : undefined;
+  const latest = unverified ? undefined : overview?.latest_collection_batch ?? (overview?.page === 1 ? batches[0] : undefined);
+  const latestStatus = latest && collectionStatus(latest);
   const terminate = batches.find(batch => batch.batch_id === terminateId && batch.status === 'needs_reconcile');
   const localSchedule = config?.next_trigger_at_utc && scheduleTime(config.next_trigger_at_utc, config.timezone);
   const blocked = latest && isCircuitBreaker(latest);
@@ -436,70 +492,87 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const notice = <ActionBanner banner={banner} testId="dtb-pull-banner" />;
 
   return (
-    <div data-testid="dtb-pull-panel" className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
+    <div data-testid="dtb-pull-panel" className="min-w-0 space-y-5 tabular-nums [overflow-wrap:anywhere] [&_button:focus-visible]:ring-2">
       <PageHeader title="DTB 定时拉取" subtitle={`${project.name} · 定时和手动拉取均采集授权范围内的全量元数据。`} actions={
         <Button data-testid="btn-refresh-dtb-overview" disabled={busy} loading={loading}
           leadingIcon={<RefreshCw size={16} aria-hidden />} onClick={() => void loadOverview()}>刷新批次</Button>
       } />
-      <Panel className="space-y-4">
-      <dl className="grid gap-4 grid-cols-3 [&_dt]:mb-1 [&_dt]:text-[13px] [&_dt]:text-[var(--muted)]">
-        <div><dt>最新已交付批次 · B_latest</dt><dd aria-label="当前在线 B_latest" className="font-mono text-sm">
-          {loadError ? '待核对' : config?.current_batch_id === null ? '尚未交付' : config?.current_batch_id ?? '未知'}
-        </dd></div>
-        <div><dt>授权代次</dt><dd aria-label="授权代次">{config?.scope_epoch ?? '未知'}</dd></div>
-        <div><dt>自动交付并发布</dt><dd>{config?.auto_deliver_and_publish === true ? '开启' : config?.auto_deliver_and_publish === false ? '手动模式' : '未知'}</dd></div>
-        <div>
-          <dt>拉取计划 · Cron / 时区</dt>
-          <dd className="font-medium">{config?.cron_expr || '未知'} · {config?.timezone || '未知'}</dd>
-          <dd className="mt-1 text-xs text-[var(--sub)]">
+      <Panel padded={false} className="grid grid-cols-2 gap-px overflow-hidden bg-[var(--line)] text-[13px] leading-5 text-[var(--sub)] 2xl:grid-cols-4 [&>section]:min-w-0 [&>section]:space-y-2 [&>section]:bg-[var(--paper)] [&>section]:p-4 [&_h2]:text-sm [&_h2]:font-semibold [&_h2]:text-[var(--ink)]">
+        <section aria-label="计划与执行身份">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2>计划与执行身份</h2>
+            {unverified && <StatusBadge tone="amber">{staleText}</StatusBadge>}
+          </div>
+          <div>
+            <p>Cron · <span className="font-mono text-[var(--ink)]">{config?.cron_expr || '未知'}</span> · {config?.timezone || '未知'}</p>
             {archived ? '归档项目已暂停调度'
               : config?.scope_approval_required ? '等待范围核准'
               : config?.enabled === false ? '定时未开启'
               : config?.next_trigger_at_utc ? <>
                 {localSchedule && <span className="block">下次计划 · {localSchedule} {config.timezone}</span>}
-                {localSchedule ? 'UTC · ' : '下次计划：'}{config.next_trigger_at_utc}
-              </>
-              : '下次计划待确认'}
-          </dd>
-        </div>
-        <div>
-          <dt>最近批次</dt>
-          <dd className="font-mono text-sm">{latest?.batch_id ?? '未知'}</dd>
-          {latest && <dd className="mt-1"><StatusBadge tone={collectionStatus(latest)?.tone ?? 'neutral'}>{collectionStatus(latest)?.label ?? '未知'}</StatusBadge></dd>}
-        </div>
-        <div>
-          <dt>拉取完整性</dt>
-          <dd><StatusBadge tone={truncated || blocked ? 'danger' : complete ? 'green' : 'neutral'}>
-            {blocked ? '采集触发熔断，暂停交付' : truncated ? '截断或总数不一致' : complete ? '完整' : '未知'}
-          </StatusBadge></dd>
-        </div>
-      </dl>
-      <Toolbar className="border-t border-[var(--line)] pt-4" actions={<>
-        <Button data-testid="btn-edit-dtb-config" aria-haspopup="dialog"
-          disabled={busy || archived || !!loadError || !overview}
-          onClick={() => {
-            if (!overview) return;
-            syncFormFromOverview(overview);
-            setBanner(null);
-            setEditingConfig(true);
-          }}>拉取设置</Button>
-        <Button variant="primary" loading={triggering} leadingIcon={<Play size={16} aria-hidden />}
-          data-testid="btn-trigger-dtb-pull"
-          disabled={busy || archived || !!loadError || !config?.pull_key_bound || config.scope_approval_required || !!overview?.active_batch_id}
-          onClick={() => void handleTriggerPull()}>{triggering ? '拉取中…' : '立即手动拉取'}</Button>
-      </>}>
-        <StatusBadge data-testid="dtb-pull-key-status" tone={config?.pull_key_bound ? 'green' : 'amber'}
-          className="whitespace-normal" icon={<KeyRound size={14} aria-hidden />}>
-          {config?.pull_key_bound ? 'Service Pull Key 已绑定' : '未绑定项目 Service Pull Key (412)'}
-        </StatusBadge>
-        {overview?.active_batch_id && <span>在途批次 · {overview.active_batch_id}</span>}
-      </Toolbar>
-      <div className="space-y-1 text-[13px] text-[var(--sub)]">
-        <p>授权范围：{config?.catalog_whitelist?.join('、') || '未知'} · 删除候选上限：{config?.max_deletions === 0 ? '未启用' : config?.max_deletions ?? '未知'}</p>
-        <p>问数按 B_latest 核验表列。检索使用已生效发布中的快照，构建失败时保留原发布。</p>
-        <p>拉取只使用项目凭据。个人取样需单独授权。
-          维值索引 · {config?.sync_dim_index ? '同步已批准的枚举' : '未开启同步'}</p>
-      </div>
+                <span>{localSchedule ? 'UTC · ' : '下次计划：'}{config.next_trigger_at_utc}</span>
+              </> : '下次计划待确认'}
+          </div>
+          <StatusBadge data-testid="dtb-pull-key-status" tone={config?.pull_key_bound ? 'green' : 'amber'}
+            className="whitespace-normal" icon={<KeyRound size={14} aria-hidden />}>
+            {config?.pull_key_bound ? 'Service Pull Key 已绑定' : '未绑定项目 Service Pull Key (412)'}
+          </StatusBadge>
+          <p className="text-xs text-[var(--muted)]">拉取使用项目 Service Pull Key；个人取样使用个人凭据。</p>
+          <p className="flex flex-wrap gap-2"><span>自动交付并发布</span><strong className="text-[var(--ink)]">
+            {config?.auto_deliver_and_publish === true ? '开启' : config?.auto_deliver_and_publish === false ? '手动模式' : '未知'}
+          </strong></p>
+          <div className="flex flex-wrap gap-2 pt-1">
+            <Button size="sm" data-testid="btn-edit-dtb-config" aria-haspopup="dialog"
+              disabled={busy || archived || unverified || !overview}
+              onClick={() => {
+                if (!overview) return;
+                syncFormFromOverview(overview);
+                setBanner(null);
+                setEditingConfig(true);
+              }}>拉取设置</Button>
+            <Button size="sm" variant="primary" loading={triggering} leadingIcon={<Play size={16} aria-hidden />}
+              data-testid="btn-trigger-dtb-pull"
+              disabled={busy || archived || unverified || !config?.pull_key_bound || config.scope_approval_required || !!overview?.active_batch_id}
+              onClick={() => void handleTriggerPull()}>{triggering ? '拉取中…' : '立即手动拉取'}</Button>
+          </div>
+        </section>
+        <section aria-label="最近采集">
+          <h2>最近采集</h2>
+          <div className="space-y-1">
+            <p className="text-[var(--muted)]">最近批次</p>
+            <p className="min-w-0 select-all font-mono text-sm text-[var(--ink)] [overflow-wrap:anywhere]">
+              {latest?.batch_id ?? (unverified ? staleText : total === 0 ? '暂无采集' : '待核对')}
+            </p>
+            {latestStatus && <StatusBadge tone={latestStatus.tone}>{latestStatus.label}</StatusBadge>}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span>拉取完整性</span>
+            <StatusBadge data-testid="dtb-latest-integrity-badge" tone={truncated || blocked ? 'danger' : complete ? 'green' : 'neutral'}>
+              {unverified ? staleText : blocked ? '采集触发熔断，暂停交付' : truncated ? '截断或总数不一致' : complete ? '完整' : '未知'}
+            </StatusBadge>
+          </div>
+          {blocked && <div className="space-y-1 rounded-lg bg-[var(--rail)] p-2 text-xs leading-5">
+            <DropEvidence checks={checks} compact />
+          </div>}
+          {!unverified && overview?.active_batch_id && <p>在途批次 · {overview.active_batch_id}</p>}
+        </section>
+        <section aria-label="最新已交付批次 · B_latest">
+          <h2>最新已交付批次 · B_latest</h2>
+          <p aria-label="当前在线 B_latest" className="min-w-0 select-all font-mono text-sm text-[var(--accent)] [overflow-wrap:anywhere]">
+            {unverified ? staleText : config?.current_batch_id === null ? '尚未交付' : config?.current_batch_id ?? '未知'}
+          </p>
+          <p>授权代次 · <strong aria-label="授权代次" className="text-[var(--ink)]">{config?.scope_epoch ?? '未知'}</strong></p>
+          <p>授权范围：{config?.catalog_whitelist?.join('、') || '未知'}</p>
+          <p>删除候选上限：{config?.max_deletions === 0 ? '未启用' : config?.max_deletions ?? '未知'} · 维值索引 · {config?.sync_dim_index ? '同步已批准的枚举' : '未开启同步'}</p>
+        </section>
+        <section aria-label="关联构建与生效发布">
+          <h2>关联构建与生效发布</h2>
+          <p>最近采集批次的构建结果</p>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {latest ? <BuildDelivery compact batch={latest} projectId={project.project_id} /> : unverified ? staleText : total > 0 ? '待核对' : '暂无关联构建'}
+          </div>
+          <p className="rounded-lg bg-[var(--tint2)] p-2 text-xs leading-5">问数按 B_latest 核验表列。检索使用已生效发布中的快照，构建失败时保留原发布。</p>
+        </section>
       </Panel>
 
       {!editingConfig && notice}
@@ -641,7 +714,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       </AccessibleModal>
       {editor.confirmation}
       <AccessibleModal open={!!terminate} tone="danger" title="终止拉取批次" onClose={() => setTerminateId(null)}>
-        <p>批次 {terminateId} 的提交结果仍待核对。确认后将标记为失败并解锁重新拉取，请先核对上游任务状态。</p>
+        <p className="min-w-0 [overflow-wrap:anywhere]">批次 {terminateId} 的提交结果仍待核对。确认后将标记为失败并解锁重新拉取，请先核对上游任务状态。</p>
         <div className="mt-4 flex justify-end gap-2">
           <Button onClick={() => setTerminateId(null)}>取消</Button>
           <Button variant="danger" disabled={busy || archived || !!loadError || !terminate} onClick={() => {
@@ -656,9 +729,18 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
         {errorNotice ?? (loading ? (
           <RequestStateView state={{ kind: 'loading', label: '正在刷新当前范围的批次…' }} />
-        ) : batches.length === 0 ? (
+        ) : total === 0 ? (
           <div data-testid="dtb-batches-empty">
             <EmptyState title="当前范围暂无 DTB 元数据拉取记录。" description="确认项目已绑定 Service Pull Key 与白名单范围后点击「立即手动拉取」。" />
+          </div>
+        ) : batches.length === 0 ? (
+          <div data-testid="dtb-batches-empty-page" className="space-y-3">
+            <EmptyState
+              title={`当前第 ${page} 页暂无记录（共 ${total} 条批次）`}
+              description="当前页已超出可用范围，可返回有效页继续查看批次记录。"
+              action={<Button size="sm" disabled={busy} onClick={() => setPage(totalPages)}>返回第 {totalPages} 页</Button>}
+            />
+            <PageControls prefix="dtb" page={page} totalPages={totalPages} setPage={setPage} busy={busy} />
           </div>
         ) : (
           <div data-testid="dtb-batches-list" className="space-y-3">
@@ -667,10 +749,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               const checks = batch.integrity_checks;
               const truncated = batch.failure_category === 'truncated_or_count_mismatch';
               const fuseTripped = isCircuitBreaker(batch);
-              const drop = fuseTripped && dropSummary(checks?.circuit_breaker_reason);
               const current = batch.batch_id === config?.current_batch_id && batch.scope_hash === config?.scope_hash;
-              const recoveryEligible = batch.manual_recovery_allowed ?? (config?.auto_deliver_and_publish === false);
-              const canImport = !current && !fuseTripped && recoveryEligible && batch.batch_id !== superseded &&
+              const canImport = !current && !fuseTripped && batch.manual_recovery_allowed === true && batch.batch_id !== superseded &&
                 !batch.failure_category && !batch.error_code &&
                 batch.status === 'succeeded' &&
                 batch.snapshot_status === 'staged_readonly' &&
@@ -689,8 +769,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                   className="wb-card space-y-3 p-5 text-[13px]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[13px] font-semibold">{batch.batch_id}</span>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span className="min-w-0 select-all font-mono text-[13px] font-semibold [overflow-wrap:anywhere]">{batch.batch_id}</span>
                       <StatusBadge dot tone={meta?.tone ?? 'neutral'} data-testid={`dtb-batch-status-${batch.batch_id}`}>
                         {meta?.label ?? '状态未知'}
                       </StatusBadge>
@@ -741,7 +821,10 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                       <span>快照规模</span> · {batch.table_fqns?.length ?? '未知'} 张表 · {checks?.total_columns ?? '未知'} 列
                     </span>}
                     <span>变更表数：{batch.changed_table_count}</span>
-                    <span>{batch.trigger_mode === 'scheduled' ? '定时拉取' : '手动拉取'} · {batch.started_at_utc}</span>
+                    <span>
+                      {batch.trigger_mode === 'scheduled' ? '定时拉取' : '手动拉取'}
+                      {batch.triggered_by_user_id ? ` · ${batch.triggered_by_user_id}` : ''} · {batch.started_at_utc}
+                    </span>
                   </div>
 
                   <div className="space-y-2">
@@ -760,15 +843,10 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                     <BuildDelivery batch={batch} projectId={project.project_id} />
                     </Toolbar>
                     {batch.manifest_sha256 && (
-                      <p className="font-mono text-[12px] text-[var(--muted)]">清单 SHA-256 · {batch.manifest_sha256}</p>
+                      <p className="min-w-0 font-mono text-[12px] text-[var(--sub)] [overflow-wrap:anywhere]">清单 SHA-256 · <span className="select-all">{batch.manifest_sha256}</span></p>
                     )}
                     {truncated && <Notice tone="danger">来源截断或总数不一致，禁止推断删表和交付。请核对分页与预期总数后重新拉取。</Notice>}
-                    {fuseTripped && (
-                      <Notice tone="warning">
-                        <p>触发跌落比例熔断，本批次未交付，禁止手动放行。请核实上游来源、授权范围或阈值后重新拉取。</p>
-                        {drop && <p>{drop}</p>}
-                      </Notice>
-                    )}
+                    {fuseTripped && <Notice tone="warning"><DropEvidence checks={checks} /></Notice>}
                     {batch.failure_category === 'deletion_limit_exceeded' && (
                       <Notice tone="warning">删除候选表数超过上限，已暂停交付。请核对范围和清单。</Notice>
                     )}
@@ -777,9 +855,9 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                       { label: '删除候选', tables: batch.deletion_candidates },
                     ].map(({ label, tables }) => tables && tables.length > 0 && (
                       <details key={label}>
-                        <summary className="cursor-pointer text-[var(--accent)]">{label}（{tables.length}）</summary>
-                        <ul className="max-h-44 overflow-auto font-mono">
-                          {tables.map((table) => <li key={table}>{table}</li>)}
+                        <summary className="cursor-pointer rounded text-[var(--accent)] focus-visible:ring-2">{label}（{tables.length}）</summary>
+                        <ul className="min-w-0 max-h-44 overflow-auto font-mono [overflow-wrap:anywhere]">
+                          {tables.map((table) => <li className="select-all" key={table}>{table}</li>)}
                         </ul>
                       </details>
                     ))}
