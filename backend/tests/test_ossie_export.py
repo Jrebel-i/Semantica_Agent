@@ -240,7 +240,7 @@ def test_history_membership_topics_and_source_withdrawal(warehouse, sources):
                 assert {GMV, "metric:air__rate", TOTAL} <= {i["ref"] for i in report["issues"]}
 
 
-def test_damaged_topic_and_disabled_metric(warehouse, sources):
+def test_damaged_topic_does_not_disable_unrelated_metrics(warehouse, sources):
     from sqlalchemy import select
 
     from semantica_agent.modules.distillation.models import DistillationRevision
@@ -252,29 +252,14 @@ def test_damaged_topic_and_disabled_metric(warehouse, sources):
     commit(client, base)
     review = propose(client, [topic()], bind([span]))
     commit(client, review)
-    rid = build_release(client)
-    data(
-        client.post(
-            REVIEW + "/items/" + base["proposal_id"] + "/metric-impact",
-            json=dict(
-                release_id=rid,
-                ref=GMV,
-                revision=1,
-                evidence_sha256=base["evidence_sha256"],
-                cause_code="business_conflict",
-            ),
-        )
-    )
+    build_release(client)
     with warehouse[2].begin() as db:
         db.scalar(
             select(DistillationRevision).filter_by(proposal_id=review["proposal_id"])
         ).impact_summary_json = "{}"
     report, docs = exported(client, scope="mapping", forbidden=[REF, PATH])
-    assert not report["unattached_topics"] and report["metrics"] == 1
-    assert (
-        "metrics" not in docs[MODEL]
-        and docs[MODEL]["datasets"][0]["metrics"][0]["name"] == "profit"
-    )
+    assert not report["unattached_topics"] and report["metrics"] == 4
+    assert docs[MODEL]["metrics"]
 
 
 @pytest.mark.parametrize("target", [CONCEPT, "field:air_order.orders.order_code"])
@@ -285,12 +270,13 @@ def test_missing_target_removes_mapping(warehouse, monkeypatch, target):
     prepare(warehouse)
     commit_adp(client, files(tree()))
     build_release(client)
-    original = views._runtime_blocks
-    monkeypatch.setattr(
-        views,
-        "_runtime_blocks",
-        lambda *args, **kwargs: {**original(*args, **kwargs), target: ["restricted"]},
-    )
+    original = views.live_source_restrictions
+
+    def restrict_target(*args, **kwargs):
+        withdrawn, restricted = original(*args, **kwargs)
+        return withdrawn, {**restricted, target: ["restricted"]}
+
+    monkeypatch.setattr(views, "live_source_restrictions", restrict_target)
     for scope in ("bundle", "mapping"):
         report, docs = exported(client, scope=scope)
         assert MAPPING not in docs and report["bindings"] == 0
@@ -338,12 +324,12 @@ def test_unproven_join_and_dialect(warehouse):
         assert report["metrics"] == 1
         assert any(i["ref"] == GMV and "blocked_dialects" in i["reason"] for i in report["issues"])
         reasons = str([i for i in report["issues"] if i["ref"] == JOIN])
-        assert all(
-            key in reasons for key in ("partition_alignment", "is_default_join", "join_proofs")
-        )
+        assert "partition_alignment" in reasons and "is_default_join" in reasons
+        assert "join_proofs" not in reasons
 
 
-def test_approved_join_then_revoked(warehouse):
+def test_representable_join_exports_without_live_quality_proof(warehouse):
+    from sqlalchemy import event
     from test_join_proofs import JOIN
     from test_native_scoped_metrics import approved_pair
 
@@ -359,11 +345,16 @@ def test_approved_join_then_revoked(warehouse):
             json=dict(revision=1, ref=JOIN, report_sha256=digest, reason="重复键"),
         )
     )
+    @event.listens_for(client.app.state.engine, "before_cursor_execute")
+    def guard_export(conn, cursor, statement, parameters, context, executemany):
+        assert "knowledge_disables" not in statement.lower()
+
     report, docs = exported(
         client, scope="mapping", release_id=report["release_id"], forbidden=[digest]
     )
-    assert report["relationships"] == 0 and "relationships" not in docs[MODEL]
-    assert any(i["ref"] == JOIN and "join_proofs" in i["reason"] for i in report["issues"])
+    event.remove(client.app.state.engine, "before_cursor_execute", guard_export)
+    assert report["relationships"] == 1 and docs[MODEL]["relationships"] == [link]
+    assert all(i["ref"] != JOIN for i in report["issues"])
 
 
 def test_composite_keys_do_not_leave_partial_referents(warehouse):

@@ -22,7 +22,12 @@ from sqlalchemy.orm import defer, load_only
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import project_row, strip_text
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import begin_read_snapshot, create_session_factory, database_session
+from semantica_agent.db.engine import (
+    begin_read_snapshot,
+    create_session_factory,
+    database_session,
+    read_snapshot,
+)
 from semantica_agent.modules.credentials.models import Credential
 from semantica_agent.modules.credentials.usecases import (
     PURPOSE_PROJECT_DTB_PULL_KEY,
@@ -1958,11 +1963,95 @@ def _resolve_target_succeeded_batch(
     return publication.delivered_snapshot(session, project_id, summary=True)
 
 
-def _live_coverage(session, settings, pid, actor, batch_id):
+def _alignment_risks(session, project, batch, version, view, epoch, actor_user_id):
+    from ..distillation import alignment
+    from ..distillation.alignment import Scan, Target
+    from ..distillation.usecases import _resolve_frozen_project_context
+    from .grain import load_grain_declarations, resolve_grain_proof
+
+    pid = project.project_id
+    scan = session.get(Scan, (pid, "c_live"))
+    if not scan or not isinstance(scan.inputs, dict):
+        return None
+    batch_row = session.get(DtbPullBatch, batch.batch_id, options=publication.BATCH_SUMMARY)
+    if not batch_row or not batch_row.manifest_sha256:
+        return None
+    inputs = scan.inputs
+    try:
+        context = _resolve_frozen_project_context(session, project)
+        if (
+            scan.status != "completed"
+            or not scan.coverage_complete
+            or scan.b_version != batch_row.batch_id
+            or scan.scope_epoch != epoch
+            or inputs.get("rules_version") != alignment.RULES
+            or inputs.get("scope_epoch") != epoch
+            or inputs.get("scope_hash") != batch_row.scope_hash
+            or inputs.get("manifest_sha256") != batch_row.manifest_sha256
+            or inputs.get("b_version") != batch_row.batch_id
+            or inputs.get("a_version") != context["a_snapshot_ref"]
+            or inputs.get("document_mode") != alignment._document_mode(session, pid)
+            or inputs.get("release_id") != version
+            or inputs.get("c_commit") != view.get("c_commit")
+            or inputs.get("evidence_sha256") != view.get("evidence_sha256")
+        ):
+            return None
+        manual_tables = inputs.get("manual_tables") or {}
+        declarations = load_grain_declarations(
+            session,
+            pid,
+            batch_row.batch_id,
+            batch_row.scope_hash,
+            list(manual_tables),
+            actor_user_id=actor_user_id,
+            permission="knowledge:assets",
+        )
+        manual = {
+            name: resolve_grain_proof(
+                session,
+                project_id=pid,
+                batch_id=batch_row.batch_id,
+                table_fqn=name,
+                scope_hash=batch_row.scope_hash,
+                schema_core_hash=schema,
+                raw_grain_candidates=[],
+                declarations=declarations,
+            )
+            for name, schema in manual_tables.items()
+        }
+        failures = alignment._join_failures(session, pid, batch_row, inputs.get("joins") or {})
+        if alignment._proof_digest(manual, failures) != inputs.get("proof_digest"):
+            return None
+    except (AppError, KeyError, TypeError, ValueError):
+        return None
+
+    # The receipt contains only the last page. Field findings carry their table in expected.
+    rows = session.execute(
+        select(Target.target_ref, Target.expected_json, Target.item, Target.diff_kind).where(
+            Target.project_id == pid,
+            Target.reconcile_side == "c_live",
+            Target.scope_epoch == epoch,
+            Target.last_seen_generation == scan.generation,
+            Target.state != "resolved",
+        )
+    )
+    risks = {}
+    for ref, expected, item, kind in rows:
+        expected = expected or {}
+        keys = {ref}
+        if table := expected.get("table_fqn"):
+            keys.add(f"table:{table}")
+        keys.update(f"table:{name}" for name in expected.get("tables", ()))
+        codes = item.get("reason_codes") or ([kind] if kind else [])
+        for key in keys:
+            risks.setdefault(key, set()).update(codes)
+    return risks
+
+
+def _live_coverage(session, settings, pid, batch_id, *, actor_user_id=None):
     """Project verified C_live declarations and current risks onto B_latest only."""
     from ..builds.policy import baseline, comparable
     from ..builds.usecases import check_scope, current_id
-    from ..builds.views import runtime_impacts
 
     version = current_id(session, pid)
     current = publication.latest_delivered_batch(session, pid) if version else None
@@ -1972,14 +2061,14 @@ def _live_coverage(session, settings, pid, actor, batch_id):
         view = baseline(session, pid, version)
         if view.get("scope_hash") != current.scope_hash or not comparable(session, view, view):
             return {}
-        check_scope(session, settings, pid, view)
-        blocked = runtime_impacts(
-            session,
-            settings,
-            session.get(Project, pid),
-            view,
-            actor_user_id=actor.user.user_id,
-            permission="knowledge:assets",
+        cfg = check_scope(session, settings, pid, view)
+        project = session.get(Project, pid)
+        risks = (
+            _alignment_risks(
+                session, project, current, version, view, cfg.scope_epoch, actor_user_id
+            )
+            if project
+            else None
         )
         result = {}
         for name, entry in view.get("coverage_index", {}).items():
@@ -1989,14 +2078,11 @@ def _live_coverage(session, settings, pid, actor, batch_id):
                 *entry["binding_refs"],
                 *entry["metric_refs"],
             }
-            codes = {
-                risk["cause_code"]
-                for ref in refs
-                for risk in blocked.get(ref, ())
-                if not (risk.get("recovery_basis") or "").strip()
-            }
+            codes = None
+            if risks is not None:
+                codes = sorted({code for ref in refs for code in risks.get(ref, ())})
             result[name] = ZoneBCoverage(
-                declared_coverage=entry["declared_coverage"], live_risk_codes=sorted(codes)
+                declared_coverage=entry["declared_coverage"], live_risk_codes=codes
             )
         return result
     except (AppError, KeyError, ValueError, TypeError):
@@ -2022,7 +2108,7 @@ def get_zone_b_catalog_tree(
     raw_search = (q or "").strip()
     search_needle = raw_search.lower()
 
-    with database_session(engine) as session:
+    with read_snapshot(engine) as session:
         _require_warehouse_project(session, project_id)
         target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
         if target_batch is None:
@@ -2107,7 +2193,9 @@ def get_zone_b_catalog_tree(
             rows = session.execute(
                 stmt.order_by(table.catalog_name, table.database_name, table.table_name)
             ).all()
-        coverage = _live_coverage(session, settings, project_id, actor, target_batch.batch_id)
+        coverage = _live_coverage(
+            session, settings, project_id, target_batch.batch_id, actor_user_id=actor.user.user_id
+        )
 
     cat_map: dict[str, dict[str, list[ZoneBCatalogTableEntry]]] = {}
     for row in rows:
@@ -2225,14 +2313,16 @@ def get_zone_b_table_detail(
     """Inspect single-table B1 schema, partition classification, policy and diagnostics."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
     cleaned_fqn = _validated_fqn(table_fqn)
-    with database_session(engine) as session:
+    with read_snapshot(engine) as session:
         _require_warehouse_project(session, project_id)
         # The B1 YAML may contain approved values. Recheck their source on every read.
         cfg = session.get(DtbPullConfig, project_id)
         if not cfg or not _scope(cfg, settings)[1]:
             raise AppError.forbidden("ZONE_B_SCOPE_DENIED", "当前来源授权不可用")
         row = _require_snapshot_table(session, project_id, batch_id, cleaned_fqn)
-        coverage = _live_coverage(session, settings, project_id, actor, row.batch_id)
+        coverage = _live_coverage(
+            session, settings, project_id, row.batch_id, actor_user_id=actor.user.user_id
+        )
 
     path = f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}"
     b2_doc = _safe_json_loads(row.b2_lineage_json, {})

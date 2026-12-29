@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from semantica_agent._vendor.ossie.validation import validate
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import database_session
+from semantica_agent.modules.builds.release_projection import is_deprecated_quarantine
 from semantica_agent.modules.builds.views import ReleaseView
 from semantica_agent.modules.projects.models import Project
 
@@ -144,6 +145,12 @@ _EXTENSIONS = {
 }
 
 
+def _deprecated(manifest, ref, payload):
+    return "deprecated" in payload or is_deprecated_quarantine(
+        manifest.get("quarantine", {}).get(ref, ())
+    )
+
+
 def _losses(items, manifest):
     nodes = {n["id"]: n for n in manifest["graph"] if n["zone"] == "C"}
     losses = defaultdict(list)
@@ -152,20 +159,11 @@ def _losses(items, manifest):
         if kind == "knowledge":
             continue  # Background references never grant or revoke execution rights.
         node = nodes.get(ref)
-        if not node or ref in manifest["quarantine"]:
-            losses[ref].append("当前不可见、已隔离或已禁用")
+        if not node or _deprecated(manifest, ref, payload):
+            losses[ref].append("当前不可见或已废弃")
         if kind in _EXTENSIONS:
             losses[ref].append(_EXTENSIONS[kind])
             continue
-        if kind in {"dataset", "field", "metric", "binding", "join"}:
-            evidence = manifest["evidence"].get(ref, {})
-            if not (
-                node
-                and node.get("sql_eligible")
-                and evidence.get("sql_eligible")
-                and evidence.get("status") == "valid"
-            ):
-                losses[ref].append("缺少有效的执行核验")
         for key, label in _CONSTRAINTS.items():
             if payload.get(key):
                 losses[ref].append(f"无法等价保留{label}（{key}）")
@@ -177,12 +175,8 @@ def _losses(items, manifest):
                         losses[target].append("无法等价保留互斥关系（mutually-exclusive）")
         if kind == "binding" and payload.get("role_alias", "default") != "default":
             losses[ref].append("无法保留角色别名（role_alias）")
-        if kind == "join":
-            if not payload["is_default_join"]:
-                losses[ref].append("非默认关联（is_default_join）")
-            proof = manifest.get("join_proofs", {}).get(ref)
-            if not proof or proof.get("report_sha256") != payload.get("quality_report_sha256"):
-                losses[ref].append("关联证明缺失或失效（join_proofs）")
+        if kind == "join" and not payload["is_default_join"]:
+            losses[ref].append("非默认关联（is_default_join）")
     index_dependencies(items)
     excluded = downstream(items, losses)
     # A dataset with no surviving field cannot be represented, even without a grain.
@@ -383,7 +377,7 @@ def export(engine, settings, view: ReleaseView, scope: Scope):
             if n["zone"] == "C"
             and n["kind"] == "knowledge"
             and n["id"] in manifest.get("topics", {})
-            and n["id"] not in manifest["quarantine"]
+            and not _deprecated(manifest, n["id"], n.get("payload", {}))
         ],
         target_version=validate.VERSION,
         validator=f"apache/ossie@{native.REVISION} validation/validate.py",

@@ -464,8 +464,7 @@ def _current_binding_proof(db, view, path, payload, blocked, bundles):
         entry = evidence.get(ref, {})
         return (
             ref not in blocked
-            and ref not in view.get("quarantine", {})
-            and entry.get("sql_eligible")
+            and "deprecated" not in entry.get("payload", {})
             and entry.get("file_path") == path
             and entry.get("batch_id") == view["b_version"]
         )
@@ -475,12 +474,7 @@ def _current_binding_proof(db, view, path, payload, blocked, bundles):
         return {}, None
     ds = evidence[ds_ref]
     table = ds.get("payload", {}).get("source")
-    if (
-        not table
-        or ds.get("table_ref") != table
-        or "table:" + table in blocked
-        or "table:" + table in view.get("quarantine", {})
-    ):
+    if not table or ds.get("table_ref") != table or "table:" + table in blocked:
         return {}, None
     if table not in bundles:
         bundles[table] = published_features(db, view, {table}).get(table)
@@ -565,8 +559,7 @@ def upstream_verified(db, view, refs, blocked):
         if (
             ref in active
             or ref in blocked
-            or ref in view.get("quarantine", {})
-            or not entry.get("sql_eligible")
+            or "deprecated" in entry.get("payload", {})
             or not entry.get("file_path")
             or not entry.get("payload", {}).get("expression", {}).get("sql")
             or entry.get("batch_id") != view["b_version"]
@@ -607,7 +600,7 @@ def upstream_verified(db, view, refs, blocked):
 
 def promotion_verified(db, pid, ref, original, payload, revision, view):
     """One gate for review, Git and publication, including split promotions."""
-    from ..builds.impacts import active_blocks
+    from ..builds.views import live_source_restrictions
     from ..distillation.evolution_models import ProjectEvolutionPolicy
 
     # Legacy local S17.3 definitions predate the evolution policy and omit both
@@ -639,7 +632,10 @@ def promotion_verified(db, pid, ref, original, payload, revision, view):
     if not dependencies_match(original, payload):
         return False
     deps = original.get("depends_on_metrics", [])
-    return not deps or upstream_verified(db, view, deps, active_blocks(db, view))
+    if not deps:
+        return True
+    _, restricted = live_source_restrictions(db, pid, view)
+    return upstream_verified(db, view, deps, restricted)
 
 
 def pending_history(session, project_id, refs):
