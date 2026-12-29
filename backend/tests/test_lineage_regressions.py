@@ -246,8 +246,9 @@ def test_repeated_view_aliases_expand_each_physical_source_once():
         )
         script += '\noption("dbtable","dw.first")\n' + script
         _, _, _, views, _ = extract_shell_statements(script)
+        assert views == {"v": [f"dw.t{size - 1}"]}
+        # Exercise the independent multi-source expansion bound with explicit bindings.
         expected = ["dw.first", *(f"dw.t{i}" for i in range(size))]
-        assert views == {"v": expected}
         sources = Sources(expected)
         aliases = " JOIN ".join(f"v x{i}" for i in range(size))
         stmt = _parse(f"SELECT x0.id, x{size - 1}.qty FROM {aliases}", temp_views={"v": sources})
@@ -530,6 +531,10 @@ def test_b2_bundles_keep_exactly_incident_edges_and_all_declared_task_versions()
             assert [t["task_identity_key"] for t in bundle["tasks"]] == sorted(expected)
             assert len(bundle["edges"]) == len(incident)
             for actual, edge in zip(bundle["edges"], incident, strict=True):
+                assert actual.pop("source_kind") == "physical"
+                assert actual.pop("target_kind") == (
+                    "physical" if edge.target_table_fqn else "conflict"
+                )
                 assert actual == {
                     k: v for k, v in asdict(edge).items() if not k.startswith("proves_")
                 }
@@ -690,16 +695,25 @@ def test_temporary_view_chains_follow_definition_order_without_physical_name_col
         assert [
             (e.statement_index, e.source_table_fqn, e.target_table_fqn, e.source_column)
             for e in result.edges
-            if e.target_table_fqn
+            if e.target_table_fqn and e.source_kind == "physical"
         ] == [
             (index, f"hive.dw.{source}", "hive.dw.out", col)
             for index, source in ((size + 1, "a"), (size + 3, "b"))
             for col in (None, "id")
         ]
-        unresolved = [e for e in result.edges if not e.target_table_fqn]
-        assert len(unresolved) == 2 * (size + 1)
-        assert all(e.target_resolution_status == "unresolved" for e in unresolved)
-        assert {e.target_raw_ref for e in unresolved} == set(names)
+        internal = [e for e in result.edges if not e.target_table_fqn and e.source_table_fqn]
+        assert [
+            (e.source_raw_ref, e.target_raw_ref, e.target_kind)
+            for e in result.edges if e.source_kind == "temporary_view"
+        ] == [
+            *((a, b, "temporary_view") for a, b in zip(names[:-1], names[1:], strict=True)),
+            (previous, "hive.dw.out", "physical"),
+            (previous, "hive.dw.out", "physical"),
+        ]
+        assert len(internal) == 2 * (size + 1)
+        assert all(e.target_resolution_status == "temporary_view" for e in internal)
+        assert {e.target_raw_ref for e in internal} == set(names)
+        assert not any(d["code"] == "REF_UNRESOLVED" for d in task.diagnostics)
         assert all(result.table_bundles[f"hive.dw.{v}"].edge_count == 0 for v in names)
 
 
