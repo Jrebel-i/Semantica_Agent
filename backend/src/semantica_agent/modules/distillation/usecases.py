@@ -2065,7 +2065,10 @@ def _page_delivery(session, pid, actor, rows):
     if current and affected:
         try:
             view, nodes, blocks = delivery_view(
-                session, pid, view, affected,
+                session,
+                pid,
+                view,
+                affected,
                 actor_user_id=actor.user.user_id,
                 permission="distill:manage",
             )

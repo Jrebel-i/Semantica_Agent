@@ -461,9 +461,7 @@ def _finish_scan(db, job, *snapshots):
     rescan = (
         db.scalar(
             select(Audit.audit_id)
-            .filter_by(
-                project_id=pid, action="alignment.rescan_requested", target_key=job.job_id
-            )
+            .filter_by(project_id=pid, action="alignment.rescan_requested", target_key=job.job_id)
             .limit(1)
         )
         is not None

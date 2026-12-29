@@ -7727,51 +7727,6 @@
         "title": "ApiEnvelope[list[TopicComparison]]",
         "type": "object"
       },
-      "ApiEnvelope_str_": {
-        "properties": {
-          "code": {
-            "title": "Code",
-            "type": "string"
-          },
-          "data": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Data"
-          },
-          "message": {
-            "title": "Message",
-            "type": "string"
-          },
-          "request_id": {
-            "title": "Request Id",
-            "type": "string"
-          },
-          "trace_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Trace Id"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "request_id"
-        ],
-        "title": "ApiEnvelope[str]",
-        "type": "object"
-      },
       "AttachmentItem": {
         "properties": {
           "attachment_id": {
@@ -10441,49 +10396,6 @@
           "expected_definition"
         ],
         "title": "Correction",
-        "type": "object"
-      },
-      "CoverageImpact": {
-        "additionalProperties": false,
-        "properties": {
-          "cause_code": {
-            "enum": [
-              "business_conflict",
-              "missing_exception",
-              "unknown"
-            ],
-            "title": "Cause Code",
-            "type": "string"
-          },
-          "fingerprint": {
-            "pattern": "^[a-f0-9]{64}$",
-            "title": "Fingerprint",
-            "type": "string"
-          },
-          "ref": {
-            "maxLength": 192,
-            "pattern": "^metric:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
-            "title": "Ref",
-            "type": "string"
-          },
-          "release_id": {
-            "title": "Release Id",
-            "type": "string"
-          },
-          "version": {
-            "minimum": 1.0,
-            "title": "Version",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "release_id",
-          "ref",
-          "version",
-          "fingerprint",
-          "cause_code"
-        ],
-        "title": "CoverageImpact",
         "type": "object"
       },
       "CreateAgentRunnerInput": {
@@ -16589,62 +16501,6 @@
           "reason"
         ],
         "title": "IgnoreRequest",
-        "type": "object"
-      },
-      "ImpactDecision": {
-        "additionalProperties": false,
-        "properties": {
-          "cause_code": {
-            "enum": [
-              "business_conflict",
-              "missing_exception",
-              "deprecated",
-              "unknown"
-            ],
-            "title": "Cause Code",
-            "type": "string"
-          },
-          "evidence_sha256": {
-            "pattern": "^[a-f0-9]{64}$",
-            "title": "Evidence Sha256",
-            "type": "string"
-          },
-          "recovery_for": {
-            "anyOf": [
-              {
-                "pattern": "^[a-f0-9]{64}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Recovery For"
-          },
-          "ref": {
-            "maxLength": 192,
-            "pattern": "^metric:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
-            "title": "Ref",
-            "type": "string"
-          },
-          "release_id": {
-            "title": "Release Id",
-            "type": "string"
-          },
-          "revision": {
-            "minimum": 1.0,
-            "title": "Revision",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "release_id",
-          "ref",
-          "revision",
-          "evidence_sha256",
-          "cause_code"
-        ],
-        "title": "ImpactDecision",
         "type": "object"
       },
       "InboxPageData": {
@@ -38914,67 +38770,6 @@
         ]
       }
     },
-    "/api/v1/distillation/{project_id}/items/{proposal_id}/metric-impact": {
-      "post": {
-        "operationId": "confirm_metric_impact_api_v1_distillation__project_id__items__proposal_id__metric_impact_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "title": "Project Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "proposal_id",
-            "required": true,
-            "schema": {
-              "title": "Proposal Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ImpactDecision"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_str_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Confirm Metric Impact",
-        "tags": [
-          "distillation"
-        ]
-      }
-    },
     "/api/v1/distillation/{project_id}/items/{proposal_id}/re-reason": {
       "get": {
         "operationId": "get_api_v1_distillation__project_id__items__proposal_id__re_reason_get",
@@ -39926,67 +39721,6 @@
           }
         },
         "summary": "Exclude Evidence",
-        "tags": [
-          "distillation"
-        ]
-      }
-    },
-    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/metric-impact": {
-      "post": {
-        "operationId": "confirm_coverage_impact_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__metric_impact_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "title": "Project Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "synthesis_run_id",
-            "required": true,
-            "schema": {
-              "title": "Synthesis Run Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CoverageImpact"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_str_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Confirm Coverage Impact",
         "tags": [
           "distillation"
         ]

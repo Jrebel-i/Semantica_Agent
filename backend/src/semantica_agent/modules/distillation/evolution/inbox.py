@@ -223,7 +223,9 @@ def _inbox_title(proposal_title, summary, target, *, has_proposal: bool) -> str:
     return _placeholder_title(target, has_proposal=has_proposal)
 
 
-def _row(case, channels, proposal, uid, published, *, summary=None, hydrate_title=False):
+def _row(
+    case, channels, proposal, uid, published, *, summary=None, hydrate_title=False, permissions=()
+):
     conflict = bool(case and case.conflict_flag)
     state = case.state if case else proposal.status
     if proposal and proposal.status == "approved" and not conflict:
@@ -247,6 +249,17 @@ def _row(case, channels, proposal, uid, published, *, summary=None, hydrate_titl
         if proposal
         else "triage"
     )
+    # A stopped commit needs a human decision even though approval already succeeded.
+    if (
+        proposal
+        and proposal.status == "approved"
+        and proposal.commit_status in ("failed", "needs_reconcile", "conflict")
+        and state in ("APPROVED", "COMMITTED")
+        and not others
+        and ("knowledge:assets" in permissions or "admin:platform" in permissions)
+    ):
+        waiting = False
+        action = "review_proposal"
     target = case.target_ref if case else None
     if target:
         try:
@@ -312,7 +325,9 @@ def _snapshot(db, pid, uid, permissions, *, counts_only=False):
         if proposal:
             linked_proposal_ids.add(case.active_proposal_id)
             labels[case.case_id].add(proposal.source)
-        rows.append(_row(case, labels[case.case_id], proposal, uid, published))
+        rows.append(
+            _row(case, labels[case.case_id], proposal, uid, published, permissions=permissions)
+        )
     # A regressed case releases its proposal so a new draft can be created.
     if proposals:
         linked_proposal_ids.update(
@@ -324,7 +339,7 @@ def _snapshot(db, pid, uid, permissions, *, counts_only=False):
             )
         )
     rows.extend(
-        _row(None, [p.source], p, uid, published)
+        _row(None, [p.source], p, uid, published, permissions=permissions)
         for key, p in proposals.items()
         if key not in linked_proposal_ids
     )
@@ -917,6 +932,7 @@ def detail(request: Request, project_id: str, case_id: str) -> ApiEnvelope[CaseD
             published,
             summary=summary,
             hydrate_title=True,
+            permissions=get_project_effective_permissions(actor, project_id),
         )
         row.update(
             domain_key=case.domain_key,

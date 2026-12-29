@@ -937,9 +937,11 @@ def prepare_many(warehouse, monkeypatch):
     fields.extend(dict(name=f"legacy{i}", expression={"sql": f"legacy{i}"}) for i in range(60))
     monkeypatch.setattr(native, "documents", lambda: docs)
     prepare_warehouse(warehouse)
-    gateway.tables_rows = [
-        r for r in gateway.tables_rows if not r["column_name"].startswith("legacy")
-    ]
+    # Keep the delivered snapshot above the minimum coverage threshold while
+    # invalidating all 60 legacy field references.
+    for row in gateway.tables_rows:
+        if row["column_name"].startswith("legacy"):
+            row["column_name"] = row["column_name"].replace("legacy", "current")
 
 
 def test_continuation_waits_for_daily_reset(pg_warehouse, monkeypatch):

@@ -226,7 +226,7 @@ function ProposalReviewPanel({
     element?.focus({ preventScroll: true });
     element?.scrollIntoView?.({ block: 'start' });
   }
-  const [tool, setTool] = useState<'治理策略' | '演进漏斗' | null>(null);
+  const [tool, setTool] = useState<'治理策略' | '演进漏斗' | '交互记录' | null>(null);
   const [inbox, setInbox] = useState<InboxPage>();
   const [inboxFilter, setInboxFilter] = useState<QueueFilter>(() => {
     if (migration) return {source:'migration', keyword:migration};
@@ -1026,7 +1026,7 @@ function ProposalReviewPanel({
         : {
             source: newSource,
             title: newTitle.trim() || newFilePath.trim(),
-            summary: newSummary.trim(),
+            summary: newSource === 'manual' ? newSummary.trim() : '',
             files: [
               {
                 file_path: newFilePath.trim(),
@@ -1501,7 +1501,7 @@ function ProposalReviewPanel({
                 </IconButton>
                 {menu && (
                   <div className="absolute right-0 z-20 grid w-52 gap-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-2 shadow-lg">
-                    {(['治理策略', '演进漏斗'] as const).map((name) => (
+                    {(['治理策略', '演进漏斗', '交互记录'] as const).map((name) => (
                       <Button
                         variant="ghost"
                         key={name}
@@ -1515,6 +1515,8 @@ function ProposalReviewPanel({
                         {name}
                       </Button>
                     ))}
+                    {canRetryFeedback && project.status==='active' &&
+                      <a className="wb-btn" href={`/p/${encodeURIComponent(project.project_id)}/distillation/conversation`}>提取完整交互</a>}
                     <Button
                       variant="ghost"
                       aria-pressed={batchMode}
@@ -1554,6 +1556,7 @@ function ProposalReviewPanel({
               <EvolutionGovernancePanel project={project} canAlign={!!canAlign} onUnauthorized={onUnauthorized} onDenied={denyReview} />
             </div>
           )}
+          {tool === '交互记录' && <InteractionTraceViewer projectId={project.project_id} initiallyOpen/>}
           {tool === '演进漏斗' && (
             <EvolutionFunnelPanel projectId={project.project_id} revision={funnelRevision} onUnauthorized={onUnauthorized} onDenied={denyReview} />
           )}
@@ -1722,13 +1725,19 @@ function ProposalReviewPanel({
             <>
               {summary?.counts ? <ReviewSources change={openInbox} disabled={submitting} warehouse={project.type==='warehouse'} /> :
                 <EmptyState icon={<FileSearch size={22} />} title="请从左侧队列选择提案或线索。" />}
-              {canRetryFeedback && project.status === 'active' && (
-                <a className="inline-flex min-h-11 items-center gap-2 px-1 font-medium text-[var(--accent)] hover:underline"
-                  href={`/p/${encodeURIComponent(project.project_id)}/distillation/conversation`}>
-                  <FileSearch aria-hidden size={16}/>从完整问答和 SQL 提取知识
-                </a>
+              {summary && project.status==='active' && (
+                <div className="flex flex-wrap gap-x-5 gap-y-1 text-[var(--accent)]">
+                  {canAlign && <a className="inline-flex min-h-11 items-center gap-2 px-1 font-medium hover:underline"
+                    href={`/p/${encodeURIComponent(project.project_id)}/knowledge/semantics`}>
+                    <FileSearch aria-hidden size={16}/>修改现有模型文件
+                  </a>}
+                  {canRetryFeedback && <a className="inline-flex min-h-11 items-center gap-2 px-1 font-medium hover:underline"
+                    href={`/p/${encodeURIComponent(project.project_id)}/distillation/conversation`}>
+                    从完整问答和 SQL 提取知识
+                  </a>}
+                </div>
               )}
-              <InteractionTraceViewer projectId={project.project_id} />
+              {tool !== '交互记录' && <InteractionTraceViewer projectId={project.project_id} />}
             </>
           ) : (
             <>
@@ -2403,8 +2412,8 @@ function ProposalReviewPanel({
       </div>
       <AccessibleModal
         open={createOpen}
-        title="新建手工或 B 区对齐审校提案"
-        description="提交后会进行整树 3 层语义校验并冻结基准与 manifest_sha256，不会直接写入 Zone C。"
+        title="新建知识变更提案"
+        description="系统将校验文件、引用和依赖。审批通过并发布后，新口径才会用于问答。"
         onClose={closeCreate}
         testId="modal-create-distill-proposal"
       >
@@ -2440,14 +2449,23 @@ function ProposalReviewPanel({
                   onChange={(e) => setNewOperation(e.target.value as 'create' | 'update')}
                   className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
                 >
-                  <option value="create">create</option>
-                  <option value="update">update</option>
+                  <option value="create">新增文件</option>
+                  <option value="update">修改文件</option>
                 </select>
               </label>
             )}
           </div>
           <TextField id={titleId} label="提案标题" size="medium" data-testid="create-proposal-title"
             value={newTitle} onValue={setNewTitle} placeholder="例如：补充区域概念或对齐 B 区字段变更" />
+          {newSource === 'manual' && <>
+            <TextField label="变更原因" id={titleId + '-summary'} value={newSummary} onValue={setNewSummary}
+              placeholder="说明原口径的问题和调整依据" />
+            <p className="leading-5 text-[var(--sub)]">手动变更无需模型起草。修改、废弃或删除已有指标时，可从
+              <a className="mx-1 text-[var(--accent)] underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+                href={`/p/${encodeURIComponent(project.project_id)}/knowledge/semantics`}>语义资产（新窗口）</a>
+              选择对应模型，编辑完整文件草稿后送审。
+            </p>
+          </>}
           {newSource === 'unassigned' ? (
             <>
               <p>仅保存审校提案。待归属本体并获批发布后，指标才可检索和解释。</p>
@@ -2474,7 +2492,7 @@ function ProposalReviewPanel({
           ) : (
             <>
               <label className="block">
-                <span className="text-[var(--muted)]">Zone C 文件路径</span>
+                <span className="text-[var(--muted)]">C 区文件路径</span>
                 <input
                   data-testid="create-proposal-filepath"
                   value={newFilePath}

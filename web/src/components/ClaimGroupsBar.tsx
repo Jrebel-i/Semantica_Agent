@@ -12,14 +12,15 @@ import { object } from './semanticBrowser';
 
 const secondary = 'min-w-0 whitespace-normal';
 type Editor={draft:SideDraft;change:(patch:Partial<SideDraft>)=>void;reset:()=>void};
-function CaseForm({data,projectId,denied,done,draft,change,reset}:Editor & {data:EvolutionCase;projectId:string;denied:(result:ApiResult<unknown>)=>void;done:()=>void}) {
+function CaseForm({data,projectId,denied,done,draft,change,reset,focusedFeedback}:Editor & {focusedFeedback?:boolean;data:EvolutionCase;projectId:string;denied:(result:ApiResult<unknown>)=>void;done:()=>void}) {
   const {action,reason,target,owner,domain}=draft;
+  const needsChoice = focusedFeedback && action==='supplement';
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
   const controller=useRef<AbortController|null>(null);
   useEffect(()=>()=>controller.current?.abort(),[]);
   async function submit(){
-    if(!data.case_id || !data.generation || busy) return;
+    if(!data.case_id || !data.generation || busy || needsChoice) return;
     const {signal}=controller.current=new AbortController();
     const payload:CaseAction={expected_generation:data.generation,action,reason:reason.trim()};
     setBusy(true); setError('');
@@ -41,8 +42,9 @@ function CaseForm({data,projectId,denied,done,draft,change,reset}:Editor & {data
     else setError(`${result.message} · ${result.requestId ?? '处置未确认'}`);
   }
   return <form className="grid gap-2" onSubmit={e=>{e.preventDefault();void submit();}}>
-    <select className={field} aria-label="处置方式" value={action} onChange={e=>change({action:e.target.value as CaseAction['action']})}>
-      {Object.entries(CASE_ACTION_LABELS).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+    <select className={field} aria-label="处置方式" required value={needsChoice ? "" : action} onChange={e=>change({action:e.target.value as CaseAction['action']})}>
+      {focusedFeedback && <option value="" disabled>其他处理方式</option>}
+      {Object.entries(CASE_ACTION_LABELS).filter(([id])=>!focusedFeedback || id!=='supplement').map(([id,label])=><option key={id} value={id}>{label}</option>)}
     </select>
     {action==='merge' && <input required className={field} aria-label="目标事项" placeholder="目标事项 ID" value={target} onChange={e=>change({target:e.target.value})}/>}
     {action==='assign_domain_owner' && <><input required className={field} aria-label="业务域" placeholder="业务域" value={domain} onChange={e=>change({domain:e.target.value})}/>
@@ -50,7 +52,7 @@ function CaseForm({data,projectId,denied,done,draft,change,reset}:Editor & {data
     <textarea className={field} maxLength={512} aria-label="处置理由" placeholder="处置理由" value={reason} onChange={e=>change({reason:e.target.value})}/>
     {error && <p role="alert">{error}</p>}
     <div className="flex flex-wrap gap-2">
-      <Button type="submit" variant="primary" disabled={busy}>确认处置</Button>
+      <Button type="submit" variant="primary" disabled={busy || needsChoice}>确认处置</Button>
       <Button variant="ghost" type="button" disabled={busy} onClick={reset}>重置处置</Button>
     </div>
   </form>;
@@ -215,7 +217,7 @@ export function ClaimGroupsBar({row,detail,projectId,disabled,resolve,denied,don
     </blockquote>)}
     {!caseId && !detail?.evidence_items?.length && <p>暂无立场或证据摘录</p>}
     <fieldset disabled={disabled || !!staleDraft} className="min-w-0">
-      {data && !data.proposal_id && <CaseForm {...editor} projectId={projectId} data={data} denied={denied} done={done}/>}
+      {data && !data.proposal_id && <CaseForm {...editor} focusedFeedback={row?.work_kind==="feedback"} projectId={projectId} data={data} denied={denied} done={done}/>}
       {detail?.status==='pending_review' && (!caseId || data) && <Resolutions {...editor} sources={sources} data={data} detail={detail} resolve={resolve}/>}
     </fieldset>
   </section>;

@@ -2,18 +2,21 @@
 
 ## 目标与归属
 
-维护者从一条纠错追到生效口径，能看到原始证据、人工改动、批准人、提交号和生效版本。四个通道共用提案、草稿修订、审批记录和驳回指纹。S06 的手工稿复用同一审批逻辑，保留手工来源，不伪装成模型生成。同一修订可包含本体、Mapping、指标的多文件差异，展示受影响指标和旧新键对。任一文件变更后整份批准失效。双模型核对通过也需人工审校。S11 不写 A/B 区，不直接提交 C 区。
+维护者从一条纠错追到生效口径，能看到原始证据、人工改动、批准人、提交号和生效版本。[七种来源](../adr/0006-knowledge-proposal-review.md)共用提案、草稿修订、审批记录和驳回指纹。S06 的手工稿复用同一审批逻辑，保留手工来源，不伪装成模型生成。同一修订可包含本体、Mapping、指标的多文件差异，展示受影响指标和旧新键对。任一文件变更后整份批准失效。默认仅核验完整的纯迁移首稿可自动审批。S11 不写 A/B 区，不直接提交 C 区。
 
 关系库按项目保存来源标识、证据摘要、`release_id`、目标实体、基准提交、初稿、人工稿、修订号与处理状态。审批状态和发布状态独立，已批准的修改须经 S06 提交和 S07 发布才生效。
 
 ## 后端与契约
 
-按 [接口契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md) §2.4、§2.8、§3.2 工具 10–13 实现。扫描和审校以 `/api/v1/distillation/{project_id}` 为根路径，审校按通道限定来源。S02 校验项目和权限。S01 持久化任务，后台推理和重生成只用 S03 管理的 Platform SK。先记录来源，再异步推理。模型超时保留证据与旧稿，允许重试。
+按 [接口契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md) §2.4、§2.8、§3.2 工具 10–14 实现。扫描和审校以 `/api/v1/distillation/{project_id}` 为根路径，审校按通道限定来源。S02 校验项目和权限。S01 持久化任务，后台推理和重生成只用 S03 管理的 Platform SK。先记录来源，再异步推理。模型超时保留证据与旧稿，允许重试。
 
 | 来源 | 入口与处理 |
 | --- | --- |
+| 文档迁移 | 首稿按原文和现有知识核验。需要判断且暂无文件时在统一待办中补证或裁决 |
+| 手工变更 | 直接编辑 C 区文件，校验后送审。指标移除和废弃展示下游影响 |
+| B-C 对齐 | 按已交付的物理快照核对 C 区引用，无替代映射也可进入统一待办 |
 | 就地纠错 | `ask:chat` 调用会话的 `POST corrections`，核验 S10 消息归属，保存 `message_id`、目标引用、原因与期望定义 |
-| 知识缺口 | S08 分派 `report_knowledge_gap`，保存问题、缺失概念和检索范围，返回 `gap_id`、`open` 和真实入队状态。S10 发出 `gap.reported`，停止编写 SQL |
+| 知识缺口 | S08 分派 `report_knowledge_gap`，保存问题、缺失概念和检索范围，返回 `gap_id`、`pending_triage` 和未触发起草的回执，管理员提供口径后才能起草。S10 发出 `gap.reported`，停止编写 SQL |
 | 对话演化 | `POST conversation/extract` 默认按摘要增量采集，显式指定 `mode=interaction` 时提取获授权的完整交互。排除评测、附件、凭据和原始结果行 |
 | 历史 SQL | `POST coldstart/scan` 接受授权脱敏批次，按时间窗、模板频次和上限聚合，不执行上传的 SQL。纯知识项目禁用。独立审计来源未获准前关闭自动采集，不借个人 Key 或 Pull Key 读日志 |
 
@@ -43,13 +46,13 @@
 | --- | --- | --- | --- |
 | `submit_knowledge_correction` | `correction` | `mcp_correction` | 本轮已核实的 `target_entity_ref`、原因与期望定义 |
 | `submit_knowledge_supplement` | `gaps` | `mcp_supplement` | `concept_name` 作为缺失概念，检索范围取服务端记录。`contribution_kind` 必填，限 `concept`、`business_rule`、`metric`、`mapping` |
-| `report_knowledge_gap` | `gaps` | `mcp_gap` | 保持原缺口登记、幂等和回执语义 |
+| `report_knowledge_gap` | `gaps` | `mcp_gap` | 缺口先分诊，登记幂等，保留本人回执 |
 
 - **登记与归并**　缺少 `question` 时按目标或名称生成稳定标题并标记来源。两项新提交分别以 `mcp_corr:`、`mcp_supp:` 加会话和轮次摘要生成 `source_ref`，总长不超过 64 字符，与 Web 消息及 CLI 线索分离。归并前在每条 `Mention` 冻结来源，`Feedback` 保留事项投影。在原分组键上以版本化 `scope_version` 纳入来源、贡献类型、建议业务域、规范化范围和有效期。不同身份分开，相同身份下不同意见分别留存，冲突交人工核验。
 - **重放与额度**　同会话、同检索上下文、同人相同规范化请求返回原 `receipt_id`。跨会话可归并到同一 `item_id`，不保证回执相同。写反馈工具共享网关请求限额，项目内按用户统计新登记，合并调查保留独立意见。重放不重复计登记和调查额度。超频未受理返回 `FEEDBACK_RATE_LIMITED`，已受理但调查预算用尽则保留回执并标记 `BUDGET_EXHAUSTED`。
 - **调查**　来源、类型、`domain_key`、`scope_context`、`effective_from`、`effective_to` 贯穿调查、目标解析、冲突比较、审校和修订冻结。建议域按已批准映射和固定基线核实。普通用户缺少归属信息时保留受阻的待归属候选，由维护者指定业务域和本体。仅有用户主张时标记缺少原文，必要证据、归属或冲突未解决前禁止批准。登记不保证成稿。
 - **物理证据**　`mapping` 必须提供 `candidate_b_tables`。所有候选表逐一核对固定 B 区快照，无需真实取样。纯知识项目拒绝映射和候选表。仅在明确映射、提供候选表或模型要求绑定时对主动补充调查物理依据，纯业务建议不因进入 `gaps` 而强制绑定。
-- **人工审校**　冻结来源含 `mcp_correction` 或 `mcp_supplement` 时强制 `manual_all`，即使项目启用分级自动审批。合并、复用提案、重新生成、保存修订、批量、仅证据变更和重开均复核。所有 `correction` 及 `gaps` 中的 `mcp_supplement` 标记 `requires_personal_verification=true`，逐条核验采纳、部分采纳或驳回，记录个人回执、处置和对应修订。普通 `mcp_gap` 保留线索语义。
+- **人工审校**　冻结来源含 `mcp_correction` 或 `mcp_supplement` 时强制人工审批。合并、复用提案、重新生成、保存修订、批量、仅证据变更和重开均复核。所有 `correction` 及 `gaps` 中的 `mcp_supplement` 标记 `requires_personal_verification=true`，逐条核验采纳、部分采纳或驳回，记录个人回执、处置和对应修订。普通 `mcp_gap` 保留线索语义。
 - **本人回执**　发布流程按个人获采纳的修订保存 `adopted_release_id`。`get_feedback_status` 无需首搜，纯只读，优先 `receipt_id` 查单条，兼容 `item_id` 查事项下本人各条，无编号查最近记录。只投影当前项目本人的 MCP 来源，含可可靠识别的历史缺口。按契约 §3.2 限定输出，不回填快照。只有本人采纳修订已生效才显示 `adopted_effective`，仅相关知识更新显示 `topic_updated`。重开保留历史裁决，按发布记录区分 `rolled_back` 与 `superseded`。
 
 ## 开发任务与前端交互

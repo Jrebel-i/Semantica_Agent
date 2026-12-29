@@ -163,7 +163,7 @@ function Onboarding({project, checks}: {project: OnboardingProject; checks: Chec
         <StatusBadge key={label} tone={!checks ? 'neutral' : passed ? 'green' : 'amber'}>{label}{status(passed)}</StatusBadge>)}
     </div>
     <h4 className="font-semibold">第二层 · 本机客户端</h4>
-    <p>在线问数使用 10 项工具。外部 Agent 最多可用 13 项工具，含知识纠错、主动补充与本人回执查询。提交需项目开启知识贡献并由本人显式授权 SA。</p>
+    <p>在线问数使用 10 项工具。外部 Agent 最多可用 14 项工具，含知识纠错、主动补充、本人回执查询和完整交互回传。知识贡献与交互回传需分别获得项目和本人 SA 授权，回传还需用户同意本轮内容。</p>
     <p>服务端拒绝带 Origin 的请求，浏览器不可直连 MCP。用 Bash、curl 和 jq 在本机检查协议协商、基础工具、首搜及 DELETE。首搜无结果表示连接成功，可换词再查。连接失败请检查地址和网络，鉴权失败请检查项目、SA 范围及有效期。</p>
     <Button size="sm" onClick={async () => setScriptMessage(await copyToClipboard(script) ? '已复制本机自检脚本。' : '复制失败，请在通用 HTTP 标签手动复制。')}>复制本机自检脚本</Button>
     {scriptMessage && <p role="status">{scriptMessage}</p>}

@@ -161,6 +161,8 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
   return <>
     <Panel hidden={!!id} title="B-C 持续对齐工作台" className="mb-3 space-y-3 text-[14px] [overflow-wrap:anywhere]"
       badge={report?.b_version && <StatusBadge className="whitespace-normal" tone="info">B_latest · {report.b_version}</StatusBadge>}>
+      {params.has('alignment_id') && <a className="inline-flex min-h-10 items-center text-[var(--accent)] hover:underline"
+        href={`/p/${encodeURIComponent(projectId)}/distillation/all?view=actionable`}>返回统一待办</a>}
       <div role="group" aria-label="对账侧" className="flex flex-wrap gap-2">
         {(['c_head','c_live'] as const).map(value => <Button key={value} aria-pressed={side === value} disabled={busy}
           variant={side === value ? 'primary' : 'secondary'} onClick={() => {

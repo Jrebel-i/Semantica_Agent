@@ -167,7 +167,12 @@ def _hint(tree, dialect, manifest, mode):
             active = {node["id"] for node in manifest["graph"]} - manifest["quarantine"].keys()
             evidence = {k: v for k, v in manifest["evidence"].items() if k in active}
             refs = check_mapping(
-                tree, analysis, dict(manifest, evidence=evidence), set(), dialect=dialect, joins=joins
+                tree,
+                analysis,
+                dict(manifest, evidence=evidence),
+                set(),
+                dialect=dialect,
+                joins=joins,
             )
             mapped_fields = sum(ref.startswith("field:") for ref in refs)
             datasets = sum(ref.startswith("dataset:") for ref in refs)

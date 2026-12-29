@@ -20,7 +20,7 @@ def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
 
     from semantica_agent.modules.chat import choices
 
-    monkeypatch.setattr(choices, "assess", lambda *args, **kwargs: choices.Decision())
+    monkeypatch.setattr(choices, "assess", lambda *args, dialect=None: choices.Decision())
     monkeypatch.setattr(evidence, "search", empty)
     response = client.post(path + "/messages", json=BODY)
     frames = events(response)
@@ -40,7 +40,7 @@ def paused(chat, monkeypatch, request):
     client, pi, path = setup(chat)
     from semantica_agent.modules.chat import choices
 
-    def decide(state, ctx, result, kind, question):
+    def decide(state, ctx, result, kind, question, *, dialect=None):
         a = result["a_zone_chunks"][0]
         ref = a["file_path"] + "#" + a["line_range"]
         return choices.Decision(

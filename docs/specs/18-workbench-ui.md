@@ -78,7 +78,7 @@
 - [ ] 在 `PersonalSettingsPanel` 中按[六个标签](../../init/Semantica-S18-Prototype.html#settings)分区。`PersonalModelsPanel` 支持同步和按 Agent 恢复默认。模型同步失败保留上次结果。`PersonalEnvVarsPanel` 只展示名称和可见状态。
 - [ ] `PersonalSkillsPanel` 复用 `POST /me/skills/upload`。分别提供单文件、目录和 ZIP 入口，目录提交相对路径。浏览器不支持目录时提示使用 ZIP。预览、改名、覆盖、启停、删除按服务端结果更新。失败保留旧版和已挂载轮次。
 - [ ] `PersonalMcpSaPanel` 展示项目 MCP 地址、配置模板、连接验证和本人账号。签发与吊销走 `/me/service-accounts`。新密钥只显示一次，模板保留变量占位符。`CliClarifications`、`CliPhysicalRequest` 与 `CliPlans` 区分业务澄清、独立物理声明与计划确认，回到原 MCP 会话执行。
-- [ ] 按 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)，本人签发 SA 时单独勾选「允许知识贡献」`allow_knowledge_contributions`，默认 `false`，旧 SA 显示未授权。列表展示实际能力，提示主动提交可能消耗项目调查预算。接入说明区分在线 10 项与外部最多 13 项，列出项目开关和本人授权各自的状态。
+- [ ] 按 [ADR 0003](../adr/0003-mcp-knowledge-contributions.md)，本人签发 SA 时单独勾选「允许知识贡献」`allow_knowledge_contributions`，默认 `false`，旧 SA 显示未授权。列表展示实际能力，提示主动提交可能消耗项目调查预算。接入说明区分在线 10 项与外部最多 14 项，列出项目开关和本人授权各自的状态。
 
 ### S18.4 语义资产与统一模型契约
 

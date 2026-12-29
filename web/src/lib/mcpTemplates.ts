@@ -138,7 +138,9 @@ tool_count=$(jq -er --argjson expected '${JSON.stringify(standardTools)}' '
   ($expected | sort) as $base |
   (($expected + ["get_feedback_status"]) | sort) as $with_status |
   (($expected + ["get_feedback_status","submit_knowledge_correction","submit_knowledge_supplement"]) | sort) as $full |
-  select($sorted == $base or $sorted == $with_status or $sorted == $full) |
+  (["submit_completed_interaction"]) as $upload |
+  select($sorted == $base or $sorted == $with_status or $sorted == $full or
+    $sorted == (($with_status + $upload) | sort) or $sorted == (($full + $upload) | sort)) |
   ($names | length)' "$tmp/body") || { echo '工具发现失败，预期 10 项标准工具或合法扩展目录'; exit 1; }
 echo "2 · 已发现 $tool_count 项工具"
 post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_knowledge","arguments":{"query":"有效订单","top_k":8}}}' 200

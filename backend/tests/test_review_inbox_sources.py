@@ -109,3 +109,42 @@ def test_raw_bc_drift_is_actionable_and_ignore_removes_it(warehouse):
     body.update(expected_scope_epoch=issue["scope_epoch"], reason="已由业务负责人核实")
     data(client.post(ROOT + "/alignment/ignores", json=body))
     assert not any(r.get("work_id") == row["work_id"] for r in data(client.get(url))["items"])
+
+
+def test_commit_blockers_remain_actionable_and_merged_proposal_counts_once(chat):
+    import json
+
+    from test_bc1_distill_inbox_perf import _seed_case_and_proposal
+
+    from semantica_agent.modules.distillation.models import (
+        DistillationProposal,
+        DistillationRevision,
+    )
+    from semantica_agent.modules.projects.models import Project
+
+    client, _, _ = setup(chat)
+    url = "/api/v1/distillation/kb_gamma/inbox"
+    with Session(client.app.state.engine) as db, db.begin():
+        _, key = _seed_case_and_proposal(
+            db,
+            pid="kb_gamma",
+            owner=db.get(Project, "kb_gamma").created_by,
+            idx=8,
+            signal_summaries=[],
+            state="APPROVED",
+            source="migration",
+            proposal_status="approved",
+        )
+        db.flush()
+        db.get(DistillationProposal, key).commit_status = "needs_reconcile"
+        db.get(DistillationRevision, "rev_bc1_008").impact_summary_json = json.dumps(
+            {"merged_sources": [{"source": "manual"}, {"source": "migration"}]}
+        )
+    page = data(client.get(url, params=dict(view="actionable", source="manual")))
+    assert page["actionable_total"] == 1 and page["by_stage"] == {"delivery": 1}
+    (item,) = page["items"]
+    assert item["proposal_id"] == key and item["source_channels"] == ["manual", "migration"]
+    assert data(client.get(url + "/summary"))["by_source"] == {"manual": 1, "migration": 1}
+    with Session(client.app.state.engine) as db, db.begin():
+        db.get(DistillationProposal, key).commit_status = "queued"
+    assert not data(client.get(url, params=dict(view="actionable")))["items"]

@@ -88,11 +88,12 @@ export function EvolutionInboxQueue({ data, filter, change, select, current, bus
       aria-pressed={current === rowKey(row)} onClick={() => select(row)} disabled={busy}
       className="block w-full space-y-1.5 whitespace-normal p-3 text-left [overflow-wrap:anywhere] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold">
       <span className="flex flex-wrap items-center gap-1 text-[13px]">
+        {row.stage==='delivery' && row.requires_action && <StatusBadge tone="danger">提交异常</StatusBadge>}
         {row.stage && <StatusBadge tone={STAGES[row.stage].tone}>{STAGES[row.stage].title}</StatusBadge>}
         <StatusBadge tone={PRIORITY_META[row.priority].tone}>{row.priority} · {PRIORITY_META[row.priority].label}</StatusBadge>
         {!row.stage && INBOX_ACTION_LABELS[row.next_action]}
       </span>
-      <span className="block text-sm">{row.title}</span>
+      <span className="block text-sm font-medium">{row.title}</span>
       <span className="flex flex-wrap items-center gap-1 text-[12px] font-normal text-[var(--muted)]">
         {row.source_channels.map(id => <StatusBadge key={id} tone="neutral">{sources[id] ?? id}</StatusBadge>)}
         {row.work_kind === 'alignment' ? (row.alignment_side === 'c_live' ? '线上版本' : '已提交版本') :

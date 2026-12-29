@@ -13,9 +13,9 @@ const statuses: Record<string, string> = {
   confirmed: '已确认', executed: '已执行', execution_failed: '执行失败', unknown: '执行结果未知',
 };
 
-export function InteractionTraceViewer({ projectId }: { projectId: string }) {
-  const [open, setOpen] = useState(false);
-  return <details className="wb-card min-w-0 p-4 text-sm" onToggle={e => setOpen(e.currentTarget.open)}>
+export function InteractionTraceViewer({ projectId, initiallyOpen = false }: { projectId: string; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  return <details open={open} className="wb-card min-w-0 p-4 text-sm" onToggle={e => setOpen(e.currentTarget.open)}>
     <summary className="cursor-pointer font-medium">交互记录 · 查看完整问答与 SQL</summary>
     {open && <TraceBrowser key={projectId} projectId={projectId} />}
   </details>;

@@ -223,7 +223,7 @@ def _concurrent_selection(client, path, monkeypatch):
     state = client.app.state
     calls = []
 
-    def decide(state, ctx, result, kind, question):
+    def decide(state, ctx, result, kind, question, *, dialect=None):
         ref = result["c_zone_hits"][0]["entity_ref"]
         return choices.Decision(
             question="终端口径",
