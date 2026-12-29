@@ -51,7 +51,7 @@ export function isWarehouseOnlySubView(view: WorkbenchViewId, subView: string | 
   if (view === 'knowledge' && (subView === 'warehouse' || subView === 'mapping')) {
     return true;
   }
-  if (view === 'builds' && (subView === 'dtb-pull' || subView === 'diff')) {
+  if (view === 'builds' && subView === 'dtb-pull') {
     return true;
   }
   if (view === 'distillation' && (subView === 'alignment' || subView === 'coldstart')) {

@@ -7,7 +7,6 @@ import { canAccessView, hasAnyPermission, isPlatformAdmin } from '../lib/rbac';
 import { getViewDefinition, type ParsedWorkbenchRoute } from '../lib/routes';
 import { canOpen, navigation } from '../lib/workbenchNavigation';
 import { AuditPanel } from './AuditPanel';
-import { BuildDiffPanel } from './BuildDiffPanel';
 import { BuildPanel } from './BuildPanel';
 import { ChatPanel } from './ChatPanel';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
@@ -116,7 +115,6 @@ function Panel(props: Props) {
     case 'distillation': return <DistillationReviewPanel {...shared} currentUserId={session.user.user_id} alignmentSearch={subView === 'alignment' ? search : undefined}
       canReadBuilds={canAccessView(session, 'builds', projectId)} platformAdmin={isPlatformAdmin(session)} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;
     case 'builds':
-      if (subView === 'diff') return <BuildDiffPanel warehouse={project.type === 'warehouse'} canAlign={knowledge && canAccessView(session, 'distillation', projectId)} projectId={project.project_id} onUnauthorized={onUnauthorized} />;
       if (subView === 'dtb-pull') return <DtbPullPanel {...shared} />;
       return <BuildPanel {...shared} canDebug={canAccessView(session, 'retrieval', projectId)}
         canGovernDocuments={knowledge && hasAnyPermission(session, ['iam:grant_users'], projectId)} />;
