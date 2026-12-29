@@ -9,6 +9,13 @@ from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.chat.models import ChatRun
 from semantica_agent.modules.mcp.models import McpSession
 
+from .live_schema import (
+    blocked_reason,
+    catalog_from_manifest,
+    referenced_tables_for_refs,
+    upstream_refs,
+)
+
 KIND = "business_purpose"
 UNKNOWN = "请先由本人澄清业务指标或另起独立物理核查，当前仅检查 SQL。"
 _IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
@@ -126,23 +133,15 @@ def purpose(db, plan, *, now=None):
 
 def refusal(view, refs):
     messages = []
+    pending = {n["id"] for n in view.get("graph", []) if n.get("kind") == "pending_metric"}
     for ref in sorted(refs):
-        if ref in view["quarantine"]:
-            reasons = view["quarantine"][ref]
-            messages.append(f"{ref} 已禁用 · {'、'.join(reasons) or '依赖失效'}")
+        if reason := blocked_reason(view, ref):
+            messages.append(f"{ref} 已禁用 · {reason}")
+        elif ref in pending:
+            messages.append(ref + " 待绑定，不能取数")
         elif ref.startswith("metric:") and ref not in view["evidence"]:
-            pending = any(n["id"] == ref and n["kind"] == "pending_metric" for n in view["graph"])
-            messages.append(ref + (" 待绑定，不能取数" if pending else " 缺少可执行依据"))
+            messages.append(ref + " 缺少可执行依据")
     return "；".join(messages)
-
-
-def upstream_refs(item):
-    data = item["payload"]
-    yield from data.get("depends_on_metrics", [])
-    yield from data.get("expression_dependencies", [])
-    for ref in item.get("sources", []):
-        if ref.startswith(("metric:", "dataset:", "field:", "binding:", "segment:", "join:")):
-            yield ref
 
 
 def _valid_names(values):
@@ -211,26 +210,37 @@ def relevant_grain_proofs(view, refs):
     return {name: proofs[name] for name in tables if name in proofs}
 
 
-def dependencies(view, refs):
+def dependencies(
+    view, refs, *, live_schema=None, release_id: str | None = None,
+    published_digest: str | None = None,
+):
     """Include upstream business dependencies even when the formula is flattened."""
-    evidence = view["evidence"]
+    schema = live_schema or catalog_from_manifest(view)
+    evidence = view.get("evidence", {})
     proof = {}
+    refs = set(refs)
     todo = list(refs)
     while todo:
         ref = todo.pop()
         if ref in proof:
             continue
+        if reason := blocked_reason(view, ref):
+            raise ValueError(f"{ref} 已禁用 · {reason}")
+        if ref.startswith("table:"):
+            continue
         item = evidence[ref]
-        if (
-            ref in view["quarantine"]
-            or not item["sql_eligible"]
-            or item["status"] != "valid"
-            or item["batch_id"] != view["b_version"]
-        ):
-            raise ValueError(refusal(view, [ref]) or f"上游依赖失效 · {ref}")
-        proof[ref] = [item, view.get("join_proofs", {}).get(ref)]
+        proof[ref] = item
         todo.extend(upstream_refs(item))
-    relevant = relevant_grain_proofs(view, proof)
-    if relevant != {}:
-        proof["grain_proofs"] = relevant
-    return digest(json.dumps(proof, sort_keys=True, ensure_ascii=False))
+    tables = referenced_tables_for_refs(view, refs | proof.keys())
+    for table in tables:
+        if reason := blocked_reason(view, "table:" + table):
+            raise ValueError(f"table:{table} 已禁用 · {reason}")
+    payload = dict(
+        release_id=view.get("release_id") if release_id is None else release_id,
+        published_digest=(
+            view.get("published_digest") if published_digest is None else published_digest
+        ),
+        c_commit=view.get("c_commit"), evidence=proof, batch_id=schema.batch_id,
+        schema_digest=schema.digest_for(tables),
+    )
+    return digest(json.dumps(payload, sort_keys=True, ensure_ascii=False))
