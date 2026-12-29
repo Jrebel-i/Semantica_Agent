@@ -33,6 +33,38 @@ export type InboxFilters = Partial<Pick<InboxRow, 'priority' | 'next_action' | '
 };
 const root = (id: string) => `/api/v1/distillation/${encodeURIComponent(id)}`;
 
+export type AlignmentSide = 'c_head' | 'c_live';
+export type AlignmentState = 'open' | 'in_review' | 'pending_publish' | 'ignored' | 'resolved';
+export type AlignmentIgnoreTarget = {
+  reconcile_side: AlignmentSide;
+  target_ref: string;
+  diff_kind: string;
+  diff_fingerprint: string;
+};
+export type AlignmentIgnore = AlignmentIgnoreTarget & {ignore_id: string};
+export type DeclarativeAlignmentItem = Schema['AlignmentItem'] & Partial<AlignmentIgnore> & {
+  state?: AlignmentState;
+  severity?: 'hard' | 'soft' | 'diagnostic';
+  occurrence_count?: number;
+  generation?: number;
+};
+export type DeclarativeAlignmentReport = Omit<Schema['AlignmentReport'], 'items'> & {
+  items?: DeclarativeAlignmentItem[];
+  reconcile_side?: AlignmentSide;
+  generation?: number;
+  coverage_complete?: boolean;
+};
+
+export function listAlignmentIgnores(projectId: string, signal?: AbortSignal) {
+  return apiRequest<{items: AlignmentIgnore[]} | AlignmentIgnore[]>(`${root(projectId)}/alignment/ignores`, {signal, cache: 'no-store'});
+}
+export function ignoreAlignmentTarget(projectId: string, body: AlignmentIgnoreTarget, signal?: AbortSignal) {
+  return apiRequest<AlignmentIgnore>(`${root(projectId)}/alignment/ignores`, {method: 'POST', body, signal});
+}
+export function unignoreAlignmentTarget(projectId: string, ignoreId: string, signal?: AbortSignal) {
+  return apiRequest<unknown>(`${root(projectId)}/alignment/ignores/${encodeURIComponent(ignoreId)}`, {method: 'DELETE', signal});
+}
+
 // Forward all queue filters directly to /inbox so each page flip executes a single GET.
 export async function getEvolutionInbox(projectId: string, params: InboxQuery & InboxFilters = {}, signal?: AbortSignal) {
   const {

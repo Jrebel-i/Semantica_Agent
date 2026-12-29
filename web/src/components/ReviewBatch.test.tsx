@@ -235,10 +235,10 @@ it.each(['prev', 'review_2', 'p-42'])('only adopts the server preview %s and res
     ['items/a/reset-draft',{expected_revision:2}],
   ]);
 });
-it('resumes bounded alignment scans and opens both directions without replacing the queue',async()=>{
+it.each([undefined,'c_head'])('resumes bounded alignment scans and opens both directions without replacing the queue (%s)',async reconcile_side=>{
   const writes:unknown[]=[];
   const {user}=await start((path,body)=>{
-    if(path==='alignment') return reply({processed:2,remaining:7,failed:1,items:[]});
+    if(path==='alignment') return reply({reconcile_side,processed:2,remaining:7,failed:1,items:[]});
     if(path==='alignment/scan'){
       writes.push(body);
       return reply({processed:2,remaining:5,failed:0,items:[
@@ -256,7 +256,7 @@ it('resumes bounded alignment scans and opens both directions without replacing 
   expect(screen.getByText('B2 投影')).toBeVisible();
   expect(screen.getByText('B3 过滤')).toBeVisible();
   expect(screen.getByText(/剩余 5/)).toBeVisible();
-  expect(writes).toEqual([{limit:2}]);
+  expect(writes).toStrictEqual([reconcile_side ? {limit:2,reconcile_side} : {limit:2}]);
   await user.click(screen.getByText('核对提案 a'));
   expect(await screen.findByText('定义 a')).toBeVisible();
   await user.click(screen.getByText('返回对齐结果'));
