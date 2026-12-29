@@ -136,6 +136,81 @@ def refusal(view, refs):
     return "；".join(messages)
 
 
+def upstream_refs(item):
+    data = item["payload"]
+    yield from data.get("depends_on_metrics", [])
+    yield from data.get("expression_dependencies", [])
+    for ref in item.get("sources", []):
+        if ref.startswith(("metric:", "dataset:", "field:", "binding:", "segment:", "join:")):
+            yield ref
+
+
+def _valid_names(values):
+    return (
+        isinstance(values, list)
+        and bool(values)
+        and all(isinstance(v, str) and v.strip() == v and v for v in values)
+        and len(set(values)) == len(values)
+    )
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_proof_identity(proof):
+    def digest64(key):
+        value = proof.get(key)
+        return isinstance(value, str) and bool(_SHA256.fullmatch(value))
+
+    def present(key):
+        value = proof.get(key)
+        return isinstance(value, str) and bool(value.strip())
+
+    if not digest64("schema_core_hash") or not digest64("grain_digest"):
+        return False
+    version = proof.get("version")
+    if proof.get("source") == "verified_declaration":
+        return present("declaration_id") and type(version) is int and version > 0
+    return (
+        proof.get("source") == "verified_b1"
+        and proof.get("declaration_id") is None
+        and version is None
+    )
+
+
+def relevant_grain_proofs(view, refs):
+    proofs = view.get("grain_proofs", {})
+    if not isinstance(proofs, dict):
+        return proofs
+    if not proofs:
+        return {}
+    known = set(view["evidence"]) | {node["id"] for node in view.get("graph", [])}
+    for name, proof in proofs.items():
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(proof, dict)
+            or proof.get("table_fqn") != name
+            or not _valid_proof_identity(proof)
+            or not _valid_names(proof.get("columns"))
+            or not _valid_names(proof.get("affected_refs"))
+            or any(
+                ref != "table:" + name and ref not in known for ref in proof["affected_refs"]
+            )
+        ):
+            return proofs
+    tables = set()
+    for ref in refs:
+        item = view["evidence"][ref]
+        tables.add(item.get("table_ref") or item["payload"].get("table_ref"))
+        tables.update(s[6:] for s in item.get("sources", []) if s.startswith("table:"))
+    # Preserve ambiguous coverage in both digests instead of silently dropping evidence.
+    for name, proof in proofs.items():
+        if (name in tables) != any(ref in refs for ref in proof["affected_refs"]):
+            return proofs
+    return {name: proofs[name] for name in tables if name in proofs}
+
+
 def dependencies(view, refs):
     """Include upstream business dependencies even when the formula is flattened."""
     evidence = view["evidence"]
@@ -153,15 +228,9 @@ def dependencies(view, refs):
             or item["batch_id"] != view["b_version"]
         ):
             raise ValueError(refusal(view, [ref]) or f"上游依赖失效 · {ref}")
-        data = item["payload"]
         proof[ref] = [item, view.get("join_proofs", {}).get(ref)]
-        todo.extend(data.get("depends_on_metrics", []))
-        todo.extend(data.get("expression_dependencies", []))
-        todo.extend(
-            r
-            for r in item["sources"]
-            if r.startswith(("metric:", "dataset:", "field:", "binding:", "segment:", "join:"))
-        )
-    if "grain_proofs" in view:
-        proof["grain_proofs"] = view["grain_proofs"]
+        todo.extend(upstream_refs(item))
+    relevant = relevant_grain_proofs(view, proof)
+    if relevant != {}:
+        proof["grain_proofs"] = relevant
     return digest(json.dumps(proof, sort_keys=True, ensure_ascii=False))

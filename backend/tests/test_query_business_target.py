@@ -137,6 +137,53 @@ def cli_query(client, query):
     return lambda name, **kw: call(client, headers, name, url=URL, **kw)
 
 
+def test_query_and_cli_only_depend_on_reachable_grain_proofs():
+    from semantica_agent.modules.query.cli_business import _proofs
+    from semantica_agent.modules.query.targets import dependencies
+
+    item = dict(status="valid", sql_eligible=True, batch_id="b", payload={}, sources=[])
+    view = dict(
+        quarantine={}, b_version="b", c_commit="c", grain_proofs={},
+        evidence={
+            GMV: dict(item, sources=["field:sales.amount"]),
+            "field:sales.amount": dict(item, sources=["dataset:sales"]),
+            "dataset:sales": dict(item, table_ref="hive.dw.sales"),
+        },
+    )
+
+    def digests():
+        return dependencies(view, [GMV]), _proofs(view, GMV)["grain_proof_digest"]
+
+    original = digests()
+    other = dict(source="verified_b1", columns=["id"], table_fqn="hive.dw.other",
+                 affected_refs=["table:hive.dw.other"], version=None, declaration_id=None,
+                 schema_core_hash="a" * 64, grain_digest="b" * 64)
+    view["grain_proofs"]["hive.dw.other"] = other
+    assert digests() == original
+    manual = dict(other, source="verified_declaration", declaration_id="manual", version=3)
+    view["grain_proofs"]["hive.dw.other"] = manual
+    assert digests() == original
+    sales = dict(manual, table_fqn="hive.dw.sales", affected_refs=[GMV])
+    view["grain_proofs"]["hive.dw.sales"] = sales
+    assert all(a != b for a, b in zip(digests(), original, strict=True))
+    for broken in (
+        None, [], {}, {k: v for k, v in other.items() if k != "source"},
+        dict(other, source="invalid"), dict(other, columns=[]), dict(other, columns=["id"] * 2),
+        dict(other, affected_refs=[]), dict(other, affected_refs=[GMV]),
+        dict(other, affected_refs=["metric:missing"]), sales,
+        dict(other, version=2), dict(other, declaration_id="manual"),
+        dict(other, grain_digest=""), dict(other, grain_digest="!"),
+        dict(other, grain_digest="digest"), dict(other, schema_core_hash=None),
+        dict(other, schema_core_hash="!"), dict(other, schema_core_hash="schema"),
+        dict(manual, version=True), dict(manual, version=0), dict(manual, declaration_id=" "),
+        dict(manual, grain_digest="!"), dict(manual, schema_core_hash="!"),
+        *({k: v for k, v in manual.items() if k != missing}
+          for missing in ("declaration_id", "version", "grain_digest", "schema_core_hash")),
+    ):
+        view["grain_proofs"] = {"hive.dw.other": broken}
+        assert all(a != b for a, b in zip(digests(), original, strict=True)), broken
+
+
 def test_cli_table_search_does_not_authorize_physical_execution(warehouse, queries):
     client = warehouse[0]
     _, calls, _ = queries

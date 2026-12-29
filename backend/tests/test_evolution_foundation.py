@@ -39,7 +39,7 @@ TABLES = ("zone_b_grain_declarations", "project_evolution_policies", "project_da
 
 
 def test_evolution_head_and_replay(kb):
-    assert get_expected_migration_head() == "0070_mcp_knowledge_contributions"
+    assert get_expected_migration_head() == "0071_zone_bc_reconcile_schema"
     # Replay only the original 0065/0066 pair for the schema equality checks below.
     url = kb[1].database_url
     cfg = build_alembic_config(url)
@@ -709,7 +709,10 @@ def test_legacy_email_replay_and_masked_reads(chat):
     with Session(client.app.state.engine) as db, db.begin():
         row = db.get(Feedback, key)
         mention = db.scalars(select(Mention).where(Mention.item_id == key)).one()
-        mention.fields = dict(mention.fields, reason=payload["reason"])
+        # Historical fingerprints predate the derived review flag added after hashing.
+        legacy = dict(mention.fields, reason=payload["reason"])
+        legacy.pop("requires_manual_review", None)
+        mention.fields = legacy
         mention.fingerprint = digest(
             row.scope_key, mention.user_id, mention.source_ref, mention.fields
         )

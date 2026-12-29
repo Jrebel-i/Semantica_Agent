@@ -19,7 +19,7 @@ from semantica_agent.modules.workspace.models import McpServiceAccount
 
 from . import cli_plans, plans
 from .mapping import Mapping
-from .targets import KIND
+from .targets import KIND, relevant_grain_proofs, upstream_refs
 
 NOTICE = (
     "请本人在工作台顶栏铃铛确认本次业务指标目的，随后单独确认 SQL 执行计划。"
@@ -149,7 +149,7 @@ def _live_grain_evidence(manifest, ref):
         item = evidence[cur]
         payload = item.get("payload", {})
         if cur.startswith("dataset:"):
-            table_ref = payload.get("table_ref")
+            table_ref = item.get("table_ref") or payload.get("table_ref")
             table = graph.get(f"table:{table_ref}", {}) if table_ref else {}
             datasets[cur] = dict(
                 table_ref=table_ref,
@@ -159,15 +159,9 @@ def _live_grain_evidence(manifest, ref):
             )
         elif cur.startswith("join:"):
             joins[cur] = manifest.get("join_proofs", {}).get(cur)
-        todo.extend(payload.get("depends_on_metrics", []))
-        todo.extend(payload.get("expression_dependencies", []))
-        todo.extend(
-            src
-            for src in item.get("sources", [])
-            if src.startswith(("metric:", "dataset:", "join:"))
-        )
+        todo.extend(upstream_refs(item))
     return dict(
-        declarations=manifest.get("grain_proofs", []),
+        declarations=relevant_grain_proofs(manifest, seen),
         datasets=datasets,
         join_proofs=joins,
     )

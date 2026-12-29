@@ -2,7 +2,18 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Double,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    true,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -16,6 +27,13 @@ class DtbPullConfig(Base):
     """Per-project schedule, catalog scope whitelist, and feature flags for DTB pulls."""
 
     __tablename__ = "dtb_pull_configs"
+
+    max_table_drop_ratio: Mapped[float] = mapped_column(Double, server_default="0.10")
+    max_column_drop_ratio: Mapped[float] = mapped_column(Double, server_default="0.15")
+    max_single_table_column_drop_ratio: Mapped[float] = mapped_column(Double, server_default="0.50")
+    auto_deliver_and_publish: Mapped[bool] = mapped_column(server_default=true())
+    current_batch_id: Mapped[str | None] = mapped_column(String(64))
+    scope_epoch: Mapped[int] = mapped_column(server_default="1")
 
     project_id: Mapped[str] = mapped_column(
         String(64),

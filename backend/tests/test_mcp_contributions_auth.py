@@ -16,6 +16,7 @@ from semantica_agent.modules.workspace.models import McpServiceAccount
 from semantica_agent.modules.workspace.service_accounts import verify_mcp_service_account_token
 
 PREVIOUS = "0069_evolution_governance_ext"
+LATEST = "0071_zone_bc_reconcile_schema"
 HEAD = "0070_mcp_knowledge_contributions"
 ACCOUNTS = "/api/v1/me/service-accounts"
 POLICY = "/api/v1/distillation/proj_kb/governance/policy"
@@ -32,7 +33,7 @@ def issue(client, suffix, **options):
 
 def test_sqlite_migration_replay_and_legacy_defaults(kb):
     client, settings = kb
-    assert get_expected_migration_head() == HEAD
+    assert get_expected_migration_head() == LATEST
     engine = client.app.state.engine
     cfg = build_alembic_config(settings.database_url)
     legacy = issue(client, "legacy").json()["data"]

@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, DateTime, Index, String, Text, select
+from sqlalchemy import JSON, DateTime, Index, String, Text, false, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.envelope import ApiEnvelope
@@ -65,7 +65,33 @@ router = APIRouter(prefix="/api/v1/distillation/{project_id}/alignment", tags=["
 
 class Target(Base):
     __tablename__ = "alignment_targets"
-    __table_args__ = (Index("ix_alignment_targets", "project_id", "basis"),)
+    __table_args__ = (
+        Index("ix_alignment_targets", "project_id", "basis"),
+        Index(
+            "uq_alignment_target_diff",
+            "project_id",
+            "reconcile_side",
+            "scope_epoch",
+            "target_ref",
+            "diff_fingerprint",
+            unique=True,
+        ),
+    )
+    reconcile_side: Mapped[str] = mapped_column(String(16), server_default="c_head")
+    target_ref: Mapped[str | None] = mapped_column(Text)
+    diff_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    scope_epoch: Mapped[int] = mapped_column(server_default="1")
+    diff_kind: Mapped[str | None] = mapped_column(String(48))
+    severity: Mapped[str | None] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(24), server_default="open")
+    expected_json: Mapped[dict | None] = mapped_column(JSON)
+    observed_json: Mapped[dict | None] = mapped_column(JSON)
+    first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_seen_generation: Mapped[int] = mapped_column(server_default="0")
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_reason: Mapped[str | None] = mapped_column(String(64))
+    occurrence_count: Mapped[int] = mapped_column(server_default="1")
+    row_version: Mapped[int] = mapped_column(server_default="1")
     fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
     project_id: Mapped[str] = mapped_column(String(64))
     target: Mapped[str] = mapped_column(Text)
@@ -80,10 +106,51 @@ class Target(Base):
 
 class Scan(Base):
     __tablename__ = "alignment_scans"
+    generation: Mapped[int] = mapped_column(server_default="0")
+    b_version: Mapped[str | None] = mapped_column(String(64))
+    b_manifest_sha256: Mapped[str | None] = mapped_column(String(64))
+    c_commit: Mapped[str | None] = mapped_column(String(64))
+    c_evidence_sha256: Mapped[str | None] = mapped_column(String(64))
+    scope_epoch: Mapped[int] = mapped_column(server_default="1")
+    rules_version: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(24), server_default="completed")
+    coverage_complete: Mapped[bool] = mapped_column(server_default=false())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     project_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    reconcile_side: Mapped[str] = mapped_column(
+        String(16), primary_key=True, server_default="c_head"
+    )
     inputs: Mapped[dict] = mapped_column(JSON)
     budget: Mapped[int]
     receipt: Mapped[dict] = mapped_column(JSON)
+
+
+class AlignmentIgnore(Base):
+    __tablename__ = "alignment_ignores"
+    __table_args__ = (
+        Index(
+            "uq_alignment_ignore_diff",
+            "project_id",
+            "reconcile_side",
+            "scope_epoch",
+            "target_ref",
+            "diff_fingerprint",
+            unique=True,
+        ),
+    )
+    reconcile_side: Mapped[str] = mapped_column(String(16), server_default="c_head")
+    ignore_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64))
+    scope_epoch: Mapped[int] = mapped_column(server_default="1")
+    target_ref: Mapped[str] = mapped_column(Text)
+    diff_fingerprint: Mapped[str] = mapped_column(String(64))
+    ignored_by: Mapped[str] = mapped_column(String(64))
+    ignored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str] = mapped_column(Text, server_default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_by: Mapped[str | None] = mapped_column(String(64))
 
 
 def stale():
@@ -136,12 +203,15 @@ def check_alignment(session, project, proposal_id, actor):
     """The original scan, not reviewer-editable evidence, identifies the admitted inputs."""
     pid = project.project_id
     row = session.scalar(
-        select(Target).where(Target.project_id == pid, Target.proposal_id == proposal_id)
+        select(Target).where(
+            Target.project_id == pid, Target.proposal_id == proposal_id,
+            Target.reconcile_side == "c_head",
+        )
     )
     if row:
         require_permission(actor, "knowledge:assets", project_id=pid)
         inputs = row.inputs
-        scan = session.get(Scan, pid)
+        scan = session.get(Scan, (pid, "c_head"))
         if scan and row.fingerprint in scan.receipt.get("unchanged", []):
             # The target is unchanged. Only a newly saved revision on the verified
             # baseline can use the newer scan, never a previously approved revision.
@@ -184,7 +254,7 @@ def _pending(db, pid, inputs, queue):
             (DistillationProposal.proposal_id == Target.proposal_id)
             & (DistillationProposal.project_id == pid),
         )
-        .where(Target.project_id == pid)
+        .where(Target.project_id == pid, Target.reconcile_side == "c_head")
         .order_by(Target.updated_at.desc())
     )
     reusable = {}
@@ -332,7 +402,7 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
                 for t in _tables(db, project_id, view["b_version"])
                 if t.query_policy == "queryable"
             }
-            last = db.get(Scan, project_id)
+            last = db.get(Scan, (project_id, "c_head"))
             complete = (
                 last
                 and last.inputs == inputs
@@ -363,10 +433,11 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
                 report,
                 state.settings,
             )
-        last = db.get(Scan, project_id)
+        last = db.get(Scan, (project_id, "c_head"))
         if report.processed or not last or last.inputs != inputs:
             db.merge(
                 Scan(
+                    reconcile_side="c_head",
                     project_id=project_id,
                     inputs=inputs,
                     budget=payload.limit,
@@ -381,7 +452,7 @@ def latest(request: Request, project_id: str) -> ApiEnvelope[AlignmentReport]:
     actor = authorized(request, project_id)
     with database_session(request.app.state.engine) as db:
         project, _ = _warehouse(db, project_id, actor, False)
-        row = db.get(Scan, project_id)
+        row = db.get(Scan, (project_id, "c_head"))
         if row:
             try:
                 _check_inputs(db, project, row.inputs)

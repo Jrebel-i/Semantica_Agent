@@ -38,6 +38,7 @@ from ...semantics.promotions import (
     reviewed_operand,
     upstream_verified,
 )
+from ...warehouse.grain import resolve_grain_proof
 from ...warehouse.lineage_features import published_features
 from ...warehouse.models import ZoneBTableSnapshot
 from ...warehouse.publication import latest_success
@@ -248,8 +249,23 @@ class PromotionPlanner:
                     }
                     if len(bindings) != len(fields):
                         blockers.append("B1_BINDING_UNVERIFIED")
-                if not json.loads(row.grain_candidates_json) and table not in self.view.get(
-                    "grain_proofs", {}
+                raw = json.loads(row.grain_candidates_json)
+                proofs = self.view.get("grain_proofs")
+                frozen = proofs.get(table) if isinstance(proofs, dict) else None
+                if not raw and (
+                    not isinstance(frozen, dict)
+                    or frozen.get("source") != "verified_declaration"
+                    or not resolve_grain_proof(
+                        self.db,
+                        project_id=self.pid,
+                        batch_id=row.batch_id,
+                        table_fqn=table,
+                        scope_hash=self.view["scope_hash"],
+                        schema_core_hash=row.schema_core_hash,
+                        raw_grain_candidates=raw,
+                        frozen_proof=frozen,
+                        actor_user_id=self.uid,
+                    )
                 ):
                     blockers.append("SQL_GRAIN_UNVERIFIED")
             expected_bindings = self._reviewed_fields(original, model, dataset)

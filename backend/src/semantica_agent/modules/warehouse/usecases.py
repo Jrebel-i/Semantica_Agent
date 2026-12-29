@@ -743,6 +743,8 @@ def update_dtb_pull_config(
                 "SCOPE_CONFIRMATION_REQUIRED", "授权范围变更，需要确认后重新建立全量基线"
             )
         if old_scope_hash != new_scope_hash:
+            cfg.scope_epoch += 1
+            cfg.current_batch_id = None
             proj.b_table_count = 0
             cfg.baseline_pending = previous is not None
             # A worker using superseded scope must lose its right to commit immediately.

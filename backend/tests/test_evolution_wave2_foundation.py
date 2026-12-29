@@ -54,7 +54,7 @@ from semantica_agent.modules.projects.pg_scope import (
     authorize_job_budget_scope,
 )
 
-LATEST = "0070_mcp_knowledge_contributions"
+LATEST = "0071_zone_bc_reconcile_schema"
 HEAD = "0068_commit_groups_and_coldstart"
 CASES = "0067_evolution_cases_and_clues"
 GRAIN = "0066_grain_declaration_rls"
