@@ -1,11 +1,12 @@
 import { Button } from './ui/Button';
 import { Notice } from './ui/Notice';
-import {useState} from 'react';
+import {useEffect,useState} from 'react';
+import {apiRequest} from '../lib/apiClient';
 import {AccessibleModal} from './AccessibleModal';
 import {confirmDiscardEvidenceDrafts} from './MigrationEvidence';
-import {MigrationRun} from './MigrationRun';
-import {Pager,phase,RunProgress} from './MigrationProgress';
-import {useMigrationPage,type Access,type Schema} from './useMigration';
+import {MigrationRun,MigrationSummary} from './MigrationRun';
+import {Pager,phase} from './MigrationProgress';
+import {useMigration,type Access,type Schema} from './useMigration';
 
 const labels:Record<string,string>={
   topic:'专题段落',process:'背景与流程',concept:'本体概念',rule:'业务规则',scenario:'业务场景',
@@ -38,21 +39,30 @@ export function MigrationReview({access,proposal,revision}:{access:Access;propos
     {open && <ReviewPage key={JSON.stringify([access.projectId,proposal,revision])} access={access} proposal={proposal} revision={revision}/>}
   </section>;
 }
-function nextStep(run:Schema['SynthesisRunDetail']){
-  const reason=run.blocker ?? '';
-  if(reason.startsWith('业务分歧') || run.coverage.by_status.CONFLICTED)
-    return '先核对双方出处和适用范围，消解分歧后重新分析。';
-  if(reason.includes('人工稿')) return '先核对人工稿与候选文件的差异，保存修订后重新分析。';
-  if(run.uncertain_batches || run.unconfirmed_request_ids?.length) return '先核对未确认的请求回执，避免重复计费。';
-  if(/续扫|额度|预算/.test(reason) || (run.coverage.by_status.PENDING && run.available_actions?.includes('resume')))
-    return '核对剩余出处和可用额度后继续原任务。';
-  return '请在执行详情中核对阻断原因和可用操作。';
-}
 
 function ReviewPage({access,proposal,revision}:{access:Access;proposal:string;revision:number}){
   const [execution,setExecution]=useState('');
   const [page,setPage]=useState(1);
-  const {data,busy,error,refresh}=useMigrationPage<Evidence,Schema['SynthesisEvidencePage']>(access,'reviews/'+encodeURIComponent(proposal)+'?expected_revision='+revision+'&page='+page);
+  const [data,setData]=useState<Schema['SynthesisEvidencePage']>();
+  const [stale,setStale]=useState(false);
+  const {request,busy,error}=useMigration(access);
+  const url=`/api/v1/distillation/${encodeURIComponent(access.projectId)}/synthesis-reviews/${encodeURIComponent(proposal)}?expected_revision=${revision}&page=${page}`;
+  async function refresh(){
+    setData(undefined);
+    setStale(false);
+    const result=await request(async signal=>{
+      const response=await apiRequest<Schema['SynthesisEvidencePage']>(url,{signal,cache:'no-store'});
+      if(!signal.aborted && response.httpStatus===409 && response.code==='A_EVIDENCE_STALE') setStale(true);
+      return response;
+    });
+    if(result) setData(result);
+  }
+  useEffect(()=>{void refresh();},[url]);
+  if(stale) return <Notice tone="warning">
+    <p>基准快照已过期，请在业务文档的「迁移任务」中找到原执行，用最新版重新分析后再核对证据。</p>
+    <a className="mr-3 underline" href={`/p/${encodeURIComponent(access.projectId)}/knowledge/documents`}>前往业务文档</a>
+    <Button onClick={refresh}>重新核对证据</Button>
+  </Notice>;
   if(data && (data.version!==revision || data.runs?.some(r=>r.project_id!==access.projectId || r.proposal_id!==proposal || r.revision!==revision))) return <Notice tone="danger">提案或修订已变化，请重新核对。</Notice>;
   return <>
     <p>迁移完成后仍需审校、验证绑定并发布，才能按获准口径取数。</p>
@@ -62,8 +72,7 @@ function ReviewPage({access,proposal,revision}:{access:Access;proposal:string;re
     {data?.total===0 && !data.runs?.length && <p>未关联跨篇执行，可从「跨篇归并」选择术语。</p>}
     {data?.runs?.map(run=><section key={run.synthesis_run_id} className="space-y-2 text-sm">
       <h4>{run.target} · {phase(run)} · 补证预算与续扫进度</h4>
-      <RunProgress run={run}/>
-      {run.phase==='blocked' && <p>{nextStep(run)}</p>}
+      <MigrationSummary run={run}/>
       <Button className="max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" onClick={()=>setExecution(run.synthesis_run_id)}>查看{run.target}的执行详情</Button>
     </section>)}
     <AccessibleModal open={!!execution} title="跨篇执行详情" onClose={()=>{

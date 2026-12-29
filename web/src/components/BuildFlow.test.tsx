@@ -311,7 +311,7 @@ it('opens the latest B-C queue from warehouse build details and reviews and igno
   const rights = ['builds:manage', 'distill:manage', 'knowledge:assets'];
   const root = '/api/v1/distillation/dw/alignment';
   const target = { reconcile_side: 'c_head', target_ref: 'metric.refunds', diff_fingerprint: 'a'.repeat(64) };
-  const record = { ...target, scope_epoch: 3, ignore_id: 'ignore3', reason: '工作台人工忽略',
+  const record = { ...target, scope_epoch: 3, ignore_id: 'ignore3', reason: '上游已确认退款列将在下一批恢复',
     ignored_at: '2026-12-01T00:00:00Z', ignored_by: 'u1' };
   let ignored = false;
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -342,9 +342,11 @@ it('opens the latest B-C queue from warehouse build details and reviews and igno
   expect(await screen.findByText('修复退款指标')).toBeVisible();
   await user.click(screen.getByRole('button', { name: '返回对齐结果' }));
   await user.click(await screen.findByRole('button', { name: '忽略该指纹' }));
+  await user.type(screen.getByLabelText('忽略理由'), record.reason);
+  await user.click(screen.getByRole('button', { name: '确认忽略' }));
   expect(await screen.findByRole('button', { name: '取消忽略' })).toBeEnabled();
   const write = fetch.mock.calls.find(([url, init]) => url === root + '/ignores' && init?.method === 'POST');
-  expect(JSON.parse(String(write?.[1]?.body))).toEqual({ ...target, expected_scope_epoch: 3, reason: '工作台人工忽略' });
+  expect(JSON.parse(String(write?.[1]?.body))).toEqual({ ...target, expected_scope_epoch: 3, reason: record.reason });
 });
 
 it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async () => {

@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { apiRequest, reportUnauthorized, RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
 import {
-  ignoreAlignmentTarget, listAlignmentIgnores, unignoreAlignmentTarget,
-  type AlignmentIgnore, type AlignmentIgnoreRequest, type AlignmentSide, type AlignmentState,
+  listAlignmentIgnores, type AlignmentIgnore, type AlignmentSide, type AlignmentState,
   type DeclarativeAlignmentItem, type DeclarativeAlignmentReport,
 } from '../lib/distillationApi';
+import { AlignmentDiffDetail, AlignmentIgnoreControl, affectedAssets, alignmentError, alignmentStates as states, historical, severityTone, useIgnoreWorkspace } from './AlignmentDiffDetail';
+export { AlignmentDiffDetail } from './AlignmentDiffDetail';
 import { useReview } from './ReviewBatch';
 import { Button } from './ui/Button';
 import { EmptyState } from './ui/EmptyState';
@@ -21,39 +22,14 @@ type Props = {
   search?: string;
   canReadBuilds?: boolean;
   onUnauthorized: ApiRequestOptions['onUnauthorized'];
-  render: (id?: string) => ReactNode;
+  render?: (id?: string) => ReactNode;
+  focusFingerprint?: string;
+  focusSide?: AlignmentSide;
+  embedded?: boolean;
+  onChanged?: () => void;
+  onOpenProposal?: (id:string) => void;
 };
 const sides = {c_head:'C_head（审定主线）', c_live:'C_live（在线发布）'};
-const states = {all:'全部', open:'待处理', in_review:'审校中', pending_publish:'待发布', ignored:'已忽略', resolved:'已自动关闭'};
-const severityTone = {hard:'danger', soft:'amber', diagnostic:'neutral'} as const;
-
-function ignoreRequest(row: DeclarativeAlignmentItem, side: AlignmentSide): AlignmentIgnoreRequest | undefined {
-  const {target_ref, diff_fingerprint} = row;
-  if (target_ref && diff_fingerprint) return {
-    reconcile_side: side, expected_scope_epoch: row.scope_epoch ?? 1, target_ref, diff_fingerprint, reason: '工作台人工忽略',
-  };
-}
-
-function affectedAssets(group: DeclarativeAlignmentItem[]) {
-  const seen = new Set<string>();
-  for (const row of group) {
-    const raw = (row.observed as { affected_refs?: unknown } | undefined)?.affected_refs;
-    if (Array.isArray(raw) && raw.some(item => typeof item === 'string' && item.trim())) {
-      for (const item of raw) if (typeof item === 'string' && item.trim()) seen.add(item.trim());
-      continue;
-    }
-    const impactLine = row.evidence?.find(line => line.startsWith('C 影响 '));
-    if (impactLine) {
-      for (const ref of impactLine.slice('C 影响 '.length).split('、')) {
-        if (ref.trim()) seen.add(ref.trim());
-      }
-      continue;
-    }
-    const fallback = row.target_ref ?? row.target;
-    if (fallback) seen.add(fallback);
-  }
-  return Array.from(seen);
-}
 
 function groupByCause(rows: DeclarativeAlignmentItem[]) {
   const groups = new Map<string, DeclarativeAlignmentItem[]>();
@@ -67,16 +43,21 @@ function groupByCause(rows: DeclarativeAlignmentItem[]) {
 }
 
 export function AlignmentReview(props: Props) {
-  return <AlignmentWorkspace key={JSON.stringify([props.projectId, props.search])} {...props}/>;
+  return <AlignmentWorkspace key={JSON.stringify([props.projectId, props.search, props.focusFingerprint, props.focusSide, props.readOnly])} {...props}/>;
 }
 
-function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, search }: Props) {
+function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, search, focusFingerprint, focusSide, embedded, onChanged, onOpenProposal }: Props) {
   const params = new URLSearchParams(search);
-  const [selectedId, setSelectedId] = useState(params.get('alignment_id'));
-  const { deny } = useReview();
+  const [selectedId, setSelectedId] = useState(focusFingerprint || params.get('alignment_id'));
+  const [origin,setOrigin]=useState<{id:string;targetRef:string}>();
+  const edits=useIgnoreWorkspace();
+  const activeFilter=useRef<HTMLButtonElement>(null);
+  const detailTrigger=useRef<HTMLButtonElement>(null);
+  const restoreList=useRef(false);
+  const workspace = useReview();
   const [report, setReport] = useState<DeclarativeAlignmentReport | null>(null);
   const [ignores, setIgnores] = useState<AlignmentIgnore[]>([]);
-  const [side, setSide] = useState<AlignmentSide>(selectedId && params.get('reconcile_side') === 'c_live' ? 'c_live' : 'c_head');
+  const [side, setSide] = useState<AlignmentSide>(focusSide ?? (selectedId && params.get('reconcile_side') === 'c_live' ? 'c_live' : 'c_head'));
   const [filter, setFilter] = useState<AlignmentState | 'all'>('all');
   const [grouped, setGrouped] = useState(false);
   const [limit, setLimit] = useState('60');
@@ -94,9 +75,18 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
   const valid = Number.isInteger(Number(limit)) && Number(limit) > 0 && Number(limit) <= 100;
   const url = '/api/v1/distillation/' + encodeURIComponent(projectId) + '/alignment';
 
+  function clearDenied(result: ApiResult<unknown>) {
+    guard.current.abort();
+    edits.clear();
+    setReport(null);
+    setIgnores([]);
+    setError(alignmentError('无权访问对齐结果。',result));
+    setBusy(false);
+  }
   function denied(result: ApiResult<unknown>) {
     if (!reportUnauthorized(result, onUnauthorized) && result.httpStatus !== 403) return false;
-    deny();
+    workspace?.deny();
+    clearDenied(result);
     return true;
   }
 
@@ -113,10 +103,11 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
     if (signal.aborted || denied(res)) return;
     if (!res.ok || !res.data) {
       setBusy(false);
-      setError(res.code === 'ALIGNMENT_STALE' ? '对齐基准已变化，请刷新对齐结果。' : '未能读取最新对齐结果，请刷新重试。');
+      setError(alignmentError(res.code === 'ALIGNMENT_STALE' ? '对齐基准已变化，请刷新对齐结果。' : '未能读取最新对齐结果，请刷新重试。',res));
       return;
     }
     if (scan) {
+      onChanged?.();
       setRound(r => r + 1);
       if (resolved) return load(false, selected, true);
     }
@@ -127,37 +118,43 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
       if (signal.aborted || denied(list)) return;
       const entries = list.data?.items;
       if (list.ok && Array.isArray(entries)) setIgnores(entries);
-      else setError('未能核对忽略记录，请刷新重试。');
+      else setError(alignmentError('未能核对忽略记录，请刷新重试。',list));
     }
     setBusy(false);
   }
 
-  async function changeIgnore(target: AlignmentIgnoreRequest, ignoreId?: string) {
-    if (readOnly || busy || error) return;
-    const {signal} = guard.current.next();
-    setBusy(true);
-    const result = ignoreId ? await unignoreAlignmentTarget(projectId, ignoreId, signal)
-      : await ignoreAlignmentTarget(projectId, target, signal);
-    if (signal.aborted || denied(result)) return;
-    if (!result.ok) {
-      setBusy(false);
-      setError(result.httpStatus === 409 && result.code === 'ALIGNMENT_SCOPE_EPOCH_MISMATCH'
-        ? '对齐范围已变化，请刷新对齐结果后重试。' : '未能更新忽略记录，请刷新核对当前指纹。');
-      return;
-    }
-    if (ignoreId && filter === 'ignored') setFilter('open');
+
+  async function reloadAfterIgnore(undo:boolean, origin:AlignmentSide){
+    if(undo && side===origin && filter==='ignored') setFilter('open');
+    onChanged?.();
     await load();
   }
-
+  const reload=useRef(reloadAfterIgnore);
+  useLayoutEffect(()=>{reload.current=reloadAfterIgnore;});
   useEffect(() => {
     const requests = guard.current;
-    void load();
+    if (!selectedId) void load();
     return () => requests.abort();
-  }, []);
+  }, [selectedId]);
+  useEffect(()=>{
+    if (restoreList.current && !selectedId && !busy && (report || error)) {
+      restoreList.current=false;
+      const trigger=detailTrigger.current;
+      (trigger && !trigger.closest('details:not([open])') ? trigger : activeFilter.current)?.focus();
+    }
+  },[selectedId,busy,report,error]);
   const sideRows = (report?.items ?? []).filter(row => (row.reconcile_side ?? report?.reconcile_side ?? 'c_head') === side);
-  const rows = sideRows.filter(row => selectedId
-    ? row.alignment_id === selectedId
-    : filter === 'all' || row.state === filter);
+  const rows = sideRows.filter(row => filter === 'all' || row.state === filter);
+  if (selectedId) return <>
+    <Button disabled={!!edits.saving} onClick={()=>{
+      restoreList.current=true;
+      setBusy(true);
+      setSelectedId(null);
+    }}>返回对齐列表</Button>
+    <AlignmentDiffDetail projectId={projectId} side={side} fingerprint={selectedId} readOnly={readOnly}
+      targetRef={origin?.targetRef} resolved={filter==='resolved'} ignoreWorkspace={edits} onDenied={clearDenied}
+      onUnauthorized={onUnauthorized} onOpenProposal={onOpenProposal} onChanged={onChanged}/>
+  </>;
   return <>
     <Panel hidden={!!id} title="B-C 持续对齐工作台" className="mb-3 space-y-3 text-[14px] [overflow-wrap:anywhere]"
       badge={report?.b_version && <StatusBadge className="whitespace-normal" tone="info">B_latest · {report.b_version}</StatusBadge>}>
@@ -167,7 +164,6 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
         {(['c_head','c_live'] as const).map(value => <Button key={value} aria-pressed={side === value} disabled={busy}
           variant={side === value ? 'primary' : 'secondary'} onClick={() => {
             if (side === value) return;
-            setSelectedId(null);
             setSide(value);
             setReport(null);
             void load(false, value);
@@ -188,14 +184,9 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
       {report && <p role="status">本批处理 {report.processed} · 剩余 {report.remaining} · 失败 {report.failed}
         {report.generation != null && ` · 第 ${report.generation} 轮`}
         {report.coverage_complete != null && (report.coverage_complete ? ' · 扫描完整' : ' · 扫描未完成，暂不自动关闭未发现的问题')}</p>}
-      {selectedId && !busy && !error && <div className="flex flex-wrap items-center gap-2">
-        <p role="status">{rows.length ? '正在查看工作台选中的差异' : '当前队列中没有这条差异，可能已关闭或对齐基准已变化。'}</p>
-        <Button size="sm" onClick={() => setSelectedId(null)}>查看该侧全部差异</Button>
-      </div>}
       <div role="group" aria-label="状态筛选" className="flex flex-wrap gap-1">
-        {(Object.keys(states) as (keyof typeof states)[]).map(value => <Button key={value} size="sm" aria-pressed={!selectedId && filter === value}
-          disabled={busy} variant={!selectedId && filter === value ? 'secondary' : 'ghost'} onClick={() => {
-            setSelectedId(null);
+        {(Object.keys(states) as (keyof typeof states)[]).map(value => <Button key={value} size="sm" aria-pressed={filter === value}
+          ref={filter===value?activeFilter:undefined} disabled={busy} variant={filter === value ? 'secondary' : 'ghost'} onClick={() => {
             setFilter(value);
             if ((value === 'resolved') !== (filter === 'resolved')) {
               setReport(null);
@@ -207,7 +198,7 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
         <Button size="sm" aria-pressed={!grouped} variant={grouped ? 'ghost' : 'secondary'} onClick={() => setGrouped(false)}>按明细列表</Button>
         <Button size="sm" aria-pressed={grouped} variant={grouped ? 'secondary' : 'ghost'} onClick={() => setGrouped(true)}>按根因汇总</Button>
       </div>
-      {!selectedId && !busy && !error && !rows.length && <EmptyState title={side === 'c_live' && !sideRows.length && !report?.coverage_complete
+      {!busy && !error && !rows.length && <EmptyState title={side === 'c_live' && !sideRows.length && !report?.coverage_complete
         ? '暂无完整的线上对账结果，无法确认线上影响' : '当前筛选下暂无对齐目标'}/>}
       {!!rows.length && (grouped ? groupByCause(rows).map(([key, group]) => {
         const first = group[0];
@@ -222,19 +213,15 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
       }) : renderTable(rows))}
     </Panel>
     {id && <Button ref={back} onClick={() => { setId(''); void load(); }}>返回对齐结果</Button>}
-    <div key={id || round}>{render(id || undefined)}</div>
+    {!embedded && <div key={id || round}>{render?.(id || undefined)}</div>}
   </>;
 
   function renderTable(items: DeclarativeAlignmentItem[]) {
     return <TableContainer aria-label="对齐目标与证据" stickyHeader className="max-h-[55vh]">
         <table className="min-w-[660px] table-fixed">
           <thead><tr><th scope="col">目标与原因</th><th scope="col" className="w-2/5">关联证据</th><th scope="col">状态与操作</th></tr></thead>
-          <tbody>{items.map((row, i) => {
-            const target = ignoreRequest(row, side);
-            const ignoreId = row.state === 'ignored' && ignores.find(item => item.reconcile_side === side &&
-              (row.scope_epoch == null || item.scope_epoch === row.scope_epoch) && item.target_ref === row.target_ref &&
-              item.diff_fingerprint === row.diff_fingerprint)?.ignore_id;
-            return <tr key={`${row.target_ref ?? row.target}-${row.diff_kind}-${i}`} className="align-top">
+          <tbody>{items.map(row => {
+            return <tr key={JSON.stringify([side,row.target_ref ?? row.target,row.diff_fingerprint,row.scope_epoch,row.diff_kind])} className="align-top">
               <th scope="row" className="space-y-2 font-normal">
                 <p className="font-mono font-semibold">{row.target_ref ?? row.target}</p>
                 <div className="flex flex-wrap gap-1">
@@ -252,11 +239,29 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render, searc
               </td>
               <td><div className="flex flex-wrap gap-2">
                 {row.state && <StatusBadge tone={row.state === 'resolved' ? 'green' : 'info'}>{states[row.state]}</StatusBadge>}
-                {[row.previous_proposal_id, row.proposal_id].map((ref, n) => ref && <Button key={n} size="sm" className="max-w-full whitespace-normal" disabled={busy}
-                  onClick={e => { trigger.current = e.currentTarget; setId(ref); }}>{n ? '核对提案 ' : '上次提案 '}{ref}</Button>)}
-                {!readOnly && target && row.state && row.state !== 'resolved' && (row.state === 'ignored'
-                  ? <Button size="sm" disabled={busy || !!error || !ignoreId} onClick={() => ignoreId && void changeIgnore(target, ignoreId)}>取消忽略</Button>
-                  : <Button size="sm" disabled={busy || !!error} onClick={() => void changeIgnore(target)}>忽略该指纹</Button>)}
+                {[row.previous_proposal_id, row.proposal_id].map((ref, n) => {
+                  if (!ref) return null;
+                  const label=(n ? '核对提案 ' : '上次提案 ')+ref;
+                  if (!onOpenProposal && (embedded || !render)) return <a key={n} className="text-[var(--accent)] underline"
+                    href={`/p/${encodeURIComponent(projectId)}/distillation/all?proposal=${encodeURIComponent(ref)}`}>{label}</a>;
+                  return <Button key={n} size="sm" className="max-w-full whitespace-normal" disabled={busy}
+                    onClick={e => {
+                      if(onOpenProposal) return onOpenProposal(ref);
+                      trigger.current = e.currentTarget;
+                      setId(ref);
+                    }}>{label}</Button>;
+                })}
+                {(row.alignment_id || row.diff_fingerprint) && <Button size="sm" disabled={busy || !!edits.saving}
+                  ref={origin?.id===(row.alignment_id || row.diff_fingerprint) && origin?.targetRef===row.target_ref?detailTrigger:undefined}
+                  onClick={()=>{
+                    const id=row.alignment_id || row.diff_fingerprint;
+                    setOrigin({id,targetRef:row.target_ref});
+                    setSelectedId(id);
+                  }}>查看三方对比详情</Button>}
+                {report && historical(row,report) && <p>历史扫描记录（非最新快照）</p>}
+                {!readOnly && <AlignmentIgnoreControl projectId={projectId} row={row} side={side} ignores={ignores}
+                  workspace={edits} fallback={activeFilter} disabled={busy || !!error || !report || historical(row,report)} denied={denied}
+                  reload={()=>reload.current(row.state==='ignored',side)}/> }
               </div></td>
             </tr>;
           })}</tbody>

@@ -1,8 +1,10 @@
+import {apiRequest} from '../lib/apiClient';
 import { PageHeader } from './ui/PageHeader';
 import { Panel } from './ui/Panel';
 import { Button } from './ui/Button';
 import { Notice } from './ui/Notice';
-import {useEffect,useState} from 'react';
+import {useEffect,useId,useRef,useState} from 'react';
+import {StatusBadge} from './ui/StatusBadge';
 import {phase,RunProgress} from './MigrationProgress';
 import {clearEvidenceDrafts,MigrationEvidence,useHasDirtyEvidenceDrafts} from './MigrationEvidence';
 import {useUnsavedChanges} from './UnsavedChanges';
@@ -17,19 +19,63 @@ export function MigrationReviewLink({run}:{run:Run}){
     在演进工作台查看{run.target} · {phase(run)}</a>;
 }
 
+const blockers = {
+  conflict:['待裁决','请核对双方出处、适用范围和有效期，确认应采用的口径。','amber'],
+  evidence:['待补证','缺少可核验的原文或适用条件，请补充出处和业务依据。','amber'],
+  dependency:['依赖受阻','请先核对依赖的定义、映射或上游提案。','amber'],
+  technical:['技术故障','执行未完成，请核对失败批次、模型配置和请求回执。','danger'],
+  budget:['预算不足','请核对剩余出处和可用额度，必要时联系平台管理员。','danger'],
+  authorization:['授权受限','请联系管理员核对项目权限与来源访问范围。','danger'],
+  stale:['基准已过期','当前发布或文档快照已变化，需要依据最新版重新核对。','amber'],
+} as const;
+
+export function MigrationSummary({run,recover}:{run:Run;recover?:()=>void}){
+  const info=run.blocker_kind && blockers[run.blocker_kind];
+  const outcome=run.outcome && phase({...run,review_kind:null,phase:run.outcome});
+  return <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
+    {(info || run.blocker || run.blocker_code || run.blocker_details) && <section className="space-y-2 border-l-2 border-[var(--warning)] pl-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {info && <StatusBadge tone={info[2]}>{info[0]}</StatusBadge>}
+        {run.blocker && <strong>{run.blocker}</strong>}
+      </div>
+      {info && <p>{info[1]}</p>}
+      {run.blocker_details && <dl>{Object.entries(run.blocker_details).map(([key,value])=>
+        <div key={key} className="flex flex-wrap gap-x-2"><dt className="text-[var(--sub)]">{key}</dt>
+          <dd className="min-w-0 whitespace-pre-wrap">{(Array.isArray(value)?value:[value]).map((item,i)=>
+            <div key={i}>{item==null?'未知':typeof item==='object'?JSON.stringify(item):String(item)}</div>)}</dd>
+        </div>)}</dl>}
+      {run.blocker_code && <code className="text-xs text-[var(--sub)]">{run.blocker_code}</code>}
+    </section>}
+    {run.baseline_stale && <Notice tone="warning" title="基准快照已更新，原执行证据已过期，无法直接留存或补证"
+      action={recover && run.available_actions.includes('reanalyze') && <Button variant="primary" onClick={recover}>{actions.reanalyze}</Button>}/>}
+    {outcome && <p>执行结果 · <strong>{outcome}</strong></p>}
+    {Boolean(run.uncertain_batches || run.unconfirmed_request_ids?.length) && <p>先核对未确认的请求回执，避免重复计费。</p>}
+    <RunProgress run={{...run,blocker:null}}/>
+  </div>;
+}
+
 export function MigrationRun(props:Props){
   return <RunDetail key={JSON.stringify([props.access.projectId,props.id])} {...props}/>;
 }
 
 function RunDetail({access,id,onChange,onResolved,workbench}:Props){
-  const [run,setRun]=useState<Run>();
+  const [run,setRun]=useState<Run & {uncertain_requests?:string[]}>();
+  const requestIds=Array.from(new Set([...(run?.uncertain_requests ?? []),...(run?.unconfirmed_request_ids ?? [])]));
+  const needsAck=!!(requestIds.length || run?.uncertain_batches);
   const [confirm,setConfirm]=useState('');
   const [ack,setAck]=useState(false);
   const [reason,setReason]=useState('');
-  const [decision,setDecision]=useState<'supplement'|'keep'>('supplement');
+  const [choice,setChoice]=useState<'supplement'|'keep'>('supplement');
+  const decisions=(['supplement','keep'] as const).filter(value=>!run?.baseline_stale && run?.available_actions.includes(value));
+  const decision=decisions.includes(choice)?choice:decisions[0];
+  const [validation,setValidation]=useState('');
+  const reasonField=useRef<HTMLTextAreaElement>(null);
+  const errorId=useId();
   const [attempt,setAttempt]=useState<{key:string;version:number}>();
   useUnsavedChanges(!!reason.trim());
-  const {busy,error,setError,send}=useMigration(access);
+  const {busy,error,setError,send,request,conflict}=useMigration(access);
+  const fieldError=workbench && decision ? validation || (attempt ? error : '') : '';
+  useEffect(()=>{if(fieldError) reasonField.current?.focus();},[fieldError]);
   const hasDirtyDrafts=useHasDirtyEvidenceDrafts(access.projectId,id);
   useUnsavedChanges(hasDirtyDrafts);
   useEffect(()=>()=>clearEvidenceDrafts(access.projectId,id),[access.projectId,id]);
@@ -37,13 +83,20 @@ function RunDetail({access,id,onChange,onResolved,workbench}:Props){
   async function refresh(){
     setConfirm('');
     setAck(false);
-    const data=await send<Run>(path);
+    const data=await request(async signal=>{
+      const result=await apiRequest<Run>(`/api/v1/distillation/${encodeURIComponent(access.projectId)}/synthesis-${path}`,{signal,cache:'no-store'});
+      if(!signal.aborted && [401,403,404,409].includes(result.httpStatus)) setRun(undefined);
+      return result;
+    });
     if(data && (data.project_id!==access.projectId || data.synthesis_run_id!==id)){
       setRun(undefined);
       setError('执行归属不一致，请重新核对。');
       return;
     }
-    setRun(data);
+    if(data){
+      setValidation('');
+      setRun(data);
+    }
   }
   useEffect(()=>{void refresh();},[id]);
   useEffect(()=>{
@@ -53,12 +106,15 @@ function RunDetail({access,id,onChange,onResolved,workbench}:Props){
   },[run,busy,error,confirm]);
   async function act(action:string){
     if(!run || busy || !run.available_actions.includes(action)) return;
-    if(['reanalyze','cancel','resume'].includes(action) && hasDirtyDrafts &&
-      !window.confirm(`当前有未保存的排除理由草稿，${actions[action]}将放弃未保存内容，继续吗？`)) return;
+    const retry=action==='resume' || action==='reanalyze';
+    if(retry && needsAck && !ack) return;
+    if(['reanalyze','cancel','resume'].includes(action) && (hasDirtyDrafts || !!reason.trim()) &&
+      !window.confirm(`当前有未保存的草稿或理由，${actions[action]}将放弃未保存内容，继续吗？`)) return;
     const result=await send<Schema['SynthesisControlResult']>(path+'/'+action,{
-      expected_version:run.version,idempotency_key:crypto.randomUUID(),retry_uncertain:action==='resume' && ack,
+      expected_version:run.version,idempotency_key:crypto.randomUUID(),retry_uncertain:retry && ack,
     });
     setConfirm('');
+    setAck(false);
     if(!result) return;
     if(['reanalyze','cancel','resume'].includes(action)) clearEvidenceDrafts(access.projectId,id);
     if(action==='reanalyze' && result.previous_id===id) onChange(result.synthesis_run_id);
@@ -68,7 +124,12 @@ function RunDetail({access,id,onChange,onResolved,workbench}:Props){
     }
   }
   async function review(){
-    if(!run?.review_kind || busy || !reason.trim() || hasDirtyDrafts) return;
+    if(!run || !decision || busy || hasDirtyDrafts || conflict || (error && !attempt)) return;
+    if(!reason.trim()){
+      setValidation(decision==='keep'?'请填写沿用现状的理由。':'请填写补充依据。');
+      reasonField.current?.focus();
+      return;
+    }
     const attemptKey=attempt?.version===run.version?attempt.key:crypto.randomUUID();
     setAttempt({version:run.version,key:attemptKey});
     const result=await send<Schema['SynthesisControlResult']>(path+'/review',{
@@ -84,43 +145,50 @@ function RunDetail({access,id,onChange,onResolved,workbench}:Props){
     await refresh();
     onResolved?.();
   }
+  function editReview(){
+    if(attempt && !conflict) setError('');
+    setValidation('');
+    setAttempt(undefined);
+  }
   const c=run?.coverage;
   return <>
     <PageHeader as="h2" compact title={run?run.target+' · '+phase(run):'概念进度'}
       actions={<Button size="sm" disabled={busy} onClick={()=>void refresh()}>刷新执行</Button>}/>
     {busy && !run && <Notice>正在读取执行…</Notice>}
-    {error && <Notice tone="danger">{error}</Notice>}
+    {error && !fieldError && <Notice tone="danger">{error}</Notice>}
     {run && c && <>
-      <RunProgress run={run}/>
-      {!workbench && run.review_kind && <MigrationReviewLink run={run}/>}
-      {workbench && run.review_kind && <Panel title={phase(run)} className="space-y-3">
+      <MigrationSummary run={run} recover={!busy && !error && !confirm?()=>needsAck?setConfirm('reanalyze'):void act('reanalyze'):undefined}/>
+      {!workbench && decision && <MigrationReviewLink run={run}/>}
+      {workbench && decision && <Panel title="业务处理" className="space-y-3">
         <p>当前线上口径保持不变。{c.denominator
           ?'请对照下方原文、适用范围与已发布定义。'
           :'冻结版本没有可核验的出处。补充说明会留档，仍需可核验的原文才能生成提案。'}</p>
         <fieldset className="space-y-2" disabled={busy || !!confirm}>
           <legend className="font-medium">处理方式</legend>
           <div className="flex flex-wrap gap-x-5 gap-y-2">
-            {(['supplement','keep'] as const).map(value=><label key={value} className="flex min-h-9 items-center gap-2">
+            {decisions.map(value=><label key={value} className="flex min-h-9 items-center gap-2">
               <input type="radio" name={'review-'+id} checked={decision===value}
-                onChange={()=>{setDecision(value);setAttempt(undefined);}}/>
+                onChange={()=>{setChoice(value);editReview();}}/>
               {value==='keep'?'沿用现状':'补充依据并重新核对'}
             </label>)}
           </div>
           <label className="block">{decision==='keep'?'沿用现状的理由':'补充依据'}
-            <textarea className="wb-field mt-1 min-h-24 py-2" maxLength={1024} value={reason}
-              onChange={e=>{setReason(e.target.value);setAttempt(undefined);}}
+            <textarea ref={reasonField} required aria-invalid={!!fieldError} aria-describedby={fieldError?errorId:undefined}
+              className="wb-field mt-1 min-h-24 py-2" maxLength={1024} value={reason}
+              onChange={e=>{setReason(e.target.value);editReview();}}
               placeholder={decision==='keep'?'为什么保留现有定义？':'说明适用范围、生效时间、计算公式或原文位置。请勿填写敏感信息。'}/>
           </label>
           <p className="text-sm text-[var(--sub)]">{decision==='keep'
             ?'记录理由并结束本次核对，不更改已发布知识。'
             :'将使用平台额度重新比对原文。即使通过核验，变更也须人工审批。'}</p>
           {hasDirtyDrafts && <Notice tone="warning">请先处理下方未保存的排除理由。</Notice>}
-          <Button disabled={!reason.trim() || !!error || hasDirtyDrafts} variant="primary" onClick={()=>void review()}>
+          {fieldError && <Notice id={errorId} tone="danger">{fieldError}</Notice>}
+          <Button disabled={conflict || (!!error && !attempt) || hasDirtyDrafts} variant="primary" onClick={()=>void review()}>
             {decision==='keep'?'确认沿用现状':'提交补证并重新分析'}
           </Button>
         </fieldset>
       </Panel>}
-      {!run.review_kind && reason.trim() && <Notice tone="warning">
+      {!decision && reason.trim() && <Notice tone="warning">
         执行状态已变化，以下说明尚未提交。请复制保留或清除草稿。
         <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reason}</p>
         <Button onClick={()=>setReason('')}>清除草稿</Button>
@@ -132,17 +200,17 @@ function RunDetail({access,id,onChange,onResolved,workbench}:Props){
           <p>{entry.blocker}</p><p className="whitespace-pre-wrap">{entry.reason}</p>
         </article>)}
       </Panel>}
-      <fieldset aria-label="执行操作" className="flex flex-wrap gap-2" disabled={busy || !!error || !!confirm || !!reason.trim()}>
+      {!run.baseline_stale && <fieldset aria-label="执行操作" className="flex flex-wrap gap-2" disabled={busy || !!error || !!confirm || !!reason.trim()}>
         {run.available_actions.filter(a=>Object.hasOwn(actions,a)).map(a=><Button key={a} variant={a==='cancel'?'danger':'secondary'}
-          onClick={()=>a==='cancel'||a==='reanalyze'||(a==='resume' && (run.uncertain_batches || run.unconfirmed_request_ids?.length))?setConfirm(a):void act(a)}>{actions[a]}</Button>)}
-      </fieldset>
+          onClick={()=>a==='cancel'||a==='reanalyze'||(a==='resume' && needsAck)?setConfirm(a):void act(a)}>{actions[a]}</Button>)}
+      </fieldset>}
       {confirm && <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
-        {confirm==='resume'?<>
+        {confirm!=='cancel' && needsAck?<>
           <p>请逐笔核对网关请求，重试可能重复计费。</p>
-          {run.unconfirmed_request_ids?.map(k=><p key={k}>{k}</p>)}
+          {requestIds.map(k=><p key={k}>{k}</p>)}
           <label className="block"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/> 已核对以上请求，允许重试</label>
         </>:<p>{confirm==='cancel'?'将停止本次执行，保留已用额度与检查点。':'将按最新发布创建新执行。可核验且输入与配置一致的成功批次会复用，其他批次会重新计费。'}</p>}
-        <Button variant={confirm==='cancel'?'danger':'primary'} disabled={busy || (confirm==='resume' && !ack)} onClick={()=>void act(confirm)}>确认{actions[confirm]}</Button>
+        <Button variant={confirm==='cancel'?'danger':'primary'} disabled={busy || (confirm!=='cancel' && needsAck && !ack)} onClick={()=>void act(confirm)}>确认{actions[confirm]}</Button>
         <Button disabled={busy} onClick={()=>{setAck(false);setConfirm('');}}>返回</Button>
       </div>}
       {(!run.review_kind && run.phase!=='kept') && <Panel title="审校提案">
@@ -150,7 +218,7 @@ function RunDetail({access,id,onChange,onResolved,workbench}:Props){
           href={'/p/'+encodeURIComponent(access.projectId)+'/distillation/all?proposal='+encodeURIComponent(run.proposal_id)}>
           核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
       </Panel>}
-      {!error && <MigrationEvidence access={access} run={run} path={path} refresh={refresh} disabled={busy} key={run.synthesis_run_id}/>}
+      {!error && !run.baseline_stale && <MigrationEvidence access={access} run={run} path={path} refresh={refresh} disabled={busy} key={run.synthesis_run_id}/>}
     </>}
   </>;
 }

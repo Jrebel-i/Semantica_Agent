@@ -8,11 +8,13 @@ import type { Run } from './useMigration';
 const phases: Record<string, string> = {
   queued: '排队或分析中', pausing: '正在暂停', paused: '已暂停', cancelled: '已取消', merged: '已归并',
   discovered: '已发现', blocked: '待核对', failed: '失败', evidence: '待补证', conflict: '待裁决',
+  dependency: '依赖受阻', technical: '技术故障', budget: '预算不足', authorization: '授权受限', stale: '基准已过期',
   kept: '沿用现状', superseded: '已重新分析', reused: '复用已有知识', pending_review: '待人工审校',
   approved: '已批准待提交', committed: '已提交待发布', published: '已生效', rejected: '未采纳', commit_failed: '提交失败',
 };
 export function phase(run: Run) {
-  return phases[run.review_kind ?? run.outcome ?? run.phase] ?? phases[run.phase] ?? run.phase;
+  const state = run.review_kind ?? run.outcome ?? run.blocker_kind ?? run.phase;
+  return phases[state] ?? phases[run.phase] ?? run.phase;
 }
 
 export function outcomeSummary(outcomes: Record<string, number>) {
@@ -43,8 +45,8 @@ export function RunProgress({ run }: { run: Run }) {
       失败出处 {failed} · 不确定批次 {run.uncertain_batches ?? '未知'}
     </p>
     {!['kept', 'superseded'].includes(run.phase) && (run.blocker || c.blocked) && <Notice tone="warning">
-      {run.blocker && <p>{run.review_kind || run.blocker.startsWith('业务分歧') ? '' : '技术阻断 · '}{run.blocker}</p>}
-      {run.blocker && /模型|预算|窗口/.test(run.blocker) && <p>请联系平台管理员核对推理模型、核对模型和各自预算。</p>}
+      {run.blocker && <p>{run.blocker_kind === 'technical' && '技术阻断 · '}{run.blocker}</p>}
+      {run.blocker && (run.blocker_kind === 'technical' || run.blocker_kind === 'budget') && <p>请联系平台管理员核对推理模型、核对模型和各自预算。</p>}
       {c.blocked && <p>整份修订暂不能批准，请逐条核对依据。</p>}
     </Notice>}
     {run.available_actions?.includes('resume') && <p>长文可从检查点继续，未读和失败出处仍需核实。重试不确定批次前请核对请求，避免重复计费。</p>}
