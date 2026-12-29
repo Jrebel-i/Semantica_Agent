@@ -132,6 +132,41 @@ def test_rollback_pins_readers_rechecks_stores_and_keeps_newer_work(kb, monkeypa
     assert client.get(path.replace("proj_kb", "wrong")).status_code in (403, 404)
 
 
+def test_first_release_acknowledges_pinned_delivery_after_equivalent_redelivery(warehouse):
+    import json
+
+    from native_adp_helpers import commit_adp, native_files, prepare
+    from warehouse_build_helpers import _next
+
+    from semantica_agent.modules.builds.events import drain, pending
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
+
+    client, _, factory, _ = warehouse
+    url = URL.replace("proj_kb", "proj_dw")
+    prepare(warehouse)
+    commit_adp(client, native_files())
+    job = submit(client, "full", url)
+    with factory() as db:
+        pinned = db.get(DtbPullConfig, "proj_dw").current_batch_id
+        source = db.get(DtbPullBatch, pinned).build_job_id
+        assert db.get(BackgroundJob, source).state == "pending_dispatch"
+    latest = _next(warehouse)["b_version"]
+    assert latest != pinned
+    execute(client, job)
+    with factory() as db:
+        assert db.get(DtbPullConfig, "proj_dw").current_batch_id == latest
+        event = db.get(BackgroundJob, source)
+        assert event.state == "succeeded"
+        assert json.loads(event.result_json) == {"merged_into": job}
+        assert [e.job_id for e in pending(db, "proj_dw")] == [
+            db.get(DtbPullBatch, latest).build_job_id
+        ]
+    drain(client.app.state.engine, client.app.state.settings)
+    with factory() as db:
+        assert not pending(db, "proj_dw")
+
+
 def test_rollback_pauses_pending_and_preserves_pinned_releases(warehouse):
     from native_adp_helpers import commit_adp, native_files, prepare
     from warehouse_build_helpers import _next

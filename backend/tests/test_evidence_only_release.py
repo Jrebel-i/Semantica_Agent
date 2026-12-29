@@ -408,7 +408,46 @@ def test_parent_changes_between_validation_and_recheck(warehouse, sources, monke
     assert data(client.get(endpoint))["current_revision"] == 1
 
 
-def test_race_crash_and_replay(warehouse, sources, monkeypatch):
+@pytest.mark.parametrize(
+    ("code", "attempts"),
+    [
+        ("BUILD_VERIFICATION_FAILED", 1),
+        ("BUILD_INPUT_INVALID", 1),
+        ("BUILD_LEASE_LOST", 3),
+        (None, 3),
+    ],
+)
+def test_failed_evidence_attempts_stop_dispatch(warehouse, sources, code, attempts):
+    from semantica_agent.modules.builds.events import actionable
+
+    client, _, factory, _ = warehouse
+    a, b = sources("原依据"), sources("新依据")
+    commit(client, propose(client, [topic()], bind([a])))
+    build_release(client)
+    draft = propose(client, [topic(operation="update")], bind([b]))
+    event_id = approve(client, draft)["build_job_id"]
+    jobs = set()
+    for _ in range(attempts):
+        job_id = active(client)
+        assert job_id and job_id not in jobs
+        jobs.add(job_id)
+        with factory.begin() as db:
+            job = db.get(BackgroundJob, job_id)
+            job.state, job.error_code = "failed", code
+    with factory() as db:
+        assert not actionable(db, "proj_dw")
+    for _ in range(3):
+        assert active(client) is None
+    with factory() as db:
+        event = db.get(BackgroundJob, event_id)
+        assert event.state == "needs_reconcile"
+        assert event.error_code == (code or "MAX_ATTEMPTS_EXCEEDED")
+        assert json.loads(event.result_json) == {"attempt_job_id": job_id}
+        assert set(db.scalars(select(Build.job_id).where(Build.stage != "published"))) == jobs
+
+
+@pytest.mark.parametrize("crash", [True, False])
+def test_race_crash_and_replay(warehouse, sources, monkeypatch, crash):
     client, _, factory, _ = warehouse
     state = client.app.state
     a, b, c = [sources(s) for s in ["原依据", "第二版", "第三版"]]
@@ -458,12 +497,33 @@ def test_race_crash_and_replay(warehouse, sources, monkeypatch):
             assert db.get(BackgroundJob, p["build_job_id"]).state == "pending_dispatch"
 
     def interrupt(*args):
+        if crash:
+            raise SystemExit("before commit")
+        # The worker classifies a bare RuntimeError as a permanent verification failure.
         raise RuntimeError("before commit")
 
     with monkeypatch.context() as patch:
         patch.setattr(worker, "complete_covered", interrupt)
-        assert execute(active(client)) == "failed"
+        interrupted = active(client)
+        if crash:
+            with pytest.raises(SystemExit, match="before commit"):
+                execute(interrupted)
+            # Simulate recovery recording a failed attempt with no worker error code.
+            with factory.begin() as db:
+                attempt = db.get(BackgroundJob, interrupted)
+                assert attempt.state == "running" and attempt.error_code is None
+                attempt.state = "failed"
+        else:
+            assert execute(interrupted) == "failed"
     assert data(client.get(JOBS))["current"]["release_id"] == old
+    if not crash:
+        assert active(client) is None
+        with factory() as db:
+            event = db.get(BackgroundJob, second["build_job_id"])
+            assert event.state == "needs_reconcile"
+            assert event.error_code == "BUILD_VERIFICATION_FAILED"
+            assert json.loads(event.result_json) == {"attempt_job_id": interrupted}
+        return
 
     def after(*args):
         publish(*args)
@@ -808,3 +868,58 @@ def test_stale_evidence_only_patch_rejects_after_new_commit(warehouse, sources):
     detail = data(client.get(f"{REVIEW}/items/{ev_draft['proposal_id']}"))
     assert detail["current_revision"] == 1
     assert detail["impact_summary"].get("evidence_only") is True
+
+
+def test_manual_build_recovers_reconciled_evidence_event_and_caps_pre_bind_failure(
+    warehouse, sources, monkeypatch
+):
+    from semantica_agent.modules.builds import usecases as build_usecases
+    from semantica_agent.modules.builds.events import drain
+
+    client, _, factory, _ = warehouse
+    state = client.app.state
+    a, b, c = sources("基线规范"), sources("新规范"), sources("三号规范")
+    commit(client, propose(client, [topic()], bind([a])))
+    old = build_release(client)
+
+    # Pre-bind permanent error (BUILD_INPUT_INVALID) transitions evidence event to needs_reconcile.
+    ev1 = approve(client, propose(client, [topic(operation="update")], bind([b])))
+    with monkeypatch.context() as patch:
+
+        def fail_compile(*args, **kwargs):
+            from semantica_agent.core.errors import AppError
+
+            raise AppError.conflict("BUILD_INPUT_INVALID", "bad input")
+
+        patch.setattr(build_usecases, "compile_manifest", fail_compile)
+        drain(state.engine, state.settings)
+        drain(state.engine, state.settings)
+    with factory() as db:
+        ev1_job = db.get(BackgroundJob, ev1["build_job_id"])
+        assert ev1_job.state == "needs_reconcile"
+        assert ev1_job.error_code == "BUILD_INPUT_INVALID"
+
+    # Once the underlying issue is fixed, a manual build covering ev1 must acknowledge
+    # the needs_reconcile evidence event and mark the proposal effective=True.
+    new_rel = build_release(client)
+    assert new_rel != old
+    with factory() as db:
+        ev1_job = db.get(BackgroundJob, ev1["build_job_id"])
+        assert ev1_job.state == "succeeded"
+        assert ev1_job.error_code is None
+    delivery = data(client.get(REVIEW + "/items/" + ev1["proposal_id"]))["delivery"]
+    assert delivery["effective"] and delivery["published_release"] == new_rel
+
+    # Exhausted BUILD_EMBEDDING_UNAVAILABLE on a single build job must NOT respawn another job.
+    ev2 = approve(client, propose(client, [topic(operation="update")], bind([c])))
+    job_id = active(client)
+    assert job_id
+    with factory.begin() as db:
+        attempt = db.get(BackgroundJob, job_id)
+        attempt.state = "failed"
+        attempt.error_code = "BUILD_EMBEDDING_UNAVAILABLE"
+    assert active(client) is None
+    with factory() as db:
+        ev2_job = db.get(BackgroundJob, ev2["build_job_id"])
+        assert ev2_job.state == "needs_reconcile"
+        assert ev2_job.error_code == "BUILD_EMBEDDING_UNAVAILABLE"
