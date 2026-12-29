@@ -235,8 +235,39 @@ def test_pending_disabled_and_inexact_metrics_never_issue(warehouse, queries):
     )
 
 
+def test_business_approval_without_governance_proofs_rechecks_live_schema(
+    warehouse, queries, monkeypatch
+):
+    from test_query_business_target import drop_payment_column
+
+    from semantica_agent.modules.query import plans
+
+    client = warehouse[0]
+    publish(warehouse)
+    read = plans.read_release
+    original = plans.submission_scope
+
+    def without_proofs(result):
+        result.manifest.pop("grain_proofs", None)
+        result.manifest.pop("join_proofs", None)
+        return result
+
+    monkeypatch.setattr(plans, "read_release", lambda *a, **kw: without_proofs(read(*a, **kw)))
+    monkeypatch.setattr(
+        plans, "submission_scope", lambda *a, **kw: without_proofs(original(*a, **kw))
+    )
+    cli = cli_query(client, "GMV")
+    assert cli("validate_sql", **ARGS)["structuredContent"]["valid"]
+    (card,) = items(client, BUSINESS)
+    plan = data(decide(client, card))
+    assert data(approve(client, plan))["confirmed"]
+    drop_payment_column(warehouse)
+    assert not items(client, PLANS)
+    assert cli("execute_query", **ARGS)["isError"] and not queries[1]
+
+
 @pytest.mark.parametrize("stage", ["purpose", "plan", "execute", "worker"])
-@pytest.mark.parametrize("proof", ["grain", "live_grain", "dependency"])
+@pytest.mark.parametrize("proof", ["structure", "dependency"])
 def test_server_proof_drift_with_intact_purpose_seal(warehouse, queries, monkeypatch, stage, proof):
     from semantica_agent.modules.query import plans, worker
     from semantica_agent.modules.query.execution import Execution
@@ -252,42 +283,18 @@ def test_server_proof_drift_with_intact_purpose_seal(warehouse, queries, monkeyp
             assert data(approve(client, plan))["confirmed"]
     original = plans.submission_scope
     changed = []
-    if proof in ("grain", "live_grain"):
-        from semantica_agent.modules.query import validation
 
-        # Isolate the dedicated grain seal even if the general digest still matches.
-        dependencies = validation.dependencies
-
-        def unchanged_dependencies(view, refs):
-            original_view = dict(view)
-            original_view.pop("grain_proofs", None)
-            return dependencies(original_view, refs)
-
-        monkeypatch.setattr(validation, "dependencies", unchanged_dependencies)
-
-    def drift(*args):
-        manifest = original(*args)
-        if proof == "grain":
-            assert plans.targets.dependencies(manifest, {GMV}) != plans.targets.dependencies(
-                dict(manifest, grain_proofs=[{"changed": True}]), {GMV}
-            )
-            manifest["grain_proofs"] = [{"changed": True}]
-        elif proof == "live_grain":
-            # Mutate the real published table grain_candidates in the manifest graph.
-            table_nodes = [
-                n for n in manifest["graph"] if n["id"].startswith("table:")
-            ]
-            assert table_nodes, "published warehouse manifest must include table nodes"
-            for node in table_nodes:
-                node["payload"] = dict(
-                    node["payload"],
-                    grain_candidates=[*node["payload"].get("grain_candidates", []), "extra_grain"],
-                )
+    def drift(*args, **kwargs):
+        scope = original(*args, **kwargs)
+        manifest = scope.manifest
+        if proof == "structure":
+            dataset = manifest["evidence"][GMV]["payload"]["dataset"]
+            manifest["evidence"]["dataset:" + dataset]["payload"]["grain"] = ["other"]
         else:
             evidence = manifest["evidence"][GMV]
             evidence["sources"] = [*evidence["sources"], "review:new"]
         changed.append(True)
-        return manifest
+        return scope
 
     if stage == "worker":
         bounded = worker._bounded
@@ -476,8 +483,9 @@ def test_summary_uses_one_clock_and_does_not_reparse_live_sql(warehouse, queries
 def test_summary_drops_disabled_clarification(warehouse, queries, monkeypatch):
     from native_query_helpers import OTHER, TOTAL
     from test_native_scoped_metrics import approved_pair
+    from test_query_execution import damage_evidence
 
-    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+    from semantica_agent.modules.builds.models import Build
     from semantica_agent.modules.chat import router as chat_router
     from semantica_agent.modules.mcp.models import McpSession
 
@@ -508,8 +516,8 @@ def test_summary_drops_disabled_clarification(warehouse, queries, monkeypatch):
         ctx.evidence = {ref: item for ref, item in ctx.evidence.items() if ref != GMV}
     assert summary(client)["counts"]["clarification"] == len(data(client.get(url))) == 1
     with factory.begin() as db:
-        job = db.scalar(select(Build.job_id).where(Build.stage == "published"))
-        db.add(RuntimeDisable(project_id="proj_dw", ref=GMV, reasons='["停用"]', source_job_id=job))
+        release_id = db.scalar(select(Build.release_id).where(Build.stage == "published"))
+        damage_evidence(db, release_id, GMV)
     assert not data(client.get(url)) and not summary(client)["total"] and not queries[1]
 
 
@@ -545,10 +553,9 @@ def test_knowledge_only_summary_drops_withdrawn_document(kb):
     assert not data(client.get(url)) and not data(client.get(SUMMARY + pid))["total"]
 
 
-def test_summary_persists_first_discovered_evidence_damage(warehouse, sources):
+def test_summary_does_not_persist_transient_evidence_damage(warehouse, sources):
     import json
 
-    from native_adp_helpers import JOBS
     from native_query_helpers import OTHER, TOTAL
     from test_native_knowledge_topics import REF, bind, commit, propose, topic
     from test_native_scoped_metrics import approved_pair
@@ -579,7 +586,7 @@ def test_summary_persists_first_discovered_evidence_damage(warehouse, sources):
     with factory.begin() as db:
         row = db.scalar(select(DistillationRevision).filter_by(proposal_id=prop["proposal_id"]))
         row.impact_summary_json = original
-    # Even after restoring the revision record, persisted damage keeps REF blocked and reported.
+    # A repaired approval is available on the next read, with the original release.
     with factory() as db:
         build = db.scalar(select(Build).where(Build.release_id == rid))
         uid = db.get(BackgroundJob, build.job_id).user_id
@@ -591,8 +598,7 @@ def test_summary_persists_first_discovered_evidence_damage(warehouse, sources):
         rid,
         permission="ask:chat",
     ).manifest
-    assert REF not in view["topics"]
-    assert data(client.get(JOBS))["impacts"][0]["causes"][0]["cause_code"] == "evidence_damaged"
+    assert REF in view["topics"]
 
 
 def test_concurrent_identical_gap_retries_cannot_supersede_new_turn(

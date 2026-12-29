@@ -3,6 +3,7 @@
 import math
 import re
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,6 +19,7 @@ from semantica_agent.modules.iam.usecases import _record_audit, _utc_now
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.warehouse.gateway import DtbGatewayError
 
+from .live_schema import resolve_live_schema
 from .mapping import Mapping
 from .validation import validate
 
@@ -46,32 +48,27 @@ def _denied():
     return AppError.forbidden("SAMPLE_DENIED", "表或字段不在当前取样范围内")
 
 
-def _columns(view, table, options):
-    mapping = Mapping(view)
-    if not mapping.datasets[table]:
+def _columns(view, table, options, *, live_schema=None):
+    mapping = Mapping(view, live_schema=live_schema)
+    schema = mapping.schema.get_table(table)
+    if not schema or schema.partition_error or not mapping.datasets[table]:
         raise _denied()
-    schema = mapping.nodes["table:" + table]["payload"]
-    allowed = []
-    for field in schema["columns"]:
-        name = field["name"]
-        if field["partition_status"] == "unknown":
-            raise ValueError
-        if mapping.mapped_fields((table, name)):
-            allowed.append(name)
+    allowed = [
+        field["name"] for field in schema.columns if mapping.mapped_fields((table, field["name"]))
+    ]
     selected = options.columns if options.columns is not None else allowed[:15]
-    partitions = schema["partition_columns"]
+    partitions = schema.partition_columns
     if (
         not selected
         or len(set(selected)) != len(selected)
-        or not set(selected + partitions) <= set(allowed)
+        or not set([*selected, *partitions]) <= set(allowed)
         or any(
             not re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", key)
             for key in [*table.split("."), *selected, *partitions]
         )
     ):
         raise _denied()
-    types = {field["name"]: field["data_type"] for field in schema["columns"]}
-    return selected, {key: types[key] for key in partitions}
+    return selected, {key: schema.column_types[key] for key in partitions}
 
 
 def _literal(data_type: str, value: str) -> str:
@@ -160,37 +157,55 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
 
             bind(context, release)
         view = release.manifest
-        batch = view["b_version"]
+
+        def schema_for(db):
+            return resolve_live_schema(
+                db, settings, pid, [table], expected_scope_hash=view.get("scope_hash")
+            )
+
+        with Session(engine) as db:
+            live_schema = schema_for(db)
+        batch = live_schema.batch_id
         if not context and options.batch_id != batch:
-            raise AppError.conflict("SAMPLE_VERSION_CHANGED", "请切换到当前发布的表版本")
-        columns, types = _columns(view, table, options)
+            raise AppError.conflict("SAMPLE_VERSION_CHANGED", "请切换到最新交付的表版本")
+        columns, types = _columns(view, table, options, live_schema=live_schema)
         keys = list(types)
         dialect = view["policy"]["dialect"]
         if dialect not in ("Doris", "Presto"):
             raise ValueError
         fingerprint = None
 
+        def _check_live(db, *, lock=False):
+            if context:
+                active = db.get(type(context), context.session_hash, with_for_update=lock)
+                if not active or active.revision != context.revision:
+                    raise _denied()
+            project = db.get(Project, pid, with_for_update=lock)
+            if (
+                not project
+                or project.status != "active"
+                or project.project_type != "warehouse"
+                or current_id(db, pid) != release.release_id
+            ):
+                raise _denied()
+            current = schema_for(db)
+            if current.batch_id != batch or current.schema_digest != live_schema.schema_digest:
+                raise _denied()
+            return current
+
         def authorize(stage):
             nonlocal fingerprint
             access()
             with Session(engine) as db:
-                if context:
-                    active = db.get(type(context), context.session_hash)
-                    if not active or active.revision != context.revision:
-                        raise _denied()
-                project = db.get(Project, pid)
-                if (
-                    not project
-                    or project.status != "active"
-                    or project.project_type != "warehouse"
-                    or current_id(db, pid) != release.release_id
-                ):
-                    raise _denied()
+                current = _check_live(db)
             if stage != "poll":
                 live = read_release(engine, settings, pid, user_id=uid)
-                if live.release_id != release.release_id or _columns(
-                    live.manifest, table, options
-                ) != (columns, types):
+                if (
+                    live.release_id != release.release_id
+                    or live.manifest_digest != release.manifest_digest
+                    or _columns(live.manifest, table, options, live_schema=current)
+                    != (columns, types)
+                ):
                     raise _denied()
             secret, marker = personal(engine, settings, uid)
             if fingerprint is not None and marker != fingerprint:
@@ -200,13 +215,31 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
                 audit(stage, "authorized")
             return secret
 
+        @contextmanager
+        def submit_boundary():
+            secret = authorize("submit")
+            # Hold the project lock across the final live-schema recheck until dispatch.
+            with ExitStack() as boundary:
+                db = boundary.enter_context(Session(engine))
+                _check_live(db, lock=True)
+                yield secret, boundary.close
+
         gateway = state.dtb_gateway_client
         partitions = {}
         if keys:
             metadata = latest_partition_sql(
                 table, keys, catalog_by_type=settings.dtb_gateway_default_data_source == "doris_ai"
             )
-            result = run_query(gateway, settings, metadata, "presto", 1, authorize, deadline)
+            result = run_query(
+                gateway,
+                settings,
+                metadata,
+                "presto",
+                1,
+                authorize,
+                deadline,
+                submit_boundary=submit_boundary,
+            )
             partitions = resolve_latest(keys, result)
             if set(partitions) != set(keys):
                 raise ValueError
@@ -226,7 +259,15 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
                 f"{ident(k)} = {_literal(types[k], partitions[k])}" for k in keys
             )
         sql += f" LIMIT {options.limit}"
-        checked, _ = validate(view, sql, dialect, set())
+        checked, _ = validate(
+            view,
+            sql,
+            dialect,
+            set(),
+            live_schema=live_schema,
+            release_id=release.release_id,
+            published_digest=release.manifest_digest,
+        )
         if not checked["valid"]:
             raise _denied()
         result = run_query(
@@ -237,6 +278,7 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
             options.limit,
             authorize,
             deadline,
+            submit_boundary=submit_boundary,
         )
         if (
             result.columns != columns

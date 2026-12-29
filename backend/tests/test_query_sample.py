@@ -85,6 +85,40 @@ def test_sample_is_explicit_bounded_and_not_in_shared_evidence(warehouse):
     assert len(calls) == 3
 
 
+def test_sample_uses_latest_batch_columns_and_partitions_without_rebuilding(warehouse):
+    from test_query_business_target import deliver_latest
+
+    client, gateway, _, _ = warehouse
+    warehouse_poll = gateway.poll_query_result
+    current, key, calls, body = setup(warehouse)
+    sample_poll = gateway.poll_query_result
+
+    def deliver():
+        gateway.poll_query_result = warehouse_poll
+        try:
+            return deliver_latest(warehouse)
+        finally:
+            gateway.poll_query_result = sample_poll
+
+    release_id = current().release_id
+    assert client.put(KEY, json=dict(dev_key=key)).is_success
+    url = DETAIL + "/sample"
+    for row in gateway.tables_rows:
+        if row["column_name"] == "day_num" and row["table_name"] == SALES.split(".")[-1]:
+            row["seq_no"] = 99
+    batch = deliver()
+    assert client.post(url, json=body).json()["code"] == "SAMPLE_VERSION_CHANGED"
+    assert not calls
+    body["batch_id"] = batch
+    result = client.post(url, json=body).json()["data"]
+    assert result["batch_id"] == batch and result["release_id"] == release_id
+    assert result["partitions"] == {} and len(calls) == 1 and "WHERE" not in calls[0]
+    gateway.tables_rows = [r for r in gateway.tables_rows if r["column_name"] != "net_sales_amt"]
+    body["batch_id"] = deliver()
+    assert client.post(url, json=body).status_code == 403
+    assert len(calls) == 1
+
+
 def _query_headers(client):
     issued = client.post(
         ACCOUNTS,
