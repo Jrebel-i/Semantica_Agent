@@ -11,7 +11,7 @@ from sqlglot.errors import SqlglotError
 
 from semantica_agent.modules.semantics.validator import load_strict_yaml
 
-from .lineage_parser import parse_sql_statement_static, render_task_sql
+from .lineage_parser import internal_endpoint, parse_sql_statement_static, render_task_sql
 from .models import DtbPullBatch, ZoneBTableSnapshot, ZoneBTaskSnapshot
 from .snapshot_store import digest
 
@@ -202,19 +202,26 @@ def trace(session, view, args):
                 and edge[here + "_column"] != col
             ):
                 continue
-            steps += 1
-            if steps > MAX_STEPS:
-                omitted = True
-                queue.clear()
-                break
+            if internal_endpoint(edge, here) or internal_endpoint(edge, there):
+                continue
             endpoint = edge[there + "_table_fqn"], edge[there + "_column"] if col else None
             if (
                 endpoint[0] not in catalog
+                or any(
+                    edge[k + "_resolution_status"] != "resolved"
+                    or edge.get(k + "_kind", "physical") != "physical"
+                    for k in ("source", "target")
+                )
                 or (col and endpoint[1] not in bundle(endpoint[0])[0])
-                or any(edge[k + "_resolution_status"] != "resolved" for k in ("source", "target"))
             ):
+                # Collapse all unknown diagnostics into one flag, even after MAX_STEPS.
                 omitted = True
                 continue
+            if steps >= MAX_STEPS:
+                omitted = True
+                queue.clear()
+                break
+            steps += 1
             key = edge["task_identity_key"]
             if key not in tasks:
                 task = details[key]

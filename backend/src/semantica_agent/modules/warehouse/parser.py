@@ -281,57 +281,6 @@ def _parse_seq_no(raw: object) -> tuple[int | None, str]:
     return None, "unsupported_type"
 
 
-def _compute_field_diffs(cur_by_name: dict[str, dict], prev_table: dict | None) -> list[dict]:
-    if not prev_table:
-        return []
-    prev_cols_raw = prev_table.get("columns") or []
-    prev_by_name = {
-        str(c["column_name"]): c
-        for c in prev_cols_raw
-        if isinstance(c, dict) and isinstance(c.get("column_name"), str)
-    }
-    diffs: list[dict[str, Any]] = []
-
-    fields = {
-        "data_type": "type_changed",
-        "partition_status": "partition_changed",
-        "comment": "comment_changed",
-    }
-    for name, column in sorted(cur_by_name.items()):
-        previous = prev_by_name.get(name)
-        if previous is None:
-            diffs.append(
-                dict(
-                    column_name=name,
-                    diff_kind="added",
-                    before=None,
-                    after={key: column[key] for key in fields},
-                )
-            )
-            continue
-        for key, kind in fields.items():
-            if key == "comment":
-                before, after = previous.get(key) or "", column.get(key) or ""
-            else:
-                before, after = previous.get(key), column[key]
-            if before != after:
-                diffs.append(
-                    dict(
-                        column_name=name,
-                        diff_kind=kind,
-                        before={key: before},
-                        after={key: after},
-                    )
-                )
-
-    for name in sorted(prev_by_name.keys() - cur_by_name.keys()):
-        previous = prev_by_name[name]
-        before = {key: previous.get(key) for key in fields}
-        before["comment"] = before["comment"] or ""
-        diffs.append(dict(column_name=name, diff_kind="removed", before=before, after=None))
-    return diffs
-
-
 def _inline_values(row, approved_source):
     """Accept complete, explicitly authorized metadata records only, never infer pairs."""
     records = row.get("inline_enum_values")
@@ -371,6 +320,23 @@ def b1_column(c):
     }
 
 
+_LAYERS = frozenset({"ODS", "DWD", "DWS", "DM", "ADS", "DIM"})
+
+
+def _describe_layer(upstream: str, database: str, table: str) -> tuple[str, str]:
+    if upstream:
+        return upstream, "upstream"
+    db = database.upper()
+    if db == "DIMENSIONS":
+        db = "DIM"
+    if db in _LAYERS:
+        return db, "database_rule"
+    prefix, separator, _ = table.partition("_")
+    if separator and prefix.upper() in _LAYERS:
+        return prefix.upper(), "naming_rule"
+    return "", "unknown"
+
+
 def parse_zone_b_tables(
     *,
     raw_rows: Sequence[dict[str, Any]],
@@ -394,12 +360,12 @@ def parse_zone_b_tables(
         grouped[fqn][-1].append(norm)
 
     parsed_tables: list[ParsedZoneBTable] = []
-    prev_map = previous_tables_by_fqn or {}
+    # Keep previous_tables_by_fqn for callers of the historical import signature.
 
     for norm_fqn in sorted(grouped):
         cat, db, tbl_short, already_qualified, rows = grouped[norm_fqn]
         first = rows[0]
-        table_layer = str(first.get("table_layer") or "").strip()
+        upstream_layer = ""
         table_comment = str(first.get("table_comment") or "").strip()
         output_task_id = (
             str(first["output_task_id"]).strip()
@@ -427,6 +393,8 @@ def parse_zone_b_tables(
         is_queryable_flag: bool | None = None
         primary_key = None
         for r in rows:
+            if not upstream_layer:
+                upstream_layer = str(r.get("table_layer") or "").strip()
             if primary_key is None and r.get("primary_key"):
                 primary_key = parse_export_list(r["primary_key"])
             explicit_partitions.update(parse_export_list(r.get("partition_column_list")))
@@ -455,7 +423,7 @@ def parse_zone_b_tables(
             catalog_name=cat,
             database_name=db,
             table_name=tbl_short,
-            table_layer=table_layer,
+            table_layer=upstream_layer,
             whitelist=scope,
             explicit_policy=explicit_policy,
             is_queryable_flag=is_queryable_flag,
@@ -534,6 +502,7 @@ def parse_zone_b_tables(
 
         # Single-table B1 YAML omits cross-table relationships by contract; cross-table
         # candidates stay strictly outside B1 inside the snapshot manifest for S06 review.
+        table_layer, layer_source = _describe_layer(upstream_layer, db, tbl_short)
         b1_doc: dict[str, Any] = {
             "layer": "zone_b_b1",
             "schema_version": 1,
@@ -541,6 +510,7 @@ def parse_zone_b_tables(
             "catalog": cat,
             "database": db,
             "table": tbl_short,
+            "table_layer_source": layer_source,
             "table_layer": table_layer,
             "table_comment": table_comment,
             "query_policy": policy,
@@ -581,6 +551,7 @@ def parse_zone_b_tables(
         ).hexdigest()
 
         meta_payload = {
+            "table_layer_source": layer_source,
             "table_layer": table_layer,
             "table_comment": table_comment,
             "query_policy": policy,
@@ -592,8 +563,6 @@ def parse_zone_b_tables(
         schema_meta_hash = hashlib.sha256(
             json.dumps(meta_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-
-        field_diffs = _compute_field_diffs(columns_by_name, prev_map.get(norm_fqn))
 
         parsed_tables.append(
             ParsedZoneBTable(
@@ -611,7 +580,7 @@ def parse_zone_b_tables(
                 partition_columns=partition_columns_sorted,
                 unknown_seq_columns=unknown_seq_sorted,
                 grain_candidates=grain_candidates,
-                field_diffs=field_diffs,
+                field_diffs=[],
                 diagnostics=diagnostics,
                 cross_table_candidates=cross_candidates,
                 b1_ossie_yaml=b1_yaml,

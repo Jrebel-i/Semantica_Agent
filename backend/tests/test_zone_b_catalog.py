@@ -124,9 +124,8 @@ def test_header_mapping_normalization_policy_and_b1_determinism() -> None:
     assert t1.cross_table_candidates[0]["uniqueness_proven"] is False
 
 
-def test_partition_lists_and_diffs_follow_the_last_definition_of_each_column():
+def test_partition_lists_follow_the_last_definition_of_each_column():
     table = "hive.air_dw.orders"
-    before = [dict(column_name="dt", data_type="INT", partition_status="non_partition")]
     for explicit, seq in product((True, False), (None, False, -1, "x", 0, 10000, 10001, "10002")):
         rows = [
             metadata_column(
@@ -139,24 +138,19 @@ def test_partition_lists_and_diffs_follow_the_last_definition_of_each_column():
             ),
             metadata_column(table, "dt", "STRING", seq_no=seq, grain=["dt", "x"]),
         ]
-        (result,) = parse_zone_b_tables(
-            raw_rows=rows, whitelist=["hive"], previous_tables_by_fqn={table: {"columns": before}}
-        )
+        (result,) = parse_zone_b_tables(raw_rows=rows, whitelist=["hive"])
         partition = explicit or seq in (10001, "10002")
         unknown = not partition and (seq is None or seq is False or seq in (-1, "x"))
         assert result.partition_columns == (["dt"] if partition else [])
         assert result.unknown_seq_columns == (["dt"] if unknown else [])
         assert result.grain_candidates == ["k", "dt", "x"]
-        expected = ["type_changed"]
-        if partition or unknown:
-            expected.append("partition_changed")
-        assert [d["diff_kind"] for d in result.field_diffs] == expected
+        assert result.columns[0]["data_type"] == "STRING"
 
 
-def test_zone_b_catalog_detail_diffs_and_guards_end_to_end(
+def test_zone_b_catalog_detail_and_guards_end_to_end(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
-    """Verify multi-catalog same-name separation, diffs, corrupted-batch isolation, and RBAC."""
+    """Verify catalog isolation, snapshot updates, corrupted-batch fallback and RBAC."""
     fake_gw = MetadataGateway()
     fake_gw.tasks_rows = [
         {
@@ -252,7 +246,7 @@ def test_zone_b_catalog_detail_diffs_and_guards_end_to_end(
         assert detail("doris.air_dw.orders")["query_policy"] == "lineage_only"
         assert detail("hive.air_ads.orders")["columns"][0]["column_name"] == "ads_amt"
 
-        # Batch 2 updates hive.air_dw.orders (INT -> BIGINT) -> before/after diffs captured
+        # Batch 2 updates the type and comment of the amount column.
         fake_gw.tables_rows[0] = {
             **fake_gw.tables_rows[0],
             "data_type": "BIGINT",
@@ -261,8 +255,9 @@ def test_zone_b_catalog_detail_diffs_and_guards_end_to_end(
         b2_id = pull_metadata(client, maint_h, json={})["batch_id"]
         d_hive_v2 = detail(orders)
         assert d_hive_v2["batch_id"] == b2_id
-        diff_kinds = {d["diff_kind"] for d in d_hive_v2["field_diffs"]}
-        assert {"type_changed", "comment_changed"} <= diff_kinds
+        amount = next(c for c in d_hive_v2["columns"] if c["column_name"] == "amount")
+        assert amount["data_type"] == "BIGINT"
+        assert amount["comment"] == "订单实付金额"
 
         # Batch 3 corrupted (truncated) fails and NEVER replaces batch 2 snapshot
         fake_gw.corrupt_tables = True
