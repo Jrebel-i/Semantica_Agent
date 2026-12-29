@@ -33,6 +33,20 @@ from .usecases import (
 
 def _investigate(engine, settings, job, row):
     d = redact_contacts(row.details)
+    if row.channel == "conversation" and d.get("source_kind") == "interaction":
+        from .conversations import investigating_interaction
+
+        # Only investigation's audited context may load the private body. The target
+        # and missing concepts can become permanent proposal fields.
+        if not d.get("trace_id"):
+            d["question"] = "完整交互采集"
+        d["missing_concepts"] = []
+        with investigating_interaction(job, row.item_id):
+            return _run_investigation(engine, settings, job, row, d)
+    return _run_investigation(engine, settings, job, row, d)
+
+
+def _run_investigation(engine, settings, job, row, d):
     if "reasons" not in d:
         with Session(engine) as db:
             d["reasons"] = feedback_reasons(db, row)
@@ -74,12 +88,21 @@ def _investigate(engine, settings, job, row):
     )
 
 
-def _check_access(db, job, row):
+def _check_actor(db, job, channel):
     actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id, project_id=job.project_id)
     require_permission(actor, "ask:chat", project_id=job.project_id)
-    check_scan_sources(db, row)
-    if job.payload.get("retry") or row.channel in {"conversation", "coldstart"}:
+    if job.payload.get("retry") or channel in {"conversation", "coldstart"}:
         require_permission(actor, "distill:manage", project_id=job.project_id)
+        project = db.get(Project, job.project_id, populate_existing=True)
+        if not project or project.status != "active":
+            raise invalid()
+    return actor
+
+
+def _check_access(db, job, row):
+    actor = _check_actor(db, job, row.channel)
+    if job.payload.get("retry") or row.channel in {"conversation", "coldstart"}:
+        check_scan_sources(db, row)
     return actor
 
 
@@ -159,9 +182,9 @@ def _save_result(db, project, job, row, initial, result, shared):
     )
     row.status = result.status
     created_proposal_id = None
-    if _comparable_details(initial.channel, initial.details) != _comparable_details(
-        row.channel, row.details
-    ):
+    if initial is not None and _comparable_details(
+        initial.channel, initial.details
+    ) != _comparable_details(row.channel, row.details):
         row.status = "UNRESOLVED"
         details["remaining"] = ["补证期间收到新反馈，请重新核对。"]
     elif result.proposal:
@@ -190,26 +213,56 @@ def execute_feedback(engine, settings, job):
     stale = JobExecutionOutcome(status="failed", error_code="STALE_FEEDBACK")
     key = job.payload["item_id"]
     with Session(engine) as db:
-        initial = db.get(Feedback, key)
+        meta = db.execute(
+            select(
+                Feedback.item_id,
+                Feedback.project_id,
+                Feedback.job_id,
+                Feedback.status,
+                Feedback.channel,
+            ).where(Feedback.item_id == key)
+        ).first()
         if (
-            not initial
-            or initial.project_id != job.project_id
-            or initial.job_id != job.job_id
-            or initial.status != "open"
+            not meta
+            or meta.project_id != job.project_id
+            or meta.job_id != job.job_id
+            or meta.status != "open"
         ):
             return stale
-        db.expunge(initial)
-    # Jobs already queued before triage was introduced must also wait for a reviewer.
-    needs_triage = is_traditional_gap(initial.channel, initial.details) and (
-        not job.payload.get("retry") or not initial.details.get("expert_hint", "").strip()
-    )
+        channel = meta.channel
+    initial = None
     result = None
-    if not needs_triage:
-        try:
+    needs_triage = False
+    try:
+        # Authorize actor and active project before loading Feedback.details into Python.
+        with Session(engine) as db:
+            _check_actor(db, job, channel)
+            initial = db.get(Feedback, key)
+            if (
+                not initial
+                or initial.project_id != job.project_id
+                or initial.job_id != job.job_id
+                or initial.status != "open"
+            ):
+                return stale
+            db.expunge(initial)
+        # Jobs already queued before triage was introduced must also wait for a reviewer.
+        needs_triage = is_traditional_gap(initial.channel, initial.details) and (
+            not job.payload.get("retry") or not initial.details.get("expert_hint", "").strip()
+        )
+        if not needs_triage:
             with Session(engine) as db:
                 _check_access(db, job, initial)
             result = _investigate(engine, settings, job, initial)
-        except (AppError, OSError, http.client.HTTPException):
+    except (AppError, OSError, http.client.HTTPException):
+        if channel == "gaps":
+            with Session(engine) as db:
+                row = db.get(Feedback, key)
+                if row and is_traditional_gap(row.channel, row.details) and (
+                    not job.payload.get("retry") or not row.details.get("expert_hint", "").strip()
+                ):
+                    needs_triage = True
+        if not needs_triage:
             result = investigation.InvestigationResult("SOURCE_UNAVAILABLE")
     with Session(engine) as db, db.begin():
         project = db.get(Project, job.project_id, with_for_update=True, populate_existing=True)

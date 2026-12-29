@@ -96,7 +96,7 @@ def main():
     finally:
         engine.dispose()
     print(report.model_dump_json())
-    return int(bool(report.failed))
+    return int(bool(report.failed or report.budget_blocked))
 
 
 if __name__ == "__main__":
