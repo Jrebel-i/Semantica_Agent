@@ -467,6 +467,7 @@ def _item(row, project_id, *, restricted=None):
             matches
             and visible is not None
             and link["status"] in ("VERIFIED", "MERGED")
+            and not _ref_contains_restricted(label, visible)
             and is_safe_public_label(
                 rule["target"], label, restricted=visible, require_distinct=False
             )

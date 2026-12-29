@@ -1737,11 +1737,9 @@ class NativePlan:
                 continue
             entry["scope"] = candidate_scope
             break
-        if (
-            rule.unit
-            and rule.unit != "不适用"
-            and not _contains_restricted_or_sensitive(rule.unit, restricted)
-        ):
+        # The unit is a verified business attribute. A token shared with a physical
+        # identifier elsewhere must not erase it. Keep scalar and source-path checks.
+        if rule.unit and rule.unit != "不适用":
             try:
                 check_scalars(rule.unit)
                 _check_business_text("unit", rule.unit)

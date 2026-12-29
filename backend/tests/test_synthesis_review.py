@@ -106,10 +106,13 @@ def test_supplement_is_checked_against_original_sources_and_never_auto_approved(
     assert approved["status"] == "approved"
     execute(client, approved["commit_job_id"])
     committed = data(client.get(path))
-    repo = ZoneCGitAdapter(resolve_project_git_repo(
-        "proj_kb", zone_c_git_root=settings.resolved_zone_c_git_root,
-        database_url=settings.database_url,
-    ))
+    repo = ZoneCGitAdapter(
+        resolve_project_git_repo(
+            "proj_kb",
+            zone_c_git_root=settings.resolved_zone_c_git_root,
+            database_url=settings.database_url,
+        )
+    )
     assert repo.get_head_sha() == committed["committed_sha"]
     (file,) = draft["files"]
     assert "有效订单" in repo.get_file_content_at_head(file["file_path"])
@@ -333,10 +336,17 @@ def test_four_targets_and_stale_sibling_reanalysis(warehouse, sources):
     assert runs["手续费"]["available_actions"] == ["resume", "reanalyze", "cancel"]
     with factory() as db:
         assert set(db.scalars(select(Run.target).where(pending_migration_review()))) == {
-            "Net Sales", "订单金额"
+            "Net Sales",
+            "订单金额",
         }
     path = f"{REVIEW}/items/{clean['proposal_id']}"
-    approved = data(client.get(path))
+    # BatchModel replays the old protocol. Without two independent audit
+    # receipts the valid target must remain reviewable before its baseline moves.
+    from test_native_knowledge_topics import decide
+
+    pending = data(client.get(path))
+    assert pending["status"] == "pending_review" and not pending["commit_job_id"]
+    approved = data(decide(client, pending))
     assert approved["status"] == "approved"
     execute(client, approved["commit_job_id"])
     head = data(client.get(path))["committed_sha"]
