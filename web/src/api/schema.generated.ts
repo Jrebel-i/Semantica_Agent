@@ -3758,12 +3758,18 @@ export interface components {
              */
             b_index_equivalent: boolean;
             current: components["schemas"]["BuildItem"] | null;
+            focused_job?: components["schemas"]["BuildItem"] | null;
             /** Items */
             items: components["schemas"]["BuildItem"][];
             /** Latest B Version */
             latest_b_version?: string | null;
             /** Latest C Commit */
             latest_c_commit?: string | null;
+            /**
+             * Latest C Evidence Pending
+             * @default false
+             */
+            latest_c_evidence_pending: boolean;
             /** Page */
             page: number;
             /** Page Size */
@@ -4070,6 +4076,24 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /** CircuitBreakerDetail */
+        CircuitBreakerDetail: {
+            /** After */
+            after: number;
+            /** Baseline Batch Id */
+            baseline_batch_id?: string | null;
+            /** Before */
+            before: number;
+            /** Max Drop Ratio */
+            max_drop_ratio?: number | null;
+            /**
+             * Metric
+             * @enum {string}
+             */
+            metric: "tables" | "columns" | "single_table_columns";
+            /** Table Fqn */
+            table_fqn?: string | null;
         };
         /** ClaimGroup */
         ClaimGroup: {
@@ -5411,6 +5435,7 @@ export interface components {
              * @default false
              */
             business_status_ok: boolean;
+            circuit_breaker_detail?: components["schemas"]["CircuitBreakerDetail"] | null;
             /** Circuit Breaker Reason */
             circuit_breaker_reason?: string | null;
             /**
@@ -5628,6 +5653,7 @@ export interface components {
             config: components["schemas"]["DtbPullConfigItem"];
             /** Items */
             items?: components["schemas"]["DtbPullBatchItem"][];
+            latest_collection_batch?: components["schemas"]["DtbPullBatchItem"] | null;
             /** Latest Succeeded Batch Id */
             latest_succeeded_batch_id?: string | null;
             /** Page */
@@ -12694,6 +12720,7 @@ export interface operations {
             query?: {
                 page?: number;
                 page_size?: number;
+                job_id?: string | null;
             };
             header?: never;
             path: {

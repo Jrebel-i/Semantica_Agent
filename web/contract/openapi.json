@@ -8885,6 +8885,16 @@
               }
             ]
           },
+          "focused_job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BuildItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/BuildItem"
@@ -8913,6 +8923,11 @@
               }
             ],
             "title": "Latest C Commit"
+          },
+          "latest_c_evidence_pending": {
+            "default": false,
+            "title": "Latest C Evidence Pending",
+            "type": "boolean"
           },
           "page": {
             "title": "Page",
@@ -9868,6 +9883,71 @@
           "updated_at"
         ],
         "title": "ChatSessionItem",
+        "type": "object"
+      },
+      "CircuitBreakerDetail": {
+        "properties": {
+          "after": {
+            "minimum": 0.0,
+            "title": "After",
+            "type": "integer"
+          },
+          "baseline_batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Batch Id"
+          },
+          "before": {
+            "minimum": 0.0,
+            "title": "Before",
+            "type": "integer"
+          },
+          "max_drop_ratio": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Drop Ratio"
+          },
+          "metric": {
+            "enum": [
+              "tables",
+              "columns",
+              "single_table_columns"
+            ],
+            "title": "Metric",
+            "type": "string"
+          },
+          "table_fqn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Fqn"
+          }
+        },
+        "required": [
+          "metric",
+          "before",
+          "after"
+        ],
+        "title": "CircuitBreakerDetail",
         "type": "object"
       },
       "ClaimGroup": {
@@ -13735,6 +13815,16 @@
             "title": "Business Status Ok",
             "type": "boolean"
           },
+          "circuit_breaker_detail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CircuitBreakerDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "circuit_breaker_reason": {
             "anyOf": [
               {
@@ -14337,6 +14427,16 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "latest_collection_batch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DtbPullBatchItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "latest_succeeded_batch_id": {
             "anyOf": [
@@ -34551,6 +34651,24 @@
               "minimum": 1,
               "title": "Page Size",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "job_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Job Id"
             }
           }
         ],
