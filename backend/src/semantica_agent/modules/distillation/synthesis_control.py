@@ -20,6 +20,7 @@ from .frozen_sources import freeze_sources
 from .synthesis_review import (
     MigrationDecision,
     MigrationReviewRecord,
+    clear_run_blocker,
     migration_review_kind,
     reopen_evidence,
 )
@@ -53,13 +54,22 @@ def visible_phase(db, run):
     return run.phase
 
 
-def actions(phase):
+def actions(phase, *, review_kind=None, baseline_stale=False):
+    allowed = _phase_actions(phase, review_kind)
+    if baseline_stale:
+        return [action for action in allowed if action == "reanalyze"]
+    return allowed
+
+
+def _phase_actions(phase, review_kind):
     if phase in ("kept", "superseded"):
         return []
     if phase == "pausing":
         return ["cancel"]
     if phase == "queued":
         return ["pause", "cancel"]
+    if review_kind:
+        return ["supplement", "keep", "reanalyze"]
     if phase == "cancelled":
         return ["resume", "reanalyze"]
     if phase in ("discovered", "blocked", "failed", "paused"):
@@ -130,8 +140,11 @@ def _check(db, settings, pid, rid, uid, action, body):
         from .synthesis_records import verify_run_origin
 
         verify_run_origin(db, run, uid, latest=action == "reanalyze")
-    if action != "reanalyze":
-        reauthorize(db, user_id=uid, settings=settings, frozen=run.frozen)
+    if action != "reanalyze" or (run.source == "migration" and run.phase in ("blocked", "failed")):
+        reauthorize(
+            db, user_id=uid, settings=settings, frozen=run.frozen,
+            metadata_only=action == "reanalyze",
+        )
     if receipt:
         if (
             receipt.action != action
@@ -150,10 +163,7 @@ def _check(db, settings, pid, rid, uid, action, body):
                 raise ledger.invalid()
             reauthorize(db, user_id=uid, settings=settings, frozen=child.frozen)
         return run, result
-    allowed = actions(visible_phase(db, run))
-    if migration_review_kind(run):
-        allowed.remove("cancel")
-        allowed.extend(("keep", "supplement"))
+    allowed = actions(visible_phase(db, run), review_kind=migration_review_kind(run))
     if (
         run.version != body.expected_version
         or action not in allowed
@@ -215,8 +225,9 @@ def _transition(db, run, user_id, action, *, retry_uncertain=False):
     run.version += 1
     run.updated_at = _utc_now()
     job_id = None
+    clear_run_blocker(run)
     if action == "keep":
-        run.phase, run.blocker = "kept", None
+        run.phase = "kept"
     elif action in ("pause", "cancel"):
         run.phase = "paused" if action == "pause" else "cancelled"
     else:
@@ -246,6 +257,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
                 return replay
             if action == "reanalyze":
                 release, backend = _latest(db, project_id)
+                head = db.get(Project, project_id).git_head or "empty_tree"
             else:
                 first = db.scalar(
                     select(ledger.Evidence)
@@ -262,6 +274,9 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
                 release_id=release,
                 backend=backend,
             )
+            if original.source == "migration" and frozen["base_c_commit"] != head:
+                frozen["published_c_commit"] = frozen["base_c_commit"]
+                frozen["base_c_commit"] = head
             gathered = ledger.gather(
                 engine, settings, user_id=user_id, frozen=frozen, target=original.target
             )
@@ -331,7 +346,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
             run.proposal_id = previous.proposal_id
             run.revision = previous.revision
             register_reanalysis(db, run)
-            if metadata:
+            if previous.source == "migration" and previous.phase in ("blocked", "failed"):
                 previous.phase = "superseded"
         result = _transition(db, run, user_id, action, retry_uncertain=body.retry_uncertain)
         if action in ("cancel", "keep"):

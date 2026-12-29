@@ -20,6 +20,7 @@ from .feedback import digest
 from .models import DistillationProposal, DistillationRevision
 from .regeneration import stale
 from .synthesis_candidate import validate_candidate
+from .synthesis_review import set_run_blocker
 from .usecases import (
     EvidenceAnchorInput,
     FileChangeInput,
@@ -645,5 +646,9 @@ def rebase_preview(db, run, settings, user_id):
             if not preview and not run.blocker:
                 raise stale()
     except AppError:
-        run.phase = "blocked"
-        run.blocker = "人工稿或来源已变化，请核对依赖和原文后重新分析"
+        set_run_blocker(
+            run,
+            kind="stale",
+            code="PREVIEW_STALE",
+            message="人工稿或来源已变化，请核对依赖和原文后重新分析",
+        )

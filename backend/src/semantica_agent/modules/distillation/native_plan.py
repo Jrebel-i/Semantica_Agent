@@ -103,6 +103,12 @@ _SAFE_MESSAGES = {
 }
 
 
+class PlanBlocker(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass
 class Claim:
     statement: Statement
@@ -115,8 +121,16 @@ class Claim:
     other: list = field(default_factory=list)
     unbound_evidence: dict = field(default_factory=dict)
 
-    def route(self, destination, ref, reason):
+    blocker_code: str | None = None
+    diagnostics: dict[str, str] = field(default_factory=dict)
+
+    def route(self, destination, ref, reason, *, code=None):
         self.destination, self.ref, self.reason = destination, ref, reason
+        self.blocker_code = code
+        if destination not in ("review_blocker", "conflict"):
+            self.diagnostics.clear()
+        elif code:
+            self.diagnostics.setdefault(code, reason)
 
     def conflict(self, candidates, *, restricted=()):
         self.other = []
@@ -232,7 +246,8 @@ def _business_compatible(statement: Statement, *, restricted=()) -> bool:
 
 def _propagate_formula_route(primary: Claim, corroborating: list[Claim]) -> None:
     for claim in corroborating:
-        claim.route(primary.destination, primary.ref, primary.reason)
+        claim.route(primary.destination, primary.ref, primary.reason, code=primary.blocker_code)
+        claim.diagnostics.update(primary.diagnostics)
         claim.other = deepcopy(primary.other)
 
 
@@ -332,7 +347,7 @@ def _operands(formula: str) -> str | frozenset[str]:
         return expression.casefold()
     columns = aggregate_operands(expression)
     if not columns:
-        raise ValueError("无法核实聚合公式依赖")
+        raise PlanBlocker("DEPENDENCY_UNPROVEN", "无法核实聚合公式依赖")
     return columns
 
 
@@ -499,7 +514,7 @@ class NativePlan:
             )
         ]
         if len(matches) > 1:
-            raise ValueError("业务域命中多个本体，需核实归属")
+            raise PlanBlocker("OWNER_AMBIGUOUS", "业务域命中多个本体，需核实归属")
         return matches[0] if matches else (None, None)
 
     def _domain_prefixes(self, domain: str) -> set[str]:
@@ -745,7 +760,7 @@ class NativePlan:
             )
         ]
         if len(matches) > 1:
-            raise ValueError("专题内容命中多解")
+            raise PlanBlocker("TOPIC_AMBIGUOUS", "专题内容命中多解")
         if matches:
             doc = matches[0]
         elif path in self.before:
@@ -754,7 +769,7 @@ class NativePlan:
             lines = old["markdown"].split("\n")
             prior = ["\n".join(lines[p["start_line"] - 1 : p["end_line"]]) for p in old["sections"]]
             if not set(prior) <= paragraphs.keys():
-                raise ValueError("专题段落或原文已改变，需重新绑定证据")
+                raise PlanBlocker("EVIDENCE_MISSING", "专题段落或原文已改变，需重新绑定证据")
             extra = [p for p in paragraphs if p not in prior]
             doc = (
                 parse_topic(path, old["markdown"].rstrip() + "\n\n" + "\n\n".join(extra) + "\n")
@@ -767,7 +782,7 @@ class NativePlan:
         self.topics[domain] = [dict(ref=ref, purpose="background")]
         by_hash = {sha(p): cs for p, cs in paragraphs.items()}
         if len(doc["sections"]) != len(by_hash):
-            raise ValueError("段落无法唯一绑定")
+            raise PlanBlocker("EVIDENCE_MISSING", "段落无法唯一绑定")
         for section in doc["sections"]:
             cs = by_hash[section["content_sha256"]]
             anchor = section["section_anchor"]
@@ -808,7 +823,7 @@ class NativePlan:
         if not candidates:
             return
         if len(candidates) != 1 or len(names) != 1:
-            raise ValueError("逻辑字段或映射归属有歧义")
+            raise PlanBlocker("MAPPING_AMBIGUOUS", "逻辑字段或映射归属有歧义")
         mapping, logical = candidates[0]
         self.physical.add(bind_concept(mapping, concept, logical))
 
@@ -901,7 +916,9 @@ class NativePlan:
         if not candidates:
             return None
         if len(candidates) != 1 or concepts:
-            raise ValueError("业务分歧 · 人工稿与已发布概念的归属不唯一，请核对定义")
+            raise PlanBlocker(
+                "OWNER_CONFLICT", "业务分歧 · 人工稿与已发布概念的归属不唯一，请核对定义"
+            )
         path, original, ref = candidates[0]
         if path in self.docs and path not in self.augmented:
             base = self.before.get(path)
@@ -914,7 +931,7 @@ class NativePlan:
                     if c["annotations"]["semantica"]["ref"] in committed
                 ]
                 if stripped != base or self.docs[path] != base:
-                    raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
+                    raise PlanBlocker("DRAFT_CONFLICT", f"{path} 与人工稿存在差异，请核对文件")
             self.docs[path] = deepcopy(original)
             if path.startswith("ontology/"):
                 self.owners[path] = self.docs[path]
@@ -928,7 +945,9 @@ class NativePlan:
             or concept["type"] != "ValueType"
             or concept.get("extends") != ["String"]
         ):
-            raise ValueError("业务分歧 · 人工稿与跨篇定义不一致，请核对原文后重新分析")
+            raise PlanBlocker(
+                "RULE_CONFLICT", "业务分歧 · 人工稿与跨篇定义不一致，请核对原文后重新分析"
+            )
         if r.business_domain in self.topics:
             refs = concept["annotations"]["semantica"].setdefault("knowledge_refs", [])
             for link in self.topics[r.business_domain]:
@@ -1029,7 +1048,7 @@ class NativePlan:
             base = self.before.get(path)
             original = self.draft_docs[path]
             if base is None:
-                raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
+                raise PlanBlocker("DRAFT_CONFLICT", f"{path} 与人工稿存在差异，请核对文件")
             committed = {c["annotations"]["semantica"]["ref"] for c in base.get("ontology", [])}
             stripped = deepcopy(original)
             stripped["ontology"] = [
@@ -1038,7 +1057,7 @@ class NativePlan:
                 if c["annotations"]["semantica"]["ref"] in committed
             ]
             if stripped != base or self.docs[path] != base:
-                raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
+                raise PlanBlocker("DRAFT_CONFLICT", f"{path} 与人工稿存在差异，请核对文件")
             owner = self.docs[path] = self.owners[path] = deepcopy(original)
             self.augmented.add(path)
         target_names = {r.target.casefold(), _public_name(r).casefold()}
@@ -1055,7 +1074,7 @@ class NativePlan:
                 ):
                     same_target.append(item)
             if r.statement_type != "definition" and len(same_target) > 1:
-                raise ValueError("目标归属概念不唯一，请核对定义与适用范围")
+                raise PlanBlocker("OWNER_AMBIGUOUS", "目标归属概念不唯一，请核对定义与适用范围")
             if r.statement_type != "definition" and same_target:
                 concept_ref = same_target[0]["annotations"]["semantica"]["ref"]
                 entry = _business_entry(r, concept_ref)
@@ -1073,7 +1092,9 @@ class NativePlan:
             matching = [rule for rule in rules if rule["display_name"].casefold() in target_names]
             if matching:
                 if len(matching) != 1 or rule_identity(matching[0]) != rule_identity(entry):
-                    raise ValueError("业务分歧 · 人工稿规则与跨篇口径不一致，请核对原文")
+                    raise PlanBlocker(
+                        "RULE_CONFLICT", "业务分歧 · 人工稿规则与跨篇口径不一致，请核对原文"
+                    )
                 return claim.route("rule", matching[0]["ref"], "沿用同一草稿的概念和规则")
         same_ref_rules = [rule for rule in rules if rule["ref"] == entry["ref"]]
         if same_ref_rules:
@@ -1081,7 +1102,7 @@ class NativePlan:
                 entry
             ):
                 return claim.route("rule", same_ref_rules[0]["ref"], "沿用同批一致业务规则")
-            raise ValueError("业务分歧 · 同批规则口径不一致，请核对原文")
+            raise PlanBlocker("RULE_CONFLICT", "业务分歧 · 同批规则口径不一致，请核对原文")
         rules.append(entry)
         claim.route("rule", entry["ref"], "本体概念与结构化业务规则，保留条件及例外")
 
@@ -1132,12 +1153,12 @@ class NativePlan:
             if name not in operands:
                 continue
             if len(names[name]) != 1:
-                raise ValueError("依赖指标存在多个同义定义，需人工核实")
+                raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "依赖指标存在多个同义定义，需人工核实")
             found.update(names[name])
             if isinstance(operands, str):
                 operands = operands.replace(name, "\x00")
         if metrics[rule.target.casefold()] in found:
-            raise ValueError("公式不能引用自身")
+            raise PlanBlocker("DEPENDENCY_CYCLE", "公式不能引用自身")
         return sorted(found)
 
     def _metric_matches(
@@ -1295,7 +1316,7 @@ class NativePlan:
             or not r.formula
             or (structured_evidence(claim) is None and r.formula not in r.assertion)
         ):
-            raise ValueError("公式缺少数仓项目或原文依据")
+            raise PlanBlocker("EVIDENCE_MISSING", "公式缺少数仓项目或原文依据")
         is_structured = bool(structured_evidence(claim))
         domain = r.business_domain
         _, owner = self.owner(domain)
@@ -1366,9 +1387,13 @@ class NativePlan:
                 allow_business_equation=not is_structured,
                 restricted_identifiers=self.restricted_identifiers,
             ):
-                raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定")
+                raise PlanBlocker(
+                    "BINDING_UNPROVEN", "物理字段或执行条件未核实，须补充合法业务公式或核实绑定"
+                )
         except ValidationError:
-            raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定") from None
+            raise PlanBlocker(
+                "BINDING_UNPROVEN", "物理字段或执行条件未核实，须补充合法业务公式或核实绑定"
+            ) from None
         if owner is None:
             self.unassigned[ref] = entry
             return claim.route("unassigned", ref, "待归属本体，保留原公式和拟用标识")
@@ -1381,12 +1406,12 @@ class NativePlan:
         r = claim.statement
         _, owner = self.owner(r.business_domain)
         if not owner:
-            raise ValueError("场景须有真实归属本体")
+            raise PlanBlocker("DEPENDENCY_UNPROVEN", "场景须有真实归属本体")
         members = []
         for name in r.metric_names:
             refs = self._resolve_metric_refs(name, r, metrics)
             if len(refs) != 1 or refs & self.unassigned.keys():
-                raise ValueError("场景指标缺失、歧义或尚未归属本体")
+                raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "场景指标缺失、歧义或尚未归属本体")
             members.extend(refs)
         ref = f"scenario:{_domain(r.business_domain)}__s{digest(r.target)[:20]}"
         entry = dict(
@@ -1427,7 +1452,7 @@ class NativePlan:
         if same_ref:
             if len(same_ref) == 1 and scenario_identity(same_ref[0]) == scenario_identity(entry):
                 return claim.route("scenario", ref, "沿用同批一致场景")
-            raise ValueError("业务分歧 · 同批场景口径不一致，请核对原文")
+            raise PlanBlocker("RULE_CONFLICT", "业务分歧 · 同批场景口径不一致，请核对原文")
         scenarios.append(entry)
         claim.route("scenario", ref, "场景按稳定标识引用同一指标")
 
@@ -1531,7 +1556,7 @@ class NativePlan:
                     if any(peer.destination == "conflict" for peer, _ in active_peers):
                         return
                     if len(active_peers) != 1:
-                        raise ValueError("指标依赖的有效期缺失或有歧义")
+                        raise PlanBlocker("DEPENDENCY_PERIOD", "指标依赖的有效期缺失或有歧义")
                     metrics[name] = active_peers[0][1]
                 self.metric(c, metrics)
                 if self.review_blockers:
@@ -1548,7 +1573,9 @@ class NativePlan:
                 if any(
                     len(versions.get(name.casefold(), [])) > 1 for name in c.statement.metric_names
                 ):
-                    raise ValueError("场景引用多个时期的同名指标，须明确有效期")
+                    raise PlanBlocker(
+                        "DEPENDENCY_PERIOD", "场景引用多个时期的同名指标，须明确有效期"
+                    )
                 self.scenario(
                     c,
                     {
@@ -1920,7 +1947,12 @@ class NativePlan:
         self.blocked_targets.update(c.statement.target for c in group)
         first = diagnostics[0]
         for c in group:
-            c.route("review_blocker", "", f"[{first['code']}] {first['message']}")
+            c.route(
+                "review_blocker", "", f"[{first['code']}] {first['message']}", code=first["code"]
+            )
+            for diagnostic in diagnostics:
+                code = diagnostic["code"]
+                c.diagnostics.setdefault(code, f"[{code}] {diagnostic['message']}")
 
     def _mount_variant(self, group, admitted, note_spans):
         path, model, dataset = variant_dataset(self.docs, self.before, admitted)
@@ -2117,7 +2149,8 @@ class NativePlan:
             candidates.extend(variants)
             for peer in ambiguous:
                 peer.route(
-                    "review_blocker", "", f"[{_AMBIGUOUS_OWNER.code}] {_AMBIGUOUS_OWNER.message}"
+                    "review_blocker", "", f"[{_AMBIGUOUS_OWNER.code}] {_AMBIGUOUS_OWNER.message}",
+                    code=_AMBIGUOUS_OWNER.code,
                 )
                 routed.add(id(peer))
         # Only document-local siblings can contribute SQL proof. Other verified
@@ -2538,7 +2571,7 @@ class NativePlan:
                 )
             else:
                 continue
-            claim.route("review_blocker", "", f"[{code}] {message}")
+            claim.route("review_blocker", "", f"[{code}] {message}", code=code)
             target_ref = self._variant_ref(rule.business_domain or "unassigned", rule.target)
             self.blocked_targets.add(rule.target)
             self.review_blockers.append(
@@ -2764,7 +2797,9 @@ class NativePlan:
             if key(claim) in blocked:
                 self.blocked_targets.add(claim.statement.target)
                 if claim.destination not in ("review_blocker", "conflict"):
-                    claim.route("review_blocker", "", blocked[key(claim)])
+                    claim.route(
+                        "review_blocker", "", blocked[key(claim)], code="DEPENDENCY_BLOCKED"
+                    )
 
     def _plan_business(self, variants):
         groups = defaultdict(list)
@@ -2819,7 +2854,7 @@ class NativePlan:
                             hits_by_ref[k.ref] = k
                 hits = list(hits_by_ref.values())
                 if len(hits) != 1:
-                    raise ValueError("引用专题不存在或不唯一")
+                    raise PlanBlocker("DEPENDENCY_AMBIGUOUS", "引用专题不存在或不唯一")
                 c.route("reference", hits[0].ref, "仅引用已审专题，保留原文依据")
             else:
                 groups[s.business_domain].append(c)

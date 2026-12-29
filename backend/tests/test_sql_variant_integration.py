@@ -11,7 +11,6 @@ from test_document_snapshots import confirm, stage
 from test_frozen_sources import publish
 from test_native_knowledge_topics import commit, decide
 from test_native_knowledge_topics import sources as sources
-from test_review_batch import decision
 from test_zone_b_publication import BASE
 from test_zone_b_publication import warehouse as warehouse
 
@@ -41,7 +40,6 @@ from semantica_agent.modules.distillation.sql_variant_plan import (
 )
 from semantica_agent.modules.distillation.statement_identity import same_metric
 from semantica_agent.modules.distillation.synthesis_draft import check_routes, materialize
-from semantica_agent.modules.distillation.usecases import verify_review_evidence
 from semantica_agent.modules.documents.models import ZoneADocumentVersion
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.ledger import analyze
@@ -334,28 +332,24 @@ def test_same_formula_fingerprint_remains_scoped_to_its_document(
                 "unassigned": 1
             }
             return
-        assert run.proposal_id and not summary["blocked"]
         if business:
-            assert coverage(db, peer.run_id)["destinations"] == {"review_blocker": 1}
-            assert peer.proposal_id == run.proposal_id
-            assert len(list(db.scalars(select(DistillationProposal)))) == 1
-            assert summary["destinations"] == {"review_blocker": summary["required_statements"]}
-            for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id)):
-                for link in row.rules:
-                    assert not any(link[k] for k in ("target_ref", "paragraph", "paragraph_sha256"))
+            for target in (run, peer):
+                assert target.phase == "blocked" and target.proposal_id is None
+                assert target.blocker_kind == "evidence"
+                assert target.blocker_code == "AMBIGUOUS_SIBLING_OWNER"
+                assert coverage(db, target.run_id)["blocked"]
+            assert db.scalar(select(DistillationProposal)) is None
+            return
+        assert run.proposal_id and not summary["blocked"]
         pid = run.proposal_id
         db.commit()
     item = data(client.get(f"{REVIEW}/items/{pid}"))
-    if business:
-        assert item["files"] == [] and item["impact_summary"]["review_only_blocker"]
-        assert decide(client, item).json()["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
-    else:
-        (model,) = [f["structured_doc"] for f in item["files"] if f["layer"] == "semantic"]
-        metrics = model["datasets"][0]["metrics"]
-        assert {m["nonportable_extensions"][0]["data"]["ref"] for m in metrics} == {
-            stable_variant_metric_ref("统计", "合计", [f"category = '{v}'"]) for v in "AB"
-        }
-        assert data(decide(client, item))["status"] == "approved"
+    (model,) = [f["structured_doc"] for f in item["files"] if f["layer"] == "semantic"]
+    metrics = model["datasets"][0]["metrics"]
+    assert {m["nonportable_extensions"][0]["data"]["ref"] for m in metrics} == {
+        stable_variant_metric_ref("统计", "合计", [f"category = '{v}'"]) for v in "AB"
+    }
+    assert data(decide(client, item))["status"] == "approved"
 
 
 def propose(warehouse, context, task="first", formula=FORMULA):
@@ -545,45 +539,33 @@ def test_materialize_native_candidate_and_manual_approval(warehouse, sources):
         ("FILTER_REJECTED", DOCUMENT.replace("category = 'A' |", "category = 'A'; |")),
     ],
 )
-def test_review_only_stays_blocked_and_can_be_rejected(warehouse, sources, code, document):
+def test_blocked_sql_variant_is_reviewable_without_proposal(warehouse, sources, code, document):
     client = warehouse[0]
-    context = setup_release(warehouse, document)
-    item = propose(warehouse, context)
-    assert item["status"] == "pending_review" and item["files"] == []
-    impact = item["impact_summary"]
-    assert impact["review_only_blocker"] and code in impact["blocker_codes"]
-    diagnostics = impact["sql_variant_diagnostics"]
-    assert all(set(b) == {"code", "message", "location", "target_ref"} for b in diagnostics)
-    exposed = json.dumps([diagnostics, item["pending_items"]], ensure_ascii=False)
+    detail = blocked_variant(warehouse, setup_release(warehouse, document))
+    assert detail["blocker_code"] == code and code in detail["blocker_details"]["codes"]
+    exposed = json.dumps([detail["blocker"], detail["blocker_details"]], ensure_ascii=False)
     for text in (FORMULA, "category =", "default scope", "absent", "start_line", "doc_id"):
         assert text not in exposed
-    assert item["evidence_items"] and all(
-        a["doc_id"] and a["version_id"] and a["start_line"] and not a["excerpt"]
-        for a in item["evidence_items"]
-    )
-    assert propose(warehouse, context, "repeat")["proposal_id"] == item["proposal_id"]
-    path = f"{REVIEW}/items/{item['proposal_id']}"
-    pending = item["pending_items"]
-    assert pending and all(i["required"] and i["status"] == "UNRESOLVED" for i in pending)
-    for i in pending:
-        i.update(status="RESOLVED", resolution_note="已复核")
-    for revision in [1, 2]:
-        if revision == 2:
-            item = data(
-                client.patch(path + "/draft", json=dict(expected_revision=1, pending_items=pending))
-            )
-            assert item["impact_summary"] == impact
-        response = decide(client, item)
-        assert (
-            response.status_code == 409 and response.json()["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
-        ), response.text
-    rejected = client.post(
-        path + "/decide", json=dict(action="reject", expected_revision=2, comment="缺少依据")
-    )
-    assert rejected.status_code == 200, rejected.text
-    with warehouse[2]() as db:
-        assert len(list(db.scalars(select(DistillationProposal)))) == 1
+    inbox = data(client.get(f"{REVIEW}/inbox", params={"source": "migration"}))
+    (row,) = inbox["items"]
+    assert row["work_kind"] == "migration" and row["work_id"] == detail["synthesis_run_id"]
+    assert not row["proposal_id"]
+
+
+def blocked_variant(warehouse, context, task="blocked"):
+    client, _, factory, _ = warehouse
+    with factory.begin() as db:
+        run = merged_run(db, context, task)
+        materialize(db, run, settings=client.app.state.settings, user_id=run.user_id)
+        rid = run.run_id
+        assert run.phase == "blocked" and not run.proposal_id
+        assert db.scalar(select(DistillationProposal)) is None
+        assert db.scalar(select(DistillationRevision)) is None
         assert db.scalar(select(ZoneCFile)) is None
+    detail = data(client.get(f"{REVIEW}/synthesis-runs/{rid}"))
+    assert detail["review_kind"] == detail["blocker_kind"] == "evidence"
+    assert detail["available_actions"] == ["supplement", "keep", "reanalyze"]
+    return detail
 
 
 @pytest.mark.parametrize(
@@ -609,66 +591,53 @@ def test_metadata_missing_formula_column_creates_pending_metric(warehouse, sourc
     assert not item["impact_summary"].get("review_only_blocker")
 
 
-def test_review_blocker_rejects_files_batch_and_direct_route_check(warehouse, sources):
-    client = warehouse[0]
-    item = propose(warehouse, setup_release(warehouse, DOCUMENT.replace("- EventID", "未知")))
-    pid = item["proposal_id"]
-    path = f"{REVIEW}/items/{pid}/draft"
-    model = dict(
-        file_path="semantic_models/demo.semantic_model.yaml",
-        operation="create",
-        structured_doc=existing_model(),
+@pytest.mark.parametrize(
+    "code,kind", [("FIELD_CONFLICT", "conflict"), ("TABLE_POLICY_DENIED", "authorization")]
+)
+def test_diagnostics_are_prioritized_per_target(code, kind):
+    from semantica_agent.modules.distillation.sql_variant_admission import AdmissionBlocker
+    from semantica_agent.modules.distillation.synthesis_draft import _block_target
+
+    primary, peer = claim(), claim(target="其他")
+    plan = NativePlan({}, [primary, peer], True)
+    plan._block_claims(
+        [primary],
+        "metric",
+        [AdmissionBlocker(code=item, message="private sql") for item in ("GRAIN_UNPROVEN", code)],
     )
-    for files in ([], [model]):
-        response = client.patch(path, json=dict(expected_revision=1, files=files))
-        assert (
-            response.status_code == 409 and response.json()["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
-        )
-    batch_items = data(client.post(f"{REVIEW}/batch-decision", json=dict(items=[decision(item)])))[
-        "items"
-    ]
-    assert len(batch_items) == 1
-    assert batch_items[0]["proposal_id"] == pid
-    assert batch_items[0]["ok"] is False
-    assert batch_items[0]["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
-    assert data(client.get(f"{REVIEW}/items/{pid}"))["status"] == "pending_review"
-    with warehouse[2]() as db:
-        proposal = db.get(DistillationProposal, pid)
-        run = db.scalar(select(Run).filter_by(proposal_id=pid))
-        with pytest.raises(AppError) as blocked:
-            check_routes(db, proposal, [run])
-        assert blocked.value.status_code == 409 and blocked.value.code == "SYNTHESIS_UNRESOLVED"
+    plan._block_claims([peer], "other", [AdmissionBlocker(code="FILTER_REJECTED", message="sql")])
+    run = SimpleNamespace(target=primary.statement.target)
+    _block_target(run, plan)
+    assert run.blocker_details == {"codes": ["GRAIN_UNPROVEN", code]}
+    assert run.blocker_code == code and run.blocker_kind == kind
+    assert code in run.blocker and "private sql" not in run.blocker
 
 
-def test_blocker_digest_and_rejected_duplicate(warehouse, sources):
+def test_blocked_run_cannot_be_approved_or_committed(warehouse, sources):
     client = warehouse[0]
+    context = setup_release(warehouse, DOCUMENT.replace("- EventID", "未知"))
+    detail = blocked_variant(warehouse, context)
+    rid = detail["synthesis_run_id"]
+    assert detail["proposal_id"] is None
+    approval = client.post(
+        f"{REVIEW}/items/{rid}/decide", json=dict(action="approve", expected_revision=1)
+    )
+    assert approval.status_code == 404
+    result = client.post(
+        "/api/v1/knowledge/proj_dw/zone-c/commits", json=dict(proposal_id=rid, revision=1)
+    )
+    assert result.status_code == 409 and result.json()["code"] == "SEMANTIC_APPROVAL_REQUIRED"
+
+
+def test_repeat_blocked_run_retains_safe_diagnostics(warehouse, sources):
     context = setup_release(warehouse, DOCUMENT.replace("category =", "unsafe = 'A'; AND absent ="))
-    item = propose(warehouse, context)
-    pid = item["proposal_id"]
-    assert len(item["pending_items"]) == 1
-    assert re.fullmatch("pnd_[0-9a-f]{12}", item["pending_items"][0]["item_id"])
-    with warehouse[2]() as db:
-        rev = db.scalar(select(DistillationRevision).filter_by(proposal_id=pid))
-        impact = verify_review_evidence(rev)
-        for key, value in (
-            ("sql_variant_diagnostics", []),
-            ("blocker_codes", []),
-            ("review_only_blocker", False),
-        ):
-            rev.impact_summary_json = json.dumps(dict(impact, **{key: value}))
-            with pytest.raises(AppError) as error:
-                verify_review_evidence(rev)
-            assert error.value.code == "EVIDENCE_HASH_MISMATCH"
-    data(
-        client.post(
-            f"{REVIEW}/items/{pid}/decide",
-            json=dict(action="reject", expected_revision=1, comment="缺少依据"),
-        )
-    )
-    with pytest.raises(AppError) as duplicate:
-        propose(warehouse, context, "repeat")
-    assert duplicate.value.status_code == 409
-    assert duplicate.value.code == "DISTILL_DUPLICATE_REJECTED_EVIDENCE"
+    first = blocked_variant(warehouse, context)
+    repeat = blocked_variant(warehouse, context, "repeat")
+    assert first["synthesis_run_id"] != repeat["synthesis_run_id"]
+    assert first["blocker_code"] == repeat["blocker_code"] == "FILTER_REJECTED"
+    assert first["blocker_details"] == repeat["blocker_details"]
+    for text in ("unsafe", "absent", FORMULA):
+        assert text not in str(first["blocker_details"])
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.documents import notices, references
+from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.documents.review import (
     is_clean_overview_boilerplate,
@@ -20,6 +21,7 @@ from semantica_agent.modules.documents.review import (
 from semantica_agent.modules.documents.snapshots import (
     _last_event,
     current_snapshot_ref,
+    resolve_snapshot_ref,
     verified_payload,
 )
 from semantica_agent.modules.documents.statements import (
@@ -35,10 +37,15 @@ from semantica_agent.modules.documents.statements import (
     variant_header_titles,
 )
 from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.warehouse.models import DtbPullConfig
-from semantica_agent.modules.warehouse.publication import latest_success
+from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
+from semantica_agent.modules.warehouse.publication import (
+    BATCH_SUMMARY,
+    latest_success,
+    scope_reset_since,
+)
 from semantica_agent.modules.warehouse.usecases import _scope
 
 from . import frozen_sources
@@ -60,7 +67,7 @@ def _stale():
     return AppError.conflict("A_EVIDENCE_STALE", "冻结版本已过期，请重新取证")
 
 
-def _authorized_project(db, user_id, frozen, settings):
+def _authorized_project(db, user_id, frozen, settings, *, metadata_only=False):
     pid = frozen["project_id"]
     actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence", project_id=pid)
     for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
@@ -68,53 +75,109 @@ def _authorized_project(db, user_id, frozen, settings):
     project = db.get(Project, pid, populate_existing=True)
     seal = db.execute(
         select(Build.published_digest, Build.storage_backend, Build.online_recall)
-        .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
         .where(
             Build.project_id == pid,
-            CurrentRelease.project_id == pid,
             Build.release_id == frozen["release_id"],
             Build.stage == "published",
             Build.a_version == frozen["a_snapshot_ref"],
             Build.b_version == frozen["b_snapshot_ref"],
-            Build.c_commit == frozen["base_c_commit"],
+            Build.c_commit == frozen.get("published_c_commit", frozen["base_c_commit"]),
         )
     ).one_or_none()
+    current = db.get(CurrentRelease, pid, populate_existing=True)
     if (
         not project
+        or not current
         or project.status != "active"
         or project.project_type != frozen["project_type"]
-        or (project.git_head or "empty_tree") != frozen["base_c_commit"]
         or not seal
         or seal.published_digest != frozen["manifest_digest"]
         or seal.storage_backend != frozen["backend"]
         or seal.online_recall is False
     ):
         raise _stale()
+    stale = (
+        current.release_id != frozen["release_id"]
+        or (project.git_head or "empty_tree") != frozen["base_c_commit"]
+    )
     if project.project_type == "warehouse":
-        if settings is None:
+        if settings is None or not frozen["b_snapshot_ref"]:
             raise _stale()
+        frozen_batch = db.get(
+            DtbPullBatch, frozen["b_snapshot_ref"], options=BATCH_SUMMARY, populate_existing=True
+        )
         batch = latest_success(db, pid)
         cfg = db.get(DtbPullConfig, pid, populate_existing=True)
         if (
             not batch
-            or batch.batch_id != frozen["b_snapshot_ref"]
+            or not frozen_batch
+            or frozen_batch.project_id != pid
+            or frozen_batch.snapshot_status != "imported"
             or batch.snapshot_status != "imported"
             or not cfg
             or cfg.baseline_pending
             or cfg.scope_hash != batch.scope_hash
+            or frozen_batch.scope_hash != cfg.scope_hash
+            or scope_reset_since(db, frozen_batch)
             or cfg.approved_scope_hash != cfg.scope_hash
             or not _scope(cfg, settings)[1]
         ):
             raise _stale()
+        stale |= batch.batch_id != frozen["b_snapshot_ref"]
     elif frozen["b_snapshot_ref"] is not None:
         raise _stale()
-
-
-def reauthorize(db, *, user_id, frozen, settings=None):
-    """Check live grants, publication and all source versions before returning ledger detail."""
-    _authorized_project(db, user_id, frozen, settings)
-    if current_snapshot_ref(db, frozen["project_id"]) != frozen["a_snapshot_ref"]:
+    if stale and not metadata_only:
         raise _stale()
+    return stale
+
+
+def _require_additions_only(db, pid, previous, current):
+    # Replay both cutoffs to detect missing events or unrecorded changes to live documents.
+    if not previous or not isinstance(previous, str):
+        raise _stale()
+    try:
+        resolve_snapshot_ref(db, pid, previous)
+        resolve_snapshot_ref(db, pid, current)
+    except AppError as exc:
+        raise _stale() from exc
+    cutoff = 0 if previous == "a_snap_empty" else int(previous.split("_")[2])
+    event = ZoneASnapshotEvent
+    if _last_event(db, pid) <= cutoff or db.scalar(
+        select(event.event_id)
+        .where(event.project_id == pid, event.event_id > cutoff, event.kind != "added")
+        .limit(1)
+    ):
+        raise _stale()
+    # Freezing changes document flags without emitting a snapshot event.
+    if db.scalar(select(ZoneADocument.doc_id).filter_by(project_id=pid, is_frozen=True).limit(1)):
+        raise _stale()
+    flags = select(AuthAuditLog.audit_id).where(
+        AuthAuditLog.action == "zone_a_document_flags_updated",
+        # IAM keeps only the first 47 characters of long compound audit reasons.
+        AuthAuditLog.reason_code.startswith((pid + ":")[:47], autoescape=True),
+    )
+    if cutoff:
+        flags = flags.where(
+            AuthAuditLog.created_at
+            >= select(event.created_at)
+            .where(event.project_id == pid, event.event_id == cutoff)
+            .scalar_subquery()
+        )
+    if db.scalar(flags.limit(1)):
+        raise _stale()
+
+
+def reauthorize(db, *, user_id, frozen, settings=None, metadata_only=False):
+    """Never relax live grants, sealed source integrity or withdrawal checks."""
+    stale = _authorized_project(db, user_id, frozen, settings, metadata_only=metadata_only)
+    pid = frozen["project_id"]
+    current = current_snapshot_ref(db, pid)
+    if current != frozen["a_snapshot_ref"]:
+        if not metadata_only:
+            raise _stale()
+        _require_additions_only(db, pid, frozen["a_snapshot_ref"], current)
+        return True
+    return stale
 
 
 def _original(mention, meta, data):
@@ -194,7 +257,11 @@ def _iter_sources(
         )
     )
     terms = {t.strip().casefold() for t in ([target] if isinstance(target, str) else target)}
-    if actual != frozen or not view.a_recall_enabled or not terms or "" in terms:
+    # Reanalysis can pin a newer Git head while S07 still serves the sealed A/B inputs.
+    binding = frozen.copy()
+    if "published_c_commit" in binding:
+        binding["base_c_commit"] = binding.pop("published_c_commit")
+    if actual != binding or not view.a_recall_enabled or not terms or "" in terms:
         raise frozen_sources._unavailable()
     items = (
         m

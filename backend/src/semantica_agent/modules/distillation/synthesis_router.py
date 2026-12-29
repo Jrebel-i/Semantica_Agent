@@ -28,6 +28,7 @@ from .synthesis_control import (
     visible_phase,
 )
 from .synthesis_review import (
+    BlockerKind,
     MigrationReviewRecord,
     ReviewKind,
     migration_outcome,
@@ -56,7 +57,7 @@ def _actor(request, project_id):
 
 
 @contextmanager
-def _read_run(request, project_id, run_id):
+def _read_run(request, project_id, run_id, *, metadata_only=False):
     actor = _actor(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
         from .synthesis_locks import lock_run
@@ -64,19 +65,22 @@ def _read_run(request, project_id, run_id):
         run = lock_run(db, run_id, pid=project_id, read=True)
         if not run or run.frozen.get("project_id") != project_id:
             raise AppError.not_found("SYNTHESIS_RUN_NOT_FOUND", "未找到该执行")
-        reauthorize(
-            db, settings=request.app.state.settings, user_id=actor.user.user_id, frozen=run.frozen
-        )
+        def check_baseline():
+            return reauthorize(
+                db, settings=request.app.state.settings, user_id=actor.user.user_id,
+                frozen=run.frozen, metadata_only=metadata_only and run.source == "migration",
+            )
+
+        stale = check_baseline()
         from .synthesis_records import verify_run_origin
 
         verify_run_origin(db, run, actor.user.user_id)
-        yield db, run
+        yield db, run, stale
         # SQLite ignores FOR SHARE. Check the version again after scanning the ledger.
         if db.scalar(select(Run.version).where(Run.run_id == run_id)) != run.version:
             raise _version_changed()
-        reauthorize(
-            db, settings=request.app.state.settings, user_id=actor.user.user_id, frozen=run.frozen
-        )
+        if check_baseline() != stale:
+            raise _version_changed()
 
 
 class SynthesisCoverage(BaseModel):
@@ -129,6 +133,10 @@ class SynthesisRunDetail(BaseModel):
     revision: int | None
     previous_id: str | None
     blocker: str | None
+    blocker_kind: BlockerKind | None
+    blocker_code: str | None
+    blocker_details: dict | None
+    baseline_stale: bool
     outcome: str | None = None
     review_kind: ReviewKind | None = None
     review_history: list[MigrationReviewRecord] = Field(default_factory=list)
@@ -143,8 +151,8 @@ def _reply(request, response, data):
 def get_synthesis_run_detail(
     request: Request, response: Response, project_id: str, synthesis_run_id: str
 ) -> ApiEnvelope[SynthesisRunDetail]:
-    with _read_run(request, project_id, synthesis_run_id) as (db, run):
-        return _reply(request, response, run_detail(db, run))
+    with _read_run(request, project_id, synthesis_run_id, metadata_only=True) as (db, run, stale):
+        return _reply(request, response, run_detail(db, run, baseline_stale=stale))
 
 
 def _planning_run_ids(db, run) -> set[str]:
@@ -215,7 +223,7 @@ def _public_target(db, run, *, restricted=None):
     return run.target
 
 
-def run_detail(db, run, *, restricted=None, proposals=None, histories=None):
+def run_detail(db, run, *, restricted=None, proposals=None, histories=None, baseline_stale=False):
     from .budget_ledger import _Scope
     from .synthesis_records import uncertain_summary
 
@@ -234,6 +242,7 @@ def run_detail(db, run, *, restricted=None, proposals=None, histories=None):
         )
     if histories is None:
         histories = review_history(db, [run])
+    review_kind = migration_review_kind(run)
     outcome = "pausing" if phase == "pausing" else migration_outcome(run, proposals)
     if outcome == "merged" and not run.proposal_id and set(stats["destinations"]) == {"reuse"}:
         outcome = "reused"
@@ -253,15 +262,17 @@ def run_detail(db, run, *, restricted=None, proposals=None, histories=None):
         manifest_digest=run.frozen["manifest_digest"],
         phase=phase,
         coverage=stats,
-        available_actions=[
-            a for a in actions(phase) if a != "cancel" or not migration_review_kind(run)
-        ],
-        review_kind=migration_review_kind(run),
+        available_actions=actions(phase, review_kind=review_kind, baseline_stale=baseline_stale),
+        baseline_stale=baseline_stale,
+        blocker_kind=run.blocker_kind,
+        blocker_code=run.blocker_code,
+        blocker_details=run.blocker_details,
+        review_kind=review_kind,
         review_history=histories.get(run.run_id, []),
         proposal_id=run.proposal_id,
         revision=run.revision,
         previous_id=run.previous_id,
-        blocker=stats["recovery"] or run.blocker,
+        blocker=run.blocker or stats["recovery"],
     )
 
 
@@ -588,7 +599,7 @@ def list_synthesis_evidence(
     page_size: int = Query(20, ge=1, le=100),
     expected_version: int | None = Query(None, ge=1),
 ) -> ApiEnvelope[SynthesisEvidencePage]:
-    with _read_run(request, project_id, synthesis_run_id) as (db, run):
+    with _read_run(request, project_id, synthesis_run_id) as (db, run, _):
         if expected_version is not None and run.version != expected_version:
             raise _version_changed()
         filters = [Evidence.run_id == run.run_id]

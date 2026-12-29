@@ -1063,7 +1063,7 @@ def finish_migration(client, *runs):
     execute(client, barrier.job_id)
 
 
-def migrate(client, key):
+def migrate(client, key, *, model=None):
     preview = data(client.post(TASKS + "/preview", json=dict(mode="full")))
     body = dict(mode="full", preview_digest=preview["preview_digest"], idempotency_key=key)
     task = data(client.post(TASKS, json=body))
@@ -1081,7 +1081,8 @@ def migrate(client, key):
             )
         assert jid, run
         result = analyze(
-            state.engine, state.settings, rid, client=MapClient(), job=claim_job(state.engine, jid)
+            state.engine, state.settings, rid, client=model or MapClient(),
+            job=claim_job(state.engine, jid),
         )
         results.append(result)
     finish_migration(client, *results)
@@ -1208,7 +1209,7 @@ def test_disagreement_preserves_both_originals(warehouse, sources, a, b):
         upload(client, name, [("订单金额", "definition", text)])
     build_release(client)
     (run,) = migrate(client, "review")
-    assert run["phase"] == "blocked" and run["blocker"].startswith("业务分歧"), run
+    assert run["phase"] == "blocked" and run["blocker_kind"] == "conflict", run
     assert run["review_kind"] == "conflict"
     evidence = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence"))
     assert {r["rules"][0]["conflict_quote"] for r in evidence["items"]} == {a, b}
@@ -1827,9 +1828,9 @@ def test_manual_metric_with_uncompiled_precision_blocks_scenario_but_reuses_rule
     build_release(client)
     runs = migrate(client, "manual")
     by_target = {r["target"]: r for r in runs}
-    assert "METRIC_CONFLICT" in by_target["GMV"]["blocker"]
-    assert "依赖指标" in by_target["大盘"]["blocker"]
+    assert by_target["GMV"]["blocker_code"] == "METRIC_CONFLICT"
     assert by_target["GMV"]["review_kind"] == "conflict"
+    assert by_target["大盘"]["blocker_kind"] == "dependency"
     assert by_target["大盘"]["review_kind"] == "evidence"
     assert by_target["订单编号"]["review_kind"] is None
     from semantica_agent.modules.distillation.evidence_ledger import Run
