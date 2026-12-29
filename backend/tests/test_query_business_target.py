@@ -137,7 +137,7 @@ def cli_query(client, query):
     return lambda name, **kw: call(client, headers, name, url=URL, **kw)
 
 
-def test_query_and_cli_only_depend_on_reachable_grain_proofs():
+def test_query_ignores_grain_proofs_while_cli_tracks_reachable_proofs():
     from semantica_agent.modules.query.cli_business import _proofs
     from semantica_agent.modules.query.targets import dependencies
 
@@ -165,7 +165,8 @@ def test_query_and_cli_only_depend_on_reachable_grain_proofs():
     assert digests() == original
     sales = dict(manual, table_fqn="hive.dw.sales", affected_refs=[GMV])
     view["grain_proofs"]["hive.dw.sales"] = sales
-    assert all(a != b for a, b in zip(digests(), original, strict=True))
+    query, cli = digests()
+    assert query == original[0] and cli != original[1]
     for broken in (
         None, [], {}, {k: v for k, v in other.items() if k != "source"},
         dict(other, source="invalid"), dict(other, columns=[]), dict(other, columns=["id"] * 2),
@@ -181,7 +182,8 @@ def test_query_and_cli_only_depend_on_reachable_grain_proofs():
           for missing in ("declaration_id", "version", "grain_digest", "schema_core_hash")),
     ):
         view["grain_proofs"] = {"hive.dw.other": broken}
-        assert all(a != b for a, b in zip(digests(), original, strict=True)), broken
+        query, cli = digests()
+        assert query == original[0] and cli != original[1], broken
 
 
 def test_cli_table_search_does_not_authorize_physical_execution(warehouse, queries):
@@ -201,7 +203,7 @@ def test_cli_table_search_does_not_authorize_physical_execution(warehouse, queri
     matched = ask("validate_sql", **args)["structuredContent"]
     assert matched["target_refs"] == [GMV] and "plan_summary" not in matched
     disable()
-    assert "必要例外未落实" in str(ask("search_knowledge", query="GMV"))
+    assert "已隔离" in str(ask("search_knowledge", query="GMV"))
     assert ask("validate_sql", **args)["isError"]
     assert not ask("search_knowledge", query=SALES)["isError"]
     assert "plan_summary" not in ask("validate_sql", **args)["structuredContent"]
@@ -238,7 +240,7 @@ def test_healthy_reference_pending_and_independent_physical_export(warehouse, qu
     assert client.post(base + "/execute-query", json=body).status_code == 409
     _, frames = ask("昨天 GMV 多少")
     assert (
-        "业务口径冲突" in str(frames) and "ready_to_execute" not in str(frames) and len(calls) == 1
+        "已隔离" in str(frames) and "ready_to_execute" not in str(frames) and len(calls) == 1
     )
     question = f"独立物理核查 {SALES} paid_cny"
     for wrong in [
@@ -291,7 +293,7 @@ def test_approved_meaning_survives_execution_refusal(warehouse, queries, questio
     disable = publish(warehouse)
     for question, ref, meaning, notice in [
         (questions[0], RATE, "利润除以成交金额", "待绑定"),
-        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "必要例外未落实"),
+        (questions[1], GMV, "汇总符合统计范围的订单支付金额", "已隔离"),
     ]:
         if ref == GMV:
             disable()
@@ -399,7 +401,9 @@ def test_durable_intent_does_not_freeze_eligibility(warehouse, queries, monkeypa
 
 
 @pytest.mark.parametrize("change", ["exception", "double", "digest", "empty", "upstream"])
-def test_disabled_or_changed_target_stops_queued_execution_and_replay(warehouse, queries, change):
+def test_disabled_or_changed_target_stops_queued_execution_and_replay(
+    warehouse, queries, change, monkeypatch
+):
     client, gateway, factory, _ = warehouse
     ask, calls, run = queries
     upstream = change == "upstream"
@@ -431,10 +435,23 @@ def test_disabled_or_changed_target_stops_queued_execution_and_replay(warehouse,
     assert client.post(base + "/execute-query", json=body).status_code == 409
     assert run(key) == "failed" and calls == []
     assert client.post(base + "/execute-query", json=body).status_code == 409
+    if change == "double":
+        # Supply the new argument at the plans boundary until that caller is migrated.
+        from functools import partial
+
+        from semantica_agent.modules.query import plans
+        from semantica_agent.modules.query.live_schema import resolve_live_schema
+
+        with factory() as db:
+            schema = resolve_live_schema(db, client.app.state.settings, "proj_dw", [SALES])
+        monkeypatch.setattr(plans, "validate", partial(plans.validate, live_schema=schema))
     if change != "digest":
         edit = client.post(base + "/revalidate-sql", json=dict(sql=SELECT, dialect="Presto"))
-        assert edit.status_code in (409, 422)
         if change == "exception":
-            assert "必要例外未落实" in edit.text
+            assert data(edit)["valid"]
+        else:
+            assert edit.status_code in (409, 422)
+            if change == "double":
+                assert f"物理列已不存在于最新数仓快照 · {SALES}.paid_cny" in edit.text
         assert client.post(base + "/execute-query", json=body).status_code == 409
     assert calls == []

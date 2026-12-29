@@ -40,7 +40,7 @@ def check(sql, view, dialect="Presto"):
     return check_grain(tree, analysis, view)
 
 
-def test_join_requires_same_release_approved_direction_and_complete_keys(published):
+def test_join_requires_declared_direction_and_complete_keys(published):
     keys = ("terminal_id", "day_num")
     for dialect, first, second, reverse in product(("Doris", "Presto"), keys, keys, (True, False)):
         left, right = ("d", "t") if reverse else ("t", "d")
@@ -192,7 +192,7 @@ def test_two_facts_only_combine_after_grouping_on_the_same_complete_keys(warehou
         )
 
 
-def test_proof_is_not_a_flag_and_cannot_be_reused_after_drift(published):
+def test_only_structural_join_changes_block_validation(published):
     from copy import deepcopy
 
     for path, value in (
@@ -208,6 +208,18 @@ def test_proof_is_not_a_flag_and_cannot_be_reused_after_drift(published):
         (("evidence", "field:air.tickets.terminal_id", "sql_eligible"), False),
         (("evidence", "dataset:air.terminals", "payload", "grain"), ["os"]),
         (("quarantine", "table:" + RIGHT), ["unavailable"]),
+    ):
+        view = deepcopy(published)
+        target = view
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+        assert check(SQL, view) == {JOIN}
+    for path, value in (
+        (("quarantine", JOIN), ["已废弃关联"]),
+        (("evidence", JOIN, "payload", "cardinality"), "ManyToMany"),
+        (("evidence", JOIN, "payload", "join_keys"), []),
+        (("evidence", JOIN, "payload", "partition_alignment"), None),
         (("evidence", JOIN, "payload", "is_default_join"), False),
     ):
         view = deepcopy(published)

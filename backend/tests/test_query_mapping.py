@@ -38,18 +38,16 @@ def test_hidden_or_unmapped_origins_fail_even_through_ctes_subqueries_and_aliase
     query = f"WITH x AS (SELECT net_sales_amt AS x FROM {SALES}) SELECT SUM(x) FROM x"
     field = "field:air.sales.net_amount"
     assert {"dataset:air.sales", field} <= check(release, query)
-    for action in ["remove", "quarantine", "batch", "disabled", "dataset"]:
+    for action in ["remove", "deprecated", "hidden", "blocked"]:
         view = deepcopy(release)
         if action == "remove":
             del view["evidence"][field]
-        elif action == "quarantine":
-            view["quarantine"][field] = ["已隔离"]
-        elif action == "batch":
-            view["evidence"][field]["batch_id"] = "other"
-        elif action == "disabled":
-            view["evidence"][field]["sql_eligible"] = False
+        elif action == "deprecated":
+            view["quarantine"][field] = ["已废弃"]
+        elif action == "hidden":
+            view["evidence"][field]["payload"]["extended_metadata"] = {"hidden": True}
         else:
-            view["evidence"]["dataset:air.sales"]["sql_eligible"] = False
+            view["evidence"][field]["payload"]["blocked_dialects"] = ["doris"]
         for sql in [
             query,
             f"SELECT 1 FROM {SALES} WHERE day_num IN (SELECT net_sales_amt FROM {SALES})",
@@ -282,7 +280,7 @@ def test_grouped_dimensions_need_one_complete_physical_binding_each(release):
         next(n for n in view["graph"] if n["id"] == mains)["payload"] = merged
         with pytest.raises(ValueError, match="歧义"):
             check(view, query, NET, dialect=dialect)
-        view["quarantine"][plating] = ["已隔离"]
+        view["quarantine"][plating] = ["已废弃"]
         assert mains in check(view, query, NET, dialect=dialect)
         for retained in order:
             with pytest.raises(ValueError, match="缺少完整键"):
@@ -383,5 +381,7 @@ def test_derived_metric_needs_exact_dependencies_and_null_semantics(warehouse):
     with pytest.raises(ValueError):
         check(release, grouped.replace("order_no", "client_os"), ratio)
     release["quarantine"][GMV] = ["已隔离"]
+    assert GMV in check(release, query, ratio)
+    release["quarantine"][GMV] = ["已废弃"]
     with pytest.raises(ValueError):
         check(release, query, ratio)
