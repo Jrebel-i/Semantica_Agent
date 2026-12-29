@@ -44,7 +44,6 @@ export const WORKBENCH_VIEWS: ReadonlyArray<ViewDefinition> = [
     subViews: [
       { id: 'pipeline', label: '双轨构建' },
       { id: 'dtb-pull', label: 'DTB 定时拉取' },
-      { id: 'diff', label: '快照差异' },
     ],
   },
   {

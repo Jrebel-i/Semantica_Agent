@@ -6,6 +6,7 @@ import { buildWorkbenchPath, getViewDefinition, type WorkbenchViewId } from './r
 export function canOpen(session: SessionData | null, project: ProjectItem | null,
   view: WorkbenchViewId, subView: string | null = null) {
   if (!canAccessView(session, view, project?.project_id ?? null)) return false;
+  if (subView !== null && !getViewDefinition(view).subViews?.some(row => row.id === subView)) return false;
   if (view === 'settings' || view === 'governance') return true;
   if (!project || (project.status !== 'active' && project.status !== 'archived')) return false;
   if (project.status === 'archived' && view === 'builds' && subView === 'dtb-pull') return false;
@@ -23,7 +24,7 @@ export function navigation(session: SessionData | null, project: ProjectItem | n
   const destinations = (view: WorkbenchViewId): Destination[] => {
     const def = getViewDefinition(view);
     const rows = def.subViews ?? [{ id: null, label: def.label }];
-    return rows.filter(row => row.id !== 'mapping' && !(view === 'builds' && row.id === 'diff') && canOpen(session, project, view, row.id))
+    return rows.filter(row => row.id !== 'mapping' && canOpen(session, project, view, row.id))
       .map(row => ({ view, subView: row.id, label: row.label,
         path: buildWorkbenchPath({ projectId: project?.project_id, view, subView: row.id }) }));
   };

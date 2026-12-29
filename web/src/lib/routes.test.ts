@@ -37,15 +37,6 @@ describe('parseWorkbenchPath', () => {
     },
     { pathname: '/p/air-dw/knowledge/mapping', expected: { projectId: 'air-dw', view: 'knowledge', subView: 'mapping', isUnknownPath: false } },
     {
-      pathname: '/p/air-dw/builds/diff',
-      expected: {
-        projectId: 'air-dw',
-        view: 'builds',
-        subView: 'diff',
-        isUnknownPath: false,
-      },
-    },
-    {
       pathname: '/p/air-dw/distillation/alignment',
       expected: {
         projectId: 'air-dw',
@@ -68,6 +59,7 @@ describe('parseWorkbenchPath', () => {
     '/p/bad$project/ask',
     '/p/air-dw/unknown-view',
     '/p/air-dw/knowledge/unknown-sub',
+    '/p/air-dw/builds/diff',
     '/p/air-dw/settings/extra',
   ])('flags invalid or unknown path %s', (pathname) => {
     const parsed = parseWorkbenchPath(pathname);
@@ -91,15 +83,15 @@ describe('buildWorkbenchPath', () => {
       expected: '/settings',
     },
     {
-      input: { projectId: 'bad/id', view: 'builds', subView: 'diff' },
-      expected: '/builds/diff',
+      input: { projectId: 'bad/id', view: 'builds', subView: 'pipeline' },
+      expected: '/builds/pipeline',
     },
   ])('builds path $expected', ({ input, expected }) => {
     expect(buildWorkbenchPath(input)).toBe(expected);
   });
 });
 
-it('keeps historical comparisons reachable only by deep link', () => {
+it('allows only registered build pages in navigation and direct access', () => {
   const project = catalogWarehouse();
   const session = {
     session_id: 'test', expires_at_utc: '2026-12-01T00:00:00Z',
@@ -111,8 +103,7 @@ it('keeps historical comparisons reachable only by deep link', () => {
   for (const list of [nav.all, nav.sidebarGroups.flatMap(group => group.items)]) {
     expect(list.filter(item => item.view === 'builds').map(item => item.subView)).toEqual(['pipeline', 'dtb-pull']);
   }
-  expect(canOpen(session, project, 'builds', 'diff')).toBe(true);
-  expect(sanitizeWorkbenchSearch('?job_id=job_history')).toBe('?job_id=job_history');
+  expect(canOpen(session, project, 'builds', 'diff')).toBe(false);
 });
 
 describe('sanitizeWorkbenchSearch', () => {

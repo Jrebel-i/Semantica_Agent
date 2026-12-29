@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { catalogWarehouse } from '../test/projectFixtures';
-import { BuildDiffPanel } from './BuildDiffPanel';
 import { BuildPanel } from './BuildPanel';
 import { PromotionPlannerPanel } from './PromotionPlannerPanel';
 
@@ -228,58 +227,13 @@ it.each([{ type: 'knowledge_only' }, { status: 'archived' }] as const)('hides R0
   expect(screen.queryByText(/R0/)).toBeNull();
 });
 
-it('opens a historical job link and shows grouped current impacts on both build screens', async () => {
+it('shows grouped current impacts on the warehouse build page', async () => {
   const data = { ...page, root_cause_count: 4, root_cause_groups: [{
     id: 'missing', cause_code: 'b1_missing_column', root_ref: ref, reason: '缺少退款列',
     trigger_evidence: '批次 2', affected_count: 1, affected_refs: [ref],
   }] };
   const fetch = vi.fn().mockImplementation(async () => response(data));
   vi.stubGlobal('fetch', fetch);
-  const view = render(builds());
+  render(builds());
   expect(await screen.findByText('根因故障 · 4')).toBeVisible();
-  view.unmount();
-  render(<MemoryRouter initialEntries={['/p/proj_dw/builds/diff?job_id=job_history']}>
-    <BuildDiffPanel warehouse projectId="proj_dw" canAlign />
-  </MemoryRouter>);
-  expect(await screen.findByText('根因故障 · 4')).toBeVisible();
-  expect(screen.getByText(/快照差异仅用于历史构建追溯/)).toBeVisible();
-  expect(fetch.mock.calls.at(-1)?.[0]).toContain('job_id=job_history');
-});
-
-it('BuildDiffPanel for warehouse projects requests cause_version=2, renders independent causes, and honors warehouse toggle', async () => {
-  const fetch = vi.fn().mockImplementation(async () => response({
-    ...page,
-    impacts: [{
-      ref: 'metric:air__rate',
-      status: 'quarantine',
-      causes: [{
-        id: 'b1_missing_column',
-        cause_code: 'b1_missing_column',
-        ref: 'metric:air__rate',
-        definition_sha256: 'b'.repeat(64),
-        reason: '字段 deleted_col 已下线',
-        trigger_evidence: '批次 2',
-        recovery_basis: null,
-      }],
-    }],
-  }));
-  vi.stubGlobal('fetch', fetch);
-  const view = render(<MemoryRouter><BuildDiffPanel warehouse projectId="proj_dw" canAlign /></MemoryRouter>);
-  const summary = await screen.findByRole('button', { name: /metric:air__rate · 禁止取数/ });
-  await userEvent.click(summary);
-  expect(screen.getByText('B1 缺列')).toBeVisible();
-  expect(fetch.mock.calls[0][0]).toContain('cause_version=2');
-
-  // 非数仓 / 切换 warehouse=false 时重新请求且不附带 cause_version=2
-  view.rerender(<MemoryRouter><BuildDiffPanel warehouse={false} projectId="proj_dw" canAlign /></MemoryRouter>);
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-  expect(fetch.mock.calls[1][0]).not.toContain('cause_version=2');
-
-  // 省略 warehouse 时与 false 等价，向后兼容不重复请求且不附带 cause_version=2
-  view.rerender(<MemoryRouter><BuildDiffPanel projectId="proj_dw" canAlign /></MemoryRouter>);
-  expect(fetch).toHaveBeenCalledTimes(2);
-  cleanup();
-  render(<MemoryRouter><BuildDiffPanel projectId="proj_dw" canAlign /></MemoryRouter>);
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
-  expect(fetch.mock.calls[2][0]).not.toContain('cause_version=2');
 });

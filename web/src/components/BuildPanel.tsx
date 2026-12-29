@@ -3,7 +3,6 @@ import { useDraftDismissal } from './useDraftDismissal';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AssetImpacts } from './AssetImpacts';
-import { BuildImpact } from './BuildDiffPanel';
 import { ArrowRight, Files, Layers, RefreshCw, Send } from 'lucide-react';
 import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
@@ -11,7 +10,7 @@ import { StatusBadge } from './ui/StatusBadge';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
 import {
-  listBuilds, rollbackRelease, startBuild, type RollbackPreview, type BuildMode, type BuildItem, type BuildPage,
+  listBuilds, rollbackRelease, startBuild, type RollbackPreview, type BuildMode, type BuildItem, type BuildPage, type BuildDiff,
 } from '../lib/buildsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { DocumentPolicy, policyLabel } from './DocumentPolicy';
@@ -40,6 +39,40 @@ function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['targ
       <p>复用向量 {release.reused_chunks ?? '未记录'}</p>
       <p>完整性 · {release.integrity ? integrityLabels[release.integrity] : '未记录'}</p>
     </>
+  );
+}
+
+const gates: Record<string, string> = { blocked: '全局阻断', failed: '构建失败', ready: '待发布', published: '已发布' };
+
+function Values({ title, rows }: { title: string; rows: string[] }) {
+  return (
+    <div>
+      <h4 className="font-semibold">{title}</h4>
+      {rows.length ? (
+        <ul className="max-h-44 list-disc space-y-1 overflow-auto pl-5">
+          {rows.map((row, index) => <li key={index}>{row}</li>)}
+        </ul>
+      ) : <p className="text-[var(--muted)]">暂无记录</p>}
+    </div>
+  );
+}
+
+function BuildImpact({ report }: { report: BuildDiff }) {
+  const disabled = Object.entries(report.disabled).map(([ref, reasons]) => `${ref} · ${reasons.join('、')}`);
+  return (
+    <Panel className="space-y-3" title={`影响范围 · ${report.job_id}`} badge={
+      <StatusBadge tone={report.gate === 'published' ? 'green' : report.gate === 'ready' ? 'info' : 'danger'}>
+        {gates[report.gate] ?? report.gate}
+      </StatusBadge>
+    }>
+      {report.stale && <Notice tone="warning">报告已过期，仅供追溯。</Notice>}
+      {!report.impact_known && <Notice tone="warning">影响范围未知，以下仅列出已确认的对象。</Notice>}
+      <div className="grid gap-4 md:grid-cols-2">
+        {report.documents.length > 0 && <Values title="A 区文档变更" rows={report.documents} />}
+        <Values title="受影响对象" rows={report.affected} />
+        {disabled.length > 0 && <Values title="禁用的 SQL 路径及原因" rows={disabled} />}
+      </div>
+    </Panel>
   );
 }
 
@@ -409,8 +442,7 @@ function ProjectBuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           )}
           {warehouse && (
             <Link className="inline-block text-[var(--accent)] underline underline-offset-4"
-              to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'diff' })
-                + '?job_id=' + encodeURIComponent(job.job_id)}>查看历史快照追溯</Link>
+              to={buildWorkbenchPath({ projectId: project.project_id, view: 'distillation', subView: 'alignment' })}>前往 B-C 对齐工作台</Link>
           )}
           {job.status === 'failed' && (
             <Notice role="note" tone="danger" action={

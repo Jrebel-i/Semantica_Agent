@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
 import { RequestGenerationGuard, reportUnauthorized, type ApiRequestOptions } from '../lib/apiClient';
-import { listBuilds, type BuildPage } from '../lib/buildsApi';
+import { listBuilds, type BuildDiff, type BuildPage } from '../lib/buildsApi';
 import { confirmGrains, fetchZoneBCatalogTree, listTemplates, loadGrains, loadTable, startColdstart } from '../lib/coldstartApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { isValidGrainResult, type GrainAction, type GrainDeclarationItem, type ZoneBCatalogTableEntry } from '../lib/warehouseApi';
@@ -79,14 +79,12 @@ function validJob(job: Schema['BuildItem']) {
     (job.online_recall == null || typeof job.online_recall === 'boolean') &&
     [job.a_version, job.b_version, job.c_commit, job.release_id, job.failure].every(nullableText);
 }
-function validDiff(diff: Schema['BuildDiff']) {
+function validDiff(diff: BuildDiff) {
   return !!diff && [diff.job_id, diff.base_release_id, diff.c_commit, diff.a_snapshot, diff.rules_version,
     diff.policy_version, diff.generated_at, diff.gate].every(text) &&
     [diff.base_snapshot_id, diff.target_snapshot_id, diff.scope_hash].every(nullableText) &&
     dictionary(diff.counts) && Object.values(diff.counts).every(count) && dictionary(diff.disabled) && Object.values(diff.disabled).every(strings) &&
-    strings(diff.affected) && strings(diff.documents) && typeof diff.impact_known === 'boolean' && typeof diff.stale === 'boolean' &&
-    (diff.next_cursor === null || count(diff.next_cursor)) && Array.isArray(diff.entries) && diff.entries.every(item => item &&
-      [item.table_ref, item.diff_type, item.risk].every(text) && [item.reasons, item.evidence, item.paths, item.fields].every(strings));
+    strings(diff.affected) && strings(diff.documents) && typeof diff.impact_known === 'boolean' && typeof diff.stale === 'boolean';
 }
 function validImpact(impact: Schema['AssetImpact']) {
   return !!impact && text(impact.ref) && ['hidden', 'quarantine', 'recovered'].includes(impact.status) &&
