@@ -16,6 +16,8 @@ from test_zone_c_git_commit import _air_docs
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds import pg_store, sources
+from semantica_agent.modules.builds.document_policy import check_coverage
 from semantica_agent.modules.builds.sources import compile_sources
 from semantica_agent.modules.distillation.models import DistillationRevision
 from semantica_agent.modules.projects.models import Project
@@ -103,7 +105,7 @@ def test_inaccessible_active_snapshot_is_not_an_empty_project(kb):
     assert compile_project(client)["a_version"] == version
 
 
-def prepare_warehouse(warehouse, *, ticket_grain=None):
+def prepare_warehouse(warehouse, *, ticket_grain=None, without_grain=False):
     client, gateway, factory, root = warehouse
     docs = _air_docs()
     template = gateway.tables_rows[0]
@@ -122,7 +124,7 @@ def prepare_warehouse(warehouse, *, ticket_grain=None):
                     "table_id": i + 101,
                     "table_name": ds["source"].split(".")[-1],
                     "column_name": name,
-                    "grain": grain if n == 1 else [],
+                    "grain": grain if n == 1 and not without_grain else [],
                     "seq_no": 10001 if name == "day_num" else n,
                     "data_type": "BIGINT" if name.endswith(("_cnt", "_amt")) else "STRING",
                 }
@@ -144,7 +146,111 @@ def prepare_warehouse(warehouse, *, ticket_grain=None):
     return batch
 
 
-def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(warehouse):
+def test_structural_index_and_pg_projection_without_grain_or_join_proofs(warehouse):
+    client = warehouse[0]
+    batch = prepare_warehouse(warehouse, without_grain=True)
+    view = compile_project(client, "proj_dw")
+    nodes = {node["id"]: node for node in view["graph"]}
+    chunks = {chunk["source"] for chunk in view["chunks"]}
+    join = "join:air__ticket_terminal"
+    binding = "binding:air__terminal_android"
+    table = "hive.air_dw.dim_client_terminal"
+    table_node = nodes["table:" + table]
+    assert not table_node["payload"]["grain_candidates"]
+    bound = ("dataset:air.terminals", "field:air.terminals.os", binding)
+    for ref in (*bound, "metric:air__net_sales_amt", join):
+        assert nodes[ref]["sql_eligible"] is True
+        assert ref in chunks
+        item = view["evidence"][ref]
+        assert item["status"] == "valid" and item["sql_eligible"] is True
+        assert item["batch_id"] == batch["batch_id"]
+    for ref in bound:
+        item = view["evidence"][ref]
+        assert item["table_ref"] == table
+        assert item["schema_core_hash"] == table_node["schema_core_hash"]
+    assert view["evidence"][binding]["column"] == "os_platform_code"
+    assert view["build_contract_version"] == "s18.0"
+    assert view["parser_versions"]["compiler"] == 2
+    assert not {"join_proofs", "join_failures", "grain_proofs"}.intersection(view)
+
+    view["index_config"] = dict(
+        backend="postgresql",
+        model="fixture",
+        dim=32,
+        model_version="1",
+        preprocessing_version="1",
+        card_version="1",
+        tokenizer_version="1",
+    )
+    view["dictionary"] = []
+    projection = pg_store._project(view)
+    assert ("graph", join) in projection.members
+    assert any(card["source_ref"] == join for card in projection.cards.values())
+    view["join_proofs"] = {
+        join: dict(scope=dict(project_id="proj_dw", ref=join), report_sha256="0" * 64)
+    }
+    with pytest.raises(ValueError, match="mismatched join proof"):
+        pg_store._project(view)
+
+
+def test_missing_table_keeps_declared_evidence_without_dangling_graph_edges(warehouse, monkeypatch):
+    client = warehouse[0]
+    prepare(warehouse)
+    commit_adp(client, native_files())
+    table = "hive.air_dw.eligible_orders"
+    original = sources._warehouse
+
+    def dropped_table(session, settings, project_id, view, nodes):
+        original(session, settings, project_id, view, nodes)
+        nodes.pop("table:" + table)
+        view["chunks"] = [c for c in view["chunks"] if c["source"] != "table:" + table]
+
+    monkeypatch.setattr(sources, "_warehouse", dropped_table)
+    view = compile_project(client, "proj_dw")
+    nodes = {node["id"]: node for node in view["graph"]}
+    ref = "dataset:air_order.orders"
+    assert view["coverage_index"][table]["dataset_refs"] == [ref]
+    assert "table:" + table in view["evidence"][ref]["sources"]
+    assert view["evidence"][ref]["schema_core_hash"] is None
+    assert nodes[ref]["sql_eligible"] and any(c["source"] == ref for c in view["chunks"])
+    for node in nodes.values():
+        for source in node["sources"]:
+            assert node["id"] in nodes[source]["reverse_refs"]
+
+
+def test_deprecated_definition_is_quarantined(kb, monkeypatch):
+    client, _ = kb
+    ref = "concept:air__order_code"
+    original = sources.build_assets
+
+    def deprecated_assets(*args, **kwargs):
+        assets = original(*args, **kwargs)
+        assets[ref].payload["deprecated"] = {"reason": "历史定义"}
+        return assets
+
+    commit_adp(client, [native_files()[0]], project="proj_kb")
+    monkeypatch.setattr(sources, "build_assets", deprecated_assets)
+    view = compile_project(client)
+    assert view["quarantine"][ref] == ["已废弃：历史定义"]
+    assert all(node["id"] != ref for node in view["graph"])
+    assert all(chunk["source"] != ref for chunk in view["chunks"])
+
+
+def test_coverage_ignores_legacy_quarantine_but_rejects_lost_or_stale_targets():
+    ref = "metric:air__gmv"
+    path = "semantic_models/air_order.semantic_model.yaml"
+    node = dict(id=ref, zone="C", file_path=path)
+    review = dict(anchors=[["doc", "version"]])
+    active = dict(graph=[node], reviews={path: review}, evidence={}, quarantine={})
+    legacy = dict(active, graph=[], evidence={ref: node}, quarantine={ref: ["unverified"]})
+    check_coverage(legacy, active)
+    with pytest.raises(AppError):
+        check_coverage(active, legacy)
+    with pytest.raises(AppError):
+        check_coverage(active, dict(active, reviews={path: dict(review, stale_targets=[ref])}))
+
+
+def test_delivery_is_verified_and_self_asserted_join_is_rejected(warehouse):
     client, _, _, root = warehouse
     batch = prepare(warehouse)
     files = native_files()

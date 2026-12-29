@@ -3,7 +3,6 @@
 import hashlib
 import json
 from collections import defaultdict
-from dataclasses import asdict
 from functools import cache
 from itertools import batched
 
@@ -24,7 +23,7 @@ from semantica_agent.modules.documents.parser import PARSER_VERSION
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.baselines import current_files
 from semantica_agent.modules.semantics.batch_validator import _own_payload
-from semantica_agent.modules.semantics.ledger import analyze
+from semantica_agent.modules.semantics.dependencies import index_dependencies
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCCommitRun
 from semantica_agent.modules.semantics.native import REVISION, validate_tree
@@ -279,7 +278,7 @@ def _warehouse(session, settings, project_id, view, nodes):
     }
     for table in tables:
         b1 = load_strict_yaml(table.b1_ossie_yaml)
-        # The ledger checks derived columns. They must describe the delivered B1 exactly.
+        # Derived columns must describe the delivered B1 exactly.
         columns = [b1_column(c) for c in json.loads(table.columns_json)]
         if (
             b1["table_fqn"] != table.table_fqn
@@ -661,58 +660,14 @@ def _coverage_index(assets, evidence, nodes):
     }
 
 
-def _semantics(
-    session, settings, project, view, files, nodes, allow_stale, actor_user_id, grain_permission
-):
+def _semantics(session, settings, project, view, files, nodes, allow_stale):
     docs = _tree(session, settings, project, view, files)
-    proofs = {}
-    assets = analyze(
-        session,
-        project,
-        docs,
-        view["b_version"],
-        include_yaml=False,
-        grain_proofs=proofs,
-        actor_user_id=actor_user_id,
-        grain_permission=grain_permission,
-    )
-    # A reviewed declaration can precede the first logical dataset. Freeze only
-    # confirmed tables, leaving the rest of the catalog available to discovery.
-    modeled = {a.table_ref for a in assets.values() if a.kind == "dataset"}
-    unmodeled = {
-        n["payload"]["table_fqn"]: n
-        for n in nodes.values()
-        if n["zone"] == "B" and n["id"].removeprefix("table:") not in modeled
+    assets = build_assets(docs, include_yaml=False)
+    index_dependencies(assets)
+    active_assets = {
+        ref: asset for ref, asset in assets.items() if "deprecated" not in asset.payload
     }
-    if unmodeled:
-        from ..warehouse.grain import load_grain_declarations, resolve_grain_proof
-
-        declarations = load_grain_declarations(
-            session,
-            project.project_id,
-            view["b_version"],
-            view["scope_hash"],
-            [name for name, node in unmodeled.items() if not node["payload"]["grain_candidates"]],
-            actor_user_id=actor_user_id,
-            permission=grain_permission,
-        )
-        for name, node in unmodeled.items():
-            raw = node["payload"]["grain_candidates"]
-            if not raw and name not in declarations:
-                continue
-            proof = resolve_grain_proof(
-                session,
-                project_id=project.project_id,
-                batch_id=view["b_version"],
-                table_fqn=name,
-                scope_hash=view["scope_hash"],
-                schema_core_hash=node["schema_core_hash"],
-                raw_grain_candidates=raw,
-                declarations=declarations,
-            )
-            if proof:
-                proofs[name] = proof
-    view["metric_index"] = metric_index(assets)
+    view["metric_index"] = metric_index(active_assets)
     links = _reviewed_links(session, project.project_id, view, assets, files, allow_stale)
     paragraph_reviews = defaultdict(list)
     for row in view.get("evidence_manifest", []):
@@ -751,11 +706,19 @@ def _semantics(
         sources = set(asset.sources) | links[ref]
         if asset.kind == "dataset":
             sources.add("table:" + asset.table_ref)
+        elif asset.kind == "binding":
+            dataset = assets.get(f"dataset:{asset.dataset}")
+            field = assets.get(f"field:{asset.dataset}.{asset.field}")
+            asset.table_ref = dataset.table_ref if dataset else None
+            asset.column = field.column if field else None
+        if asset.table_ref:
+            table_node = nodes.get("table:" + asset.table_ref)
+            asset.schema_core_hash = table_node.get("schema_core_hash") if table_node else None
         if physical:
             view["evidence"][ref] = dict(
                 file_path=asset.file_path,
-                status=asset.status,
-                sql_eligible=asset.sql_eligible,
+                status="valid",
+                sql_eligible=True,
                 sources=sorted(sources),
                 table_ref=asset.table_ref,
                 column=asset.column,
@@ -763,15 +726,6 @@ def _semantics(
                 batch_id=view["b_version"],
                 payload=_own_payload(asset),
             )
-            if not asset.sql_eligible:
-                if asset.kind == "join" and asset.join_scope and not asset.join_proof:
-                    view.setdefault("join_failures", {})[ref] = (
-                        asset.payload.get("quality_report_sha256") or view["b_version"]
-                    )
-                view["quarantine"][ref] = sorted(asset.issues) or [asset.status]
-                continue
-        if asset.join_proof:
-            view.setdefault("join_proofs", {})[ref] = asset.join_proof
         nodes[ref] = dict(
             id=ref,
             zone="C",
@@ -780,7 +734,7 @@ def _semantics(
             file_path=asset.file_path,
             sources=sorted(sources),
             reverse_refs=asset.reverse_refs,
-            sql_eligible=physical and asset.sql_eligible,
+            sql_eligible=physical,
             payload=_own_payload(asset),
         )
         if asset.kind == "knowledge":
@@ -791,30 +745,8 @@ def _semantics(
                 ).removesuffix("\r")
                 _chunks(view, ref, "C", body, source_path=asset.file_path, **section)
             continue
-    view["coverage_index"] = _coverage_index(assets, view["evidence"], nodes)
-    from .diff import _walk
-    from .impacts import dependencies
+    view["coverage_index"] = _coverage_index(active_assets, view["evidence"], nodes)
     from .public_assets import definition
-
-    if proofs:
-        edges, _ = dependencies(view)
-        for ref, node in nodes.items():
-            for parent in node["sources"]:
-                edges[parent].add(ref)
-        for name, proof in sorted(proofs.items()):
-            if proof.source not in ("verified_declaration", "verified_b1"):
-                continue
-            key = "table:" + name
-            affected = sorted((_walk(edges, [key]) - {key}) & nodes.keys())
-            if name in unmodeled:
-                affected = [key]
-            if affected:
-                view.setdefault("grain_proofs", {})[name] = dict(
-                    asdict(proof),
-                    table_fqn=name,
-                    schema_core_hash=nodes[key]["schema_core_hash"],
-                    affected_refs=affected,
-                )
 
     for ref, node in nodes.items():
         if node["zone"] == "C" and node["kind"] != "knowledge":
@@ -841,7 +773,7 @@ def compile_sources(
         a_version=None,
         b_version=None,
         c_commit=project.git_head or "empty_tree",
-        build_contract_version="s17.5",
+        build_contract_version="s18.0",
         templates=dict(LAYER_VERSION_MAP),
         ossie_revision=REVISION,
         mapping_sha256=None,
@@ -855,7 +787,7 @@ def compile_sources(
         parser_versions={
             "document": PARSER_VERSION,
             "warehouse": VERSION,
-            "compiler": 1,
+            "compiler": 2,
             "chunk_size": _CHUNK_SIZE,
         },
         documents={},
@@ -877,17 +809,7 @@ def compile_sources(
                 and not latest_success(session, project.project_id)
             ):
                 _warehouse(session, settings, project.project_id, view, nodes)
-        _semantics(
-            session,
-            settings,
-            project,
-            view,
-            files,
-            nodes,
-            allow_stale,
-            actor_user_id,
-            grain_permission,
-        )
+        _semantics(session, settings, project, view, files, nodes, allow_stale)
         if "commit_review" not in view and project.git_head:
             from .events import project_group
 
@@ -902,7 +824,8 @@ def compile_sources(
             node["reverse_refs"] = []
         for ref in sorted(nodes):
             node = nodes[ref]
-            if node["kind"] in {"scenario", "pending_metric"}:
+            # Evidence retains declared dependencies even when a table has disappeared.
+            if node["zone"] == "C":
                 node["sources"] = [s for s in node["sources"] if s in nodes]
             for source in node["sources"]:
                 nodes[source]["reverse_refs"].append(ref)
