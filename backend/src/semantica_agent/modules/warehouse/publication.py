@@ -35,6 +35,23 @@ def lock_project(session: Session, project_id: str) -> None:
         )
 
 
+def latest_delivered_batch(db, project_id):
+    """Honor the delivery pointer, falling back to completion order for legacy projects."""
+    b, c = DtbPullBatch, DtbPullConfig
+    return db.execute(
+        select(b.batch_id, b.scope_hash)
+        .outerjoin(c, c.project_id == b.project_id)
+        .where(
+            b.project_id == project_id,
+            b.status == "succeeded",
+            b.snapshot_status == "imported",
+            c.current_batch_id.is_(None) | (c.current_batch_id == b.batch_id),
+        )
+        .order_by(b.finished_at.desc().nullslast(), b.created_at.desc(), b.batch_id.desc())
+        .limit(1)
+    ).first()
+
+
 def latest_success(
     session: Session, project_id: str, *, summary: bool = False
 ) -> DtbPullBatch | None:

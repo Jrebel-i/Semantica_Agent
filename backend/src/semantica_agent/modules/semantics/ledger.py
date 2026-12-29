@@ -226,7 +226,10 @@ def analyze(
             proofs = {} if grain_proofs is None else grain_proofs
             if batch and batch.project_id == project.project_id:
                 candidates = {}
+                modeled = {item.table_ref for item in items.values() if item.kind == "dataset"}
                 for name, table in tables.items():
+                    if name not in modeled:
+                        continue
                     try:
                         candidates[name] = json.loads(table.grain_candidates_json)
                     except (TypeError, ValueError):

@@ -86,7 +86,8 @@ def test_governance_rls(evolution_pg, project, pg):
     other = pid + "_other"
     data(client.post(BASE, json=dict(PAYLOAD, id=other)))
     with admin.connect() as db:
-        assert db.scalar(text("SELECT version_num FROM alembic_version")).startswith("0070")
+        head = db.scalar(text("SELECT version_num FROM alembic_version"))
+        assert head == "0071_zone_bc_reconcile_schema"
     policy = root + "/governance/policy"
     data(client.put(policy, json={"daily_llm_call_budget": 12}))
     now = datetime.now(UTC)
@@ -942,7 +943,7 @@ def test_new_import_supersedes_unstarted_scan(pg_warehouse, queued):
             "AUTO_ALIGNMENT_SUPERSEDED",
             0,
         )
-        assert db.get(alignment.Scan, "proj_dw").inputs["b_version"] == version
+        assert db.get(alignment.Scan, ("proj_dw", "c_head")).inputs["b_version"] == version
 
 
 def test_new_import_stages_latest_while_stale_scan_is_running(pg_warehouse, monkeypatch):
@@ -975,7 +976,7 @@ def test_new_import_stages_latest_while_stale_scan_is_running(pg_warehouse, monk
     with factory() as db:
         old = db.get(BackgroundJob, first["job_id"])
         assert (old.state, old.error_code, old.attempt) == ("failed", "ALIGNMENT_STALE", 1)
-        assert db.get(alignment.Scan, "proj_dw") is None
+        assert db.get(alignment.Scan, ("proj_dw", "c_head")) is None
         assert db.scalar(select(alignment.Target)) is None
         authorize_evolution_scope(db, project_id="proj_dw", actor_user_id=owner)
         assert (
@@ -988,7 +989,7 @@ def test_new_import_stages_latest_while_stale_scan_is_running(pg_warehouse, monk
         )
     run_alignment(client, second)
     with factory() as db:
-        assert db.get(alignment.Scan, "proj_dw").inputs["b_version"] == version
+        assert db.get(alignment.Scan, ("proj_dw", "c_head")).inputs["b_version"] == version
         assert db.scalar(select(alignment.Target)) is not None
 
 

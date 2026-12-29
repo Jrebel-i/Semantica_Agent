@@ -24,6 +24,7 @@ from sqlglot import exp
 
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.semantics.native import Invalid
+from semantica_agent.modules.semantics.physical_contracts import read_schema
 from semantica_agent.modules.semantics.scoped import _check_dataset_expression
 from semantica_agent.modules.semantics.scoped import predicate as scoped_predicate
 from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
@@ -243,20 +244,9 @@ class PinnedZoneBCatalog(_Pinned):
                 raise ValueError("the requested B snapshot is not imported")
             _, snapshot_status, batch_scope_hash = batch_row
 
-            freshest_batch_id = db.scalar(
-                select(DtbPullBatch.batch_id)
-                .where(
-                    DtbPullBatch.project_id == project_id,
-                    DtbPullBatch.snapshot_status == "imported",
-                )
-                .order_by(
-                    DtbPullBatch.finished_at.desc().nullslast(),
-                    DtbPullBatch.created_at.desc(),
-                    DtbPullBatch.batch_id.desc(),
-                )
-                .limit(1)
-            )
-            if freshest_batch_id != b_snapshot_ref:
+            from ..warehouse.publication import latest_delivered_batch
+
+            if latest_delivered_batch(db, project_id) != (b_snapshot_ref, batch_scope_hash):
                 raise ValueError("the requested B snapshot is stale")
 
             release_id = db.scalar(
@@ -1132,13 +1122,19 @@ def _table_from_row(
         if project_id is not None and row.project_id is None:
             updates["project_id"] = project_id
         return row.model_copy(update=updates) if updates else row
-    raw_columns = _row_collection(row, "columns")
-    if not isinstance(raw_columns, (list, tuple)) or not raw_columns:
-        raise ValueError("invalid pinned columns")
-    columns = [
-        item.get("column_name", item.get("name")) if isinstance(item, Mapping) else item
-        for item in raw_columns
-    ]
+    if isinstance(row, ZoneBTableSnapshot) or _row_value(row, "columns_json") is not None:
+        try:
+            columns = list(read_schema(row).columns)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ValueError("invalid pinned columns or B1 schema") from exc
+    else:
+        raw_columns = _row_collection(row, "columns")
+        if not isinstance(raw_columns, (list, tuple)) or not raw_columns:
+            raise ValueError("invalid pinned columns")
+        columns = [
+            item.get("column_name", item.get("name")) if isinstance(item, Mapping) else item
+            for item in raw_columns
+        ]
     if any(not isinstance(c, str) or not _IDENTIFIER.fullmatch(c) for c in columns):
         raise ValueError("invalid pinned columns")
     partitions = _row_collection(row, "partition_columns")

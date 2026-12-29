@@ -292,7 +292,7 @@ def _finish_scan(db, job, view, inputs, queue):
     unchanged, pending = alignment._pending(db, pid, inputs, queue)
     # A manual trigger admits prior failures once. A continuation inherits only
     # the retry fingerprints that did not fit in the preceding batch.
-    last = db.get(alignment.Scan, pid)
+    last = db.get(alignment.Scan, (pid, "c_head"))
     batch = job.payload.get("batch", 1)
     retry_keys = set()
     if last and last.inputs == inputs and last.receipt.get("next_batch") == batch:
@@ -322,7 +322,9 @@ def _finish_scan(db, job, view, inputs, queue):
                 next_batch=batch + 1,
                 retry_keys=[work[3] for work in untried[limit:] if work[2] is not None],
             )
-        db.merge(alignment.Scan(project_id=pid, inputs=inputs, budget=limit, receipt=receipt))
+        db.merge(alignment.Scan(
+            project_id=pid, reconcile_side="c_head", inputs=inputs, budget=limit, receipt=receipt
+        ))
     db.flush()
     # Lock Job only after the candidate writes. A stale attempt rolls back every effect.
     _, now = lock_job(db, job.job_id)

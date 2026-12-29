@@ -15,7 +15,7 @@ from test_pg_store import pg_warehouse as pg_warehouse
 from test_postgres_projects import evolution_pg as evolution_pg
 from test_postgres_projects import pg as pg
 from test_project_pg import BASE, PAYLOAD
-from test_sql_variant_admission import _batch
+from test_sql_variant_admission import _batch, _config
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.builds import rollback, sources, worker
@@ -36,6 +36,295 @@ from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 
 URL = "/api/v1/knowledge/proj_dw/zone-b/grain-declarations"
 PID = "proj_dw"
+
+
+def test_0071_postgres_replay_keeps_grain_grants_and_both_scan_keys():
+    import io
+
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    cfg = build_alembic_config("postgresql+psycopg:///db")
+    previous, current = "0070_mcp_knowledge_contributions", "0071_zone_bc_reconcile_schema"
+    for migrate, revisions, key in (
+        (command.upgrade, f"{previous}:{current}", "project_id, reconcile_side"),
+        (command.downgrade, f"{current}:{previous}", "project_id"),
+    ):
+        cfg.output_buffer = io.StringIO()
+        migrate(cfg, revisions, sql=True)
+        sql = cfg.output_buffer.getvalue()
+        assert f"PRIMARY KEY ({key})" in sql
+        assert "semantica_evolution.zone_b_grain_declarations FORCE ROW LEVEL SECURITY" in sql
+        assert "TO semantica_builder" not in sql
+
+
+def test_sqlite_grain_migration_keeps_latest_decision_and_never_revives_history(tmp_path):
+    from alembic import command
+    from sqlalchemy import create_engine, inspect
+    from sqlalchemy.exc import IntegrityError
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    url = f"sqlite:///{tmp_path / 'migration.sqlite'}"
+    cfg = build_alembic_config(url)
+    previous = "0070_mcp_knowledge_contributions"
+    command.upgrade(cfg, previous)
+    engine = create_engine(url)
+    insert = text("""
+        INSERT INTO zone_b_grain_declarations
+        (declaration_id, project_id, batch_id, table_fqn, scope_hash, schema_core_hash,
+         grain_columns_json, grain_digest, state, confirmed_by_user_id, confirmed_at)
+        VALUES (:id, 'p', :id, :name, 's', 'h', '[]', 'd', :state, 'u', :at)
+    """)
+    with engine.begin() as db:
+        for name, decision in (("a", "CONFIRMED"), ("b", "REVOKED")):
+            for i, state in enumerate(("CONFIRMED", decision), 1):
+                params = dict(id=name + str(i), name=name, state=state, at=f"2026-01-0{i}")
+                db.execute(insert, params)
+        db.execute(text("""
+            INSERT INTO alignment_scans(project_id, inputs, budget, receipt)
+            VALUES ('p', '{}', 7, '{}')
+        """))
+    command.upgrade(cfg, "0071_zone_bc_reconcile_schema")
+    with engine.begin() as db:
+        assert db.scalar(text("SELECT reconcile_side FROM alignment_scans")) == "c_head"
+        assert dict(db.execute(text(
+            "SELECT declaration_id, state FROM zone_b_grain_declarations WHERE scope_epoch=1"
+        )).all()) == dict(a1="SUPERSEDED", a2="CONFIRMED", b1="SUPERSEDED", b2="REVOKED")
+        with pytest.raises(IntegrityError):
+            db.execute(insert, dict(id="a3", name="a", state="CONFIRMED", at="2026-01-03"))
+        assert inspect(db).has_table("alignment_ignores")
+    command.downgrade(cfg, previous)
+    with engine.begin() as db:
+        assert not inspect(db).has_table("alignment_ignores")
+        db.execute(insert, dict(id="a3", name="a", state="CONFIRMED", at="2026-01-03"))
+    command.upgrade(cfg, "0071_zone_bc_reconcile_schema")
+    from datetime import UTC, datetime
+
+    from semantica_agent.modules.distillation.alignment import AlignmentIgnore, Scan, Target
+
+    with Session(engine) as db, db.begin():
+        assert db.get(Scan, ("p", "c_head")).budget == 7
+        db.add(Scan(project_id="p", reconcile_side="c_live", inputs={}, budget=3, receipt={}))
+        for side in ("c_head", "c_live"):
+            identity = dict(project_id="p", reconcile_side=side, target_ref="t",
+                            diff_fingerprint="diff")
+            now = datetime.now(UTC)
+            db.add(Target(**identity, fingerprint=side, target="t", basis="b", inputs={},
+                          patch_digest="d", item={}, failed=False, updated_at=now))
+            db.add(AlignmentIgnore(**identity, ignore_id=side, ignored_by="u", ignored_at=now))
+    with Session(engine) as db:
+        assert db.get(Scan, ("p", "c_live")).budget == 3
+        assert db.get(Scan, ("p", "c_head")).budget == 7
+        for model in (Target, AlignmentIgnore):
+            assert set(db.scalars(select(model.reconcile_side))) == {"c_head", "c_live"}
+    with pytest.raises(RuntimeError, match="reconcile_side"):
+        command.downgrade(cfg, previous)
+    engine.dispose()
+
+
+def _legacy_delivery(tmp_path, *, reset=False, approved="scope", pending=False):
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    from alembic import command
+    from sqlalchemy import create_engine
+    from test_sql_variant_admission import _table
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    url = f"sqlite:///{tmp_path / 'legacy.sqlite'}"
+    cfg = build_alembic_config(url)
+    command.upgrade(cfg, "0070_mcp_knowledge_contributions")
+    engine = create_engine(url)
+    name = "hive.dw.orders"
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    with Session(engine) as db, db.begin():
+        db.execute(text("""
+            INSERT INTO dtb_pull_configs
+            (project_id, enabled, baseline_pending, max_deletions, approved_scope_hash,
+             cron_expr, timezone, catalog_whitelist_json, include_lineage, sync_dim_index,
+             scope_hash, created_at, updated_at)
+            VALUES (:pid, 1, :pending, 0, :approved, '0 2 * * *', 'UTC', '[]', 1, 0,
+                    'scope', :now, :now)
+        """), dict(pid=PID, approved=approved, pending=pending, now=start.isoformat()))
+        for i, key in enumerate(("A1", "B", "A2")):
+            if key == "B" and not reset:
+                continue
+            batch = _batch(key, PID, created_at=start + timedelta(days=i),
+                           scope_hash="other" if key == "B" else "scope")
+            batch.scope_changed = reset and key != "A1"
+            table = _table(key, PID, key, name)
+            table.columns_json = json.dumps([
+                dict(column_name="id", data_type="INT", is_nullable=False,
+                     partition_status="non_partition"),
+                dict(column_name="dt", data_type="DATE", is_nullable=False,
+                     partition_status="partition"),
+            ])
+            table.partition_columns_json = '["dt"]'
+            table.grain_candidates_json = '[]'
+            db.add_all([batch, table])
+        schema = table.schema_core_hash
+        identity = [PID, "A1", name, "scope", schema, "manual", 1, ["id"]]
+        digest = sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        db.execute(text("""
+            INSERT INTO zone_b_grain_declarations
+            (declaration_id, project_id, batch_id, table_fqn, scope_hash, schema_core_hash,
+             grain_columns_json, grain_digest, state, confirmed_by_user_id, confirmed_at)
+            VALUES ('manual', :pid, 'A1', :name, 'scope', :schema, '["id"]', :digest,
+                    'CONFIRMED', 'u', :now)
+        """), dict(pid=PID, name=name, schema=schema, digest=digest, now=start.isoformat()))
+    command.upgrade(cfg, "0071_zone_bc_reconcile_schema")
+    proof = dict(source="verified_declaration", table_fqn=name, columns=["id"],
+                 schema_core_hash=schema, declaration_id="manual", version=1,
+                 grain_digest=digest, affected_refs=["dataset:orders"])
+    return engine, dict(
+        project_id=PID,
+        b_version="A1",
+        scope_hash="scope",
+        evidence={"dataset:orders": dict(table_ref=name, sources=[])},
+        grain_proofs={name: proof},
+    )
+
+
+@pytest.mark.parametrize("change", [dict(reset=True), dict(approved="other"), dict(pending=True)])
+def test_0071_isolates_old_scope(tmp_path, change):
+    engine, manifest = _legacy_delivery(tmp_path, **change)
+    with Session(engine) as db:
+        assert db.scalar(text("SELECT state FROM zone_b_grain_declarations")) == "SUPERSEDED"
+        assert active_grain_blocks(db, PID, manifest)
+        if change.get("reset"):
+            # Even a stale CONFIRMED row with the default epoch must fail at read time.
+            db.execute(text("UPDATE zone_b_grain_declarations SET state='CONFIRMED'"))
+            assert not PinnedZoneBCatalog.from_session(db, PID, "A2").tables[0].grain_candidates
+            assert active_grain_blocks(db, PID, manifest)
+
+
+def test_partition_type_drift_invalidates_manual_grain(tmp_path):
+    engine, manifest = _legacy_delivery(tmp_path)
+    with Session(engine) as db:
+        assert PinnedZoneBCatalog.from_session(db, PID, "A2").tables[0].grain_candidates
+        assert not active_grain_blocks(db, PID, manifest)
+        table = db.get(ZoneBTableSnapshot, "A2")
+        table.columns_json = table.columns_json.replace("DATE", "STRING")
+        table.schema_core_hash = "c" * 64
+        db.flush()
+        assert not PinnedZoneBCatalog.from_session(db, PID, "A2").tables[0].grain_candidates
+        assert active_grain_blocks(db, PID, manifest)
+
+
+def test_matching_native_delivery_keeps_frozen_manual_grain(tmp_path):
+    engine, manifest = _legacy_delivery(tmp_path)
+    with Session(engine) as db:
+        table = db.get(ZoneBTableSnapshot, "A2")
+        table.grain_candidates_json = '["id"]'
+        table.schema_core_hash = "c" * 64
+        db.flush()
+        assert not active_grain_blocks(db, PID, manifest)
+        table.grain_candidates_json = '["dt"]'
+        db.flush()
+        assert active_grain_blocks(db, PID, manifest)
+
+
+def test_invalid_proof_without_refs_blocks_transitive_dependencies(tmp_path):
+    engine, manifest = _legacy_delivery(tmp_path, pending=True)
+    name, = manifest["grain_proofs"]
+    manifest["grain_proofs"][name]["affected_refs"] = []
+    manifest["evidence"] = {"dataset:orders": dict(table_ref=name, sources=[])}
+    manifest["graph"] = [dict(id="metric:orders", sources=["dataset:orders"])]
+    with Session(engine) as db:
+        assert set(active_grain_blocks(db, PID, manifest)) == {
+            "table:" + name, "dataset:orders", "metric:orders"
+        }
+
+
+def test_corrupted_affected_refs_block_dependents_even_when_declaration_valid_or_epoch_stale(
+    tmp_path,
+):
+    from semantica_agent.modules.warehouse.models import DtbPullConfig
+
+    engine, manifest = _legacy_delivery(tmp_path)
+    name, = manifest["grain_proofs"]
+    manifest["evidence"] = {"dataset:orders": dict(table_ref=name, sources=[])}
+    manifest["graph"] = [dict(id="metric:orders", sources=["dataset:orders"])]
+    manifest["grain_proofs"][name]["affected_refs"] = []
+    with Session(engine) as db:
+        assert {"table:" + name, "dataset:orders", "metric:orders"} <= set(
+            active_grain_blocks(db, PID, manifest)
+        )
+        cfg = db.get(DtbPullConfig, PID)
+        cfg.scope_epoch = 2
+        db.flush()
+        manifest["grain_proofs"][name]["affected_refs"] = ["dataset:other"]
+        assert {"dataset:other", "table:" + name, "dataset:orders", "metric:orders"} <= set(
+            active_grain_blocks(db, PID, manifest)
+        )
+    # Unmodeled table must include its own table ref in affected_refs.
+    unmodeled = dict(
+        project_id=PID,
+        b_version="A1",
+        scope_hash="scope",
+        evidence={},
+        graph=[dict(id="table:" + name, zone="B", sources=[])],
+        grain_proofs={
+            name: dict(manifest["grain_proofs"][name], affected_refs=["table:" + name])
+        },
+    )
+    with Session(engine) as db:
+        cfg = db.get(DtbPullConfig, PID)
+        cfg.scope_epoch = 1
+        db.flush()
+        assert not active_grain_blocks(db, PID, unmodeled)
+        unmodeled["grain_proofs"][name]["affected_refs"] = []
+        assert set(active_grain_blocks(db, PID, unmodeled)) == {"table:" + name}
+        unmodeled["grain_proofs"][name]["affected_refs"] = ["dataset:other"]
+        assert {"table:" + name, "dataset:other"} <= set(
+            active_grain_blocks(db, PID, unmodeled)
+        )
+        # Valid frozen proofs (modeled and unmodeled) must resolve cleanly via resolve_grain_proof.
+        for frozen in (
+            manifest["grain_proofs"][name],
+            dict(manifest["grain_proofs"][name], affected_refs=["table:" + name]),
+        ):
+            resolved = resolve_grain_proof(
+                db,
+                project_id=PID,
+                batch_id="A1",
+                table_fqn=name,
+                scope_hash="scope",
+                schema_core_hash=frozen["schema_core_hash"],
+                raw_grain_candidates=[],
+                frozen_proof=frozen,
+            )
+            assert resolved is not None and resolved.columns == ["id"]
+
+
+def test_native_digest_must_match_pinned_database_and_graph(tmp_path):
+    engine, manifest = _legacy_delivery(tmp_path)
+    name, = manifest["grain_proofs"]
+    proof = manifest["grain_proofs"][name]
+    native = resolve_grain_proof(None, project_id=PID, batch_id="A1", table_fqn=name,
+                                 scope_hash="scope", schema_core_hash=proof["schema_core_hash"],
+                                 raw_grain_candidates=["id"])
+    proof.update(vars(native))
+    with Session(engine) as db:
+        assert active_grain_blocks(db, PID, manifest)
+        table = db.get(ZoneBTableSnapshot, "A1")
+        table.grain_candidates_json = '["id"]'
+        db.flush()
+        node = dict(id="table:" + name, payload=dict(grain_candidates=[]),
+                    schema_core_hash=table.schema_core_hash)
+        manifest["graph"] = [node]
+        assert active_grain_blocks(db, PID, manifest)
+        node["payload"]["grain_candidates"] = ["id"]
+        assert not active_grain_blocks(db, PID, manifest)
+        node["schema_core_hash"] = "wrong"
+        assert active_grain_blocks(db, PID, manifest)
+        node["schema_core_hash"] = table.schema_core_hash
+        table.schema_core_hash = "wrong"
+        db.flush()
+        assert active_grain_blocks(db, PID, manifest)
 
 
 def _empty(warehouse):
@@ -261,7 +550,170 @@ def test_snapshot_drift_and_sql_catalog(warehouse):
     warehouse[1].tables_rows[1]["data_type"] = "STRING"
     _next(warehouse)
     assert _confirm(client, item)[0]["error_code"] == "GRAIN_SNAPSHOT_CHANGED"
-    assert not _read(client, uid, old)["grain_proofs"]
+    assert _read(client, uid, old)["grain_proofs"][item["table_fqn"]]["columns"] == ["order_no"]
+    current, = data(client.get(URL))["items"]
+    assert current["state"] == "CONFIRMED"
+    assert current["columns"] == ["order_no"]
+    assert current["batch_id"] != item["batch_id"]
+    new = build_release(client)
+    proof = _read(client, uid, new)["grain_proofs"][item["table_fqn"]]
+    assert proof["declaration_id"] == current["declaration_id"]
+    _revoke(client, current, current["declaration_id"])
+    assert not _read(client, uid, new)["grain_proofs"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_incompatible_grain_is_invalid_for_current_batch_only(warehouse, legacy):
+    from hashlib import sha256
+
+    from semantica_agent.modules.distillation.evolution_models import ZoneBGrainDeclaration
+
+    client, uid, item = _empty(warehouse)
+    key = _confirm(client, item)[0]["declaration_id"]
+    with warehouse[2].begin() as db:
+        row = db.get(ZoneBGrainDeclaration, key)
+        assert len(row.grain_contract_hash) == 64 and row.scope_epoch == 1
+        if legacy:
+            row.grain_contract_hash = None
+            identity = [PID, item["batch_id"], item["table_fqn"], item["scope_hash"],
+                        item["schema_core_hash"], key, 1, item["columns"]]
+            encoded = json.dumps(identity, separators=(",", ":")).encode()
+            row.grain_digest = sha256(encoded).hexdigest()
+    warehouse[1].tables_rows[0]["data_type"] = "BIGINT"
+    _next(warehouse)
+    invalid, = data(client.get(URL, params=dict(state="INVALID")))["items"]
+    assert invalid["declaration_id"] == key
+    with warehouse[2]() as db:
+        catalog = PinnedZoneBCatalog.from_session(db, PID, invalid["batch_id"], actor_user_id=uid)
+        assert not catalog.tables[0].grain_candidates
+    replacement = _confirm(client, dict(invalid, columns=["client_os"]))[0]
+    assert replacement["version"] == 2
+    _revoke(client, invalid, replacement["declaration_id"])
+    warehouse[1].tables_rows[0]["data_type"] = "STRING"
+    _next(warehouse)
+    current, = data(client.get(URL))["items"]
+    assert current["state"] == "REVOKED"
+    assert current["declaration_id"] == replacement["declaration_id"]
+
+
+def test_new_declaration_survives_0070_round_trip(warehouse):
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    client, _, item = _empty(warehouse)
+    initial, = _confirm(client, item)
+    cfg = build_alembic_config(client.app.state.settings.database_url)
+    command.downgrade(cfg, "0070_mcp_knowledge_contributions")
+    command.upgrade(cfg, "0071_zone_bc_reconcile_schema")
+    assert data(client.get(URL))["items"][0]["columns"] == item["columns"]
+    assert _confirm(client, item) == [initial]
+    from semantica_agent.modules.warehouse.models import DtbPullConfig
+
+    with warehouse[2].begin() as db:
+        db.get(DtbPullConfig, PID).scope_epoch += 1
+    with pytest.raises(RuntimeError, match="scope_epoch"):
+        command.downgrade(cfg, "0070_mcp_knowledge_contributions")
+
+
+def test_scope_round_trip_fences_declaration_and_old_proof(warehouse):
+    from test_zone_b_publication import BASE, CONFIG
+
+    from semantica_agent.modules.warehouse.models import DtbPullConfig
+
+    client, uid, item = _empty(warehouse)
+    _confirm(client, item)
+    commit_adp(client, native_files())
+    manifest = _read(client, uid, build_release(client))
+    for scope in (["hive.air_dw"], ["hive"]):
+        data(client.put(BASE + "/config", json=dict(
+            CONFIG, catalog_whitelist=scope, confirm_scope_change=True
+        )))
+        assert client.get(URL).status_code == 409
+    _next(warehouse)
+    with warehouse[2]() as db:
+        assert db.get(DtbPullConfig, PID).scope_epoch == 3
+        assert active_grain_blocks(db, PID, manifest)
+    current, = data(client.get(URL))["items"]
+    assert current["scope_hash"] == item["scope_hash"] and current["state"] == "UNCONFIRMED"
+    _confirm(client, dict(current, columns=item["columns"]))
+    assert data(client.get(URL))["items"][0]["state"] == "CONFIRMED"
+
+
+def test_damaged_frozen_proofs_and_unknown_authorization_block(warehouse):
+    from semantica_agent.modules.warehouse.models import DtbPullConfig
+
+    client, uid, item = _empty(warehouse)
+    _confirm(client, item)
+    commit_adp(client, native_files())
+    manifest = _read(client, uid, build_release(client))
+    name = item["table_fqn"]
+    proof = manifest["grain_proofs"][name]
+    args = {k: v for k, v in item.items() if k != "columns"}
+    from semantica_agent.modules.warehouse.grain import _declarations, _verified_columns
+
+    with warehouse[2]() as db:
+        assert not active_grain_blocks(db, PID, manifest)
+        builder_row = db.execute(_declarations(PID, item["batch_id"], item["scope_hash"])).one()
+        assert not {"scope_epoch", "grain_contract_hash", "grain_columns_json"}.intersection(
+            builder_row._mapping
+        )
+        def builder_columns(columns):
+            return _verified_columns(
+                builder_row, builder_row, builder_row.current_epoch, frozen=columns
+            )
+
+        assert builder_columns(item["columns"]) == item["columns"]
+        for change in (dict(columns=None), dict(columns=[]), dict(columns=["order_no"] * 2),
+                       dict(source="verified_b1"), dict(source=None), dict(version=True),
+                       dict(schema_core_hash="wrong"), dict(table_fqn="other")):
+            damaged = dict(proof, **change)
+            if "columns" in change:
+                assert builder_columns(damaged["columns"]) is None
+            assert active_grain_blocks(db, PID, dict(manifest, grain_proofs={name: damaged}))
+            assert resolve_grain_proof(db, project_id=PID, raw_grain_candidates=[],
+                                       frozen_proof=damaged, **args) is None
+        cfg = db.get(DtbPullConfig, PID)
+        cfg.scope_epoch += 1
+        assert active_grain_blocks(db, PID, dict(
+            manifest, grain_proofs={name: dict(proof, columns=None)}
+        ))
+        cfg.scope_epoch -= 1
+        cfg.approved_scope_hash = "other"
+        for missing in (False, True):
+            if missing:
+                db.delete(cfg)
+            db.flush()
+            assert active_grain_blocks(db, PID, manifest)
+            assert resolve_grain_proof(db, project_id=PID, raw_grain_candidates=[], **args) is None
+
+
+def test_unknown_partition_blocks_manual_catalog(warehouse):
+    client, uid, item = _empty(warehouse)
+    _confirm(client, item)
+    with warehouse[2]() as db:
+        table = db.scalar(select(ZoneBTableSnapshot).filter_by(batch_id=item["batch_id"]))
+        columns = json.loads(table.columns_json)
+        columns[0]["partition_status"] = "unknown"
+        table.columns_json = json.dumps(columns)
+        db.flush()
+        catalog = PinnedZoneBCatalog.from_session(db, PID, item["batch_id"], actor_user_id=uid)
+        assert not catalog.tables[0].grain_candidates
+
+
+def test_native_grain_takes_precedence_and_epoch_fences_manual_proofs(warehouse):
+    from semantica_agent.modules.warehouse.models import DtbPullConfig
+
+    client, uid, item = _empty(warehouse)
+    _confirm(client, item)
+    for row in warehouse[1].tables_rows:
+        row["grain"] = item["columns"]
+    _next(warehouse)
+    commit_adp(client, native_files())
+    manifest = _read(client, uid, build_release(client))
+    assert manifest["grain_proofs"][item["table_fqn"]]["source"] == "verified_b1"
+    with warehouse[2].begin() as db:
+        db.get(DtbPullConfig, PID).scope_epoch += 1
     assert data(client.get(URL))["items"][0]["state"] == "UNCONFIRMED"
 
 
@@ -374,7 +826,10 @@ def test_pg_assets_only_http_and_migration_replay(pg, evolution_pg):
         batch.triggered_by_user_id = uid
         db.add(batch)
         db.flush()
+        db.add(_config(pid))
         table = _table("member_table", pid, batch.batch_id, "hive.dw.member")
+        table.columns_json = json.dumps([dict(column_name="order_id", data_type="int",
+                                              partition_status="non_partition", is_nullable=False)])
         table.grain_candidates_json = "[]"
         db.add(table)
         role = db.get(IamRole, "user")
@@ -462,6 +917,8 @@ def test_pg_grain_consumers_ledger_join_promotion_and_distillation(
         with Session(runtime) as db, db.begin():
             batch = db.get(DtbPullBatch, f"b{n}")
             batch.snapshot_status = "imported"
+            if n == 1:
+                db.add(_config(pid, scope_hash=batch.scope_hash))
             batch.manifest_sha256 = str(n) * 64
         items = data(client.get(endpoint))["items"]
         assert len(items) == len(columns) and all(not t["raw_grain_candidates"] for t in items)
@@ -643,6 +1100,7 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
         batch.triggered_by_user_id = uid
         db.add(batch)
         db.flush()
+        db.add(_config(PID, scope_hash=item["scope_hash"]))
         db.merge(table)
         authorize_evolution_scope(db, project_id=PID, actor_user_id=uid, action="write")
         db.add(ProjectEvolutionPolicy(project_id=PID, daily_llm_call_budget=42))
@@ -706,7 +1164,11 @@ def test_pg_builder_checks_only_granted_columns_and_hidden_rows_block(
             db, project_id=PID, raw_grain_candidates=[], frozen_proof=proof, **args
         )
         for change in (dict(version=2), dict(declaration_id="missing"), dict(grain_digest="bad"),
-                       dict(columns=["paid_cny"])):
+                       dict(columns=["paid_cny"]), dict(columns=None), dict(columns=[]),
+                       dict(columns=["order_no"] * 2), dict(source="verified_b1")):
+            assert active_grain_blocks(
+                db, PID, dict(manifest, grain_proofs={name: dict(proof, **change)})
+            )
             assert not resolve_grain_proof(db, project_id=PID, raw_grain_candidates=[],
                                            frozen_proof=dict(proof, **change), **args)
         with pytest.raises(DBAPIError), db.begin_nested():

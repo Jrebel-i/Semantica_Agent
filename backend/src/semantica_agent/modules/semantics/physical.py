@@ -1,15 +1,20 @@
 """Check logical fields against a pinned S05 snapshot, without reading any rows."""
 
-import json
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
 
 from semantica_agent.modules.warehouse.grain import GrainProof
 from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 
 from .mapping_types import MappingAsset
+from .physical_contracts import PhysicalSchema as _Schema
+from .physical_contracts import (
+    dataset_contract,
+    evaluate_physical_contract,
+    read_schema,
+)
+from .physical_contracts import integral_widening as integral_widening
 from .validator import (
     active_default_join,
     identifier_fields,
@@ -28,43 +33,6 @@ _TYPES = {
     "Timestamp": {"timestamp"},
     "Boolean": {"bool", "boolean"},
 }
-
-
-def integral_widening(before: str, after: str) -> bool:
-    """Only lossless widening of signed integral types has a portable range proof."""
-    widths = {"tinyint": 8, "smallint": 16, "int": 32, "integer": 32, "bigint": 64}
-    return widths.get(before.strip().lower(), 65) < widths.get(after.strip().lower(), 0)
-
-
-@dataclass(frozen=True)
-class _Schema:
-    types: dict[str, str]
-    partitions: set[str]
-    grain: set[str]
-    unknown: set[str]
-
-
-def _schema(table: ZoneBTableSnapshot) -> _Schema:
-    columns = json.loads(table.columns_json)
-    partitions = json.loads(table.partition_columns_json)
-    grain = json.loads(table.grain_candidates_json)
-    if not all(isinstance(x, list) for x in (columns, partitions, grain)):
-        raise ValueError
-    types = {}
-    unknown = set()
-    actual = set()
-    for column in columns:
-        name = column["column_name"]
-        if not isinstance(name, str) or not name or name in types:
-            raise ValueError
-        types[name] = column["data_type"].strip().lower()
-        if column.get("partition_status") == "partition":
-            actual.add(name)
-        elif column.get("partition_status") != "non_partition":
-            unknown.add(name)
-    if not types or actual != set(partitions):
-        raise ValueError
-    return _Schema(types, actual, set(grain), unknown)
 
 
 def _block(asset: MappingAsset, status: str, message: str) -> None:
@@ -90,63 +58,38 @@ def _check_dataset(
     proof: GrainProof | None,
 ) -> _Schema | None:
     fields = {name: items[f"field:{ds.dataset}.{name}"] for name in ds.payload["fields"]}
-    current = None
     before = None
-    if table is None or table.table_fqn != ds.table_ref:
-        _block(ds, "dangling", "当前 B1 快照未找到完整表名")
-    elif table.query_policy != "queryable":
-        _block(ds, "unverified", "当前 B1 策略不允许查询")
-    else:
+    if previous is not None:
         try:
-            current = _schema(table)
-            if previous is not None:
-                before = _schema(previous)
+            before = read_schema(previous)
         except (ValueError, TypeError, AttributeError, KeyError):
             _block(ds, "unverified", "B1 结构不完整，无法核验")
-        if current:
-            ds.schema_core_hash = table.schema_core_hash
-            ds.columns = list(current.types)
-            if current.unknown:
-                _block(ds, "unverified", "B1 存在未确定的分区列")
-            # A first formal B1 grain must still match the reviewed dataset keys below.
-            first_b1 = before and not before.grain and proof and proof.source == "verified_b1"
-            if before and (
-                current.partitions != before.partitions
-                or (current.grain != before.grain and not first_b1)
-            ):
-                _block(ds, "incompatible", "B1 分区或候选粒度键已变更")
-            if not current.partitions.issubset({f.column for f in fields.values()}):
-                _block(ds, "incompatible", "未映射 B1 分区列")
-
+    assessment = evaluate_physical_contract(dataset_contract(ds, before), table, proof)
+    current = assessment.schema
+    if current:
+        ds.schema_core_hash = table.schema_core_hash
+        ds.columns = list(current.types)
     for field in fields.values():
         field.schema_core_hash = ds.schema_core_hash
         field.columns = ds.columns
-        name = field.column
-        if current:
-            if name not in current.types:
-                _block(field, "dangling", "B1 未找到原物理列，请核对映射")
-            elif current.types[name] in {"", "unknown"}:
-                _block(field, "unverified", "B1 列类型未知")
-            elif (
-                before
-                and name in before.types
-                and current.types[name] != before.types[name]
-                and not integral_widening(before.types[name], current.types[name])
-            ):
-                _block(field, "incompatible", "B1 列类型发生变化")
-
-    grain = [fields.get(key) for key in ds.payload["grain"]]
-    for field in grain:
-        _require(ds, field)
-    keys = {f.column for f in grain if f}
-    # Compare raw snapshot drift independently of the revocable proof.
-    effective = current.grain if current else set()
-    if current and not effective and proof and proof.source == "verified_declaration":
-        effective = set(proof.columns)
-    if not grain or (current and not effective):
-        _block(ds, "unverified", "数据集缺少经证明的物理粒度")
-    elif len(keys) != len(grain) or (current and keys != effective):
-        _block(ds, "incompatible", "数据集粒度与 B1 键不一致")
+    for finding in assessment.findings:
+        if finding.execution_effect != "block":
+            continue
+        status = "unverified"
+        if finding.severity == "hard":
+            status = (
+                "dangling"
+                if finding.diff_kind in {"table_missing", "column_missing"}
+                else "incompatible"
+            )
+        if finding.column is None:
+            _block(ds, status, finding.message)
+        else:
+            for field in fields.values():
+                if field.column == finding.column:
+                    _block(field, status, finding.message)
+    for key in ds.payload["grain"]:
+        _require(ds, fields.get(key))
     ds.sql_eligible = ds.status == "valid"
     for field in fields.values():
         _require(field, ds)

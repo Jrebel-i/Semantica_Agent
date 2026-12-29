@@ -30,10 +30,7 @@ class ZoneBGrainDeclaration(Base):
         sa.Index(
             "uq_live_grain_declaration",
             "project_id",
-            "batch_id",
             "table_fqn",
-            "scope_hash",
-            "schema_core_hash",
             unique=True,
             sqlite_where=sa.text("state = 'CONFIRMED'"),
             postgresql_where=sa.text("state = 'CONFIRMED'"),
@@ -46,6 +43,8 @@ class ZoneBGrainDeclaration(Base):
     table_fqn: Mapped[str] = mapped_column(sa.String(255))
     scope_hash: Mapped[str] = mapped_column(sa.String(64))
     schema_core_hash: Mapped[str] = mapped_column(sa.String(64))
+    grain_contract_hash: Mapped[str | None] = mapped_column(sa.String(64))
+    scope_epoch: Mapped[int] = mapped_column(server_default="1")
     grain_columns_json: Mapped[str] = mapped_column(sa.Text)
     grain_digest: Mapped[str] = mapped_column(sa.String(64))
     business_meaning: Mapped[str | None] = mapped_column(sa.Text)

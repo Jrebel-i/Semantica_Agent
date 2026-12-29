@@ -575,7 +575,10 @@ def _table(snapshot_id, project_id, batch_id, fqn, policy="queryable"):
         table_name=fqn.rsplit(".", 1)[-1],
         table_fqn=fqn,
         query_policy=policy,
-        columns_json=json.dumps([{"column_name": "order_id"}, {"column_name": "net_profit_amt"}]),
+        columns_json=json.dumps([
+            dict(column_name=name, data_type="BIGINT", partition_status="non_partition")
+            for name in ("order_id", "net_profit_amt")
+        ]),
         grain_candidates_json=json.dumps(["order_id"]),
         b1_ossie_yaml="{}",
         b1_sha256="a" * 64,
@@ -583,6 +586,44 @@ def _table(snapshot_id, project_id, batch_id, fqn, policy="queryable"):
         schema_meta_hash="c" * 64,
         created_at=datetime.now(UTC),
     )
+
+
+@pytest.mark.parametrize("damage", ["name", "duplicate", "missing_type"])
+def test_formal_snapshot_rejected_before_sql_admission(damage):
+    table = _table("orders", "project-a", SNAPSHOT, "hive.dw.dm_orders_d")
+    with _committed(_batch(SNAPSHOT, "project-a"), table) as db:
+        pinned = PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
+        assert prove_sql_variant(evidence(), pinned).is_admitted
+        columns = json.loads(table.columns_json)
+        if damage == "name":
+            for column in columns:
+                column["name"] = column.pop("column_name")
+        elif damage == "duplicate":
+            columns.append(columns[0])
+        else:
+            columns[0].pop("data_type")
+        table.columns_json = json.dumps(columns)
+        db.flush()
+        with pytest.raises(ValueError):
+            PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT)
+
+
+def test_delivery_order_uses_successful_completion_before_creation():
+    from semantica_agent.modules.warehouse.publication import latest_delivered_batch
+
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    failed = _batch("failed", "project-a", created_at=start + timedelta(days=3))
+    failed.status = "failed"
+    with _committed(
+        _config("project-a"), failed,
+        _batch(SNAPSHOT, "project-a", created_at=start, finished_at=start + timedelta(days=2)),
+        _batch("later-start", "project-a", created_at=start + timedelta(days=1)),
+        _table("winner", "project-a", SNAPSHOT, "hive.dw.orders"),
+    ) as db:
+        assert latest_delivered_batch(db, "project-a").batch_id == SNAPSHOT
+        assert PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT).tables
+        with pytest.raises(ValueError, match="stale"):
+            PinnedZoneBCatalog.from_session(db, "project-a", "later-start")
 
 
 def test_from_session_is_snapshot_and_project_isolated_and_read_only():
@@ -821,6 +862,20 @@ def test_from_session_reads_without_autoflush_and_keeps_database_unchanged():
         assert tracked in db.dirty
         with Session(db.get_bind()) as verifier:
             assert verifier.get(ZoneBTableSnapshot, "included").table_name == "dm_orders_d"
+
+
+def test_current_batch_pointer_overrides_import_time():
+    config = _config("project-a")
+    config.current_batch_id = SNAPSHOT
+    with _committed(
+        config,
+        _batch(SNAPSHOT, "project-a", created_at=datetime(2023, 1, 1, tzinfo=UTC)),
+        _batch("newer", "project-a", created_at=datetime(2024, 1, 1, tzinfo=UTC)),
+        _table("included", "project-a", SNAPSHOT, "hive.dw.dm_orders_d"),
+    ) as db:
+        assert PinnedZoneBCatalog.from_session(db, "project-a", SNAPSHOT).tables
+        with pytest.raises(ValueError, match="stale"):
+            PinnedZoneBCatalog.from_session(db, "project-a", "newer")
 
 
 def test_from_session_rejects_historical_imported_batch_when_newer_batch_exists():
