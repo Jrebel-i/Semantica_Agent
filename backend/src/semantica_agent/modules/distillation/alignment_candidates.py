@@ -487,6 +487,7 @@ def _physical(view, assets, docs, tables, schemas, requirements):
             if "b1_type_drift" in codes:
                 evidence.append(f"B1 类型 {expected.get('data_type') or required} → {kind}")
             impacts = impact_refs(assets, item.ref)
+            observed["affected_refs"] = impacts
             evidence.extend([*codes, "C 影响 " + "、".join(impacts)])
             yield Candidate(
                 0 if diff == "column_missing" else 1,

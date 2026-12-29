@@ -73,7 +73,8 @@ describe('ZoneBLineageFlow', () => {
           column_comment: comment, column_business_comment: '',
         }],
         partition_columns: [], unknown_seq_columns: [], grain_candidates: [],
-        live_risk: table_name === 'sales_summary' ? '缺少证明' : null,
+        declared_coverage: table_name === 'sales_summary' ? true : null,
+        live_risk_codes: table_name === 'sales_summary' ? ['join_proof'] : null,
         diagnostics: [], cross_table_candidates: [],
         b1_file_path: 'b_zone/hive/air_dws/' + table_name + '.ossie.yaml',
         b1_ossie_yaml: 'layer: zone_b_b1\n',
@@ -321,7 +322,7 @@ describe('ZoneBLineageFlow', () => {
       expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('hive.air_dws.sales_summary');
     });
 
-    expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent('缺少证明');
+    expect(screen.getByTestId('zone-b-detail-coverage')).toHaveTextContent('JOIN 证明失效');
     // Click column trace button in B1 table -> switches to lineage tab & queries column_name=total_amt
     await user.click(screen.getByTestId('btn-trace-col-total_amt'));
 

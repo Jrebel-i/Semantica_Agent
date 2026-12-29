@@ -13,7 +13,11 @@ from test_zone_c_git_commit import _air_docs, _bootstrap_admin_headers, _create_
 from semantica_agent.app import create_app
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.distillation.models import DistillationDecision, DistillationRevision
-from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.models import (
+    DtbPullBatch,
+    DtbPullConfig,
+    ZoneBTableSnapshot,
+)
 from semantica_agent.modules.warehouse.parser import parse_zone_b_tables
 
 ZONE = "/api/v1/knowledge/proj_air/zone-c"
@@ -58,6 +62,29 @@ def seed_b1(engine, uid, n, *, issued_type="BIGINT"):
                 {**rows[-1], "column_name": "refund_label", "seq_no": 900, "data_type": "STRING"}
             )
     with create_session_factory(engine).begin() as s:
+        cfg = s.get(DtbPullConfig, "proj_air")
+        if cfg is None:
+            s.add(
+                DtbPullConfig(
+                    project_id="proj_air",
+                    enabled=False,
+                    cron_expr="0 2 * * *",
+                    timezone="UTC",
+                    catalog_whitelist_json='["hive"]',
+                    include_lineage=True,
+                    sync_dim_index=False,
+                    scope_hash="s",
+                    approved_scope_hash="s",
+                    current_batch_id=batch,
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+        else:
+            cfg.current_batch_id = batch
+            cfg.scope_hash = "s"
+            cfg.approved_scope_hash = "s"
+            cfg.updated_at = ts
         s.add(
             DtbPullBatch(
                 batch_id=batch,
@@ -65,6 +92,7 @@ def seed_b1(engine, uid, n, *, issued_type="BIGINT"):
                 trigger_mode="manual",
                 triggered_by_user_id=uid,
                 status="succeeded",
+                snapshot_status="imported",
                 current_stage="done",
                 scope_snapshot_json="{}",
                 scope_hash="s",

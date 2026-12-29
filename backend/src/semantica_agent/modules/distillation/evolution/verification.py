@@ -299,6 +299,15 @@ def _enqueue(db, policy, actor_user_id, version, *, manual=False):
                 return _summary(existing)
             number += 1
         elif existing.state != "failed":
+            if existing.state == "running":
+                audit(
+                    db,
+                    pid,
+                    actor_user_id,
+                    "alignment.rescan_requested",
+                    existing.job_id,
+                    {"b_version": version},
+                )
             return _summary(existing)
     _check_cap(db, policy, enqueue=True, current_b_version=version)
     return _stage_batch(db, policy, actor_user_id, version, number, recover_failed=manual)
@@ -409,7 +418,17 @@ def _finish_scan(db, job, *snapshots):
     ):
         raise AppError.conflict("AUTO_ALIGNMENT_LEASE_LOST", "自动对齐任务已过期")
     audit(db, pid, job.user_id, "alignment.completed", job.job_id, result)
-    if report.remaining:
+    rescan = (
+        db.scalar(
+            select(Audit.audit_id)
+            .filter_by(
+                project_id=pid, action="alignment.rescan_requested", target_key=job.job_id
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if report.remaining or rescan:
         db.flush()
         # Persist the continuation even when today's last slot was just consumed.
         _stage_batch(db, policy, job.user_id, job.input_version, batch + 1)
@@ -447,6 +466,34 @@ def execute_alignment(engine, settings, job):
                     job.job_id,
                     {"error_code": code, "attempt": job.attempt},
                 )
+                if (
+                    code == "ALIGNMENT_STALE"
+                    and db.scalar(
+                        select(Audit.audit_id)
+                        .filter_by(
+                            project_id=job.project_id,
+                            action="alignment.rescan_requested",
+                            target_key=job.job_id,
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    try:
+                        with db.begin_nested():
+                            project = authorize_alignment_job_scope(db, job)
+                            policy, _ = _policy(db, project, lock=True, job=job)
+                            _, delivered = alignment._delivery(db, job.project_id)
+                            if delivered.batch_id == job.input_version:
+                                _stage_batch(
+                                    db,
+                                    policy,
+                                    job.user_id,
+                                    job.input_version,
+                                    job.payload.get("batch", 1) + 1,
+                                )
+                    except (AppError, SQLAlchemyError, ValueError, KeyError):
+                        pass
     return JobExecutionOutcome(
         status="failed", error_code=code, error_message="自动对齐未执行，请检查项目授权、策略与快照"
     )

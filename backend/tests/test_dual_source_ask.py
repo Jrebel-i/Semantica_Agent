@@ -289,7 +289,10 @@ def test_physical_damage_preserves_approved_definition(warehouse, damage):
     if damage == "table":
         from test_zone_b_publication import BASE, CONFIG
 
-        config = warehouse[0].put(BASE + "/config", json=dict(CONFIG, max_deletions=1))
+        config = warehouse[0].put(
+            BASE + "/config",
+            json=dict(CONFIG, max_deletions=1, max_table_drop_ratio=1, max_column_drop_ratio=1),
+        )
         assert config.is_success
         rows[:] = [r for r in rows if r["table_id"] != column["table_id"]]
     else:

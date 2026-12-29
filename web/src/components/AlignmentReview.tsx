@@ -34,6 +34,27 @@ function ignoreRequest(row: DeclarativeAlignmentItem, side: AlignmentSide): Alig
   };
 }
 
+function affectedAssets(group: DeclarativeAlignmentItem[]) {
+  const seen = new Set<string>();
+  for (const row of group) {
+    const raw = (row.observed as { affected_refs?: unknown } | undefined)?.affected_refs;
+    if (Array.isArray(raw) && raw.some(item => typeof item === 'string' && item.trim())) {
+      for (const item of raw) if (typeof item === 'string' && item.trim()) seen.add(item.trim());
+      continue;
+    }
+    const impactLine = row.evidence?.find(line => line.startsWith('C 影响 '));
+    if (impactLine) {
+      for (const ref of impactLine.slice('C 影响 '.length).split('、')) {
+        if (ref.trim()) seen.add(ref.trim());
+      }
+      continue;
+    }
+    const fallback = row.target_ref ?? row.target;
+    if (fallback) seen.add(fallback);
+  }
+  return Array.from(seen);
+}
+
 function groupByCause(rows: DeclarativeAlignmentItem[]) {
   const groups = new Map<string, DeclarativeAlignmentItem[]>();
   for (const row of rows) {
@@ -178,8 +199,12 @@ function AlignmentWorkspace({ projectId, readOnly, onUnauthorized, render }: Pro
         ? '暂无完整的线上对账结果，无法确认线上影响' : '当前筛选下暂无对齐目标'}/>}
       {!!rows.length && (grouped ? groupByCause(rows).map(([key, group]) => {
         const first = group[0];
+        const assets = affectedAssets(group);
         return <details key={key}>
-          <summary className="cursor-pointer py-2">{first.diff_kind ?? '未分类'} · {first.target_ref ?? first.target} · 受影响 {group.length} 条</summary>
+          <summary className="cursor-pointer py-2">{first.diff_kind ?? '未分类'} · {first.target_ref ?? first.target} · 受影响 {assets.length} 项资产（{group.length} 条记录）</summary>
+          {assets.length > 0 && <ul aria-label="受影响资产" className="mb-2 flex flex-wrap gap-1.5 pl-4 font-mono text-xs">
+            {assets.map(ref => <li key={ref}><code>{ref}</code></li>)}
+          </ul>}
           {renderTable(group)}
         </details>;
       }) : renderTable(rows))}

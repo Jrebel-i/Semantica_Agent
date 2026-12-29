@@ -515,6 +515,13 @@ def enqueue(db, proposal, rev, now, *, delivery_mode="approve_publish"):
     )
     proposal.build_job_id = job.job_id
     proposal.commit_status = "evidence_only"
+    try:
+        with db.begin_nested():
+            from .evolution.verification import enqueue_project_alignment
+
+            enqueue_project_alignment(db, rev.project_id)
+    except Exception:
+        pass
 
 
 def check_base(project, actor, rev, impact):

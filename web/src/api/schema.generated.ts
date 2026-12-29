@@ -857,6 +857,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/alignment/ignores": {
+        parameters: EmptyParameters;
+        /** Ignores */
+        get: operations["ignores_api_v1_distillation__project_id__alignment_ignores_get"];
+        put?: never;
+        /** Ignore */
+        post: operations["ignore_api_v1_distillation__project_id__alignment_ignores_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/alignment/ignores/{ignore_id}": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unignore */
+        delete: operations["unignore_api_v1_distillation__project_id__alignment_ignores__ignore_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/alignment/scan": {
         parameters: EmptyParameters;
         get?: never;
@@ -2755,12 +2780,33 @@ export interface components {
         /** AlignmentItem */
         AlignmentItem: {
             /**
+             * Coverage Complete
+             * @default false
+             */
+            coverage_complete: boolean;
+            /** Diff Fingerprint */
+            diff_fingerprint: string;
+            /** Diff Kind */
+            diff_kind: string;
+            /**
              * Direction
              * @enum {string}
              */
             direction: "term_to_b" | "b_to_c";
             /** Evidence */
             evidence: string[];
+            /** Expected */
+            expected: {
+                [key: string]: unknown;
+            };
+            /** Generation */
+            generation: number;
+            /** Observed */
+            observed: {
+                [key: string]: unknown;
+            };
+            /** Occurrence Count */
+            occurrence_count: number;
             /** Previous Proposal Id */
             previous_proposal_id: string | null;
             /** Proposal Id */
@@ -2769,8 +2815,24 @@ export interface components {
             reason: string;
             /** Reason Codes */
             reason_codes?: string[];
+            /**
+             * Reconcile Side
+             * @enum {string}
+             */
+            reconcile_side: "c_head" | "c_live";
+            /** Scope Epoch */
+            scope_epoch: number;
+            /** Severity */
+            severity: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "open" | "in_review" | "pending_publish" | "ignored" | "resolved";
             /** Target */
             target: string;
+            /** Target Ref */
+            target_ref: string;
         };
         /** AlignmentJob */
         AlignmentJob: {
@@ -2808,10 +2870,25 @@ export interface components {
             /** B Version */
             b_version?: string | null;
             /**
+             * Coverage Complete
+             * @default false
+             */
+            coverage_complete: boolean;
+            /**
              * Failed
              * @default 0
              */
             failed: number;
+            /**
+             * Failed Count
+             * @default 0
+             */
+            failed_count: number;
+            /**
+             * Generation
+             * @default 0
+             */
+            generation: number;
             /** Items */
             items?: components["schemas"]["AlignmentItem"][];
             /**
@@ -2819,6 +2896,12 @@ export interface components {
              * @default 0
              */
             processed: number;
+            /**
+             * Reconcile Side
+             * @default c_head
+             * @enum {string}
+             */
+            reconcile_side: "c_head" | "c_live";
             /**
              * Remaining
              * @default 0
@@ -2834,6 +2917,12 @@ export interface components {
              * @default 60
              */
             limit: number;
+            /**
+             * Reconcile Side
+             * @default c_head
+             * @enum {string}
+             */
+            reconcile_side: "c_head" | "c_live";
         };
         /**
          * AmbiguousCandidateInput
@@ -2949,6 +3038,10 @@ export interface components {
         ApiEnvelope_History_: ApiEnvelope<components["schemas"]["History"]>;
         /** ApiEnvelope[IamUserItem] */
         ApiEnvelope_IamUserItem_: ApiEnvelope<components["schemas"]["IamUserItem"]>;
+        /** ApiEnvelope[IgnoreList] */
+        ApiEnvelope_IgnoreList_: ApiEnvelope<components["schemas"]["IgnoreList"]>;
+        /** ApiEnvelope[IgnoreRecord] */
+        ApiEnvelope_IgnoreRecord_: ApiEnvelope<components["schemas"]["IgnoreRecord"]>;
         /** ApiEnvelope[InboxPageData] */
         ApiEnvelope_InboxPageData_: ApiEnvelope<components["schemas"]["InboxPageData"]>;
         /** ApiEnvelope[InfraServiceItem] */
@@ -3624,6 +3717,8 @@ export interface components {
             stale: boolean;
             /** Target Snapshot Id */
             target_snapshot_id: string | null;
+            /** Unknown Lineage Tables */
+            unknown_lineage_tables?: string[];
         };
         /** BuildDiffEntry */
         BuildDiffEntry: {
@@ -3717,6 +3812,13 @@ export interface components {
             /** Page Size */
             page_size: number;
             report: components["schemas"]["BuildDiff"] | null;
+            /**
+             * Root Cause Count
+             * @default 0
+             */
+            root_cause_count: number;
+            /** Root Cause Groups */
+            root_cause_groups?: components["schemas"]["RootCauseImpactGroup"][];
             /** Total */
             total: number;
             /** Total Pages */
@@ -5355,6 +5457,8 @@ export interface components {
              * @default false
              */
             business_status_ok: boolean;
+            /** Circuit Breaker Reason */
+            circuit_breaker_reason?: string | null;
             /**
              * Pagination Contiguous
              * @default false
@@ -5370,6 +5474,8 @@ export interface components {
              * @default false
              */
             snapshot_immutable_staged: boolean;
+            /** Total Columns */
+            total_columns?: number | null;
             /**
              * Total Count Matched
              * @default false
@@ -5419,6 +5525,11 @@ export interface components {
             integrity_checks: components["schemas"]["DtbIntegrityChecks"];
             /** Manifest Sha256 */
             manifest_sha256?: string | null;
+            /**
+             * Manual Recovery Allowed
+             * @default false
+             */
+            manual_recovery_allowed: boolean;
             /** Project Id */
             project_id: string;
             /** Scope Changed */
@@ -5476,10 +5587,17 @@ export interface components {
         DtbPullConfigItem: {
             /** Approved Dim Index Sources */
             approved_dim_index_sources?: string[];
+            /**
+             * Auto Deliver And Publish
+             * @default true
+             */
+            auto_deliver_and_publish: boolean;
             /** Catalog Whitelist */
             catalog_whitelist?: string[];
             /** Cron Expr */
             cron_expr: string;
+            /** Current Batch Id */
+            current_batch_id: string | null;
             /** Dim Index Source */
             dim_index_source?: string | null;
             /** Enabled */
@@ -5489,10 +5607,25 @@ export interface components {
             /** Include Lineage */
             include_lineage: boolean;
             /**
+             * Max Column Drop Ratio
+             * @default 0.15
+             */
+            max_column_drop_ratio: number;
+            /**
              * Max Deletions
              * @default 0
              */
             max_deletions: number;
+            /**
+             * Max Single Table Column Drop Ratio
+             * @default 0.5
+             */
+            max_single_table_column_drop_ratio: number;
+            /**
+             * Max Table Drop Ratio
+             * @default 0.1
+             */
+            max_table_drop_ratio: number;
             /** Next Trigger At Utc */
             next_trigger_at_utc?: string | null;
             /** Project Id */
@@ -5506,6 +5639,8 @@ export interface components {
              * @default false
              */
             scope_approval_required: boolean;
+            /** Scope Epoch */
+            scope_epoch: number;
             /** Scope Hash */
             scope_hash: string;
             /** Sync Dim Index */
@@ -6312,6 +6447,53 @@ export interface components {
             user_id: string;
             /** Username */
             username: string;
+        };
+        /** IgnoreList */
+        IgnoreList: {
+            /** Items */
+            items: components["schemas"]["IgnoreRecord"][];
+        };
+        /** IgnoreRecord */
+        IgnoreRecord: {
+            /** Diff Fingerprint */
+            diff_fingerprint: string;
+            /** Ignore Id */
+            ignore_id: string;
+            /**
+             * Ignored At
+             * Format: date-time
+             */
+            ignored_at: string;
+            /** Ignored By */
+            ignored_by: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Reconcile Side
+             * @enum {string}
+             */
+            reconcile_side: "c_head" | "c_live";
+            /** Scope Epoch */
+            scope_epoch: number;
+            /** Target Ref */
+            target_ref: string;
+        };
+        /** IgnoreRequest */
+        IgnoreRequest: {
+            /** Diff Fingerprint */
+            diff_fingerprint: string;
+            /** Expected Scope Epoch */
+            expected_scope_epoch: number;
+            /** Reason */
+            reason: string;
+            /**
+             * Reconcile Side
+             * @default c_head
+             * @enum {string}
+             */
+            reconcile_side: "c_head" | "c_live";
+            /** Target Ref */
+            target_ref: string;
         };
         /** ImpactDecision */
         ImpactDecision: {
@@ -8743,6 +8925,28 @@ export interface components {
             pending: boolean;
             target: components["schemas"]["ReleaseSummary"];
         };
+        /** RootCauseImpactGroup */
+        RootCauseImpactGroup: {
+            /** Affected Count */
+            affected_count: number;
+            /** Affected Refs */
+            affected_refs: string[];
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "physical" | "governance" | "proof";
+            /** Cause Code */
+            cause_code: string;
+            /** Label */
+            label: string;
+            /** Root Ref */
+            root_ref: string;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+        };
         /**
          * RotateCredentialsInput
          * @description Payload for POST /api/v1/admin/credentials/rotate.
@@ -8773,19 +8977,31 @@ export interface components {
         };
         /** RunItem */
         RunItem: {
+            /** Answer Mode */
+            answer_mode?: ("semantic_query" | "metadata_discovery" | "physical_check" | "explanation_only") | null;
             /** Client Request Id */
             client_request_id?: string | null;
             /** Content */
             content: string;
             /** Events */
             events: components["schemas"]["RunEvent"][];
+            /** Execution Notice */
+            execution_notice?: string | null;
+            /** Execution Restricted */
+            execution_restricted?: boolean | null;
             /**
              * Is Evaluation
              * @default false
              */
             is_evaluation: boolean;
+            /** Mapping Unavailable */
+            mapping_unavailable?: boolean | null;
             /** Message Id */
             message_id: string;
+            /** Metadata Context */
+            metadata_context?: {
+                [key: string]: unknown;
+            } | null;
             /** Resolved Clarification */
             resolved_clarification?: string | null;
             /** Run Id */
@@ -10091,6 +10307,11 @@ export interface components {
          * @description Payload for PUT /api/v1/builds/{project_id}/dtb-pull/config.
          */
         UpdateDtbPullConfigInput: {
+            /**
+             * Auto Deliver And Publish
+             * @default true
+             */
+            auto_deliver_and_publish: boolean;
             /** Catalog Whitelist */
             catalog_whitelist: string[];
             /**
@@ -10116,10 +10337,25 @@ export interface components {
              */
             include_lineage: boolean;
             /**
+             * Max Column Drop Ratio
+             * @default 0.15
+             */
+            max_column_drop_ratio: number;
+            /**
              * Max Deletions
              * @default 0
              */
             max_deletions: number;
+            /**
+             * Max Single Table Column Drop Ratio
+             * @default 0.5
+             */
+            max_single_table_column_drop_ratio: number;
+            /**
+             * Max Table Drop Ratio
+             * @default 0.1
+             */
+            max_table_drop_ratio: number;
             /**
              * Sync Dim Index
              * @default false
@@ -11115,10 +11351,12 @@ export interface components {
             column_count: number;
             /** Database Name */
             database_name: string;
+            /** Declared Coverage */
+            declared_coverage?: boolean | null;
             /** Diagnostic Count */
             diagnostic_count: number;
-            /** Diff Count */
-            diff_count: number;
+            /** Live Risk Codes */
+            live_risk_codes?: string[] | null;
             /** Partition Count */
             partition_count: number;
             /** Query Policy */
@@ -11410,16 +11648,14 @@ export interface components {
             }[];
             /** Database Name */
             database_name: string;
+            /** Declared Coverage */
+            declared_coverage?: boolean | null;
             /** Diagnostics */
             diagnostics?: {
                 [key: string]: unknown;
             }[];
             /** Etl Ast Hash */
             etl_ast_hash?: string | null;
-            /** Field Diffs */
-            field_diffs?: {
-                [key: string]: unknown;
-            }[];
             /** Grain Candidates */
             grain_candidates?: string[];
             /**
@@ -11438,6 +11674,8 @@ export interface components {
             lineage_has_cycle: boolean;
             /** Lineage Hash */
             lineage_hash?: string | null;
+            /** Live Risk Codes */
+            live_risk_codes?: string[] | null;
             /** Output Task Id */
             output_task_id?: string | null;
             /** Partition Columns */
@@ -13048,9 +13286,42 @@ export interface operations {
         responses: CreatedResponses<components["schemas"]["ApiEnvelope_ChatSessionItem_"]>;
     };
     latest_api_v1_distillation__project_id__alignment_get: {
-        parameters: ProjectParameters;
+        parameters: {
+            query?: {
+                reconcile_side?: "c_head" | "c_live";
+                state?: ("open" | "in_review" | "pending_publish" | "ignored" | "resolved") | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
         requestBody?: never;
         responses: ValidatedResponses<components["schemas"]["ApiEnvelope_AlignmentReport_"]>;
+    };
+    ignores_api_v1_distillation__project_id__alignment_ignores_get: {
+        parameters: ProjectParameters;
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_IgnoreList_"]>;
+    };
+    ignore_api_v1_distillation__project_id__alignment_ignores_post: {
+        parameters: ProjectParameters;
+        requestBody: JsonRequest<components["schemas"]["IgnoreRequest"]>;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_IgnoreRecord_"]>;
+    };
+    unignore_api_v1_distillation__project_id__alignment_ignores__ignore_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                ignore_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: ValidatedResponses<components["schemas"]["ApiEnvelope_IgnoreRecord_"]>;
     };
     scan_api_v1_distillation__project_id__alignment_scan_post: {
         parameters: ProjectParameters;

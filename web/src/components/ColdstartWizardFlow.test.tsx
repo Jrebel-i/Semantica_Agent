@@ -17,8 +17,8 @@ const job = { job_id: 'job', status: 'queued', storage_backend: 'postgresql', mo
 const props = { project, canScan: true, onDenied: vi.fn(), onScanned: vi.fn() };
 const empty = { items: [], page: 1, page_size: 10, total: 0, total_pages: 0 };
 const table = 'hive.air_dw.dwd_orders';
-const builds = { ...empty, page_size: 20, impacts_verified: true, current: null, active_job_id: null, report: null } satisfies components['schemas']['BuildPage'];
-function entry(table_name: string, table_layer = ''): Omit<components['schemas']['ZoneBCatalogTableEntry'], 'diff_count'> {
+const builds = { ...empty, page_size: 20, root_cause_count: 0, impacts_verified: true, current: null, active_job_id: null, report: null } satisfies components['schemas']['BuildPage'];
+function entry(table_name: string, table_layer = ''): components['schemas']['ZoneBCatalogTableEntry'] {
   return { table_name, table_layer, table_fqn: 'hive.air_dw.' + table_name, catalog_name: 'hive', database_name: 'air_dw',
     table_comment: '', query_policy: 'queryable', column_count: 2, partition_count: 0, unknown_seq_count: 0, diagnostic_count: 0, b1_sha256: 'a'.repeat(64) };
 }

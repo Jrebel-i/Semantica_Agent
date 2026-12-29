@@ -23,11 +23,12 @@ function mount(readOnly=false, rejection=0, legacy=false) {
     const params=new URL(path,'http://localhost').searchParams;
     const reconcile_side=params.get('reconcile_side') ?? 'c_head';
     const row={...target,reconcile_side,scope_epoch:legacy?undefined:7,diff_kind:'missing_column',severity:'hard',state:ignored?'ignored':'open',
-      target:'air.tickets',direction:'b_to_c',reason:'字段缺失',evidence:['缺少 refund_ticket_cnt'],proposal_id:'p1'};
+      target:'air.tickets',direction:'b_to_c',reason:'字段缺失',evidence:['缺少 refund_ticket_cnt'],proposal_id:'p1',
+      observed:{affected_refs:['metric:air__refund_ticket_cnt','metric:air__net_ticket_cnt','metric:air__refund_ticket_ratio']}};
     const items=params.get('state')==='resolved' ? [{...row,state:'resolved',target_ref:'air.closed'}] :
       reconcile_side==='c_live' ? [{...row,target_ref:'air.online',state:'pending_publish'}] : [row,
-        {...row,target_ref:'air.price',state:'in_review',severity:'soft',evidence:[],proposal_id:null},
-        {...row,target_ref:'air.price',diff_fingerprint:'b'.repeat(64),state:'in_review',proposal_id:'p2'}];
+        {...row,target_ref:'air.price',state:'in_review',severity:'soft',evidence:[],proposal_id:null,observed:{}},
+        {...row,target_ref:'air.price',diff_fingerprint:'b'.repeat(64),state:'in_review',proposal_id:'p2',observed:{}}];
     if(!write) reads.push(path);
     const data=write ? (ignored ? record : null) : path===root+'/ignores' ? {items:[
       ...(!legacy?[{...record,scope_epoch:6,ignore_id:'old'}]:[]), {...record,reconcile_side:'c_live',ignore_id:'live'},
@@ -97,11 +98,16 @@ it('按侧查询已自动关闭项，退出筛选时重新读取活跃队列',as
   expect(reads.at(-1)).toBe(root+'?reconcile_side=c_live');
 });
 
-it('按根因汇总受影响条数，展开保留明细操作',async()=>{
+it('按根因汇总去重受影响资产数，展开展示受影响指标并保留明细操作',async()=>{
   const {user}=mount();
   await screen.findByText('air.tickets');
   await user.click(screen.getByText('按根因汇总'));
-  const summary=screen.getByText(/missing_column.*air.price.*受影响 2 条/);
+  const ticketSummary=screen.getByText(/missing_column.*air.tickets.*受影响 3 项资产/);
+  await user.click(ticketSummary);
+  expect(screen.getByText('metric:air__refund_ticket_cnt')).toBeVisible();
+  expect(screen.getByText('metric:air__net_ticket_cnt')).toBeVisible();
+  expect(screen.getByText('metric:air__refund_ticket_ratio')).toBeVisible();
+  const summary=screen.getByText(/missing_column.*air.price.*受影响 1 项资产（2 条记录）/);
   await user.click(summary);
   await user.click(screen.getByText('核对提案 p2'));
   expect(screen.getByText('p2')).toBeVisible();

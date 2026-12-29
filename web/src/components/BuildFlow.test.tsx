@@ -29,6 +29,7 @@ function response(data: unknown, status = 200, code = 'OK') {
 function page(items: BuildItem[] = [], current: BuildItem | null = null,
   report: components['schemas']['BuildPage']['report'] = null, verified = true) {
   return response({
+    root_cause_count: 0,
     impacts_verified: verified,
     items, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
     active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current, report,
