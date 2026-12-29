@@ -12,6 +12,19 @@ from semantica_agent.modules.warehouse.snapshot_store import digest
 from .models import Build, CurrentRelease, Rollback
 
 
+def _strict_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("Duplicate JSON key")
+        obj[key] = value
+    return obj
+
+
+def _strict_loads(raw: str):
+    return json.loads(raw, object_pairs_hook=_strict_pairs)
+
+
 def content_digest(batch: DtbPullBatch) -> str:
     """Called only after checking the manifest, projected tables and delivered files."""
     material = json.loads(batch.manifest_json)
@@ -135,9 +148,9 @@ def verify_equivalent_receipt(db, project_id, build, batch, *, job=None) -> bool
         return False
     scope_epoch = config.scope_epoch
     try:
-        if json.loads(job.result_json or "{}") != {"equivalent_to": build.job_id}:
+        if _strict_loads(job.result_json or "{}") != {"equivalent_to": build.job_id}:
             return False
-        event = json.loads(job.payload_json)
+        event = _strict_loads(job.payload_json)
         if event != {
             "project_id": project_id,
             "batch_id": batch.batch_id,
@@ -145,12 +158,15 @@ def verify_equivalent_receipt(db, project_id, build, batch, *, job=None) -> bool
             "scope_hash": batch.scope_hash,
         }:
             return False
-        manifest = json.loads(batch.manifest_json)
+        manifest = _strict_loads(batch.manifest_json)
+        scope_snapshot = _strict_loads(batch.scope_snapshot_json)
         if (
-            manifest["batch_id"] != batch.batch_id
+            not isinstance(manifest, dict)
+            or not isinstance(scope_snapshot, dict)
+            or manifest["batch_id"] != batch.batch_id
             or manifest["project_id"] != project_id
             or manifest["scope_hash"] != batch.scope_hash
-            or json.loads(batch.scope_snapshot_json).get("scope_epoch", 1) != scope_epoch
+            or scope_snapshot.get("scope_epoch", 1) != scope_epoch
             or digest(manifest) != batch.manifest_sha256
         ):
             return False
@@ -219,9 +235,11 @@ def matches_snapshot(
         ):
             return False
         try:
+            scope_snapshot = _strict_loads(batch.scope_snapshot_json)
             return (
-                json.loads(batch.scope_snapshot_json).get("scope_epoch", 1) == config.scope_epoch
+                isinstance(scope_snapshot, dict)
+                and scope_snapshot.get("scope_epoch", 1) == config.scope_epoch
             )
-        except (TypeError, ValueError):
+        except (TypeError, AttributeError, ValueError):
             return False
     return verify_equivalent_receipt(db, project_id, build, batch)
