@@ -223,7 +223,7 @@ def test_healthy_reference_pending_and_independent_physical_export(warehouse, qu
         ("查询利润率同比", "待绑定"),
         ("查询利润率", "待绑定"),
         ("查询利润", "待绑定"),
-        (SALES, "澄清"),
+        (SALES, "已有 C 区声明"),
     ]:
         _, frames = ask(question)
         assert reason in str(frames) and "ready_to_execute" not in str(frames) and calls == []

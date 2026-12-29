@@ -173,7 +173,9 @@ def test_split_sql_frame_and_echoed_model_grant(pod):
         stream = runtime.stream(REQ)
         next(stream)
         next(stream)
-        yield stream.send({"b_zone_tables": [{"table_fqn": "a.b.c"}]})
+        yield stream.send(
+            {"can_generate_sql": True, "sql_context": {"datasets": {"ds": {"table_fqn": "a.b.c"}}}}
+        )
         yield from stream
 
     assert list(chunks("说明<sq", "l>SELECT 1</s", "ql>")) == [

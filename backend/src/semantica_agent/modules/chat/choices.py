@@ -4,12 +4,16 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Literal
 
+from semantica_agent.modules.builds.impacts import LABELS
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.query.targets import UNKNOWN, physical_scope, refusal
 from semantica_agent.modules.retrieval.catalog import _active
-from semantica_agent.modules.retrieval.postgres import contains_term
+from semantica_agent.modules.retrieval.postgres import METADATA_INTENT, contains_term, identifiers
+
+from .grounding import MAX_METADATA_TABLES, queryable_tables
 
 _EXPLAIN_NOUN = r"(?:统计|计算|业务)?(?:口径|定义|方法|规则|公式|方式|逻辑|过程|原理|步骤|含义)"
 _EXPLAIN_VERB = re.compile(
@@ -22,7 +26,7 @@ _METADATA_QUESTION = re.compile(
 )
 _EXPLANATION_LIMIT = re.compile(
     r"仅(?:做|限|需)?(?:知识|口径|定义)?(?:解答|解释|说明)"
-    r"|不(?:用|需要|要|必)(?:执行|生成|进行|做)?(?:取数|查询|查数|sql)"
+    r"|(?:不(?:用|需要?|要|必|再|去)?|无需|无须|别|禁止)(?:执行|生成|进行|做)?(?:取数|查询|查数|sql)"
 )
 _EXPLAIN = re.compile(rf"{_EXPLAIN_VERB.pattern}|{_EXPLAIN_NOUN}")
 _PREP_BACKREF = re.compile(
@@ -41,10 +45,18 @@ _DATA_REQUESTS = re.compile(
     r"|汇报|输出|返回|数值|数据|实际(?:金额|数值|值|结果|销量|收入|数量|数据)"
     r"|真实(?:金额|数值|数据)|具体(?:数值|金额|数据)|查一下|查下|看下|看一下|算一下|算下"
     r"|拉一下|拉取|(?:上|本|这|前|去|今|明|下)个?(?:周|星期|礼拜|月|季度?|年|天|日)"
-    r"|昨日|昨天|前天|今日|今天|最近|[0-9]{4}年|[0-9]{1,2}月份?|[0-9]{4}[-/][0-9]{1,2}"
+    r"|昨日|昨天|前天|今日|今天|最近|[0-9]{4}年|(?:[0-9]{1,2}|[一二三四五六七八九十两]{1,2})月份?|[0-9]{4}[-/][0-9]{1,2}"
     r"|q[1-4]|第[1-4一二三四]季度"
     r"|(?:近|过去)[0-9一二三四五六七八九十两半]+个?(?:天|日|周|星期|礼拜|月|季度?|年)"
     r"|趋势|同比|环比|占比|分布"
+)
+_METRIC_META_SPLIT = re.compile(
+    r"(?:以及|及|和|与)(?=[^，,。？！?!]{0,6}(?:字段|列|表|血缘|上游|下游|来源))"
+)
+_META_NOISE = re.compile(
+    r"(?:数据|字段|列)类型"
+    r"|(?:来源|映射|物理)?(?:字段|列|表)(?:总共|一共|共|大约)?(?:有)?(?:多少|几)[个条张列]?"
+    r"|(?:字段|列|表)数(?:量)?"
 )
 _CLAUSE_SPLIT = re.compile(
     r"并且|(?<![合兼吞归一相])并(?![行购列举网入发])|同时|顺便|以及|然后|另外|还有"
@@ -143,10 +155,21 @@ def explanation_only(question):
 class Decision:
     reason: str | None = None
     execution_notice: str | None = None
+    mapping_unavailable: bool = False
+    metadata_columns: dict[str, set[str]] = field(default_factory=dict)
     options: list[dict] = field(default_factory=list)
     question: str = ""
     selected_refs: list[str] | None = None
     can_generate_sql: bool = True
+    answer_mode: (
+        Literal["semantic_query", "metadata_discovery", "physical_check", "explanation_only"] | None
+    ) = None
+
+    def __post_init__(self):
+        if self.answer_mode is None:
+            self.answer_mode = "semantic_query" if self.can_generate_sql else "explanation_only"
+        elif self.answer_mode in {"metadata_discovery", "explanation_only"}:
+            self.can_generate_sql = False
 
 
 def _cite(ctx, result, ref, node):
@@ -288,9 +311,21 @@ def _same_roles(refs, nodes):
     return bool(set.intersection(*identifiers))
 
 
-def _explanation(ctx, result, view, query):
+def _readonly_options(ctx, result, nodes, group, isolated):
+    options = []
+    for row in group["candidates"]:
+        ref = row["entity_ref"]
+        if ref in isolated:
+            options.append(isolated[ref])
+        else:
+            _cite(ctx, result, ref, nodes[ref])
+            options.append(_option(row, nodes[ref]))
+    return options
+
+
+def _explanation(ctx, result, view, query, isolated, *, metadata=False):
     """Only merge roles with a common approved identity. Other choices stay read-only."""
-    if not explanation_only(query):
+    if not metadata and not explanation_only(query):
         return None
     text = query.casefold()
     nodes = {
@@ -305,14 +340,10 @@ def _explanation(ctx, result, view, query):
             return Decision(reason="请先限定要解释的业务范围。", can_generate_sql=False)
         group = groups[0]
         disputed = {c["entity_ref"] for c in group["candidates"]}
-        if not disputed <= matches.keys():
+        if not disputed <= matches.keys() | isolated.keys():
             return Decision(reason="缺少可核验的定义。", can_generate_sql=False)
-        if not _same_roles(disputed, nodes):
-            options = []
-            for row in group["candidates"]:
-                ref = row["entity_ref"]
-                _cite(ctx, result, ref, nodes[ref])
-                options.append(_option(row, nodes[ref]))
+        if isolated or not _same_roles(disputed, nodes):
+            options = _readonly_options(ctx, result, nodes, group, isolated)
             return Decision(
                 question=f"请选择要解释的{group['term']}口径",
                 options=options,
@@ -334,6 +365,8 @@ def _explanation(ctx, result, view, query):
             ):
                 refs.add(ref)
     if not refs:
+        if metadata:
+            return None
         if (
             result["a_zone_chunks"]
             and "A" in ctx._choice_search[1]
@@ -440,19 +473,156 @@ def _resolve_group_bindings(mapping, nodes, matched, metrics, group_parts):
     bound_terms = _bound_dimension_terms(mapping, metrics)
     grouped = set()
     for dimension in group_parts:
+        stripped = re.sub(r"\s*(?:字段|列)$", "", dimension).strip()
         if any(
-            nodes[r]["kind"] in {"concept", "segment"} and term in dimension
+            nodes[r]["kind"] in {"concept", "segment"}
+            and (term in dimension or (stripped and term in stripped))
             for r, term in matched.items()
         ):
             continue
-        if binding_ref := bound_terms.get(dimension):
+        if binding_ref := bound_terms.get(dimension) or (
+            stripped and bound_terms.get(stripped)
+        ):
             grouped.add(binding_ref)
             continue
         return None
     return grouped
 
 
-def assess(state, ctx, result, kind, question):
+def _related_metadata(view, result, decision):
+    """Project only source fields of the selected definition, never broad B recall."""
+    result["b_zone_tables"] = []
+    pending = list(decision.selected_refs or ())
+    seen = set()
+    columns = defaultdict(set)
+    while pending:
+        ref = pending.pop()
+        if ref in seen or ref in view["quarantine"]:
+            continue
+        seen.add(ref)
+        item = view["evidence"].get(ref)
+        if not item:
+            continue
+        if ref.startswith("field:") and item["table_ref"] and item["column"]:
+            columns[item["table_ref"]].add(item["column"])
+        elif ref.startswith(("metric:", "segment:", "binding:")):
+            pending.extend(s for s in item["sources"] if s.startswith(("metric:", "field:")))
+    tables = queryable_tables(view, [{"table_fqn": t} for t in columns])
+    for name in sorted(tables)[:MAX_METADATA_TABLES]:
+        table = tables[name]
+        result["b_zone_tables"].append(
+            dict(
+                table_fqn=name,
+                layer=table["table_layer"],
+                grain="",
+                partition_columns=table["partition_columns"],
+                score=0.0,
+            )
+        )
+        decision.metadata_columns[name] = columns[name]
+    if decision.metadata_columns:
+        decision.execution_notice = (
+            "业务口径来自已审 C 区，来源字段仅补充数仓物理元数据，不生成 SQL。"
+        )
+
+
+def restore_metadata(ctx, result, decision):
+    release, zones, query = ctx._choice_search
+    view = release.manifest
+    if (
+        decision.answer_mode == "explanation_only"
+        and decision.selected_refs
+        and "B" in zones
+        and "C" in zones
+        and view["b_version"]
+        and view["policy"]["project_type"] == "warehouse"
+        and METADATA_INTENT.search(query)
+    ):
+        _related_metadata(view, result, decision)
+
+
+def _metric_data_request(view, query):
+    if explanation_only(query):
+        return False
+    compact = re.sub(r"\s+", "", query.casefold())
+    if _EXPLANATION_LIMIT.search(compact):
+        return False
+    # “查询来源字段” and “数据来源” name metadata. Preserve independent requests
+    # such as “给出一月机票净销售额及来源字段” even when another part names a field.
+    clauses = []
+    for raw_clause in _CLAUSE_SPLIT.split(compact):
+        for clause in _METRIC_META_SPLIT.split(raw_clause):
+            if match := METADATA_INTENT.search(clause):
+                prefix = re.sub(
+                    r"查询|查一下|查下|查看|看一下|看下|列出|展示|给出|返回|输出",
+                    " ",
+                    clause[: match.start()],
+                )
+                clause = prefix + " " + _META_NOISE.sub(" ", clause[match.start() :])
+                clause = METADATA_INTENT.sub(" ", clause)
+            else:
+                clause = _META_NOISE.sub(" ", clause)
+            clauses.append(_EXPLAIN.sub(" ", clause))
+    if not any(_DATA_REQUESTS.search(clause) for clause in clauses):
+        return False
+    nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C"}
+    return any(
+        ref.startswith("metric:") and match.strong
+        for ref, match in evidence.entity_matches(query, nodes).items()
+    )
+
+
+def _discovery(result, view, query, *, cli):
+    terms = identifiers(query)
+    explicit = METADATA_INTENT.search(query)
+    if not explicit and (not terms or _DATA_REQUESTS.search(query.casefold())):
+        return None
+    tables = queryable_tables(view, result["b_zone_tables"])
+    hits = [h for h in result["b_zone_tables"] if h["table_fqn"] in tables]
+    named = [h for h in hits if h["table_fqn"].casefold() in terms]
+    if any(t.count(".") == 2 for t in terms) and not named:
+        return Decision(reason="无法核验所请求的物理表。", can_generate_sql=False)
+    short = [h for h in hits if h["table_fqn"].rsplit(".", 1)[-1].casefold() in terms]
+    fields = [
+        h
+        for h in hits
+        if any(c["name"].casefold() in terms for c in tables[h["table_fqn"]]["columns"])
+    ]
+    candidates = named or short or fields or (hits if explicit else [])
+    if not candidates:
+        return None
+    if not explicit and any(
+        match.strong
+        for match in evidence.entity_matches(query, {n["id"]: n for n in view["graph"]}).values()
+    ):
+        return None
+    if cli and named and query == named[0]["table_fqn"] and Mapping(view).datasets.get(query):
+        return Decision(answer_mode="physical_check")
+    result.update(
+        b_zone_tables=candidates[:MAX_METADATA_TABLES],
+        c_zone_hits=[],
+        a_zone_chunks=[],
+        ambiguity_candidates=[],
+        similar_tickets=[],
+    )
+    coverage = {
+        view.get("coverage_index", {}).get(h["table_fqn"], {}).get("declared_coverage")
+        for h in result["b_zone_tables"]
+    }
+    status = "请逐表核对 C 区声明覆盖情况"
+    if coverage == {True}:
+        status = "已有 C 区声明，执行资格需单独核验"
+    elif coverage == {False}:
+        status = "尚未沉淀为 C 区审定口径"
+    notice = f"来自数仓物理元数据（{status}）。仅供发现和解释，血缘不能证明关联键。"
+    if not named and len(short) > 1:
+        notice += "短表名对应多张表，请按三段表名区分候选：" + "、".join(
+            h["table_fqn"] for h in short[:MAX_METADATA_TABLES]
+        )
+    return Decision(answer_mode="metadata_discovery", selected_refs=[], execution_notice=notice)
+
+
+def assess(state, ctx, result, kind, question, *, dialect=None):
     if not hasattr(ctx, "_choice_search"):
         if not _has_hits(result):
             return Decision(reason="当前发布缺少可核验证据，不能生成 SQL。", can_generate_sql=False)
@@ -468,11 +638,21 @@ def assess(state, ctx, result, kind, question):
     ):
         # Only ChatRun.content can authorize a physical scope in S09.
         if "B" in zones and any(t["table_fqn"] == scope["table"] for t in result["b_zone_tables"]):
-            return Decision()
-        return Decision(reason="无法核验所请求的物理表列。", can_generate_sql=False)
-    if "C" in zones and (blocked := _quarantine(result, view, query)):
+            mapping = Mapping(view, dialect=dialect)
+            if all(mapping.mapped_fields((scope["table"], column)) for column in scope["columns"]):
+                return Decision(answer_mode="physical_check")
+        return Decision(
+            reason="无法核验所请求的物理表列。",
+            can_generate_sql=False,
+            answer_mode="physical_check",
+        )
+    isolated = {}
+    if "C" in zones and (blocked := _quarantine(result, view, query, isolated)):
         result["b_zone_tables"] = []
         return blocked
+    allow_metadata = kind == "warehouse" and "B" in zones and view["b_version"]
+    metadata = bool(METADATA_INTENT.search(query))
+    metric_request = metadata and "C" in zones and _metric_data_request(view, query)
     if "C" in zones:
         pending = [
             node
@@ -491,8 +671,25 @@ def assess(state, ctx, result, kind, question):
                 execution_notice=f"“{node['payload']['display_name']}”待绑定，不能取数。",
                 can_generate_sql=False,
             )
-        if kind == "warehouse" and (meaning := _explanation(ctx, result, view, query)):
-            return meaning
+        if kind == "warehouse" and metadata and not metric_request:
+            meaning = _explanation(ctx, result, view, query, isolated, metadata=True)
+            if meaning:
+                restore_metadata(ctx, result, meaning)
+                return meaning
+    if (
+        allow_metadata
+        and not metric_request
+        and result["b_zone_tables"]
+        and not result["ambiguity_candidates"]
+    ):
+        if discovery := _discovery(result, view, query, cli=bool(getattr(ctx, "sa_id", None))):
+            return discovery
+    if (
+        "C" in zones
+        and kind == "warehouse"
+        and (meaning := _explanation(ctx, result, view, query, isolated))
+    ):
+        return meaning
     if not _has_hits(result):
         return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
     groups = result["ambiguity_candidates"]
@@ -503,12 +700,8 @@ def assess(state, ctx, result, kind, question):
         if groups:
             result["b_zone_tables"] = []
             group = groups[0]
-            options = []
             nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
-            for row in group["candidates"]:
-                ref = row["entity_ref"]
-                _cite(ctx, result, ref, nodes[ref])
-                options.append(_option(row, nodes[ref]))
+            options = _readonly_options(ctx, result, nodes, group, isolated)
             return Decision(
                 question=f"请选择本次的{group['term']}口径", options=options, can_generate_sql=False
             )
@@ -524,9 +717,6 @@ def assess(state, ctx, result, kind, question):
     if not matched:
         if groups:
             result["b_zone_tables"] = []
-        # A table search can request static diagnostics only.
-        if any(query == t["table_fqn"] for t in result["b_zone_tables"]):
-            return Decision()
         return _unbound(ctx, result, release, query)
     disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
     if groups:
@@ -591,6 +781,7 @@ def assess(state, ctx, result, kind, question):
             if len(bindings.get(ref, [])) != 1:
                 return Decision(
                     reason="当前数据集缺少唯一有效的口径绑定，不能生成 SQL。",
+                    mapping_unavailable=True,
                     can_generate_sql=False,
                 )
             selected.add(bindings[ref][0])
@@ -603,7 +794,9 @@ def assess(state, ctx, result, kind, question):
             can_generate_sql=False,
         )
     if disputed and any(ref not in mapping.items for ref in selected):
-        return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
+        return Decision(
+            reason="缺少可验证的口径绑定。", mapping_unavailable=True, can_generate_sql=False
+        )
     if not groups:
         _include_physical(ctx, result, view, mapping, selected, zones)
         return Decision(selected_refs=sorted(selected) or None)
@@ -615,6 +808,9 @@ def assess(state, ctx, result, kind, question):
     non_disputed_concepts = [r for r in base_matched if r.startswith("concept:")]
     for row in group["candidates"]:
         ref = row["entity_ref"]
+        if ref in isolated:
+            options.append(isolated[ref])
+            continue
         _cite(ctx, result, ref, nodes[ref])
         if nodes[ref]["payload"].get("metric_variants"):
             variant_blocked = True
@@ -672,7 +868,9 @@ def assess(state, ctx, result, kind, question):
             )
         if group_by:
             return Decision(reason="缺少可验证的分组维度。", can_generate_sql=False)
-        return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
+        return Decision(
+            reason="缺少可验证的口径绑定。", mapping_unavailable=True, can_generate_sql=False
+        )
     if len({o["key"] for o in options}) != len(options):
         return Decision(reason="口径标识不唯一，请限定数据集。", can_generate_sql=False)
     _include_physical(ctx, result, view, mapping, executable_refs, zones)
@@ -744,39 +942,180 @@ def _include_physical(ctx, result, view, mapping, selected, zones):
             )
 
 
-def _quarantine(result, view, query):
-    folded = query.casefold()
-    for ref in view["quarantine"]:
-        item = view["evidence"].get(ref)
-        if item and ref.startswith(("metric:", "segment:")):
-            payload = item["payload"]
-        else:
+def _isolation_causes(view, ref):
+    # A live fence carries the original FQN and column in its diagnostic. A
+    # freshly compiled quarantine instead records the cause on the leaf field.
+    pending, seen, damaged = [ref], set(), set()
+    if ref.startswith("dataset:"):
+        prefix = "field:" + ref.removeprefix("dataset:") + "."
+        pending.extend(key for key in view["quarantine"] if key.startswith(prefix))
+    other = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
             continue
-        name = payload.get("display_name") or ref
-        if not evidence.strong_term(folded, ref, name, payload):
-            continue
-        if not any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
-            result["c_zone_hits"].append(
-                dict(
-                    entity_ref=ref,
-                    entity_kind=ref.split(":")[0],
-                    display_name=name,
-                    description=payload.get("description") or name,
-                    **evidence.location(None),
-                    rerank_score=0.0,
+        seen.add(key)
+        item = view["evidence"].get(key, {})
+        reasons = view["quarantine"].get(key, ())
+        if key in view["quarantine"] and not reasons:
+            other.add("未知隔离原因")
+        for reason in reasons:
+            if reason.startswith("B 区待重验") and any(
+                t in reason for t in ("缺列", "类型不兼容", "删除表", "分区变化", "粒度变化")
+            ):
+                damaged.add(reason)
+            elif (
+                reason in {"删除表，原引用悬空", "粒度变化"}
+                or reason.startswith(
+                    (
+                        "缺列 ",
+                        "当前 B1 缺表",
+                        "当前 B1 粒度与发布不一致",
+                        "数据集缺少经证明的物理粒度",
+                        "数据集粒度与 B1 键不一致",
+                        "B1 分区或候选粒度键已变更",
+                        "B1 分区无法核验",
+                        "未映射 B1 分区列",
+                    )
                 )
-            )
-        notice = f"“{name}”{refusal(view, [ref])}，已隔离，不能生成 SQL。"
-        # Quarantined assets have no read grant. Only the approved public meaning
-        # is available, without the disabled expression or its physical mapping.
-        from semantica_agent.modules.builds.impacts import LABELS
+                or reason.endswith(" 类型不兼容")
+            ):
+                location = ".".join(filter(None, [item.get("table_ref"), item.get("column")]))
+                damaged.add(f"{location} · {reason}" if location else reason)
+            elif reason.startswith(
+                ("当前 B1 快照未找到完整表名", "B1 未找到原物理列", "B1 列类型")
+            ):
+                location = ".".join(filter(None, [item.get("table_ref"), item.get("column")]))
+                damaged.add(f"{location} · {reason}")
+            elif reason.endswith(" 未通过校验") and reason.removesuffix(" 未通过校验") in item.get(
+                "sources", ()
+            ):
+                # Visit the referenced asset below, including its governance fences.
+                continue
+            elif (
+                reason.endswith((" 的 B1 类型不支持数值聚合", " 的 B1 类型与概念值类型不匹配"))
+                or reason == "关联键对的 B1 列类型不一致"
+            ):
+                damaged.add(reason)
+            elif not reason.endswith(" 不可用于生成 SQL"):
+                other.add(reason)
+        pending.extend(item.get("sources", ()))
+    return sorted(damaged), other
 
-        reasons = set(view["quarantine"][ref])
+
+def _quarantine(result, view, query, isolated=None):
+    folded = query.casefold()
+    quarantine = view["quarantine"]
+    if not quarantine:
+        return None
+    nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
+    for ref in quarantine:
+        if ref.startswith(("metric:", "segment:")) and ref in view["evidence"]:
+            nodes[ref] = dict(
+                zone="C", kind=ref.partition(":")[0], payload=view["evidence"][ref]["payload"]
+            )
+    matches = evidence.entity_matches(query, nodes)
+    targets = [
+        ref
+        for ref, m in matches.items()
+        if m.strong and ref in quarantine and ref.startswith(("metric:", "segment:"))
+    ]
+    if not matches and re.search(r"状态|受损|损坏|健康|缺列|可用|隔离|异常", query):
+        targets.extend(
+            ref
+            for ref in view["evidence"]
+            if ref.startswith("dataset:")
+            and contains_term(folded, ref.removeprefix("dataset:").casefold())
+        )
+    decisions = []
+    physical = set()
+    for ref in targets:
+        item = view["evidence"][ref]
+        payload = item["payload"]
+        name = payload.get("display_name") or payload.get("name") or ref
+        damage, other = _isolation_causes(view, ref)
+        if ref not in quarantine and not damage:
+            continue
+        notice = f"“{name}”{refusal(view, [ref])}，已隔离，不能生成 SQL。"
+        public = (
+            item.get("file_path") in view.get("reviews", {})
+            and "deprecated" not in payload
+            and item.get("status") != "deprecated"
+            and (
+                ref.startswith("dataset:")
+                or (ref.startswith("metric:") and payload.get("description"))
+            )
+        )
+        explainable_conflict = other and other <= {
+            LABELS["business_conflict"],
+            LABELS["missing_exception"],
+        }
         if (
-            ref.startswith("metric:")
-            and payload.get("description")
-            and reasons
-            and reasons <= {LABELS["business_conflict"], LABELS["missing_exception"]}
+            not public
+            or (other and not explainable_conflict)
+            or not (damage or explainable_conflict)
         ):
-            return Decision(selected_refs=[ref], execution_notice=notice, can_generate_sql=False)
-        return Decision(selected_refs=[ref], reason=notice, can_generate_sql=False)
+            result["c_zone_hits"] = [
+                h for h in result["c_zone_hits"] if h["entity_ref"] not in targets
+            ]
+            return Decision(reason=notice, mapping_unavailable=bool(damage), can_generate_sql=False)
+        if damage:
+            physical.add(ref)
+        if damage and not other:
+            notice = (
+                f"“{name}”物理映射已隔离，不能生成 SQL。"
+                + "；".join(damage[:5])
+                + "。请到 B-C 对齐工作台处理。"
+            )
+        decisions.append((ref, name, payload.get("description") or name, notice))
+    if not decisions:
+        return None
+    result["c_zone_hits"] = [
+        dict(
+            entity_ref=ref,
+            entity_kind=ref.partition(":")[0],
+            display_name=name,
+            description=description,
+            **evidence.location(None),
+            rerank_score=0.0,
+        )
+        for ref, name, description, _ in decisions
+    ]
+    if (
+        isolated is not None
+        and all(ref.startswith("metric:") for ref in targets)
+        and sum(ref.startswith("metric:") for ref in matches) > 1
+    ):
+        groups = evidence.ambiguities(query, nodes, view["evidence"], False)
+        if groups:
+            if len(groups) != 1 or len(groups[0]["candidates"]) > 5:
+                return Decision(reason="请先限定业务范围。", can_generate_sql=False)
+            candidates = {row["entity_ref"] for row in groups[0]["candidates"]}
+            if set(targets) <= candidates and all(r.startswith("metric:") for r in candidates):
+                # Only approved summaries can stand in for quarantined graph nodes.
+                for ref, name, description, notice in decisions:
+                    isolated[ref] = dict(
+                        key=ref,
+                        title=name,
+                        description=description + " · " + notice,
+                        evidence_ref=ref,
+                        selected_refs=[],
+                        can_generate_sql=False,
+                        execution_notice=notice,
+                        mapping_unavailable=ref in physical,
+                    )
+                result["ambiguity_candidates"] = groups
+                result["b_zone_tables"] = []
+                if candidates == set(isolated):
+                    return Decision(
+                        question=f"请选择要解释的{groups[0]['term']}口径",
+                        options=[isolated[ref] for ref in sorted(isolated)],
+                        can_generate_sql=False,
+                    )
+                return None
+    return Decision(
+        selected_refs=[row[0] for row in decisions],
+        execution_notice="\n".join(row[3] for row in decisions),
+        mapping_unavailable=bool(physical),
+        can_generate_sql=False,
+    )

@@ -24,7 +24,15 @@ from semantica_agent.modules.operations.usecases import (
 from semantica_agent.modules.projects.models import Project
 
 from .catalog import catalog, supplements
-from .postgres import CHANNEL_LIMIT, candidates, contains_term, dimension_terms, exact_terms
+from .postgres import (
+    CHANNEL_LIMIT,
+    METADATA_INTENT,
+    candidates,
+    contains_term,
+    dimension_terms,
+    exact_terms,
+    identifiers,
+)
 from .schemas import DebugResults, SearchHit
 
 _ORDER = {"C": 0, "A": 1, "B": 2}
@@ -87,7 +95,7 @@ def bm25(query, units):
 
 
 def exact(terms, units):
-    return {
+    matches = {
         ref: 1.0
         for ref, u in units.items()
         if terms
@@ -98,6 +106,20 @@ def exact(terms, units):
             *(a.casefold() for a in u.aliases),
         }
     }
+    for ref, unit in units.items():
+        if unit.zone != "B" or not terms:
+            continue
+        table = ref.removeprefix("table:").casefold()
+        if table in terms:
+            matches[ref] = 4.0
+        elif table.rsplit(".", 1)[-1] in terms:
+            matches[ref] = 3.0
+        elif any(
+            str(c.get("name") or "").casefold() in terms
+            for c in json.loads(unit.text).get("columns", ())
+        ):
+            matches[ref] = 2.0
+    return matches
 
 
 @lru_cache(maxsize=16)
@@ -213,6 +235,20 @@ def _round_robin(buckets):
         yield from (item for item in row if item is not None)
 
 
+def _discovery_order(refs, units, priorities):
+    """Pin named tables across reranking. Reserve three of five slots for discovery."""
+    tables, other = [], []
+    for ref in refs:
+        (tables if units[ref].zone == "B" else other).append(ref)
+    tables.sort(key=lambda ref: -priorities.get(ref, 0))
+    named = sum(priorities.get(ref, 0) >= 3 for ref in tables)
+    yield from tables[:named]
+    remaining = iter(tables[named:])
+    others = iter(other)
+    for row in zip_longest(remaining, remaining, others, remaining, others):
+        yield from (ref for ref in row if ref is not None)
+
+
 def _reranked(batch, values):
     # Work on copies so a malformed response can never partially update the page.
     buckets = {zone: [] for zone in _ORDER}
@@ -307,6 +343,20 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
         ref: sum((1.5 if k == "exact" else 1) / (_RRF_K + r) for k, r in ranks.get(ref, {}).items())
         for ref in scores.keys() | more.keys()
     }
+    names = identifiers(q)
+    priorities = {}
+    if names:
+        for ref, values in scores.items():
+            if units[ref].zone != "B":
+                continue
+            table = ref.removeprefix("table:").casefold()
+            if table in names:
+                priorities[ref] = 4
+            elif table.rsplit(".", 1)[-1] in names:
+                priorities[ref] = 3
+            elif values.get("exact") == 2:
+                priorities[ref] = 2
+    discovery = bool(METADATA_INTENT.search(q) or priorities)
     if request.evidence_ref:
         if request.evidence_ref not in fused:
             raise AppError.not_found("EVIDENCE_UNAVAILABLE", "出处不可用，请重新检索")
@@ -314,7 +364,10 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
     else:
         # Reranking only permutes the first batch. Later rows cannot affect this page.
         limit = max(request.top_k, CHANNEL_LIMIT if request.rerank_enabled else 0)
-        selected_refs = list(islice(_round_robin(_ranked_buckets(fused, units)), limit))
+        ordered = _round_robin(_ranked_buckets(fused, units))
+        if discovery:
+            ordered = _discovery_order(ordered, units, priorities)
+        selected_refs = list(islice(ordered, limit))
     hits = []
     terms = set(tokens(q))
     for ref in selected_refs:
@@ -359,11 +412,16 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             hits[: len(batch)] = _reranked(batch, values)
         except (AppError, ValueError, KeyError, OSError, TypeError):
             degraded.append("重排不可用，已保留初排")
+    if discovery:
+        by_ref = {hit.ref: hit for hit in hits}
+        hits = [by_ref[ref] for ref in _discovery_order(by_ref, units, priorities)]
+    else:
+        hits = sorted(hits[: request.top_k], key=lambda h: _ORDER[h.zone])
     return DebugResults(
         a_recall_enabled=a_recall_enabled,
         storage_backend=release.storage_backend,
         channels=list(by_channel),
         release_id=release.release_id,
-        hits=sorted(hits[: request.top_k], key=lambda h: _ORDER[h.zone]),
+        hits=hits[: request.top_k],
         degraded=degraded,
     )

@@ -288,7 +288,12 @@ def test_choice_history_isolated_and_sql_flush_order(warehouse):
             json=dict(BODY, content=question, dialect="Doris", client_request_id=str(index)),
         )
 
+    # The sample has a fixed Android filter, but no approved grouping by platform.
+    rejected, _, _ = ask(client, "按安卓端统计一月 GMV", top_k=8)
+    assert not rejected.options and rejected.reason == "缺少可验证的分组维度。"
+    assert not rejected.can_generate_sql
     card = events(send(0, QUESTION))[-1]
+    assert len(card["options"]) == 2
     url = path + "/clarifications/" + card["clarification_id"]
     events(client.post(url + "/resolve", json=dict(expected_revision=0, selected_option_key=GMV)))
     events(client.post(url + "/continue", json=dict(expected_revision=1)))

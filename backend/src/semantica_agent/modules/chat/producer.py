@@ -462,10 +462,13 @@ def _history(db, run, settings, ctx):
 
 
 def _ground(ctx, result, decision, question, dialect):
+    result["answer_mode"] = decision.answer_mode
+    result.pop("sql_context", None)
     result["can_generate_sql"] = False
     for hit in result["c_zone_hits"]:
         for key in ("base_table_refs", "required_filters", "dialect_expressions"):
             hit.pop(key, None)
+    result["semantic_context"] = grounding.semantic_context(result["c_zone_hits"])
     if not decision.can_generate_sql:
         return
     release, zones, _ = ctx._choice_search
@@ -476,12 +479,17 @@ def _ground(ctx, result, decision, question, dialect):
     )
     if not sql:
         decision.can_generate_sql = False
+        decision.answer_mode = result["answer_mode"] = "explanation_only"
         decision.execution_notice = (
             "当前发布的物理依据不完整或超出预算，仅解释业务定义，不生成 SQL。"
         )
         result["b_zone_tables"] = []
         result["similar_tickets"] = []
     else:
+        for hit in result["semantic_context"]:
+            metric = sql.get("metrics", {}).get(hit["entity_ref"])
+            if metric and metric.get("required_filters"):
+                hit["required_filters"] = metric["required_filters"]
         result["sql_context"] = sql
         result["can_generate_sql"] = True
         tables = {d["table_fqn"] for d in sql.get("datasets", {}).values()}
@@ -548,7 +556,12 @@ def produce(state, req, kind, trace=None):
                 result, notice = evidence.search(
                     state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
                 )
-                decision = choices.assess(state, ctx, result, kind, req.question)
+                decision = choices.assess(
+                    state, ctx, result, kind, req.question, dialect=dialect
+                )
+                if card:
+                    clarifications.scope_answer(result, decision, card)
+                    choices.restore_metadata(ctx, result, decision)
                 notice += _read_for_answer(state, ctx, result, decision, trace, check_access)
                 if not is_evaluation:
                     from semantica_agent.modules.mcp.turn import record_search
@@ -577,27 +590,15 @@ def produce(state, req, kind, trace=None):
                 and not physical_scope(req.question)
             ):
                 decision.reason = UNKNOWN
+            if is_evaluation and kind == "warehouse" and decision.mapping_unavailable:
+                emit("run.failed", code=MAPPING_UNAVAILABLE)
+                return
             if (
                 not refs
                 or decision.reason
                 or (result["ambiguity_candidates"] and not decision.options)
             ):
                 if is_evaluation:
-                    # A missing source or ambiguous question is not a verified mapping refusal.
-                    if (
-                        kind == "warehouse"
-                        and decision.reason
-                        and (
-                            decision.reason
-                            in (
-                                "当前数据集缺少唯一有效的口径绑定，不能生成 SQL。",
-                                "缺少可验证的口径绑定。",
-                            )
-                            or decision.reason.endswith("已隔离，不能生成 SQL。")
-                        )
-                    ):
-                        emit("run.failed", code=MAPPING_UNAVAILABLE)
-                        return
                     error = "EVIDENCE_INSUFFICIENT"
                     raise ValueError
                 stream.close()
@@ -624,8 +625,22 @@ def produce(state, req, kind, trace=None):
                         db, authorized(db), decision, refs, req.attachments, state.settings
                     )
                 return
-            clarifications.scope_answer(result, decision, card)
+            if not card:
+                clarifications.scope_answer(result, decision, card)
             _ground(ctx, result, decision, req.question, dialect)
+            if decision.answer_mode == "metadata_discovery" or decision.metadata_columns:
+                release, zones, _ = ctx._choice_search
+                if "B" not in zones:
+                    raise evidence.unavailable()
+                with factory() as db:
+                    authorized(db)
+                    result["metadata_context"] = grounding.metadata_context(
+                        db,
+                        release.manifest,
+                        result["b_zone_tables"],
+                        req.question,
+                        source_columns=decision.metadata_columns or None,
+                    )
             error = "RUN_INTERRUPTED"
             if decision.execution_notice:
                 notice += " " + decision.execution_notice
@@ -653,6 +668,7 @@ def produce(state, req, kind, trace=None):
                     frame["type"] == "sql"
                     and kind == "warehouse"
                     and decision.can_generate_sql
+                    and result.get("sql_context")
                     and not has_plan
                 ):
                     with factory() as db:

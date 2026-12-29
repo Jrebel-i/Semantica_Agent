@@ -164,6 +164,11 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
         yield {"type": "ready"}
         context = yield {"type": "search"}
         seen.append(context)
+        if context["answer_mode"] == "explanation_only":
+            assert not context["can_generate_sql"] and "sql_context" not in context
+            yield {"type": "text", "text": "仅说明出票成交额口径"}
+            yield {"type": "completed"}
+            return
         field = fields[len(seen) - 1]
         assert context["selected_meaning"]["evidence_ref"] == field
         assert not context["ambiguity_candidates"]
@@ -244,15 +249,16 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
     assert not data(client.get(path))["shares"]
     response = client.post(
         path + "/messages",
-        json=dict(BODY, client_request_id="isolation", content=QUESTION, dialect="Doris"),
+        json=dict(
+            BODY, client_request_id="isolation", content="统计一月出票成交额", dialect="Doris"
+        ),
     )
-    assert "gap.reported" in response.text and "隔离" in events(response)[-2]["reason"], (
-        response.text[-600:]
-    )
+    assert "run.completed" in response.text and "隔离" in response.text
+    assert "gap.reported" not in response.text and "仅说明出票成交额口径" in response.text
     assert (
         "sql.validated" not in response.text
         and "hitl.clarification" not in response.text
-        and len(seen) == 2
+        and len(seen) == 3
     )
 
 

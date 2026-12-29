@@ -21,7 +21,7 @@ MAIN = "binding:air__sales_main"
 ANDROID = "binding:air__sales_android"
 
 
-def ask(client, question, pid="proj_dw", top_k=1):
+def ask(client, question, pid="proj_dw", top_k=1, *, cli=False):
     state = client.app.state
     with Session(state.engine) as db:
         project = db.get(Project, pid)
@@ -29,6 +29,8 @@ def ask(client, question, pid="proj_dw", top_k=1):
         ctx = SimpleNamespace(
             project_id=pid, user_id=project.created_by, release_id=None, backend=None, evidence={}
         )
+    if cli:
+        ctx.sa_id = "test-cli"
     result, _ = evidence.search(
         state, SimpleNamespace(project_type=kind), ctx, dict(query=question, top_k=top_k)
     )
@@ -72,10 +74,11 @@ def test_quarantined_net_count_cannot_fall_back_to_raw_or_ask_for_carrier(publis
     ] = "refund_new"
     _next(warehouse)
     decision, result, refs = ask(published, "按承运人统计上月净出票量", top_k=8)
-    assert decision.reason and "净出票量" in decision.reason and "隔离" in decision.reason
+    notice = decision.execution_notice
+    assert not decision.reason and notice and "净出票量" in notice and "隔离" in notice
     assert not decision.options and not decision.can_generate_sql
     assert "metric:air__net_ticket_cnt" in refs
-    assert "原始出票张数" not in decision.reason and "refund_new" not in decision.reason
+    assert "原始出票张数" not in notice and "refund_new" not in notice
     assert all(
         not h.get("dialect_expressions")
         for h in result["c_zone_hits"]
@@ -232,5 +235,8 @@ def test_a_warehouse_document_alone_can_explain_but_never_authorize_sql(warehous
     ):
         missing, _, _ = ask(client, question, top_k=8)
         assert missing.reason and not missing.can_generate_sql and not missing.selected_refs
-    physical, _, _ = ask(client, LEFT, top_k=8)
-    assert physical.can_generate_sql and not physical.reason
+    discovery, _, _ = ask(client, LEFT, top_k=8)
+    assert discovery.answer_mode == "metadata_discovery" and not discovery.can_generate_sql
+    assert "已有 C 区声明" in discovery.execution_notice
+    physical, _, _ = ask(client, LEFT, top_k=8, cli=True)
+    assert physical.answer_mode == "physical_check" and physical.can_generate_sql
