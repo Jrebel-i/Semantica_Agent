@@ -4,7 +4,8 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, event, or_, select
+from sqlalchemy.orm import Session
 
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 
@@ -13,45 +14,35 @@ from .synthesis_records import Operation
 
 ReviewKind = Literal["conflict", "evidence"]
 Decision = Literal["supplement", "keep"]
-_CONFLICT = (
-    "业务分歧",
-    "口径冲突",
-    "业务冲突",
-    "口径存在业务分歧",
-    "公式口径存在业务分歧",
-    "[METRIC_CONFLICT]",
-    "[GRAIN_CONFLICT]",
-    "[VARIANT_CONFLICT]",
-    "METRIC_CONFLICT",
-    "同名或同标识指标口径不同",
-    "同一业务变体待绑定定义不一致",
-    "同一指标标识缺少一致的物理绑定或口径",
-)
-_EVIDENCE = (
-    "无适用证据",
-    "没有待提取的可用证据",
-    "仍有来源或规则待核实",
-    "证据不足",
-    "缺少证据",
-    "待补证",
-    "适用范围不明",
-    "目标显示名称需要人工核对",
-    "同提案其他目标的显示名称需要人工核对",
-    "依赖指标存在阻断项",
-    "原文依据存在阻断项",
-    "依赖指标存在多个同义定义",
-    "指标依赖的有效期缺失或有歧义",
-    "场景引用多个时期的同名指标",
-    "场景指标缺失、歧义或尚未归属本体",
-    "场景须有真实归属本体",
-    "业务域命中多个本体",
-    "目标归属概念不唯一",
-    "公式缺少数仓项目或原文依据",
-    "无法核实聚合公式依赖",
-    "物理字段或执行条件未核实",
-    "逻辑字段或映射归属有歧义",
-    "[AGGREGATE_OWNER_UNPROVEN]",
-)
+BlockerKind = Literal[
+    "evidence", "conflict", "dependency", "technical", "budget", "authorization", "stale"
+]
+
+
+def set_run_blocker(run: Run, *, kind: BlockerKind, code: str, message: str, details=None):
+    run.phase = "blocked"
+    run.blocker_kind = kind
+    run.blocker_code = code
+    run.blocker = message[:256]
+    run.blocker_details = details
+
+
+def clear_run_blocker(run: Run):
+    run.blocker_kind = run.blocker_code = run.blocker = run.blocker_details = None
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _include_projected_blocker_kind(state):
+    """Keep the inbox and grouped task projections keyed by the persisted kind."""
+    if not state.is_select or state.bind_mapper is not Run.__mapper__:
+        return
+    statement = state.statement
+    columns = {column["name"] for column in statement.column_descriptions}
+    if columns == {"task_id", "phase", "source", "proposal_id", "blocker", "amount"}:
+        statement = statement.group_by(Run.blocker_kind)
+    elif columns != {"run_id", "source", "target", "phase", "blocker", "proposal_id", "updated_at"}:
+        return
+    state.statement = statement.add_columns(Run.blocker_kind)
 
 
 def pending_migration_review():
@@ -60,17 +51,17 @@ def pending_migration_review():
         Run.source == "migration",
         Run.phase == "blocked",
         Run.proposal_id.is_(None),
-        or_(*(Run.blocker.startswith(text, autoescape=True) for text in _CONFLICT + _EVIDENCE)),
+        Run.blocker_kind.in_(("conflict", "evidence", "dependency")),
     )
 
 
 def migration_review_kind(run) -> ReviewKind | None:
     if run.source != "migration" or run.phase != "blocked" or run.proposal_id:
         return None
-    reason = run.blocker or ""
-    if reason.startswith(_CONFLICT):
+    kind = run.blocker_kind
+    if kind == "conflict":
         return "conflict"
-    if reason.startswith(_EVIDENCE):
+    if kind in ("evidence", "dependency"):
         return "evidence"
     return None
 
@@ -154,30 +145,59 @@ def requires_migration_review(db, project_id, proposal_id):
 
 
 def proposal_outcomes(db, pid, proposal_ids):
+    from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.builds.policy import iter_published_summaries
+
     from .evolution.verification import _published
     from .models import DistillationProposal as Proposal
 
     if not proposal_ids:
         return {}
     statuses = db.execute(
-        select(Proposal.proposal_id, Proposal.status, Proposal.commit_status).where(
-            Proposal.project_id == pid, Proposal.proposal_id.in_(proposal_ids)
-        )
+        select(
+            Proposal.proposal_id,
+            Proposal.status,
+            Proposal.commit_status,
+            Proposal.committed_revision,
+        ).where(Proposal.project_id == pid, Proposal.proposal_id.in_(proposal_ids))
     )
     outcomes = {}
-    for key, status, commit in statuses:
-        if status == "approved" and commit in ("committed", "evidence_only"):
+    file_revisions = {}
+    evidence_only_ids = set()
+    for key, status, commit, committed_revision in statuses:
+        if status == "approved" and commit == "committed":
+            file_revisions[key] = committed_revision
             outcomes[key] = "committed"
-        elif status == "approved" and commit in ("conflict", "failed"):
+        elif status == "approved" and commit == "evidence_only":
+            evidence_only_ids.add(key)
+            outcomes[key] = "committed"
+        elif status == "approved" and commit in ("conflict", "failed", "needs_reconcile"):
             outcomes[key] = "commit_failed"
         else:
             outcomes[key] = status
-    if "committed" in outcomes.values():
-        delivered = _published(
-            db, pid, proposal_id=next(iter(outcomes)) if len(outcomes) == 1 else None
-        )
-        for key in delivered.intersection(outcomes):
-            if outcomes[key] == "committed":
+    if file_revisions or evidence_only_ids:
+        current = db.get(CurrentRelease, pid)
+        if not current:
+            return outcomes
+        if file_revisions:
+            for build, summary in iter_published_summaries(db, pid, release_id=current.release_id):
+                view = summary.delivery
+                if view.get("project_id") == pid and view.get("c_commit") == build.c_commit:
+                    approvals = summary.approval_keys or ()
+                    for key, revision in file_revisions.items():
+                        if (key, revision) in approvals:
+                            outcomes[key] = "published"
+        remaining = {
+            key for key in (*file_revisions, *evidence_only_ids) if outcomes[key] == "committed"
+        }
+        if remaining:
+            delivered = _published(
+                db,
+                pid,
+                release_id=current.release_id,
+                proposal_id=next(iter(remaining)) if len(remaining) == 1 else None,
+            )
+            for key in delivered.intersection(remaining):
                 outcomes[key] = "published"
     return outcomes
 

@@ -61,6 +61,10 @@ def _groups(keys, rules):
         yield part
 
 
+class ReducerProtocolError(Exception):
+    """The response cannot support any semantic decision."""
+
+
 def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thinking=False):
     review_bytes = len(json.dumps({"review": keys}).encode())
     if review_bytes > window.output_reserve or review_bytes > window.response_byte_limit:
@@ -79,7 +83,12 @@ def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thin
     except BudgetError:
         return dict.fromkeys(keys, _LIMIT)
 
-    answer = invoke("reduce", request)
+    try:
+        answer = invoke("reduce", request)
+    except BudgetError:
+        raise
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        raise ReducerProtocolError from exc
     flagged = answer.get("review") if isinstance(answer, dict) else None
     if (
         not isinstance(flagged, list)
@@ -88,7 +97,7 @@ def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thin
         or any(not isinstance(k, str) or k not in keys for k in flagged)
         or len(set(flagged)) != len(flagged)
     ):
-        return dict.fromkeys(keys, _REVIEW)
+        raise ReducerProtocolError
     return dict.fromkeys(flagged, _REVIEW)
 
 
@@ -1154,10 +1163,8 @@ def reduce_rules_v2(by_source, *, journal):
                 for key in part:
                     review.setdefault(key, _BUDGET)
                 continue
-            except (ValueError, TypeError, KeyError):
-                for key in part:
-                    review.setdefault(key, _REVIEW)
-                continue
+            except (ValueError, TypeError, KeyError, IndexError) as exc:
+                raise ReducerProtocolError from exc
             clusters = _equivalence_classes(part, relations, review)
             for key, cluster in clusters.items():
                 if len(cluster) == 1:
